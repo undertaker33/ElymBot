@@ -164,15 +164,15 @@ internal object QqCommandAliasNormalizer {
     private val builtInCommands = setOf("help", "persona", "checkpoint", "reset", "mark", "op", "deop", "wl", "dwl")
     private val protectedCommands = setOf("op", "deop", "wl", "dwl")
     private val slashCommand = Regex("^/([^\\s]+)(.*)$", RegexOption.IGNORE_CASE)
+    private const val MAX_COMMAND_TOKEN_LENGTH = 64
 
     /** Maps configured slash aliases to the Core command names while retaining arguments. */
     fun normalize(text: String, aliases: Map<String, String>): String? {
         val match = slashCommand.matchEntire(text.trim()) ?: return null
         val alias = match.groupValues[1].lowercase()
-        val configured = aliases.entries.firstOrNull { it.key.trim().trimStart('/').equals(alias, true) }
+        val configured = aliases.entries.firstOrNull { normalizeCommandToken(it.key)?.equals(alias, true) == true }
             ?.value
-            ?.trim()
-            ?.trimStart('/')
+            ?.let(::normalizeCommandToken)
         val canonical = when {
             alias in protectedCommands -> alias
             configured != null -> configured
@@ -181,6 +181,36 @@ internal object QqCommandAliasNormalizer {
         }
         if (canonical.isBlank()) return null
         return "/$canonical${match.groupValues[2]}"
+    }
+
+    /** Alias names are single slash-command tokens; reserved QQ management names remain canonical. */
+    fun isValidAliasMap(aliases: Map<String, String>): Boolean {
+        val normalizedNames = mutableSetOf<String>()
+        return aliases.all { (alias, command) ->
+            val normalizedAlias = normalizeCommandToken(alias)?.lowercase() ?: return@all false
+            val normalizedCommand = normalizeCommandToken(command) ?: return@all false
+            normalizedAlias !in protectedCommands && normalizedCommand.isNotBlank() &&
+                normalizedNames.add(normalizedAlias)
+        }
+    }
+
+    /** Drops legacy entries that could never be honored safely without discarding unrelated policy. */
+    fun sanitizeStoredAliases(aliases: Map<String, String>): Map<String, String> {
+        val sanitized = linkedMapOf<String, String>()
+        aliases.forEach { (alias, command) ->
+            val normalizedAlias = normalizeCommandToken(alias)?.lowercase() ?: return@forEach
+            val normalizedCommand = normalizeCommandToken(command) ?: return@forEach
+            if (normalizedAlias in protectedCommands ||
+                sanitized.keys.any { normalizeCommandToken(it)?.equals(normalizedAlias, ignoreCase = true) == true }
+            ) return@forEach
+            sanitized[alias] = command
+        }
+        return sanitized
+    }
+
+    private fun normalizeCommandToken(value: String): String? {
+        if (value.isBlank() || value.length > MAX_COMMAND_TOKEN_LENGTH || value.any(Char::isWhitespace)) return null
+        return value.trimStart('/').takeIf(String::isNotBlank)
     }
 
     fun isCommand(text: String): Boolean {

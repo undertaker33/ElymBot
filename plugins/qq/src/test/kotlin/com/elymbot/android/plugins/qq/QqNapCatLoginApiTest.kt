@@ -1,0 +1,62 @@
+package com.elymbot.android.plugins.qq
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class QqNapCatLoginApiTest {
+    @Test
+    fun preservesLoginReadinessWhenWebUiOmitsUin() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("qq-login-status").toFile()
+        val secretFile = File(directory, "secrets.env").apply {
+            writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+        }
+        val api = QqNapCatLoginApi(secretFile) { url ->
+            val body = when (url.path) {
+                "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                "/api/QQLogin/CheckLoginStatus" -> """{"code":0,"data":{"isLogin":true,"coreReady":true}}"""
+                else -> error("Unexpected endpoint")
+            }
+            QqNapCatFixedResponseConnection(url, body)
+        }
+
+        try {
+            val status = api.status()
+            assertTrue(status.isLoggedIn)
+            assertTrue(status.coreReady)
+            assertNull(status.accountId)
+            assertFalse(status.qrContent != null)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+}
+
+internal class QqNapCatFixedResponseConnection(
+    url: URL,
+    private val responseBody: String,
+) : HttpURLConnection(url) {
+    private val requestBody = ByteArrayOutputStream()
+
+    override fun disconnect() = Unit
+
+    override fun usingProxy(): Boolean = false
+
+    override fun connect() = Unit
+
+    override fun getResponseCode(): Int = HTTP_OK
+
+    override fun getInputStream(): InputStream = ByteArrayInputStream(responseBody.toByteArray(Charsets.UTF_8))
+
+    override fun getOutputStream(): OutputStream = requestBody
+}

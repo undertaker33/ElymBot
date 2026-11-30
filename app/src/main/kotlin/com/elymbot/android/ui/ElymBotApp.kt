@@ -36,6 +36,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.elymbot.android.R
 import com.elymbot.android.data.AppearanceMode
+import com.elymbot.android.data.MotionMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -134,6 +135,8 @@ internal fun ElymBotApp(
     service: ElymBotUiService,
     appearanceMode: AppearanceMode,
     darkTheme: Boolean,
+    motionMode: MotionMode,
+    onMotionModeChange: (MotionMode) -> Unit,
     onAppearanceModeChange: (AppearanceMode) -> Unit,
 ) {
     val model: ElymBotViewModel = viewModel { ElymBotViewModel(service) }

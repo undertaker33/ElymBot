@@ -51,7 +51,9 @@ internal data class OneBotInboundEvent(
     val message: AgentMessage,
     val accountId: String,
     val senderId: String,
+    val senderName: String?,
     val groupId: String?,
+    val groupName: String?,
     val conversationKind: OneBotConversationKind,
     val mentionsSelf: Boolean,
     val mentionsAll: Boolean,
@@ -120,9 +122,20 @@ internal class OneBotMessageParser(
             ?: return OneBotPayloadParseResult.Invalid(OneBotPayloadError.MISSING_ACCOUNT)
         val senderId = root.scalar("user_id")?.takeIf(String::isNotBlank)
             ?: return OneBotPayloadParseResult.Invalid(OneBotPayloadError.MISSING_SENDER)
+        val sender = root["sender"] as? JsonObject
+        val senderName = if (conversationKind == OneBotConversationKind.GROUP) {
+            sender?.displayName("card", "nickname")
+        } else {
+            sender?.displayName("nickname", "card")
+        }
         val groupId = if (conversationKind == OneBotConversationKind.GROUP) {
             root.scalar("group_id")?.takeIf(String::isNotBlank)
                 ?: return OneBotPayloadParseResult.Invalid(OneBotPayloadError.MISSING_GROUP)
+        } else {
+            null
+        }
+        val groupName = if (conversationKind == OneBotConversationKind.GROUP) {
+            root.displayName("group_name")
         } else {
             null
         }
@@ -170,7 +183,9 @@ internal class OneBotMessageParser(
                 message = message,
                 accountId = accountId,
                 senderId = senderId,
+                senderName = senderName,
                 groupId = groupId,
+                groupName = groupName,
                 conversationKind = conversationKind,
                 mentionsSelf = parsedSegments.mentionedUserIds.contains(accountId),
                 mentionsAll = parsedSegments.mentionedAll,
@@ -390,6 +405,14 @@ internal class OneBotMessageParser(
 }
 
 private fun JsonObject.scalar(key: String): String? = this[key].scalar()
+
+private fun JsonObject.displayName(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
+    (this[key] as? JsonPrimitive)
+        ?.takeIf(JsonPrimitive::isString)
+        ?.content
+        ?.trim()
+        ?.takeIf(String::isNotEmpty)
+}
 
 private fun JsonElement?.scalar(): String? = when (this) {
     null, JsonNull -> null

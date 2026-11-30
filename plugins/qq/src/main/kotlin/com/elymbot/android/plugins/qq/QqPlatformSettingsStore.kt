@@ -63,8 +63,8 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
             if (expectedRevision != current.revision) {
                 return@withLock QqPlatformSettingsUpdateResult.Conflict(current)
             }
-            if (!isValid(settings)) {
-                return@withLock QqPlatformSettingsUpdateResult.Rejected(QqPlatformSettingsRejection.INVALID_SETTINGS)
+            settingsRejection(settings)?.let { reason ->
+                return@withLock QqPlatformSettingsUpdateResult.Rejected(reason)
             }
 
             val next = QqPlatformSettingsSnapshot(
@@ -115,8 +115,11 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
             require(root.long("schemaVersion") == SCHEMA_VERSION.toLong())
             val revision = root.long("revision")
             require(revision >= 0)
-            val settings = root.obj("settings").toSettings().frozenCopy()
-            require(isValid(settings))
+            val parsedSettings = root.obj("settings").toSettings()
+            val settings = parsedSettings.copy(
+                commandAliases = QqCommandAliasNormalizer.sanitizeStoredAliases(parsedSettings.commandAliases),
+            ).frozenCopy()
+            require(settingsRejection(settings) == null)
             QqPlatformSettingsSnapshot(revision, settings)
         }.getOrElse {
             QqPlatformSettingsSnapshot(0, DEFAULT_SETTINGS.frozenCopy())
@@ -321,35 +324,40 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
     private fun JsonElement.stringOrNull(): String? =
         (this as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
-    private fun isValid(settings: QqPlatformSettings): Boolean {
+    private fun settingsRejection(settings: QqPlatformSettings): QqPlatformSettingsRejection? {
         if (settings.allowedUserIds.size > MAX_ALLOW_ENTRIES ||
             settings.allowedPrivateUserIds.size > MAX_ALLOW_ENTRIES ||
             settings.allowedGroupIds.size > MAX_ALLOW_ENTRIES ||
             settings.allowedGroupMembers.size > MAX_ALLOW_ENTRIES ||
             settings.adminUserIds.size > MAX_ALLOW_ENTRIES ||
             settings.publicGroupHistoryGroupIds.size > MAX_ALLOW_ENTRIES
-        ) return false
+        ) return QqPlatformSettingsRejection.INVALID_SETTINGS
         if ((settings.allowedUserIds + settings.allowedPrivateUserIds + settings.allowedGroupIds +
                 settings.adminUserIds + settings.publicGroupHistoryGroupIds)
                 .any { !QQ_ID_PATTERN.matches(it) }
-        ) return false
+        ) return QqPlatformSettingsRejection.INVALID_SETTINGS
         if (settings.allowedGroupMembers.any { !QQ_ID_PATTERN.matches(it.userId) || !QQ_ID_PATTERN.matches(it.groupId) }) {
-            return false
+            return QqPlatformSettingsRejection.INVALID_SETTINGS
         }
         if (settings.wakeWords.size > MAX_WORDS || settings.triggerWords.size > MAX_WORDS ||
-            settings.keywordPatterns.size > MAX_WORDS || settings.commandAliases.size > MAX_WORDS
-        ) return false
-        if ((settings.wakeWords + settings.triggerWords).any { it.isBlank() || it.length > MAX_TEXT_LENGTH }) return false
+            settings.keywordPatterns.size > MAX_WORDS
+        ) {
+            return QqPlatformSettingsRejection.INVALID_SETTINGS
+        }
+        if ((settings.wakeWords + settings.triggerWords).any { it.isBlank() || it.length > MAX_TEXT_LENGTH }) {
+            return QqPlatformSettingsRejection.INVALID_SETTINGS
+        }
         if (settings.keywordPatterns.any { pattern ->
                 pattern.isBlank() || pattern.length > MAX_TEXT_LENGTH || runCatching { Regex(pattern) }.isFailure
             }
-        ) return false
-        if (settings.commandAliases.any { (alias, command) ->
-                alias.isBlank() || alias.length > MAX_ALIAS_LENGTH || alias.any(Char::isWhitespace) ||
-                    command.isBlank() || command.length > MAX_ALIAS_LENGTH || command.any(Char::isWhitespace)
-            }
-        ) return false
-        return isValid(settings.privateRateLimit) && isValid(settings.groupRateLimit)
+        ) return QqPlatformSettingsRejection.INVALID_KEYWORD_PATTERN
+        if (settings.commandAliases.size > MAX_WORDS ||
+            !QqCommandAliasNormalizer.isValidAliasMap(settings.commandAliases)
+        ) return QqPlatformSettingsRejection.INVALID_COMMAND_ALIAS
+        if (!isValid(settings.privateRateLimit) || !isValid(settings.groupRateLimit)) {
+            return QqPlatformSettingsRejection.INVALID_RATE_LIMIT
+        }
+        return null
     }
 
     private fun isValid(rule: QqPlatformRateLimitSettings?): Boolean = rule == null ||
@@ -380,12 +388,10 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
         const val MAX_ALLOW_ENTRIES = 10_000
         const val MAX_WORDS = 1_000
         const val MAX_TEXT_LENGTH = 256
-        const val MAX_ALIAS_LENGTH = 64
         const val MAX_RATE_WINDOW_MILLIS = 7L * 24 * 60 * 60 * 1_000
         const val MAX_RATE_MESSAGES = 100_000
         const val MAX_STASHED_MESSAGES = 1_024
         const val MAX_STASH_AGE_MILLIS = 7L * 24 * 60 * 60 * 1_000
-        val QQ_ID_PATTERN = Regex("[0-9]{1,20}")
         val DEFAULT_SETTINGS = QqPlatformSettings()
         val JSON = Json
     }

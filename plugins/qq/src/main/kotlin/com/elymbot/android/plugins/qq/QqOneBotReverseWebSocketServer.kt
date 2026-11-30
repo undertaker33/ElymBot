@@ -54,11 +54,17 @@ internal class QqOneBotReverseWebSocketServer(
     @Volatile
     private var currentConnection: QqOneBotSocketConnection? = null
 
+    @Volatile
+    private var currentConnectionRevision = 0L
+
     private var acceptJob: Job? = null
     private var scope: CoroutineScope? = null
 
     val isConnected: Boolean
         get() = currentConnection?.isOpen == true
+
+    val connectionRevision: Long
+        get() = currentConnectionRevision
 
     @Synchronized
     fun start(runtimeScope: CoroutineScope) {
@@ -84,7 +90,13 @@ internal class QqOneBotReverseWebSocketServer(
 
     suspend fun sendAction(action: String, params: JsonObject): QqOneBotActionResult {
         val connection = currentConnection?.takeIf { it.isOpen } ?: return QqOneBotActionResult.NotConnected
-        return connection.sendAction(action, params)
+        val revision = currentConnectionRevision
+        val result = connection.sendAction(action, params)
+        return if (currentConnection === connection && connection.isOpen && currentConnectionRevision == revision) {
+            result
+        } else {
+            QqOneBotActionResult.Unknown
+        }
     }
 
     override fun close() {
@@ -131,6 +143,7 @@ internal class QqOneBotReverseWebSocketServer(
                     synchronized(this) {
                         if (currentConnection === closed) {
                             currentConnection = null
+                            currentConnectionRevision += 1
                             onConnectionChanged(false)
                         }
                     }
@@ -138,6 +151,7 @@ internal class QqOneBotReverseWebSocketServer(
                 synchronized(this) {
                     currentConnection?.close()
                     currentConnection = connection
+                    currentConnectionRevision += 1
                     onConnectionChanged(true)
                 }
                 connection.readLoop()

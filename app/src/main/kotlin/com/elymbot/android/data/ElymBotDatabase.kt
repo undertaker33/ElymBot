@@ -26,6 +26,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PlatformInboundInboxEntity::class,
         PlatformInboundSegmentEntity::class,
         PlatformTurnRouteEntity::class,
+        PlatformLaunchSelectionEntity::class,
+        QqObservedCandidateEntity::class,
         ModelServiceEntity::class,
         ModelAssignmentEntity::class,
         ModelProbeEntity::class,
@@ -33,7 +35,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -50,6 +52,8 @@ abstract class ElymBotDatabase : RoomDatabase() {
     abstract fun retiredReplyDao(): RetiredReplyDao
     abstract fun scheduledTaskRunInboxDao(): ScheduledTaskRunInboxDao
     abstract fun platformRouteDao(): PlatformRouteDao
+    abstract fun platformLaunchSelectionDao(): PlatformLaunchSelectionDao
+    abstract fun qqObservedCandidateDao(): QqObservedCandidateDao
     abstract fun modelConfigurationDao(): ModelConfigurationDao
     abstract fun credentialDao(): CredentialDao
     abstract fun commandNameDao(): CommandNameDao
@@ -369,6 +373,21 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `platform_launch_selection` (`key` INTEGER NOT NULL, `pluginIds` TEXT NOT NULL, PRIMARY KEY(`key`))",
+                )
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `qq_observed_candidates` (" +
+                        "`pluginId` TEXT NOT NULL, `channelId` TEXT NOT NULL, `accountId` TEXT NOT NULL, " +
+                        "`installationInstanceId` TEXT NOT NULL, `candidateKind` TEXT NOT NULL, `scopeId` TEXT NOT NULL, " +
+                        "`candidateId` TEXT NOT NULL, `displayName` TEXT, " +
+                        "PRIMARY KEY(`pluginId`, `channelId`, `accountId`, `installationInstanceId`, `candidateKind`, `scopeId`, `candidateId`))",
+                )
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -381,6 +400,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_5_6,
                     MIGRATION_6_7,
                     MIGRATION_7_8,
+                    MIGRATION_8_9,
                 )
                 .build()
     }

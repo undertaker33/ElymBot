@@ -89,7 +89,8 @@ internal class AppHostManagementUiService(
 
     suspend fun refreshPluginDirectory() {
         directoryLock.withLock {
-            directorySnapshot = distributionRepository.refreshPluginDirectory()
+            val refreshed = distributionRepository.refreshPluginDirectory()
+            synchronized(stateLock) { directorySnapshot = refreshed }
             publishPluginManagementState()
         }
     }
@@ -211,10 +212,29 @@ internal class AppHostManagementUiService(
         }
     }
 
-    suspend fun finishAppUpdateInstall(ticketId: String) = withContext(Dispatchers.IO) {
-        val verified = synchronized(stateLock) { verifiedUpdates.remove(ticketId) }
-        verified?.close() ?: deleteTicketFile(ticketId)
-        updateTickets.edit().remove(ticketId).apply()
+    suspend fun finishAppUpdateInstall(ticketId: String) {
+        val expectedVersionCode = withContext(Dispatchers.IO) {
+            val verified = synchronized(stateLock) { verifiedUpdates.remove(ticketId) }
+            val ticketRecord = updateTickets.getString(ticketId, null)
+            val expectedVersion = verified?.versionCode
+                ?: ticketRecord?.substringBefore('|')?.toLongOrNull()
+            verified?.close() ?: deleteTicketFile(ticketId)
+            updateTickets.edit().remove(ticketId).apply()
+            expectedVersion
+        }
+        val installed = withContext(Dispatchers.IO) { readInstalledAppVersion() }
+
+        updateCheckLock.withLock {
+            val updatedState = appUpdateStateAfterInstall(
+                current = mutableAppUpdate.value,
+                ticketVersionCode = expectedVersionCode,
+                installedVersionCode = installed?.versionCode,
+                installedVersionName = installed?.versionName,
+            ) ?: return@withLock
+            updateOffers.clear()
+            mutableAppUpdate.value = updatedState
+            completedUpdateCheck = true
+        }
     }
 
     private suspend fun publishPluginManagementState() {
@@ -228,22 +248,28 @@ internal class AppHostManagementUiService(
                 cleanupPending = status.cleanupPending,
             )
         }
+        val snapshot = synchronized(stateLock) { directorySnapshot }
+        val releases = snapshot?.releases.orEmpty().map { release ->
+            PluginReleaseOption(
+                reference = PluginReleaseReference(release.pluginId, release.publisherId, release.version),
+                compatible = release.compatible,
+            )
+        }
+        val installedWithUpdates = findAvailablePluginUpdates(
+            installed = installed,
+            releases = releases,
+            trustConfigurationReady = configurationLoad is OfficialPluginDistributionConfigurationLoad.Ready,
+        )
         val restorationComplete = runtimeManager.isRestorationComplete
         synchronized(stateLock) {
-            val snapshot = directorySnapshot
             mutablePluginManagement.value = mutablePluginManagement.value.copy(
                 restorationComplete = restorationComplete,
                 directoryStatus = snapshot?.status?.toUiStatus()
                     ?: initialDirectoryStatus(configurationLoad),
                 directoryFailure = snapshot?.failure?.toUiFailure(),
                 usingLastGoodDirectory = snapshot?.usingLastGoodDirectory ?: false,
-                releases = snapshot?.releases.orEmpty().map { release ->
-                    PluginReleaseOption(
-                        reference = PluginReleaseReference(release.pluginId, release.publisherId, release.version),
-                        compatible = release.compatible,
-                    )
-                },
-                installed = installed,
+                releases = releases,
+                installed = installedWithUpdates,
             )
         }
     }
@@ -283,6 +309,20 @@ internal class AppHostManagementUiService(
         if (!updateRoot.toPath().startsWith(cacheRoot)) return
         val file = File(updateRoot, fileName).canonicalFile
         if (file.parentFile == updateRoot) file.delete()
+    }
+
+    private fun readInstalledAppVersion(): InstalledAppVersion? = try {
+        @Suppress("DEPRECATION")
+        val packageInfo = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            packageInfo.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            packageInfo.versionCode.toLong()
+        }
+        InstalledAppVersion(versionCode, packageInfo.versionName.orEmpty())
+    } catch (_: Exception) {
+        null
     }
 
     private fun PluginInstanceAvailability.toUiAvailability(): PluginRuntimeAvailability = when (this) {
@@ -356,6 +396,8 @@ internal class AppHostManagementUiService(
         val UPDATE_FILE_PATTERN = Regex("elymbot-update-[A-Za-z0-9_-]+\\.apk")
     }
 }
+
+private data class InstalledAppVersion(val versionCode: Long, val versionName: String)
 
 private class OfficialPluginCatalogToolSource(
     private val host: AppHostManagementUiService,

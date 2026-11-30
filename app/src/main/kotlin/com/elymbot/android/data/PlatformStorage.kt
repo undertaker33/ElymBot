@@ -153,6 +153,46 @@ data class PlatformTurnRouteEntity(
     val referenceMessageId: String?,
 )
 
+@Entity(tableName = "platform_launch_selection")
+data class PlatformLaunchSelectionEntity(
+    @PrimaryKey val key: Int = SINGLETON_KEY,
+    val pluginIds: String,
+) {
+    companion object {
+        const val SINGLETON_KEY = 1
+    }
+}
+
+/** QQ identities seen in authenticated inbound traffic, scoped to the exact active account and install. */
+@Entity(
+    tableName = "qq_observed_candidates",
+    primaryKeys = [
+        "pluginId",
+        "channelId",
+        "accountId",
+        "installationInstanceId",
+        "candidateKind",
+        "scopeId",
+        "candidateId",
+    ],
+)
+data class QqObservedCandidateEntity(
+    val pluginId: String,
+    val channelId: String,
+    val accountId: String,
+    val installationInstanceId: String,
+    val candidateKind: String,
+    val scopeId: String,
+    val candidateId: String,
+    val displayName: String?,
+)
+
+data class PlatformInboundTurnTime(
+    val turnSequence: Long?,
+    val receivedAtEpochMillis: Long,
+    val inboxId: String,
+)
+
 internal object PlatformCommandReceiptStatus {
     const val PENDING = "COMMAND_REPLY_PENDING"
     const val SENDING = "COMMAND_REPLY_SENDING"
@@ -193,6 +233,13 @@ interface PlatformRouteDao {
             "AND status = 'STORED_CONTEXT' ORDER BY receivedAtEpochMillis, id",
     )
     fun observeGroupContextForSession(sessionId: String): Flow<List<PlatformInboundInboxEntity>>
+
+    @Query(
+        "SELECT turnSequence, receivedAtEpochMillis, id AS inboxId FROM platform_inbound_inbox " +
+            "WHERE sessionId = :sessionId AND processing = 'TRIGGER_AGENT' AND turnSequence IS NOT NULL " +
+            "ORDER BY receivedAtEpochMillis, id",
+    )
+    fun observeTriggeredTurnTimes(sessionId: String): Flow<List<PlatformInboundTurnTime>>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertBinding(item: PlatformConversationBindingEntity): Long
@@ -340,4 +387,53 @@ interface PlatformRouteDao {
 
     @Query("SELECT * FROM platform_turn_routes WHERE sessionId = :sessionId AND turnSequence = :turnSequence LIMIT 1")
     fun observeTurnRoute(sessionId: String, turnSequence: Long): Flow<PlatformTurnRouteEntity?>
+}
+
+@Dao
+interface PlatformLaunchSelectionDao {
+    @Query("SELECT * FROM platform_launch_selection WHERE `key` = 1 LIMIT 1")
+    fun observe(): Flow<PlatformLaunchSelectionEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun replace(selection: PlatformLaunchSelectionEntity)
+}
+
+@Dao
+interface QqObservedCandidateDao {
+    @Query("DELETE FROM qq_observed_candidates WHERE pluginId = :pluginId")
+    suspend fun deleteForPlugin(pluginId: String): Int
+
+    @Query(
+        "SELECT * FROM qq_observed_candidates WHERE pluginId = :pluginId AND channelId = :channelId " +
+            "AND accountId = :accountId AND installationInstanceId = :installationInstanceId " +
+            "AND candidateKind = :candidateKind AND scopeId = :scopeId ORDER BY candidateId",
+    )
+    suspend fun observed(
+        pluginId: String,
+        channelId: String,
+        accountId: String,
+        installationInstanceId: String,
+        candidateKind: String,
+        scopeId: String,
+    ): List<QqObservedCandidateEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfMissing(candidate: QqObservedCandidateEntity): Long
+
+    @Query(
+        "UPDATE qq_observed_candidates SET displayName = COALESCE(:displayName, displayName) " +
+            "WHERE pluginId = :pluginId AND channelId = :channelId AND accountId = :accountId " +
+            "AND installationInstanceId = :installationInstanceId AND candidateKind = :candidateKind " +
+            "AND scopeId = :scopeId AND candidateId = :candidateId",
+    )
+    suspend fun updateObservedName(
+        pluginId: String,
+        channelId: String,
+        accountId: String,
+        installationInstanceId: String,
+        candidateKind: String,
+        scopeId: String,
+        candidateId: String,
+        displayName: String?,
+    ): Int
 }

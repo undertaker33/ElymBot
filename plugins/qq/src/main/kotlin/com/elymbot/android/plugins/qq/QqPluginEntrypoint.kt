@@ -24,6 +24,7 @@ import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
+import com.elymbot.core.contract.QqInboundCandidateObservationSink
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformCommandSettingsHandle
 import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
@@ -70,11 +71,12 @@ internal class QqPlatformPluginHandleImpl(
         ?: ClassLoader.getSystemClassLoader(),
     private val runtimeAssetPreparationOverride: (suspend () -> Unit)? = null,
     private val oneBotServerStartOverride: (() -> Unit)? = null,
+    private val loginApiOverride: QqNapCatLoginApi? = null,
 ) : PlatformPluginHandle, QqPlatformSettingsHandle, QqPlatformCommandSettingsHandle {
     private val dataDirectory = context.dataDirectory.canonicalFile
     private val assets = QqRuntimeAssets(dataDirectory, resourceLoader)
     private val settingsStore = QqPlatformSettingsStore(dataDirectory)
-    private val loginApi = QqNapCatLoginApi(assets.runtimeSecretFile())
+    private val loginApi = loginApiOverride ?: QqNapCatLoginApi(assets.runtimeSecretFile())
     private val mediaSources = QqMediaSourceRegistry()
     private val operationMutex = Mutex()
     private val managementCommandHandler = QqManagementCommandHandler(
@@ -158,7 +160,8 @@ internal class QqPlatformPluginHandleImpl(
     override suspend fun refreshLogin() {
         check(guestProcess?.isAlive == true) { "QQ runtime is not running" }
         clearQrChallengeCache()
-        mutableState.value = mutableState.value.copy(loginChallenge = null)
+        inboundAdapter.clearStashes()
+        mutableState.value = mutableState.value.copy(accountId = null, loginChallenge = null)
         loginApi.refreshQr()
         refreshObservedLoginState()
     }
@@ -413,7 +416,19 @@ internal class QqPlatformPluginHandleImpl(
     internal suspend fun acceptOneBotPayload(payload: String) {
         val sink = activeInboundSink ?: return
         try {
-            inboundAdapter.accept(payload, settings.value.settings, sink)
+            inboundAdapter.accept(
+                payload = payload,
+                configuration = settings.value.settings,
+                sink = sink,
+                candidateObservationSink = sink as? QqInboundCandidateObservationSink,
+                verifiedAccountIdProvider = {
+                    if (activeInboundSink !== sink) {
+                        null
+                    } else {
+                        mutableState.value.accountId?.takeIf(::isCurrentAccount)
+                    }
+                },
+            )
         } finally {
             wakeStashReplayIfPending()
         }
@@ -455,6 +470,7 @@ internal class QqPlatformPluginHandleImpl(
         while (currentCoroutineContext().isActive && !closed.get()) {
             val process = guestProcess
             if (process == null || !process.isAlive) {
+                inboundAdapter.clearStashes()
                 operationMutex.withLock {
                     mutableState.value = PlatformRuntimeState(
                         phase = PlatformRuntimePhase.FAILED,
@@ -467,31 +483,32 @@ internal class QqPlatformPluginHandleImpl(
             if (loginApi.isReachable()) {
                 try {
                     val login = loginApi.status()
+                    val verifiedAccount = resolveOneBotAccount(login)
                     val challenge = if (login.isLoggedIn) {
                         clearQrChallengeCache()
                         null
                     } else {
                         loginChallenge(login.qrContent)
                     }
-                    val phase = when {
-                        login.isLoggedIn && login.coreReady && oneBotServer?.isConnected == true ->
-                            PlatformRuntimePhase.CONNECTED
-                        login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
-                        login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
-                        else -> PlatformRuntimePhase.STARTING
-                    }
                     operationMutex.withLock {
-                        clearStashesForAccountChange(login)
+                        val accountId = verifiedAccount?.takeIf(::isCurrentOneBotAccount)?.accountId
+                        clearStashesForAccountChange(login.isLoggedIn, accountId)
                         mutableState.value = PlatformRuntimeState(
-                            phase = phase,
+                            phase = when {
+                                accountId != null -> PlatformRuntimePhase.CONNECTED
+                                login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
+                                login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
+                                else -> PlatformRuntimePhase.STARTING
+                            },
                             progressPercent = progress,
-                            accountId = login.accountId,
+                            accountId = accountId,
                             loginChallenge = challenge,
                         )
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
+                    inboundAdapter.clearStashes()
                     operationMutex.withLock {
                         mutableState.value = mutableState.value.copy(
                             phase = if (oneBotServer?.isConnected == true) {
@@ -500,16 +517,20 @@ internal class QqPlatformPluginHandleImpl(
                                 PlatformRuntimePhase.STARTING
                             },
                             progressPercent = progress,
+                            accountId = null,
+                            loginChallenge = null,
                             failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
                         )
                     }
                 }
             } else {
                 clearQrChallengeCache()
+                inboundAdapter.clearStashes()
                 operationMutex.withLock {
                     mutableState.value = mutableState.value.copy(
                         phase = PlatformRuntimePhase.STARTING,
                         progressPercent = progress,
+                        accountId = null,
                         loginChallenge = null,
                     )
                 }
@@ -521,6 +542,7 @@ internal class QqPlatformPluginHandleImpl(
     private suspend fun refreshObservedLoginState() {
         if (!loginApi.isReachable()) throw IOException("NapCat login service is not available")
         val login = loginApi.status()
+        val verifiedAccount = resolveOneBotAccount(login)
         val challenge = if (login.isLoggedIn) {
             clearQrChallengeCache()
             null
@@ -528,16 +550,17 @@ internal class QqPlatformPluginHandleImpl(
             loginChallenge(login.qrContent)
         }
         operationMutex.withLock {
-            clearStashesForAccountChange(login)
+            val accountId = verifiedAccount?.takeIf(::isCurrentOneBotAccount)?.accountId
+            clearStashesForAccountChange(login.isLoggedIn, accountId)
             mutableState.value = PlatformRuntimeState(
                 phase = when {
-                    login.isLoggedIn && login.coreReady && oneBotServer?.isConnected == true -> PlatformRuntimePhase.CONNECTED
+                    accountId != null -> PlatformRuntimePhase.CONNECTED
                     login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
                     login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
                     else -> PlatformRuntimePhase.STARTING
                 },
                 progressPercent = readProgress(),
-                accountId = login.accountId,
+                accountId = accountId,
                 loginChallenge = challenge,
             )
         }
@@ -603,17 +626,33 @@ internal class QqPlatformPluginHandleImpl(
         if (current.phase == PlatformRuntimePhase.STOPPED || current.phase == PlatformRuntimePhase.STOPPING ||
             current.phase == PlatformRuntimePhase.FAILED
         ) return
+        inboundAdapter.clearStashes()
         mutableState.value = if (connected) {
-            current.copy(phase = PlatformRuntimePhase.CONNECTING, failure = null)
-        } else if (current.phase == PlatformRuntimePhase.CONNECTED) {
+            current.copy(phase = PlatformRuntimePhase.CONNECTING, accountId = null, failure = null)
+        } else if (current.phase == PlatformRuntimePhase.CONNECTED || current.accountId != null) {
             current.copy(
                 phase = PlatformRuntimePhase.CONNECTING,
+                accountId = null,
                 failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
             )
         } else {
-            current
+            current.copy(accountId = null)
         }
     }
+
+    private suspend fun resolveOneBotAccount(login: QqNapCatLoginStatus): VerifiedOneBotAccount? {
+        if (!login.isLoggedIn || !login.coreReady) return null
+        val server = oneBotServer?.takeIf { it.isConnected } ?: return null
+        val connectionRevision = server.connectionRevision
+        val result = server.sendAction("get_login_info", buildJsonObject { })
+        val accountId = login.resolveAccountId(result) ?: return null
+        val verified = VerifiedOneBotAccount(accountId, server, connectionRevision)
+        return verified.takeIf(::isCurrentOneBotAccount)
+    }
+
+    private fun isCurrentOneBotAccount(account: VerifiedOneBotAccount): Boolean =
+        oneBotServer === account.server && account.server.isConnected &&
+            account.server.connectionRevision == account.connectionRevision
 
     private fun parseTarget(route: MessageRoute): QqOutboundTarget? {
         if (route.channelId != QQ_PLATFORM_ID || route.accountId.isNullOrBlank()) return null
@@ -635,9 +674,9 @@ internal class QqPlatformPluginHandleImpl(
             current.accountId == accountId && guestProcess?.isAlive == true && oneBotServer?.isConnected == true
     }
 
-    private fun clearStashesForAccountChange(login: QqNapCatLoginStatus) {
+    private fun clearStashesForAccountChange(isLoggedIn: Boolean, accountId: String?) {
         val currentAccount = mutableState.value.accountId
-        if (!login.isLoggedIn || currentAccount != null && currentAccount != login.accountId) {
+        if (!isLoggedIn || currentAccount != accountId) {
             inboundAdapter.clearStashes()
         }
     }
@@ -659,6 +698,12 @@ internal class QqPlatformPluginHandleImpl(
         }
     }
 
+    private data class VerifiedOneBotAccount(
+        val accountId: String,
+        val server: QqOneBotReverseWebSocketServer,
+        val connectionRevision: Long,
+    )
+
     private companion object {
         const val LOGIN_POLL_INTERVAL_MILLIS = 2_000L
         const val LOGOUT_RESTART_DELAY_MILLIS = 1_500L
@@ -666,7 +711,6 @@ internal class QqPlatformPluginHandleImpl(
         const val LOGOUT_STATUS_ATTEMPTS = 12
         const val STASH_REPLAY_POLL_INTERVAL_MILLIS = 100L
         const val MAX_PROGRESS_FILE_BYTES = 16L
-        val QQ_ID_PATTERN = Regex("[0-9]{1,20}")
     }
 }
 

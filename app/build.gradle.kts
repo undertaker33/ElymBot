@@ -98,6 +98,7 @@ if (localReleaseSigningPropertiesFile.isFile) {
 
 dependencies {
     implementation(project(":core"))
+    testImplementation(libs.junit)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.core.splashscreen)

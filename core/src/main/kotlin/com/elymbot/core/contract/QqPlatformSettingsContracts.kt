@@ -18,10 +18,13 @@ data class QqPlatformSettingsSnapshot(
     val settings: QqPlatformSettings,
 )
 
-/** Persistent QQ inbound and history policy. New installations begin with no allowed sender. */
+/** Persistent inbound and history policy. New installations begin with no allowed sender. */
 data class QqPlatformSettings(
+    // Shared inbound-policy fields.
     val ignoreSelfMessageEnabled: Boolean = true,
+    // QQ-specific: ignore @all events.
     val ignoreAtAllEventEnabled: Boolean = true,
+    // Shared inbound-policy fields continue.
     val whitelistEnabled: Boolean = true,
     /** Preserves the D07 user entry semantics: this sender is allowed in private and group chats. */
     val allowedUserIds: Set<String> = emptySet(),
@@ -33,7 +36,9 @@ data class QqPlatformSettings(
     val adminGroupBypassWhitelistEnabled: Boolean = false,
     val adminPrivateBypassWhitelistEnabled: Boolean = false,
     val privateChatRequiresWakeWord: Boolean = true,
+    // QQ-specific: allow an @only group message to trigger a reply.
     val replyOnAtOnlyEnabled: Boolean = false,
+    // Shared inbound-policy fields continue.
     val wakeWordsAdminOnlyEnabled: Boolean = false,
     val wakeWords: List<String> = emptyList(),
     val triggerWords: List<String> = emptyList(),
@@ -74,4 +79,7 @@ sealed interface QqPlatformSettingsUpdateResult {
 enum class QqPlatformSettingsRejection {
     INVALID_SETTINGS,
     STORE_UNAVAILABLE,
+    INVALID_KEYWORD_PATTERN,
+    INVALID_COMMAND_ALIAS,
+    INVALID_RATE_LIMIT,
 }

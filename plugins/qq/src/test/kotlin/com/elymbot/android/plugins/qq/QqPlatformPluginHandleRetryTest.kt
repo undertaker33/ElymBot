@@ -11,6 +11,7 @@ import com.elymbot.core.contract.QqPlatformRateLimitSettings
 import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
 import com.elymbot.core.contract.ToolInstallationIdentity
+import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
@@ -67,7 +68,7 @@ class QqPlatformPluginHandleRetryTest {
     fun stashedEventReplaysAfterWindowWithoutAnotherInboundEventUsingCurrentSink() = runBlocking {
         val directory = Files.createTempDirectory("qq-stash-replay").toFile()
         val host = TestRuntimeHost()
-        val handle = newHandle(directory)
+        val handle = newHandle(directory, loggedInApi(directory))
         val firstSinkMessages = CopyOnWriteArrayList<String>()
         val replayedMessage = CompletableDeferred<String>()
         val firstSink = PlatformInboundSink { envelope ->
@@ -121,13 +122,28 @@ class QqPlatformPluginHandleRetryTest {
         }
     }
 
-    private fun newHandle(directory: java.io.File) = QqPlatformPluginHandleImpl(
+    private fun newHandle(directory: File, loginApi: QqNapCatLoginApi? = null) = QqPlatformPluginHandleImpl(
         context = PluginHostContext(
             installationIdentity = ToolInstallationIdentity("qq", "synthetic-instance"),
             dataDirectory = directory,
         ),
         runtimeAssetPreparationOverride = {},
         oneBotServerStartOverride = {},
+        loginApiOverride = loginApi,
+    )
+
+    private fun loggedInApi(directory: File) = QqNapCatLoginApi(
+        secretFile = File(directory, "secrets.env").apply {
+            writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n", Charsets.UTF_8)
+        },
+        connectionFactory = { url ->
+            val body = when (url.path) {
+                "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                "/api/QQLogin/CheckLoginStatus" -> """{"code":0,"data":{"isLogin":true,"coreReady":true}}"""
+                else -> "{}"
+            }
+            QqNapCatFixedResponseConnection(url, body)
+        },
     )
 
     private fun privatePayload(messageId: String, text: String) =

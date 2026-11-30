@@ -9,6 +9,10 @@ import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformRateLimitSettings
 import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.QqPlatformSettings
+import com.elymbot.core.contract.QqDirectoryEntry
+import com.elymbot.core.contract.QqInboundCandidateObservation
+import com.elymbot.core.contract.QqInboundCandidateObservationSink
+import kotlinx.coroutines.CancellationException
 
 internal sealed interface QqOneBotIngressResult {
     data object Ignored : QqOneBotIngressResult
@@ -66,6 +70,8 @@ internal class QqOneBotInboundAdapter(
         payload: String,
         configuration: QqPlatformSettings,
         sink: PlatformInboundSink,
+        candidateObservationSink: QqInboundCandidateObservationSink? = null,
+        verifiedAccountIdProvider: () -> String? = { null },
     ): QqOneBotIngressResult {
         val event = when (val parsed = parser.parse(payload)) {
             OneBotPayloadParseResult.Ignored -> return QqOneBotIngressResult.Ignored
@@ -80,6 +86,7 @@ internal class QqOneBotInboundAdapter(
             }
         }
         val decision = try {
+            observeCandidateSafely(event, candidateObservationSink, verifiedAccountIdProvider)
             policy.evaluate(event, configuration)
         } catch (failure: Throwable) {
             reservation.release()
@@ -96,6 +103,37 @@ internal class QqOneBotInboundAdapter(
                 dispatch(pending, decision.envelope, decision.event, sink).toIngressResult()
             }
             is QqInboundDecision.Trigger -> acceptTriggered(decision, event, configuration, reservation, sink)
+        }
+    }
+
+    private suspend fun observeCandidateSafely(
+        event: OneBotInboundEvent,
+        sink: QqInboundCandidateObservationSink?,
+        verifiedAccountIdProvider: () -> String?,
+    ) {
+        if (sink == null) return
+        try {
+            val accountId = verifiedAccountIdProvider() ?: return
+            if (event.accountId != accountId || event.senderId == accountId ||
+                !QQ_ID_PATTERN.matches(accountId) || !QQ_ID_PATTERN.matches(event.senderId)
+            ) return
+            val group = if (event.conversationKind == OneBotConversationKind.GROUP) {
+                val groupId = event.groupId?.takeIf(QQ_ID_PATTERN::matches) ?: return
+                QqDirectoryEntry(id = groupId, name = event.groupName)
+            } else {
+                null
+            }
+            sink.observe(
+                QqInboundCandidateObservation(
+                    accountId = accountId,
+                    sender = QqDirectoryEntry(id = event.senderId, name = event.senderName),
+                    group = group,
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Candidate discovery is best-effort and must not change the QQ admission decision.
         }
     }
 
