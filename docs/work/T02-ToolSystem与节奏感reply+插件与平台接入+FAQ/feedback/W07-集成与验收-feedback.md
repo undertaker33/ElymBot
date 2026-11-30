@@ -114,3 +114,11 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 ## 待验
 
 - 已启用插件的任务正式入口、系统自然唤醒、ARM64 QQ 与平台投递、正式双源分发及同签名 App 更新仍待按 A01–A17 验收。
+
+## 2026-12-01 · Neon 合并构建与 Meizu 验收
+
+- v3 QA 配置以同一份插件代码验证合成签名 scheduled-tasks v0.3，以及 QQ v0.3/v0.4 目标。
+- 最新合并构建中，Core 76 项、App JVM 25 项、QQ 64 项（含 2 项媒体测试）、定时任务 20 项通过；Android 基础 APK 与 AndroidTest APK 构建通过。
+- Meizu 升级前界面显示 3 项可更新。由 UI 将 QQ 更新到 v0.4 后，白名单和 revision 保持不变，更新红点清除。定时任务列表和表单均能打开；显式空的平台选择经进程重启后仍显示「No Selection」。重新选择平台后，一键启动和停止均完成。
+- 新生成的 AndroidTest 专用 APK 安装被系统以 INSTALL_FAILED_USER_RESTRICTED 拒绝。新增的定时任务双目标合成用例、签名更新失败与截断用例目前只确认编译，未执行。
+- 按用户要求，人工验收仍待进行：QQ 登录、真实私聊/群聊及候选观察，DeepSeek 中文回归，真实定时任务自然触发回调，以及正式发布验证。较早的一次独立自然触发探针登记了任务，worker 报告 SUCCEEDED，但没有 Room 会话记录或模型调用，唤醒证据不明确，不计为通过。

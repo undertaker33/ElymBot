@@ -11,6 +11,9 @@ import com.elymbot.android.data.ModelAssignmentEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PrivateAssetStore
+import com.elymbot.android.data.ReplyDeliveryStatus
+import com.elymbot.android.data.ReplyDeliveryTargetKind
+import com.elymbot.android.data.RoomHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.runtime.pluginpackage.PluginPackageExpectation
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
@@ -21,6 +24,10 @@ import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.CapabilityStatus
+import com.elymbot.core.contract.HistoryDirection
+import com.elymbot.core.contract.HistoryReadRequest
+import com.elymbot.core.contract.HistoryRole
+import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelGateway
 import com.elymbot.core.contract.ModelReference
@@ -44,6 +51,7 @@ import com.elymbot.core.contract.ScheduledTaskSnapshotResult
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ScheduledTasksPluginHandle
 import com.elymbot.core.contract.ScheduledTasksUiHandle
+import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolScope
 import java.io.File
 import java.security.KeyFactory
@@ -203,6 +211,52 @@ class ScheduledTaskHostIntegrationTest {
         val firstTurnEntered = CompletableDeferred<AgentRequest>()
         val scheduledTurnEntered = CompletableDeferred<AgentRequest>()
         val agentRequests = CopyOnWriteArrayList<AgentRequest>()
+        val scheduledSnapshotContexts = CopyOnWriteArrayList<ReplySubmissionContext>()
+        // These targets represent an already-authorized synthetic snapshot; no transport plugin is invoked here.
+        val replyTargetSnapshotProvider = ReplyTargetSnapshotProvider { replyContext ->
+            val scheduledRun = database.scheduledTaskRunInboxDao().getForTurn(
+                replyContext.sessionId,
+                replyContext.turnSequence,
+            )
+            if (scheduledRun == null) {
+                ReplyTargetSnapshot(
+                    targets = listOf(
+                        ReplyDeliveryTarget(APP_TRANSCRIPT_TARGET_KEY, ReplyDeliveryTargetKind.APP_TRANSCRIPT),
+                    ),
+                    historyVisibilityTargetKey = APP_TRANSCRIPT_TARGET_KEY,
+                )
+            } else {
+                scheduledSnapshotContexts += replyContext
+                ReplyTargetSnapshot(
+                    targets = listOf(
+                        ReplyDeliveryTarget(APP_TRANSCRIPT_TARGET_KEY, ReplyDeliveryTargetKind.APP_TRANSCRIPT),
+                        ReplyDeliveryTarget(
+                            targetKey = "synthetic:destination-a",
+                            kind = ReplyDeliveryTargetKind.PLATFORM,
+                            route = MessageRoute(
+                                channelId = "synthetic-a",
+                                conversationId = "private:recipient-a",
+                                accountId = "account-a",
+                                actorId = "recipient-a",
+                            ),
+                            installationIdentity = ToolInstallationIdentity("synthetic-a", "instance-a"),
+                        ),
+                        ReplyDeliveryTarget(
+                            targetKey = "synthetic:destination-b",
+                            kind = ReplyDeliveryTargetKind.PLATFORM,
+                            route = MessageRoute(
+                                channelId = "synthetic-b",
+                                conversationId = "private:recipient-b",
+                                accountId = "account-b",
+                                actorId = "recipient-b",
+                            ),
+                            installationIdentity = ToolInstallationIdentity("synthetic-b", "instance-b"),
+                        ),
+                    ),
+                    historyVisibilityTargetKey = APP_TRANSCRIPT_TARGET_KEY,
+                )
+            }
+        }
         var service: ElymBotSessionService? = null
 
         try {
@@ -299,6 +353,7 @@ class ScheduledTaskHostIntegrationTest {
                 agentRuntime = runtime,
                 commandParser = DefaultSlashCommandParser(),
                 scope = serviceScope,
+                replyTargetSnapshotProvider = replyTargetSnapshotProvider,
                 scheduledTaskHost = host,
                 toolRegistrations = runtimeManager::activeRegistrations,
                 toolAccessPolicy = AppToolAccessPolicy(runtimeManager),
@@ -368,6 +423,66 @@ class ScheduledTaskHostIntegrationTest {
             val scheduledMessages = database.messageDao().forTurn(main.id, 2L)
             assertEquals(1, scheduledMessages.count { it.message.role == "USER" && it.message.text == created.task.prompt })
             assertEquals(1, scheduledMessages.count { it.message.role == "ASSISTANT" && it.message.text == "finished-2" })
+            assertEquals(1, scheduledSnapshotContexts.count { it.turnSequence == 2L })
+            val scheduledAssistantMessage = scheduledMessages.single {
+                it.message.role == "ASSISTANT" && it.message.text == "finished-2"
+            }.message
+            withTimeout(10_000) {
+                while (database.replyDeliveryDao().forMessage(scheduledAssistantMessage.id).none {
+                    it.targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name &&
+                        it.status == ReplyDeliveryStatus.DELIVERED.name
+                }) delay(20)
+            }
+            val scheduledDeliveries = database.replyDeliveryDao().forMessage(scheduledAssistantMessage.id)
+            assertEquals(
+                setOf("synthetic:destination-a", "synthetic:destination-b"),
+                scheduledDeliveries.filter { it.targetKind == ReplyDeliveryTargetKind.PLATFORM.name }
+                    .map { it.targetKey }.toSet(),
+            )
+            assertTrue(
+                scheduledDeliveries.filter { it.targetKind == ReplyDeliveryTargetKind.PLATFORM.name }
+                    .all { it.status == ReplyDeliveryStatus.PENDING.name },
+            )
+            assertEquals(
+                1,
+                scheduledDeliveries.count {
+                    it.targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name &&
+                        it.status == ReplyDeliveryStatus.DELIVERED.name
+                },
+            )
+            // Exercise the existing outbox's target-local failure transition without invoking a transport.
+            val failedTarget = scheduledDeliveries.single { it.targetKey == "synthetic:destination-a" }
+            assertEquals(1, database.replyDeliveryDao().markSending(failedTarget.id, System.currentTimeMillis()))
+            assertEquals(
+                1,
+                database.replyDeliveryDao().resolveAttempt(
+                    id = failedTarget.id,
+                    status = ReplyDeliveryStatus.FAILED.name,
+                    remoteMessageId = null,
+                    failureCode = "SYNTHETIC_FAILURE",
+                    now = System.currentTimeMillis(),
+                ),
+            )
+            val afterTargetFailure = database.replyDeliveryDao().forMessage(scheduledAssistantMessage.id)
+                .associateBy { it.targetKey }
+            assertEquals(ReplyDeliveryStatus.FAILED.name, afterTargetFailure["synthetic:destination-a"]?.status)
+            assertEquals(ReplyDeliveryStatus.PENDING.name, afterTargetFailure["synthetic:destination-b"]?.status)
+            assertEquals(ReplyDeliveryStatus.DELIVERED.name, afterTargetFailure[APP_TRANSCRIPT_TARGET_KEY]?.status)
+            val appHistory = RoomHistoryStore(database).read(
+                HistoryReadRequest(
+                    sessionId = main.id,
+                    upperBoundExclusive = Long.MAX_VALUE,
+                    direction = HistoryDirection.OLDEST_TO_NEWEST,
+                    pageSize = 20,
+                    tokenBudget = 2_000,
+                ),
+            )
+            assertEquals(
+                1,
+                appHistory.records.count {
+                    it.turnSequence == 2L && it.role == HistoryRole.ASSISTANT
+                },
+            )
             val completedRuns = (service.scheduledTasksSnapshot(main.id, created.task.id) as ScheduledTaskSnapshotResult.Visible)
                 .snapshot.runs
             assertEquals(ScheduledTaskRunStatus.SUCCEEDED, completedRuns.single { it.runId == firstQueued.run.runId }.status)

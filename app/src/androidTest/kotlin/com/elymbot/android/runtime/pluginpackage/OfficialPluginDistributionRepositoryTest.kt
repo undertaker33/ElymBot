@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.elymbot.android.ui.PluginManagementActionResult
+import com.elymbot.android.ui.PluginManagementFailure
 import com.elymbot.android.ui.PluginReleaseReference
 import com.elymbot.android.ui.PluginRuntimeAvailability
 import java.io.BufferedInputStream
@@ -28,6 +29,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -102,6 +106,110 @@ class OfficialPluginDistributionRepositoryTest {
                 assertEquals(1, server.requestCount("/tasks"))
                 assertEquals(PluginManagementActionResult.Completed, service.uninstallPlugin(reference.pluginId, deleteData = true))
                 assertTrue(service.pluginManagement.value.installed.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun officialDistributionUpgradesSignedDexAndRejectedCandidatesKeepPreviousActiveVersion() = runBlocking<Unit> {
+        System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+        System.setProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY, "0")
+        val dexBytes = readTestDex()
+        val rootKey = newKeyPair()
+        val publisherKey = newKeyPair()
+        val versions = listOf("1.0.0", "1.1.0", "1.2.0", "1.3.0")
+        val packages = versions.map { version -> signedDexPackage(publisherKey, version, dexBytes) }
+
+        LocalHttpServer().use { server ->
+            val releases = packages.mapIndexed { index, packageBytes ->
+                val version = versions[index]
+                release(
+                    version = version,
+                    publisherKey = publisherKey,
+                    packageBytes = packageBytes,
+                    githubUrl = "http://localhost:${server.port}/plugin/$version",
+                )
+            }
+            val directory = signedDirectory(rootKey, releases)
+            server.respond("/latest", 200, releaseApi(server.port, directory))
+            server.respond("/directory", 200, directory.bytes)
+            server.respond("/signature", 200, directory.signature)
+            packages.forEachIndexed { index, packageBytes ->
+                val path = "/plugin/${versions[index]}"
+                val response = if (index == 3) packageBytes.copyOf(packageBytes.size - 1) else packageBytes
+                server.respond(path, 200, response)
+            }
+
+            isolatedContext().use { context ->
+                val configuration = configuration(rootKey, server.port)
+                val manager = PluginRuntimeManager(context)
+                val service = AppHostManagementUiService(
+                    context,
+                    manager,
+                    OfficialPluginDistributionConfigurationLoad.Ready(configuration),
+                    OfficialPluginDistributionRepository(context, configuration),
+                    OfficialAppUpdateService(context),
+                    CoroutineScope(Job().apply { cancel() } + Dispatchers.IO),
+                )
+
+                try {
+                    service.restorePlugins()
+                    service.refreshPluginDirectory()
+                    assertEquals(4, service.pluginManagement.value.releases.size)
+
+                    val firstReference = PluginReleaseReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")
+                    val secondReference = PluginReleaseReference(PLUGIN_ID, PUBLISHER_ID, "1.1.0")
+                    val failedInitializationReference = PluginReleaseReference(PLUGIN_ID, PUBLISHER_ID, "1.2.0")
+                    val truncatedReference = PluginReleaseReference(PLUGIN_ID, PUBLISHER_ID, "1.3.0")
+
+                    assertEquals(PluginManagementActionResult.Completed, service.installPlugin(firstReference))
+                    val firstInstall = manager.statusSnapshot().single()
+                    assertEquals("1.0.0", firstInstall.version)
+                    assertEquals(PluginInstanceAvailability.ACTIVE, firstInstall.availability)
+                    assertEquals("1", System.getProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY))
+
+                    assertEquals(PluginManagementActionResult.Completed, service.installPlugin(secondReference))
+                    val upgraded = manager.statusSnapshot().single()
+                    assertEquals("1.1.0", upgraded.version)
+                    assertEquals(PluginInstanceAvailability.ACTIVE, upgraded.availability)
+                    assertFalse(manager.isActive(firstInstall.installationIdentity))
+                    assertTrue(manager.isActive(upgraded.installationIdentity))
+                    assertEquals("synthetic.runtime-tool", manager.activeRegistrations().single().source.definition.id)
+                    assertEquals("2", System.getProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY))
+
+                    System.setProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY, "true")
+                    assertEquals(
+                        PluginManagementActionResult.Rejected(PluginManagementFailure.InstallFailed),
+                        service.installPlugin(failedInitializationReference),
+                    )
+                    val afterInitializationFailure = manager.statusSnapshot().single()
+                    assertEquals("1.1.0", afterInitializationFailure.version)
+                    assertEquals(upgraded.installationIdentity, afterInitializationFailure.installationIdentity)
+                    assertEquals(PluginInstanceAvailability.ACTIVE, afterInitializationFailure.availability)
+                    assertTrue(manager.isActive(upgraded.installationIdentity))
+                    assertEquals("3", System.getProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY))
+
+                    System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+                    assertEquals(
+                        PluginManagementActionResult.Rejected(PluginManagementFailure.InstallFailed),
+                        service.installPlugin(truncatedReference),
+                    )
+                    val afterTruncatedDownload = manager.statusSnapshot().single()
+                    assertEquals("1.1.0", afterTruncatedDownload.version)
+                    assertEquals(upgraded.installationIdentity, afterTruncatedDownload.installationIdentity)
+                    assertEquals(PluginInstanceAvailability.ACTIVE, afterTruncatedDownload.availability)
+                    assertTrue(manager.isActive(upgraded.installationIdentity))
+                    assertEquals("3", System.getProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY))
+                    assertEquals(1, server.requestCount("/plugin/1.3.0"))
+                } finally {
+                    System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+                    runCatching {
+                        runBlocking {
+                            if (manager.isRestorationComplete) manager.uninstall(PLUGIN_ID, deleteData = true)
+                        }
+                    }
+                    System.clearProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY)
+                }
             }
         }
     }
@@ -270,6 +378,9 @@ class OfficialPluginDistributionRepositoryTest {
 
     private fun isolatedContext(): TestStorageContext = TestStorageContext(targetContext())
 
+    private fun readTestDex(): ByteArray =
+        InstrumentationRegistry.getInstrumentation().context.assets.open(PLUGIN_FIXTURE_DEX_ASSET).use { it.readBytes() }
+
     private fun configuration(rootKey: KeyPair, port: Int): PluginDistributionConfiguration =
         PluginDistributionConfiguration(
             trustedDirectoryKey = rootKey.public,
@@ -278,6 +389,63 @@ class OfficialPluginDistributionRepositoryTest {
             githubLatestReleaseApiUrl = "http://localhost:$port/latest",
             allowInsecureLocalhostForTests = true,
         )
+
+    private fun signedDexPackage(publisherKey: KeyPair, version: String, dexBytes: ByteArray): ByteArray {
+        val pluginJar = createPluginJar(dexBytes)
+        val manifest = JSONObject()
+            .put("formatVersion", 1)
+            .put("publisherId", PUBLISHER_ID)
+            .put("pluginId", PLUGIN_ID)
+            .put("version", version)
+            .put("hostApi", HOST_API)
+            .put("abis", JSONArray().put("x86_64"))
+            .put("entryClass", SYNTHETIC_ENTRY_CLASS)
+            .put(
+                "files",
+                JSONArray().put(
+                    JSONObject()
+                        .put("path", PLUGIN_JAR_PATH)
+                        .put("size", pluginJar.size)
+                        .put("sha256", sha256(pluginJar)),
+                ),
+            )
+            .toString()
+            .toByteArray(UTF_8)
+        val signature = Signature.getInstance("SHA256withRSA").run {
+            initSign(publisherKey.private)
+            update(manifest)
+            sign()
+        }
+        return ByteArrayOutputStream().also { bytes ->
+            ZipOutputStream(bytes).use { archive ->
+                archive.writeEntry("manifest.json", manifest)
+                archive.writeEntry("signature.bin", signature)
+                archive.writeEntry("payload/$PLUGIN_JAR_PATH", pluginJar)
+            }
+        }.toByteArray()
+    }
+
+    private fun createPluginJar(dexBytes: ByteArray): ByteArray = ByteArrayOutputStream().also { bytes ->
+        ZipOutputStream(bytes).use { archive ->
+            val crc = CRC32().apply { update(dexBytes) }
+            archive.putNextEntry(
+                ZipEntry("classes.dex").apply {
+                    method = ZipEntry.STORED
+                    size = dexBytes.size.toLong()
+                    compressedSize = dexBytes.size.toLong()
+                    this.crc = crc.value
+                },
+            )
+            archive.write(dexBytes)
+            archive.closeEntry()
+        }
+    }.toByteArray()
+
+    private fun ZipOutputStream.writeEntry(name: String, bytes: ByteArray) {
+        putNextEntry(ZipEntry(name))
+        write(bytes)
+        closeEntry()
+    }
 
     private fun newKeyPair(): KeyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
 
@@ -367,6 +535,11 @@ class OfficialPluginDistributionRepositoryTest {
         const val PLUGIN_ID = "synthetic-plugin"
         const val PUBLISHER_ID = "synthetic-publisher"
         const val HOST_API = "elymbot-plugin-api-v1"
+        const val PLUGIN_JAR_PATH = "plugin.jar"
+        const val PLUGIN_FIXTURE_DEX_ASSET = "plugin-fixtures/signed-dex-plugin.dex"
+        const val SYNTHETIC_ENTRY_CLASS = "com.elymbot.testfixture.SignedDexPluginEntrypoint"
+        const val SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY = "elymbot.test.dex.prepare-attempts"
+        const val SYNTHETIC_PREPARE_FAIL_PROPERTY = "elymbot.test.dex.fail-prepare"
     }
 
     private class LocalHttpServer : Closeable {
