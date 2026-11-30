@@ -84,6 +84,33 @@
 - 正式插件页面显示 `WAITING_FOR_LOGIN` 且二维码可见。用户确认扫码后，界面显示「已连接」、二维码移除，OneBot loopback WebSocket 已建立。账号栏仍显示「未登录QQ」，账号身份字段待排查；该状态不足以确认身份信息已正确呈现。未验证消息发送或接收。
 - 本轮是真机登录界面与 loopback 连接的续验，不关闭 QQ Checklist：真实 QQ 身份状态、OneBot 消息往返、后台/锁屏及断线重连仍待验证。
 
+## 2026-11-30 · 底座稳定基线与隔离 App 联编
+
+- 稳定底座代码提交为 `9598ba3fc5e64cafd6fd60616e4dadae6924c184`。本提交包含五项 App 底座与 QQ 被动候选/设置规则实现，40 个源码和测试文件；不包含旧 Compose 页面草稿、双语页面资源、`QqPlatformUiTest`、本地 AGENTS 或个人配置。
+- Core/QQ 复用前序对未变更 Core/QQ 源码的定向验证：`:core:test :plugins:qq:testDebugUnitTest :plugins:qq:assembleDebug --offline --console=plain`，Core 81 项与 QQ 62 项测试通过，QQ Debug AAR 组装通过。该组未在本次隔离 App 树重复运行。
+- 隔离于稳定提交的干净 worktree，在 Android SDK 环境下执行 App 验证：
+
+```powershell
+$env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
+.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain
+```
+
+  结果为 `BUILD SUCCESSFUL`，78 个 Gradle task 执行完成。JUnit XML 实数为 8 suites、22 tests，failures 0、errors 0、skipped 0。Debug APK 与 AndroidTest APK 均成功组装；未运行 instrumentation。
+- 此证据属于 JVM 单元测试与 Android APK 编译/组装。未连接设备或运行 ADB/connected 任务，未在真实 Room 8 数据库上执行 8→9 迁移，也未做 QQ 插件到 App 的真机收包集成验证。
+- 候选观察采用可选 Core 能力 `QqInboundCandidateObservationSink`，由现有 `PlatformInboundSink` 在插件 `start` 时传入；旧插件无需改变既有 `start` 签名，不实现可选能力时只是不记录候选。QQ 插件通过 OneBot `get_login_info` 和当前连接代际确认账号，观察通过解析且账号匹配的非自身入站事件；只传账号、发送者/群的 ID 与可选名称，不传消息正文、不调用模型、不改既有白名单裁决。数据库按插件、渠道、账号、安装实例、候选类型及群作用域隔离。
+- `listQqFriends`、`listQqGroups` 和 `listQqGroupMembers` 从 Room 读取观察结果。有效连接下尚无观察记录时返回 `Available(emptyList())`；未连接或无法确认当前身份时返回 `NOT_CONNECTED`。`QqDirectoryEntry.name` 可空，缺名时页面以 ID 展示。Room 8→9 的 `MIGRATION_8_9` 仅新增 `platform_launch_selection` 与 `qq_observed_candidates` 表，不删除或改写既有数据。未保存平台选择时默认选择当前可用平台，保存的显式空集保持空集；QQ 候选表初始为空，观察候选不会自动加入白名单。
+- `QqPlatformSettings` 数据类字段与既有 JSON 字段名、修订号保持不变；Core 契约注释标明 `ignoreAtAllEventEnabled`、`replyOnAtOnlyEnabled` 为 QQ 专属项，其余字段仍为通用设置。规则拒绝分别返回 `INVALID_KEYWORD_PATTERN`、`INVALID_COMMAND_ALIAS`、`INVALID_RATE_LIMIT` 等可区分原因。关键词 regex 必须可编译；命令别名不能覆盖 `op`、`deop`、`wl`、`dwl`，旧格式的合法斜杠别名继续兼容；限频窗口和消息上限必须为正，`STASH` 暂存数量/时长必须为正，`DROP` 的旧 `maxStashedMessages=0` 占位仍有效。
+
+### 稳定底座变更文件
+
+- Core 契约：`core/src/main/kotlin/com/elymbot/core/contract/QqPlatformDirectoryContracts.kt`、`core/src/main/kotlin/com/elymbot/core/contract/QqPlatformSettingsContracts.kt`。
+- App 数据、存储与启动：`app/build.gradle.kts`、`app/src/main/kotlin/com/elymbot/android/MainActivity.kt`、`app/src/main/kotlin/com/elymbot/android/data/AppearancePreferences.kt`、`app/src/main/kotlin/com/elymbot/android/data/ElymBotDatabase.kt`、`app/src/main/kotlin/com/elymbot/android/data/PlatformStorage.kt`、`app/src/main/kotlin/com/elymbot/android/data/SessionStorage.kt`。
+- App 插件更新：`app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/AppHostManagementUiService.kt`、`app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/AppUpdateInstallCompletion.kt`、`app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginUpdateAvailability.kt`、`app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginVersionComparison.kt`。
+- App 会话、平台与接口：`app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt`、`app/src/main/kotlin/com/elymbot/android/session/ExternalConversationTimeline.kt`、`app/src/main/kotlin/com/elymbot/android/session/PlatformBatchActions.kt`、`app/src/main/kotlin/com/elymbot/android/session/PlatformLaunchSelection.kt`、`app/src/main/kotlin/com/elymbot/android/session/QqObservedCandidateScope.kt`、`app/src/main/kotlin/com/elymbot/android/ui/ElymBotApp.kt`、`app/src/main/kotlin/com/elymbot/android/ui/ElymBotUiService.kt`。
+- App JVM 测试：`app/src/test/kotlin/com/elymbot/android/data/AppearancePreferencesTest.kt`、`app/src/test/kotlin/com/elymbot/android/runtime/pluginpackage/AppUpdateInstallCompletionTest.kt`、`app/src/test/kotlin/com/elymbot/android/runtime/pluginpackage/PluginUpdateAvailabilityTest.kt`、`app/src/test/kotlin/com/elymbot/android/runtime/pluginpackage/PluginVersionComparisonTest.kt`、`app/src/test/kotlin/com/elymbot/android/session/ExternalConversationTimelineTest.kt`、`app/src/test/kotlin/com/elymbot/android/session/PlatformBatchActionsTest.kt`、`app/src/test/kotlin/com/elymbot/android/session/PlatformLaunchSelectionTest.kt`、`app/src/test/kotlin/com/elymbot/android/session/QqObservedCandidateScopeTest.kt`。
+- QQ 插件：`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/OneBotMessageParser.kt`、`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqIdentifier.kt`、`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqInboundPolicy.kt`、`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqOneBotInboundAdapter.kt`、`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqOneBotLoginIdentity.kt`、`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqOneBotReverseWebSocketServer.kt`、`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqPlatformSettingsStore.kt`、`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqPluginEntrypoint.kt`。
+- QQ JVM 测试：`plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqInboundCandidateObservationTest.kt`、`plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqNapCatLoginApiTest.kt`、`plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqOneBotLoginIdentityTest.kt`、`plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqPlatformPluginHandleRetryTest.kt`、`plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqPlatformSettingsStoreTest.kt`。
+
 ## 待验
 
 - 已启用插件的任务正式入口、系统自然唤醒、ARM64 QQ 与平台投递、正式双源分发及同签名 App 更新仍待按 A01–A17 验收。
