@@ -10,19 +10,13 @@ import com.elymbot.core.contract.ModelProbeFailure
 import com.elymbot.core.contract.ModelProbeFailureKind
 import com.elymbot.core.contract.ModelProbeTarget
 import com.elymbot.core.contract.ModelReference
+import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRequestException
 import com.elymbot.core.contract.ModelRole
-import com.elymbot.core.contract.ModelStreamEvent
 import com.elymbot.core.contract.ModelToolDefinition
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.channels.trySendBlocking
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
@@ -66,11 +60,11 @@ class OpenAiCompatibleModelGateway(
     client: OkHttpClient = OkHttpClient(),
     private val probeTimeoutMillis: Long = DEFAULT_PROBE_TIMEOUT_MILLIS,
 ) : ModelGateway {
-    private val streamClient = client.newBuilder()
+    private val completionClient = client.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .callTimeout(0, TimeUnit.MILLISECONDS)
         .build()
-    private val probeClient = streamClient.newBuilder()
+    private val probeClient = completionClient.newBuilder()
         .callTimeout(probeTimeoutMillis, TimeUnit.MILLISECONDS)
         .build()
 
@@ -105,7 +99,6 @@ class OpenAiCompatibleModelGateway(
                 model = model,
                 availability = CapabilityStatus.UNKNOWN,
                 vision = CapabilityStatus.UNKNOWN,
-                nativeStreaming = CapabilityStatus.UNKNOWN,
                 structuredToolCalls = CapabilityStatus.UNKNOWN,
                 failuresByTarget = failures,
             )
@@ -124,7 +117,6 @@ class OpenAiCompatibleModelGateway(
                 model = model,
                 availability = availability,
                 vision = CapabilityStatus.UNKNOWN,
-                nativeStreaming = CapabilityStatus.UNKNOWN,
                 structuredToolCalls = CapabilityStatus.UNKNOWN,
                 failuresByTarget = failures,
             )
@@ -133,9 +125,6 @@ class OpenAiCompatibleModelGateway(
         val vision = runProbe(failures, ModelProbeTarget.VISION) {
             probeVision(connection, model)
         }
-        val nativeStreaming = runProbe(failures, ModelProbeTarget.NATIVE_STREAMING) {
-            probeStreaming(model)
-        }
         val structuredTools = runProbe(failures, ModelProbeTarget.STRUCTURED_TOOL_CALLS) {
             probeToolCalls(connection, model)
         }
@@ -143,7 +132,6 @@ class OpenAiCompatibleModelGateway(
             model = model,
             availability = availability,
             vision = vision,
-            nativeStreaming = nativeStreaming,
             structuredToolCalls = structuredTools,
             failuresByTarget = failures,
         )
@@ -173,63 +161,20 @@ class OpenAiCompatibleModelGateway(
             model = model,
             availability = CapabilityStatus.UNKNOWN,
             vision = vision,
-            nativeStreaming = CapabilityStatus.UNKNOWN,
             structuredToolCalls = CapabilityStatus.UNKNOWN,
             failuresByTarget = failures,
         )
     }
 
-    override fun stream(request: ModelRequest): Flow<ModelStreamEvent> = callbackFlow {
-        val connection = try {
-            validateModelReference(request.model)
-            resolveConnection(request.model.serviceId)
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (failure: ModelRequestException) {
-            close(failure)
-            return@callbackFlow
+    override suspend fun complete(request: ModelRequest): ModelResponse {
+        validateModelReference(request.model)
+        val connection = resolveConnection(request.model.serviceId)
+        val body = OpenAiCompatibleRequestEncoder.buildRequest(request)
+        val httpRequest = postRequest(connection, body)
+        return execute(completionClient, httpRequest) { response ->
+            if (!response.isSuccessful) throw OpenAiCompatibleResponseDecoder.responseFailure(response, connection)
+            OpenAiCompatibleResponseDecoder.parseCompletion(response.body.string(), connection)
         }
-        val body = try {
-            OpenAiCompatibleRequestEncoder.buildRequest(request, request.useNativeStreaming)
-        } catch (failure: ModelRequestException) {
-            close(failure)
-            return@callbackFlow
-        }
-        val httpRequest = postRequest(connection, body, request.useNativeStreaming)
-        val call = streamClient.newCall(httpRequest)
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, failure: IOException) {
-                close(failure.toModelFailure(duringStream = false))
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                try {
-                    response.use {
-                        if (!it.isSuccessful) throw OpenAiCompatibleResponseDecoder.responseFailure(it, connection)
-                        if (request.useNativeStreaming) {
-                            OpenAiCompatibleSseDecoder.streamResponse(it, connection) { event -> sendEvent(event) }
-                        } else {
-                            val completion = OpenAiCompatibleResponseDecoder.parseCompletion(it.body.string(), connection)
-                            if (completion.text.isNotEmpty()) sendEvent(ModelStreamEvent.TextDelta(completion.text))
-                            sendEvent(ModelStreamEvent.Completed(completion.finishReason, completion.toolCalls))
-                        }
-                    }
-                    close()
-                } catch (cancellation: CancellationException) {
-                    close(cancellation)
-                } catch (failure: Exception) {
-                    close(failure.toModelFailure(duringStream = request.useNativeStreaming))
-                }
-            }
-
-            private fun sendEvent(event: ModelStreamEvent) {
-                if (trySendBlocking(event).isFailure) {
-                    throw CancellationException("The model stream collector has closed.")
-                }
-            }
-        })
-
-        awaitClose { call.cancel() }
     }
 
     private suspend fun probeVision(
@@ -253,28 +198,6 @@ class OpenAiCompatibleModelGateway(
             .map { it.value }
             .toList()
         return if (colors == VISION_EXPECTED_COLORS) CapabilityStatus.SUPPORTED else CapabilityStatus.UNKNOWN
-    }
-
-    private suspend fun probeStreaming(model: ModelReference): CapabilityStatus {
-        val result = withTimeoutOrNull(probeTimeoutMillis) {
-            val responseText = StringBuilder()
-            var completed: ModelFinishReason? = null
-            stream(
-                ModelRequest(
-                    model = model,
-                    messages = listOf(userText("Reply with OK.")),
-                    useNativeStreaming = true,
-                ),
-            ).collect { event ->
-                when (event) {
-                    is ModelStreamEvent.TextDelta -> responseText.append(event.text)
-                    is ModelStreamEvent.Completed -> completed = event.finishReason
-                }
-            }
-            responseText.isNotBlank() && completed != null
-        }
-        if (result == null) throw ModelRequestException.TimedOut("The native streaming probe timed out.")
-        return if (result) CapabilityStatus.SUPPORTED else CapabilityStatus.UNKNOWN
     }
 
     private suspend fun probeToolCalls(
@@ -305,18 +228,14 @@ class OpenAiCompatibleModelGateway(
         model: ModelReference,
         messages: List<ModelMessage>,
         tools: List<ModelToolDefinition> = emptyList(),
-    ): ParsedCompletion {
+    ): ModelResponse {
         val request = ModelRequest(
             model = model,
             messages = messages,
             tools = tools,
-            useNativeStreaming = false,
         )
-        val requestBody = OpenAiCompatibleRequestEncoder.buildRequest(
-            request = request,
-            streaming = false,
-        )
-        val httpRequest = postRequest(connection, requestBody, streaming = false)
+        val requestBody = OpenAiCompatibleRequestEncoder.buildRequest(request)
+        val httpRequest = postRequest(connection, requestBody)
         return execute(probeClient, httpRequest) { response ->
             if (!response.isSuccessful) throw OpenAiCompatibleResponseDecoder.responseFailure(response, connection)
             OpenAiCompatibleResponseDecoder.parseCompletion(response.body.string(), connection)
@@ -351,14 +270,14 @@ class OpenAiCompatibleModelGateway(
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, failure: IOException) {
-                if (continuation.isActive) continuation.resumeWithException(failure.toModelFailure(duringStream = false))
+                if (continuation.isActive) continuation.resumeWithException(failure.toModelFailure())
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val result = try {
                     response.use(parseResponse)
                 } catch (failure: Exception) {
-                    if (continuation.isActive) continuation.resumeWithException(failure.toModelFailure(duringStream = false))
+                    if (continuation.isActive) continuation.resumeWithException(failure.toModelFailure())
                     return
                 }
                 if (continuation.isActive) continuation.resume(result)
@@ -380,11 +299,11 @@ class OpenAiCompatibleModelGateway(
         }
     }
 
-    private fun postRequest(connection: ModelServiceConnection, body: String, streaming: Boolean): Request {
+    private fun postRequest(connection: ModelServiceConnection, body: String): Request {
         val builder = Request.Builder()
             .url(endpoint(connection, "/chat/completions"))
             .header("Content-Type", "application/json")
-            .header("Accept", if (streaming) "text/event-stream, application/json" else "application/json")
+            .header("Accept", "application/json")
             .post(body.toRequestBody(OpenAiCompatibleRequestEncoder.JSON_MEDIA_TYPE))
         connection.applyAuthentication(builder)
         return builder.build()
@@ -450,7 +369,6 @@ class OpenAiCompatibleModelGateway(
         return when (target) {
             ModelProbeTarget.AVAILABILITY -> details.contains("model")
             ModelProbeTarget.VISION -> listOf("image", "vision", "visual").any(details::contains)
-            ModelProbeTarget.NATIVE_STREAMING -> listOf("stream", "sse").any(details::contains)
             ModelProbeTarget.STRUCTURED_TOOL_CALLS -> listOf("tool", "function").any(details::contains)
         }
     }
@@ -481,12 +399,12 @@ class OpenAiCompatibleModelGateway(
                     ModelProbeFailureKind.API_REJECTED
                 }
             }
-            is ModelRequestException.Protocol, is ModelRequestException.StreamInterrupted -> ModelProbeFailureKind.PROTOCOL
+            is ModelRequestException.Protocol -> ModelProbeFailureKind.PROTOCOL
             is ModelRequestException.ContextLimit -> ModelProbeFailureKind.API_REJECTED
             is ModelRequestException.TimedOut -> ModelProbeFailureKind.TIMED_OUT
         }
         val retryable = when (this) {
-            is ModelRequestException.Network, is ModelRequestException.StreamInterrupted, is ModelRequestException.TimedOut -> true
+            is ModelRequestException.Network, is ModelRequestException.TimedOut -> true
             is ModelRequestException.HttpStatus -> status == 408 || status == 429 || (status != null && status >= 500)
             is ModelRequestException.ApiRejected -> status == 408 || status == 429 || (status != null && status >= 500) ||
                 listOf("rate_limit", "overloaded", "temporarily_unavailable")
@@ -518,21 +436,15 @@ class OpenAiCompatibleModelGateway(
     }
 }
 
-private fun Exception.toModelFailure(duringStream: Boolean): ModelRequestException = when (this) {
+private fun Exception.toModelFailure(): ModelRequestException = when (this) {
     is ModelRequestException -> this
     is CancellationException -> throw this
     is SocketTimeoutException -> ModelRequestException.TimedOut("The model request timed out.", this)
     is InterruptedIOException -> if (message.equals("timeout", ignoreCase = true)) {
         ModelRequestException.TimedOut("The model request timed out.", this)
-    } else if (duringStream) {
-        ModelRequestException.StreamInterrupted("The model stream was interrupted.", this)
     } else {
         ModelRequestException.Network("The model service could not be reached.", this)
     }
-    is IOException -> if (duringStream) {
-        ModelRequestException.StreamInterrupted("The model stream was interrupted.", this)
-    } else {
-        ModelRequestException.Network("The model service could not be reached.", this)
-    }
+    is IOException -> ModelRequestException.Network("The model service could not be reached.", this)
     else -> ModelRequestException.Protocol("The model request could not be completed.", this)
 }

@@ -466,7 +466,7 @@ data class ModelServiceDraft(
 
 enum class ProbeStatus { Waiting, Supported, Unsupported, Unknown }
 
-enum class ProbeTarget { Availability, StructuredToolCalls, Vision, Streaming }
+enum class ProbeTarget { Availability, StructuredToolCalls, Vision }
 
 data class ProbeFailure(val issue: UiIssue, val httpStatusCode: Int? = null)
 
@@ -474,7 +474,6 @@ data class ModelProbe(
     val availability: ProbeStatus = ProbeStatus.Waiting,
     val structuredToolCalls: ProbeStatus = ProbeStatus.Waiting,
     val vision: ProbeStatus = ProbeStatus.Waiting,
-    val streaming: ProbeStatus = ProbeStatus.Waiting,
     val issue: UiIssue? = null,
     val failuresByTarget: Map<ProbeTarget, ProbeFailure> = emptyMap(),
 )

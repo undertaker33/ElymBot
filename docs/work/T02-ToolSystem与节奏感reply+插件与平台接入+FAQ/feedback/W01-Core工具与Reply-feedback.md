@@ -52,3 +52,21 @@
 - 宿主原先直接使用模型建议的毫秒数。现在简单回答请模型使用一条，分条按语义组织。首条通常立即交付，后续按汉字或词数计算 180–3,200 ms 的基础间隔，叠加按语境建议的停顿，单段上限 30 秒。同一轮的多次 Reply 共用持久化时间线，已花在工具上的时间可以抵扣间隔。
 - `:core:test :app:assembleDebug :app:assembleDebugAndroidTest --offline` 通过，Core 81 项测试无失败或跳过。MuMu Android 15 / x86_64 执行 `ReplyHostIntegrationTest` 4 项、`RoomReplySubmitterTest` 9 项、`ConfiguredModelAcceptanceTest` 2 项，共 15 项通过。覆盖长短变化、语境建议、多目标计划、跨调用和幂等，以及真实模型的分条和中英文回复。真实模型分条测试用指定内容和建议值复验 App 交付。
 - App 调试制品 SHA-256 `DDE1D490DFE4D4640CA554726F9AD9F4A0DD6E0162B4BB0D3908586D69BE2C86`；AndroidTest 制品 SHA-256 `1C144AF68A175AD8885933FDFB334637EE6FD1ABEC3DE158439BC6FB273311F0`。
+
+## 2026-12-01 · 独立审查收敛与 Core Reply 修复
+
+- 独立审查发现普通工具拒绝或失败会产生额外助手反馈泡；Reply 协议失败也会发出 Core 固定中文文案。现已移除这两类事件。普通工具的受控结果只回填模型工具消息；最终失败由现有 `AgentEvent.Finished` 状态和失败类型交给 App 处理。
+- 修复指引不再拼接到 persona 提示词。`ContextCompiler.compile` 接收有界的宿主指令并将其作为独立 system 消息加入当前主模型请求；人格提示词不变，视觉转述与摘要请求不包含该指令。普通正文纠偏和字段校验纠偏最多占用同一执行的一次修正额度，不把首次正文作为输出或回填给后续请求。
+- Reply 根级额外字段现在用稳定校验线索进入有界纠偏；缺少必填字段及其他参数问题保留字段路径。混合的已接受/已拒绝批次会把对应 Tool 结果交给模型，指令明确只修正未受理内容、不重提已入队内容。`ReplySubmissionResult.Failed` 仍立即终止，不重试提交，避免外部结果未知时重复投递。
+- 本轮继续保留首次合法空白 `STOP` 的成功静默、Reply 入队后无需强制再提交一条、普通正文不直接作为回复，以及模型调用/工具执行的既有上限。
+- 较早记录中的“将临时纠偏指引附加 persona”描述的是当时实现；当前实现以独立宿主 system 消息替代，不改变人格提示词。
+
+### 验证
+
+| 检查 | 命令或方法 | 实际结果 | 证据 |
+| --- | --- | --- | --- |
+| `T02.02` Core JVM/MockWebServer 回归 | `.\gradlew.bat :core:test` | 通过，76 个测试、9 个测试套件、0 失败。新增根级额外字段、缺必填字段后一次修正成功，混合接受/拒绝只补交未受理内容，以及提交 `FAILED` 后不重放。 | [Reply MockWebServer 测试](../../../../core/src/test/kotlin/com/elymbot/core/agent/ReplyRuntimeMockWebServerTest.kt) · [ReAct 测试](../../../../core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt) |
+| 回复与纠偏边界静态检查 | `rg -n "AgentEvent\.AssistantFeedback|REPLY_FAILURE_FEEDBACK|emitReplyFailureFeedback" core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt` | 未检出运行时反馈事件发射或固定 Reply 失败文案。 | [ReActAgentRuntime.kt](../../../../core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt) |
+| 旧增量模型契约静态检查 | `rg -n "ModelStreamEvent|ModelRequestException\.StreamInterrupted|useNativeStreaming|nativeStreaming|NATIVE_STREAMING|AgentEvent\.TextDelta|OpenAiCompatibleSseDecoder" core` | 未检出已移除的增量模型请求、能力或事件契约。 | [模型契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/ModelContracts.kt) · [模型请求编码器](../../../../core/src/main/kotlin/com/elymbot/core/model/OpenAiCompatibleRequestEncoder.kt) |
+
+- 按本轮请求未运行真实 DeepSeek Flash 回归；该项仍待后续获准的真实模型验证。未运行 Android 构建或设备测试。

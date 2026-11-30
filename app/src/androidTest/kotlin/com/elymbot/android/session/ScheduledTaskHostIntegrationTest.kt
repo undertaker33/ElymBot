@@ -25,7 +25,7 @@ import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelGateway
 import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
-import com.elymbot.core.contract.ModelStreamEvent
+import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.PersonaPrompt
 import com.elymbot.core.contract.ReplyMessage
 import com.elymbot.core.contract.ReplySubmission
@@ -61,7 +61,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
@@ -469,11 +468,10 @@ class ScheduledTaskHostIntegrationTest {
             model = model,
             availability = CapabilityStatus.SUPPORTED,
             vision = CapabilityStatus.UNSUPPORTED,
-            nativeStreaming = CapabilityStatus.UNSUPPORTED,
             structuredToolCalls = CapabilityStatus.SUPPORTED,
         )
 
-        override fun stream(request: ModelRequest): Flow<ModelStreamEvent> =
+        override suspend fun complete(request: ModelRequest): ModelResponse =
             error("The integration runtime does not call the model gateway.")
     }
 }

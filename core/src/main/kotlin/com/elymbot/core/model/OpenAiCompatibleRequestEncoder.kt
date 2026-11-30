@@ -29,15 +29,12 @@ internal object OpenAiCompatibleRequestEncoder {
 
     fun visionProbeImageBytes(): ByteArray = VisionProbeImage.pngBytes()
 
-    fun buildRequest(
-        request: ModelRequest,
-        streaming: Boolean,
-    ): String {
+    fun buildRequest(request: ModelRequest): String {
         validateRequest(request)
         return buildJsonObject {
             put("model", request.model.modelId)
             put("messages", buildJsonArray { request.messages.forEach { add(serializeMessage(it)) } })
-            put("stream", streaming)
+            put("stream", false)
             request.maxOutputTokens?.let { put("max_completion_tokens", it) }
             if (request.tools.isNotEmpty()) {
                 put("tools", buildJsonArray { request.tools.forEach { add(serializeTool(it)) } })

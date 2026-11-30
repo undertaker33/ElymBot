@@ -86,7 +86,7 @@ class ReplyRuntimeMockWebServerTest {
             assertEquals(0, fixture.submissions[1].context.toolCallOrdinal)
             assertEquals("reused-id", fixture.submissions[1].context.toolCallId)
             assertTrue(events.filterIsInstance<AgentEvent.Finished>().single().status == AgentTerminalStatus.COMPLETED)
-            assertFalse(events.any { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
+            assertFalse(events.any { it is AgentEvent.AssistantFeedback })
             requests.forEach { request ->
                 assertEquals("false", request.getValue("stream").jsonPrimitive.content)
                 assertTrue(request.getValue("tools").jsonArray.any { it.jsonObject.getValue("function").jsonObject.getValue("name").jsonPrimitive.content == "reply" })
@@ -122,7 +122,7 @@ class ReplyRuntimeMockWebServerTest {
             val finished = events.filterIsInstance<AgentEvent.Finished>().single()
             assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
             assertTrue(finished.successfulSilence)
-            assertFalse(events.any { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
+            assertFalse(events.any { it is AgentEvent.AssistantFeedback })
             assertEquals("false", silent.takeRequest().getValue("stream").jsonPrimitive.content)
         }
 
@@ -135,8 +135,9 @@ class ReplyRuntimeMockWebServerTest {
             assertEquals(AgentTerminalStatus.FAILED, finished.status)
             assertFalse(finished.successfulSilence)
             assertEquals(com.elymbot.core.contract.AgentFailureKind.PROTOCOL, finished.failure?.kind)
-            assertFalse(events.any { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
-            assertTrue(requests[1].toString().contains("For this turn, use the language"))
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertTrue(requests[1].toString().contains("previous model turn returned ordinary assistant text"))
+            assertTrue(requests[1].toString().contains("Do not emit ordinary assistant text"))
             assertFalse(requests[1].toString().contains("ordinary response"))
             assertEquals(null, withContext(Dispatchers.IO) { plainText.server.takeRequest(100, TimeUnit.MILLISECONDS) })
         }
@@ -144,23 +145,111 @@ class ReplyRuntimeMockWebServerTest {
     }
 
     @Test
-    fun rejectedReplyDoesNotExposeRawToolFeedbackAndDoesNotCountAsSilence() = runBlocking {
+    fun rejectedReplyWithoutCorrectableFailureStopsWithoutReplayOrFeedback() = runBlocking {
         Fixture(replyResult = ReplySubmissionResult.Rejected(com.elymbot.core.contract.ReplyRejectionCode.NOT_AUTHORIZED)).use { fixture ->
             fixture.answer(completion(null, call("reply-1", "reply", replyArguments("not queued" to 0))))
-            fixture.answer(completion(null))
-
             val events = fixture.run()
             val finished = events.filterIsInstance<AgentEvent.Finished>().single()
-            val requests = List(2) { fixture.takeRequest() }
+            val requests = List(1) { fixture.takeRequest() }
 
             assertEquals(1, fixture.submissions.size)
             assertEquals(AgentTerminalStatus.FAILED, finished.status)
             assertEquals(com.elymbot.core.contract.AgentFailureKind.PROTOCOL, finished.failure?.kind)
             assertFalse(finished.successfulSilence)
-            assertFalse(events.any { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
-            val toolResult = requests[1].getValue("messages").jsonArray
-                .single { it.jsonObject["role"]?.jsonPrimitive?.content == "tool" }
-            assertEquals("Reply was not accepted: NOT_AUTHORIZED.", toolResult.jsonObject.getValue("content").jsonPrimitive.content)
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertEquals(1, requests.size)
+        }
+    }
+
+    @Test
+    fun rootExtraAndMissingReplyFieldsReceiveOneBoundedCorrection() = runBlocking {
+        val cases = listOf(
+            """{"messages":[{"text":"not queued","delayMillis":0}],"extra":"ignored"}""" to
+                "arguments contains an unsupported field.",
+            """{"messages":[{"delayMillis":0}]}""" to
+                "arguments.messages[0].text is required.",
+        )
+
+        for ((invalidArguments, expectedResult) in cases) {
+            Fixture().use { fixture ->
+                fixture.answer(completion(null, call("bad-reply", "reply", invalidArguments)))
+                fixture.answer(completion(null, call("fixed-reply", "reply", replyArguments("corrected answer" to 0))))
+                fixture.answer(completion(null))
+
+                val events = fixture.run()
+                val requests = List(3) { fixture.takeRequest() }
+                val correctionResults = toolResults(requests[1])
+                val correctionSystem = systemPrompts(requests[1]).joinToString("\n")
+
+                assertEquals(listOf("corrected answer"), fixture.submissions.single().messages.map(ReplyMessage::text))
+                assertEquals(expectedResult, correctionResults.single().second)
+                assertTrue(correctionSystem.contains("Review the `reply` tool results"))
+                assertTrue(correctionSystem.contains("reply"))
+                assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+                assertEquals(AgentTerminalStatus.COMPLETED, events.filterIsInstance<AgentEvent.Finished>().single().status)
+                assertEquals(3, requests.size)
+                assertFalse(systemPrompts(requests[2]).joinToString("\n").contains("Review the `reply` tool results"))
+            }
+        }
+    }
+
+    @Test
+    fun mixedAcceptedAndRejectedRepliesRetryOnlyUndeliveredContent() = runBlocking {
+        Fixture(
+            replyResults = listOf(
+                ReplySubmissionResult.Accepted(listOf("queued-1")),
+                ReplySubmissionResult.Rejected(com.elymbot.core.contract.ReplyRejectionCode.INVALID_REQUEST),
+                ReplySubmissionResult.Accepted(listOf("queued-2")),
+            ),
+        ).use { fixture ->
+            fixture.answer(
+                completion(
+                    null,
+                    call("accepted-reply", "reply", replyArguments("already queued" to 0)),
+                    call("rejected-reply", "reply", replyArguments("not accepted" to 0)),
+                ),
+            )
+            fixture.answer(completion(null, call("corrected-reply", "reply", replyArguments("remaining content" to 0))))
+            fixture.answer(completion(null))
+
+            val events = fixture.run()
+            val requests = List(3) { fixture.takeRequest() }
+            val correctionResults = toolResults(requests[1]).map { it.second }
+            val correctionSystem = systemPrompts(requests[1]).joinToString("\n")
+
+            assertEquals(
+                listOf("already queued", "not accepted", "remaining content"),
+                fixture.submissions.flatMap { submission -> submission.messages.map(ReplyMessage::text) },
+            )
+            assertEquals(
+                listOf(
+                    "Reply accepted for durable delivery (1 message).",
+                    "Reply was not accepted: INVALID_REQUEST.",
+                ),
+                correctionResults,
+            )
+            assertTrue(correctionSystem.contains("already queued for delivery; do not submit them again"))
+            assertTrue(correctionSystem.contains("only content that remains undelivered"))
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertEquals(AgentTerminalStatus.COMPLETED, events.filterIsInstance<AgentEvent.Finished>().single().status)
+        }
+    }
+
+    @Test
+    fun failedReplySubmissionIsNotRetried() = runBlocking {
+        Fixture(replyResult = ReplySubmissionResult.Failed(com.elymbot.core.contract.ReplyFailureCode.PERSISTENCE)).use { fixture ->
+            fixture.answer(completion(null, call("failed-reply", "reply", replyArguments("possibly queued" to 0))))
+
+            val events = fixture.run()
+            val requests = listOf(fixture.takeRequest())
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+
+            assertEquals(1, fixture.submissions.size)
+            assertEquals(1, requests.size)
+            assertEquals(AgentTerminalStatus.FAILED, finished.status)
+            assertEquals(com.elymbot.core.contract.AgentFailureKind.INTERNAL, finished.failure?.kind)
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertEquals(null, withContext(Dispatchers.IO) { fixture.server.takeRequest(100, TimeUnit.MILLISECONDS) })
         }
     }
 
@@ -223,14 +312,14 @@ class ReplyRuntimeMockWebServerTest {
                 val finished = events.filterIsInstance<AgentEvent.Finished>().single()
                 assertEquals(AgentTerminalStatus.FAILED, finished.status)
                 assertFalse(finished.successfulSilence)
-                assertTrue(events.none { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
+                assertTrue(events.none { it is AgentEvent.AssistantFeedback })
                 assertEquals(null, withContext(Dispatchers.IO) { fixture.server.takeRequest(100, TimeUnit.MILLISECONDS) })
             }
         }
     }
 
     @Test
-    fun cancellationDuringNonStreamingResponsePreventsReplySubmission() = runBlocking {
+    fun cancellationDuringCompleteResponsePreventsReplySubmission() = runBlocking {
         Fixture().use { fixture ->
             fixture.answer(completion(null, call("late", "reply", replyArguments("late" to 0))), delayMillis = 1_200)
             val events = mutableListOf<AgentEvent>()
@@ -247,6 +336,7 @@ class ReplyRuntimeMockWebServerTest {
 
     private class Fixture(
         private val replyResult: ReplySubmissionResult = ReplySubmissionResult.Accepted(listOf("stored-message")),
+        private val replyResults: List<ReplySubmissionResult>? = null,
     ) : AutoCloseable {
         val server = MockWebServer().also { it.start() }
         val submissions = mutableListOf<ReplySubmission>()
@@ -277,7 +367,6 @@ class ReplyRuntimeMockWebServerTest {
                         model,
                         availability = CapabilityStatus.SUPPORTED,
                         vision = CapabilityStatus.UNKNOWN,
-                        nativeStreaming = CapabilityStatus.SUPPORTED,
                         structuredToolCalls = capability,
                     ),
                 ),
@@ -285,8 +374,9 @@ class ReplyRuntimeMockWebServerTest {
                 toolScope = ToolScope.MAIN_SESSION,
                 toolSources = listOf(InspectTool()),
                 replySubmitter = ReplySubmitter { submission ->
+                    val resultIndex = submissions.size
                     submissions += submission
-                    replyResult
+                    replyResults?.getOrNull(resultIndex) ?: replyResult
                 },
             )
         }
@@ -350,6 +440,11 @@ class ReplyRuntimeMockWebServerTest {
         .map { it.jsonObject }
         .filter { it["role"]?.jsonPrimitive?.content == "tool" }
         .map { it.getValue("tool_call_id").jsonPrimitive.content to it.getValue("content").jsonPrimitive.content }
+
+    private fun systemPrompts(request: JsonObject) = request.getValue("messages").jsonArray
+        .map { it.jsonObject }
+        .filter { it["role"]?.jsonPrimitive?.content == "system" }
+        .map { it.getValue("content").jsonPrimitive.content }
 
     private fun replyArguments(vararg messages: Pair<String, Int>) = buildJsonObject {
         put("messages", buildJsonArray {

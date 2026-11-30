@@ -120,48 +120,58 @@ class ToolRegistry(
             ?: return "Tool schema is invalid."
         val arguments = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
             ?: return "Tool arguments must be a JSON object."
-        return if (matchesSchema(arguments, schema)) null else "Tool arguments do not match the declared schema."
+        return schemaError(arguments, schema, "arguments")
     }
 
-    private fun matchesSchema(value: JsonElement, schema: JsonObject): Boolean {
+    private fun schemaError(value: JsonElement, schema: JsonObject, path: String): String? {
         val expectedType = (schema["type"] as? JsonPrimitive)?.contentOrNull
         val typeMatches = when (expectedType) {
             null -> true
             "string" -> (value as? JsonPrimitive)?.isString == true
-            "integer" -> (value as? JsonPrimitive)?.longOrNull != null
-            "number" -> (value as? JsonPrimitive)?.doubleOrNull != null
-            "boolean" -> (value as? JsonPrimitive)?.booleanOrNull != null
+            "integer" -> (value as? JsonPrimitive)?.let { !it.isString && it.longOrNull != null } == true
+            "number" -> (value as? JsonPrimitive)?.let { !it.isString && it.doubleOrNull != null } == true
+            "boolean" -> (value as? JsonPrimitive)?.let { !it.isString && it.booleanOrNull != null } == true
             "object" -> value is JsonObject
             "array" -> value is JsonArray
             "null" -> value == kotlinx.serialization.json.JsonNull
             else -> false
         }
-        if (!typeMatches) return false
+        if (!typeMatches) return "$path must be ${expectedType ?: "valid"}."
         val enumValues = schema["enum"] as? JsonArray
-        if (enumValues != null && !enumValues.contains(value)) return false
+        if (enumValues != null && !enumValues.contains(value)) return "$path has an unsupported value."
         when (value) {
             is JsonObject -> {
                 val properties = schema["properties"] as? JsonObject ?: JsonObject(emptyMap())
                 val required = (schema["required"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                     .orEmpty()
-                if (required.any { it !in value }) return false
+                required.firstOrNull { it !in value }?.let { return "$path.$it is required." }
                 val additional = schema["additionalProperties"]
-                if (additional == JsonPrimitive(false) && value.keys.any { it !in properties }) return false
+                if (additional == JsonPrimitive(false) && value.keys.any { it !in properties }) {
+                    return "$path contains an unsupported field."
+                }
                 for ((name, propertyValue) in value) {
                     val propertySchema = properties[name] as? JsonObject
-                    if (propertySchema != null && !matchesSchema(propertyValue, propertySchema)) return false
-                    if (name !in properties && additional is JsonObject && !matchesSchema(propertyValue, additional)) return false
+                    if (propertySchema != null) {
+                        schemaError(propertyValue, propertySchema, "$path.$name")?.let { return it }
+                    }
+                    if (name !in properties && additional is JsonObject) {
+                        schemaError(propertyValue, additional, "$path.$name")?.let { return it }
+                    }
                 }
             }
 
             is JsonArray -> {
                 val minimum = schema["minItems"]?.asIntOrNull()
                 val maximum = schema["maxItems"]?.asIntOrNull()
-                if (minimum != null && value.size < minimum) return false
-                if (maximum != null && value.size > maximum) return false
+                if (minimum != null && value.size < minimum) return "$path must contain at least $minimum item(s)."
+                if (maximum != null && value.size > maximum) return "$path contains too many items."
                 val itemSchema = schema["items"] as? JsonObject
-                if (itemSchema != null && value.any { !matchesSchema(it, itemSchema) }) return false
+                if (itemSchema != null) {
+                    value.forEachIndexed { index, item ->
+                        schemaError(item, itemSchema, "$path[$index]")?.let { return it }
+                    }
+                }
             }
 
             is JsonPrimitive -> {
@@ -169,19 +179,19 @@ class ToolRegistry(
                     val length = value.content.length
                     val minimum = schema["minLength"]?.asIntOrNull()
                     val maximum = schema["maxLength"]?.asIntOrNull()
-                    if (minimum != null && length < minimum) return false
-                    if (maximum != null && length > maximum) return false
+                    if (minimum != null && length < minimum) return "$path must contain at least $minimum character(s)."
+                    if (maximum != null && length > maximum) return "$path exceeds the character limit."
                 } else {
                     val numeric = value.doubleOrNull
                     val minimum = schema["minimum"]?.doubleOrNull()
                     val maximum = schema["maximum"]?.doubleOrNull()
-                    if ((minimum != null || maximum != null) && numeric == null) return false
-                    if (numeric != null && minimum != null && numeric < minimum) return false
-                    if (numeric != null && maximum != null && numeric > maximum) return false
+                    if ((minimum != null || maximum != null) && numeric == null) return "$path must be a number."
+                    if (numeric != null && minimum != null && numeric < minimum) return "$path must be at least $minimum."
+                    if (numeric != null && maximum != null && numeric > maximum) return "$path must be at most $maximum."
                 }
             }
         }
-        return true
+        return null
     }
 
     private fun JsonElement.asIntOrNull(): Int? = (this as? JsonPrimitive)?.intOrNull

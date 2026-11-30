@@ -19,16 +19,17 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 
-/** Host tool that durably queues user-visible messages through the App boundary. */
+/** Host tool that durably queues all user-visible assistant replies through the App boundary. */
 class ReplyToolSource(
     private val submitter: ReplySubmitter,
 ) : ToolSource {
     override val definition = ToolDefinition(
         id = "core.reply",
         name = TOOL_NAME,
-        description = "Queue user-visible text messages without ending the turn. " +
+        description = "Submit all user-visible reply text through this tool; never emit ordinary assistant text as a reply. " +
+            "Queue messages without ending the turn. After all work and replies are complete, finish with STOP and no tool calls. " +
             "Prefer one complete message for a simple answer; split only when distinct semantic beats need separate delivery. " +
             "Ordinary continuations should stay together or use no or a brief suggested pause; suggest a longer pause only for emphasis or a topic change. " +
             "The host adds a bounded text-length-based typing interval to later messages. " +
@@ -42,26 +43,12 @@ class ReplyToolSource(
         context: ToolExecutionContext,
         onProgress: suspend (ToolProgress) -> Unit,
     ): ToolExecutionResult {
-        val arguments = runCatching { Json.parseToJsonElement(call.argumentsJson) as? JsonObject }.getOrNull()
-            ?: return rejected(call.callId)
-        val rawMessages = arguments["messages"] as? JsonArray ?: return rejected(call.callId)
-        if (rawMessages.isEmpty() || rawMessages.size > MAX_MESSAGES_PER_CALL) return rejected(call.callId)
-        val messages = mutableListOf<ReplyMessage>()
-        var totalCharacters = 0
-        for (element in rawMessages) {
-            val message = element as? JsonObject ?: return rejected(call.callId)
-            val text = (message["text"] as? JsonPrimitive)
-                ?.takeIf { it.isString }
-                ?.contentOrNull
-                ?.takeIf { it.isNotBlank() && it.length <= MAX_MESSAGE_CHARACTERS }
-                ?: return rejected(call.callId)
-            val delayMillis = (message["delayMillis"] as? JsonPrimitive)?.intOrNull
-                ?.takeIf { it in 0..MAX_SUGGESTED_DELAY_MILLIS }
-                ?: return rejected(call.callId)
-            totalCharacters += text.length
-            if (totalCharacters > MAX_TOTAL_CHARACTERS_PER_CALL) return rejected(call.callId)
-            messages += ReplyMessage(text = text, suggestedDelayMillis = delayMillis.toLong())
-        }
+        val parsed = parseMessages(call.argumentsJson)
+        val messages = parsed.messages ?: return ToolExecutionResult(
+            call.callId,
+            ToolResultStatus.REJECTED,
+            parsed.error ?: "Reply request is invalid.",
+        )
 
         val result = try {
             submitter.submit(
@@ -104,10 +91,53 @@ class ReplyToolSource(
         }
     }
 
-    private fun rejected(callId: String) = ToolExecutionResult(
-        callId,
-        ToolResultStatus.REJECTED,
-        "Reply request is invalid.",
+    private fun parseMessages(raw: String): ParsedMessages {
+        if (raw.length > MAX_ARGUMENT_CHARACTERS) return invalid("Reply arguments exceed the size limit.")
+        val arguments = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            ?: return invalid("arguments must be a JSON object.")
+        if ("messages" !in arguments) return invalid("arguments.messages is required.")
+        if (arguments.keys != setOf("messages")) return invalid("arguments contains an unsupported field.")
+        val rawMessages = arguments["messages"] as? JsonArray
+            ?: return invalid("arguments.messages must be an array.")
+        if (rawMessages.isEmpty()) return invalid("arguments.messages must contain at least one item.")
+        if (rawMessages.size > MAX_MESSAGES_PER_CALL) return invalid("arguments.messages contains too many items.")
+
+        val messages = mutableListOf<ReplyMessage>()
+        var totalCharacters = 0
+        for ((index, element) in rawMessages.withIndex()) {
+            val path = "arguments.messages[$index]"
+            val message = element as? JsonObject ?: return invalid("$path must be an object.")
+            if (message.keys.any { it !in setOf("text", "delayMillis") }) {
+                return invalid("$path contains an unsupported field.")
+            }
+            val rawText = message["text"] as? JsonPrimitive
+                ?: return invalid("$path.text is required and must be a string.")
+            val text = rawText.takeIf(JsonPrimitive::isString)?.contentOrNull
+                ?: return invalid("$path.text must be a string.")
+            if (text.isBlank()) return invalid("$path.text must not be blank.")
+            if (text.length > MAX_MESSAGE_CHARACTERS) return invalid("$path.text exceeds the character limit.")
+            val delayMillis = when (val value = message["delayMillis"]) {
+                null -> 0L
+                is JsonPrimitive -> if (!value.isString) value.longOrNull else null
+                else -> null
+            } ?: return invalid("$path.delayMillis must be an integer.")
+            if (delayMillis !in 0L..MAX_SUGGESTED_DELAY_MILLIS.toLong()) {
+                return invalid("$path.delayMillis must be between 0 and $MAX_SUGGESTED_DELAY_MILLIS.")
+            }
+            totalCharacters += text.length
+            if (totalCharacters > MAX_TOTAL_CHARACTERS_PER_CALL) {
+                return invalid("$path.text exceeds the total character limit.")
+            }
+            messages += ReplyMessage(text = text, suggestedDelayMillis = delayMillis)
+        }
+        return ParsedMessages(messages = messages, error = null)
+    }
+
+    private fun invalid(message: String) = ParsedMessages(messages = null, error = message)
+
+    private data class ParsedMessages(
+        val messages: List<ReplyMessage>?,
+        val error: String?,
     )
 
     companion object {
@@ -116,6 +146,7 @@ class ReplyToolSource(
         const val MAX_MESSAGE_CHARACTERS = 4_000
         const val MAX_TOTAL_CHARACTERS_PER_CALL = 12_000
         const val MAX_SUGGESTED_DELAY_MILLIS = 30_000
+        const val MAX_ARGUMENT_CHARACTERS = 32_768
 
         private const val PARAMETERS_SCHEMA = """
             {
@@ -133,10 +164,10 @@ class ReplyToolSource(
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 30000,
-                        "description": "Additional pause after the host's length-based typing interval. Use no or a brief pause for ordinary continuation; use a longer pause only for emphasis or a topic change."
+                        "description": "Optional. Defaults to 0. Additional pause after the host's length-based typing interval. Use a longer pause only for emphasis or a topic change."
                       }
                     },
-                    "required": ["text", "delayMillis"],
+                    "required": ["text"],
                     "additionalProperties": false
                   }
                 }

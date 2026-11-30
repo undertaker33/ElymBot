@@ -97,21 +97,21 @@ class ConfiguredModelAcceptanceTest {
         compose.onNodeWithText(strings.getString(R.string.elym_probe_capabilities)).performClick()
         waitForText(compose, strings.getString(R.string.elym_model_available))
         waitForText(compose, strings.getString(R.string.elym_vision_support))
-        waitForText(compose, strings.getString(R.string.elym_streaming_support))
         compose.waitUntil(180_000) {
             compose.onAllNodesWithText(strings.getString(R.string.elym_probe_waiting)).fetchSemanticsNodes().isEmpty()
         }
 
         val probes = readProbes(textService, textChoice.modelId)
         val statuses = probes.associate { it.target to it.status }
-        assertTrue("Availability result was not stored", statuses.containsKey("AVAILABILITY"))
-        assertTrue("Vision result was not stored", statuses.containsKey("VISION"))
-        assertTrue("Streaming result was not stored", statuses.containsKey("NATIVE_STREAMING"))
         assertEquals(
-            "The configured Text model requires structured tools to send Reply",
-            CapabilityStatus.SUPPORTED.name,
-            statuses[ModelProbeTarget.STRUCTURED_TOOL_CALLS.name],
+            setOf(
+                ModelProbeTarget.AVAILABILITY.name,
+                ModelProbeTarget.VISION.name,
+                ModelProbeTarget.STRUCTURED_TOOL_CALLS.name,
+            ),
+            statuses.keys,
         )
+        assertEquals(CapabilityStatus.SUPPORTED.name, statuses[ModelProbeTarget.STRUCTURED_TOOL_CALLS.name])
 
         closeTopDialog()
         compose.onNodeWithContentDescription(strings.getString(R.string.elym_close)).performClick()

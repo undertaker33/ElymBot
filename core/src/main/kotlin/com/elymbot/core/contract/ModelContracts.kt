@@ -1,7 +1,5 @@
 package com.elymbot.core.contract
 
-import kotlinx.coroutines.flow.Flow
-
 /** Stable selection of a model within a configured service. */
 data class ModelReference(
     val serviceId: String,
@@ -19,17 +17,15 @@ data class ModelCapabilityReport(
     val model: ModelReference,
     val availability: CapabilityStatus,
     val vision: CapabilityStatus,
-    val nativeStreaming: CapabilityStatus,
     val structuredToolCalls: CapabilityStatus,
     /** Failure details are keyed independently so successful probes remain visible. */
     val failuresByTarget: Map<ModelProbeTarget, ModelProbeFailure> = emptyMap(),
 )
 
-/** The three user-visible probes and the internal structured-tool probe. */
+/** The user-visible probes and the internal structured-tool probe. */
 enum class ModelProbeTarget {
     AVAILABILITY,
     VISION,
-    NATIVE_STREAMING,
     STRUCTURED_TOOL_CALLS,
 }
 
@@ -88,7 +84,6 @@ data class ModelRequest(
     val model: ModelReference,
     val messages: List<ModelMessage>,
     val tools: List<ModelToolDefinition> = emptyList(),
-    val useNativeStreaming: Boolean,
     val maxOutputTokens: Int? = null,
 )
 
@@ -98,15 +93,12 @@ enum class ModelFinishReason {
     OUTPUT_LIMIT,
 }
 
-sealed interface ModelStreamEvent {
-    data class TextDelta(val text: String) : ModelStreamEvent
-
-    /** Emitted once, after the adapter has validated the response's terminal marker. */
-    data class Completed(
-        val finishReason: ModelFinishReason,
-        val toolCalls: List<ModelToolCall> = emptyList(),
-    ) : ModelStreamEvent
-}
+/** Fully validated model output. Text and the complete tool-call batch arrive together. */
+data class ModelResponse(
+    val text: String,
+    val finishReason: ModelFinishReason,
+    val toolCalls: List<ModelToolCall> = emptyList(),
+)
 
 /**
  * A typed, sanitized failure from a model request. Caller cancellation remains a
@@ -128,8 +120,6 @@ sealed class ModelRequestException(
 
     class Protocol(message: String, cause: Throwable? = null) : ModelRequestException(message, cause)
 
-    class StreamInterrupted(message: String, cause: Throwable? = null) : ModelRequestException(message, cause)
-
     class ContextLimit(
         message: String,
         val httpStatusCode: Int? = null,
@@ -138,7 +128,7 @@ sealed class ModelRequestException(
     class TimedOut(message: String, cause: Throwable? = null) : ModelRequestException(message, cause)
 }
 
-/** Model discovery, capability probes, and cancellable text/tool responses. */
+/** Model discovery, capability probes, and cancellable complete text/tool responses. */
 interface ModelGateway {
     suspend fun listModels(serviceId: String): List<String>
 
@@ -149,15 +139,9 @@ interface ModelGateway {
         model = model,
         availability = CapabilityStatus.UNKNOWN,
         vision = CapabilityStatus.UNKNOWN,
-        nativeStreaming = CapabilityStatus.UNKNOWN,
         structuredToolCalls = CapabilityStatus.UNKNOWN,
     )
 
-    /**
-     * Emits body deltas as they arrive, then exactly one Completed event when the
-     * response is complete and valid. Tool calls are emitted only in that terminal
-     * event after the complete batch has been validated. Non-streaming models emit
-     * their body as one delta after the complete response arrives.
-     */
-    fun stream(request: ModelRequest): Flow<ModelStreamEvent>
+    /** Returns only after the entire response and any tool-call batch have been validated. */
+    suspend fun complete(request: ModelRequest): ModelResponse
 }

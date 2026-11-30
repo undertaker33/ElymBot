@@ -207,7 +207,6 @@ internal fun ModelEditor(model: ElymBotViewModel, initial: ModelServiceDraft, ha
             Capability(R.string.elym_model_available, result.availability, result.failuresByTarget[ProbeTarget.Availability])
             Capability(R.string.elym_guide_tools, result.structuredToolCalls, result.failuresByTarget[ProbeTarget.StructuredToolCalls])
             Capability(R.string.elym_vision_support, result.vision, result.failuresByTarget[ProbeTarget.Vision])
-            Capability(R.string.elym_streaming_support, result.streaming, result.failuresByTarget[ProbeTarget.Streaming])
             result.issue?.let { Text(stringResource(issueLabel(it)), color = Danger, fontSize = 13.sp) }
         }
     }

@@ -17,9 +17,9 @@ import com.elymbot.core.contract.ModelGateway
 import com.elymbot.core.contract.ModelMessage
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRequestException
+import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelSelection
-import com.elymbot.core.contract.ModelStreamEvent
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.ModelToolDefinition
 import com.elymbot.core.contract.ToolAccessContext
@@ -37,7 +37,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
 
@@ -100,15 +99,13 @@ class ReActAgentRuntime(
         originalRequest: AgentRequest,
         emitEvent: suspend (AgentEvent) -> Unit,
     ): Boolean {
-        val baseRequest = prepareVision(originalRequest)
-        var request = baseRequest
-        val replyEnabled = request.replySubmitter != null
-        if (replyEnabled && request.primaryModel.capabilities.structuredToolCalls != CapabilityStatus.SUPPORTED) {
+        val request = prepareVision(originalRequest)
+        if (request.primaryModel.capabilities.structuredToolCalls != CapabilityStatus.SUPPORTED) {
             throw protocolFailure()
         }
         val registrations = buildList {
             addAll(request.toolRegistrations)
-            request.replySubmitter?.let { add(ToolRegistration(ReplyToolSource(it))) }
+            add(ToolRegistration(ReplyToolSource(request.replySubmitter)))
             add(ToolRegistration(HistoryReadToolSource(historyReader)))
         }
         val registry = try {
@@ -141,17 +138,17 @@ class ReActAgentRuntime(
         } else {
             emptyList()
         }
-        val replyToolAvailable = replyEnabled && tools.any { it.name == ReplyToolSource.TOOL_NAME }
+        if (tools.none { it.name == ReplyToolSource.TOOL_NAME }) throw protocolFailure()
         val batches = mutableListOf<List<ModelMessage>>()
         var toolBatchSummary: String? = null
         var modelCalls = 0
         var toolCalls = 0
         var toolStepOrdinal = 0
-        var toolBatchAttempted = false
         var replyToolAttempted = false
         var acceptedReplies = 0
-        var replyCorrectionUsed = false
-        var replyCorrectionPromptActive = false
+        var replyCorrectionAttempts = 0
+        var replyCorrectionInstruction: String? = null
+        var unresolvedReplyRejection = false
         var contextRecoveryUsed = false
 
         while (true) {
@@ -163,7 +160,13 @@ class ReActAgentRuntime(
             }
             modelCalls += 1
             var compiled = try {
-                contextCompiler.compile(request, tools, batches, toolBatchSummary = toolBatchSummary)
+                contextCompiler.compile(
+                    request,
+                    tools,
+                    batches,
+                    toolBatchSummary = toolBatchSummary,
+                    hostInstruction = replyCorrectionInstruction,
+                )
             } catch (limit: ContextLimitExceededException) {
                 throw limit
             } catch (cancelled: CancellationException) {
@@ -180,12 +183,7 @@ class ReActAgentRuntime(
             }
 
             val modelAttempt = try {
-                requestModel(request, compiled, emitEvent)
-            } catch (partialContextLimit: ContextLimitAfterDelta) {
-                throw AgentRunFailure(
-                    AgentTerminalStatus.CONTEXT_LIMIT,
-                    AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
-                )
+                requestModel(request, compiled)
             } catch (contextLimit: ModelRequestException.ContextLimit) {
                 if (contextRecoveryUsed || modelCalls >= maxModelCalls) {
                     throw AgentRunFailure(
@@ -202,6 +200,7 @@ class ReActAgentRuntime(
                         batches,
                         forceCompaction = true,
                         toolBatchSummary = toolBatchSummary,
+                        hostInstruction = replyCorrectionInstruction,
                     )
                 } catch (limit: ContextLimitExceededException) {
                     throw limit
@@ -218,12 +217,7 @@ class ReActAgentRuntime(
                     repeat(compiled.droppedToolBatchCount.coerceAtMost(batches.size)) { batches.removeAt(0) }
                 }
                 try {
-                    requestModel(request, compiled, emitEvent)
-                } catch (retryPartialLimit: ContextLimitAfterDelta) {
-                    throw AgentRunFailure(
-                        AgentTerminalStatus.CONTEXT_LIMIT,
-                        AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
-                    )
+                    requestModel(request, compiled)
                 } catch (retryFailure: ModelRequestException.ContextLimit) {
                     throw AgentRunFailure(
                         AgentTerminalStatus.CONTEXT_LIMIT,
@@ -235,35 +229,26 @@ class ReActAgentRuntime(
             } catch (failure: ModelRequestException) {
                 throw failure.toAgentRunFailure()
             }
-            if (replyCorrectionPromptActive) {
-                request = baseRequest
-                replyCorrectionPromptActive = false
-            }
-
             when (modelAttempt.finishReason) {
                 ModelFinishReason.STOP -> {
                     if (modelAttempt.toolCalls.isNotEmpty()) throw protocolFailure()
-                    if (!replyEnabled) return false
-                    if (
-                        modelAttempt.text.isNotBlank() && acceptedReplies == 0 && !toolBatchAttempted &&
-                        replyToolAvailable && !replyCorrectionUsed && modelCalls < maxModelCalls
+                    if (modelAttempt.text.isNotBlank() && acceptedReplies == 0 && !unresolvedReplyRejection &&
+                        replyCorrectionAttempts < MAX_REPLY_CORRECTION_ATTEMPTS && modelCalls < maxModelCalls
                     ) {
-                        replyCorrectionUsed = true
-                        request = request.copy(
-                            persona = request.persona.copy(
-                                prompt = listOf(request.persona.prompt, REPLY_CORRECTION_GUIDANCE)
-                                    .filter(String::isNotBlank)
-                                    .joinToString("\n\n"),
-                            ),
-                        )
-                        replyCorrectionPromptActive = true
+                        replyCorrectionAttempts += 1
+                        replyCorrectionInstruction = UNSENT_REPLY_CORRECTION
                         continue
                     }
-                    if (modelAttempt.text.isNotBlank() && acceptedReplies == 0) throw protocolFailure()
+                    if (modelAttempt.text.isNotBlank() && (acceptedReplies == 0 || unresolvedReplyRejection)) {
+                        throw protocolFailure()
+                    }
+                    if (modelAttempt.text.isBlank() && unresolvedReplyRejection) throw protocolFailure()
                     if (modelAttempt.text.isBlank() && acceptedReplies == 0) {
-                        if (replyToolAttempted || replyCorrectionUsed) throw protocolFailure()
+                        if (replyToolAttempted || replyCorrectionAttempts > 0) throw protocolFailure()
                         return true
                     }
+                    // A queued Reply is already the user's response. Ignore any later ordinary
+                    // model text while allowing the turn to finish normally.
                     return false
                 }
 
@@ -276,7 +261,6 @@ class ReActAgentRuntime(
                 }
 
                 ModelFinishReason.TOOL_CALLS -> {
-                    toolBatchAttempted = true
                     if (modelAttempt.toolCalls.isEmpty()) throw protocolFailure()
                     if (modelAttempt.toolCalls.map { it.callId }.any(String::isBlank) ||
                         modelAttempt.toolCalls.map { it.callId }.toSet().size != modelAttempt.toolCalls.size
@@ -290,9 +274,13 @@ class ReActAgentRuntime(
                     )
                     val batchMessages = mutableListOf(assistantMessage)
                     var exceededToolLimit = false
+                    var replyRejected = false
+                    var replyCorrectionAllowed = true
+                    var replyExecutionFailed = false
+                    var replyAcceptedInBatch = false
                     val currentToolStepOrdinal = toolStepOrdinal++
                     for ((toolCallOrdinal, call) in modelAttempt.toolCalls.withIndex()) {
-                        val isReplyCall = replyEnabled && call.name == ReplyToolSource.TOOL_NAME
+                        val isReplyCall = call.name == ReplyToolSource.TOOL_NAME
                         if (isReplyCall) replyToolAttempted = true
                         val result = if (toolCalls >= maxToolCalls) {
                             exceededToolLimit = true
@@ -317,16 +305,16 @@ class ReActAgentRuntime(
                                 },
                             )
                         }
-                        if (isReplyCall && result.status == ToolResultStatus.SUCCESS) acceptedReplies += 1
-                        if (!replyEnabled && result.status != ToolResultStatus.SUCCESS) {
-                            val failureText = "${call.name}: ${result.content}"
-                            emitEvent(
-                                AgentEvent.AssistantFeedback(
-                                    request.executionId,
-                                    request.attemptId,
-                                    failureText.take(MAX_FEEDBACK_CHARACTERS),
-                                ),
-                            )
+                        if (isReplyCall && result.status == ToolResultStatus.SUCCESS) {
+                            acceptedReplies += 1
+                            replyAcceptedInBatch = true
+                        }
+                        if (isReplyCall && result.status == ToolResultStatus.REJECTED) {
+                            replyRejected = true
+                            replyCorrectionAllowed = replyCorrectionAllowed && result.canCorrectReply()
+                        }
+                        if (isReplyCall && result.status == ToolResultStatus.FAILED) {
+                            replyExecutionFailed = true
                         }
                         batchMessages += ModelMessage(
                             role = ModelRole.TOOL,
@@ -335,11 +323,32 @@ class ReActAgentRuntime(
                         )
                     }
                     batches += batchMessages
+                    if (replyRejected) unresolvedReplyRejection = true
+                    if (replyExecutionFailed) {
+                        throw AgentRunFailure(
+                            AgentTerminalStatus.FAILED,
+                            AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+                        )
+                    }
                     if (exceededToolLimit) {
                         throw AgentRunFailure(
                             AgentTerminalStatus.FAILED,
                             AgentFailure(AgentFailureKind.TOOL_LIMIT, retryable = false),
                         )
+                    }
+                    if (replyRejected) {
+                        if (replyCorrectionAllowed &&
+                            replyCorrectionAttempts < MAX_REPLY_CORRECTION_ATTEMPTS && modelCalls < maxModelCalls
+                        ) {
+                            replyCorrectionAttempts += 1
+                            replyCorrectionInstruction = REJECTED_REPLY_CORRECTION
+                            continue
+                        }
+                        throw protocolFailure()
+                    }
+                    if (replyAcceptedInBatch) {
+                        unresolvedReplyRejection = false
+                        replyCorrectionInstruction = null
                     }
                 }
             }
@@ -349,46 +358,22 @@ class ReActAgentRuntime(
     private suspend fun requestModel(
         request: AgentRequest,
         compiled: CompiledContext,
-        emitEvent: suspend (AgentEvent) -> Unit,
-    ): ModelAttempt {
-        val output = StringBuilder()
-        var finish: ModelFinishReason? = null
-        var calls: List<ModelToolCall> = emptyList()
+    ): ModelResponse {
         try {
-            modelGateway.stream(
+            return modelGateway.complete(
                 ModelRequest(
                     model = request.primaryModel.reference,
                     messages = compiled.messages,
                     tools = compiled.toolDefinitions,
-                    useNativeStreaming = request.replySubmitter == null &&
-                        request.primaryModel.capabilities.nativeStreaming == CapabilityStatus.SUPPORTED,
                 ),
-            ).collect { event ->
-                when (event) {
-                    is ModelStreamEvent.TextDelta -> {
-                        output.append(event.text)
-                        if (request.replySubmitter == null) {
-                            emitEvent(AgentEvent.TextDelta(request.executionId, request.attemptId, event.text))
-                        }
-                    }
-
-                    is ModelStreamEvent.Completed -> {
-                        finish = event.finishReason
-                        calls = event.toolCalls
-                    }
-                }
-            }
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (contextLimit: ModelRequestException.ContextLimit) {
-            if (output.isNotEmpty()) throw ContextLimitAfterDelta(contextLimit)
-            throw contextLimit
         } catch (failure: ModelRequestException) {
             throw failure
         } catch (_: Exception) {
-            throw ModelRequestException.StreamInterrupted("Model stream failed.")
+            throw ModelRequestException.Protocol("The model response could not be completed.")
         }
-        return ModelAttempt(finish ?: throw ModelRequestException.StreamInterrupted("Model stream ended without a terminal event."), output.toString(), calls)
     }
 
     private suspend fun prepareVision(original: AgentRequest): AgentRequest {
@@ -433,10 +418,8 @@ class ReActAgentRuntime(
         vision: ModelSelection,
         images: List<ModelContentPart.Image>,
     ): String {
-        val output = StringBuilder()
-        var finish: ModelFinishReason? = null
-        try {
-            modelGateway.stream(
+        val response = try {
+            modelGateway.complete(
                 ModelRequest(
                     model = vision.reference,
                     messages = listOf(
@@ -449,30 +432,18 @@ class ReActAgentRuntime(
                             content = listOf(Text("Describe the attached image or images.")) + images,
                         ),
                     ),
-                    useNativeStreaming = false,
                     maxOutputTokens = MAX_VISION_DESCRIPTION_TOKENS,
                 ),
-            ).collect { event ->
-                when (event) {
-                    is ModelStreamEvent.TextDelta -> output.append(event.text)
-                    is ModelStreamEvent.Completed -> {
-                        finish = event.finishReason
-                        if (event.toolCalls.isNotEmpty()) finish = null
-                    }
-                }
-            }
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: ModelRequestException) {
             throw failure.toAgentRunFailure()
         } catch (_: Exception) {
-            throw AgentRunFailure(
-                AgentTerminalStatus.INTERRUPTED,
-                AgentFailure(AgentFailureKind.STREAM_INTERRUPTED, retryable = true),
-            )
+            throw protocolFailure()
         }
-        val text = output.toString().trim()
-        if (finish != ModelFinishReason.STOP || text.isEmpty()) {
+        val text = response.text.trim()
+        if (response.finishReason != ModelFinishReason.STOP || response.toolCalls.isNotEmpty() || text.isEmpty()) {
             throw AgentRunFailure(
                 AgentTerminalStatus.FAILED,
                 AgentFailure(AgentFailureKind.MODEL_REJECTED, retryable = false),
@@ -504,11 +475,6 @@ class ReActAgentRuntime(
             AgentFailure(AgentFailureKind.PROTOCOL, retryable = false),
         )
 
-        is ModelRequestException.StreamInterrupted -> AgentRunFailure(
-            AgentTerminalStatus.INTERRUPTED,
-            AgentFailure(AgentFailureKind.STREAM_INTERRUPTED, retryable = true),
-        )
-
         is ModelRequestException.ContextLimit -> AgentRunFailure(
             AgentTerminalStatus.CONTEXT_LIMIT,
             AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
@@ -518,6 +484,14 @@ class ReActAgentRuntime(
             AgentTerminalStatus.TIMED_OUT,
             AgentFailure(AgentFailureKind.NETWORK, retryable = true),
         )
+    }
+
+    private fun ToolExecutionResult.canCorrectReply(): Boolean {
+        if (status != ToolResultStatus.REJECTED) return false
+        if (content.startsWith("Reply was not accepted:")) return content.contains("INVALID_REQUEST")
+        return content.startsWith("Tool arguments") || content.startsWith("arguments.") ||
+            content == "arguments contains an unsupported field." ||
+            content.startsWith("messages") || content.startsWith("Reply arguments")
     }
 
     private fun protocolFailure() = AgentRunFailure(
@@ -532,29 +506,26 @@ class ReActAgentRuntime(
         successfulSilence: Boolean = false,
     ) = AgentEvent.Finished(request.executionId, request.attemptId, status, failure, successfulSilence)
 
-    private data class ModelAttempt(
-        val finishReason: ModelFinishReason,
-        val text: String,
-        val toolCalls: List<ModelToolCall>,
-    )
-
     private class AgentRunFailure(
         val status: AgentTerminalStatus,
         val failure: AgentFailure,
     ) : RuntimeException()
 
-    private class ContextLimitAfterDelta(cause: ModelRequestException.ContextLimit) : RuntimeException(cause)
-
     companion object {
         const val DEFAULT_MAX_MODEL_CALLS = 8
         const val DEFAULT_MAX_TOOL_CALLS = 16
         const val DEFAULT_TURN_TIMEOUT_MILLIS = 180_000L
-        private const val MAX_FEEDBACK_CHARACTERS = 240
+        private const val MAX_REPLY_CORRECTION_ATTEMPTS = 1
         private const val MAX_VISION_DESCRIPTION_TOKENS = 1_024
         private const val MAX_VISION_DESCRIPTION_CHARACTERS = 12_000
-        private const val REPLY_CORRECTION_GUIDANCE =
-            "For this turn, use the language of the user's latest message and submit all user-visible content " +
-                "with the reply tool. Do not emit ordinary assistant text. " +
-                "本轮请使用用户最新消息所用语言，并通过 reply 工具提交所有面向用户的内容；不要输出普通正文。"
+        private const val UNSENT_REPLY_CORRECTION =
+            "The previous model turn returned ordinary assistant text instead of using the `reply` tool. " +
+                "That text was withheld and was not delivered. Use the original user request and the user's language " +
+                "to produce the needed response through the `reply` tool only. Do not emit ordinary assistant text."
+        private const val REJECTED_REPLY_CORRECTION =
+            "Review the `reply` tool results in the most recent tool batch. A result saying accepted means those messages " +
+                "are already queued for delivery; do not submit them again. Rejected results were not accepted. Correct " +
+                "their arguments and submit only content that remains undelivered, using the `reply` tool. Do not emit " +
+                "ordinary assistant text."
     }
 }

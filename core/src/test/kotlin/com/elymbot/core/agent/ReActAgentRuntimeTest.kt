@@ -26,12 +26,14 @@ import com.elymbot.core.contract.ModelMessage
 import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRequestException
+import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelSelection
-import com.elymbot.core.contract.ModelStreamEvent
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PersonaPrompt
+import com.elymbot.core.contract.ReplySubmissionResult
+import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.SummaryCommitResult
 import com.elymbot.core.contract.ToolAccessContext
 import com.elymbot.core.contract.ToolAccessDecision
@@ -48,9 +50,7 @@ import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
@@ -64,17 +64,25 @@ class ReActAgentRuntimeTest {
     @Test
     fun executesToolBatchInOrderReturnsResultsByIdAndContinues() = runTest {
         val gateway = FakeGateway { call, _ ->
-            if (call == 1) flow {
-                emit(ModelStreamEvent.TextDelta("I will check."))
-                emit(
-                    ModelStreamEvent.Completed(
-                        ModelFinishReason.TOOL_CALLS,
-                        listOf(ModelToolCall("id-a", "alpha", "{}"), ModelToolCall("id-b", "beta", "{}")),
-                    ),
-                )
-            } else flow {
-                emit(ModelStreamEvent.TextDelta("Answer."))
-                emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+            when (call) {
+                1 -> modelResponse {
+                    emit(ModelResponsePart.Text("I will check."))
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("id-a", "alpha", "{}"), ModelToolCall("id-b", "beta", "{}")),
+                        ),
+                    )
+                }
+                2 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("reply-id", "reply", """{"messages":[{"text":"Answer."}]}""")),
+                        ),
+                    )
+                }
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
             }
         }
         val order = mutableListOf<String>()
@@ -87,18 +95,17 @@ class ReActAgentRuntimeTest {
         val events = runtime.run(request(toolSources = sources)).toList()
 
         assertEquals(listOf("alpha", "beta"), order)
-        assertEquals(2, gateway.requests.size)
-        assertTrue(gateway.requests.first().useNativeStreaming)
-        assertFalse(gateway.requests.first().tools.any { it.name == "reply" })
+        assertEquals(3, gateway.requests.size)
+        assertTrue(gateway.requests.first().tools.any { it.name == "reply" })
         val resultMessages = gateway.requests[1].messages.filter { it.role == ModelRole.TOOL }
         assertEquals(listOf("id-a", "id-b"), resultMessages.map { it.toolCallId })
         assertEquals(listOf("result:alpha", "result:beta"), resultMessages.map { (it.content.single() as ModelContentPart.Text).value })
         assertEquals(
-            listOf(true, false, true, false),
+            listOf(true, false, true, false, true, false),
             events.filterIsInstance<AgentEvent.ToolProgress>().map { it.active },
         )
         assertTrue(events.none { it is AgentEvent.AssistantFeedback && it.text.startsWith("Started ") })
-        assertTrue(events.any { it is AgentEvent.TextDelta && it.text == "Answer." })
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
         assertFalse((events.last() as AgentEvent.Finished).successfulSilence)
         assertTrue(events.all { it.executionId == "execution-1" && it.attemptId == "attempt-1" })
@@ -107,9 +114,9 @@ class ReActAgentRuntimeTest {
     @Test
     fun rejectedToolResultIsReturnedAndModelCanContinue() = runTest {
         val gateway = FakeGateway { call, _ ->
-            if (call == 1) flow {
-                emit(ModelStreamEvent.Completed(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("id-x", "denied", "{}"))))
-            } else flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+            if (call == 1) modelResponse {
+                emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("id-x", "denied", "{}"))))
+            } else modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
         }
         val rejected = object : ToolSource {
             override val definition = agentTestTool("denied")
@@ -125,16 +132,16 @@ class ReActAgentRuntimeTest {
 
         assertEquals("id-x", result.toolCallId)
         assertEquals("operation not permitted", (result.content.single() as ModelContentPart.Text).value)
-        assertTrue(events.any { it is AgentEvent.AssistantFeedback && it.text.contains("denied: operation not permitted") })
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
     }
 
     @Test
     fun duplicateToolCallIdsFailBeforeAnySourceExecutes() = runTest {
         val gateway = FakeGateway { _, _ ->
-            flow {
+            modelResponse {
                 emit(
-                    ModelStreamEvent.Completed(
+                    ModelResponsePart.Terminal(
                         ModelFinishReason.TOOL_CALLS,
                         listOf(
                             ModelToolCall("duplicate-id", "alpha", "{}"),
@@ -160,9 +167,9 @@ class ReActAgentRuntimeTest {
     fun repeatedProviderCallIdsAcrossStepsGetDistinctHostOrdinals() = runTest {
         val gateway = FakeGateway { call, _ ->
             when (call) {
-                1 -> flow {
+                1 -> modelResponse {
                     emit(
-                        ModelStreamEvent.Completed(
+                        ModelResponsePart.Terminal(
                             ModelFinishReason.TOOL_CALLS,
                             listOf(
                                 ModelToolCall("reused-id", "alpha", "{}"),
@@ -172,16 +179,16 @@ class ReActAgentRuntimeTest {
                     )
                 }
 
-                2 -> flow {
+                2 -> modelResponse {
                     emit(
-                        ModelStreamEvent.Completed(
+                        ModelResponsePart.Terminal(
                             ModelFinishReason.TOOL_CALLS,
                             listOf(ModelToolCall("reused-id", "alpha", "{}")),
                         ),
                     )
                 }
 
-                else -> flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
             }
         }
         val order = mutableListOf<String>()
@@ -253,14 +260,14 @@ class ReActAgentRuntimeTest {
             }
         }
         val gateway = FakeGateway { call, _ ->
-            if (call == 1) flow {
+            if (call == 1) modelResponse {
                 active = false
-                emit(ModelStreamEvent.Completed(
+                emit(ModelResponsePart.Terminal(
                     ModelFinishReason.TOOL_CALLS,
                     listOf(ModelToolCall("provider-id", "plugin-query", "{}")),
                 ))
-            } else flow {
-                emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+            } else modelResponse {
+                emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
             }
         }
         val request = request().copy(
@@ -291,12 +298,12 @@ class ReActAgentRuntimeTest {
     fun hardContextLimitRetriesTheCurrentModelRequestOnlyOnce() = runTest {
         val gateway = FakeGateway { call, _ ->
             when (call) {
-                1 -> flow {
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("id-a", "alpha", "{}"))))
+                1 -> modelResponse {
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("id-a", "alpha", "{}"))))
                 }
 
-                2 -> flow { throw ModelRequestException.ContextLimit("too large") }
-                else -> flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                2 -> modelResponse { throw ModelRequestException.ContextLimit("too large") }
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
             }
         }
         val toolOrder = mutableListOf<String>()
@@ -322,29 +329,29 @@ class ReActAgentRuntimeTest {
         val gateway = FakeGateway { _, modelRequest ->
             if (modelRequest.maxOutputTokens != null) {
                 summaryRequests += modelRequest
-                flow {
-                    emit(ModelStreamEvent.TextDelta("Earlier alpha result is summarized."))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+                modelResponse {
+                    emit(ModelResponsePart.Text("Earlier alpha result is summarized."))
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
                 }
             } else {
                 normalRequests += modelRequest
                 when (normalRequests.size) {
-                    1 -> flow {
-                        emit(ModelStreamEvent.Completed(
+                    1 -> modelResponse {
+                        emit(ModelResponsePart.Terminal(
                             ModelFinishReason.TOOL_CALLS,
                             listOf(ModelToolCall("id-a", "alpha", "{}")),
                         ))
                     }
 
-                    2 -> flow {
-                        emit(ModelStreamEvent.Completed(
+                    2 -> modelResponse {
+                        emit(ModelResponsePart.Terminal(
                             ModelFinishReason.TOOL_CALLS,
                             listOf(ModelToolCall("id-b", "beta", "{}")),
                         ))
                     }
 
-                    3 -> flow { throw ModelRequestException.ContextLimit("server context limit") }
-                    else -> flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                    3 -> modelResponse { throw ModelRequestException.ContextLimit("server context limit") }
+                    else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
                 }
             }
         }
@@ -378,7 +385,7 @@ class ReActAgentRuntimeTest {
         assertEquals(listOf("alpha", "beta"), toolOrder)
         assertEquals(4, normalRequests.size)
         assertEquals(1, summaryRequests.size)
-        assertTrue(normalRequests.all { !it.useNativeStreaming })
+
         val rejectedRequest = normalRequests[2]
         val retryRequest = normalRequests[3]
         val localEstimate = ConservativeContextTokenCounter().estimate(rejectedRequest.messages, rejectedRequest.tools)
@@ -413,9 +420,9 @@ class ReActAgentRuntimeTest {
     @Test
     fun thrownToolFailureIsReturnedAndModelCanContinue() = runTest {
         val gateway = FakeGateway { call, _ ->
-            if (call == 1) flow {
-                emit(ModelStreamEvent.Completed(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("id-fail", "broken", "{}"))))
-            } else flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+            if (call == 1) modelResponse {
+                emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("id-fail", "broken", "{}"))))
+            } else modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
         }
         val broken = object : ToolSource {
             override val definition = agentTestTool("broken")
@@ -431,15 +438,15 @@ class ReActAgentRuntimeTest {
 
         assertEquals("id-fail", result.toolCallId)
         assertEquals("Tool execution failed.", (result.content.single() as ModelContentPart.Text).value)
-        assertTrue(events.any { it is AgentEvent.AssistantFeedback && it.text.contains("Tool execution failed") })
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
     }
 
     @Test
     fun toolLimitStopsBeforeExecutingExcessCalls() = runTest {
         val gateway = FakeGateway { _, _ ->
-            flow {
-                emit(ModelStreamEvent.Completed(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("id-a", "alpha", "{}"))))
+            modelResponse {
+                emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("id-a", "alpha", "{}"))))
             }
         }
         val order = mutableListOf<String>()
@@ -457,11 +464,11 @@ class ReActAgentRuntimeTest {
     @Test
     fun visionFallbackDescribesImageThenSendsTextToPrimary() = runTest {
         val gateway = FakeGateway { call, _ ->
-            if (call == 1) flow {
-                emit(ModelStreamEvent.TextDelta("A blue boat on a lake."))
-                emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-            } else flow {
-                emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+            if (call == 1) modelResponse {
+                emit(ModelResponsePart.Text("A blue boat on a lake."))
+                emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
+            } else modelResponse {
+                emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
             }
         }
         val input = request().copy(
@@ -493,7 +500,7 @@ class ReActAgentRuntimeTest {
     @Test
     fun replyModeKeepsSupportedPrimaryVisionInputOnNonStreamingRequest() = runTest {
         val gateway = FakeGateway { _, _ ->
-            flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+            modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
         }
         val input = request().copy(
             primaryModel = selection("model-1", CapabilityStatus.SUPPORTED),
@@ -512,7 +519,7 @@ class ReActAgentRuntimeTest {
         val events = runtime(gateway).run(input).toList()
 
         assertEquals(1, gateway.requests.size)
-        assertFalse(gateway.requests.single().useNativeStreaming)
+
         assertTrue(gateway.requests.single().messages.flatMap { it.content }.any { it is ModelContentPart.Image })
         assertTrue((events.last() as AgentEvent.Finished).successfulSilence)
     }
@@ -522,14 +529,14 @@ class ReActAgentRuntimeTest {
         val rawBody = "模型未通过 reply 提交的正文。"
         val gateway = FakeGateway { call, _ ->
             when (call) {
-                1 -> flow {
-                    emit(ModelStreamEvent.TextDelta(rawBody))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+                1 -> modelResponse {
+                    emit(ModelResponsePart.Text(rawBody))
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
                 }
 
-                2 -> flow {
+                2 -> modelResponse {
                     emit(
-                        ModelStreamEvent.Completed(
+                        ModelResponsePart.Terminal(
                             ModelFinishReason.TOOL_CALLS,
                             listOf(
                                 ModelToolCall(
@@ -542,7 +549,7 @@ class ReActAgentRuntimeTest {
                     )
                 }
 
-                else -> flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
             }
         }
         val submissions = mutableListOf<com.elymbot.core.contract.ReplySubmission>()
@@ -561,6 +568,9 @@ class ReActAgentRuntimeTest {
             .flatMap { it.content }
             .filterIsInstance<ModelContentPart.Text>()
             .joinToString("\n") { it.value }
+        val correctionSystemMessages = correctionRequest.messages
+            .filter { it.role == ModelRole.SYSTEM }
+            .map { message -> message.content.filterIsInstance<ModelContentPart.Text>().joinToString("\n") { it.value } }
         val followUpPrompt = gateway.requests[2].messages
             .filter { it.role == ModelRole.SYSTEM }
             .flatMap { it.content }
@@ -568,19 +578,20 @@ class ReActAgentRuntimeTest {
             .joinToString("\n") { it.value }
 
         assertEquals(3, gateway.requests.size)
-        assertTrue(gateway.requests.all { !it.useNativeStreaming })
+
         assertTrue(correctionRequest.tools.any { it.name == "reply" })
         assertTrue(correctionPrompt.contains("reply"))
-        assertTrue(correctionPrompt.contains("用户最新消息所用语言"))
-        assertTrue(correctionPrompt.contains("不要输出普通正文"))
-        assertFalse(followUpPrompt.contains("submit all user-visible content"))
+        assertTrue(correctionPrompt.contains("was withheld and was not delivered"))
+        assertTrue(correctionPrompt.contains("Do not emit ordinary assistant text"))
+        assertEquals("Active persona: Persona\nBe helpful.", correctionSystemMessages[2])
+        assertFalse(followUpPrompt.contains("previous model turn returned ordinary assistant text"))
         assertFalse(correctionRequest.messages.flatMap { it.content }
             .filterIsInstance<ModelContentPart.Text>().any { it.value.contains(rawBody) })
         assertEquals(listOf("你好。"), submissions.single().messages.map { it.text })
         assertEquals("execution-1", submissions.single().context.executionId)
         assertEquals("attempt-1", submissions.single().context.attemptId)
         assertEquals("reply-id", submissions.single().context.toolCallId)
-        assertTrue(events.none { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
     }
 
@@ -588,9 +599,9 @@ class ReActAgentRuntimeTest {
     fun replyModeFailsProtocolWhenCorrectedResponseIsStillPlainText() = runTest {
         val rawBodies = listOf("first private body", "second private body")
         val gateway = FakeGateway { call, _ ->
-            flow {
-                emit(ModelStreamEvent.TextDelta(rawBodies[call - 1]))
-                emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+            modelResponse {
+                emit(ModelResponsePart.Text(rawBodies[call - 1]))
+                emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
             }
         }
         val input = request().copy(
@@ -612,7 +623,7 @@ class ReActAgentRuntimeTest {
         assertTrue(correctionPrompt.contains("reply"))
         assertFalse(gateway.requests[1].messages.flatMap { it.content }
             .filterIsInstance<ModelContentPart.Text>().any { text -> rawBodies.any { text.value.contains(it) } })
-        assertTrue(events.none { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
         assertEquals(AgentTerminalStatus.FAILED, finish.status)
         assertEquals(AgentFailureKind.PROTOCOL, finish.failure?.kind)
     }
@@ -621,12 +632,12 @@ class ReActAgentRuntimeTest {
     fun replyModeDoesNotTreatBlankStopAfterCorrectionAsSuccessfulSilence() = runTest {
         val gateway = FakeGateway { call, _ ->
             if (call == 1) {
-                flow {
-                    emit(ModelStreamEvent.TextDelta("private plain response"))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+                modelResponse {
+                    emit(ModelResponsePart.Text("private plain response"))
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
                 }
             } else {
-                flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
             }
         }
         val input = request().copy(
@@ -642,14 +653,15 @@ class ReActAgentRuntimeTest {
         assertFalse(finish.successfulSilence)
         assertEquals(AgentTerminalStatus.FAILED, finish.status)
         assertEquals(AgentFailureKind.PROTOCOL, finish.failure?.kind)
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
     }
 
     @Test
     fun replyModeDoesNotUseCorrectionWhenNoModelCallBudgetRemains() = runTest {
         val gateway = FakeGateway { _, _ ->
-            flow {
-                emit(ModelStreamEvent.TextDelta("private plain response"))
-                emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+            modelResponse {
+                emit(ModelResponsePart.Text("private plain response"))
+                emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
             }
         }
         val input = request().copy(
@@ -663,7 +675,7 @@ class ReActAgentRuntimeTest {
         assertEquals(1, gateway.requests.size)
         assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
         assertEquals(AgentFailureKind.PROTOCOL, (events.last() as AgentEvent.Finished).failure?.kind)
-        assertTrue(events.none { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
     }
 
     @Test
@@ -671,9 +683,9 @@ class ReActAgentRuntimeTest {
         val rawBody = "ordinary response after accepted reply"
         val gateway = FakeGateway { call, _ ->
             if (call == 1) {
-                flow {
+                modelResponse {
                     emit(
-                        ModelStreamEvent.Completed(
+                        ModelResponsePart.Terminal(
                             ModelFinishReason.TOOL_CALLS,
                             listOf(
                                 ModelToolCall(
@@ -686,9 +698,9 @@ class ReActAgentRuntimeTest {
                     )
                 }
             } else {
-                flow {
-                    emit(ModelStreamEvent.TextDelta(rawBody))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
+                modelResponse {
+                    emit(ModelResponsePart.Text(rawBody))
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
                 }
             }
         }
@@ -705,14 +717,14 @@ class ReActAgentRuntimeTest {
 
         assertEquals(2, gateway.requests.size)
         assertEquals(1, acceptedCount)
-        assertFalse(events.any { it is AgentEvent.TextDelta || it is AgentEvent.AssistantFeedback })
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
         assertFalse(finish.successfulSilence)
         assertEquals(AgentTerminalStatus.COMPLETED, finish.status)
     }
 
     @Test
     fun unknownPrimaryVisionCapabilityStopsBeforeCallingModel() = runTest {
-        val gateway = FakeGateway { _, _ -> flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) } }
+        val gateway = FakeGateway { _, _ -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) } }
         val input = request().copy(
             primaryModel = selection("model-1", CapabilityStatus.UNKNOWN),
             currentInput = ModelMessage(
@@ -731,7 +743,7 @@ class ReActAgentRuntimeTest {
     @Test
     fun apiRejectedAuthenticationStatusMapsToAuthenticationFailure() = runTest {
         val gateway = FakeGateway { _, _ ->
-            flow { throw ModelRequestException.ApiRejected("unauthorized", "request rejected", httpStatusCode = 401) }
+            modelResponse { throw ModelRequestException.ApiRejected("unauthorized", "request rejected", httpStatusCode = 401) }
         }
 
         val events = runtime(gateway).run(request()).toList()
@@ -741,7 +753,7 @@ class ReActAgentRuntimeTest {
 
     @Test
     fun supportedPrimaryReceivesImageDirectly() = runTest {
-        val gateway = FakeGateway { _, _ -> flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) } }
+        val gateway = FakeGateway { _, _ -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) } }
         val input = request().copy(
             currentInput = ModelMessage(
                 ModelRole.USER,
@@ -757,7 +769,7 @@ class ReActAgentRuntimeTest {
 
     @Test
     fun callerCancellationPropagatesWithoutFinishedEvent() = runTest {
-        val gateway = FakeGateway { _, _ -> flow { awaitCancellation() } }
+        val gateway = FakeGateway { _, _ -> modelResponse { awaitCancellation() } }
         val job = launch { runtime(gateway).run(request()).collect { } }
         runCurrent()
         job.cancel()
@@ -790,6 +802,7 @@ class ReActAgentRuntimeTest {
         currentInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("Question?"))),
         toolScope = ToolScope.PERSONA_SESSION,
         toolSources = toolSources,
+        replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },
     )
 
     private fun selection(modelId: String, vision: CapabilityStatus) = ModelSelection(
@@ -798,7 +811,6 @@ class ReActAgentRuntimeTest {
             ModelReference("service-1", modelId),
             availability = CapabilityStatus.SUPPORTED,
             vision = vision,
-            nativeStreaming = CapabilityStatus.SUPPORTED,
             structuredToolCalls = CapabilityStatus.SUPPORTED,
         ),
     )
@@ -824,7 +836,7 @@ class ReActAgentRuntimeTest {
     }
 
     private class FakeGateway(
-        private val answer: (Int, ModelRequest) -> Flow<ModelStreamEvent>,
+        private val answer: suspend (Int, ModelRequest) -> ModelResponse,
     ) : ModelGateway {
         val requests = mutableListOf<ModelRequest>()
 
@@ -832,11 +844,40 @@ class ReActAgentRuntimeTest {
 
         override suspend fun probe(model: ModelReference): ModelCapabilityReport = error("Not used")
 
-        override fun stream(request: ModelRequest): Flow<ModelStreamEvent> {
+        override suspend fun complete(request: ModelRequest): ModelResponse {
             requests += request
             return answer(requests.size, request)
         }
     }
+
+    private sealed interface ModelResponsePart {
+        data class Text(val value: String) : ModelResponsePart
+
+        data class Terminal(
+            val finishReason: ModelFinishReason,
+            val toolCalls: List<ModelToolCall> = emptyList(),
+        ) : ModelResponsePart
+    }
+
+    private class ModelResponseBuilder {
+        private val text = StringBuilder()
+        private var terminal: ModelResponsePart.Terminal? = null
+
+        fun emit(part: ModelResponsePart) {
+            when (part) {
+                is ModelResponsePart.Text -> text.append(part.value)
+                is ModelResponsePart.Terminal -> terminal = part
+            }
+        }
+
+        fun build(): ModelResponse {
+            val result = terminal ?: error("A fake model response needs a terminal result.")
+            return ModelResponse(text.toString(), result.finishReason, result.toolCalls)
+        }
+    }
+
+    private suspend fun modelResponse(block: suspend ModelResponseBuilder.() -> Unit): ModelResponse =
+        ModelResponseBuilder().apply { block() }.build()
 
     private object EmptyHistoryReader : HistoryReader {
         override suspend fun read(request: HistoryReadRequest) = HistoryReadPage(emptyList(), null, false)

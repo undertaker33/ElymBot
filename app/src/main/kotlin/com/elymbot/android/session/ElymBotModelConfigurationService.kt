@@ -174,7 +174,6 @@ internal class ElymBotModelConfigurationService(
                 val status = when (target) {
                     ModelProbeTarget.AVAILABILITY -> report.availability
                     ModelProbeTarget.VISION -> report.vision
-                    ModelProbeTarget.NATIVE_STREAMING -> report.nativeStreaming
                     ModelProbeTarget.STRUCTURED_TOOL_CALLS -> report.structuredToolCalls
                 }
                 val failure = report.failuresByTarget[target]
@@ -199,7 +198,6 @@ internal class ElymBotModelConfigurationService(
                 ModelProbeTarget.AVAILABILITY -> ProbeTarget.Availability
                 ModelProbeTarget.STRUCTURED_TOOL_CALLS -> ProbeTarget.StructuredToolCalls
                 ModelProbeTarget.VISION -> ProbeTarget.Vision
-                ModelProbeTarget.NATIVE_STREAMING -> ProbeTarget.Streaming
             }
             uiTarget to ProbeFailure(failure.kind.toUiIssue(), failure.httpStatusCode)
         }.toMap()
@@ -207,7 +205,6 @@ internal class ElymBotModelConfigurationService(
             availability = availability.toUiStatus(),
             structuredToolCalls = structuredToolCalls.toUiStatus(),
             vision = vision.toUiStatus(),
-            streaming = nativeStreaming.toUiStatus(),
             issue = failures.values.firstOrNull()?.issue,
             failuresByTarget = failures,
         )
@@ -249,7 +246,6 @@ internal fun Throwable.toUiIssue(): UiIssue = when (this) {
         httpStatusCode == HttpURLConnection.HTTP_UNAUTHORIZED || httpStatusCode == HttpURLConnection.HTTP_FORBIDDEN
     ) UiIssue.Authentication else UiIssue.ServiceRejected
     is ModelRequestException.Protocol -> UiIssue.ServiceProtocol
-    is ModelRequestException.StreamInterrupted -> UiIssue.Connection
     is ModelRequestException.ContextLimit -> UiIssue.InvalidInput
     is ModelRequestException.TimedOut -> UiIssue.TimedOut
     is FileNotFoundException -> UiIssue.InvalidInput

@@ -141,3 +141,19 @@ UTF-8 guard:
 - `ReplyHostIntegrationTest.newInputCancelsOlderPendingReplyAndKeepsDeliveredReplyOnce` 从 `MainActivity` 当前会话的输入框发出第二条用户输入。首轮由合成模型提交一条即时 Reply 和一条 30,000 ms 延迟 Reply；即时项在新输入前为 `DELIVERED`，延迟项为 `PENDING`。新输入后，旧延迟项为 `CANCELLED`，已送达项仍为 `DELIVERED`。第二轮模型请求包含新输入和已送达 Reply 各一次，不包含已取消项；最终 Room 历史只保留一条该已送达 Reply。模型请求共 4 次。与已记录的 Room 用例合并覆盖 A04/A15：`reopenedRepositoryRestoresValidPendingAndLeavesFinishedDeliveriesOutOfTheQueue` 覆盖重开、未完成轮次待发取消、在途转 UNKNOWN、已送达保留及并行会话；`submissionsAreAtomicIdempotentAndHistoryWaitsForTheGate` 只允许指定 FAILED 消息和目标重试；另有停止、检查点回退和 v2 迁移用例。见 [ReplyHostIntegrationTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/ReplyHostIntegrationTest.kt) 与 [RoomReplySubmitterTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/RoomReplySubmitterTest.kt)。
 - `:app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 构建成功；MuMu Android 15 / API 35 / x86_64 上新用例 `1/1` 通过、0 跳过。App APK SHA-256 `DDE1D490DFE4D4640CA554726F9AD9F4A0DD6E0162B4BB0D3908586D69BE2C86`；AndroidTest APK SHA-256 `90737D91E2F28119DCAAE78DC013EC02B7081F5E54424938A11D98F91C403802`。用例只替换为临时本地合成文本模型分配，退出时恢复原分配；App fixture 恢复主会话归属并清理本用例创建的专属会话，没有清除 App 数据。
 - 本轮 `:app:connectedDebugAndroidTest` 自动枚举多个已连接目标。MuMu 结果为上述 `1/1`；另一个 Android 16 目标在移除旧 AndroidTest 包时返回 `DELETE_FAILED_INTERNAL_ERROR`，随后 AndroidTest APK 安装返回 `INSTALL_FAILED_USER_RESTRICTED`，该目标报告为 0 tests。现有日志不能确认该目标是否到达主 App APK 安装阶段，因此不将其作为验证结果。
+
+## 2026-12-01 · Reply 完整响应接线与旧库边界
+
+- App 正式会话入口向 Core 提供必需的 `ReplySubmitter`，模型请求改由完整响应接口返回；模型配置的当前能力状态包括可用性、结构化工具调用和视觉。App 持续消费完成、工具进度和终态事件，不再消费模型文本增量。
+- 较早记录中提到摘要请求使用 `ModelStreamEvent.TextDelta`，对应的是当时实现；当前 Core 的摘要和视觉路径也都使用完整响应接口，不再依赖该增量类型。
+- 本轮接线未新增 Room schema 或迁移。`ElymBotDatabase` 仍为版本 9，并注册从 1→2 到 8→9 的显式迁移链；2→3 为旧 Turn 添加默认值为 `false` 的 `successfulSilence`，旧记录不会被当成成功静默。旧 `model_probes.target` 字符串 `NATIVE_STREAMING` 可能仍留在现有表中；当前代码仅把 `ModelProbeTarget.valueOf(row.target)` 成功识别的目标映射到能力状态和失败信息，因此未知旧目标会被忽略，不影响可用性、视觉和结构化工具调用状态。此前 2026-11-24 记录的 Room 覆盖安装迁移及合成旧库记录保留结果继续作为已有证据；本轮没有重跑 Room 迁移仪器测试。
+
+### 验证与待验
+
+| 检查 | 命令或方法 | 实际结果 | 证据 |
+| --- | --- | --- | --- |
+| App JVM 单元测试 | `.\gradlew.bat :app:testDebugUnitTest` | 22 个测试，无失败。该 JVM 套件不替代 Android/Room 仪器迁移验证。 | [App JVM 测试源码](../../../../app/src/test/kotlin) |
+| 初版 App/Android-test APK | `.\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest` | 适配器初版 APK 已构建；该结果不代表当前 Core/App 合并源码的最终候选包。合并后的构建及仪器测试仍待执行。 | [App 构建配置](../../../../app/build.gradle.kts) · [数据库与迁移](../../../../app/src/main/kotlin/com/elymbot/android/data/ElymBotDatabase.kt) |
+| 旧库行为 | 源码核对与既有测试用例 | `ElymBotStorageTest.nonStreamingVisionRoutesDirectAndThroughConfiguredFallback` 的合成 Room 行写入旧目标 `NATIVE_STREAMING`；生产读取只投影当前枚举目标，未知目标不改变当前能力状态或失败信息映射。该仪器用例尚未在当前合并 APK 上运行；本轮也未重测 Room 迁移。 | [ElymBotSessionService.kt](../../../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) · [旧目标回归用例](../../../../app/src/androidTest/kotlin/com/elymbot/android/data/ElymBotStorageTest.kt) · [数据库与迁移](../../../../app/src/main/kotlin/com/elymbot/android/data/ElymBotDatabase.kt) |
+
+- 按请求未执行真实 DeepSeek Flash 回归；该真实模型验证仍待后续执行。当前 22 项 App 单元测试、适配器初版 APK及此前 Room 迁移结果不构成最终合并构建或真机端到端验收。

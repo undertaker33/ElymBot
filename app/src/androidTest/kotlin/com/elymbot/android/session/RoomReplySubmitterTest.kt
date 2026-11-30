@@ -34,9 +34,10 @@ import com.elymbot.core.contract.HistorySummaryCandidate
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelGateway
+import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
-import com.elymbot.core.contract.ModelStreamEvent
+import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ReplyMessage
 import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionContext
@@ -49,7 +50,6 @@ import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.cancel
@@ -703,10 +703,9 @@ class RoomReplySubmitterTest {
             model = model,
             availability = CapabilityStatus.UNKNOWN,
             vision = CapabilityStatus.UNKNOWN,
-            nativeStreaming = CapabilityStatus.UNKNOWN,
             structuredToolCalls = CapabilityStatus.UNKNOWN,
         )
 
-        override fun stream(request: ModelRequest) = emptyFlow<ModelStreamEvent>()
+        override suspend fun complete(request: ModelRequest) = ModelResponse("", ModelFinishReason.STOP)
     }
 }

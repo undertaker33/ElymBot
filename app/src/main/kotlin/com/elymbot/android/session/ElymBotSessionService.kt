@@ -3442,7 +3442,6 @@ class ElymBotSessionService internal constructor(
                 if (!event.belongsTo(execution)) return@collect
                 if (!isCurrentAttempt(execution)) return@collect
                 when (event) {
-                    is AgentEvent.TextDelta -> Unit
                     is AgentEvent.AssistantFeedback -> persistAssistantFeedback(execution, event.text)
                     is AgentEvent.ToolProgress -> publishToolProgress(execution, event.active)
                     is AgentEvent.Finished -> Unit
@@ -4256,7 +4255,6 @@ class ElymBotSessionService internal constructor(
                     model = reference,
                     availability = statuses.status(ModelProbeTarget.AVAILABILITY),
                     vision = statuses.status(ModelProbeTarget.VISION),
-                    nativeStreaming = statuses.status(ModelProbeTarget.NATIVE_STREAMING),
                     structuredToolCalls = statuses.status(ModelProbeTarget.STRUCTURED_TOOL_CALLS),
                     failuresByTarget = failures,
                 )
@@ -4765,7 +4763,6 @@ class ElymBotSessionService internal constructor(
             httpStatusCode == HttpURLConnection.HTTP_UNAUTHORIZED || httpStatusCode == HttpURLConnection.HTTP_FORBIDDEN
         ) AgentFailureKind.AUTHENTICATION else AgentFailureKind.MODEL_REJECTED
         is ModelRequestException.Protocol -> AgentFailureKind.PROTOCOL
-        is ModelRequestException.StreamInterrupted -> AgentFailureKind.STREAM_INTERRUPTED
         is ModelRequestException.ContextLimit -> AgentFailureKind.CONTEXT_LIMIT
         is ModelRequestException.TimedOut -> AgentFailureKind.NETWORK
         is CredentialVault.CredentialUnavailableException -> AgentFailureKind.AUTHENTICATION
@@ -4775,14 +4772,12 @@ class ElymBotSessionService internal constructor(
     private fun Throwable.toStoredFailureKind(): String = when (this) {
         is ModelRequestException.TimedOut -> TURN_STATUS_TIMED_OUT
         is ModelRequestException.ContextLimit -> TURN_STATUS_CONTEXT_LIMIT
-        is ModelRequestException.StreamInterrupted -> TURN_STATUS_INTERRUPTED
         else -> toAgentFailureKind().name
     }
 
     private fun Throwable.toTurnStatus(): String = when (this) {
         is ModelRequestException.ContextLimit -> TURN_STATUS_CONTEXT_LIMIT
         is ModelRequestException.TimedOut -> TURN_STATUS_TIMED_OUT
-        is ModelRequestException.StreamInterrupted -> TURN_STATUS_INTERRUPTED
         else -> TURN_STATUS_FAILED
     }
 

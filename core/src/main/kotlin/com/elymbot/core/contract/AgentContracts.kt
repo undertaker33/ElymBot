@@ -32,8 +32,8 @@ data class AgentRequest(
     val toolRegistrations: List<ToolRegistration> = emptyList(),
     /** Gate shared by tool advertisement and execution-time authorization. */
     val toolAccessPolicy: ToolAccessPolicy = BuiltInOnlyToolAccessPolicy,
-    /** App-owned durable queue boundary; absent until Reply is wired by the host. */
-    val replySubmitter: ReplySubmitter? = null,
+    /** App-owned durable queue boundary required for every user-visible assistant reply. */
+    val replySubmitter: ReplySubmitter,
     /** App-authorized shared context that must not be folded into per-session summaries. */
     val supplementalContext: List<AgentSupplementalContext> = emptyList(),
 )
@@ -70,12 +70,6 @@ data class AgentFailure(
 sealed interface AgentEvent {
     val executionId: String
     val attemptId: String
-
-    data class TextDelta(
-        override val executionId: String,
-        override val attemptId: String,
-        val text: String,
-    ) : AgentEvent
 
     /** Ordinary assistant text intended for the chat transcript, not model history. */
     data class AssistantFeedback(

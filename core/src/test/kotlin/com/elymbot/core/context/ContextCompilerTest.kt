@@ -22,13 +22,13 @@ import com.elymbot.core.contract.ModelMessage
 import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRole
+import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelSelection
-import com.elymbot.core.contract.ModelStreamEvent
 import com.elymbot.core.contract.PersonaPrompt
+import com.elymbot.core.contract.ReplySubmissionResult
+import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.SummaryCommitResult
 import com.elymbot.core.contract.ToolScope
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -56,7 +56,7 @@ class ContextCompilerTest {
         val compiler = ContextCompiler(
             FakeHistoryReader(emptyList()),
             FakeSummaryStore(),
-            FakeGateway { flow { } },
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
             DefaultModelContextBudgetProvider(ContextBudget(20_000, 1_000, 1_000, 1.0)),
         )
 
@@ -79,12 +79,9 @@ class ContextCompilerTest {
         )
         val gateway = FakeGateway { request ->
             if (request.maxOutputTokens != null) {
-                flow {
-                    emit(ModelStreamEvent.TextDelta("Decisions and details from earlier turns."))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-                }
+                ModelResponse("Decisions and details from earlier turns.", ModelFinishReason.STOP)
             } else {
-                flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                ModelResponse("", ModelFinishReason.STOP)
             }
         }
         val compiler = ContextCompiler(
@@ -120,7 +117,7 @@ class ContextCompilerTest {
         val records = completeTurns(2).filterNot { it.turnSequence == 2L && it.role == HistoryRole.ASSISTANT } +
             HistoryRecord("interrupted", 2, 1, HistoryRole.ASSISTANT, "unfinished-secret", HistoryMessageStatus.INTERRUPTED)
         val reader = FakeHistoryReader(records)
-        val compiler = compiler(reader, FakeSummaryStore(), FakeGateway { flow { } })
+        val compiler = compiler(reader, FakeSummaryStore(), FakeGateway { ModelResponse("", ModelFinishReason.STOP) })
 
         val compiled = compiler.compile(request(upperBound = 2), emptyList())
         val text = compiled.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
@@ -144,7 +141,7 @@ class ContextCompilerTest {
             HistoryRecord("a-failed", 4, 1, HistoryRole.ASSISTANT, "failed attempt", HistoryMessageStatus.INTERRUPTED),
         )
 
-        val compiled = compiler(FakeHistoryReader(records), FakeSummaryStore(), FakeGateway { flow { } })
+        val compiled = compiler(FakeHistoryReader(records), FakeSummaryStore(), FakeGateway { ModelResponse("", ModelFinishReason.STOP) })
             .compile(request(), emptyList())
         val text = compiled.messages.flatMap { it.content }
             .filterIsInstance<ModelContentPart.Text>()
@@ -165,7 +162,7 @@ class ContextCompilerTest {
         val records = completeTurns(2).map { record ->
             if (record.messageId == "u-2") record.copy(text = "partial-secret", truncated = true) else record
         }
-        val compiled = compiler(FakeHistoryReader(records), FakeSummaryStore(), FakeGateway { flow { } })
+        val compiled = compiler(FakeHistoryReader(records), FakeSummaryStore(), FakeGateway { ModelResponse("", ModelFinishReason.STOP) })
             .compile(request(), emptyList())
         val text = compiled.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
 
@@ -183,7 +180,7 @@ class ContextCompilerTest {
             HistoryRecord("u-3", 3, 0, HistoryRole.USER, "U-3", HistoryMessageStatus.COMPLETE),
             HistoryRecord("a-3", 3, 1, HistoryRole.ASSISTANT, "A-3", HistoryMessageStatus.COMPLETE),
         )
-        val compiled = compiler(FakeHistoryReader(records), FakeSummaryStore(), FakeGateway { flow { } })
+        val compiled = compiler(FakeHistoryReader(records), FakeSummaryStore(), FakeGateway { ModelResponse("", ModelFinishReason.STOP) })
             .compile(request(), emptyList())
         val text = compiled.messages.flatMap { it.content }
             .filterIsInstance<ModelContentPart.Text>()
@@ -213,12 +210,9 @@ class ContextCompilerTest {
                 summaryInputs += modelRequest.messages.flatMap { it.content }
                     .filterIsInstance<ModelContentPart.Text>()
                     .joinToString("\n") { it.value }
-                flow {
-                    emit(ModelStreamEvent.TextDelta("Earlier complete turn summary."))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-                }
+                ModelResponse("Earlier complete turn summary.", ModelFinishReason.STOP)
             } else {
-                flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                ModelResponse("", ModelFinishReason.STOP)
             }
         }
         val compiler = ContextCompiler(
@@ -257,12 +251,9 @@ class ContextCompilerTest {
                     .flatMap { it.content }
                     .filterIsInstance<ModelContentPart.Text>()
                     .joinToString("\n") { it.value }
-                flow {
-                    emit(ModelStreamEvent.TextDelta("Summary of complete turn 7."))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-                }
+                ModelResponse("Summary of complete turn 7.", ModelFinishReason.STOP)
             } else {
-                flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                ModelResponse("", ModelFinishReason.STOP)
             }
         }
         val compiler = ContextCompiler(
@@ -311,7 +302,7 @@ class ContextCompilerTest {
         val completeCompiler = ContextCompiler(
             completeReader,
             FakeSummaryStore(),
-            FakeGateway { flow { } },
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
             DefaultModelContextBudgetProvider(ContextBudget(maxHistoryPages = 2, historyPageSize = 3)),
         )
         val complete = completeCompiler.compile(request(), emptyList())
@@ -326,7 +317,7 @@ class ContextCompilerTest {
         val limitedCompiler = ContextCompiler(
             limitedReader,
             FakeSummaryStore(),
-            FakeGateway { flow { } },
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
             DefaultModelContextBudgetProvider(ContextBudget(maxHistoryPages = 1, historyPageSize = 1)),
         )
         val limited = limitedCompiler.compile(request(), emptyList())
@@ -360,12 +351,9 @@ class ContextCompilerTest {
         val store = FakeSummaryStore()
         val gateway = FakeGateway { request ->
             if (request.maxOutputTokens != null) {
-                flow {
-                    emit(ModelStreamEvent.TextDelta("Short retained decisions."))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-                }
+                ModelResponse("Short retained decisions.", ModelFinishReason.STOP)
             } else {
-                flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                ModelResponse("", ModelFinishReason.STOP)
             }
         }
         val compiler = ContextCompiler(
@@ -407,12 +395,9 @@ class ContextCompilerTest {
         val gateway = FakeGateway { request ->
             if (request.maxOutputTokens != null) {
                 summaryRequest = request
-                flow {
-                    emit(ModelStreamEvent.TextDelta("Earlier results were summarized."))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-                }
+                ModelResponse("Earlier results were summarized.", ModelFinishReason.STOP)
             } else {
-                flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) }
+                ModelResponse("", ModelFinishReason.STOP)
             }
         }
         val compiler = ContextCompiler(
@@ -457,7 +442,7 @@ class ContextCompilerTest {
         val compiler = ContextCompiler(
             FakeHistoryReader(emptyList()),
             FakeSummaryStore(),
-            FakeGateway { flow { emit(ModelStreamEvent.Completed(ModelFinishReason.STOP)) } },
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
             DefaultModelContextBudgetProvider(budget),
             CharacterTokenCounter(),
         )
@@ -488,7 +473,7 @@ class ContextCompilerTest {
         val compiler = ContextCompiler(
             FakeHistoryReader(emptyList()),
             FakeSummaryStore(),
-            FakeGateway { flow { } },
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
             DefaultModelContextBudgetProvider(ContextBudget(100, 20, 20, 0.8)),
         )
         val oversized = request().copy(persona = PersonaPrompt("p", "Persona", "p".repeat(400)))
@@ -522,11 +507,11 @@ class ContextCompilerTest {
                 CapabilityStatus.SUPPORTED,
                 CapabilityStatus.SUPPORTED,
                 CapabilityStatus.SUPPORTED,
-                CapabilityStatus.SUPPORTED,
             ),
         ),
         currentInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("Current question"))),
         toolScope = ToolScope.PERSONA_SESSION,
+        replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },
     )
 
     private fun completeTurns(count: Int): List<HistoryRecord> = (1..count).flatMap { turn ->
@@ -608,7 +593,7 @@ class ContextCompilerTest {
     }
 
     private class FakeGateway(
-        private val response: (ModelRequest) -> Flow<ModelStreamEvent>,
+        private val response: (ModelRequest) -> ModelResponse,
     ) : ModelGateway {
         var calls = 0
 
@@ -616,7 +601,7 @@ class ContextCompilerTest {
 
         override suspend fun probe(model: ModelReference): ModelCapabilityReport = error("Not used")
 
-        override fun stream(request: ModelRequest): Flow<ModelStreamEvent> {
+        override suspend fun complete(request: ModelRequest): ModelResponse {
             calls += 1
             return response(request)
         }
