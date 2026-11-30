@@ -1,5 +1,9 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.MediaResourceReference
+import com.elymbot.core.contract.MessageReference
+import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PlatformInboundEnvelope
 import com.elymbot.core.contract.PlatformInboundRejection
 import com.elymbot.core.contract.PlatformInboundResult
@@ -19,6 +23,86 @@ import org.junit.Test
 import java.util.concurrent.CancellationException
 
 class QqOneBotInboundAdapterTest {
+    @Test
+    fun formalAdapterNormalizesAllMessageKindsWithStableReferences() = runBlocking {
+        val mediaSources = QqMediaSourceRegistry()
+        val adapter = QqOneBotInboundAdapter(
+            deduplicator = QqEventDeduplicator(),
+            mediaSources = mediaSources,
+        )
+        val received = mutableListOf<PlatformInboundEnvelope>()
+        var availableMediaSourceIds = emptySet<String>()
+        val sink = PlatformInboundSink { envelope ->
+            received += envelope
+            availableMediaSourceIds = envelope.message.segments.mapNotNull { segment ->
+                val resourceId = when (segment) {
+                    is AgentMessageSegment.Text -> null
+                    is AgentMessageSegment.Image -> segment.resource.resourceId
+                    is AgentMessageSegment.Audio -> segment.resource.resourceId
+                    is AgentMessageSegment.Video -> segment.resource.resourceId
+                    is AgentMessageSegment.File -> segment.resource.resourceId
+                }
+                resourceId?.takeIf { mediaSources.find(it) != null }
+            }.toSet()
+            PlatformInboundResult.Accepted
+        }
+        val target = MessageRoute(
+            channelId = "qq",
+            conversationId = "private:2000",
+            accountId = "1000",
+            actorId = "2000",
+        )
+        val payload = """{"post_type":"message","message_type":"private","self_id":"1000","user_id":"2000","message_id":"1","message":[{"type":"text","data":{"text":"See these"}},{"type":"reply","data":{"id":"reply-9"}},{"type":"image","data":{"file":"image-token","url":"https://media.invalid/image","name":"photo.png","size":12}},{"type":"record","data":{"file":"audio-token","name":"voice.ogg","size":15}},{"type":"video","data":{"file":"video-token","name":"clip.mp4","size":22}},{"type":"file","data":{"file":"file-token","name":"notes.txt","size":33}}]}"""
+
+        val result = adapter.accept(payload, configuration(), sink)
+
+        assertTrue(result is QqOneBotIngressResult.Forwarded)
+        assertEquals(1, received.size)
+        val message = received.single().message
+        assertEquals("qq", message.origin.channelId)
+        assertEquals("private:2000", message.origin.conversationId)
+        assertEquals("1000", message.origin.accountId)
+        assertEquals("2000", message.origin.actorId)
+        assertEquals(target, message.target)
+        assertEquals(target, message.reference?.route)
+        assertEquals("reply-9", message.reference?.messageId)
+        assertEquals(
+            listOf("text", "image", "audio", "video", "file"),
+            message.segments.map { segment ->
+                when (segment) {
+                    is AgentMessageSegment.Text -> "text"
+                    is AgentMessageSegment.Image -> "image"
+                    is AgentMessageSegment.Audio -> "audio"
+                    is AgentMessageSegment.Video -> "video"
+                    is AgentMessageSegment.File -> "file"
+                }
+            },
+        )
+        val mediaReferences = message.segments.drop(1).map { segment ->
+            when (segment) {
+                is AgentMessageSegment.Image -> segment.resource
+                is AgentMessageSegment.Audio -> segment.resource
+                is AgentMessageSegment.Video -> segment.resource
+                is AgentMessageSegment.File -> segment.resource
+                is AgentMessageSegment.Text -> error("Expected a media segment")
+            }
+        }
+        val expectedResourceIds = listOf(
+            "qq:1000:1:2",
+            "qq:1000:1:3",
+            "qq:1000:1:4",
+            "qq:1000:1:5",
+        )
+        assertEquals(expectedResourceIds, mediaReferences.map(MediaResourceReference::resourceId))
+        assertEquals(
+            listOf("image/*", "audio/*", "video/*", "application/octet-stream"),
+            mediaReferences.map(MediaResourceReference::mediaType),
+        )
+        assertEquals(listOf("photo.png", "voice.ogg", "clip.mp4", "notes.txt"), mediaReferences.map(MediaResourceReference::displayName))
+        assertEquals(expectedResourceIds.toSet(), availableMediaSourceIds)
+        assertTrue(expectedResourceIds.none { mediaSources.find(it) != null })
+    }
+
     @Test
     fun formalAdapterForwardsOnceAndUsesHostIdempotentReceipt() = runBlocking {
         val adapter = QqOneBotInboundAdapter(deduplicator = QqEventDeduplicator())

@@ -122,3 +122,10 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - Meizu 升级前界面显示 3 项可更新。由 UI 将 QQ 更新到 v0.4 后，白名单和 revision 保持不变，更新红点清除。定时任务列表和表单均能打开；显式空的平台选择经进程重启后仍显示「No Selection」。重新选择平台后，一键启动和停止均完成。
 - 新生成的 AndroidTest 专用 APK 安装被系统以 INSTALL_FAILED_USER_RESTRICTED 拒绝。新增的定时任务双目标合成用例、签名更新失败与截断用例目前只确认编译，未执行。
 - 按用户要求，人工验收仍待进行：QQ 登录、真实私聊/群聊及候选观察，DeepSeek 中文回归，真实定时任务自然触发回调，以及正式发布验证。较早的一次独立自然触发探针登记了任务，worker 报告 SUCCEEDED，但没有 Room 会话记录或模型调用，唤醒证据不明确，不计为通过。
+
+## 2026-12-01 · Meizu 合成模型回合与规则页复核
+
+- Meizu 安装的是 v3 QA 精确产出的签名 QQ 与 scheduled-tasks v0.3 插件。实际 App 通过合成 OpenAI-compatible loopback 完成一轮：结构化工具探测结果为支持；服务先返回普通正文，随后仅一次有界纠偏提交 Reply，省略 delayMillis，最后返回空 STOP。界面只出现一条中文 Reply，未显示协议错误。此结果证明合成 loopback 的 App 回合可用，不代表 DeepSeek 真实服务行为。
+- 当前最终规则页对照帧测量为 P95 17ms（对照值 73ms）；76 帧中有 2 帧卡顿，P99 桶位为 250ms。长帧仍应如实披露，不据此声称无卡顿。
+- Meizu 上验证了减少动效设置开启时 Sheet 打开、Android Back 返回和点击遮罩关闭；检查后恢复标准动效。
+- 真实 DeepSeek 中文回归、QQ 登录与实际私聊/群聊及候选观察、定时任务自然触发回调仍待人工验证。自然触发结果暂不记录；本节的合成 loopback 结果不替代这些验收。

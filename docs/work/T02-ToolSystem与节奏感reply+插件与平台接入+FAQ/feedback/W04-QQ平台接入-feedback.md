@@ -138,3 +138,11 @@
 | 差异检查 | `git diff --check` | 通过 | — |
 
 - 正式签名发行插件的 ARM64 在线准备仍待总控验证；本轮不构成发布制品或 QQ 登录、收发验收。
+
+
+## 2026-12-01 · A05 OneBot 媒体边界 JVM 复核
+
+- GPT-6.1 High 独立复核生产 OneBot 入站适配器的合成夹具。formalAdapterNormalizesAllMessageKindsWithStableReferences 覆盖文本、图片、语音、视频和文件五类事件，核对规范化、稳定引用、回复及路由，测试通过。
+- unsupportedMediaReturnsControlledFailureForEveryMediaKind 覆盖正式出站适配器不支持的四类媒体；均返回类型化、不可重试的受控失败，测试通过。
+- :plugins:qq:testDebugUnitTest 共 64 项、15 个 suite，0 failures。用例位置：[入站适配器测试](../../../../plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqOneBotInboundAdapterTest.kt) · [出站媒体测试](../../../../plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqPlatformOutboundMediaTest.kt)
+- 以上均为合成 JVM 证据，不覆盖实际媒体下载、宿主模型投影或真实 QQ 登录与消息收发。只关闭 Checklist 中 A05 正式 OneBot 适配入口这一项；模型投影、设备与其他 A05 验收保持原状态。
