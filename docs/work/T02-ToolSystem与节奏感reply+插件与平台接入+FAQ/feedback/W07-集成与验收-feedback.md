@@ -136,3 +136,10 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - 到期后持续观察 5 分钟：约束已满足、任务保持 ready、App 进程不存在，但没有 worker 尝试或模型调用。执行显式 cmd jobscheduler run --satisfied 后系统回应 Running job；随后仍是 ready 状态、进程不存在，WorkManager SQLite 为 ENQUEUED、attempts=0。该段证据不构成自然回调成功，未确认未启动的原因。
 - 本地 02:33:40 冷启动 App 后，任务在 15 分钟窗口内恰好恢复一次。Room 结果为 (SCHEDULED, SUCCEEDED, 1 次, 延迟 342.2 秒, receiptPending=0)。
 - 主会话历史共 2 个 COMPLETED 轮次及 2 条 APP_TRANSCRIPT DELIVERED 记录，分别对应普通合成回合和冷启动恢复后的合成定时回合，各一条。两次 Reply 都省略 delayMillis，持久结果均为 0。没有外部投递目标连接，也没有使用真实模型。
+
+## 2026-12-01 · Meizu 调度器 ready 状态独立诊断
+
+- 另做小型独立探针，使用未分配真实任务目标和模型的合成任务，计划时间为本地 09:51。精确 QA 进程退出时未执行 force-stop，包状态为 stopped=false；调度任务从 waiting 转为 ready。
+- 显式执行 cmd jobscheduler run --satisfied 后系统回应 Running job。之后 12 次采样仍全部为 ready，App 进程不存在；定向 Android 进程事件日志及 WorkManager/SystemJobService 标签没有相关记录，WorkManager 仍为 ENQUEUED、attempts=0。该结果不证明自然任务已执行。
+- RUN_IN_BACKGROUND 与 RUN_ANY_IN_BACKGROUND 的 AppOp 为默认 allow，standby bucket 为 ACTIVE，系统限制标签为 adaptive_bucket。静态复核未发现具体的 worker 构造或 dispatch 源码缺陷；供应商或 Android 调度原因仍未确定。此前已证明的恢复路径仍只有重新打开 App 后恢复执行。
+- A11 保持待验；本探针不改变其状态。
