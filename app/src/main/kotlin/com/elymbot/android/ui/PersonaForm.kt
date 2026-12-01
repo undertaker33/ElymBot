@@ -139,10 +139,7 @@ private fun PersonaSwitch(label: String, checked: Boolean, enabled: Boolean = tr
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        Switch(
-            checked = checked, onCheckedChange = null, enabled = enabled,
-            colors = SwitchDefaults.colors(checkedThumbColor = PaperTop, checkedTrackColor = Accent),
-        )
+        RightAlignedSwitch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 

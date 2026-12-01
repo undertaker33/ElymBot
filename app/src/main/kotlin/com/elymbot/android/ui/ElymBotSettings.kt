@@ -1,6 +1,11 @@
 package com.elymbot.android.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -10,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -18,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
 import com.elymbot.android.data.AppearanceMode
+import com.elymbot.android.data.MotionMode
 
 @Composable
 internal fun SettingsPage(
@@ -29,9 +36,13 @@ internal fun SettingsPage(
     footerClearance: Dp,
     onAbout: () -> Unit,
     onFaq: () -> Unit,
+    motionMode: MotionMode = MotionMode.STANDARD,
+    onMotionModeChange: (MotionMode) -> Unit = {},
+    hasAppUpdate: Boolean = false,
 ) {
     var editing by remember { mutableStateOf(false) }
     var appearanceOpen by remember { mutableStateOf(false) }
+    var motionOpen by remember { mutableStateOf(false) }
     val browseScroll = rememberScrollState()
     PrimaryPage(
         R.string.elym_settings, current, footerClearance,
@@ -39,11 +50,39 @@ internal fun SettingsPage(
         isScrollInProgress = { browseScroll.isScrollInProgress },
     ) { query, clearance ->
         val groups = listOf(
-            listOf(SettingsEntry(stringResource(R.string.elym_appearance), R.drawable.elym_settings) { appearanceOpen = true }),
-            listOf(SettingsEntry(stringResource(R.string.elym_command_names), R.drawable.elym_sliders) { editing = true }),
             listOf(
-                SettingsEntry(stringResource(R.string.elym_faq), R.drawable.elym_info, onFaq),
-                SettingsEntry(stringResource(R.string.elym_about), R.drawable.elym_info, onAbout),
+                SettingsEntry(
+                    title = stringResource(R.string.elym_appearance),
+                    icon = R.drawable.elym_settings,
+                    onClick = { appearanceOpen = true },
+                ),
+                SettingsEntry(
+                    title = stringResource(R.string.elym_motion),
+                    icon = R.drawable.elym_motion,
+                    valueLabel = stringResource(motionMode.label),
+                    onClick = { motionOpen = true },
+                ),
+            ),
+            listOf(
+                SettingsEntry(
+                    title = stringResource(R.string.elym_command_names),
+                    icon = R.drawable.elym_sliders,
+                    onClick = { editing = true },
+                ),
+            ),
+            listOf(
+                SettingsEntry(
+                    title = stringResource(R.string.elym_faq),
+                    icon = R.drawable.elym_info,
+                    onClick = onFaq,
+                ),
+                SettingsEntry(
+                    title = stringResource(R.string.elym_about),
+                    icon = R.drawable.elym_info,
+                    badgeDot = hasAppUpdate,
+                    badgeDotDescription = if (hasAppUpdate) stringResource(R.string.elym_update_badge) else null,
+                    onClick = onAbout,
+                ),
             ),
         ).map { entries -> entries.filter { query.matchesPageSearch(it.title) } }.filter { it.isNotEmpty() }
         val scroll = if (query == null) browseScroll else key(query) { rememberScrollState() }
@@ -67,6 +106,25 @@ internal fun SettingsPage(
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp)
                             .selectable(selected, role = Role.RadioButton, onClick = { onAppearanceModeChange(mode) })
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        RadioButton(selected = selected, onClick = null)
+                        Text(stringResource(mode.label), color = Ink, fontSize = 15.sp)
+                    }
+                }
+            }
+        }
+    }
+    if (current && motionOpen) {
+        Sheet(stringResource(R.string.elym_motion), { motionOpen = false }) {
+            Column(Modifier.fillMaxWidth().selectableGroup()) {
+                for (mode in listOf(MotionMode.STANDARD, MotionMode.REDUCED)) {
+                    val selected = mode == motionMode
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .selectable(selected, role = Role.RadioButton, onClick = { onMotionModeChange(mode) })
                             .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -108,22 +166,55 @@ private val AppearanceMode.label: Int
         AppearanceMode.DARK -> R.string.elym_appearance_dark
     }
 
-private data class SettingsEntry(val title: String, val icon: Int, val onClick: () -> Unit)
+private val MotionMode.label: Int
+    get() = when (this) {
+        MotionMode.STANDARD -> R.string.elym_motion_standard
+        MotionMode.REDUCED -> R.string.elym_motion_reduced
+    }
+
+private data class SettingsEntry(
+    val title: String,
+    val icon: Int,
+    val valueLabel: String? = null,
+    val badgeDot: Boolean = false,
+    val badgeDotDescription: String? = null,
+    val onClick: () -> Unit,
+)
 
 @Composable
 private fun SettingsGroup(entries: List<SettingsEntry>) {
+    val reduced = LocalReducedMotion.current
     Group {
         entries.forEachIndexed { index, entry ->
             if (index > 0) HorizontalDivider(Modifier.padding(start = 56.dp, end = 16.dp), color = Line)
+            val interaction = remember { MutableInteractionSource() }
+            val pressed by interaction.collectIsPressedAsState()
+            val scale = animateFloatAsState(
+                targetValue = if (pressed && !reduced) 0.988f else 1f,
+                animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+                label = "Settings row press",
+            )
             Row(
                 Modifier.fillMaxWidth().height(58.dp)
-                    .clickable(role = Role.Button, onClick = entry.onClick)
+                    .graphicsLayer { val s = scale.value; scaleX = s; scaleY = s }
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = ripple(bounded = true),
+                        role = Role.Button,
+                        onClick = entry.onClick,
+                    )
                     .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(painterResource(entry.icon), null, Modifier.size(24.dp), tint = Accent)
                 Text(entry.title, Modifier.weight(1f), color = Ink, fontSize = 16.sp)
+                if (entry.valueLabel != null) {
+                    Text(entry.valueLabel, color = Muted, fontSize = 13.sp)
+                }
+                if (entry.badgeDot) {
+                    UpdateDot(contentDescription = entry.badgeDotDescription)
+                }
                 Icon(painterResource(R.drawable.elym_chevron), null, Modifier.size(16.dp), tint = Muted)
             }
         }

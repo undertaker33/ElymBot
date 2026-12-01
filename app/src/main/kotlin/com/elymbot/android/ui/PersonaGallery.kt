@@ -1,7 +1,12 @@
 package com.elymbot.android.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -19,6 +24,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,10 +84,12 @@ internal fun GalleryPage(
             TagChip(stringResource(R.string.elym_add_tag)) { addingTag = true }
         },
     ) { query, clearance ->
-        val visible = personas.filter {
-            (!favoritesOnly || it.favorite) && (tag == null || tag in it.tags) &&
-                (query.matchesPageSearch(it.name, it.description, it.prompt) ||
-                    it.tags.any { value -> query.matchesPageSearch(value) })
+        val visible = remember(personas, favoritesOnly, tag, query) {
+            personas.filter {
+                (!favoritesOnly || it.favorite) && (tag == null || tag in it.tags) &&
+                    (query.matchesPageSearch(it.name, it.description, it.prompt) ||
+                        it.tags.any { value -> query.matchesPageSearch(value) })
+            }
         }
         key(query) {
             LazyVerticalGrid(
@@ -95,17 +103,22 @@ internal fun GalleryPage(
                 verticalArrangement = Arrangement.spacedBy(11.dp),
             ) {
                 if (query == null && setupGuide != null) {
-                    item(key = "setup-guide", span = { GridItemSpan(maxLineSpan) }) { setupGuide() }
+                    item(key = "setup-guide", span = { GridItemSpan(maxLineSpan) }, contentType = "guide") { setupGuide() }
                 }
                 if (visible.isEmpty()) {
-                    item(key = "no-personas", span = { GridItemSpan(maxLineSpan) }) {
+                    item(key = "no-personas", span = { GridItemSpan(maxLineSpan) }, contentType = "empty") {
                         val clearFilter: (@Composable () -> Unit)? = if (query == null) {
                             { Action(stringResource(R.string.elym_clear_filter), { favoritesOnly = false; customTag = null }) }
                         } else null
                         EmptyMessage(stringResource(R.string.elym_no_personas), R.drawable.elym_search, clearFilter)
                     }
                 }
-                itemsIndexed(visible, key = { _, item -> item.id }, span = { index, _ -> GridItemSpan(if (index == 0) maxLineSpan else 1) }) { index, item ->
+                itemsIndexed(
+                    visible,
+                    key = { _, item -> item.id },
+                    span = { index, _ -> GridItemSpan(if (index == 0) maxLineSpan else 1) },
+                    contentType = { index, _ -> if (index == 0) "featured" else "card" },
+                ) { index, item ->
                     GalleryCard(item, index == 0, item.id == activeId, unread && item.id == activeId) { onOpen(item) }
                 }
             }
@@ -183,23 +196,62 @@ private fun AddPersonaTagSheet(
     }
 }
 
+private val GalleryCardShape = RoundedCornerShape(22.dp)
+private val GalleryCardScrim = Brush.verticalGradient(0.29f to Color.Transparent, 0.65f to Color(0x80150E13), 1f to Color(0xE8150E13))
+private val ActiveBadgeBg = Color(0xFFFAE8C7)
+private val ActiveBadgeFg = Color(0xFF512F23)
+
 @Composable
 private fun GalleryCard(persona: PersonaCard, featured: Boolean, active: Boolean, unread: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(18.dp)
+    val reduced = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressProgress = animateFloatAsState(
+        targetValue = if (pressed && !reduced) 1f else 0f,
+        animationSpec = if (reduced) snap() else tween(560, easing = NeonMotion.SpringBouncyEasing),
+        label = "Persona card press",
+    )
     Box(
-        Modifier.fillMaxWidth().aspectRatio(if (featured) 1.79f else 1.06f).shadow(2.dp, shape)
-            .clip(shape).background(Accent).clickable(onClick = onClick),
+        Modifier
+            .fillMaxWidth()
+            .aspectRatio(if (featured) 1.79f else 1.06f)
+            .graphicsLayer {
+                val p = pressProgress.value
+                if (p != 0f) {
+                    val s = 1f - 0.04f * p
+                    scaleX = s
+                    scaleY = s
+                }
+            }
+            .shadow(3.dp, GalleryCardShape)
+            .clip(GalleryCardShape)
+            .background(Accent)
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true),
+                onClick = onClick,
+            ),
     ) {
-        PersonaImage(persona, Modifier.matchParentSize())
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(0.29f to Color.Transparent, 0.65f to Color(0x80150E13), 1f to Color(0xE8150E13))))
+        PersonaImage(
+            persona,
+            Modifier.matchParentSize().graphicsLayer {
+                val p = pressProgress.value
+                if (p != 0f) {
+                    val s = 1f + 0.04f * p
+                    scaleX = s
+                    scaleY = s
+                }
+            },
+        )
+        Box(Modifier.matchParentSize().background(GalleryCardScrim))
         if (active) Row(
-            Modifier.align(Alignment.TopStart).padding(11.dp).background(Color(0xFFFAE8C7), CircleShape)
+            Modifier.align(Alignment.TopStart).padding(11.dp).background(ActiveBadgeBg, CircleShape)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(R.drawable.elym_check), null, Modifier.size(13.dp), tint = Color(0xFF512F23))
-            Text(stringResource(R.string.elym_active), color = Color(0xFF512F23), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(R.drawable.elym_check), null, Modifier.size(13.dp), tint = ActiveBadgeFg)
+            Text(stringResource(R.string.elym_active), color = ActiveBadgeFg, fontSize = 10.sp, fontWeight = FontWeight.Bold)
         }
         if (unread) Box(Modifier.align(Alignment.TopEnd).padding(11.dp)) { Badge(stringResource(R.string.elym_unread)) }
         Column(Modifier.align(Alignment.BottomStart).padding(if (featured) 16.dp else 12.dp)) {

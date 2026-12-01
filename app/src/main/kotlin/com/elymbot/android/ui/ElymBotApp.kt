@@ -1,19 +1,27 @@
 package com.elymbot.android.ui
 
-import androidx.activity.compose.BackHandler
+import android.animation.ValueAnimator
+import androidx.activity.BackEventCompat
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
@@ -22,7 +30,8 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.layout.layout
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
@@ -61,11 +70,13 @@ internal class ElymBotViewModel(val service: ElymBotUiService) : ViewModel() {
         }
     }
 }
+
 private enum class Page(val title: Int, val icon: Int) {
     Gallery(R.string.elym_persona, R.drawable.elym_person),
     Models(R.string.elym_config, R.drawable.elym_sliders),
     Platform(R.string.elym_platform, R.drawable.elym_platform),
     Qq(R.string.elym_plugin_qq, R.drawable.elym_platform),
+    QqRules(R.string.elym_qq_rules, R.drawable.elym_sliders),
     Plugins(R.string.elym_plugins, R.drawable.elym_plugin),
     Settings(R.string.elym_settings, R.drawable.elym_settings),
     About(R.string.elym_about, R.drawable.elym_settings),
@@ -76,14 +87,22 @@ private enum class Page(val title: Int, val icon: Int) {
     Sessions(R.string.elym_sessions, R.drawable.elym_chat),
 }
 
+private enum class NavTransitionKind {
+    Tab,
+    Forward,
+    Container,
+    Back,
+}
+
 private data class Destination(
     val page: Page = Page.Gallery,
     val mainId: String? = null,
     val ownerId: String? = null,
     val sessionId: String? = null,
     val title: String = "",
-    val entryOffset: Dp = 0.dp,
+    val transition: NavTransitionKind = NavTransitionKind.Tab,
     val backPages: List<Page> = emptyList(),
+    val rulesEntry: Int = 0,
 ) {
     val depth: Int
         get() {
@@ -93,6 +112,7 @@ private data class Destination(
                 Page.Sessions -> sessionsDepth
                 Page.About, Page.Faq -> 1
                 Page.Qq -> 1 + backPages.size
+                Page.QqRules -> 2 + backPages.size
                 Page.AppSetup -> 1 + backPages.size
                 Page.ScheduledTasks -> 2
                 else -> 0
@@ -100,15 +120,19 @@ private data class Destination(
         }
     val displayedChatId: String? get() = if (page == Page.Chat) sessionId ?: mainId else null
     val key: String get() = "${page.name}:$mainId:$ownerId:$sessionId" +
-        if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")
+        (if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")) +
+        (if (page == Page.QqRules) ":$rulesEntry" else "")
 
-    fun back(): Destination = backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
-        Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
-        Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
-        Page.About, Page.Faq -> Destination(Page.Settings)
-        Page.Qq -> Destination(Page.Platform)
-        Page.ScheduledTasks -> Destination(Page.Chat, mainId = mainId)
-        else -> Destination()
+    fun back(): Destination = when (page) {
+        Page.QqRules -> copy(page = Page.Qq)
+        else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
+            Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
+            Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
+            Page.About, Page.Faq -> Destination(Page.Settings)
+            Page.Qq -> Destination(Page.Platform)
+            Page.ScheduledTasks -> Destination(Page.Chat, mainId = mainId)
+            else -> Destination()
+        }
     }
 
     companion object {
@@ -119,15 +143,20 @@ private data class Destination(
                 val restoredPage = Page.valueOf(page)
                 // Earlier versions opened configuration over the current chat.
                 val target = if (restoredPage == Page.Models && (main.isNotEmpty() || session.isNotEmpty())) Page.Chat else restoredPage
-                Destination(target, main.ifEmpty { null }, owner.ifEmpty { null }, session.ifEmpty { null }, title,
-                    backPages = saved.drop(5).map(Page::valueOf))
+                Destination(
+                    target,
+                    main.ifEmpty { null },
+                    owner.ifEmpty { null },
+                    session.ifEmpty { null },
+                    title,
+                    backPages = saved.drop(5).map(Page::valueOf),
+                )
             },
         )
     }
 }
 
 private val RootPages = listOf(Page.Gallery, Page.Models, Page.Platform, Page.Plugins, Page.Settings)
-private val RootDestinations = RootPages.map { DockDestination(it.title, it.icon) }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -135,8 +164,8 @@ internal fun ElymBotApp(
     service: ElymBotUiService,
     appearanceMode: AppearanceMode,
     darkTheme: Boolean,
-    motionMode: MotionMode,
-    onMotionModeChange: (MotionMode) -> Unit,
+    motionMode: MotionMode = MotionMode.STANDARD,
+    onMotionModeChange: (MotionMode) -> Unit = {},
     onAppearanceModeChange: (AppearanceMode) -> Unit,
 ) {
     val model: ElymBotViewModel = viewModel { ElymBotViewModel(service) }
@@ -150,12 +179,20 @@ internal fun ElymBotApp(
     val tasksAvailable by tasksAvailability.collectAsStateWithLifecycle(false)
     val appUpdate by service.appUpdate.collectAsStateWithLifecycle(AppUpdateState())
     val pluginManagement by service.pluginManagement.collectAsStateWithLifecycle(initialValue = null)
+    val qqInstalledWithoutMain = mainId == null &&
+        pluginManagement?.installed?.any { it.pluginId == QqPluginId } == true
+    val selectedLaunchPlatformIds by service.selectedLaunchPlatformIds.collectAsStateWithLifecycle(emptySet())
     val platformState by key(service, mainId) {
         val updates = remember { mainId?.let(service::platformConnections) ?: flowOf<PlatformConnectionsState?>(null) }
         updates.collectAsStateWithLifecycle(initialValue = null)
     }
     val qqConnection = platformState?.takeIf { it.authorized }?.connections
         ?.firstOrNull { it.pluginId == QqPluginId && it.availability != PlatformAvailability.NotInstalled }
+    val qqSettingsSession = mainId?.takeIf { qqConnection?.enabled == true }
+    val qqPolicyState = key(service, qqSettingsSession) {
+        val policy = remember { qqSettingsSession?.let(service::qqPlatformSettings) ?: flowOf(null) }
+        policy.collectAsStateWithLifecycle(initialValue = null)
+    }
     var dismissedUpdateId by rememberSaveable { mutableStateOf<String?>(null) }
     var requestedUpdateId by rememberSaveable { mutableStateOf<String?>(null) }
     val availableUpdate = appUpdate.availableUpdate?.takeIf { appUpdate.status == AppUpdateUiStatus.UpdateAvailable }
@@ -165,6 +202,7 @@ internal fun ElymBotApp(
     val commands by service.commandNames.collectAsStateWithLifecycle(emptyMap())
     val stateHolder = rememberSaveableStateHolder()
     var destination by rememberSaveable(stateSaver = Destination.Saver) { mutableStateOf(Destination()) }
+    var qqRulesEntry by remember { mutableIntStateOf(0) }
     var dockConfigurationCategory by rememberSaveable { mutableStateOf(ConfigurationCategory.Models) }
     var faqConfigurationCategory by rememberSaveable { mutableStateOf(ConfigurationCategory.Models) }
     var dockPluginTab by rememberSaveable { mutableStateOf(PluginTab.Discover) }
@@ -173,27 +211,78 @@ internal fun ElymBotApp(
     var personaForm by remember { mutableStateOf<PersonaCard?>(null) }
     var deletePersona by remember { mutableStateOf<PersonaCard?>(null) }
     val active = personas.firstOrNull { it.id == main?.personaId }
-    fun navigate(next: Destination, returning: Boolean = false) {
+    val reducedMotion = motionMode == MotionMode.REDUCED || !ValueAnimator.areAnimatorsEnabled()
+
+    val backProgress = remember { Animatable(0f) }
+    var backFromRight by remember { mutableStateOf(false) }
+
+    fun navigate(next: Destination, returning: Boolean = false, container: Boolean = false) {
         if (destination.key != next.key) focusManager.clearFocus(force = true)
-        val offset = when {
-            returning || destination.depth > next.depth -> (-13).dp
-            next.depth == 0 -> 6.dp
-            else -> 17.dp
+        val kind = when {
+            returning || destination.depth > next.depth -> NavTransitionKind.Back
+            container -> NavTransitionKind.Container
+            next.depth == 0 -> NavTransitionKind.Tab
+            else -> NavTransitionKind.Forward
         }
-        destination = next.copy(entryOffset = offset)
+        destination = next.copy(transition = kind)
     }
     val back = { navigate(destination.back(), returning = true) }
-    BackHandler(destination.page != Page.Gallery || destination.backPages.isNotEmpty(), back)
+    val canNavigateBack = destination.page != Page.Gallery || destination.backPages.isNotEmpty()
+    PredictiveBackHandler(enabled = canNavigateBack) { progressFlow ->
+        try {
+            progressFlow.collect { event ->
+                backFromRight = event.swipeEdge == BackEventCompat.EDGE_RIGHT
+                if (!reducedMotion) {
+                    backProgress.snapTo(event.progress.coerceIn(0f, 1f))
+                }
+            }
+            backProgress.snapTo(0f)
+            back()
+        } catch (cancelled: CancellationException) {
+            if (reducedMotion) {
+                backProgress.snapTo(0f)
+            } else {
+                backProgress.animateTo(0f, NeonMotion.plushSpring())
+            }
+            throw cancelled
+        }
+    }
+
     val visibleChatId = destination.displayedChatId
     LifecycleStartEffect(visibleChatId) {
         model.perform { service.setViewedConversation(visibleChatId) }
         onStopOrDispose { model.perform { service.setViewedConversation(null) } }
     }
 
-    ElymBotTheme(darkTheme) {
+    val dockDestinations = remember(pluginManagement?.hasAvailableUpdates, availableUpdate != null) {
+        val hasPluginUpdates = pluginManagement?.hasAvailableUpdates == true
+        val hasAppUpdate = availableUpdate != null
+        RootPages.map { page ->
+            when (page) {
+                Page.Plugins -> DockDestination(
+                    page.title,
+                    page.icon,
+                    badgeDot = hasPluginUpdates,
+                    badgeDotDescription = if (hasPluginUpdates) R.string.elym_plugin_update_badge else null,
+                )
+                Page.Settings -> DockDestination(
+                    page.title,
+                    page.icon,
+                    badgeDot = hasAppUpdate,
+                    badgeDotDescription = if (hasAppUpdate) R.string.elym_update_badge else null,
+                )
+                else -> DockDestination(page.title, page.icon)
+            }
+        }
+    }
+
+    ElymBotTheme(dark = darkTheme, reducedMotion = reducedMotion) {
         val pageBackground = pageBackgroundBrush()
         val imeVisible = WindowInsets.isImeVisible
         val density = LocalDensity.current
+        val gestureActive by remember(reducedMotion) {
+            derivedStateOf { !reducedMotion && backProgress.value > 0.01f }
+        }
         Box(
             Modifier.fillMaxSize()
                 .background(pageBackground)
@@ -201,72 +290,136 @@ internal fun ElymBotApp(
         ) {
             AnimatedContent(
                 targetState = destination,
-                modifier = Modifier.fillMaxSize().clipToBounds(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .graphicsLayer {
+                        val gestureProgress = if (reducedMotion) 0f else backProgress.value
+                        if (gestureProgress > 0.001f) {
+                            val s = 1f - gestureProgress * 0.12f
+                            scaleX = s
+                            scaleY = s
+                            val dir = if (backFromRight) -1f else 1f
+                            translationX = dir * gestureProgress * with(density) { 36.dp.toPx() }
+                            shadowElevation = gestureProgress * with(density) { 24.dp.toPx() }
+                            shape = RoundedCornerShape((gestureProgress * 30f).dp)
+                            clip = true
+                        }
+                    },
                 contentKey = { it.key },
                 label = "Page navigation",
                 transitionSpec = {
-                    (EnterTransition.None togetherWith ExitTransition.KeepUntilTransitionsFinished).using(null)
+                    if (reducedMotion) {
+                        (EnterTransition.None togetherWith ExitTransition.None).using(null)
+                    } else {
+                        val kind = targetState.transition
+                        val enter: EnterTransition
+                        val exit: ExitTransition
+                        val zIndex: Float
+                        when (kind) {
+                            NavTransitionKind.Container -> {
+                                val d = NeonMotion.PageContainerMillis
+                                val ease = NeonMotion.SpringSpatialEasing
+                                enter = slideInVertically(tween(d, easing = ease)) { with(density) { 26.dp.roundToPx() } } +
+                                    scaleIn(tween(d, easing = ease), initialScale = 0.91f, transformOrigin = TransformOrigin(0.5f, 0.5f)) +
+                                    fadeIn(tween(160, easing = NeonMotion.EaseEffects), initialAlpha = 0.84f)
+                                exit = ExitTransition.KeepUntilTransitionsFinished
+                                zIndex = 2f
+                            }
+                            NavTransitionKind.Forward -> {
+                                val d = NeonMotion.PageForwardMillis
+                                val ease = NeonMotion.SpringForwardEasing
+                                enter = slideInHorizontally(tween(d, easing = ease)) { with(density) { 30.dp.roundToPx() } } +
+                                    scaleIn(tween(d, easing = ease), initialScale = 0.972f) +
+                                    fadeIn(tween(180, easing = NeonMotion.EaseEffects), initialAlpha = 0.80f)
+                                exit = ExitTransition.KeepUntilTransitionsFinished
+                                zIndex = 2f
+                            }
+                            NavTransitionKind.Tab -> {
+                                val d = NeonMotion.PageTabMillis
+                                val ease = NeonMotion.SpringTabEasing
+                                enter = slideInVertically(tween(d, easing = ease)) { with(density) { 11.dp.roundToPx() } } +
+                                    scaleIn(tween(d, easing = ease), initialScale = 0.985f) +
+                                    fadeIn(tween(180, easing = NeonMotion.EaseEffects), initialAlpha = 0.72f)
+                                exit = ExitTransition.KeepUntilTransitionsFinished
+                                zIndex = 2f
+                            }
+                            NavTransitionKind.Back -> {
+                                enter = scaleIn(tween(NeonMotion.PageBackInMillis, easing = NeonMotion.SpringBackInEasing), initialScale = 0.955f) +
+                                    fadeIn(tween(240, easing = NeonMotion.EaseEffects), initialAlpha = 0.82f)
+                                exit = slideOutHorizontally(tween(NeonMotion.PageBackOutMillis, easing = NeonMotion.SpringBackOutEasing)) {
+                                    with(density) { 40.dp.roundToPx() }
+                                } +
+                                    scaleOut(tween(NeonMotion.PageBackOutMillis, easing = NeonMotion.SpringBackOutEasing), targetScale = 0.88f) +
+                                    fadeOut(tween(240, easing = NeonMotion.SpringBackOutEasing))
+                                zIndex = 0f
+                            }
+                        }
+                        ContentTransform(enter, exit, targetContentZIndex = zIndex, sizeTransform = null)
+                    }
                 },
             ) { screen ->
                 val current = screen.key == destination.key
-                val offset = tween<IntOffset>(PrimaryMotion.FullMillis, easing = PrimaryMotion.Movement)
-                val fade = tween<Float>(PrimaryMotion.FullMillis, easing = PrimaryMotion.Movement)
-                val bodyMotion = Modifier.animateEnterExit(
-                    enter = slideInHorizontally(offset) { with(density) { screen.entryOffset.roundToPx() } } +
-                        fadeIn(fade, initialAlpha = 0.35f),
-                    exit = ExitTransition.None,
-                    label = "Page content entry",
-                )
+                val bodyMotion = Modifier
                 val backFromScreen = { if (destination.key == screen.key) back() }
                 val persona = if (screen.sessionId == null && screen.page == Page.Chat) active
                     else personas.firstOrNull { it.id == screen.ownerId }
                 val footerClearance = if (screen.depth == 0 && !imeVisible) {
                     FloatingNavigationClearance
                 } else 0.dp
-                Box(
-                    Modifier.fillMaxSize().layout { measurable, constraints ->
-                        val page = measurable.measure(constraints)
-                        layout(page.width, page.height) {
-                            // Let the previous page clear its transient state without placing its UI.
-                            if (current) page.place(0, 0)
-                        }
-                    },
-                ) {
+                Box(Modifier.fillMaxSize().background(pageBackground)) {
                     CompositionLocalProvider(LocalPageBodyMotion provides bodyMotion) {
                         when (screen.page) {
-                            Page.Gallery -> stateHolder.SaveableStateProvider(screen.key) { GalleryPage(
-                                model, personas, personaTags, main?.personaId, main?.unread == true, current, footerClearance,
-                                { if (current) personaForm = PersonaCard() },
-                                setupGuide = if (appGuide.status == AppGuideStatus.NeedsSetup) {
-                                    {
-                                        AppSetupBanner(
-                                            onOpen = { if (current) navigate(Destination(Page.AppSetup)) },
-                                            onSkip = { if (current) model.perform { service.skipAppGuide() } },
-                                        )
+                            Page.Gallery -> stateHolder.SaveableStateProvider(screen.key) {
+                                GalleryPage(
+                                    model, personas, personaTags, main?.personaId, main?.unread == true, current, footerClearance,
+                                    { if (current) personaForm = PersonaCard() },
+                                    setupGuide = if (appGuide.status == AppGuideStatus.NeedsSetup) {
+                                        {
+                                            AppSetupBanner(
+                                                onOpen = { if (current) navigate(Destination(Page.AppSetup)) },
+                                                onSkip = { if (current) model.perform { service.skipAppGuide() } },
+                                            )
+                                        }
+                                    } else null,
+                                ) { selected ->
+                                    val target = main
+                                    if (current && target != null) {
+                                        if (selected.id == target.personaId) {
+                                            navigate(Destination(Page.Chat, mainId = target.id), container = true)
+                                        } else {
+                                            navigate(Destination(Page.Sessions, ownerId = selected.id), container = true)
+                                        }
                                     }
-                                } else null,
-                            ) { selected ->
-                                val target = main
-                                if (current && target != null) {
-                                    if (selected.id == target.personaId) navigate(Destination(Page.Chat, mainId = target.id))
-                                    else navigate(Destination(Page.Sessions, ownerId = selected.id))
                                 }
-                            } }
+                            }
                             Page.Models -> stateHolder.SaveableStateProvider(screen.key) {
                                 val fromFaq = screen.backPages.lastOrNull() == Page.Faq
-                                ConfigurationPage(model, config, current, footerClearance,
+                                ConfigurationPage(
+                                    model, config, current, footerClearance,
                                     category = if (fromFaq) faqConfigurationCategory else dockConfigurationCategory,
                                     onCategoryChange = { category ->
                                         if (current) {
                                             if (fromFaq) faqConfigurationCategory = category else dockConfigurationCategory = category
                                         }
                                     },
-                                    onBack = backFromScreen.takeIf { screen.backPages.isNotEmpty() })
+                                    onBack = backFromScreen.takeIf { screen.backPages.isNotEmpty() },
+                                )
                             }
                             Page.Settings -> stateHolder.SaveableStateProvider(screen.key) {
-                                SettingsPage(model, commands, current, appearanceMode, onAppearanceModeChange, footerClearance,
+                                SettingsPage(
+                                    model = model,
+                                    names = commands,
+                                    current = current,
+                                    appearanceMode = appearanceMode,
+                                    onAppearanceModeChange = onAppearanceModeChange,
+                                    footerClearance = footerClearance,
                                     onAbout = { if (current) navigate(Destination(Page.About)) },
-                                    onFaq = { if (current) navigate(Destination(Page.Faq)) })
+                                    onFaq = { if (current) navigate(Destination(Page.Faq)) },
+                                    motionMode = motionMode,
+                                    onMotionModeChange = onMotionModeChange,
+                                    hasAppUpdate = availableUpdate != null,
+                                )
                             }
                             Page.About -> AboutPage(
                                 backFromScreen, appUpdate,
@@ -302,7 +455,6 @@ internal fun ElymBotApp(
                                             FaqAction.Qq -> mainId?.takeIf { qqConnection != null }?.let {
                                                 Destination(Page.Qq, mainId = it, backPages = faqBack)
                                             }
-                                            else -> null
                                         }
                                         if (page != null) navigate(page)
                                     }
@@ -327,20 +479,36 @@ internal fun ElymBotApp(
                             )
                             Page.Plugins -> stateHolder.SaveableStateProvider(screen.key) {
                                 val fromFaq = screen.backPages.lastOrNull() == Page.Faq
-                                PluginsPage(model, pluginManagement, current, footerClearance,
+                                PluginsPage(
+                                    model, pluginManagement, current, footerClearance,
                                     tab = if (fromFaq) faqPluginTab else dockPluginTab,
                                     onTabChange = { tab ->
                                         if (current) {
                                             if (fromFaq) faqPluginTab = tab else dockPluginTab = tab
                                         }
                                     },
-                                    onBack = backFromScreen.takeIf { fromFaq })
+                                    onBack = backFromScreen.takeIf { fromFaq },
+                                    onOpenQq = mainId?.takeIf { qqConnection != null }?.let { id ->
+                                        { if (current) navigate(Destination(Page.Qq, mainId = id, backPages = listOf(Page.Plugins))) }
+                                    },
+                                    onOpenTasks = mainId?.takeIf { tasksAvailable }?.let { id ->
+                                        { if (current) navigate(Destination(Page.ScheduledTasks, mainId = id, backPages = listOf(Page.Plugins))) }
+                                    },
+                                )
                             }
                             Page.Platform -> stateHolder.SaveableStateProvider(screen.key) {
                                 PlatformPage(
-                                    platformState, current, footerClearance,
+                                    state = platformState,
+                                    current = current,
+                                    footerClearance = footerClearance,
                                     onQq = { if (current && mainId != null && qqConnection != null) navigate(Destination(Page.Qq, mainId = mainId)) },
                                     onPlugins = if (pluginManagement != null) ({ if (current) navigate(Destination(Page.Plugins)) }) else null,
+                                    onActivatePersona = if (qqInstalledWithoutMain) {
+                                        { if (current) navigate(Destination(Page.Gallery)) }
+                                    } else null,
+                                    model = model,
+                                    sessionId = mainId,
+                                    selectedLaunchIds = selectedLaunchPlatformIds,
                                 )
                             }
                             Page.Qq -> QqPlatformPage(
@@ -352,6 +520,18 @@ internal fun ElymBotApp(
                                         navigate(Destination(Page.Plugins))
                                     }
                                 }) else null,
+                                onEditRules = {
+                                    if (current) {
+                                        qqRulesEntry += 1
+                                        navigate(screen.copy(page = Page.QqRules, rulesEntry = qqRulesEntry))
+                                    }
+                                },
+                                policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
+                            )
+                            Page.QqRules -> QqRulesScreen(
+                                model, mainId?.takeIf { it == screen.mainId }, qqConnection?.takeIf { mainId == screen.mainId },
+                                current, backFromScreen,
+                                policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
                             )
                             Page.ScheduledTasks -> screen.mainId?.let { id ->
                                 ScheduledTasksPage(model, id, active?.name.orEmpty(), current, id == mainId && tasksAvailable, backFromScreen)
@@ -381,30 +561,50 @@ internal fun ElymBotApp(
                     }
                 }
             }
+
+            if (gestureActive) {
+                PredictiveBackEdgeDroplet(
+                    progress = backProgress.value,
+                    fromRight = backFromRight,
+                    modifier = Modifier
+                        .align(if (backFromRight) Alignment.CenterEnd else Alignment.CenterStart)
+                        .padding(horizontal = 8.dp),
+                )
+            }
+
             var selectedRoot by remember {
-                mutableStateOf(destination.page.takeIf { destination.depth == 0 } ?: when (destination.page) {
-                    Page.About, Page.Faq -> Page.Settings
-                    Page.Qq -> if (destination.backPages.isEmpty()) Page.Platform else Page.Settings
-                    Page.AppSetup -> destination.backPages.lastOrNull()?.let { Page.Settings } ?: Page.Gallery
-                    else -> Page.Gallery
-                })
+                mutableStateOf(
+                    destination.page.takeIf { destination.depth == 0 } ?: when (destination.page) {
+                        Page.About, Page.Faq -> Page.Settings
+                        Page.Qq, Page.QqRules -> if (destination.backPages.isEmpty()) Page.Platform else Page.Settings
+                        Page.AppSetup -> destination.backPages.lastOrNull()?.let { Page.Settings } ?: Page.Gallery
+                        else -> Page.Gallery
+                    },
+                )
             }
             SideEffect { if (destination.depth == 0) selectedRoot = destination.page }
             AnimatedVisibility(
                 visible = destination.depth == 0 && !imeVisible,
                 modifier = Modifier.align(Alignment.BottomCenter),
-                enter = slideInVertically(tween(PrimaryMotion.FullMillis, easing = PrimaryMotion.Movement)) { it } +
-                    fadeIn(tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade)),
-                exit = slideOutVertically(tween(PrimaryMotion.FullMillis, easing = PrimaryMotion.Movement)) { it } +
-                    fadeOut(tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade)),
+                enter = if (reducedMotion) EnterTransition.None else {
+                    slideInVertically(tween(NeonMotion.DockVisibilityMillis, easing = NeonMotion.SpringSpatialEasing)) {
+                        it + with(density) { 26.dp.roundToPx() }
+                    } + scaleIn(tween(NeonMotion.DockVisibilityMillis, easing = NeonMotion.SpringSpatialEasing), initialScale = 0.93f) +
+                        fadeIn(tween(340, easing = NeonMotion.EaseEffects))
+                },
+                exit = if (reducedMotion) ExitTransition.None else {
+                    slideOutVertically(tween(260, easing = NeonMotion.SmoothExitEasing)) {
+                        it + with(density) { 26.dp.roundToPx() }
+                    } + scaleOut(tween(260, easing = NeonMotion.SmoothExitEasing), targetScale = 0.93f) +
+                        fadeOut(tween(200, easing = NeonMotion.SmoothExitEasing))
+                },
                 label = "Root navigation",
             ) {
                 val selected = if (destination.depth == 0) destination.page else selectedRoot
-                FloatingNavigationDock(RootDestinations, RootPages.indexOf(selected), onSelect = { index ->
+                FloatingNavigationDock(dockDestinations, RootPages.indexOf(selected), onSelect = { index ->
                     if (destination.depth == 0) navigate(Destination(RootPages[index]))
                 })
             }
-
         }
         personaForm?.let { existing ->
             PersonaForm(existing, personaTags, existing.id == main?.personaId, { personaForm = null }) { edited, makeGlobal ->

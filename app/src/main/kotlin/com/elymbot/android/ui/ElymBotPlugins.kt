@@ -30,6 +30,8 @@ internal fun PluginsPage(
     tab: PluginTab,
     onTabChange: (PluginTab) -> Unit,
     onBack: (() -> Unit)?,
+    onOpenQq: (() -> Unit)? = null,
+    onOpenTasks: (() -> Unit)? = null,
 ) {
     var selectedId by remember { mutableStateOf<String?>(null) }
     var offer by remember { mutableStateOf<PluginReleaseOption?>(null) }
@@ -39,6 +41,11 @@ internal fun PluginsPage(
     var failure by remember { mutableStateOf<PluginManagementFailure?>(null) }
     val browse = rememberScrollState()
     val selected = state?.installed?.firstOrNull { it.pluginId == selectedId }
+    val refreshable = state != null &&
+        state.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready &&
+        state.directoryStatus != PluginDistributionStatus.Loading
+    val hasUpdates = state?.hasAvailableUpdates == true
+    val updateBadgeDesc = stringResource(R.string.elym_plugin_update_badge)
 
     fun action(request: suspend ElymBotUiService.() -> PluginManagementActionResult) {
         if (!current || busy) return
@@ -55,9 +62,34 @@ internal fun PluginsPage(
     }
 
     PrimaryPage(
-        R.string.elym_plugins, current, footerClearance, section = tab, onBack = onBack,
-        canScrollBackward = { browse.canScrollBackward }, isScrollInProgress = { browse.isScrollInProgress },
-        tags = { PluginTab.entries.forEach { item -> TagChip(stringResource(item.title), item == tab) { onTabChange(item) } } },
+        R.string.elym_plugins,
+        current,
+        footerClearance,
+        section = tab,
+        onBack = onBack,
+        canScrollBackward = { browse.canScrollBackward },
+        isScrollInProgress = { browse.isScrollInProgress },
+        action = if (tab == PluginTab.Discover) {
+            {
+                RoundAction(
+                    icon = R.drawable.elym_refresh,
+                    label = stringResource(R.string.elym_plugins_refresh),
+                    onClick = { if (current) model.perform { model.service.refreshPluginDirectory() } },
+                    enabled = refreshable,
+                )
+            }
+        } else null,
+        tags = {
+            PluginTab.entries.forEach { item ->
+                TagChip(
+                    label = stringResource(item.title),
+                    selected = item == tab,
+                    badgeDot = item == PluginTab.Installed && hasUpdates,
+                    badgeDotDescription = if (item == PluginTab.Installed && hasUpdates) updateBadgeDesc else null,
+                    onClick = { onTabChange(item) },
+                )
+            }
+        },
     ) { query, clearance ->
         val scroll = if (query == null) browse else key(query) { rememberScrollState() }
         Column(
@@ -68,14 +100,14 @@ internal fun PluginsPage(
             when (tab) {
                 PluginTab.Discover -> {
                     val status = state.directoryLabel()
-                    if (status != null || query == null) {
-                        val refreshable = state != null && state.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready &&
-                            state.directoryStatus != PluginDistributionStatus.Loading
+                    if (status != null) {
                         Group {
                             ListRow(
-                                stringResource(R.string.elym_plugins_refresh), R.drawable.elym_clock,
+                                stringResource(R.string.elym_plugins_refresh),
+                                R.drawable.elym_refresh,
                                 { if (current) model.perform { model.service.refreshPluginDirectory() } },
-                                subtitle = status?.let { stringResource(it) }, enabled = refreshable,
+                                subtitle = stringResource(status),
+                                enabled = refreshable,
                             )
                         }
                     }
@@ -90,16 +122,24 @@ internal fun PluginsPage(
                             val ref = release.reference
                             val installed = state?.installed.orEmpty().firstOrNull { it.pluginId == ref.pluginId }
                             val sameVersion = installed != null && installed.publisherId == ref.publisherId && installed.version == ref.version
+                            val isUpdateOffer = installed?.availableUpdate == ref
                             ListRow(
-                                pluginName(ref.pluginId), R.drawable.elym_plugin, {
+                                pluginName(ref.pluginId),
+                                R.drawable.elym_plugin,
+                                {
                                     if (sameVersion) selectedId = ref.pluginId else offer = release
                                 },
                                 subtitle = stringResource(R.string.elym_plugin_version, ref.version),
-                                badge = stringResource(when {
-                                    sameVersion -> R.string.elym_plugins_installed
-                                    !release.compatible -> R.string.elym_plugin_incompatible
-                                    else -> R.string.elym_plugin_install
-                                }),
+                                badge = stringResource(
+                                    when {
+                                        sameVersion -> R.string.elym_plugins_installed
+                                        isUpdateOffer -> R.string.elym_plugin_update_available
+                                        !release.compatible -> R.string.elym_plugin_incompatible
+                                        else -> R.string.elym_plugin_install
+                                    },
+                                ),
+                                badgeDot = isUpdateOffer,
+                                badgeDotDescription = if (isUpdateOffer) updateBadgeDesc else null,
                                 enabled = !busy && (sameVersion || release.compatible &&
                                     state?.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready),
                             )
@@ -111,18 +151,26 @@ internal fun PluginsPage(
                         query.matchesPageSearch(pluginName(it.pluginId), it.publisherId, it.version)
                     }
                     if (plugins.isEmpty()) EmptyMessage(
-                        stringResource(when {
-                            query != null -> R.string.elym_no_search_results
-                            state?.restorationComplete != true -> R.string.elym_plugin_restoring
-                            else -> R.string.elym_no_plugins
-                        }), R.drawable.elym_plugin,
+                        stringResource(
+                            when {
+                                query != null -> R.string.elym_no_search_results
+                                state?.restorationComplete != true -> R.string.elym_plugin_restoring
+                                else -> R.string.elym_no_plugins
+                            },
+                        ),
+                        R.drawable.elym_plugin,
                     ) else Group {
                         plugins.forEachIndexed { index, installed ->
                             if (index > 0) HorizontalDivider(color = Line)
+                            val hasUpdate = installed.availableUpdate != null
                             ListRow(
-                                pluginName(installed.pluginId), R.drawable.elym_plugin, { selectedId = installed.pluginId },
+                                pluginName(installed.pluginId),
+                                R.drawable.elym_plugin,
+                                { selectedId = installed.pluginId },
                                 subtitle = stringResource(R.string.elym_plugin_version, installed.version),
-                                badge = stringResource(installed.statusLabel),
+                                badge = stringResource(if (hasUpdate) R.string.elym_plugin_update_available else installed.statusLabel),
+                                badgeDot = hasUpdate,
+                                badgeDotDescription = if (hasUpdate) updateBadgeDesc else null,
                             )
                         }
                     }
@@ -132,34 +180,76 @@ internal fun PluginsPage(
     }
 
     selected?.takeIf { current && removing == null }?.let { installed ->
+        val updateRef = installed.availableUpdate
         Sheet(pluginName(installed.pluginId), { selectedId = null }) {
             Text(stringResource(R.string.elym_plugin_version, installed.version), color = Ink)
             Text(stringResource(installed.statusLabel), color = Muted)
             Text(stringResource(R.string.elym_plugin_publisher, installed.publisherId), color = Ink)
+            if (installed.availability == PluginRuntimeAvailability.Active) {
+                val quickEntry = when {
+                    installed.pluginId == QqPluginId && onOpenQq != null ->
+                        Triple(R.string.elym_faq_open_qq, R.drawable.elym_platform, onOpenQq)
+                    installed.pluginId == "scheduled-tasks" && onOpenTasks != null ->
+                        Triple(R.string.elym_faq_open_tasks, R.drawable.elym_clock, onOpenTasks)
+                    else -> null
+                }
+                if (quickEntry != null) {
+                    Group {
+                        ListRow(
+                            title = stringResource(quickEntry.first),
+                            icon = quickEntry.second,
+                            onClick = {
+                                selectedId = null
+                                quickEntry.third()
+                            },
+                        )
+                    }
+                }
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (updateRef != null) {
+                    Action(
+                        label = stringResource(R.string.elym_plugin_update),
+                        onClick = { action { installPlugin(updateRef) } },
+                        primary = true,
+                        enabled = !busy &&
+                            installed.availability != PluginRuntimeAvailability.Restoring &&
+                            !installed.cleanupPending &&
+                            state.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready,
+                    )
+                }
                 val enable = !installed.enabled || installed.availability == PluginRuntimeAvailability.Unavailable
                 Action(
                     stringResource(if (enable) R.string.elym_plugin_enable else R.string.elym_plugin_disable),
                     { action { if (enable) enablePlugin(installed.pluginId) else disablePlugin(installed.pluginId) } },
                     enabled = !busy && installed.availability != PluginRuntimeAvailability.Restoring && !installed.cleanupPending,
                 )
-                Action(stringResource(R.string.elym_plugin_uninstall), {
-                    deleteData = false
-                    removing = installed
-                }, danger = true, enabled = !busy && installed.availability != PluginRuntimeAvailability.Restoring)
+                Action(
+                    stringResource(R.string.elym_plugin_uninstall),
+                    {
+                        deleteData = false
+                        removing = installed
+                    },
+                    danger = true,
+                    enabled = !busy && installed.availability != PluginRuntimeAvailability.Restoring,
+                )
             }
         }
     }
     offer?.takeIf { current }?.let { release ->
         val ref = release.reference
+        val isUpdate = state?.installed.orEmpty().any { it.pluginId == ref.pluginId && it.availableUpdate == ref }
+        val actionRes = if (isUpdate) R.string.elym_plugin_update else R.string.elym_plugin_install
         AlertDialog(
             onDismissRequest = { offer = null },
-            title = { Text(stringResource(R.string.elym_plugin_install)) },
+            title = { Text(stringResource(actionRes)) },
             text = { Text(stringResource(R.string.elym_plugin_install_reference, pluginName(ref.pluginId), ref.version)) },
-            confirmButton = { TextButton(onClick = {
-                offer = null
-                action { installPlugin(ref) }
-            }) { Text(stringResource(R.string.elym_plugin_install)) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    offer = null
+                    action { installPlugin(ref) }
+                }) { Text(stringResource(actionRes)) }
+            },
             dismissButton = { TextButton(onClick = { offer = null }) { Text(stringResource(R.string.elym_cancel)) } },
         )
     }
@@ -176,11 +266,13 @@ internal fun PluginsPage(
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = {
-                val clear = deleteData
-                removing = null
-                action { uninstallPlugin(installed.pluginId, clear) }
-            }) { Text(stringResource(R.string.elym_plugin_uninstall)) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    val clear = deleteData
+                    removing = null
+                    action { uninstallPlugin(installed.pluginId, clear) }
+                }) { Text(stringResource(R.string.elym_plugin_uninstall)) }
+            },
             dismissButton = { TextButton(onClick = { removing = null }) { Text(stringResource(R.string.elym_cancel)) } },
         )
     }

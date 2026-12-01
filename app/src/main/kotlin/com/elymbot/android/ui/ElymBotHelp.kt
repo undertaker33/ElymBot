@@ -1,7 +1,10 @@
 package com.elymbot.android.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -99,19 +102,12 @@ internal fun FaqPage(
 
 @Composable
 internal fun AppSetupBanner(onOpen: () -> Unit, onSkip: () -> Unit) {
-    Group {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Glyph(R.drawable.elym_sliders, Modifier.size(22.dp), Accent)
-                Text(
-                    stringResource(R.string.elym_guide_configure_model), Modifier.weight(1f).padding(start = 9.dp),
-                    color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
-                )
-                RoundAction(R.drawable.elym_close, stringResource(R.string.elym_guide_later), onSkip)
-            }
-            Action(stringResource(R.string.elym_guide_open_setup), onOpen, primary = true)
-        }
-    }
+    GuideStrip(
+        title = stringResource(R.string.elym_guide_configure_model),
+        actionLabel = stringResource(R.string.elym_guide_start),
+        onAction = onOpen,
+        onDismiss = onSkip,
+    )
 }
 
 @Composable
@@ -256,8 +252,11 @@ internal fun AppSetupPage(
 
 @Composable
 private fun FaqEntry(item: FaqAction, open: Boolean, toggle: () -> Unit, label: Int, action: () -> Unit) {
+    val reduced = LocalReducedMotion.current
     val rotation by animateFloatAsState(
-        if (open) 90f else 0f, tween(180, easing = PrimaryMotion.Movement), label = "FAQ chevron",
+        if (open) 90f else 0f,
+        if (reduced) snap() else tween(220, easing = NeonMotion.SmoothDecelEasing),
+        label = "FAQ chevron",
     )
     val state = stringResource(if (open) R.string.elym_faq_expanded else R.string.elym_faq_collapsed)
     Row(
@@ -271,9 +270,9 @@ private fun FaqEntry(item: FaqAction, open: Boolean, toggle: () -> Unit, label: 
     }
     AnimatedVisibility(
         visible = open,
-        enter = expandVertically(tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Movement)) +
+        enter = if (reduced) EnterTransition.None else expandVertically(tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Movement)) +
             fadeIn(tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade)),
-        exit = shrinkVertically(tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Movement)) +
+        exit = if (reduced) ExitTransition.None else shrinkVertically(tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Movement)) +
             fadeOut(tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade)),
         label = "FAQ answer",
     ) {

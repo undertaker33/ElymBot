@@ -60,10 +60,10 @@ import com.elymbot.android.R
 import kotlin.math.roundToInt
 
 internal object PrimaryMotion {
-    const val FullMillis = 440
-    const val FadeMillis = 300
-    val Movement = CubicBezierEasing(0.20f, 0.54f, 0.30f, 1f)
-    val Fade = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
+    const val FullMillis = 480
+    const val FadeMillis = 320
+    val Movement = CubicBezierEasing(0.18f, 0.96f, 0.30f, 1f)
+    val Fade = CubicBezierEasing(0.22f, 0f, 0.16f, 1f)
 }
 
 internal val LocalPageBodyMotion = compositionLocalOf<Modifier> { Modifier }
@@ -116,9 +116,10 @@ internal fun PrimaryPage(
         closeSearch()
     }
 
+    val reduced = LocalReducedMotion.current
     val collapseDistance = with(LocalDensity.current) { (if (tags != null) 104.dp else 70.dp).toPx() }
     val foldTarget = if (searching) 1f else scrollFraction
-    val foldAnimation = tween<Float>(PrimaryMotion.FullMillis, easing = PrimaryMotion.Movement)
+    val foldAnimation = if (reduced) snap<Float>() else tween(PrimaryMotion.FullMillis, easing = PrimaryMotion.Movement)
     val morph by animateFloatAsState(
         targetValue = foldTarget,
         animationSpec = if (dragging && !searching) snap() else foldAnimation,
@@ -154,11 +155,12 @@ internal fun PrimaryPage(
             }
         }
     }
-    val canScrollBack = canScrollBackward()
-    val scrollInProgress = isScrollInProgress()
-    LaunchedEffect(scrollInProgress, canScrollBack, searching) {
-        if (!scrollInProgress || searching) settle()
-        if (!canScrollBack && !searching) scrollFraction = 0f
+    val isScrollingLatest by rememberUpdatedState(isScrollInProgress)
+    LaunchedEffect(section, searching) {
+        snapshotFlow { isScrollingLatest() to canReveal() }.collect { (scrolling, canScrollBack) ->
+            if (!scrolling || searching) settle()
+            if (!canScrollBack && !searching) scrollFraction = 0f
+        }
     }
 
     SubcomposeLayout(Modifier.fillMaxSize()) { constraints ->
@@ -249,9 +251,10 @@ private fun PrimaryPageHeader(
     onKeyboardSearch: () -> Unit,
     onFocusSearch: () -> Unit,
 ) {
+    val reduced = LocalReducedMotion.current
     val editing by animateFloatAsState(
         if (searching) 1f else 0f,
-        tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade),
+        if (reduced) snap() else tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade),
         label = "Page search input",
     )
     val titleActionAlpha = (1f - morph * 7f).coerceAtLeast(0f)

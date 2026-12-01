@@ -207,15 +207,12 @@ internal fun ScheduledTasksPage(
 
 @Composable
 private fun ScheduledTaskGuide(onCreate: () -> Unit, onSkip: () -> Unit) {
-    Group {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.elym_task_first), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                RoundAction(R.drawable.elym_close, stringResource(R.string.elym_guide_later), onSkip)
-            }
-            Action(stringResource(R.string.elym_task_new), onCreate, primary = true)
-        }
-    }
+    GuideStrip(
+        title = stringResource(R.string.elym_task_first),
+        actionLabel = stringResource(R.string.elym_task_new),
+        onAction = onCreate,
+        onDismiss = onSkip,
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
