@@ -14,6 +14,8 @@ import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -25,11 +27,20 @@ import kotlinx.serialization.json.longOrNull
 class ReplyToolSource(
     private val submitter: ReplySubmitter,
 ) : ToolSource {
+    private val submissionMutex = Mutex()
+    private val acceptedTextSequences = mutableSetOf<List<String>>()
+    private val uncertainTextSequences = mutableSetOf<List<String>>()
+
+    @Volatile
+    internal var acceptedBatchCount: Int = 0
+        private set
+
     override val definition = ToolDefinition(
         id = "core.reply",
         name = TOOL_NAME,
         description = "Submit all user-visible reply text through this tool; never emit ordinary assistant text as a reply. " +
             "Queue messages without ending the turn. After all work and replies are complete, finish with STOP and no tool calls. " +
+            "After a text batch is accepted, do not submit the same ordered text batch again in this turn, even with different delay suggestions. " +
             "Prefer one complete message for a simple answer; split only when distinct semantic beats need separate delivery. " +
             "Ordinary continuations should stay together or use no or a brief suggested pause; suggest a longer pause only for emphasis or a topic change. " +
             "The host adds a bounded text-length-based typing interval to later messages. " +
@@ -49,45 +60,72 @@ class ReplyToolSource(
             ToolResultStatus.REJECTED,
             parsed.error ?: "Reply request is invalid.",
         )
+        val textSequence = messages.map(ReplyMessage::text)
 
-        val result = try {
-            submitter.submit(
-                ReplySubmission(
-                    context = ReplySubmissionContext(
-                        sessionId = context.sessionId,
-                        executionId = context.executionId,
-                        attemptId = context.attemptId,
-                        turnSequence = context.turnSequence,
-                        toolStepOrdinal = context.toolStepOrdinal,
-                        toolCallOrdinal = context.toolCallOrdinal,
-                        toolCallId = call.callId,
+        return submissionMutex.withLock {
+            if (textSequence in acceptedTextSequences) {
+                return@withLock ToolExecutionResult(
+                    call.callId,
+                    ToolResultStatus.SUCCESS,
+                    "Reply text batch was already accepted in this turn; no messages were submitted again.",
+                )
+            }
+            if (textSequence in uncertainTextSequences) {
+                return@withLock ToolExecutionResult(
+                    call.callId,
+                    ToolResultStatus.FAILED,
+                    "Reply text batch had an earlier uncertain submission result; it was not submitted again.",
+                )
+            }
+
+            val result = try {
+                submitter.submit(
+                    ReplySubmission(
+                        context = ReplySubmissionContext(
+                            sessionId = context.sessionId,
+                            executionId = context.executionId,
+                            attemptId = context.attemptId,
+                            turnSequence = context.turnSequence,
+                            toolStepOrdinal = context.toolStepOrdinal,
+                            toolCallOrdinal = context.toolCallOrdinal,
+                            toolCallId = call.callId,
+                        ),
+                        messages = messages,
                     ),
-                    messages = messages,
-                ),
-            )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            return ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "Reply submission failed.")
-        }
-        return when (result) {
-            is ReplySubmissionResult.Accepted -> ToolExecutionResult(
-                call.callId,
-                ToolResultStatus.SUCCESS,
-                "Reply accepted for durable delivery (${messages.size} message${if (messages.size == 1) "" else "s"}).",
-            )
+                )
+            } catch (cancelled: CancellationException) {
+                uncertainTextSequences += textSequence
+                throw cancelled
+            } catch (_: Exception) {
+                uncertainTextSequences += textSequence
+                return@withLock ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "Reply submission failed.")
+            }
+            when (result) {
+                is ReplySubmissionResult.Accepted -> {
+                    acceptedTextSequences += textSequence
+                    acceptedBatchCount += 1
+                    ToolExecutionResult(
+                        call.callId,
+                        ToolResultStatus.SUCCESS,
+                        "Reply accepted for durable delivery (${messages.size} message${if (messages.size == 1) "" else "s"}).",
+                    )
+                }
 
-            is ReplySubmissionResult.Rejected -> ToolExecutionResult(
-                call.callId,
-                ToolResultStatus.REJECTED,
-                "Reply was not accepted: ${result.code.name}.",
-            )
+                is ReplySubmissionResult.Rejected -> ToolExecutionResult(
+                    call.callId,
+                    ToolResultStatus.REJECTED,
+                    "Reply was not accepted: ${result.code.name}.",
+                )
 
-            is ReplySubmissionResult.Failed -> ToolExecutionResult(
-                call.callId,
-                ToolResultStatus.FAILED,
-                "Reply submission failed: ${result.code.name}.",
-            )
+                is ReplySubmissionResult.Failed -> {
+                    uncertainTextSequences += textSequence
+                    ToolExecutionResult(
+                        call.callId,
+                        ToolResultStatus.FAILED,
+                        "Reply submission failed: ${result.code.name}.",
+                    )
+                }
+            }
         }
     }
 

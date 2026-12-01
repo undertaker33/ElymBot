@@ -64,6 +64,115 @@ import java.util.concurrent.TimeUnit
 
 class ReplyRuntimeMockWebServerTest {
     @Test
+    fun acceptedReplyBatchIsNotResubmittedAcrossToolStepsButDistinctBatchIs() = runBlocking {
+        Fixture().use { fixture ->
+            val messageA = "A".repeat(73)
+            val messageB = "B".repeat(53)
+            fixture.answer(completion(null, call("reply-step-0", "reply", replyArguments(messageA to 0, messageB to 800))))
+            fixture.answer(completion(null, call("inspect-step-1", "inspect", "{}")))
+            fixture.answer(
+                completion(
+                    null,
+                    call("reply-duplicate-step-2", "reply", replyArguments(messageA to 0, messageB to 800)),
+                    call("reply-distinct-step-2", "reply", replyArguments("distinct new reply" to 0)),
+                ),
+            )
+            fixture.answer(completion(null))
+
+            val events = fixture.run()
+            val requests = List(4) { fixture.takeRequest() }
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+            val lastToolResults = toolResults(requests.last()).takeLast(2)
+
+            assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+            assertFalse(finished.successfulSilence)
+            assertEquals(listOf("inspect"), fixture.executedTools)
+            assertEquals(2, fixture.submissions.size)
+            assertEquals(listOf(messageA, messageB), fixture.submissions[0].messages.map(ReplyMessage::text))
+            assertEquals(listOf(0L, 800L), fixture.submissions[0].messages.map(ReplyMessage::suggestedDelayMillis))
+            assertEquals(listOf("distinct new reply"), fixture.submissions[1].messages.map(ReplyMessage::text))
+            assertEquals(0, fixture.submissions[0].context.toolStepOrdinal)
+            assertEquals(2, fixture.submissions[1].context.toolStepOrdinal)
+            assertEquals(1, fixture.submissions[1].context.toolCallOrdinal)
+            assertEquals("reply-duplicate-step-2", lastToolResults[0].first)
+            assertTrue(lastToolResults[0].second.contains("already accepted"))
+            assertEquals("Reply accepted for durable delivery (1 message).", lastToolResults[1].second)
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+        }
+    }
+
+    @Test
+    fun duplicateReplyAcknowledgementDoesNotClearAnotherReplyRejection() = runBlocking {
+        val messageA = "A".repeat(73)
+        val messageB = "B".repeat(53)
+        val repeatedArguments = replyArguments(messageA to 0, messageB to 800)
+        Fixture(
+            replyResults = listOf(
+                ReplySubmissionResult.Accepted(listOf("accepted-a", "accepted-b")),
+                ReplySubmissionResult.Rejected(com.elymbot.core.contract.ReplyRejectionCode.INVALID_REQUEST),
+            ),
+        ).use { fixture ->
+            fixture.answer(completion(null, call("reply-original", "reply", repeatedArguments)))
+            fixture.answer(
+                completion(
+                    null,
+                    call("reply-duplicate-with-rejection", "reply", repeatedArguments),
+                    call("reply-rejected-other", "reply", replyArguments("not accepted" to 0)),
+                ),
+            )
+            fixture.answer(completion(null, call("reply-duplicate-during-correction", "reply", repeatedArguments)))
+            fixture.answer(completion(null))
+
+            val events = fixture.run()
+            val requests = List(4) { fixture.takeRequest() }
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+
+            assertEquals(AgentTerminalStatus.FAILED, finished.status)
+            assertEquals(com.elymbot.core.contract.AgentFailureKind.PROTOCOL, finished.failure?.kind)
+            assertEquals(2, fixture.submissions.size)
+            assertEquals(listOf(messageA, messageB), fixture.submissions[0].messages.map(ReplyMessage::text))
+            assertEquals(listOf("not accepted"), fixture.submissions[1].messages.map(ReplyMessage::text))
+            assertTrue(systemPrompts(requests[2]).joinToString("\n").contains("Review the `reply` tool results"))
+            assertTrue(toolResults(requests[3]).last().second.contains("already accepted"))
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertEquals(null, withContext(Dispatchers.IO) { fixture.server.takeRequest(100, TimeUnit.MILLISECONDS) })
+        }
+    }
+
+    @Test
+    fun failedReplyIsNotReplayedForDuplicateLaterInSameBatch() = runBlocking {
+        Fixture(
+            replyResults = listOf(
+                ReplySubmissionResult.Failed(com.elymbot.core.contract.ReplyFailureCode.PERSISTENCE),
+                ReplySubmissionResult.Accepted(listOf("must-not-be-used")),
+            ),
+        ).use { fixture ->
+            val repeatedArguments = replyArguments("possibly queued" to 0)
+            fixture.answer(
+                completion(
+                    null,
+                    call("reply-failed", "reply", repeatedArguments),
+                    call("reply-repeat", "reply", repeatedArguments),
+                    call("inspect-after-reply", "inspect", "{}"),
+                ),
+            )
+
+            val events = fixture.run()
+            val request = fixture.takeRequest()
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+
+            assertEquals(AgentTerminalStatus.FAILED, finished.status)
+            assertEquals(com.elymbot.core.contract.AgentFailureKind.INTERNAL, finished.failure?.kind)
+            assertEquals(1, fixture.submissions.size)
+            assertEquals(listOf("possibly queued"), fixture.submissions.single().messages.map(ReplyMessage::text))
+            assertEquals(listOf("inspect"), fixture.executedTools)
+            assertEquals(emptyList<String>(), toolIds(request))
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertEquals(null, withContext(Dispatchers.IO) { fixture.server.takeRequest(100, TimeUnit.MILLISECONDS) })
+        }
+    }
+
+    @Test
     fun durableReplyCallsAreOrderedAndTheRuntimeContinuesWithoutExposingRawText() = runBlocking {
         Fixture().use { fixture ->
             fixture.answer(completion("private draft", call("reused-id", "reply", replyArguments("first" to 0, "second" to 40))))

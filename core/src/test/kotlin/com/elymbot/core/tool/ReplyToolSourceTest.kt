@@ -1,17 +1,20 @@
 package com.elymbot.core.tool
 
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -34,6 +37,7 @@ class ReplyToolSourceTest {
         assertTrue(definition.description.contains("first message should normally request no delay"))
         assertTrue(definition.description.contains("Submit all user-visible reply text through this tool"))
         assertTrue(definition.description.contains("finish with STOP and no tool calls"))
+        assertTrue(definition.description.contains("same ordered text batch again in this turn"))
         assertTrue(
             definition.parametersJsonSchema.contains(
                 "Additional pause after the host's length-based typing interval",
@@ -106,6 +110,103 @@ class ReplyToolSourceTest {
     }
 
     @Test
+    fun acceptedTextSequenceDeduplicatesIgnoringDelaysOnlyWithinSourceTurn() = runBlocking {
+        val submissions = mutableListOf<ReplySubmission>()
+        val submitter = ReplySubmitter {
+            submissions += it
+            ReplySubmissionResult.Accepted(emptyList())
+        }
+        val source = ReplyToolSource(submitter)
+        val firstArguments = """{"messages":[{"text":"A","delayMillis":73},{"text":"A","delayMillis":53},{"text":"B","delayMillis":800}]}"""
+        val duplicateArguments = """{"messages":[{"text":"A","delayMillis":0},{"text":"A","delayMillis":1},{"text":"B","delayMillis":2}]}"""
+
+        val first = source.execute(replyCall("first-call", firstArguments), executionContext(step = 0)) {}
+        val duplicate = source.execute(replyCall("duplicate-call", duplicateArguments), executionContext(step = 2)) {}
+
+        assertEquals(ToolResultStatus.SUCCESS, first.status)
+        assertEquals(ToolResultStatus.SUCCESS, duplicate.status)
+        assertTrue(duplicate.content.contains("already accepted"))
+        assertEquals(1, source.acceptedBatchCount)
+        assertEquals(1, submissions.size)
+        assertEquals(listOf("A", "A", "B"), submissions.single().messages.map { it.text })
+        assertEquals(listOf(73L, 53L, 800L), submissions.single().messages.map { it.suggestedDelayMillis })
+
+        val nextTurnSource = ReplyToolSource(submitter)
+        val nextTurn = nextTurnSource.execute(replyCall("next-turn-call", duplicateArguments), executionContext()) {}
+
+        assertEquals(ToolResultStatus.SUCCESS, nextTurn.status)
+        assertEquals(1, nextTurnSource.acceptedBatchCount)
+        assertEquals(2, submissions.size)
+        assertEquals(listOf("A", "A", "B"), submissions.last().messages.map { it.text })
+    }
+
+    @Test
+    fun rejectedTextBatchRemainsCorrectableButFailedTextBatchIsNotResubmitted() = runBlocking {
+        var rejectionAttempts = 0
+        val correctable = ReplyToolSource(ReplySubmitter {
+            rejectionAttempts += 1
+            if (rejectionAttempts == 1) {
+                ReplySubmissionResult.Rejected(com.elymbot.core.contract.ReplyRejectionCode.INVALID_REQUEST)
+            } else {
+                ReplySubmissionResult.Accepted(emptyList())
+            }
+        })
+        val arguments = """{"messages":[{"text":"same text"}]}"""
+
+        assertEquals(
+            ToolResultStatus.REJECTED,
+            correctable.execute(replyCall("rejected", arguments), executionContext(step = 0)) {}.status,
+        )
+        assertEquals(
+            ToolResultStatus.SUCCESS,
+            correctable.execute(replyCall("corrected", arguments), executionContext(step = 1)) {}.status,
+        )
+        assertEquals(2, rejectionAttempts)
+        assertEquals(1, correctable.acceptedBatchCount)
+
+        var uncertainAttempts = 0
+        val uncertain = ReplyToolSource(ReplySubmitter {
+            uncertainAttempts += 1
+            ReplySubmissionResult.Failed(com.elymbot.core.contract.ReplyFailureCode.PERSISTENCE)
+        })
+        assertEquals(
+            ToolResultStatus.FAILED,
+            uncertain.execute(replyCall("failed", arguments), executionContext(step = 0)) {}.status,
+        )
+        val repeatedUnknown = uncertain.execute(replyCall("failed-again", arguments), executionContext(step = 1)) {}
+        assertEquals(ToolResultStatus.FAILED, repeatedUnknown.status)
+        assertTrue(repeatedUnknown.content.contains("not submitted again"))
+        assertEquals(1, uncertainAttempts)
+        assertEquals(0, uncertain.acceptedBatchCount)
+    }
+
+    @Test
+    fun concurrentDuplicateCallsSubmitOnlyOnce() = runTest {
+        val submitStarted = CompletableDeferred<Unit>()
+        val releaseSubmit = CompletableDeferred<Unit>()
+        val submissions = mutableListOf<ReplySubmission>()
+        val source = ReplyToolSource(ReplySubmitter {
+            submissions += it
+            submitStarted.complete(Unit)
+            releaseSubmit.await()
+            ReplySubmissionResult.Accepted(emptyList())
+        })
+        val arguments = """{"messages":[{"text":"one batch"}]}"""
+
+        val first = async { source.execute(replyCall("first", arguments), executionContext(step = 0)) {} }
+        submitStarted.await()
+        val duplicate = async { source.execute(replyCall("duplicate", arguments), executionContext(step = 1)) {} }
+        yield()
+        assertEquals(1, submissions.size)
+
+        releaseSubmit.complete(Unit)
+        assertEquals(ToolResultStatus.SUCCESS, first.await().status)
+        assertEquals(ToolResultStatus.SUCCESS, duplicate.await().status)
+        assertEquals(1, submissions.size)
+        assertEquals(1, source.acceptedBatchCount)
+    }
+
+    @Test
     fun explicitInvalidDelayHasFieldLevelFeedbackWithoutEchoingArguments() = runBlocking {
         val registry = ToolRegistry(listOf(ReplyToolSource(ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) })))
         val invalidArguments = listOf(
@@ -162,4 +263,16 @@ class ReplyToolSourceTest {
 
         assertTrue(job.isCancelled)
     }
+
+    private fun replyCall(callId: String, arguments: String) = ModelToolCall(callId, ReplyToolSource.TOOL_NAME, arguments)
+
+    private fun executionContext(step: Int = 0) = ToolExecutionContext(
+        sessionId = "session",
+        turnSequence = 1,
+        attemptId = "attempt",
+        historyUpperBoundExclusive = 2,
+        scope = ToolScope.MAIN_SESSION,
+        executionId = "execution",
+        toolStepOrdinal = step,
+    )
 }

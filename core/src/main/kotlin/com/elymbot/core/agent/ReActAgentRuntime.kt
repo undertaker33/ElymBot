@@ -107,9 +107,10 @@ class ReActAgentRuntime(
                 AgentFailure(AgentFailureKind.MODEL_REJECTED, retryable = false),
             )
         }
+        val replyToolSource = ReplyToolSource(request.replySubmitter)
         val registrations = buildList {
             addAll(request.toolRegistrations)
-            add(ToolRegistration(ReplyToolSource(request.replySubmitter)))
+            add(ToolRegistration(replyToolSource))
             add(ToolRegistration(HistoryReadToolSource(historyReader)))
         }
         val registry = try {
@@ -282,6 +283,7 @@ class ReActAgentRuntime(
                     for ((toolCallOrdinal, call) in modelAttempt.toolCalls.withIndex()) {
                         val isReplyCall = call.name == ReplyToolSource.TOOL_NAME
                         if (isReplyCall) replyToolAttempted = true
+                        val acceptedReplyBatchCountBefore = if (isReplyCall) replyToolSource.acceptedBatchCount else 0
                         val result = if (toolCalls >= maxToolCalls) {
                             exceededToolLimit = true
                             ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Tool execution limit reached.")
@@ -305,7 +307,9 @@ class ReActAgentRuntime(
                                 },
                             )
                         }
-                        if (isReplyCall && result.status == ToolResultStatus.SUCCESS) {
+                        if (isReplyCall && result.status == ToolResultStatus.SUCCESS &&
+                            replyToolSource.acceptedBatchCount > acceptedReplyBatchCountBefore
+                        ) {
                             acceptedReplies += 1
                             replyAcceptedInBatch = true
                         }
