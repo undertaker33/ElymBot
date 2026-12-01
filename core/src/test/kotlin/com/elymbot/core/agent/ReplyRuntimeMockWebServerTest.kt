@@ -305,16 +305,73 @@ class ReplyRuntimeMockWebServerTest {
     }
 
     @Test
-    fun unsupportedOrUnknownStructuredCallsFailBeforeMakingARequest() = runBlocking {
-        for (capability in listOf(CapabilityStatus.UNKNOWN, CapabilityStatus.UNSUPPORTED)) {
-            Fixture().use { fixture ->
-                val events = fixture.run(capability)
-                val finished = events.filterIsInstance<AgentEvent.Finished>().single()
-                assertEquals(AgentTerminalStatus.FAILED, finished.status)
-                assertFalse(finished.successfulSilence)
-                assertTrue(events.none { it is AgentEvent.AssistantFeedback })
-                assertEquals(null, withContext(Dispatchers.IO) { fixture.server.takeRequest(100, TimeUnit.MILLISECONDS) })
+    fun unknownStructuredCapabilitySendsReplyToolsAndCorrectsWithoutProbe() = runBlocking {
+        Fixture().use { fixture ->
+            val withheldText = "ordinary assistant text must stay private"
+            fixture.answer(completion(withheldText))
+            fixture.answer(completion(null, call("reply-unknown", "reply", """{"messages":[{"text":"answer through reply"}]}""")))
+            fixture.answer(completion(null))
+
+            val events = fixture.run(CapabilityStatus.UNKNOWN)
+            val requests = List(3) { fixture.takeRequest() }
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+            val firstToolNames = requests.first().getValue("tools").jsonArray.map {
+                it.jsonObject.getValue("function").jsonObject.getValue("name").jsonPrimitive.content
             }
+            val firstUserMessage = requests.first().getValue("messages").jsonArray.single {
+                it.jsonObject["role"]?.jsonPrimitive?.content == "user"
+            }.jsonObject.getValue("content").jsonPrimitive.content
+
+            assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+            assertFalse(finished.successfulSilence)
+            assertEquals(1, fixture.submissions.size)
+            assertEquals("answer through reply", fixture.submissions.single().messages.single().text)
+            assertEquals(0L, fixture.submissions.single().messages.single().suggestedDelayMillis)
+            assertTrue(firstToolNames.contains("reply"))
+            assertTrue(firstToolNames.contains("HistoryRead"))
+            assertFalse(firstToolNames.contains("capability_probe"))
+            assertEquals("synthetic input", firstUserMessage)
+            assertEquals("false", requests.first().getValue("stream").jsonPrimitive.content)
+            assertFalse(requests.first().containsKey("tool_choice"))
+            assertTrue(systemPrompts(requests[1]).joinToString("\n").contains("previous model turn returned ordinary assistant text"))
+            assertFalse(requests[1].toString().contains(withheldText))
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertEquals(null, withContext(Dispatchers.IO) { fixture.server.takeRequest(100, TimeUnit.MILLISECONDS) })
+        }
+    }
+
+    @Test
+    fun unknownStructuredCapabilityStillAllowsIntentionalEmptyStop() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.answer(completion(null))
+
+            val events = fixture.run(CapabilityStatus.UNKNOWN)
+            val request = fixture.takeRequest()
+            val toolNames = request.getValue("tools").jsonArray.map {
+                it.jsonObject.getValue("function").jsonObject.getValue("name").jsonPrimitive.content
+            }
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+
+            assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+            assertTrue(finished.successfulSilence)
+            assertTrue(toolNames.contains("reply"))
+            assertTrue(fixture.submissions.isEmpty())
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertEquals(null, withContext(Dispatchers.IO) { fixture.server.takeRequest(100, TimeUnit.MILLISECONDS) })
+        }
+    }
+
+    @Test
+    fun explicitlyUnsupportedStructuredCallsFailWithoutMakingARequest() = runBlocking {
+        Fixture().use { fixture ->
+            val events = fixture.run(CapabilityStatus.UNSUPPORTED)
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+
+            assertEquals(AgentTerminalStatus.FAILED, finished.status)
+            assertEquals(com.elymbot.core.contract.AgentFailureKind.MODEL_REJECTED, finished.failure?.kind)
+            assertFalse(finished.successfulSilence)
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+            assertEquals(null, withContext(Dispatchers.IO) { fixture.server.takeRequest(100, TimeUnit.MILLISECONDS) })
         }
     }
 

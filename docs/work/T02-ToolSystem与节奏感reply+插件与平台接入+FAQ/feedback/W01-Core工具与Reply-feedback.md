@@ -70,3 +70,16 @@
 | 旧增量模型契约静态检查 | `rg -n "ModelStreamEvent|ModelRequestException\.StreamInterrupted|useNativeStreaming|nativeStreaming|NATIVE_STREAMING|AgentEvent\.TextDelta|OpenAiCompatibleSseDecoder" core` | 未检出已移除的增量模型请求、能力或事件契约。 | [模型契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/ModelContracts.kt) · [模型请求编码器](../../../../core/src/main/kotlin/com/elymbot/core/model/OpenAiCompatibleRequestEncoder.kt) |
 
 - 按本轮请求未运行真实 DeepSeek Flash 回归；该项仍待后续获准的真实模型验证。未运行 Android 构建或设备测试。
+
+## 2026-12-01 · UNKNOWN 结构化工具能力的会话门控修复
+
+- 总控报告 Meizu QA v3 的一次实际回合在 16ms 内以 FAILED/PROTOCOL 结束，没有 Reply 提交。Text 与 Vision 当前选择均为 deepseek-flash；对应服务/基址/模型组合没有能力探测缓存行，structuredToolCalls 为 UNKNOWN。源码此前对任何非 SUPPORTED 状态在发送模型请求前直接报协议失败，和这次零响应时间及零投递相符；该回合没有 DeepSeek HTTP 响应可供解码。用户已说明此前探测过，修复没有因缓存缺失再次自动探测。
+- ReActAgentRuntime 现在只对明确 UNSUPPORTED 状态在请求前终止，复用现有 MODEL_REJECTED 类型；UNKNOWN 直接进入普通非流式会话请求，并暴露当前授权工具表及必需的 reply。未强制 tool_choice、未按服务商名称分支，也未放宽响应解码。普通正文仍只触发一次有界 host correction 且不会外发；合法空 STOP 仍是成功静默。
+- MockWebServer 集成用例通过真实 OpenAI-compatible 网关验证 UNKNOWN 请求直接携带 reply，且没有 capability_probe 或 tool_choice；普通正文被抑制，一次纠偏提交 Reply（省略 delayMillis 时传给 ReplySubmitter 的值为 0），最后空 STOP 完成。另覆盖 UNKNOWN 的合法静默与已确认 UNSUPPORTED 的无请求受控失败。执行 .\gradlew.bat :core:test --offline --console=plain，78 项、9 个 suite，失败/错误/跳过均为 0。 [运行时](../../../../core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt) · [MockWebServer 回归](../../../../core/src/test/kotlin/com/elymbot/core/agent/ReplyRuntimeMockWebServerTest.kt)
+- Meizu v4 实际 DeepSeek 回合待总控复测。本轮 JVM 夹具不证明真实 DeepSeek 工具调用及纠偏行为；未连设备、未重新探测，也未收到修复后真实服务的响应。
+
+## 2026-12-01 · Meizu v4 DeepSeek 实际会话复验
+
+- 后续 Meizu v4 复验在新建专用会话中通过正式 App 输入框发送一条简短诊断问候，使用官方 DeepSeek Flash。该服务/基址/模型组合的能力探测缓存行仍全部为 0，structuredToolCalls 保持 UNKNOWN；Core 未要求先探测或重新探测，实际非流式请求仍成功生成中文回复。
+- Room 中该轮状态为 COMPLETED，耗时 4,403ms，共 4 次 Reply 提交，数据库中的 4 条 APP_TRANSCRIPT 均为 DELIVERED；App 界面未出现协议错误。这是 UNKNOWN 状态下真实 App 与模型服务完成会话的设备证据，补充并取代本节前述 v4 实测待复验状态，不推断能力缓存缺失的具体配置路径。
+- 总控报告 v4 命令 :app:testDebugUnitTest :app:assembleDebug --offline --console=plain；App JVM 25 项、0 失败，Debug APK 组装通过。本轮未执行 AndroidTest APK 组装。以上结果不包含原始输入、账号或服务基址，也不据此推断其他会话的缓存状态。

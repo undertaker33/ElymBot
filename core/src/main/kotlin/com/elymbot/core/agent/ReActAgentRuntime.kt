@@ -100,8 +100,12 @@ class ReActAgentRuntime(
         emitEvent: suspend (AgentEvent) -> Unit,
     ): Boolean {
         val request = prepareVision(originalRequest)
-        if (request.primaryModel.capabilities.structuredToolCalls != CapabilityStatus.SUPPORTED) {
-            throw protocolFailure()
+        // UNKNOWN means there is no capability evidence, not that the provider refused tools.
+        if (request.primaryModel.capabilities.structuredToolCalls == CapabilityStatus.UNSUPPORTED) {
+            throw AgentRunFailure(
+                AgentTerminalStatus.FAILED,
+                AgentFailure(AgentFailureKind.MODEL_REJECTED, retryable = false),
+            )
         }
         val registrations = buildList {
             addAll(request.toolRegistrations)
@@ -121,22 +125,18 @@ class ReActAgentRuntime(
                 AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
             )
         }
-        val tools = if (request.primaryModel.capabilities.structuredToolCalls == CapabilityStatus.SUPPORTED) {
-            registry.definitionsFor(
-                ToolAccessContext(
-                    scope = request.toolScope,
-                    sessionId = request.sessionId,
-                    executionId = request.executionId,
-                    attemptId = request.attemptId,
-                    turnSequence = request.turnSequence,
-                    historyUpperBoundExclusive = request.historyUpperBoundExclusive,
-                    inputMessage = request.inputMessage,
-                ),
-            ).map { definition ->
-                ModelToolDefinition(definition.name, definition.description, definition.parametersJsonSchema)
-            }
-        } else {
-            emptyList()
+        val tools = registry.definitionsFor(
+            ToolAccessContext(
+                scope = request.toolScope,
+                sessionId = request.sessionId,
+                executionId = request.executionId,
+                attemptId = request.attemptId,
+                turnSequence = request.turnSequence,
+                historyUpperBoundExclusive = request.historyUpperBoundExclusive,
+                inputMessage = request.inputMessage,
+            ),
+        ).map { definition ->
+            ModelToolDefinition(definition.name, definition.description, definition.parametersJsonSchema)
         }
         if (tools.none { it.name == ReplyToolSource.TOOL_NAME }) throw protocolFailure()
         val batches = mutableListOf<List<ModelMessage>>()
