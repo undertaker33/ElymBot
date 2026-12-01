@@ -223,3 +223,11 @@ Alpha Release 构建属性已在 README 记录为小写 `-PelymbotReleaseChannel
 | 验证项 | 方法或命令 | 环境与输入 | 实际结果 | 证据 |
 | --- | --- | --- | --- | --- |
 | Alpha 正式候选构建、制品与索引复核 | `:app:assembleRelease :app:testDebugUnitTest :app:assembleDebugAndroidTest "-PelymbotReleaseChannel=alpha" "-PelymbotAlphaVersionCode=2" "-PelymbotAlphaVersionName=0.2.0-alpha.1" --offline --console=plain` | Gradle Wrapper；Alpha channel，versionCode 2，versionName 0.2.0-alpha.1 | Release 构建通过，App JVM 测试 25/25 通过，AndroidTest APK 构建成功但未在设备运行。App APK、QQ 插件包、定时任务插件包在两处本地 staging 目录的文件大小与 SHA-256 均一致；使用公开 DER 验证单索引签名通过。独立复审提出的 envelope 封装与目录缓存阻断修复后复核通过。未完成远端发布或 App 端到端读取；发布验收及 T02.06 A12/A13 仍未勾选 | README 中的 Alpha Gradle 属性；总控本地候选构建、制品比对与独立复审证据 |
+
+## 2026-12-01 Alpha 公开索引同步与双源附件复验
+
+| 验证项 | 方法或操作 | 环境与输入 | 实际结果 | 证据 |
+| --- | --- | --- | --- | --- |
+| 公开索引与 Alpha 制品双源复验 | 匿名 HTTPS 完整读取 GitHub/Gitee raw 索引及 Release 附件；以打包 App 根公钥验签索引，并对 APK、QQ 插件包和定时任务插件包核对长度与 SHA-256 | App 版本 0.2.0-alpha.1，versionCode 2；GitHub `release-index` 提交 `109fd25`；Gitee 下载仓库 `main` 提交 `ac643d3` | 两个 raw 索引均 HTTP 200，均为 4,029 字节，SHA-256 `a77a4880ebc5bb7602721ba80f776eb1fa2aa30346e5ca7332c8f5310b085c7b`；打包 App 中的公开根 DER 验签通过。两源的三项制品均匿名完整下载，大小与 SHA-256 和本地签名包一致。GitHub 附件请求跳转至 `release-assets.githubusercontent.com`，Gitee 跳转至 `foruda.gitee.com` | GitHub 与 Gitee 提交；公开 raw 索引及 Release 附件响应 |
+
+本次覆盖公开 raw 索引和双源制品下载，不代表 App 端内索引读取或备用源故障恢复验收；设备内路径与备用故障注入未执行。T02.06 A12/A13 继续等待真实端内验收，不勾选。
