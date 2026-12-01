@@ -1,10 +1,14 @@
 package com.elymbot.android.ui
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.StartOffset
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -18,17 +22,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun LocalChatReceipt(text: String) {
     val multiline = '\n' in text
-    val shape = if (multiline) RoundedCornerShape(12.dp) else CircleShape
+    val shape = if (multiline) RoundedCornerShape(14.dp) else CircleShape
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Surface(
             modifier = if (multiline) Modifier.fillMaxWidth().padding(horizontal = 12.dp) else Modifier,
@@ -56,19 +65,100 @@ internal fun MessageBubble(
     persona: String,
     modifier: Modifier = Modifier,
     onRetryDelivery: ((String) -> Unit)?,
+    readOnlyExternal: Boolean = false,
+    popIn: Boolean = false,
 ) {
-    val shape = if (message.assistant) RoundedCornerShape(6.dp, 16.dp, 16.dp, 16.dp) else RoundedCornerShape(16.dp, 6.dp, 16.dp, 16.dp)
+    val reduced = LocalReducedMotion.current
+    val density = LocalDensity.current
+    val onLeft = if (readOnlyExternal) !message.assistant else message.assistant
+    val authorLabel = when {
+        readOnlyExternal -> if (!message.assistant) message.author?.takeIf { it.isNotBlank() } else null
+        message.assistant -> message.author ?: persona
+        else -> null
+    }
+    val shouldAnimate = popIn && !reduced
+    val startShiftX = with(density) { (if (onLeft) -10.dp else 10.dp).toPx() }
+    val overShiftX = with(density) { (if (onLeft) 1.dp else -1.dp).toPx() }
+    val startShiftY = with(density) { 14.dp.toPx() }
+    val overShiftY = with(density) { (-1.5).dp.toPx() }
+    val animAlpha = remember(message.id) { Animatable(if (shouldAnimate) 0f else 1f) }
+    val animScale = remember(message.id) { Animatable(if (shouldAnimate) 0.88f else 1f) }
+    val animTx = remember(message.id) { Animatable(if (shouldAnimate) startShiftX else 0f) }
+    val animTy = remember(message.id) { Animatable(if (shouldAnimate) startShiftY else 0f) }
+
+    LaunchedEffect(message.id, shouldAnimate) {
+        if (shouldAnimate) {
+            val decel = CubicBezierEasing(0.20f, 0.96f, 0.34f, 1f)
+            launch {
+                animAlpha.animateTo(1f, tween(336, easing = decel))
+            }
+            launch {
+                animScale.animateTo(
+                    1f,
+                    keyframes {
+                        durationMillis = ElymBotMotion.BubbleInMillis
+                        0.88f at 0 using decel
+                        1.02f at 336 using FastOutSlowInEasing
+                        0.996f at 470 using LinearOutSlowInEasing
+                        1f at ElymBotMotion.BubbleInMillis
+                    },
+                )
+            }
+            launch {
+                animTx.animateTo(
+                    0f,
+                    keyframes {
+                        durationMillis = ElymBotMotion.BubbleInMillis
+                        startShiftX at 0 using decel
+                        overShiftX at 336 using FastOutSlowInEasing
+                        0f at 470
+                    },
+                )
+            }
+            launch {
+                animTy.animateTo(
+                    0f,
+                    keyframes {
+                        durationMillis = ElymBotMotion.BubbleInMillis
+                        startShiftY at 0 using decel
+                        overShiftY at 336 using FastOutSlowInEasing
+                        0f at 470
+                    },
+                )
+            }
+        }
+    }
+
+    val shape = if (onLeft) RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp) else RoundedCornerShape(20.dp, 6.dp, 20.dp, 20.dp)
     Column(
-        modifier.fillMaxWidth(),
-        horizontalAlignment = if (message.assistant) Alignment.Start else Alignment.End,
+        modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                transformOrigin = TransformOrigin(if (onLeft) 0f else 1f, 1f)
+                alpha = animAlpha.value
+                scaleX = animScale.value
+                scaleY = animScale.value
+                translationX = animTx.value
+                translationY = animTy.value
+            },
+        horizontalAlignment = if (onLeft) Alignment.Start else Alignment.End,
     ) {
-        if (message.assistant) Text(message.author ?: persona, Modifier.padding(start = 4.dp, bottom = 4.dp), color = Muted, fontSize = 11.sp)
+        if (authorLabel != null) {
+            Text(
+                authorLabel,
+                Modifier.padding(start = 6.dp, bottom = 4.dp),
+                color = Muted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
         Column(
-            Modifier.widthIn(max = 345.dp).background(if (message.assistant) SurfaceColor else Soft, shape)
-                .then(if (message.assistant) Modifier.border(1.dp, Line, shape) else Modifier)
-                .padding(horizontal = 13.dp, vertical = 10.dp),
+            Modifier.widthIn(max = 345.dp)
+                .background(if (onLeft) SurfaceColor else Soft, shape)
+                .then(if (onLeft) Modifier.border(1.dp, Line, shape) else Modifier)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
-            message.image?.let { Photo(it, Modifier.widthIn(max = 210.dp).heightIn(max = 175.dp).clip(RoundedCornerShape(8.dp))) }
+            message.image?.let { Photo(it, Modifier.widthIn(max = 210.dp).heightIn(max = 175.dp).clip(RoundedCornerShape(10.dp))) }
             if (message.text.isNotEmpty()) Text(message.text, color = Ink, fontSize = 15.sp, lineHeight = 24.sp)
             else if (message.status == MessageStatus.Waiting) {
                 WaitingDots(Modifier.semanticsLabel(stringResource(R.string.elym_waiting)))
@@ -131,24 +221,55 @@ internal fun ReplyDeliveryStatusLine(
 }
 
 @Composable
-private fun WaitingDots(modifier: Modifier = Modifier) {
-    val pulse = rememberInfiniteTransition(label = "Waiting dots")
+internal fun TypingDots(
+    modifier: Modifier = Modifier,
+    dotSize: Dp = 4.5.dp,
+    spacing: Dp = 3.dp,
+) {
+    val reduced = LocalReducedMotion.current
+    if (reduced) {
+        Row(modifier, horizontalArrangement = Arrangement.spacedBy(spacing), verticalAlignment = Alignment.CenterVertically) {
+            repeat(3) {
+                Box(Modifier.size(dotSize).background(Accent.copy(alpha = 0.7f), CircleShape))
+            }
+        }
+        return
+    }
+    val pulse = rememberInfiniteTransition(label = "Typing dots")
     Row(
         modifier,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         repeat(3) { index ->
-            val opacity = pulse.animateFloat(
-                initialValue = 0.32f,
+            val phase = pulse.animateFloat(
+                initialValue = 0f,
                 targetValue = 1f,
                 animationSpec = infiniteRepeatable(
-                    animation = tween(1200, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)),
+                    animation = tween(625, easing = CubicBezierEasing(0.32f, 1.26f, 0.48f, 1f)),
                     repeatMode = RepeatMode.Reverse,
-                    initialStartOffset = StartOffset(index * 150),
+                    initialStartOffset = StartOffset(index * 180),
                 ),
-                label = "Waiting dot ${index + 1}",
+                label = "Typing dot ${index + 1}",
             )
-            Box(Modifier.size(5.dp).graphicsLayer { alpha = opacity.value }.background(Accent, CircleShape))
+            Box(
+                Modifier
+                    .size(dotSize)
+                    .graphicsLayer {
+                        val p = phase.value
+                        alpha = 0.45f + 0.55f * p
+                        val s = 1f + 0.14f * p
+                        scaleX = s
+                        scaleY = s
+                        translationY = -p * 3.5f
+                    }
+                    .background(Accent, CircleShape),
+            )
         }
     }
+}
+
+@Composable
+private fun WaitingDots(modifier: Modifier = Modifier) {
+    TypingDots(modifier = modifier.padding(vertical = 4.dp), dotSize = 5.dp, spacing = 4.dp)
 }

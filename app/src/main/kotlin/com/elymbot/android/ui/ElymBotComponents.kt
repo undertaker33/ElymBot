@@ -2,10 +2,17 @@ package com.elymbot.android.ui
 
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
@@ -22,6 +29,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -36,6 +44,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
@@ -68,6 +77,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.ImeAction
 import com.elymbot.android.R
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
@@ -87,13 +97,31 @@ internal fun RoundAction(
     outlined: Boolean = false,
     enabled: Boolean = true,
     roundedSquare: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
+    val reduced = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale = animateFloatAsState(
+        targetValue = if (pressed && enabled && !reduced) 0.88f else 1f,
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = ElymBotMotion.SpringBouncyEasing),
+        label = "RoundAction press",
+    )
     val shape = if (roundedSquare) RoundedCornerShape(16.dp) else CircleShape
     Box(
-        Modifier.size(48.dp).clip(shape)
+        modifier
+            .graphicsLayer { val s = scale.value; scaleX = s; scaleY = s }
+            .size(48.dp)
+            .clip(shape)
             .then(if (primary) Modifier.background(Accent) else Modifier)
             .then(if (outlined) Modifier.background(SurfaceColor).border(1.dp, Line, shape) else Modifier)
-            .clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true),
+                enabled = enabled,
+                onClickLabel = label,
+                onClick = onClick,
+            )
             .semanticsLabel(label),
         contentAlignment = Alignment.Center,
     ) {
@@ -114,15 +142,43 @@ internal fun Action(
     danger: Boolean = false,
     enabled: Boolean = true,
 ) {
-    val shape = RoundedCornerShape(13.dp)
+    val reduced = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val corner by animateDpAsState(
+        targetValue = if (pressed && enabled && !reduced) 14.dp else 24.dp,
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = ElymBotMotion.SpringSnappyEasing),
+        label = "Action corner",
+    )
+    val scaleX by animateFloatAsState(
+        targetValue = if (pressed && enabled && !reduced) 0.94f else 1f,
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = ElymBotMotion.SpringBouncyEasing),
+        label = "Action scaleX",
+    )
+    val scaleY by animateFloatAsState(
+        targetValue = if (pressed && enabled && !reduced) 0.96f else 1f,
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = ElymBotMotion.SpringBouncyEasing),
+        label = "Action scaleY",
+    )
+    val shape = RoundedCornerShape(corner)
     val background = when {
         danger -> Danger
         primary -> Accent
         else -> Soft
     }
     Box(
-        Modifier.heightIn(min = 48.dp).clip(shape).background(background.copy(alpha = if (enabled) 1f else 0.55f))
-            .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
+        Modifier
+            .graphicsLayer { this.scaleX = scaleX; this.scaleY = scaleY }
+            .heightIn(min = 48.dp)
+            .clip(shape)
+            .background(background.copy(alpha = if (enabled) 1f else 0.55f))
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true),
+                enabled = enabled,
+                onClick = onClick,
+            )
+            .padding(horizontal = 18.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         val color = when {
@@ -136,14 +192,30 @@ internal fun Action(
 
 @Composable
 internal fun Group(content: @Composable ColumnScope.() -> Unit) {
-    val shape = RoundedCornerShape(18.dp)
-    Column(Modifier.fillMaxWidth().clip(shape).background(SurfaceColor).border(1.dp, Line, shape), content = content)
+    val shape = RoundedCornerShape(22.dp)
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(SurfaceColor).border(1.dp, Line.copy(alpha = 0.85f), shape),
+        content = content,
+    )
 }
 
 @Composable
-internal fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
+internal fun Section(
+    title: String,
+    scopeBadge: (@Composable () -> Unit)? = null,
+    helpAction: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Column(Modifier.padding(bottom = 19.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        Text(title, color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 3.dp))
+        Row(
+            Modifier.padding(start = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(title, color = Muted, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            scopeBadge?.invoke()
+            if (helpAction != null) HelpIconButton(title, helpAction)
+        }
         Group(content)
     }
 }
@@ -157,11 +229,74 @@ internal fun ListRow(
     subtitle: String? = null,
     badge: String? = null,
     selected: Boolean = false,
+    badgeDot: Boolean = false,
+    badgeDotDescription: String? = null,
+    helpAction: (() -> Unit)? = null,
     trailing: Boolean = true,
     enabled: Boolean = true,
 ) {
+    val reduced = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressScale = animateFloatAsState(
+        targetValue = if (pressed && enabled && !reduced) 0.988f else 1f,
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = ElymBotMotion.SpringSnappyEasing),
+        label = "ListRow press",
+    )
+    if (helpAction != null) {
+        Row(
+            modifier.fillMaxWidth().heightIn(min = 63.dp).padding(end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .heightIn(min = 63.dp)
+                    .graphicsLayer { val s = pressScale.value; scaleX = s; scaleY = s }
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = ripple(bounded = true),
+                        enabled = enabled,
+                        onClick = onClick,
+                    )
+                    .padding(start = 12.dp, top = 10.dp, end = 4.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(34.dp).background(Soft, RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
+                    Icon(painterResource(icon), null, Modifier.size(18.dp), tint = Accent)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(title, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (!subtitle.isNullOrEmpty()) Text(subtitle, fontSize = 12.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (badge != null) Badge(badge, selected)
+            }
+            HelpIconButton(title, helpAction)
+            if (trailing) {
+                Box(
+                    Modifier
+                        .size(width = 28.dp, height = 44.dp)
+                        .clickable(enabled = enabled, onClick = onClick),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(painterResource(R.drawable.elym_chevron), null, Modifier.size(15.dp), tint = Muted)
+                }
+            }
+        }
+        return
+    }
     Row(
-        modifier.fillMaxWidth().heightIn(min = 63.dp).clickable(enabled = enabled, onClick = onClick)
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = 63.dp)
+            .graphicsLayer { val s = pressScale.value; scaleX = s; scaleY = s }
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true),
+                enabled = enabled,
+                onClick = onClick,
+            )
             .padding(horizontal = 12.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(11.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -173,6 +308,7 @@ internal fun ListRow(
             Text(title, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (!subtitle.isNullOrEmpty()) Text(subtitle, fontSize = 12.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        if (badgeDot) UpdateDot(contentDescription = badgeDotDescription, pulse = false)
         if (badge != null) Badge(badge, selected)
         if (trailing) Icon(painterResource(R.drawable.elym_chevron), null, Modifier.size(15.dp), tint = Muted)
     }
@@ -210,45 +346,149 @@ internal fun Sheet(
     deliberateSwipe: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val sheetState = if (deliberateSwipe) rememberDeliberateSwipeSheetState()
-        else rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val reduced = LocalReducedMotion.current
+    val sheetState = rememberElymSheetState(deliberateSwipe, reduced)
     val headerDrag = if (deliberateSwipe) Modifier.ignoreUpwardDragWhenExpanded(sheetState) else Modifier
     val scrollBoundary = if (deliberateSwipe) Modifier.nestedScroll(SheetContentFlingBoundary) else Modifier
-    ModalBottomSheet(
-        onDismissRequest = onDismiss, containerColor = SurfaceColor,
-        contentColor = Ink, scrimColor = ElymColors.scrim,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        sheetState = sheetState,
-        dragHandle = {
-            Box(headerDrag.padding(top = 12.dp).size(34.dp, 4.dp).background(Line, CircleShape))
-        },
-    ) {
-        val view = LocalView.current
-        val lightBars = SurfaceColor.luminance() > 0.5f
-        // Material applies its system-bar flags when it creates the sheet's window.
-        SideEffect {
-            val window = (view.parent as? DialogWindowProvider)?.window
-            if (window != null) {
-                val controller = WindowCompat.getInsetsController(window, window.decorView)
-                controller.isAppearanceLightStatusBars = lightBars
-                controller.isAppearanceLightNavigationBars = lightBars
+    val enterScaleX = remember { androidx.compose.animation.core.Animatable(if (reduced) 1f else 0.97f) }
+    val enterScaleY = remember { androidx.compose.animation.core.Animatable(if (reduced) 1f else 0.94f) }
+    val enterOffsetY = remember { androidx.compose.animation.core.Animatable(if (reduced) 0f else 48f) }
+    val enterAlpha = remember { androidx.compose.animation.core.Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(reduced) {
+        if (reduced) {
+            enterScaleX.snapTo(1f)
+            enterScaleY.snapTo(1f)
+            enterOffsetY.snapTo(0f)
+            enterAlpha.snapTo(1f)
+        } else if (enterScaleY.value != 1f) {
+            val decel = androidx.compose.animation.core.CubicBezierEasing(0.18f, 0.96f, 0.32f, 1f)
+            val mid = androidx.compose.animation.core.FastOutSlowInEasing
+            val end = androidx.compose.animation.core.LinearOutSlowInEasing
+            kotlinx.coroutines.coroutineScope {
+                launch {
+                    enterScaleX.animateTo(
+                        1f,
+                        androidx.compose.animation.core.keyframes {
+                            durationMillis = ElymBotMotion.SheetEnterMillis
+                            0.97f at 0 using decel
+                            1.004f at 372 using mid
+                            0.999f at 520 using end
+                            1f at ElymBotMotion.SheetEnterMillis
+                        },
+                    )
+                }
+                launch {
+                    enterScaleY.animateTo(
+                        1f,
+                        androidx.compose.animation.core.keyframes {
+                            durationMillis = ElymBotMotion.SheetEnterMillis
+                            0.94f at 0 using decel
+                            1.012f at 372 using mid
+                            0.997f at 520 using end
+                            1f at ElymBotMotion.SheetEnterMillis
+                        },
+                    )
+                }
+                launch {
+                    enterOffsetY.animateTo(0f, androidx.compose.animation.core.tween(372, easing = decel))
+                }
+                launch {
+                    enterAlpha.animateTo(1f, androidx.compose.animation.core.tween(280, easing = decel))
+                }
             }
-        }
-        Column(
-            Modifier.limitSheetContentHeight(maxContentHeightFraction)
-                .padding(horizontal = 18.dp).padding(bottom = 18.dp).imePadding(),
-        ) {
-            Row(Modifier.fillMaxWidth().then(headerDrag), verticalAlignment = Alignment.CenterVertically) {
-                Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                RoundAction(R.drawable.elym_close, stringResource(R.string.elym_close), onDismiss)
-            }
-            Column(
-                Modifier.weight(1f, fill = false).then(scrollBoundary).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                content = content,
-            )
         }
     }
+    SheetMotion(reduced) {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss, containerColor = ElymColors.glassSurface,
+            contentColor = Ink, scrimColor = ElymColors.scrim,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            sheetState = sheetState,
+            dragHandle = {
+                val dragging = sheetState.isAnimationRunning && sheetState.targetValue == SheetValue.Hidden
+                val handleWidth by animateDpAsState(
+                    targetValue = if (dragging && !reduced) 52.dp else 38.dp,
+                    animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = ElymBotMotion.SpringSnappyEasing),
+                    label = "Sheet drag handle width",
+                )
+                val handleColor by androidx.compose.animation.animateColorAsState(
+                    targetValue = if (dragging) Accent else Muted.copy(alpha = 0.34f),
+                    animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(240),
+                    label = "Sheet drag handle color",
+                )
+                Box(headerDrag.padding(top = 12.dp).size(handleWidth, 4.5.dp).background(handleColor, CircleShape))
+            },
+        ) {
+            BackHandler(enabled = reduced, onBack = onDismiss)
+            val view = LocalView.current
+            val lightBars = SurfaceColor.luminance() > 0.5f
+            // Material applies its system-bar flags when it creates the sheet's window.
+            SideEffect {
+                val window = (view.parent as? DialogWindowProvider)?.window
+                if (window != null) {
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    controller.isAppearanceLightStatusBars = lightBars
+                    controller.isAppearanceLightNavigationBars = lightBars
+                }
+            }
+            Column(
+                Modifier
+                    .graphicsLayer {
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
+                        scaleX = if (reduced) 1f else enterScaleX.value
+                        scaleY = if (reduced) 1f else enterScaleY.value
+                        translationY = if (reduced) 0f else enterOffsetY.value
+                        alpha = if (reduced) 1f else enterAlpha.value
+                    }
+                    .limitSheetContentHeight(maxContentHeightFraction)
+                    .padding(horizontal = 18.dp).padding(bottom = 18.dp).imePadding(),
+        ) {
+                Row(Modifier.fillMaxWidth().then(headerDrag), verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    RoundAction(R.drawable.elym_close, stringResource(R.string.elym_close), onDismiss)
+                }
+                Column(
+                    Modifier.weight(1f, fill = false).then(scrollBoundary).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    content = content,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetMotion(reduced: Boolean, content: @Composable () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val parentScale = scope.coroutineContext[MotionDurationScale]
+    val reduceMotion by rememberUpdatedState(reduced)
+    val motion = remember(parentScale) {
+        object : MotionDurationScale {
+            override val scaleFactor: Float
+                get() = if (reduceMotion) 0f else parentScale?.scaleFactor ?: 1f
+        }
+    }
+    val recomposer = remember(motion) { Recomposer(scope.coroutineContext + motion) }
+    val locals by rememberUpdatedState(currentCompositionLocalContext)
+    val latestContent by rememberUpdatedState(content)
+    LaunchedEffect(recomposer) { recomposer.runRecomposeAndApplyChanges() }
+    DisposableEffect(recomposer) {
+        // The modal owns its window and UI nodes. Only its effects need a local motion scale.
+        val composition = Composition(ModalEffectApplier(), recomposer)
+        composition.setContent { CompositionLocalProvider(locals) { latestContent() } }
+        onDispose {
+            composition.dispose()
+            recomposer.cancel()
+        }
+    }
+}
+
+private class ModalEffectApplier : AbstractApplier<Unit>(Unit) {
+    override fun insertTopDown(index: Int, instance: Unit) = Unit
+    override fun insertBottomUp(index: Int, instance: Unit) = Unit
+    override fun remove(index: Int, count: Int) = Unit
+    override fun move(from: Int, to: Int, count: Int) = Unit
+    override fun onClear() = Unit
 }
 
 private object SheetContentFlingBoundary : NestedScrollConnection {
@@ -287,13 +527,18 @@ private fun Modifier.limitSheetContentHeight(fraction: Float): Modifier {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun rememberDeliberateSwipeSheetState(): SheetState {
+private fun rememberElymSheetState(deliberateSwipe: Boolean, reduced: Boolean): SheetState {
+    val startsExpanded = remember { reduced }
+    if (!deliberateSwipe && !startsExpanded) {
+        return rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    }
     val density = LocalDensity.current
-    val positionalThreshold = { with(density) { 112.dp.toPx() } }
-    val velocityThreshold = { with(density) { 900.dp.toPx() } }
+    val positionalThreshold = { with(density) { (if (deliberateSwipe) 112.dp else 56.dp).toPx() } }
+    val velocityThreshold = { with(density) { (if (deliberateSwipe) 900.dp else 125.dp).toPx() } }
     val confirmValueChange: (SheetValue) -> Boolean = { true }
     return rememberSaveable(
         density,
+        deliberateSwipe,
         saver = SheetState.Saver(
             skipPartiallyExpanded = true,
             positionalThreshold = positionalThreshold,
@@ -306,6 +551,7 @@ private fun rememberDeliberateSwipeSheetState(): SheetState {
             skipPartiallyExpanded = true,
             positionalThreshold = positionalThreshold,
             velocityThreshold = velocityThreshold,
+            initialValue = if (startsExpanded) SheetValue.Expanded else SheetValue.Hidden,
             confirmValueChange = confirmValueChange,
         )
     }
@@ -365,7 +611,11 @@ internal fun PersonaImage(
     persona: PersonaCard,
     modifier: Modifier,
     avatar: Boolean = false,
-) = PersonaImage(rememberBitmap(persona.cover), if (avatar) persona.avatarPosition else persona.coverPosition, modifier)
+) = PersonaImage(
+    rememberBitmap(persona.cover, maxDimension = if (avatar) 256 else 960),
+    if (avatar) persona.avatarPosition else persona.coverPosition,
+    modifier,
+)
 
 @Composable
 internal fun PersonaImage(
@@ -455,29 +705,50 @@ internal fun Photo(uri: Uri, modifier: Modifier = Modifier) {
     if (bitmap != null) Image(bitmap, stringResource(R.string.elym_attachment), modifier, contentScale = ContentScale.Fit)
 }
 
+private object BitmapMemoryCache {
+    private val cache: LruCache<String, ImageBitmap> = object : LruCache<String, ImageBitmap>(
+        (Runtime.getRuntime().maxMemory() / 8L).coerceIn(16L * 1024L * 1024L, 48L * 1024L * 1024L).toInt(),
+    ) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width.toLong() * value.height.toLong() * 4L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    fun get(key: String): ImageBitmap? = cache.get(key)
+
+    fun put(key: String, bitmap: ImageBitmap) {
+        cache.put(key, bitmap)
+    }
+}
+
 @Composable
-internal fun rememberBitmap(uri: Uri?): ImageBitmap? {
+internal fun rememberBitmap(uri: Uri?, maxDimension: Int = 1600): ImageBitmap? {
+    if (uri == null) return null
     val context = LocalContext.current
-    return key(uri, context) {
+    val cacheKey = remember(uri, maxDimension) { "$uri@$maxDimension" }
+    val cached = remember(cacheKey) { BitmapMemoryCache.get(cacheKey) }
+    if (cached != null) return cached
+    return key(cacheKey, context) {
         val bitmap by produceState<ImageBitmap?>(null) {
             value = withContext(Dispatchers.IO) {
-                uri?.let {
-                    try {
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        context.contentResolver.openInputStream(it)?.use { stream -> BitmapFactory.decodeStream(stream, null, bounds) }
-                        val options = BitmapFactory.Options().apply {
-                            while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize.coerceAtLeast(1) > 2048) {
-                                inSampleSize = inSampleSize.coerceAtLeast(1) * 2
-                            }
+                BitmapMemoryCache.get(cacheKey)?.let { return@withContext it }
+                try {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use { stream -> BitmapFactory.decodeStream(stream, null, bounds) }
+                    val options = BitmapFactory.Options().apply {
+                        while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize.coerceAtLeast(1) > maxDimension) {
+                            inSampleSize = inSampleSize.coerceAtLeast(1) * 2
                         }
-                        context.contentResolver.openInputStream(it)?.use { stream ->
-                            BitmapFactory.decodeStream(stream, null, options)?.asImageBitmap()
-                        }
-                    } catch (_: java.io.IOException) {
-                        null
-                    } catch (_: SecurityException) {
-                        null
                     }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, options)?.asImageBitmap()?.also { decoded ->
+                            decoded.prepareToDraw()
+                            BitmapMemoryCache.put(cacheKey, decoded)
+                        }
+                    }
+                } catch (_: java.io.IOException) {
+                    null
+                } catch (_: SecurityException) {
+                    null
                 }
             }
         }

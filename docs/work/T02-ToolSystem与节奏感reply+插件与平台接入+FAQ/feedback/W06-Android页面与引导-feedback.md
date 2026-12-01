@@ -128,3 +128,9 @@
 
 - 安装的 Meizu QA v3 中，Settings 的 FAQ 与 About 同属一个 SettingsGroup。FAQ 搜索「QQ」会过滤掉无关模型问题；展开 QQ 条目可进入实际已停止的 QQ 配置页。返回 FAQ 后搜索词保留；清除搜索并打开引导条目可进入真实「首次配置」页。
 - About 显示的 QA 版本字符串与测试 APK 一致，并呈现 MIT 与仓库操作。本次未打开外链；未验证手动 App 更新或跳过引导路径，也未扩大为 A16/A17 验收。
+
+## 2026-12-01 · Meizu 底栏触感复验
+
+- 用户反馈跨格触感偏轻。魅族 Android API 36 记录：旧 `SEGMENT_FREQUENT_TICK`（27）映射 `TEXTURE_TICK`；新 `SEGMENT_TICK`（26）多次记录 `played`（厂商映射 `MEDIUM`）。松手确认逻辑与旧 API 回退沿用。
+- 隔离 QA v7 编译与真机记录通过。AndroidTest 包安装受限，未运行仪器测试；正式双源与完整插件验收另行。
+- T02 合并索引的 32 个页面变更文件与 v7 源码核对通过；两个 `when` 分支位置不同但映射一致。合并后基础构建 `:app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 成功，基础 APK 不含 QA 插件分发资产。构建通过不代表仪器测试执行。

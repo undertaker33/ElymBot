@@ -14,9 +14,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -34,9 +36,13 @@ internal fun SessionsPage(
     open: (String, String) -> Unit,
 ) {
     val service = model.service
-    val sessions by remember(persona.id) { service.sessions(persona.id) }.collectAsStateWithLifecycle(emptyList())
+    val observedSessions by remember(persona.id) { service.sessions(persona.id) }.collectAsStateWithLifecycle(initialValue = null)
+    val sessions = observedSessions.orEmpty()
     var editing by remember(persona.id) { mutableStateOf(false) }
     var personaMenu by remember(persona.id) { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val menuOffsetY = remember(density) { with(density) { 48.dp.roundToPx() } }
+    LaunchedEffect(current) { if (!current) personaMenu = false }
     var selection by remember(persona.id) { mutableStateOf(emptySet<String>()) }
     var options by remember { mutableStateOf<ConversationSummary?>(null) }
     var rename by remember { mutableStateOf<ConversationSummary?>(null) }
@@ -65,23 +71,28 @@ internal fun SessionsPage(
             }
             if (managePersona && !editing) {
                 Box {
-                    RoundAction(R.drawable.elym_more, stringResource(R.string.elym_persona_menu), { personaMenu = true })
-                    DropdownMenu(current && personaMenu, { personaMenu = false }, containerColor = SurfaceColor) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.elym_edit_persona)) },
-                            leadingIcon = { Glyph(R.drawable.elym_sliders) },
-                            onClick = { personaMenu = false; onEditPersona() },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.elym_delete_persona), color = Danger) },
-                            leadingIcon = { Glyph(R.drawable.elym_close, color = Danger) },
-                            onClick = { personaMenu = false; onDeletePersona() },
-                        )
+                    RoundAction(R.drawable.elym_more, stringResource(R.string.elym_persona_menu), { personaMenu = !personaMenu })
+                    FlClashAnchoredMenu(
+                        expanded = current && personaMenu,
+                        onDismissRequest = { personaMenu = false },
+                        alignment = Alignment.TopEnd,
+                        offset = IntOffset(0, menuOffsetY),
+                    ) {
+                        FlClashMenuItem(stringResource(R.string.elym_edit_persona), R.drawable.elym_sliders, index = 0) {
+                            personaMenu = false
+                            onEditPersona()
+                        }
+                        FlClashMenuItem(stringResource(R.string.elym_delete_persona), R.drawable.elym_close, index = 1, danger = true) {
+                            personaMenu = false
+                            onDeletePersona()
+                        }
                     }
                 }
             }
         }
-        if (sessions.isEmpty()) {
+        if (observedSessions == null) {
+            Box(Modifier.weight(1f).fillMaxWidth())
+        } else if (sessions.isEmpty()) {
             Box(bodyMotion) {
                 EmptyMessage(stringResource(R.string.elym_no_sessions), R.drawable.elym_chat) {
                     Action(stringResource(R.string.elym_new_session), create, primary = true)
@@ -114,12 +125,17 @@ internal fun SessionsPage(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val canEdit = !session.running && !session.readOnly
                             if (editing) Checkbox(chosen, { toggle() }, enabled = canEdit, modifier = Modifier.semanticsLabel(session.title))
+                            val sessionBadge = when {
+                                session.unread -> stringResource(R.string.elym_unread)
+                                session.readOnly -> stringResource(externalChannelLabelRes(session.platformChannelId, session.externalConversationKind))
+                                else -> null
+                            }
                             ListRow(
                                 session.title, R.drawable.elym_chat,
                                 { if (editing) { if (canEdit) toggle() } else open(session.id, session.title) },
                                 Modifier.weight(1f),
                                 subtitle = session.preview ?: stringResource(R.string.elym_image_message),
-                                badge = if (session.unread) stringResource(R.string.elym_unread) else null,
+                                badge = sessionBadge,
                                 trailing = false,
                             )
                             if (!editing && !session.readOnly) {

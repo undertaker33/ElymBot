@@ -1,43 +1,74 @@
 package com.elymbot.android.ui
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.keyframes
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.elymbot.android.R
+import kotlinx.coroutines.launch
 
-internal val TagStripHeight = 61.dp
+internal val TagStripHeight = 48.dp
 
 @Composable
-internal fun TagStrip(scrollState: ScrollState, content: @Composable RowScope.() -> Unit) {
+internal fun TagStrip(
+    scroll: ScrollState,
+    content: @Composable RowScope.() -> Unit,
+) {
     Row(
-        Modifier.fillMaxWidth().height(TagStripHeight).horizontalScroll(scrollState).selectableGroup()
-            .padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 11.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Modifier.fillMaxWidth()
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithContent {
+                drawContent()
+                val fade = 18.dp.toPx().coerceAtMost(size.width / 4f)
+                if (scroll.canScrollBackward && fade > 0f) {
+                    drawRect(
+                        Brush.horizontalGradient(listOf(Color.Transparent, Color.Black), 0f, fade),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+                if (scroll.canScrollForward && fade > 0f) {
+                    drawRect(
+                        Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), size.width - fade, size.width),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+            }
+            .horizontalScroll(scroll)
+            .padding(horizontal = 18.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
     )
@@ -46,42 +77,99 @@ internal fun TagStrip(scrollState: ScrollState, content: @Composable RowScope.()
 @Composable
 internal fun TagChip(
     label: String,
-    selected: Boolean? = null,
+    selected: Boolean = false,
     onLongClickLabel: String? = null,
     onLongClick: (() -> Unit)? = null,
+    badgeDot: Boolean = false,
+    badgeDotDescription: String? = null,
     onClick: () -> Unit,
 ) {
-    val chosen = selected == true
-    val textSize = 13.sp
-    val horizontalPadding = 13.dp
-    val minimumLabelWidth = with(LocalDensity.current) { (textSize.roundToPx() * 2).toDp() }
+    val reduced = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
-    val fill by animateColorAsState(if (chosen) Accent else SurfaceColor, tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade), label = "Filter fill")
-    val stroke by animateColorAsState(if (chosen) Accent else Line, tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade), label = "Filter outline")
-    val textColor by animateColorAsState(if (chosen) AccentInk else Ink, tween(PrimaryMotion.FadeMillis, easing = PrimaryMotion.Fade), label = "Filter text")
-    val action = when {
-        selected == null -> Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label }
-        onLongClick != null -> Modifier.combinedClickable(
-            interactionSource = interaction, indication = null, role = Role.Tab, onClick = onClick,
-            onLongClick = onLongClick, onLongClickLabel = onLongClickLabel,
-        ).semantics { this.selected = chosen }
-        else -> Modifier.selectable(selected, interaction, null, role = Role.Tab, onClick = onClick)
+    val pressed by interaction.collectIsPressedAsState()
+    var wasSelected by remember { mutableStateOf(selected) }
+    val bounceX = remember { Animatable(1f) }
+    val bounceY = remember { Animatable(1f) }
+    LaunchedEffect(selected, reduced) {
+        val newlySelected = selected && !wasSelected
+        wasSelected = selected
+        if (newlySelected && !reduced) {
+            val decel = CubicBezierEasing(0.22f, 0.96f, 0.36f, 1f)
+            launch {
+                bounceX.animateTo(
+                    1f,
+                    keyframes {
+                        durationMillis = ElymBotMotion.ChipMorphMillis
+                        0.93f at 0 using decel
+                        1.05f at 230 using FastOutSlowInEasing
+                        0.992f at 374 using LinearOutSlowInEasing
+                        1f at ElymBotMotion.ChipMorphMillis
+                    },
+                )
+            }
+            launch {
+                bounceY.animateTo(
+                    1f,
+                    keyframes {
+                        durationMillis = ElymBotMotion.ChipMorphMillis
+                        0.93f at 0 using decel
+                        0.968f at 230 using FastOutSlowInEasing
+                        1.012f at 374 using LinearOutSlowInEasing
+                        1f at ElymBotMotion.ChipMorphMillis
+                    },
+                )
+            }
+        } else {
+            bounceX.snapTo(1f)
+            bounceY.snapTo(1f)
+        }
     }
+    val selectProgress by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
+        label = "TagChip select",
+    )
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed && !reduced) 0.92f else 1f,
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
+        label = "TagChip press",
+    )
+    val t = selectProgress.coerceIn(0f, 1f)
+    val corner = (22f - 9f * t).dp
+    val bg = androidx.compose.ui.graphics.lerp(SurfaceColor, Accent, t)
+    val fg = androidx.compose.ui.graphics.lerp(Muted, AccentInk, t)
+    val border = androidx.compose.ui.graphics.lerp(Line, Accent, t)
+    val shape = RoundedCornerShape(corner)
     Box(
-        Modifier.height(48.dp).widthIn(min = 48.dp, max = 220.dp).then(action),
+        Modifier.heightIn(min = 48.dp)
+            .graphicsLayer {
+                scaleX = pressScale * bounceX.value
+                scaleY = pressScale * bounceY.value
+            }
+            .clip(shape)
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true),
+                onClick = onClick,
+                onLongClickLabel = onLongClickLabel,
+                onLongClick = onLongClick,
+            )
+            .semantics {
+                this.selected = selected
+                role = Role.Button
+            },
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            Modifier.height(32.dp).clip(CircleShape).background(fill).border(1.dp, stroke, CircleShape)
-                .indication(interaction, ripple(bounded = true, color = Ink))
-                .padding(horizontal = horizontalPadding).widthIn(min = minimumLabelWidth),
-            contentAlignment = Alignment.Center,
+        Row(
+            Modifier.height(34.dp).background(bg, shape)
+                .border(1.dp, border, shape)
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            if (selected == null) {
-                Glyph(R.drawable.elym_plus, color = Accent)
-            } else {
-                Text(label, color = textColor, fontSize = textSize, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(label, color = fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            if (badgeDot) {
+                UpdateDot(contentDescription = badgeDotDescription, size = 7.dp, pulse = false)
             }
         }
     }
