@@ -25,6 +25,48 @@ import org.junit.Test
 
 class ReplyToolSourceTest {
     @Test
+    fun blankReplyIsRejectedBeforeAnyAcceptedDelivery() = runBlocking {
+        var submissions = 0
+        val source = ReplyToolSource(ReplySubmitter {
+            submissions += 1
+            ReplySubmissionResult.Accepted(emptyList())
+        })
+
+        val blank = source.execute(
+            replyCall("blank-before-acceptance", """{"messages":[{"text":"   "}]}"""),
+            executionContext(),
+        ) {}
+
+        assertEquals(ToolResultStatus.REJECTED, blank.status)
+        assertTrue(blank.content.contains("must not be blank"))
+        assertEquals(0, submissions)
+        assertEquals(0, source.acceptedBatchCount)
+    }
+
+    @Test
+    fun allBlankReplyAfterAcceptedDeliveryIsANoOpWithoutIncreasingAcceptedCount() = runBlocking {
+        var submissions = 0
+        val source = ReplyToolSource(ReplySubmitter {
+            submissions += 1
+            ReplySubmissionResult.Accepted(listOf("stored"))
+        })
+        val accepted = source.execute(
+            replyCall("accepted", """{"messages":[{"text":"delivered"}]}"""),
+            executionContext(),
+        ) {}
+        val emptyTail = source.execute(
+            replyCall("empty-tail", """{"messages":[{"text":""},{"text":"  "}]}"""),
+            executionContext(step = 1),
+        ) {}
+
+        assertEquals(ToolResultStatus.SUCCESS, accepted.status)
+        assertEquals(ToolResultStatus.SUCCESS, emptyTail.status)
+        assertTrue(emptyTail.content.contains("no additional messages were submitted"))
+        assertEquals(1, submissions)
+        assertEquals(1, source.acceptedBatchCount)
+    }
+
+    @Test
     fun describesSemanticSplittingAndSuggestedPauseGuidance() {
         val definition = ReplyToolSource(
             ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },

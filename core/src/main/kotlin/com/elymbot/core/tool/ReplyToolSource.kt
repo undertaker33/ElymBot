@@ -63,6 +63,28 @@ class ReplyToolSource(
         val textSequence = messages.map(ReplyMessage::text)
 
         return submissionMutex.withLock {
+            if (messages.all { it.text.isBlank() }) {
+                return@withLock if (acceptedTextSequences.isNotEmpty()) {
+                    ToolExecutionResult(
+                        call.callId,
+                        ToolResultStatus.SUCCESS,
+                        "Reply batch contained no deliverable text; no additional messages were submitted.",
+                    )
+                } else {
+                    ToolExecutionResult(
+                        call.callId,
+                        ToolResultStatus.REJECTED,
+                        "messages[0].text must not be blank.",
+                    )
+                }
+            }
+            if (messages.any { it.text.isBlank() }) {
+                return@withLock ToolExecutionResult(
+                    call.callId,
+                    ToolResultStatus.REJECTED,
+                    "messages contain a blank text item.",
+                )
+            }
             if (textSequence in acceptedTextSequences) {
                 return@withLock ToolExecutionResult(
                     call.callId,
@@ -152,7 +174,6 @@ class ReplyToolSource(
                 ?: return invalid("$path.text is required and must be a string.")
             val text = rawText.takeIf(JsonPrimitive::isString)?.contentOrNull
                 ?: return invalid("$path.text must be a string.")
-            if (text.isBlank()) return invalid("$path.text must not be blank.")
             if (text.length > MAX_MESSAGE_CHARACTERS) return invalid("$path.text exceeds the character limit.")
             val delayMillis = when (val value = message["delayMillis"]) {
                 null -> 0L
@@ -197,7 +218,7 @@ class ReplyToolSource(
                   "items": {
                     "type": "object",
                     "properties": {
-                      "text": {"type": "string", "minLength": 1, "maxLength": 4000},
+                      "text": {"type": "string", "maxLength": 4000},
                       "delayMillis": {
                         "type": "integer",
                         "minimum": 0,

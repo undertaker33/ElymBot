@@ -83,3 +83,9 @@
 - 后续 Meizu v4 复验在新建专用会话中通过正式 App 输入框发送一条简短诊断问候，使用官方 DeepSeek Flash。该服务/基址/模型组合的能力探测缓存行仍全部为 0，structuredToolCalls 保持 UNKNOWN；Core 未要求先探测或重新探测，实际非流式请求仍成功生成中文回复。
 - Room 中该轮状态为 COMPLETED，耗时 4,403ms，共 4 次 Reply 提交，数据库中的 4 条 APP_TRANSCRIPT 均为 DELIVERED；App 界面未出现协议错误。这是 UNKNOWN 状态下真实 App 与模型服务完成会话的设备证据，补充并取代本节前述 v4 实测待复验状态，不推断能力缓存缺失的具体配置路径。
 - 总控报告 v4 命令 :app:testDebugUnitTest :app:assembleDebug --offline --console=plain；App JVM 25 项、0 失败，Debug APK 组装通过。本轮未执行 AndroidTest APK 组装。以上结果不包含原始输入、账号或服务基址，也不据此推断其他会话的缓存状态。
+
+## 2026-12-01 · V5/V6 Reply 与历史上下文复验
+
+- V4 实际 Room 验收中，字节完全一致的 `[A,B]` 批次分别在模型步骤 0 和 2 被受理并成功投递；该复现发生在重复修复前。V5 是后续重复修复基线，关联检查点为 `c0f2890`。扩大修复前，Core JVM 共运行 84 项。
+- V6 将同轮相邻的历史助手片段合并后再编入上下文；宿主纠正请求使用当前轮最近上下文，并配置独立且有界的尝试预算；只有此前已有 Reply 被受理后，空白尾部才作为无操作处理；Reply-only 容量上限在 Reply 结算后执行。
+- `.\gradlew.bat :core:test` 通过，91 项测试、9 个 suite、0 失败。

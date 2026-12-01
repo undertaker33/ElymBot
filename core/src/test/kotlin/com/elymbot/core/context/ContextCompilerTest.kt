@@ -36,6 +36,55 @@ import org.junit.Test
 
 class ContextCompilerTest {
     @Test
+    fun coalescesOnlyAdjacentAssistantChunksWithinHistoricalTurn() = kotlinx.coroutines.runBlocking {
+        val records = listOf(
+            HistoryRecord("u-1", 1, 0, HistoryRole.USER, "first question", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-1", 1, 1, HistoryRole.ASSISTANT, "first delivered chunk", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-2", 1, 2, HistoryRole.ASSISTANT, "second delivered chunk", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("u-2", 1, 3, HistoryRole.USER, "follow-up question", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-3", 1, 4, HistoryRole.ASSISTANT, "follow-up answer", HistoryMessageStatus.COMPLETE),
+        )
+        val correctionInstruction = "Use the Reply tool for the current answer."
+        val compiled = compiler(
+            FakeHistoryReader(records),
+            FakeSummaryStore(),
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
+        ).compile(request(), emptyList(), hostInstruction = correctionInstruction)
+        val transcript = compiled.messages.filter { message ->
+            message.content.filterIsInstance<ModelContentPart.Text>().any { part ->
+                part.value.contains("first question") || part.value.contains("first delivered chunk") ||
+                    part.value.contains("follow-up question") || part.value.contains("follow-up answer")
+            }
+        }
+        val historicalAssistantMessages = transcript.filter { message ->
+            message.role == ModelRole.ASSISTANT
+        }
+        val hostRules = compiled.messages.first().content.filterIsInstance<ModelContentPart.Text>().single().value
+        val correctionIndex = compiled.messages.indexOfFirst { message ->
+            message.content.filterIsInstance<ModelContentPart.Text>().any { it.value == correctionInstruction }
+        }
+        val currentInputIndex = compiled.messages.indexOfFirst { message ->
+            message.role == ModelRole.USER &&
+                message.content.filterIsInstance<ModelContentPart.Text>().any { it.value == "Current question" }
+        }
+        val lastHistoricalIndex = compiled.messages.indexOfLast { message ->
+            message.content.filterIsInstance<ModelContentPart.Text>().any { it.value == "follow-up answer" }
+        }
+
+        assertEquals(4, transcript.size)
+        assertEquals(listOf(ModelRole.USER, ModelRole.ASSISTANT, ModelRole.USER, ModelRole.ASSISTANT), transcript.map { it.role })
+        assertEquals(2, historicalAssistantMessages.size)
+        assertEquals(
+            "first delivered chunk\nsecond delivered chunk",
+            historicalAssistantMessages.first().content.filterIsInstance<ModelContentPart.Text>().single().value,
+        )
+        assertTrue(hostRules.contains("already-delivered transcript"))
+        assertTrue(hostRules.contains("`reply` tool only"))
+        assertEquals(lastHistoricalIndex + 1, correctionIndex)
+        assertEquals(correctionIndex + 1, currentInputIndex)
+    }
+
+    @Test
     fun supplementalContextClipsAuthorPrefixAtTheCharacterLimit() = kotlinx.coroutines.runBlocking {
         val sourceLabel = "g".repeat(80)
         val authorId = "u".repeat(80)

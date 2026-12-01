@@ -147,13 +147,16 @@ class ReActAgentRuntime(
         var toolStepOrdinal = 0
         var replyToolAttempted = false
         var acceptedReplies = 0
-        var replyCorrectionAttempts = 0
+        var missingReplyCorrectionUsed = false
+        var repairableReplyCorrectionUsed = false
         var replyCorrectionInstruction: String? = null
         var unresolvedReplyRejection = false
+        var lastToolBatchReplyOnly = false
         var contextRecoveryUsed = false
 
         while (true) {
             if (modelCalls >= maxModelCalls) {
+                if (acceptedReplies > 0 && !unresolvedReplyRejection && lastToolBatchReplyOnly) return false
                 throw AgentRunFailure(
                     AgentTerminalStatus.FAILED,
                     AgentFailure(AgentFailureKind.EXECUTION_LIMIT, retryable = false),
@@ -233,23 +236,24 @@ class ReActAgentRuntime(
             when (modelAttempt.finishReason) {
                 ModelFinishReason.STOP -> {
                     if (modelAttempt.toolCalls.isNotEmpty()) throw protocolFailure()
-                    if (modelAttempt.text.isNotBlank() && acceptedReplies == 0 && !unresolvedReplyRejection &&
-                        replyCorrectionAttempts < MAX_REPLY_CORRECTION_ATTEMPTS && modelCalls < maxModelCalls
-                    ) {
-                        replyCorrectionAttempts += 1
-                        replyCorrectionInstruction = UNSENT_REPLY_CORRECTION
-                        continue
-                    }
-                    if (modelAttempt.text.isNotBlank() && (acceptedReplies == 0 || unresolvedReplyRejection)) {
+                    if (modelAttempt.text.isNotBlank()) {
+                        if (acceptedReplies > 0 && !unresolvedReplyRejection) return false
+                        if (acceptedReplies == 0 && !unresolvedReplyRejection &&
+                            !missingReplyCorrectionUsed && modelCalls < maxModelCalls
+                        ) {
+                            missingReplyCorrectionUsed = true
+                            replyCorrectionInstruction = UNSENT_REPLY_CORRECTION
+                            continue
+                        }
                         throw protocolFailure()
                     }
                     if (modelAttempt.text.isBlank() && unresolvedReplyRejection) throw protocolFailure()
                     if (modelAttempt.text.isBlank() && acceptedReplies == 0) {
-                        if (replyToolAttempted || replyCorrectionAttempts > 0) throw protocolFailure()
+                        if (replyToolAttempted || missingReplyCorrectionUsed || repairableReplyCorrectionUsed) {
+                            throw protocolFailure()
+                        }
                         return true
                     }
-                    // A queued Reply is already the user's response. Ignore any later ordinary
-                    // model text while allowing the turn to finish normally.
                     return false
                 }
 
@@ -279,6 +283,7 @@ class ReActAgentRuntime(
                     var replyCorrectionAllowed = true
                     var replyExecutionFailed = false
                     var replyAcceptedInBatch = false
+                    lastToolBatchReplyOnly = modelAttempt.toolCalls.all { it.name == ReplyToolSource.TOOL_NAME }
                     val currentToolStepOrdinal = toolStepOrdinal++
                     for ((toolCallOrdinal, call) in modelAttempt.toolCalls.withIndex()) {
                         val isReplyCall = call.name == ReplyToolSource.TOOL_NAME
@@ -341,10 +346,8 @@ class ReActAgentRuntime(
                         )
                     }
                     if (replyRejected) {
-                        if (replyCorrectionAllowed &&
-                            replyCorrectionAttempts < MAX_REPLY_CORRECTION_ATTEMPTS && modelCalls < maxModelCalls
-                        ) {
-                            replyCorrectionAttempts += 1
+                        if (replyCorrectionAllowed && !repairableReplyCorrectionUsed && modelCalls < maxModelCalls) {
+                            repairableReplyCorrectionUsed = true
                             replyCorrectionInstruction = REJECTED_REPLY_CORRECTION
                             continue
                         }
@@ -519,7 +522,6 @@ class ReActAgentRuntime(
         const val DEFAULT_MAX_MODEL_CALLS = 8
         const val DEFAULT_MAX_TOOL_CALLS = 16
         const val DEFAULT_TURN_TIMEOUT_MILLIS = 180_000L
-        private const val MAX_REPLY_CORRECTION_ATTEMPTS = 1
         private const val MAX_VISION_DESCRIPTION_TOKENS = 1_024
         private const val MAX_VISION_DESCRIPTION_CHARACTERS = 12_000
         private const val UNSENT_REPLY_CORRECTION =

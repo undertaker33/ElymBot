@@ -500,7 +500,12 @@ class ElymBotSessionService internal constructor(
                 toolProgressActive = active?.toolProgressActive == true,
                 detachedDeliveryReceipts = delivery.receipts.map { it.toChatDetachedDeliveryReceipt() },
                 pendingDeliveries = delivery.deliveries.asSequence()
-                    .filter { it.delivery.messageId !in displayedIds && it.delivery.status != ReplyDeliveryStatus.DELIVERED.name }
+                    .filter { item ->
+                        item.delivery.messageId !in displayedIds &&
+                            item.delivery.status != ReplyDeliveryStatus.DELIVERED.name &&
+                            (item.delivery.targetKind != ReplyDeliveryTargetKind.APP_TRANSCRIPT.name ||
+                                item.delivery.status != ReplyDeliveryStatus.CANCELLED.name)
+                    }
                     .map { it.delivery.toChatPendingDelivery() }
                     .toList(),
                 readOnly = binding != null,
@@ -4752,8 +4757,10 @@ class ElymBotSessionService internal constructor(
         AgentFailureKind.PROTOCOL -> UiIssue.ServiceProtocol
         AgentFailureKind.VISION_MODEL_MISSING -> UiIssue.VisionModelMissing
         AgentFailureKind.VISION_CAPABILITY_UNKNOWN -> UiIssue.VisionCapabilityUnknown
-        AgentFailureKind.CONTEXT_LIMIT, AgentFailureKind.OUTPUT_LIMIT -> UiIssue.InvalidInput
-        AgentFailureKind.TOOL_LIMIT, AgentFailureKind.EXECUTION_LIMIT, AgentFailureKind.INTERNAL -> UiIssue.Failed
+        AgentFailureKind.CONTEXT_LIMIT -> UiIssue.InvalidInput
+        AgentFailureKind.OUTPUT_LIMIT -> UiIssue.OutputLimit
+        AgentFailureKind.TOOL_LIMIT, AgentFailureKind.INTERNAL -> UiIssue.Failed
+        AgentFailureKind.EXECUTION_LIMIT -> UiIssue.ExecutionLimit
     }
 
     private fun Throwable.toAgentFailureKind(): AgentFailureKind = when (this) {
@@ -4801,7 +4808,8 @@ class ElymBotSessionService internal constructor(
         .getOrElse {
             when (kind) {
                 TURN_STATUS_TIMED_OUT -> UiIssue.TimedOut
-                TURN_STATUS_CONTEXT_LIMIT, TURN_STATUS_OUTPUT_LIMIT -> UiIssue.InvalidInput
+                TURN_STATUS_CONTEXT_LIMIT -> UiIssue.InvalidInput
+                TURN_STATUS_OUTPUT_LIMIT -> UiIssue.OutputLimit
                 TURN_STATUS_INTERRUPTED -> UiIssue.Connection
                 else -> UiIssue.Failed
             }
@@ -4811,7 +4819,8 @@ class ElymBotSessionService internal constructor(
         ?: when (turn.status) {
             TURN_STATUS_FAILED -> UiIssue.Failed
             TURN_STATUS_TIMED_OUT -> UiIssue.TimedOut
-            TURN_STATUS_CONTEXT_LIMIT, TURN_STATUS_OUTPUT_LIMIT -> UiIssue.InvalidInput
+            TURN_STATUS_CONTEXT_LIMIT -> UiIssue.InvalidInput
+            TURN_STATUS_OUTPUT_LIMIT -> UiIssue.OutputLimit
             TURN_STATUS_INTERRUPTED -> UiIssue.Connection
             else -> null
         }

@@ -409,8 +409,117 @@ class RoomReplySubmitterTest {
             assertEquals(listOf(HistoryRole.USER), RoomHistoryStore(database).read(historyRequest(turn.sessionId)).records.map { it.role })
             val conversation = service.conversation(turn.sessionId).first()
             assertFalse(conversation.messages.any { it.text == "must not be released" })
-            assertEquals(ChatDeliveryStatus.Cancelled, conversation.pendingDeliveries.single().status)
+            assertTrue(conversation.pendingDeliveries.isEmpty())
             assertTrue(conversation.canRetry)
+        } finally {
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun newTurnHidesCancelledAppReceiptFromInterruptedPreviousTurnAndKeepsOtherStates() = runBlocking {
+        val database = newDatabase()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val interruptedTurn = seedRunningTurn(database, sequence = 1)
+            val cancelledAppReply = RoomReplySubmitter(database, appTranscriptTarget()).submit(
+                submission(interruptedTurn, 0, listOf("old delayed App reply")).copy(
+                    messages = listOf(ReplyMessage("old delayed App reply", suggestedDelayMillis = 30_000L)),
+                ),
+            ) as ReplySubmissionResult.Accepted
+            val platformReply = RoomReplySubmitter(database, externalTargets("old-platform", "cancelled-platform")).submit(
+                submission(interruptedTurn, 1, listOf("old platform reply")),
+            ) as ReplySubmissionResult.Accepted
+            val platformDeliveries = database.replyDeliveryDao().forMessage(platformReply.messageIds.single())
+            val failedPlatformDelivery = platformDeliveries.single { it.targetKey == "old-platform" }
+            resolve(database, failedPlatformDelivery.id, ReplyDeliveryStatus.FAILED)
+
+            database.turnDao().update(
+                interruptedTurn.copy(
+                    status = "INTERRUPTED",
+                    finishedAt = System.currentTimeMillis(),
+                    failureKind = "STREAM_INTERRUPTED",
+                    retryable = true,
+                ),
+            )
+            assertEquals(
+                2,
+                database.replyDeliveryDao().cancelPendingForSession(interruptedTurn.sessionId, System.currentTimeMillis()),
+            )
+
+            val currentTurn = insertRunningTurn(database, interruptedTurn.sessionId, sequence = 2)
+            val session = database.conversationDao().get(interruptedTurn.sessionId)!!
+            database.conversationDao().update(session.copy(nextTurnSequence = 3))
+            val currentPendingReply = RoomReplySubmitter(database, appTranscriptTarget()).submit(
+                submission(currentTurn, 0, listOf("current pending reply")).copy(
+                    messages = listOf(ReplyMessage("current pending reply", suggestedDelayMillis = 30_000L)),
+                ),
+            ) as ReplySubmissionResult.Accepted
+
+            val service = service(repository(database), scope)
+            val conversation = service.conversation(interruptedTurn.sessionId).first()
+            val oldAppMessageId = cancelledAppReply.messageIds.single()
+            val pendingByTarget = conversation.pendingDeliveries.associateBy { it.targetKey }
+
+            assertEquals(
+                ReplyDeliveryStatus.CANCELLED.name,
+                database.replyDeliveryDao().forMessage(oldAppMessageId).single().status,
+            )
+            assertFalse(conversation.pendingDeliveries.any { it.messageId == oldAppMessageId })
+            assertEquals(
+                setOf("old-platform", "cancelled-platform", APP_TRANSCRIPT_TARGET_KEY),
+                pendingByTarget.keys,
+            )
+            assertEquals(
+                setOf(ChatDeliveryStatus.Failed, ChatDeliveryStatus.Cancelled, ChatDeliveryStatus.Pending),
+                pendingByTarget.values.map { it.status }.toSet(),
+            )
+            assertEquals(
+                setOf(platformReply.messageIds.single(), currentPendingReply.messageIds.single()),
+                pendingByTarget.values.map { it.messageId }.toSet(),
+            )
+        } finally {
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun outputAndExecutionLimitFailuresUseDedicatedUiIssues() = runBlocking {
+        val database = newDatabase()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val outputFailure = seedRunningTurn(database, sequence = 1)
+            database.turnDao().update(
+                outputFailure.copy(
+                    status = "FAILED",
+                    finishedAt = System.currentTimeMillis(),
+                    failureKind = "OUTPUT_LIMIT",
+                ),
+            )
+            val outputStatusFallback = seedRunningTurn(database, sequence = 1)
+            database.turnDao().update(
+                outputStatusFallback.copy(
+                    status = "OUTPUT_LIMIT",
+                    finishedAt = System.currentTimeMillis(),
+                    failureKind = null,
+                ),
+            )
+            val executionFailure = seedRunningTurn(database, sequence = 1)
+            database.turnDao().update(
+                executionFailure.copy(
+                    status = "FAILED",
+                    finishedAt = System.currentTimeMillis(),
+                    failureKind = "EXECUTION_LIMIT",
+                ),
+            )
+
+            val service = service(repository(database), scope)
+
+            assertEquals(UiIssue.OutputLimit, service.conversation(outputFailure.sessionId).first().issue)
+            assertEquals(UiIssue.OutputLimit, service.conversation(outputStatusFallback.sessionId).first().issue)
+            assertEquals(UiIssue.ExecutionLimit, service.conversation(executionFailure.sessionId).first().issue)
         } finally {
             scope.cancel()
             database.close()

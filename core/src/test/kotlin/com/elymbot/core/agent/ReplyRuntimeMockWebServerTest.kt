@@ -254,6 +254,72 @@ class ReplyRuntimeMockWebServerTest {
     }
 
     @Test
+    fun missingReplyAndInvalidReplyUseIndependentCorrectionBudgets() = runBlocking {
+        Fixture().use { fixture ->
+            val privatePlainText = "private text that must stay withheld"
+            fixture.answer(completion(privatePlainText))
+            fixture.answer(completion(null, call("blank-reply", "reply", replyArguments("   " to 0))))
+            fixture.answer(completion(null, call("corrected-reply", "reply", replyArguments("delivered" to 0))))
+            fixture.answer(completion(null))
+
+            val events = fixture.run()
+            val requests = List(4) { fixture.takeRequest() }
+            val missingReplyPrompt = systemPrompts(requests[1]).joinToString("\n")
+            val invalidReplyPrompt = systemPrompts(requests[2]).joinToString("\n")
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+
+            assertTrue(missingReplyPrompt.contains("previous model turn returned ordinary assistant text"))
+            assertFalse(requests[1].toString().contains(privatePlainText))
+            assertEquals("messages[0].text must not be blank.", toolResults(requests[2]).single().second)
+            assertTrue(invalidReplyPrompt.contains("Review the `reply` tool results"))
+            assertEquals(listOf("delivered"), fixture.submissions.single().messages.map(ReplyMessage::text))
+            assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+        }
+    }
+
+    @Test
+    fun blankReplyTailAfterAcceptedDeliveryIsNoOpAndLiteralStopCompletes() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.answer(completion(null, call("accepted-reply", "reply", replyArguments("already delivered" to 0))))
+            fixture.answer(completion(null, call("blank-tail", "reply", replyArguments("" to 0, "  " to 0))))
+            fixture.answer(completion(null))
+
+            val events = fixture.run()
+            val requests = List(3) { fixture.takeRequest() }
+            val tailResults = toolResults(requests[2]).takeLast(1)
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+
+            assertEquals(1, fixture.submissions.size)
+            assertEquals(listOf("already delivered"), fixture.submissions.single().messages.map(ReplyMessage::text))
+            assertEquals(1, tailResults.size)
+            assertTrue(tailResults.single().second.contains("no additional messages were submitted"))
+            assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+            assertFalse(finished.successfulSilence)
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+        }
+    }
+
+    @Test
+    fun blankReplyBeforeAcceptanceStaysUnresolvedWhenTheModelStopsEmpty() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.answer(completion(null, call("blank-before-acceptance", "reply", replyArguments("  " to 0))))
+            fixture.answer(completion(null))
+
+            val events = fixture.run()
+            val requests = List(2) { fixture.takeRequest() }
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+
+            assertEquals(0, fixture.submissions.size)
+            assertEquals("messages[0].text must not be blank.", toolResults(requests[1]).single().second)
+            assertTrue(systemPrompts(requests[1]).joinToString("\n").contains("Review the `reply` tool results"))
+            assertEquals(AgentTerminalStatus.FAILED, finished.status)
+            assertEquals(com.elymbot.core.contract.AgentFailureKind.PROTOCOL, finished.failure?.kind)
+            assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+        }
+    }
+
+    @Test
     fun rejectedReplyWithoutCorrectableFailureStopsWithoutReplayOrFeedback() = runBlocking {
         Fixture(replyResult = ReplySubmissionResult.Rejected(com.elymbot.core.contract.ReplyRejectionCode.NOT_AUTHORIZED)).use { fixture ->
             fixture.answer(completion(null, call("reply-1", "reply", replyArguments("not queued" to 0))))

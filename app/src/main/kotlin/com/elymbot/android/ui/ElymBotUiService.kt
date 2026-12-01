@@ -235,7 +235,7 @@ enum class MessageStatus { Waiting, Stopped, Interrupted }
 enum class UiIssue {
     MainModelMissing, VisionModelMissing, VisionCapabilityUnknown, Authentication, Connection,
     ServiceResponse, ServiceRejected, ServiceProtocol, TimedOut, Busy, OwnedSessions, InvalidInput,
-    NoCheckpointBoundary, ReadOnlyConversation, Failed,
+    OutputLimit, ExecutionLimit, NoCheckpointBoundary, ReadOnlyConversation, Failed,
 }
 
 class UiServiceException(val issue: UiIssue) : RuntimeException()

@@ -157,3 +157,11 @@ UTF-8 guard:
 | 旧库行为 | 源码核对与既有测试用例 | `ElymBotStorageTest.nonStreamingVisionRoutesDirectAndThroughConfiguredFallback` 的合成 Room 行写入旧目标 `NATIVE_STREAMING`；生产读取只投影当前枚举目标，未知目标不改变当前能力状态或失败信息映射。该仪器用例尚未在当前合并 APK 上运行；本轮也未重测 Room 迁移。 | [ElymBotSessionService.kt](../../../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) · [旧目标回归用例](../../../../app/src/androidTest/kotlin/com/elymbot/android/data/ElymBotStorageTest.kt) · [数据库与迁移](../../../../app/src/main/kotlin/com/elymbot/android/data/ElymBotDatabase.kt) |
 
 - 按请求未执行真实 DeepSeek Flash 回归；该真实模型验证仍待后续执行。当前 22 项 App 单元测试、适配器初版 APK及此前 Room 迁移结果不构成最终合并构建或真机端到端验收。
+
+## 2026-12-01 · V5/V6 App 投递与 Meizu 复验
+
+- V5 基线观察到 15 条持久化的 `APP_TRANSCRIPT/CANCELLED` 回执。V6 会话投影不再把这类旧回执列入待投递展示；Meizu 主会话底部实际显示 0 条已取消的 App 回执。此项为展示投影变化，不删除持久化记录。
+- V6 对输出和执行限制分别提供独立的 App 错误分类 `OutputLimit` 与 `ExecutionLimit`，含持久 `OUTPUT_LIMIT` 状态回退；`CONTEXT_LIMIT` 保留现有 `InvalidInput` 映射。
+- `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 成功；App JVM 25 项通过，Debug 与 AndroidTest APK 均构建完成。
+- Meizu 上通过已配置的 DeepSeek 服务连续完成 4 轮专属会话。四轮分别投递 2、1、4、1 条消息；第 3 轮跨 3 个 Reply 步骤投递，每轮内精确重复消息数为 0。实际 Reply 与 UI 入口检查通过。
+- AndroidTest APK 已构建，但安装到 Meizu 时返回 `INSTALL_FAILED_USER_RESTRICTED`，因此未执行仪器测试；不据此声称仪器测试已通过。

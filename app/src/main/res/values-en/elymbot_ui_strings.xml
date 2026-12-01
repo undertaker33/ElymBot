@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="elym_output_limit">Reply reached the output limit</string>
+    <string name="elym_execution_limit">This turn reached the execution limit</string>
+</resources>

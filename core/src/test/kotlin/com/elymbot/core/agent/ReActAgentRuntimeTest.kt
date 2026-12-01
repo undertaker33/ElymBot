@@ -583,7 +583,8 @@ class ReActAgentRuntimeTest {
         assertTrue(correctionPrompt.contains("reply"))
         assertTrue(correctionPrompt.contains("was withheld and was not delivered"))
         assertTrue(correctionPrompt.contains("Do not emit ordinary assistant text"))
-        assertEquals("Active persona: Persona\nBe helpful.", correctionSystemMessages[2])
+        assertEquals("Active persona: Persona\nBe helpful.", correctionSystemMessages[1])
+        assertTrue(correctionSystemMessages[2].contains("previous model turn returned ordinary assistant text"))
         assertFalse(followUpPrompt.contains("previous model turn returned ordinary assistant text"))
         assertFalse(correctionRequest.messages.flatMap { it.content }
             .filterIsInstance<ModelContentPart.Text>().any { it.value.contains(rawBody) })
@@ -675,6 +676,42 @@ class ReActAgentRuntimeTest {
         assertEquals(1, gateway.requests.size)
         assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
         assertEquals(AgentFailureKind.PROTOCOL, (events.last() as AgentEvent.Finished).failure?.kind)
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+    }
+
+    @Test
+    fun settledReplyOnlyBatchCompletesAtTheModelCallLimit() = runTest {
+        val gateway = FakeGateway { _, _ ->
+            modelResponse {
+                emit(
+                    ModelResponsePart.Terminal(
+                        ModelFinishReason.TOOL_CALLS,
+                        listOf(
+                            ModelToolCall(
+                                "reply-id",
+                                "reply",
+                                """{"messages":[{"text":"already queued"}]}""",
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+        var accepted = 0
+        val input = request().copy(
+            replySubmitter = ReplySubmitter {
+                accepted += 1
+                ReplySubmissionResult.Accepted(listOf("queued"))
+            },
+        )
+
+        val events = runtime(gateway, maxModelCalls = 1).run(input).toList()
+        val finished = events.last() as AgentEvent.Finished
+
+        assertEquals(1, gateway.requests.size)
+        assertEquals(1, accepted)
+        assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+        assertFalse(finished.successfulSilence)
         assertTrue(events.none { it is AgentEvent.AssistantFeedback })
     }
 
