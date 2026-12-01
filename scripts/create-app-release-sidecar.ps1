@@ -4,7 +4,9 @@ param(
     [string]$AppApkPath,
 
     [Parameter(Mandatory)]
-    [string]$ApkAssetName
+    [string]$ApkAssetName,
+
+    [switch]$ValidateOnly
 )
 
 Set-StrictMode -Version Latest
@@ -158,6 +160,17 @@ try {
     }
     $metadataBytes = $utf8NoBom.GetBytes((ConvertTo-Json -InputObject $metadata -Depth 4 -Compress))
     if ($metadataBytes.Length -gt 64KB) { throw 'Generated App sidecar exceeds the App parser size limit.' }
+
+    if ($ValidateOnly) {
+        return [pscustomobject]@{
+            PackageName = 'com.elymbot.android'
+            VersionCode = $versionCode
+            VersionName = $versionName
+            ApkAssetName = $ApkAssetName
+            Size = [long]$snapshotApk.Length
+            ApkSha256 = $apkSha256
+        }
+    }
 
     New-Item -ItemType Directory -Path $assetsDirectory -Force | Out-Null
     [System.IO.File]::WriteAllBytes((Join-Path $assetsDirectory 'elymbot-release.json'), $metadataBytes)

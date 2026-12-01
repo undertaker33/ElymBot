@@ -9,6 +9,7 @@ import com.elymbot.android.runtime.pluginpackage.OfficialAppUpdateService
 import com.elymbot.android.runtime.pluginpackage.OfficialPluginDistributionConfiguration
 import com.elymbot.android.runtime.pluginpackage.OfficialPluginDistributionConfigurationLoad
 import com.elymbot.android.runtime.pluginpackage.OfficialPluginDistributionRepository
+import com.elymbot.android.runtime.pluginpackage.OfficialReleaseIndexProvider
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.android.session.ScheduledTaskHost
 import com.elymbot.android.session.ScheduledTaskSystemScheduler
@@ -33,13 +34,24 @@ class ElymBotApplication : Application() {
     private val pluginDistributionConfigurationLoad by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         OfficialPluginDistributionConfiguration.load(applicationContext)
     }
-    private val pluginDistributionRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val releaseIndexProvider: OfficialReleaseIndexProvider by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val trustedRootKey = (pluginDistributionConfigurationLoad as? OfficialPluginDistributionConfigurationLoad.Ready)
+            ?.configuration?.trustedDirectoryKey
+        OfficialReleaseIndexProvider(
+            context = applicationContext,
+            trustedRootKey = trustedRootKey,
+            pluginDirectoryValidator = { directory ->
+                pluginDistributionRepository.validateDirectoryForIndex(directory)
+            },
+        )
+    }
+    private val pluginDistributionRepository: OfficialPluginDistributionRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val configuration = when (val load = pluginDistributionConfigurationLoad) {
             is OfficialPluginDistributionConfigurationLoad.Ready -> load.configuration
             OfficialPluginDistributionConfigurationLoad.NotConfigured,
             is OfficialPluginDistributionConfigurationLoad.Invalid -> null
         }
-        OfficialPluginDistributionRepository(applicationContext, configuration)
+        OfficialPluginDistributionRepository(applicationContext, configuration, releaseIndexProvider)
     }
     private val appHostManagementUiService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         AppHostManagementUiService(
@@ -47,7 +59,7 @@ class ElymBotApplication : Application() {
             runtimeManager = pluginRuntimeManager,
             configurationLoad = pluginDistributionConfigurationLoad,
             distributionRepository = pluginDistributionRepository,
-            appUpdateService = OfficialAppUpdateService(applicationContext),
+            appUpdateService = OfficialAppUpdateService(applicationContext, releaseIndexProvider = releaseIndexProvider),
             scope = applicationScope,
         )
     }

@@ -31,6 +31,26 @@ val localReleaseSigning = localReleaseSigningProperties?.let { properties ->
     }
 }
 
+val elymbotReleaseChannel = providers.gradleProperty("elymbotReleaseChannel")
+    .orElse("stable")
+    .get()
+    .trim()
+    .lowercase()
+if (elymbotReleaseChannel !in setOf("stable", "alpha")) {
+    throw GradleException("elymbotReleaseChannel must be stable or alpha.")
+}
+val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orNull?.trim()?.let { value ->
+    value.toIntOrNull()?.takeIf { it > 0 }
+        ?: throw GradleException("elymbotAlphaVersionCode must be a positive integer.")
+}
+val elymbotAlphaVersionName = providers.gradleProperty("elymbotAlphaVersionName").orNull?.trim()?.let { value ->
+    value.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
+        ?: throw GradleException("elymbotAlphaVersionName must be non-empty and contain no control characters.")
+}
+if (elymbotReleaseChannel != "alpha" && (elymbotAlphaVersionCode != null || elymbotAlphaVersionName != null)) {
+    throw GradleException("Alpha version overrides require -PelymbotReleaseChannel=alpha.")
+}
+
 android {
     namespace = "com.elymbot.android"
     compileSdk = libs.versions.android.compileSdk.get().toInt()
@@ -42,7 +62,17 @@ android {
         targetSdk = libs.versions.android.targetSdk.get().toInt()
         versionCode = 1
         versionName = "0.1.0"
+        if (elymbotReleaseChannel == "alpha") {
+            versionCode = elymbotAlphaVersionCode ?: versionCode
+            versionName = elymbotAlphaVersionName ?: versionName
+        }
+        buildConfigField("String", "RELEASE_CHANNEL", "\"$elymbotReleaseChannel\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildFeatures {
+        buildConfig = true
+        compose = true
     }
 
     signingConfigs {
@@ -70,10 +100,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.toVersion(libs.versions.jdk.get())
         targetCompatibility = JavaVersion.toVersion(libs.versions.jdk.get())
-    }
-
-    buildFeatures {
-        compose = true
     }
 
     packaging {

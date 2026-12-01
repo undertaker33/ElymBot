@@ -19,7 +19,11 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
+import java.security.KeyPair
+import java.security.KeyPairGenerator
 import java.security.MessageDigest
+import java.security.Signature
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -31,7 +35,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
@@ -49,6 +52,8 @@ class OfficialAppUpdateServiceTest {
         isolatedContext().use { context ->
             LocalHttpServer().use { server ->
                 val app = installedApp(context)
+                val rootKey = newKeyPair()
+                val indexProvider = releaseIndexProvider(context, rootKey, server.port)
                 val job = Job()
                 server.respond("/latest", 503, ByteArray(0))
                 try {
@@ -57,7 +62,7 @@ class OfficialAppUpdateServiceTest {
                         runtimeManager = PluginRuntimeManager(context),
                         configurationLoad = OfficialPluginDistributionConfigurationLoad.NotConfigured,
                         distributionRepository = OfficialPluginDistributionRepository(context, null),
-                        appUpdateService = service(context, app, server.port),
+                        appUpdateService = service(context, app, indexProvider),
                         scope = CoroutineScope(job + Dispatchers.IO),
                     )
                     val failure = withTimeout(5_000) {
@@ -65,29 +70,27 @@ class OfficialAppUpdateServiceTest {
                     }
                     assertEquals(AppUpdateUiStatus.NetworkError, failure.status)
                     assertEquals(1, server.requestCount("/latest"))
+                    assertEquals(1, server.requestCount("/mirror-index"))
 
                     host.checkForAppUpdate(forceRefresh = false)
                     assertEquals(1, server.requestCount("/latest"))
 
                     val apk = "unrequested APK fixture".toByteArray(UTF_8)
-                    val sidecar = releaseMetadata(
-                        packageName = app.packageName,
-                        versionCode = app.versionCode + 1,
-                        versionName = "0.1.1-test",
-                        apkDigest = sha256(apk),
-                    )
                     server.replace(
                         "/latest",
                         200,
-                        releaseApi(
-                            server.port,
-                            listOf(
-                                ReleaseAsset("elymbot-release.json", "metadata.json", sidecar),
-                                ReleaseAsset("release.apk", "app.apk", apk),
+                        releaseIndex(
+                            rootKey,
+                            appRecord(
+                                packageName = app.packageName,
+                                versionCode = app.versionCode + 1,
+                                versionName = "0.1.1-test",
+                                apkBytes = apk,
+                                githubUrl = "http://localhost:${server.port}/app.apk",
                             ),
                         ),
                     )
-                    server.respond("/metadata.json", 200, sidecar)
+                    server.respond("/app.apk", 200, apk)
                     host.checkForAppUpdate(forceRefresh = true)
                     assertEquals(AppUpdateUiStatus.UpdateAvailable, host.appUpdate.value.status)
                     assertEquals(2, server.requestCount("/latest"))
@@ -115,24 +118,21 @@ class OfficialAppUpdateServiceTest {
     }
 
     @Test
-    fun currentOfficialReleaseWithoutSidecarReportsMissingMetadata() = runBlocking {
+    fun signedChannelWithoutAnAppRecordDoesNotOfferAnUpdate() = runBlocking {
         val context = isolatedContext()
         val server = LocalHttpServer()
         val app = installedApp(context)
+        val rootKey = newKeyPair()
         server.respond(
             "/latest",
             200,
-            releaseApi(
-                server.port,
-                listOf(ReleaseAsset("ElymBot-v0.1.0-release.apk", "app.apk", "current release".toByteArray(UTF_8))),
-            ),
+            releaseIndex(rootKey, app = null),
         )
         try {
-            val service = service(context, app, server.port)
+            val service = service(context, app, releaseIndexProvider(context, rootKey, server.port))
             val result = service.checkForUpdate()
-            assertEquals(AppUpdateStatus.METADATA_MISSING, result.status)
+            assertEquals(AppUpdateStatus.UP_TO_DATE, result.status)
             assertNull(result.availableUpdate)
-            assertEquals(0, server.requestCount("/app.apk"))
         } finally {
             server.close()
             context.close()
@@ -144,29 +144,26 @@ class OfficialAppUpdateServiceTest {
         val context = isolatedContext()
         val server = LocalHttpServer()
         val app = installedApp(context)
+        val rootKey = newKeyPair()
         val apkBytes = "synthetic apk transfer fixture".toByteArray(UTF_8)
-        val metadataBytes = releaseMetadata(
-            packageName = app.packageName,
-            versionCode = app.versionCode + 1,
-            versionName = "0.1.1-test",
-            apkDigest = sha256(apkBytes),
-        )
         server.respond(
             "/latest",
             200,
-            releaseApi(
-                server.port,
-                listOf(
-                    ReleaseAsset("elymbot-release.json", "metadata.json", metadataBytes),
-                    ReleaseAsset("release.apk", "app.apk", apkBytes),
+            releaseIndex(
+                rootKey,
+                appRecord(
+                    packageName = app.packageName,
+                    versionCode = app.versionCode + 1,
+                    versionName = "0.1.1-test",
+                    apkBytes = apkBytes,
+                    githubUrl = "http://localhost:${server.port}/app.apk",
                 ),
             ),
         )
-        server.respond("/metadata.json", 200, metadataBytes)
         server.respond("/app.apk", 200, apkBytes)
 
         try {
-            val result = service(context, app, server.port).checkForUpdate()
+            val result = service(context, app, releaseIndexProvider(context, rootKey, server.port)).checkForUpdate()
             assertEquals(AppUpdateStatus.UPDATE_AVAILABLE, result.status)
             assertNotNull(result.availableUpdate)
             val offer = requireNotNull(result.availableUpdate)
@@ -181,59 +178,91 @@ class OfficialAppUpdateServiceTest {
     }
 
     @Test
-    fun apiDigestMismatchAndWrongPackageMetadataFailClosed() = runBlocking {
+    fun appDownloadUsesGiteeOnlyAfterGithubTransferFailure() = runBlocking {
         val context = isolatedContext()
         val server = LocalHttpServer()
         val app = installedApp(context)
-        val apkBytes = "apk".toByteArray(UTF_8)
-        val mismatchMetadata = releaseMetadata(
-            packageName = app.packageName,
-            versionCode = app.versionCode + 1,
-            versionName = "0.1.1-test",
-            apkDigest = sha256(apkBytes),
-        )
+        val rootKey = newKeyPair()
+        val apkBytes = "synthetic APK bytes".toByteArray(UTF_8)
         server.respond(
             "/latest",
             200,
-            releaseApi(
-                server.port,
-                listOf(
-                    ReleaseAsset("elymbot-release.json", "metadata.json", mismatchMetadata, apiDigest = "0".repeat(64)),
-                    ReleaseAsset("release.apk", "app.apk", apkBytes),
+            releaseIndex(
+                rootKey,
+                appRecord(
+                    packageName = app.packageName,
+                    versionCode = app.versionCode + 1,
+                    versionName = "0.1.1-test",
+                    apkBytes = apkBytes,
+                    githubUrl = "http://localhost:${server.port}/github.apk",
+                    giteeUrl = "http://localhost:${server.port}/gitee.apk",
                 ),
             ),
         )
-        server.respond("/metadata.json", 200, mismatchMetadata)
+        server.respond("/github.apk", 503, byteArrayOf())
+        server.respond("/gitee.apk", 200, apkBytes)
+
+        try {
+            val service = service(context, app, releaseIndexProvider(context, rootKey, server.port))
+            val offer = requireNotNull(service.checkForUpdate().availableUpdate)
+            assertNotNull(runCatching { service.downloadAndVerify(offer) }.exceptionOrNull())
+            assertEquals(1, server.requestCount("/github.apk"))
+            assertEquals(1, server.requestCount("/gitee.apk"))
+        } finally {
+            server.close()
+            context.close()
+        }
+    }
+
+    @Test
+    fun wrongPackageIsRejectedAndApkDigestMismatchDoesNotUseMirror() = runBlocking {
+        val context = isolatedContext()
+        val server = LocalHttpServer()
+        val app = installedApp(context)
+        val rootKey = newKeyPair()
+        val apkBytes = "apk".toByteArray(UTF_8)
+        val service = service(context, app, releaseIndexProvider(context, rootKey, server.port))
+        server.respond(
+            "/latest",
+            200,
+            releaseIndex(
+                rootKey,
+                appRecord(
+                    packageName = app.packageName,
+                    versionCode = app.versionCode + 1,
+                    versionName = "0.1.1-test",
+                    apkBytes = apkBytes,
+                    githubUrl = "http://localhost:${server.port}/app.apk",
+                    digest = "0".repeat(64),
+                    giteeUrl = "http://localhost:${server.port}/mirror.apk",
+                ),
+            ),
+        )
         server.respond("/app.apk", 200, apkBytes)
 
         try {
-            val badDigest = service(context, app, server.port).checkForUpdate()
-            assertEquals(AppUpdateStatus.INVALID_RELEASE, badDigest.status)
-            assertNull(badDigest.availableUpdate)
-            assertEquals(0, server.requestCount("/app.apk"))
+            val badDigest = service.checkForUpdate()
+            assertEquals(AppUpdateStatus.UPDATE_AVAILABLE, badDigest.status)
+            val downloadFailure = runCatching { service.downloadAndVerify(requireNotNull(badDigest.availableUpdate)) }.exceptionOrNull()
+            assertNotNull(downloadFailure)
+            assertEquals(1, server.requestCount("/app.apk"))
+            assertEquals(0, server.requestCount("/mirror.apk"))
 
-            val wrongPackage = releaseMetadata(
+            val wrongPackage = appRecord(
                 packageName = "com.example.other",
                 versionCode = app.versionCode + 1,
                 versionName = "0.1.1-test",
-                apkDigest = sha256(apkBytes),
+                apkBytes = apkBytes,
+                githubUrl = "http://localhost:${server.port}/app.apk",
             )
             server.replace(
                 "/latest",
                 200,
-                releaseApi(
-                    server.port,
-                    listOf(
-                        ReleaseAsset("elymbot-release.json", "metadata.json", wrongPackage),
-                        ReleaseAsset("release.apk", "app.apk", apkBytes),
-                    ),
-                ),
+                releaseIndex(rootKey, wrongPackage),
             )
-            server.replace("/metadata.json", 200, wrongPackage)
-            val wrongIdentity = service(context, app, server.port).checkForUpdate()
+            val wrongIdentity = service.checkForUpdate(forceRefresh = true)
             assertEquals(AppUpdateStatus.INVALID_RELEASE, wrongIdentity.status)
             assertNull(wrongIdentity.availableUpdate)
-            assertEquals(0, server.requestCount("/app.apk"))
         } finally {
             server.close()
             context.close()
@@ -245,28 +274,25 @@ class OfficialAppUpdateServiceTest {
         val context = isolatedContext()
         val server = LocalHttpServer()
         val app = installedApp(context)
+        val rootKey = newKeyPair()
         val apkBytes = "unused apk bytes".toByteArray(UTF_8)
-        val metadataBytes = releaseMetadata(
-            packageName = app.packageName,
-            versionCode = app.versionCode,
-            versionName = app.versionName,
-            apkDigest = sha256(apkBytes),
-        )
         server.respond(
             "/latest",
             200,
-            releaseApi(
-                server.port,
-                listOf(
-                    ReleaseAsset("elymbot-release.json", "metadata.json", metadataBytes),
-                    ReleaseAsset("release.apk", "app.apk", apkBytes),
+            releaseIndex(
+                rootKey,
+                appRecord(
+                    packageName = app.packageName,
+                    versionCode = app.versionCode,
+                    versionName = app.versionName,
+                    apkBytes = apkBytes,
+                    githubUrl = "http://localhost:${server.port}/app.apk",
                 ),
             ),
         )
-        server.respond("/metadata.json", 200, metadataBytes)
 
         try {
-            val result = service(context, app, server.port).checkForUpdate()
+            val result = service(context, app, releaseIndexProvider(context, rootKey, server.port)).checkForUpdate()
             assertEquals(AppUpdateStatus.UP_TO_DATE, result.status)
             assertNull(result.availableUpdate)
             assertEquals(0, server.requestCount("/app.apk"))
@@ -369,14 +395,18 @@ class OfficialAppUpdateServiceTest {
         )
     }
 
-    private fun service(context: Context, app: InstalledApp, port: Int) = OfficialAppUpdateService(
-        context,
-        OfficialAppUpdateConfiguration(
+    private fun service(
+        context: Context,
+        app: InstalledApp,
+        indexProvider: OfficialReleaseIndexProvider,
+    ) = OfficialAppUpdateService(
+        context = context,
+        configuration = OfficialAppUpdateConfiguration(
             packageName = app.packageName,
             trustedSignerSha256 = app.signerSha256,
-            githubLatestReleaseApiUrl = "http://localhost:$port/latest",
             allowInsecureLocalhostForTests = true,
         ),
+        releaseIndexProvider = indexProvider,
     )
 
     private data class InstalledApp(
@@ -386,41 +416,55 @@ class OfficialAppUpdateServiceTest {
         val signerSha256: String,
     )
 
-    private data class ReleaseAsset(
-        val name: String,
-        val path: String,
-        val bytes: ByteArray,
-        val apiDigest: String? = null,
+    private fun releaseIndexProvider(context: Context, rootKey: KeyPair, port: Int) = OfficialReleaseIndexProvider(
+        context = context,
+        trustedRootKey = rootKey.public,
+        settings = OfficialReleaseIndexSettings(
+            channel = OfficialReleaseChannel.STABLE,
+            githubIndexUrl = "http://localhost:$port/latest",
+            giteeIndexUrl = "http://localhost:$port/mirror-index",
+            allowInsecureLocalhostForTests = true,
+        ),
     )
 
-    private fun releaseMetadata(
+    private fun appRecord(
         packageName: String,
         versionCode: Long,
         versionName: String,
-        apkDigest: String,
-    ): ByteArray = JSONObject()
-        .put("formatVersion", 1)
+        apkBytes: ByteArray,
+        githubUrl: String,
+        digest: String = sha256(apkBytes),
+        giteeUrl: String? = null,
+    ): JSONObject = JSONObject()
         .put("packageName", packageName)
         .put("versionCode", versionCode)
         .put("versionName", versionName)
-        .put("apkAssetName", "release.apk")
-        .put("apkSha256", apkDigest)
-        .toString()
-        .toByteArray(UTF_8)
+        .put("size", apkBytes.size)
+        .put("sha256", digest)
+        .put("githubUrl", githubUrl)
+        .apply { giteeUrl?.let { put("giteeUrl", it) } }
 
-    private fun releaseApi(port: Int, assets: List<ReleaseAsset>): ByteArray {
-        val apiAssets = JSONArray()
-        assets.forEach { asset ->
-            apiAssets.put(
-                JSONObject()
-                    .put("name", asset.name)
-                    .put("size", asset.bytes.size)
-                    .put("digest", "sha256:${asset.apiDigest ?: sha256(asset.bytes)}")
-                    .put("browser_download_url", "http://localhost:$port/${asset.path}"),
-            )
+    private fun releaseIndex(rootKey: KeyPair, app: JSONObject?, channel: String = "stable"): ByteArray {
+        val channelValue = JSONObject()
+        app?.let { channelValue.put("app", it) }
+        val payload = JSONObject()
+            .put("formatVersion", 1)
+            .put("channels", JSONObject().put(channel, channelValue))
+            .toString()
+            .toByteArray(UTF_8)
+        val signature = Signature.getInstance("SHA256withRSA").run {
+            initSign(rootKey.private)
+            update(payload)
+            sign()
         }
-        return JSONObject().put("assets", apiAssets).toString().toByteArray(UTF_8)
+        return JSONObject()
+            .put("payload", Base64.getEncoder().encodeToString(payload))
+            .put("signature", Base64.getEncoder().encodeToString(signature))
+            .toString()
+            .toByteArray(UTF_8)
     }
+
+    private fun newKeyPair(): KeyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
 
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
 

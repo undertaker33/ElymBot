@@ -6,15 +6,11 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.util.JsonReader
-import android.util.JsonToken
 import androidx.core.content.FileProvider
-import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -32,21 +28,16 @@ import kotlinx.coroutines.withContext
 internal data class OfficialAppUpdateConfiguration(
     val packageName: String = OFFICIAL_PACKAGE_NAME,
     val trustedSignerSha256: String = OFFICIAL_SIGNER_SHA256,
-    val githubLatestReleaseApiUrl: String = OFFICIAL_LATEST_RELEASE_API,
     internal val allowInsecureLocalhostForTests: Boolean = false,
 ) {
     init {
         require(packageName.matches(PACKAGE_NAME_PATTERN))
         require(SHA256_PATTERN.matches(trustedSignerSha256))
-        require(isAllowedAppUrl(githubLatestReleaseApiUrl, allowInsecureLocalhostForTests, AppDownloadSource.GITHUB_API))
-        require(allowInsecureLocalhostForTests || githubLatestReleaseApiUrl == OFFICIAL_LATEST_RELEASE_API)
     }
 
     internal companion object {
         const val OFFICIAL_PACKAGE_NAME = "com.elymbot.android"
         const val OFFICIAL_SIGNER_SHA256 = "FD4EF592C4DDB82BB26411F977180F689313E8138F1795BA18064B301CF1928F"
-        const val OFFICIAL_LATEST_RELEASE_API =
-            "https://api.github.com/repos/undertaker33/ElymBot/releases/latest"
         val PACKAGE_NAME_PATTERN = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
         val SHA256_PATTERN = Regex("[0-9a-fA-F]{64}")
     }
@@ -83,6 +74,7 @@ internal class AppUpdateOffer internal constructor(
     val versionName: String,
     internal val installedVersionCode: Long,
     internal val downloadUrl: String,
+    internal val mirrorDownloadUrl: String?,
     internal val downloadSize: Long,
     internal val downloadSha256: String,
     internal val ownerToken: Any,
@@ -103,14 +95,23 @@ internal class VerifiedAppUpdateApk internal constructor(
 internal class OfficialAppUpdateService(
     context: Context,
     private val configuration: OfficialAppUpdateConfiguration = OfficialAppUpdateConfiguration(),
+    releaseIndexProvider: OfficialReleaseIndexProvider? = null,
 ) {
     private val appContext = context.applicationContext
+    private val releaseIndexProvider = releaseIndexProvider ?: OfficialReleaseIndexProvider(
+        context = appContext,
+        trustedRootKey = (OfficialPluginDistributionConfiguration.load(appContext) as? OfficialPluginDistributionConfigurationLoad.Ready)
+            ?.configuration?.trustedDirectoryKey,
+        settings = OfficialReleaseIndexSettings(
+            allowInsecureLocalhostForTests = configuration.allowInsecureLocalhostForTests,
+        ),
+    )
     private val serviceToken = Any()
 
     @Volatile
     private var currentOffer: AppUpdateOffer? = null
 
-    suspend fun checkForUpdate(): AppUpdateSnapshot {
+    suspend fun checkForUpdate(forceRefresh: Boolean = false): AppUpdateSnapshot {
         currentOffer = null
         val installed = readInstalledApp() ?: return AppUpdateSnapshot(
             AppUpdateStatus.INCOMPATIBLE_PACKAGE,
@@ -134,50 +135,23 @@ internal class OfficialAppUpdateService(
         }
 
         return try {
-            val release = withContext(Dispatchers.IO) {
-                try {
-                    readLatestRelease()
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (failure: AppTransferFailure) {
-                    throw failure
-                } catch (failure: InvalidAppRelease) {
-                    throw failure
-                } catch (_: Exception) {
-                    invalid(AppUpdateFailure.RELEASE_METADATA)
-                }
+            val indexResult = releaseIndexProvider.load(forceRefresh)
+            when (indexResult.failure) {
+                OfficialReleaseIndexFailure.NOT_CONFIGURED -> invalid(AppUpdateFailure.RELEASE_METADATA)
+                OfficialReleaseIndexFailure.TRANSFER -> throw AppTransferFailure("Release index is unavailable")
+                OfficialReleaseIndexFailure.INVALID -> invalid(AppUpdateFailure.RELEASE_METADATA)
+                null -> Unit
             }
-            val metadataAsset = release.assets[RELEASE_METADATA_ASSET_NAME]
-                ?: return AppUpdateSnapshot(
-                    AppUpdateStatus.METADATA_MISSING,
-                    installed.versionCode,
-                    installed.versionName,
-                )
-            val sidecarBytes = withContext(Dispatchers.IO) {
-                readAsset(metadataAsset, MAX_METADATA_BYTES)
-            }
-            if (sha256(sidecarBytes) != metadataAsset.sha256) {
-                throw InvalidAppRelease(AppUpdateFailure.RELEASE_ASSET_DIGEST)
-            }
-            val metadata = try {
-                parseReleaseMetadata(sidecarBytes)
-            } catch (failure: InvalidAppRelease) {
-                throw failure
-            } catch (_: Exception) {
-                invalid(AppUpdateFailure.RELEASE_METADATA)
-            }
-            if (metadata.packageName != configuration.packageName) {
-                throw InvalidAppRelease(AppUpdateFailure.RELEASE_METADATA)
-            }
-            val apkAsset = release.assets[metadata.apkAssetName]
-                ?: throw InvalidAppRelease(AppUpdateFailure.RELEASE_METADATA)
-            if (apkAsset.size !in 1..MAX_APK_BYTES ||
-                metadata.apkSha256 != apkAsset.sha256 ||
-                !isAllowedAppUrl(apkAsset.downloadUrl, configuration.allowInsecureLocalhostForTests, AppDownloadSource.GITHUB)
+            val release = indexResult.index?.app
+            if (release == null) {
+                AppUpdateSnapshot(AppUpdateStatus.UP_TO_DATE, installed.versionCode, installed.versionName)
+            } else if (release.packageName != configuration.packageName ||
+                release.size !in 1..MAX_APK_BYTES || !OfficialAppUpdateConfiguration.SHA256_PATTERN.matches(release.sha256) ||
+                !isAllowedAppUrl(release.githubUrl, configuration.allowInsecureLocalhostForTests, AppDownloadSource.GITHUB) ||
+                (release.giteeUrl != null && !isAllowedAppUrl(release.giteeUrl, configuration.allowInsecureLocalhostForTests, AppDownloadSource.GITEE))
             ) {
                 throw InvalidAppRelease(AppUpdateFailure.RELEASE_ASSET_DIGEST)
-            }
-            if (metadata.versionCode <= installed.versionCode) {
+            } else if (release.versionCode <= installed.versionCode) {
                 AppUpdateSnapshot(
                     AppUpdateStatus.UP_TO_DATE,
                     installed.versionCode,
@@ -185,13 +159,14 @@ internal class OfficialAppUpdateService(
                 )
             } else {
                 val offer = AppUpdateOffer(
-                    packageName = metadata.packageName,
-                    versionCode = metadata.versionCode,
-                    versionName = metadata.versionName,
+                    packageName = release.packageName,
+                    versionCode = release.versionCode,
+                    versionName = release.versionName,
                     installedVersionCode = installed.versionCode,
-                    downloadUrl = apkAsset.downloadUrl,
-                    downloadSize = apkAsset.size,
-                    downloadSha256 = metadata.apkSha256,
+                    downloadUrl = release.githubUrl,
+                    mirrorDownloadUrl = release.giteeUrl,
+                    downloadSize = release.size,
+                    downloadSha256 = release.sha256,
                     ownerToken = serviceToken,
                 )
                 currentOffer = offer
@@ -247,10 +222,11 @@ internal class OfficialAppUpdateService(
                 val output = createTemporaryApk()
                 pendingFile.set(output)
                 try {
-                    val digest = MessageDigest.getInstance(SHA256_ALGORITHM)
-                    val copied = streamToFile(offer, output, digest)
-                    if (copied != offer.downloadSize || digest.digest().toHex() != offer.downloadSha256) {
-                        throw InvalidAppRelease(AppUpdateFailure.RELEASE_ASSET_DIGEST)
+                    try {
+                        downloadAndVerifyBytes(offer, offer.downloadUrl, AppDownloadSource.GITHUB, output)
+                    } catch (failure: AppTransferFailure) {
+                        val mirror = offer.mirrorDownloadUrl ?: throw failure
+                        downloadAndVerifyBytes(offer, mirror, AppDownloadSource.GITEE, output)
                     }
                     if (!output.setReadable(false, false) || !output.setReadable(true, true) ||
                         !output.setWritable(false, false) || output.canWrite()
@@ -350,131 +326,33 @@ internal class OfficialAppUpdateService(
         }
     }
 
-    private suspend fun readLatestRelease(): GithubRelease {
-        val bytes = requestBytes(configuration.githubLatestReleaseApiUrl, MAX_RELEASE_API_BYTES, AppDownloadSource.GITHUB_API)
-        val assets = LinkedHashMap<String, GithubAsset>()
-        var foundAssets = false
-        JsonReader(StringReader(bytes.toString(Charsets.UTF_8))).use { reader ->
-            reader.beginObject()
-            while (reader.hasNext()) {
-                when (reader.nextName()) {
-                    "assets" -> {
-                        if (foundAssets) invalid(AppUpdateFailure.RELEASE_METADATA)
-                        foundAssets = true
-                        reader.beginArray()
-                        while (reader.hasNext()) {
-                            val asset = readGithubAsset(reader)
-                            if (assets.put(asset.name, asset) != null) invalid(AppUpdateFailure.RELEASE_METADATA)
-                            if (assets.size > MAX_ASSETS) invalid(AppUpdateFailure.RELEASE_METADATA)
-                        }
-                        reader.endArray()
-                    }
-                    else -> reader.skipValue()
-                }
-            }
-            reader.endObject()
+    private suspend fun downloadAndVerifyBytes(
+        offer: AppUpdateOffer,
+        url: String,
+        source: AppDownloadSource,
+        output: File,
+    ) {
+        val digest = MessageDigest.getInstance(SHA256_ALGORITHM)
+        val copied = streamToFile(url, offer.downloadSize, MAX_APK_BYTES, source, output, digest)
+        if (copied != offer.downloadSize || digest.digest().toHex() != offer.downloadSha256) {
+            throw InvalidAppRelease(AppUpdateFailure.RELEASE_ASSET_DIGEST)
         }
-        if (!foundAssets) invalid(AppUpdateFailure.RELEASE_METADATA)
-        return GithubRelease(assets)
     }
 
-    private fun readGithubAsset(reader: JsonReader): GithubAsset {
-        var name: String? = null
-        var size: Long? = null
-        var digest: String? = null
-        var url: String? = null
-        val seen = mutableSetOf<String>()
-        reader.beginObject()
-        while (reader.hasNext()) {
-            val field = reader.nextName()
-            if (!seen.add(field)) invalid(AppUpdateFailure.RELEASE_METADATA)
-            when (field) {
-                "name" -> name = readString(reader)
-                "size" -> size = readLong(reader)
-                "digest" -> digest = readNullableString(reader)
-                "browser_download_url" -> url = readString(reader)
-                else -> reader.skipValue()
-            }
-        }
-        reader.endObject()
-        val assetName = name ?: invalid(AppUpdateFailure.RELEASE_METADATA)
-        val assetSize = size ?: invalid(AppUpdateFailure.RELEASE_METADATA)
-        val downloadUrl = url ?: invalid(AppUpdateFailure.RELEASE_METADATA)
-        val assetDigest = digest?.removePrefix("sha256:")?.lowercase(Locale.ROOT)
-        if (!ASSET_NAME_PATTERN.matches(assetName) || assetSize < 0 ||
-            assetDigest != null && !OfficialAppUpdateConfiguration.SHA256_PATTERN.matches(assetDigest) ||
-            !isAllowedAppUrl(downloadUrl, configuration.allowInsecureLocalhostForTests, AppDownloadSource.GITHUB)
-        ) {
-            invalid(AppUpdateFailure.RELEASE_METADATA)
-        }
-        return GithubAsset(assetName, assetSize, assetDigest, downloadUrl)
-    }
-
-    private suspend fun readAsset(asset: GithubAsset, maxBytes: Long): ByteArray {
-        if (asset.size !in 1..maxBytes || asset.sha256 == null) invalid(AppUpdateFailure.RELEASE_METADATA)
-        val output = ByteArrayOutputStream(asset.size.toInt())
-        val copied = stream(asset.downloadUrl, asset.size, maxBytes, AppDownloadSource.GITHUB) { buffer, count ->
-            output.write(buffer, 0, count)
-        }
-        if (copied != asset.size || sha256(output.toByteArray()) != asset.sha256) {
-            invalid(AppUpdateFailure.RELEASE_ASSET_DIGEST)
-        }
-        return output.toByteArray()
-    }
-
-    private fun parseReleaseMetadata(bytes: ByteArray): ReleaseMetadata {
-        var formatVersion: Long? = null
-        var packageName: String? = null
-        var versionCode: Long? = null
-        var versionName: String? = null
-        var apkAssetName: String? = null
-        var apkSha256: String? = null
-        val seen = mutableSetOf<String>()
-        JsonReader(StringReader(bytes.toString(Charsets.UTF_8))).use { reader ->
-            reader.beginObject()
-            while (reader.hasNext()) {
-                val field = reader.nextName()
-                if (!seen.add(field)) invalid(AppUpdateFailure.RELEASE_METADATA)
-                when (field) {
-                    "formatVersion" -> formatVersion = readLong(reader)
-                    "packageName" -> packageName = readString(reader)
-                    "versionCode" -> versionCode = readLong(reader)
-                    "versionName" -> versionName = readString(reader)
-                    "apkAssetName" -> apkAssetName = readString(reader)
-                    "apkSha256" -> apkSha256 = readString(reader).lowercase(Locale.ROOT)
-                    else -> invalid(AppUpdateFailure.RELEASE_METADATA)
-                }
-            }
-            reader.endObject()
-        }
-        val version = versionCode ?: invalid(AppUpdateFailure.RELEASE_METADATA)
-        val name = versionName ?: invalid(AppUpdateFailure.RELEASE_METADATA)
-        val declaredPackage = packageName ?: invalid(AppUpdateFailure.RELEASE_METADATA)
-        val asset = apkAssetName ?: invalid(AppUpdateFailure.RELEASE_METADATA)
-        val digest = apkSha256 ?: invalid(AppUpdateFailure.RELEASE_METADATA)
-        if (formatVersion != SIDECAR_FORMAT_VERSION.toLong() || version <= 0 ||
-            name.isBlank() || name.length > MAX_VERSION_NAME_LENGTH || name.any { character -> character.isISOControl() } ||
-            !declaredPackage.matches(OfficialAppUpdateConfiguration.PACKAGE_NAME_PATTERN) ||
-            !ASSET_NAME_PATTERN.matches(asset) || !OfficialAppUpdateConfiguration.SHA256_PATTERN.matches(digest)
-        ) {
-            invalid(AppUpdateFailure.RELEASE_METADATA)
-        }
-        return ReleaseMetadata(declaredPackage, version, name, asset, digest)
-    }
-
-    private suspend fun streamToFile(offer: AppUpdateOffer, output: File, digest: MessageDigest): Long =
+    private suspend fun streamToFile(
+        initialUrl: String,
+        expectedSize: Long,
+        maxBytes: Long,
+        source: AppDownloadSource,
+        output: File,
+        digest: MessageDigest,
+    ): Long =
         FileOutputStream(output).use { fileOutput ->
-            stream(offer.downloadUrl, offer.downloadSize, MAX_APK_BYTES, AppDownloadSource.GITHUB) { buffer, count ->
+            stream(initialUrl, expectedSize, maxBytes, source) { buffer, count ->
                 digest.update(buffer, 0, count)
                 fileOutput.write(buffer, 0, count)
             }
         }
-
-    private suspend fun requestBytes(url: String, maxBytes: Long, source: AppDownloadSource): ByteArray {
-        val output = ByteArrayOutputStream()
-        stream(url, null, maxBytes, source) { buffer, count -> output.write(buffer, 0, count) }
-        return output.toByteArray()
-    }
 
     private suspend fun stream(
         initialUrl: String,
@@ -494,8 +372,7 @@ internal class OfficialAppUpdateService(
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = false
                 requestMethod = "GET"
-                setRequestProperty("Accept", if (source == AppDownloadSource.GITHUB_API) "application/vnd.github+json" else "application/octet-stream")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("Accept", "application/octet-stream")
                 setRequestProperty("User-Agent", "ElymBot-Android")
             }
             try {
@@ -561,22 +438,6 @@ internal class OfficialAppUpdateService(
         info.versionCode.toLong()
     }
 
-    private fun readString(reader: JsonReader): String {
-        if (reader.peek() != JsonToken.STRING) invalid(AppUpdateFailure.RELEASE_METADATA)
-        return reader.nextString()
-    }
-
-    private fun readNullableString(reader: JsonReader): String? = when (reader.peek()) {
-        JsonToken.STRING -> reader.nextString()
-        JsonToken.NULL -> { reader.nextNull(); null }
-        else -> invalid(AppUpdateFailure.RELEASE_METADATA)
-    }
-
-    private fun readLong(reader: JsonReader): Long {
-        if (reader.peek() != JsonToken.NUMBER) invalid(AppUpdateFailure.RELEASE_METADATA)
-        return reader.nextLong()
-    }
-
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance(SHA256_ALGORITHM).digest(bytes).toHex()
 
     private fun ByteArray.toHex(): String {
@@ -593,27 +454,12 @@ internal class OfficialAppUpdateService(
     private fun invalid(failure: AppUpdateFailure): Nothing = throw InvalidAppRelease(failure)
 
     private data class InstalledApp(val versionCode: Long, val versionName: String, val signerSha256: String)
-    private data class GithubRelease(val assets: Map<String, GithubAsset>)
-    private data class GithubAsset(val name: String, val size: Long, val sha256: String?, val downloadUrl: String)
-    private data class ReleaseMetadata(
-        val packageName: String,
-        val versionCode: Long,
-        val versionName: String,
-        val apkAssetName: String,
-        val apkSha256: String,
-    )
 
     private class AppTransferFailure(message: String, cause: Throwable? = null) : IOException(message, cause)
     private class InvalidAppRelease(val failure: AppUpdateFailure) : IOException("Official app release metadata is invalid")
 
     private companion object {
-        const val RELEASE_METADATA_ASSET_NAME = "elymbot-release.json"
-        const val SIDECAR_FORMAT_VERSION = 1
-        const val MAX_RELEASE_API_BYTES = 1024 * 1024L
-        const val MAX_METADATA_BYTES = 64 * 1024L
         const val MAX_APK_BYTES = 256 * 1024 * 1024L
-        const val MAX_ASSETS = 64
-        const val MAX_VERSION_NAME_LENGTH = 80
         const val CONNECT_TIMEOUT_MS = 15_000
         const val READ_TIMEOUT_MS = 30_000
         const val MAX_REDIRECTS = 5
@@ -621,25 +467,24 @@ internal class OfficialAppUpdateService(
         const val APP_UPDATE_DIRECTORY = "app-updates"
         const val SHA256_ALGORITHM = "SHA-256"
         const val APK_MIME_TYPE = "application/vnd.android.package-archive"
-        val ASSET_NAME_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._+-]{0,119}")
     }
 }
 
 internal class AppUpdateException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-private enum class AppDownloadSource { GITHUB_API, GITHUB }
+private enum class AppDownloadSource { GITHUB, GITEE }
 
 private fun isAllowedAppUrl(value: String, allowInsecureLocalhost: Boolean, source: AppDownloadSource): Boolean {
     val uri = try { URI(value) } catch (_: Exception) { return false }
     val scheme = uri.scheme?.lowercase(Locale.ROOT)
     val host = uri.host?.lowercase(Locale.ROOT) ?: return false
     if (uri.userInfo != null || uri.fragment != null) return false
-    val local = allowInsecureLocalhost && scheme == "http" && host == "localhost"
+    val local = allowInsecureLocalhost && scheme == "http" && host in setOf("localhost", "127.0.0.1", "::1")
     if (local) return true
     if (scheme != "https" || uri.port !in setOf(-1, 443)) return false
     return when (source) {
-        AppDownloadSource.GITHUB_API -> host == "api.github.com"
         AppDownloadSource.GITHUB ->
             host == "github.com" || host.endsWith(".github.com") || host == "githubusercontent.com" || host.endsWith(".githubusercontent.com")
+        AppDownloadSource.GITEE -> host == "gitee.com" || host.endsWith(".gitee.com")
     }
 }

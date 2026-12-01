@@ -201,3 +201,25 @@ App APK SHA-256：`6946D5265E119A07BFBE2DF7178657C7B7A27AA793C2F416645EE37918F3F
 ## 2026-11-24 ARM64 原生组件复验
 
 - 沿用已核查的基础 App runtime 图及 DEX 隔离证据，检查 ARM64 验收 APK 的 ZIP 条目，确认其中的容器启动文件为 PRoot、loader 与 talloc，Ubuntu rootfs 由独立 QQ 插件包提供。Android 16 / API 36 ARM64 上，实际宿主启动签名 QQ 插件的 Ubuntu 根文件系统，容器内完成基础 APT 安装。[W07 真机证据](W07-集成与验收-feedback.md)
+
+## 2026-12-01 共享签名发布索引准备
+
+- 新增 `scripts/create-signed-release-index.ps1`，以 `stable` 或 `alpha` 为单位将 App 记录与插件目录放入共享 `release-index.json`。App 输入来自 sidecar 与对应 APK；索引脚本调用 `create-app-release-sidecar.ps1 -ValidateOnly` 重用现有 aapt、apksigner、包名/版本/正式签名器和摘要门禁，不生成 sidecar 或 APK 输出。目录输入要求原始目录 JSON 与 `.sig` 一起提供，使用同一目录根 RSA PEM 验签，并按现有生成器的格式检查插件身份、发布者公钥、ABI、摘要、直链和排序。
+- 索引 payload 是 UTF-8 JSON 原始字节的标准 Base64，签名是 RSA PKCS#1 v1.5 / SHA-256 的标准 Base64。读取既有索引时先校验两项 Base64 的 canonical 表示和字节上限，解码后对原始 payload 字节验签，再检查频道结构。更新完整替换所选频道，保留另一频道；没有旧索引时可生成仅含 Alpha 的首份索引。结果在 `build/outputs/release-index/` 下原子生成到唯一目录，已存在目标拒绝覆盖。
+- README 补充 Alpha 的 Gradle 属性命令、App sidecar 与插件目录本地输入、制品先上传并确认可读再生成索引的顺序。GitHub 与 Gitee Release 附件使用同名同字节 APK/插件包；静态索引分别同步到 GitHub `release-index` 分支根与 Gitee `main` 分支根。索引脚本只准备文件，不执行上传。
+
+| 验证项 | 方法或命令 | 环境与输入 | 实际结果 | 证据 |
+| --- | --- | --- | --- | --- |
+| PowerShell 语法 | AST Parser 解析 `create-app-release-sidecar.ps1` 与 `create-signed-release-index.ps1` | PowerShell 7 | 两个脚本均无解析错误 | `scripts/create-app-release-sidecar.ps1`；`scripts/create-signed-release-index.ps1` |
+| App APK 验证入口 | `.\scripts\create-app-release-sidecar.ps1 -AppApkPath updates/v0.1.0/ElymBot-v0.1.0-release.apk -ApkAssetName ElymBot-v0.1.0-release.apk -ValidateOnly` | Android SDK Build Tools 37.0.0；仓库已发布的 v0.1.0 APK | 校验通过；包名 `com.elymbot.android`、versionCode 1、versionName 0.1.0；11,179,702 字节，SHA-256 `6861704b7ca84e63a2e000a94f19efaf69e8b2b2c57219e9a1eac16e3907ac3b`。只读 APK 输入，未读取生产私钥 | `scripts/create-app-release-sidecar.ps1`；`gradle/libs.versions.toml` |
+| 合成索引签名与频道合并 | 使用合成 2048-bit RSA 根、公钥 DER、目录 JSON/签名、sidecar 与前序 Base64 索引调用 `create-signed-release-index.ps1`；独立解码并 `VerifyData` 检查输出 | 合成 root DER 294 字节；合成目录 JSON 847 字节、目录签名 256 字节；App 校验输入为已发布 APK；未访问发布端 | 生成 envelope 2,313 字节、payload 1,453 字节；payload 与签名均为 canonical Base64，原始 payload 验签通过。保留 stable versionCode 77，并生成 alpha App 与目录记录。再次仅提交目录输入时保留 stable 并替换 alpha | `scripts/create-signed-release-index.ps1`；合成输入仅在忽略的 `build/` 下，未纳入仓库 |
+| 拒绝路径 | 合成输入覆盖旧对象型 payload、不规范 Base64、解码后超过 2 MiB 的 payload、篡改目录/索引签名、无效插件发布者公钥、sidecar 摘要不匹配及修改后的 APK | 合成 RSA 根与目录；篡改 APK/sidecar 只用于本地拒绝路径 | 旧 envelope 格式、不规范或超限 payload、错误签名/目录元数据、sidecar 摘要错误和 APK 修改均被拒绝 | `scripts/create-signed-release-index.ps1`；`scripts/create-app-release-sidecar.ps1` |
+| 真实索引发布状态 | 总控对当前正式候选输入进行本地索引 round-trip；检查 Gitee Release 下载 URL 路由 | 正式候选输入只在总控本地验签；Gitee Release 路由以 CLI 参照源验证 | 本地 Base64 round-trip 通过。当前仓库的 Gitee `main` 索引尚未发布；非交互 push dry-run 返回 HTTP 403。未完成真实 GitHub/Gitee 双源附件上传或 App 端到端读取，T02.06 A12/A13 与 T02.12 发布端验收仍待补 | 总控本地验收结果；发布端尚无本仓库对应证据 |
+
+Alpha Release 构建属性已在 README 记录为小写 `-PelymbotReleaseChannel`、`-PelymbotAlphaVersionCode`、`-PelymbotAlphaVersionName`；后续 Alpha 发布需按序递增 versionCode。
+
+## 2026-12-01 Alpha v0.2.0-alpha.1 最终本地复验
+
+| 验证项 | 方法或命令 | 环境与输入 | 实际结果 | 证据 |
+| --- | --- | --- | --- | --- |
+| Alpha 正式候选构建、制品与索引复核 | `:app:assembleRelease :app:testDebugUnitTest :app:assembleDebugAndroidTest "-PelymbotReleaseChannel=alpha" "-PelymbotAlphaVersionCode=2" "-PelymbotAlphaVersionName=0.2.0-alpha.1" --offline --console=plain` | Gradle Wrapper；Alpha channel，versionCode 2，versionName 0.2.0-alpha.1 | Release 构建通过，App JVM 测试 25/25 通过，AndroidTest APK 构建成功但未在设备运行。App APK、QQ 插件包、定时任务插件包在两处本地 staging 目录的文件大小与 SHA-256 均一致；使用公开 DER 验证单索引签名通过。独立复审提出的 envelope 封装与目录缓存阻断修复后复核通过。未完成远端发布或 App 端到端读取；发布验收及 T02.06 A12/A13 仍未勾选 | README 中的 Alpha Gradle 属性；总控本地候选构建、制品比对与独立复审证据 |

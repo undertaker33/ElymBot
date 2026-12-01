@@ -3,10 +3,8 @@ package com.elymbot.android.runtime.pluginpackage
 import android.content.Context
 import android.util.JsonReader
 import android.util.JsonToken
-import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -16,7 +14,6 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.Signature
@@ -35,7 +32,6 @@ internal data class PluginDistributionConfiguration(
     val trustedDirectoryKey: PublicKey,
     val hostApi: String,
     val supportedAbis: Set<String>,
-    val githubLatestReleaseApiUrl: String = OFFICIAL_LATEST_RELEASE_API,
     internal val allowInsecureLocalhostForTests: Boolean = false,
 ) {
     init {
@@ -43,13 +39,9 @@ internal data class PluginDistributionConfiguration(
         require(trustedDirectoryKey.modulus.bitLength() in MIN_RSA_BITS..MAX_RSA_BITS)
         require(hostApi.matches(TOKEN_PATTERN))
         require(supportedAbis.isNotEmpty() && supportedAbis.all(ABI_PATTERN::matches))
-        require(isAllowedUrl(githubLatestReleaseApiUrl, allowInsecureLocalhostForTests, DistributionSourceKind.GITHUB_API))
-        require(allowInsecureLocalhostForTests || githubLatestReleaseApiUrl == OFFICIAL_LATEST_RELEASE_API)
     }
 
     internal companion object {
-        const val OFFICIAL_LATEST_RELEASE_API =
-            "https://api.github.com/repos/undertaker33/ElymBot/releases/latest"
         const val MIN_RSA_BITS = 2048
         const val MAX_RSA_BITS = 4096
         val TOKEN_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._+-]{0,79}")
@@ -79,7 +71,7 @@ internal data class PluginDirectorySnapshot(
     val failure: PluginDirectoryFailure? = null,
 )
 
-private enum class DistributionSourceKind { GITHUB_API, GITHUB, GITEE }
+private enum class DistributionSourceKind { GITHUB, GITEE }
 
 internal data class PluginReleaseSummary(
     val pluginId: String,
@@ -100,53 +92,62 @@ internal class VerifiedPluginDownload internal constructor(
 internal class OfficialPluginDistributionRepository(
     context: Context,
     private val configuration: PluginDistributionConfiguration?,
+    releaseIndexProvider: OfficialReleaseIndexProvider? = null,
 ) {
     private val appContext = context.applicationContext
+    private val releaseIndexProvider = releaseIndexProvider ?: OfficialReleaseIndexProvider(
+        context = appContext,
+        trustedRootKey = configuration?.trustedDirectoryKey,
+        settings = OfficialReleaseIndexSettings(
+            allowInsecureLocalhostForTests = configuration?.allowInsecureLocalhostForTests == true,
+        ),
+        pluginDirectoryValidator = if (configuration == null) null else ::validateDirectoryForIndex,
+    )
 
     @Volatile
     private var currentDirectory: VerifiedDirectory? = null
 
-    suspend fun refreshPluginDirectory(): PluginDirectorySnapshot {
+    suspend fun refreshPluginDirectory(forceRefresh: Boolean = true): PluginDirectorySnapshot {
         val config = configuration ?: return PluginDirectorySnapshot(PluginDirectoryStatus.NOT_CONFIGURED)
         return withContext(Dispatchers.IO) {
-            currentDirectory = readLastGoodDirectory(config) ?: currentDirectory
-            try {
-                val release = readLatestRelease(config)
-                val directoryAsset = release.assets[DIRECTORY_ASSET_NAME]
-                    ?: return@withContext snapshot(PluginDirectoryStatus.DIRECTORY_MISSING, usingCache = currentDirectory != null)
-                val signatureAsset = release.assets[DIRECTORY_SIGNATURE_ASSET_NAME]
-                    ?: return@withContext snapshot(PluginDirectoryStatus.DIRECTORY_MISSING, usingCache = currentDirectory != null)
-                validateApiAsset(directoryAsset, MAX_DIRECTORY_BYTES)
-                validateApiAsset(signatureAsset, MAX_SIGNATURE_BYTES)
-                val rawDirectory = fetchBytes(directoryAsset.downloadUrl, directoryAsset.size, MAX_DIRECTORY_BYTES, config, DistributionSourceKind.GITHUB)
-                val signature = fetchBytes(signatureAsset.downloadUrl, signatureAsset.size, MAX_SIGNATURE_BYTES, config, DistributionSourceKind.GITHUB)
-                checkApiDigest(directoryAsset, rawDirectory)
-                checkApiDigest(signatureAsset, signature)
-                verifyRootSignature(rawDirectory, signature, config.trustedDirectoryKey)
-                val parsed = parseDirectory(rawDirectory, config)
-                persistLastGoodDirectory(rawDirectory, signature)
-                val verified = VerifiedDirectory(parsed)
-                currentDirectory = verified
-                snapshot(PluginDirectoryStatus.READY, usingCache = false)
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (_: TransferFailure) {
-                snapshot(PluginDirectoryStatus.NETWORK_ERROR, usingCache = currentDirectory != null, failure = PluginDirectoryFailure.TRANSFER)
-            } catch (_: InvalidDistribution) {
-                snapshot(PluginDirectoryStatus.INVALID_DIRECTORY, usingCache = currentDirectory != null, failure = PluginDirectoryFailure.INVALID_METADATA)
-            } catch (_: IOException) {
-                snapshot(PluginDirectoryStatus.NETWORK_ERROR, usingCache = currentDirectory != null, failure = PluginDirectoryFailure.PRIVATE_STORAGE)
-            } catch (_: Exception) {
-                snapshot(PluginDirectoryStatus.NETWORK_ERROR, usingCache = currentDirectory != null, failure = PluginDirectoryFailure.INTERNAL)
+            if (currentDirectory == null) currentDirectory = readLastGoodDirectory(config)
+            val result = releaseIndexProvider.load(forceRefresh)
+            val directoryJson = result.index?.pluginDirectoryJson
+            if (directoryJson != null) {
+                try {
+                    currentDirectory = VerifiedDirectory(parseDirectory(directoryJson, config))
+                } catch (_: Exception) {
+                    return@withContext snapshot(
+                        PluginDirectoryStatus.INVALID_DIRECTORY,
+                        usingCache = currentDirectory != null,
+                        failure = PluginDirectoryFailure.INVALID_METADATA,
+                    )
+                }
+            }
+            when (result.failure) {
+                OfficialReleaseIndexFailure.NOT_CONFIGURED -> PluginDirectorySnapshot(PluginDirectoryStatus.NOT_CONFIGURED)
+                OfficialReleaseIndexFailure.TRANSFER -> snapshot(
+                    PluginDirectoryStatus.NETWORK_ERROR,
+                    usingCache = currentDirectory != null,
+                    failure = PluginDirectoryFailure.TRANSFER,
+                )
+                OfficialReleaseIndexFailure.INVALID -> snapshot(
+                    PluginDirectoryStatus.INVALID_DIRECTORY,
+                    usingCache = currentDirectory != null,
+                    failure = PluginDirectoryFailure.INVALID_METADATA,
+                )
+                null -> if (directoryJson == null) {
+                    snapshot(PluginDirectoryStatus.DIRECTORY_MISSING, usingCache = result.usingLastGood)
+                } else {
+                    snapshot(PluginDirectoryStatus.READY, usingCache = result.usingLastGood)
+                }
             }
         }
     }
 
     suspend fun resolveExpectation(reference: PluginPackageReference): PluginPackageExpectation? {
         val config = configuration ?: return null
-        val directory = currentDirectory ?: withContext(Dispatchers.IO) { readLastGoodDirectory(config) }
-            ?.also { currentDirectory = it }
-            ?: return null
+        val directory = verifiedDirectory(config) ?: return null
         val release = directory.plugins.singleOrNull {
             it.pluginId == reference.pluginId && it.publisherId == reference.publisherId && it.version == reference.version
         } ?: return null
@@ -163,8 +164,7 @@ internal class OfficialPluginDistributionRepository(
 
     suspend fun downloadPlugin(reference: PluginPackageReference): VerifiedPluginDownload {
         val config = configuration ?: throw PluginDistributionException("Plugin directory trust is not configured")
-        val directory = currentDirectory ?: withContext(Dispatchers.IO) { readLastGoodDirectory(config) }
-            ?.also { currentDirectory = it }
+        val directory = verifiedDirectory(config)
             ?: throw PluginDistributionException("No verified plugin directory is available")
         val release = directory.plugins.singleOrNull {
             it.pluginId == reference.pluginId && it.publisherId == reference.publisherId && it.version == reference.version
@@ -199,66 +199,18 @@ internal class OfficialPluginDistributionRepository(
         }
     }
 
-    private suspend fun readLatestRelease(config: PluginDistributionConfiguration): GithubRelease {
-        val bytes = requestBytes(config.githubLatestReleaseApiUrl, MAX_RELEASE_API_BYTES, config, DistributionSourceKind.GITHUB_API)
-        return parseGithubRelease(bytes, config)
+    private suspend fun verifiedDirectory(config: PluginDistributionConfiguration): VerifiedDirectory? {
+        currentDirectory?.let { return it }
+        val cachedFromIndex = releaseIndexProvider.loadVerifiedCache()
+            ?.index?.pluginDirectoryJson
+            ?.let { raw -> runCatching { VerifiedDirectory(parseDirectory(raw, config)) }.getOrNull() }
+        val directory = cachedFromIndex ?: withContext(Dispatchers.IO) { readLastGoodDirectory(config) }
+        return (currentDirectory ?: directory)?.also { currentDirectory = it }
     }
 
-    private fun parseGithubRelease(bytes: ByteArray, config: PluginDistributionConfiguration): GithubRelease {
-        val assets = LinkedHashMap<String, GithubReleaseAsset>()
-        var foundAssets = false
-        JsonReader(StringReader(bytes.toString(Charsets.UTF_8))).use { reader ->
-            reader.beginObject()
-            while (reader.hasNext()) {
-                when (reader.nextName()) {
-                    "assets" -> {
-                        if (foundAssets) invalid("Release response repeats assets")
-                        foundAssets = true
-                        reader.beginArray()
-                        while (reader.hasNext()) {
-                            val asset = parseReleaseAsset(reader, config)
-                            if (assets.put(asset.name, asset) != null) invalid("Release response repeats an asset name")
-                            if (assets.size > MAX_RELEASE_ASSETS) invalid("Release response has too many assets")
-                        }
-                        reader.endArray()
-                    }
-                    else -> reader.skipValue()
-                }
-            }
-            reader.endObject()
-        }
-        if (!foundAssets) invalid("Release response has no assets list")
-        return GithubRelease(assets)
-    }
-
-    private fun parseReleaseAsset(reader: JsonReader, config: PluginDistributionConfiguration): GithubReleaseAsset {
-        var name: String? = null
-        var size: Long? = null
-        var digest: String? = null
-        var downloadUrl: String? = null
-        val seen = mutableSetOf<String>()
-        reader.beginObject()
-        while (reader.hasNext()) {
-            val field = reader.nextName()
-            if (!seen.add(field)) invalid("Release asset repeats a field")
-            when (field) {
-                "name" -> name = readString(reader)
-                "size" -> size = readLong(reader)
-                "digest" -> digest = readOptionalString(reader)
-                "browser_download_url" -> downloadUrl = readString(reader)
-                else -> reader.skipValue()
-            }
-        }
-        reader.endObject()
-        val assetName = name ?: invalid("Release asset name is missing")
-        val assetSize = size ?: invalid("Release asset size is missing")
-        val assetUrl = downloadUrl ?: invalid("Release asset URL is missing")
-        if (!ASSET_NAME_PATTERN.matches(assetName) || assetSize < 0 || !isAllowedUrl(assetUrl, config.allowInsecureLocalhostForTests, DistributionSourceKind.GITHUB)) {
-            invalid("Release asset metadata is invalid")
-        }
-        val normalizedDigest = digest?.removePrefix("sha256:")?.lowercase(Locale.ROOT)
-        if (normalizedDigest != null && !SHA256_PATTERN.matches(normalizedDigest)) invalid("Release asset digest is invalid")
-        return GithubReleaseAsset(assetName, assetSize, normalizedDigest, assetUrl)
+    internal fun validateDirectoryForIndex(bytes: ByteArray) {
+        val config = configuration ?: throw IllegalStateException("Plugin distribution is not configured")
+        parseDirectory(bytes, config)
     }
 
     private fun parseDirectory(bytes: ByteArray, config: PluginDistributionConfiguration): List<DirectoryPluginRelease> {
@@ -393,26 +345,6 @@ internal class OfficialPluginDistributionRepository(
         if (destination.canWrite()) invalid("Verified plugin download could not be made read-only")
     }
 
-    private suspend fun fetchBytes(
-        url: String,
-        expectedSize: Long,
-        maxBytes: Long,
-        config: PluginDistributionConfiguration,
-        source: DistributionSourceKind,
-    ): ByteArray {
-        if (expectedSize !in 0..maxBytes || expectedSize > Int.MAX_VALUE) invalid("Release asset size is invalid")
-        val result = ByteArrayOutputStream(expectedSize.toInt())
-        val copied = streamToOutput(url, expectedSize, maxBytes, result, config, source)
-        if (copied != expectedSize) invalid("Release asset size did not match GitHub metadata")
-        return result.toByteArray()
-    }
-
-    private suspend fun requestBytes(url: String, maxBytes: Long, config: PluginDistributionConfiguration, source: DistributionSourceKind): ByteArray {
-        val output = ByteArrayOutputStream()
-        streamToOutput(url, null, maxBytes, output, config, source)
-        return output.toByteArray()
-    }
-
     private suspend fun streamToFile(
         initialUrl: String,
         expectedSize: Long?,
@@ -427,15 +359,6 @@ internal class OfficialPluginDistributionRepository(
             output.write(buffer, 0, count)
         }
     }
-
-    private suspend fun streamToOutput(
-        initialUrl: String,
-        expectedSize: Long?,
-        maxBytes: Long,
-        output: ByteArrayOutputStream,
-        config: PluginDistributionConfiguration,
-        source: DistributionSourceKind,
-    ): Long = stream(initialUrl, expectedSize, maxBytes, config, source) { buffer, count -> output.write(buffer, 0, count) }
 
     private suspend fun stream(
         initialUrl: String,
@@ -456,8 +379,7 @@ internal class OfficialPluginDistributionRepository(
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = false
                 requestMethod = "GET"
-                setRequestProperty("Accept", if (source == DistributionSourceKind.GITHUB_API) "application/vnd.github+json" else "application/octet-stream")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("Accept", "application/octet-stream")
                 setRequestProperty("User-Agent", "ElymBot-Android")
             }
             try {
@@ -500,15 +422,6 @@ internal class OfficialPluginDistributionRepository(
                 connection.disconnect()
             }
         }
-    }
-
-    private fun validateApiAsset(asset: GithubReleaseAsset, maximumSize: Long) {
-        if (asset.size !in 1..maximumSize || asset.digest == null) invalid("GitHub release asset is missing a valid size or SHA-256")
-    }
-
-    private fun checkApiDigest(asset: GithubReleaseAsset, bytes: ByteArray) {
-        val digest = asset.digest ?: invalid("GitHub release asset SHA-256 is missing")
-        if (bytes.size.toLong() != asset.size || sha256(bytes) != digest) invalid("GitHub release asset failed its API digest check")
     }
 
     private fun verifyRootSignature(bytes: ByteArray, signatureBytes: ByteArray, key: PublicKey) {
@@ -559,31 +472,6 @@ internal class OfficialPluginDistributionRepository(
             }
         } catch (_: Exception) {
             null
-        }
-    }
-
-    private fun persistLastGoodDirectory(rawDirectory: ByteArray, signature: ByteArray) {
-        val directory = cacheDirectory() ?: throw IOException("Private plugin cache is unavailable")
-        val destination = File(directory, DIRECTORY_CACHE_FILE)
-        val temporary = File.createTempFile("directory-", ".pending", directory)
-        try {
-            val fileOutput = FileOutputStream(temporary)
-            DataOutputStream(fileOutput).use { output ->
-                output.writeInt(CACHE_MAGIC)
-                output.writeInt(DIRECTORY_FORMAT_VERSION)
-                output.writeInt(rawDirectory.size)
-                output.writeInt(signature.size)
-                output.write(rawDirectory)
-                output.write(signature)
-                output.flush()
-                fileOutput.fd.sync()
-            }
-            if (!temporary.setReadable(false, false) || !temporary.setReadable(true, true) || !temporary.setWritable(false, false) ||
-                !temporary.setWritable(true, true)
-            ) throw IOException("Private plugin cache permissions could not be applied")
-            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } finally {
-            temporary.delete()
         }
     }
 
@@ -669,8 +557,6 @@ internal class OfficialPluginDistributionRepository(
 
     private fun invalid(message: String): Nothing = throw InvalidDistribution(message)
 
-    private data class GithubRelease(val assets: Map<String, GithubReleaseAsset>)
-    private data class GithubReleaseAsset(val name: String, val size: Long, val digest: String?, val downloadUrl: String)
     private data class VerifiedDirectory(val plugins: List<DirectoryPluginRelease>)
     private data class DirectoryPluginRelease(
         val publisherId: String,
@@ -689,21 +575,17 @@ internal class OfficialPluginDistributionRepository(
     private class InvalidDistribution(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     private companion object {
-        const val DIRECTORY_ASSET_NAME = "elymbot-plugin-directory.json"
-        const val DIRECTORY_SIGNATURE_ASSET_NAME = "elymbot-plugin-directory.sig"
         const val DIRECTORY_CACHE_DIRECTORY = "plugin-distribution"
         const val DIRECTORY_CACHE_FILE = "verified-directory.bin"
         const val PLUGIN_DOWNLOAD_DIRECTORY = "plugin-downloads"
         const val DIRECTORY_FORMAT_VERSION = 1
         const val CACHE_MAGIC = 0x454C5044
-        const val MAX_RELEASE_API_BYTES = 1024 * 1024L
         const val MAX_DIRECTORY_BYTES = 512 * 1024L
         const val MAX_SIGNATURE_BYTES = 1024L
         const val MAX_PUBLISHER_KEY_BYTES = 1024
         const val MAX_CACHE_BYTES = MAX_DIRECTORY_BYTES + MAX_SIGNATURE_BYTES + 32L
         const val MAX_DIRECTORY_PLUGINS = 128
         const val MAX_DIRECTORY_ABIS = 16
-        const val MAX_RELEASE_ASSETS = 64
         const val MAX_PLUGIN_PACKAGE_BYTES = 128 * 1024 * 1024L
         const val CONNECT_TIMEOUT_MS = 15_000
         const val READ_TIMEOUT_MS = 30_000
@@ -730,7 +612,6 @@ private fun isAllowedUrl(value: String, allowInsecureLocalhost: Boolean, kind: D
     if (local) return true
     if (scheme != "https" || uri.port !in setOf(-1, 443)) return false
     return when (kind) {
-        DistributionSourceKind.GITHUB_API -> host == "api.github.com"
         DistributionSourceKind.GITHUB ->
             host == "github.com" || host.endsWith(".github.com") || host == "githubusercontent.com" || host.endsWith(".githubusercontent.com")
         DistributionSourceKind.GITEE -> host == "gitee.com" || host.endsWith(".gitee.com")

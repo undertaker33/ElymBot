@@ -35,6 +35,8 @@ import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -64,6 +66,7 @@ class OfficialPluginDistributionRepositoryTest {
             LocalHttpServer().use { server ->
                 val rootKey = newKeyPair()
                 val configuration = configuration(rootKey, server.port).copy(hostApi = hostApi)
+                val indexProvider = releaseIndexProvider(context, rootKey, server.port, pluginConfiguration = configuration)
                 val published = PluginDefinition(
                     version = reference.version,
                     publisherKey = publisherKey,
@@ -87,8 +90,8 @@ class OfficialPluginDistributionRepositoryTest {
                     context,
                     manager,
                     OfficialPluginDistributionConfigurationLoad.Ready(configuration),
-                    OfficialPluginDistributionRepository(context, configuration),
-                    OfficialAppUpdateService(context),
+                    OfficialPluginDistributionRepository(context, configuration, indexProvider),
+                    OfficialAppUpdateService(context, releaseIndexProvider = indexProvider),
                     manualScope,
                 )
                 service.restorePlugins()
@@ -142,13 +145,14 @@ class OfficialPluginDistributionRepositoryTest {
 
             isolatedContext().use { context ->
                 val configuration = configuration(rootKey, server.port)
+                val indexProvider = releaseIndexProvider(context, rootKey, server.port)
                 val manager = PluginRuntimeManager(context)
                 val service = AppHostManagementUiService(
                     context,
                     manager,
                     OfficialPluginDistributionConfigurationLoad.Ready(configuration),
-                    OfficialPluginDistributionRepository(context, configuration),
-                    OfficialAppUpdateService(context),
+                    OfficialPluginDistributionRepository(context, configuration, indexProvider),
+                    OfficialAppUpdateService(context, releaseIndexProvider = indexProvider),
                     CoroutineScope(Job().apply { cancel() } + Dispatchers.IO),
                 )
 
@@ -243,14 +247,17 @@ class OfficialPluginDistributionRepositoryTest {
         val configuration = configuration(rootKey, server.port)
 
         try {
-            val first = OfficialPluginDistributionRepository(context, configuration)
+            val first = OfficialPluginDistributionRepository(context, configuration, releaseIndexProvider(context, rootKey, server.port))
             val firstSnapshot = first.refreshPluginDirectory()
             assertEquals("snapshot=$firstSnapshot", PluginDirectoryStatus.READY, firstSnapshot.status)
             assertNotNull(first.resolveExpectation(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")))
             assertNotNull(first.resolveExpectation(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.1.0")))
+            val requestsBeforeRestart = server.requestCount("/latest")
             server.close()
 
-            val offline = OfficialPluginDistributionRepository(context, configuration)
+            val offline = OfficialPluginDistributionRepository(context, configuration, releaseIndexProvider(context, rootKey, server.port))
+            assertNotNull(offline.resolveExpectation(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")))
+            assertEquals(requestsBeforeRestart, server.requestCount("/latest"))
             val snapshot = offline.refreshPluginDirectory()
             assertEquals(PluginDirectoryStatus.NETWORK_ERROR, snapshot.status)
             assertTrue(snapshot.usingLastGoodDirectory)
@@ -258,6 +265,65 @@ class OfficialPluginDistributionRepositoryTest {
         } finally {
             server.close()
             context.close()
+        }
+    }
+
+    @Test
+    fun signedAlphaIndexUsesVerifiedMirrorCoalescesRefreshAndStaysOutOfStable() = runBlocking {
+        isolatedContext().use { context ->
+            LocalHttpServer().use { server ->
+                val trustedRoot = newKeyPair()
+                val otherRoot = newKeyPair()
+                val publisherKey = newKeyPair()
+                val definition = release(
+                    version = "1.0.0-alpha.1",
+                    publisherKey = publisherKey,
+                    packageBytes = "alpha package".toByteArray(UTF_8),
+                    githubUrl = "http://localhost:${server.port}/plugin-alpha",
+                )
+                val trustedAlphaIndex = releaseApi(
+                    server.port,
+                    signedDirectory(trustedRoot, listOf(definition)),
+                    channel = "alpha",
+                )
+                val untrustedAlphaIndex = releaseApi(
+                    server.port,
+                    signedDirectory(otherRoot, listOf(definition)),
+                    channel = "alpha",
+                )
+                server.respond("/latest", 200, untrustedAlphaIndex)
+                server.respond("/mirror-index", 200, trustedAlphaIndex, delayMillis = 250)
+
+                val alphaProvider = releaseIndexProvider(context, trustedRoot, server.port, OfficialReleaseChannel.ALPHA)
+                val first = async(Dispatchers.IO) { alphaProvider.load(forceRefresh = true) }
+                delay(50)
+                val second = async(Dispatchers.IO) { alphaProvider.load(forceRefresh = true) }
+                val results = listOf(first.await(), second.await())
+                assertTrue(results.all { it.failure == null })
+                assertTrue(results.all { it.source == OfficialReleaseIndexSource.GITEE })
+                assertTrue(results.all { it.index?.pluginDirectoryJson != null })
+                assertEquals(1, server.requestCount("/latest"))
+                assertEquals(1, server.requestCount("/mirror-index"))
+
+                val stableProvider = releaseIndexProvider(context, trustedRoot, server.port, OfficialReleaseChannel.STABLE)
+                val stable = stableProvider.load(forceRefresh = true)
+                assertNull(stable.failure)
+                assertNull(stable.index?.app)
+                assertNull(stable.index?.pluginDirectoryJson)
+
+                server.replace("/latest", 200, untrustedAlphaIndex)
+                server.replace("/mirror-index", 200, untrustedAlphaIndex)
+                isolatedContext().use { rejectedContext ->
+                    val rejected = releaseIndexProvider(
+                        rejectedContext,
+                        trustedRoot,
+                        server.port,
+                        OfficialReleaseChannel.ALPHA,
+                    ).load(forceRefresh = true)
+                    assertEquals(OfficialReleaseIndexFailure.INVALID, rejected.failure)
+                    assertNull(rejected.index)
+                }
+            }
         }
     }
 
@@ -283,7 +349,11 @@ class OfficialPluginDistributionRepositoryTest {
         server.respond("/mirror", 200, packageBytes)
 
         try {
-            val repository = OfficialPluginDistributionRepository(context, configuration(rootKey, server.port))
+            val repository = OfficialPluginDistributionRepository(
+                context,
+                configuration(rootKey, server.port),
+                releaseIndexProvider(context, rootKey, server.port),
+            )
             assertEquals(PluginDirectoryStatus.READY, repository.refreshPluginDirectory().status)
             val download = repository.downloadPlugin(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0"))
             try {
@@ -327,7 +397,11 @@ class OfficialPluginDistributionRepositoryTest {
         server.respond("/mirror", 200, expectedPackage)
 
         try {
-            val repository = OfficialPluginDistributionRepository(context, configuration(rootKey, server.port))
+            val repository = OfficialPluginDistributionRepository(
+                context,
+                configuration(rootKey, server.port),
+                releaseIndexProvider(context, rootKey, server.port),
+            )
             assertEquals(PluginDirectoryStatus.READY, repository.refreshPluginDirectory().status)
             val failure = runCatching {
                 repository.downloadPlugin(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0"))
@@ -356,7 +430,7 @@ class OfficialPluginDistributionRepositoryTest {
         val config = configuration(rootKey, server.port)
 
         try {
-            val repository = OfficialPluginDistributionRepository(context, config)
+            val repository = OfficialPluginDistributionRepository(context, config, releaseIndexProvider(context, rootKey, server.port))
             assertEquals(PluginDirectoryStatus.READY, repository.refreshPluginDirectory().status)
             assertNotNull(repository.resolveExpectation(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")))
 
@@ -368,6 +442,51 @@ class OfficialPluginDistributionRepositoryTest {
             assertEquals(PluginDirectoryStatus.INVALID_DIRECTORY, invalidSnapshot.status)
             assertTrue(invalidSnapshot.usingLastGoodDirectory)
             assertNotNull(repository.resolveExpectation(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")))
+        } finally {
+            server.close()
+            context.close()
+        }
+    }
+
+    @Test
+    fun rootSignedMalformedDirectoryFallsBackAndDoesNotReplaceRestartCache() = runBlocking {
+        val context = isolatedContext()
+        val rootKey = newKeyPair()
+        val publisherKey = newKeyPair()
+        val packageBytes = "verified package".toByteArray(UTF_8)
+        val release = release("1.0.0", publisherKey, packageBytes, "http://localhost:1/plugin")
+        val validDirectory = signedDirectory(rootKey, listOf(release))
+        val malformedDirectory = SignedDirectory(
+            "{\"formatVersion\":1,\"plugins\":[]}".toByteArray(UTF_8),
+            byteArrayOf(),
+            rootKey,
+        )
+        val server = LocalHttpServer()
+        server.respond("/latest", 200, releaseApi(server.port, validDirectory))
+        val config = configuration(rootKey, server.port)
+
+        try {
+            val firstProvider = releaseIndexProvider(context, rootKey, server.port)
+            val firstRepository = OfficialPluginDistributionRepository(context, config, firstProvider)
+            assertEquals(PluginDirectoryStatus.READY, firstRepository.refreshPluginDirectory().status)
+            val oldIndexRequests = server.requestCount("/latest")
+
+            server.replace("/latest", 200, releaseApi(server.port, malformedDirectory))
+            val invalidSnapshot = firstRepository.refreshPluginDirectory(forceRefresh = true)
+            assertEquals(PluginDirectoryStatus.INVALID_DIRECTORY, invalidSnapshot.status)
+            assertTrue(invalidSnapshot.usingLastGoodDirectory)
+            assertNotNull(firstRepository.resolveExpectation(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")))
+            assertEquals(1, server.requestCount("/mirror-index"))
+
+            val requestsBeforeRestart = server.requestCount("/latest")
+            val restarted = OfficialPluginDistributionRepository(
+                context,
+                config,
+                releaseIndexProvider(context, rootKey, server.port),
+            )
+            assertNotNull(restarted.resolveExpectation(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")))
+            assertEquals(requestsBeforeRestart, server.requestCount("/latest"))
+            assertTrue(requestsBeforeRestart > oldIndexRequests)
         } finally {
             server.close()
             context.close()
@@ -386,9 +505,29 @@ class OfficialPluginDistributionRepositoryTest {
             trustedDirectoryKey = rootKey.public,
             hostApi = HOST_API,
             supportedAbis = setOf("x86_64"),
-            githubLatestReleaseApiUrl = "http://localhost:$port/latest",
             allowInsecureLocalhostForTests = true,
         )
+
+    private fun releaseIndexProvider(
+        context: Context,
+        rootKey: KeyPair,
+        port: Int,
+        channel: OfficialReleaseChannel = OfficialReleaseChannel.STABLE,
+        pluginConfiguration: PluginDistributionConfiguration = configuration(rootKey, port),
+    ): OfficialReleaseIndexProvider {
+        val validationRepository = OfficialPluginDistributionRepository(context, pluginConfiguration)
+        return OfficialReleaseIndexProvider(
+            context = context,
+            trustedRootKey = rootKey.public,
+            settings = OfficialReleaseIndexSettings(
+                channel = channel,
+                githubIndexUrl = "http://localhost:$port/latest",
+                giteeIndexUrl = "http://localhost:$port/mirror-index",
+                allowInsecureLocalhostForTests = true,
+            ),
+            pluginDirectoryValidator = validationRepository::validateDirectoryForIndex,
+        )
+    }
 
     private fun signedDexPackage(publisherKey: KeyPair, version: String, dexBytes: ByteArray): ByteArray {
         val pluginJar = createPluginJar(dexBytes)
@@ -460,7 +599,7 @@ class OfficialPluginDistributionRepositoryTest {
         val hostApi: String = HOST_API,
     )
 
-    private data class SignedDirectory(val bytes: ByteArray, val signature: ByteArray)
+    private data class SignedDirectory(val bytes: ByteArray, val signature: ByteArray, val rootKey: KeyPair)
 
     private fun release(
         version: String,
@@ -494,28 +633,28 @@ class OfficialPluginDistributionRepositoryTest {
         val signer = Signature.getInstance("SHA256withRSA")
         signer.initSign(rootKey.private)
         signer.update(json)
-        return SignedDirectory(json, signer.sign())
+        return SignedDirectory(json, signer.sign(), rootKey)
     }
 
-    private fun releaseApi(port: Int, directory: SignedDirectory): ByteArray {
-        val directoryUrl = "http://localhost:$port/directory"
-        val signatureUrl = "http://localhost:$port/signature"
-        val assets = JSONArray()
+    private fun releaseApi(port: Int, directory: SignedDirectory, channel: String = "stable"): ByteArray {
+        val payload = JSONObject()
             .put(
-                JSONObject()
-                    .put("name", "elymbot-plugin-directory.json")
-                    .put("size", directory.bytes.size)
-                    .put("digest", "sha256:${sha256(directory.bytes)}")
-                    .put("browser_download_url", directoryUrl),
+                "channels",
+                JSONObject().put(channel, JSONObject().put("pluginDirectory", JSONObject(directory.bytes.toString(UTF_8)))),
             )
-            .put(
-                JSONObject()
-                    .put("name", "elymbot-plugin-directory.sig")
-                    .put("size", directory.signature.size)
-                    .put("digest", "sha256:${sha256(directory.signature)}")
-                    .put("browser_download_url", signatureUrl),
-            )
-        return JSONObject().put("assets", assets).toString().toByteArray(UTF_8)
+            .put("formatVersion", 1)
+            .toString()
+            .toByteArray(UTF_8)
+        val rootSignature = Signature.getInstance("SHA256withRSA").run {
+            initSign(directory.rootKey.private)
+            update(payload)
+            sign()
+        }
+        return JSONObject()
+            .put("payload", Base64.getEncoder().encodeToString(payload))
+            .put("signature", Base64.getEncoder().encodeToString(rootSignature))
+            .toString()
+            .toByteArray(UTF_8)
     }
 
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
@@ -564,12 +703,12 @@ class OfficialPluginDistributionRepositoryTest {
             }
         }
 
-        fun respond(path: String, status: Int, body: ByteArray) {
-            responses[path] = Response(status, body)
+        fun respond(path: String, status: Int, body: ByteArray, delayMillis: Long = 0L) {
+            responses[path] = Response(status, body, delayMillis)
         }
 
-        fun replace(path: String, status: Int, body: ByteArray) {
-            responses[path] = Response(status, body)
+        fun replace(path: String, status: Int, body: ByteArray, delayMillis: Long = 0L) {
+            responses[path] = Response(status, body, delayMillis)
         }
 
         fun requestCount(path: String): Int = requests[path]?.get() ?: 0
@@ -582,6 +721,7 @@ class OfficialPluginDistributionRepositoryTest {
             while (readLine(input)?.isNotEmpty() == true) Unit
             requests.computeIfAbsent(path) { AtomicInteger() }.incrementAndGet()
             val response = responses[path] ?: Response(404, byteArrayOf())
+            if (response.delayMillis > 0) Thread.sleep(response.delayMillis)
             val reason = when (response.status) {
                 200 -> "OK"
                 503 -> "Service Unavailable"
@@ -614,7 +754,7 @@ class OfficialPluginDistributionRepositoryTest {
             executor.shutdownNow()
         }
 
-        private data class Response(val status: Int, val body: ByteArray)
+        private data class Response(val status: Int, val body: ByteArray, val delayMillis: Long = 0L)
     }
 
     private class TestStorageContext(base: Context) : ContextWrapper(base), Closeable {

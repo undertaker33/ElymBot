@@ -135,15 +135,43 @@ PowerShell 7 示例；输入实际发布材料与 URL，不使用占位生产地
     if ($GiteePackageUrl) { $DirectoryArgs.GiteePackageUrl = $GiteePackageUrl }
     .\scripts\create-official-plugin-directory.ps1 @DirectoryArgs
 
-输出包含 App 识别的 elymbot-plugin-directory.json 与 elymbot-plugin-directory.sig，以及本次已签包和供审核的根公钥 DER。当前仓库没有正式目录根密钥、插件发布者正式密钥或正式 Gitee 镜像地址；必须由发布方提供并审核，不能从插件包推导信任。
+输出包含本地索引生成所需的 elymbot-plugin-directory.json 与 elymbot-plugin-directory.sig、本次已签插件包，以及供人工审核的根公钥 DER。对外 Release 附件发布插件包本体；目录 JSON 和 `.sig` 作为本地发布索引输入，不单独上传。目录根 PEM 由发布方显式提供，脚本不生成密钥。
 
 App 更新 sidecar 使用 **scripts/create-app-release-sidecar.ps1**。它用 Android SDK 的 aapt 与 apksigner 检查候选 APK 的包名、版本和当前 updater 信任的正式证书，再从同一只读快照生成 elymbot-release.json 与 APK。该脚本不会改版本、上传资产或调用系统安装器：
+
+Alpha Release 使用显式频道和版本属性构建；后续 Alpha 版本按发布顺序提升 `versionCode`：
+
+    .\gradlew.bat :app:assembleRelease "-PelymbotReleaseChannel=alpha" "-PelymbotAlphaVersionCode=2" "-PelymbotAlphaVersionName=0.2.0-alpha.1"
 
     $CandidateApkPath = Read-Host "已签名候选 APK 路径"
     $ApkAssetName = Read-Host "GitHub Release 使用的 APK 资产文件名"
     .\scripts\create-app-release-sidecar.ps1 -AppApkPath $CandidateApkPath -ApkAssetName $ApkAssetName
 
-生成资产留在忽略的 build/outputs 目录；发布时 sidecar 与 APK 需作为同一 Release 的资产上传，Release API 提供的 APK 摘要必须与 sidecar 一致。`connectedDebugAndroidTest` 需要已授权的 Android 设备或运行中的模拟器。测试覆盖情况及环境按实际工作包 Feedback 记录，不以命令清单代替验收结果。
+sidecar 与 APK 快照留在忽略的 build/outputs 目录；sidecar 供本地共享索引脚本验证使用，对外 Release 只上传 APK。索引记录 APK 的大小、摘要和 GitHub/Gitee 直链。`connectedDebugAndroidTest` 需要已授权的 Android 设备或运行中的模拟器。测试覆盖情况及环境按实际工作包 Feedback 记录，不以命令清单代替验收结果。
+
+### 共享签名发布索引
+
+`scripts/create-signed-release-index.ps1` 将 App sidecar 与 APK、插件目录 JSON 与签名合并到一个 `release-index.json`。它校验 sidecar 与 APK 的包名、数值版本、SHA-256 和 updater 正式签名；插件目录使用目录根 PEM 对原始 JSON 与 `.sig` 验签，并检查目录条目格式。随后以同一目录根密钥对 payload 原始 UTF-8 JSON 使用 RSA PKCS#1 v1.5 / SHA-256 签名。新结果写到唯一的 `build/outputs/release-index/` 子目录，不覆盖旧文件；脚本不会上传文件。
+
+每次发布先在 GitHub 与 Gitee 的同一 tag 建立 Release，上传同名且字节相同的 APK 与插件包，并确认匿名 HTTPS 直链可读取；再生成并同步索引。目录 JSON、目录 `.sig` 和 App sidecar 是本地生成索引的输入，Release 只需发布制品文件本体。Gitee 制品链接使用 Release 附件直链，例如 `https://gitee.com/<owner>/<repo>/releases/download/<tag>/<asset-name>`。静态索引在 GitHub `release-index` 分支根和 Gitee `main` 分支根各放同一份 `release-index.json`。客户端索引地址固定为 [GitHub raw](https://raw.githubusercontent.com/undertaker33/ElymBot/release-index/release-index.json) 与 [Gitee raw](https://gitee.com/untarz/elymbot-plugin-download/raw/main/release-index.json)。
+
+第一次发布 Alpha 时不传旧索引，只生成 `alpha` 频道；之后传入当前索引。每次生成插件目录时，把上一个目录 JSON 和 `.sig` 作为历史输入，以保留仍可安装的插件版本。所选频道由本次输入完整替换，另一频道从已验签索引保留。App、QQ 与定时任务插件目录可同时放在一个频道中：
+
+    $IndexArgs = @{
+        Channel = 'alpha'
+        DirectoryRootPrivateKeyPemPath = (Read-Host '目录根 PEM 输入路径')
+        AppSidecarJsonPath = 'build/outputs/official-app-releases/<release>/release-assets/elymbot-release.json'
+        AppApkPath = 'build/outputs/official-app-releases/<release>/release-assets/<app.apk>'
+        AppGitHubUrl = 'https://github.com/<owner>/<repo>/releases/download/<tag>/<app.apk>'
+        AppGiteeUrl = 'https://gitee.com/<owner>/<repo>/releases/download/<tag>/<app.apk>'
+        PluginDirectoryJsonPath = 'build/outputs/official-plugin-directories/<release>/release-assets/elymbot-plugin-directory.json'
+        PluginDirectorySignaturePath = 'build/outputs/official-plugin-directories/<release>/release-assets/elymbot-plugin-directory.sig'
+    }
+    $ExistingIndexPath = Read-Host '已有 release-index.json 路径；首次发布留空'
+    if ($ExistingIndexPath) { $IndexArgs.ExistingIndexPath = $ExistingIndexPath }
+    .\scripts\create-signed-release-index.ps1 @IndexArgs
+
+`<release>`、`<tag>`、`<owner>`、`<repo>` 和资产名需替换为实际值。命令会将当前频道换成输入的 App/目录记录；首次仅发布 Alpha 时可省略未发布的目录块。输出只用于人工核对并同步到两个静态索引位置，发布人与渠道仍由维护者控制。
 
 创建 PR 前更新 `app/build.gradle.kts` 的 `versionName` 和 `versionCode`，并在候选 App 的「关于」页核对显示版本。
 

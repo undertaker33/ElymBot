@@ -71,7 +71,7 @@ internal class AppHostManagementUiService(
     init {
         scope.launch { checkForAppUpdate(forceRefresh = false) }
         if (configurationLoad is OfficialPluginDistributionConfigurationLoad.Ready) {
-            scope.launch { refreshPluginDirectory() }
+            scope.launch { refreshPluginDirectory(forceRefresh = false) }
         }
     }
 
@@ -87,9 +87,9 @@ internal class AppHostManagementUiService(
         }
     }
 
-    suspend fun refreshPluginDirectory() {
+    suspend fun refreshPluginDirectory(forceRefresh: Boolean = true) {
         directoryLock.withLock {
-            val refreshed = distributionRepository.refreshPluginDirectory()
+            val refreshed = distributionRepository.refreshPluginDirectory(forceRefresh)
             synchronized(stateLock) { directorySnapshot = refreshed }
             publishPluginManagementState()
         }
@@ -169,7 +169,7 @@ internal class AppHostManagementUiService(
             if (completedUpdateCheck && !forceRefresh) return
             mutableAppUpdate.value = AppUpdateState()
             updateOffers.clear()
-            val snapshot = appUpdateService.checkForUpdate()
+            val snapshot = appUpdateService.checkForUpdate(forceRefresh)
             val candidate = snapshot.availableUpdate?.let { offer ->
                 val id = UUID.randomUUID().toString()
                 updateOffers[id] = offer
