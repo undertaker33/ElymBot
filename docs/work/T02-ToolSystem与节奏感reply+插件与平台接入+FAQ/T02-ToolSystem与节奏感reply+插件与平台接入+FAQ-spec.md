@@ -1,5 +1,7 @@
 # T02 — Spec
 
+> **现行入口（2026-12-01）**：下文保留 T02 立项时冻结的范围与验收基线；后续用户决定、当前发布证据和未验收事项见 [W07 Feedback](feedback/W07-集成与验收-feedback.md) 及[发布与签名规则](../../rules/发布与签名规则.md)。T02 仍未通过用户验收。
+
 [任务书](T02-ToolSystem与节奏感reply+插件与平台接入+FAQ.md) · [Tasks](T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-tasks.md) · [Checklist](T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-checklist.md) · [页面原型](ElymBot_T02.html)
 
 ## 背景与目标

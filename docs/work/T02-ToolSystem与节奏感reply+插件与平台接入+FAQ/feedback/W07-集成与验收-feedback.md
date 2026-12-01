@@ -143,3 +143,8 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - 显式执行 cmd jobscheduler run --satisfied 后系统回应 Running job。之后 12 次采样仍全部为 ready，App 进程不存在；定向 Android 进程事件日志及 WorkManager/SystemJobService 标签没有相关记录，WorkManager 仍为 ENQUEUED、attempts=0。该结果不证明自然任务已执行。
 - RUN_IN_BACKGROUND 与 RUN_ANY_IN_BACKGROUND 的 AppOp 为默认 allow，standby bucket 为 ACTIVE，系统限制标签为 adaptive_bucket。静态复核未发现具体的 worker 构造或 dispatch 源码缺陷；供应商或 Android 调度原因仍未确定。此前已证明的恢复路径仍只有重新打开 App 后恢复执行。
 - A11 保持待验；本探针不改变其状态。
+
+## 2026-12-01 · Alpha 发布与匿名双源核验
+
+- 用户发布 GitHub Alpha tag，指向 T02 commit 9c8c9ac，并同步到 Gitee。匿名双源核验确认 GitHub 与 Gitee 提供相同签名索引和三份制品。
+- 发布检查不代表设备端验收。App 内渠道切换与更新安装、定时任务实际使用及插件页用户问题仍待验证；T02 保持未验收。
