@@ -119,7 +119,7 @@ internal fun FloatingNavigationDock(
                     }
                     fun tickHaptic() {
                         val code = if (Build.VERSION.SDK_INT >= 34) {
-                            HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+                            HapticFeedbackConstants.SEGMENT_TICK
                         } else {
                             HapticFeedbackConstants.CLOCK_TICK
                         }
