@@ -129,3 +129,10 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - 当前最终规则页对照帧测量为 P95 17ms（对照值 73ms）；76 帧中有 2 帧卡顿，P99 桶位为 250ms。长帧仍应如实披露，不据此声称无卡顿。
 - Meizu 上验证了减少动效设置开启时 Sheet 打开、Android Back 返回和点击遮罩关闭；检查后恢复标准动效。
 - 真实 DeepSeek 中文回归、QQ 登录与实际私聊/群聊及候选观察、定时任务自然触发回调仍待人工验证。自然触发结果暂不记录；本节的合成 loopback 结果不替代这些验收。
+
+## 2026-12-01 · Meizu 一次性定时任务冷启动恢复观测
+
+- Meizu 隔离 v3 签名 QA 环境中，从正式 App 打开定时任务页并保存一个自有的一次性任务，计划时间为本地 02:28。App 转到后台后，未使用 force-stop，终止了对应的精确 Debug 进程；包状态仍为 stopped=false，JobScheduler 中保留着该任务的 SystemJobService 超时作业。
+- 到期后持续观察 5 分钟：约束已满足、任务保持 ready、App 进程不存在，但没有 worker 尝试或模型调用。执行显式 cmd jobscheduler run --satisfied 后系统回应 Running job；随后仍是 ready 状态、进程不存在，WorkManager SQLite 为 ENQUEUED、attempts=0。该段证据不构成自然回调成功，未确认未启动的原因。
+- 本地 02:33:40 冷启动 App 后，任务在 15 分钟窗口内恰好恢复一次。Room 结果为 (SCHEDULED, SUCCEEDED, 1 次, 延迟 342.2 秒, receiptPending=0)。
+- 主会话历史共 2 个 COMPLETED 轮次及 2 条 APP_TRANSCRIPT DELIVERED 记录，分别对应普通合成回合和冷启动恢复后的合成定时回合，各一条。两次 Reply 都省略 delayMillis，持久结果均为 0。没有外部投递目标连接，也没有使用真实模型。
