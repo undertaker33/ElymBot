@@ -115,7 +115,7 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 
 - 已启用插件的任务正式入口、系统自然唤醒、ARM64 QQ 与平台投递、正式双源分发及同签名 App 更新仍待按 A01–A17 验收。
 
-## 2026-12-01 · Neon 合并构建与 Meizu 验收
+## 2026-12-01 · 页面实施合并构建与 Meizu 验收
 
 - v3 QA 配置以同一份插件代码验证合成签名 scheduled-tasks v0.3，以及 QQ v0.3/v0.4 目标。
 - 最新合并构建中，Core 76 项、App JVM 25 项、QQ 64 项（含 2 项媒体测试）、定时任务 20 项通过；Android 基础 APK 与 AndroidTest APK 构建通过。
