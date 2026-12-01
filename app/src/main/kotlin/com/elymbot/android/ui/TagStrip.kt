@@ -99,11 +99,11 @@ internal fun TagChip(
                 bounceX.animateTo(
                     1f,
                     keyframes {
-                        durationMillis = NeonMotion.ChipMorphMillis
+                        durationMillis = ElymBotMotion.ChipMorphMillis
                         0.93f at 0 using decel
                         1.05f at 230 using FastOutSlowInEasing
                         0.992f at 374 using LinearOutSlowInEasing
-                        1f at NeonMotion.ChipMorphMillis
+                        1f at ElymBotMotion.ChipMorphMillis
                     },
                 )
             }
@@ -111,11 +111,11 @@ internal fun TagChip(
                 bounceY.animateTo(
                     1f,
                     keyframes {
-                        durationMillis = NeonMotion.ChipMorphMillis
+                        durationMillis = ElymBotMotion.ChipMorphMillis
                         0.93f at 0 using decel
                         0.968f at 230 using FastOutSlowInEasing
                         1.012f at 374 using LinearOutSlowInEasing
-                        1f at NeonMotion.ChipMorphMillis
+                        1f at ElymBotMotion.ChipMorphMillis
                     },
                 )
             }
@@ -126,12 +126,12 @@ internal fun TagChip(
     }
     val selectProgress by animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
-        animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+        animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "TagChip select",
     )
     val pressScale by animateFloatAsState(
         targetValue = if (pressed && !reduced) 0.92f else 1f,
-        animationSpec = if (reduced) snap() else tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "TagChip press",
     )
     val t = selectProgress.coerceIn(0f, 1f)

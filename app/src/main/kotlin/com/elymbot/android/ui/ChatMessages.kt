@@ -96,11 +96,11 @@ internal fun MessageBubble(
                 animScale.animateTo(
                     1f,
                     keyframes {
-                        durationMillis = NeonMotion.BubbleInMillis
+                        durationMillis = ElymBotMotion.BubbleInMillis
                         0.88f at 0 using decel
                         1.02f at 336 using FastOutSlowInEasing
                         0.996f at 470 using LinearOutSlowInEasing
-                        1f at NeonMotion.BubbleInMillis
+                        1f at ElymBotMotion.BubbleInMillis
                     },
                 )
             }
@@ -108,7 +108,7 @@ internal fun MessageBubble(
                 animTx.animateTo(
                     0f,
                     keyframes {
-                        durationMillis = NeonMotion.BubbleInMillis
+                        durationMillis = ElymBotMotion.BubbleInMillis
                         startShiftX at 0 using decel
                         overShiftX at 336 using FastOutSlowInEasing
                         0f at 470
@@ -119,7 +119,7 @@ internal fun MessageBubble(
                 animTy.animateTo(
                     0f,
                     keyframes {
-                        durationMillis = NeonMotion.BubbleInMillis
+                        durationMillis = ElymBotMotion.BubbleInMillis
                         startShiftY at 0 using decel
                         overShiftY at 336 using FastOutSlowInEasing
                         0f at 470

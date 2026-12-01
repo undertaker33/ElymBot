@@ -104,7 +104,7 @@ internal fun RoundAction(
     val pressed by interaction.collectIsPressedAsState()
     val scale = animateFloatAsState(
         targetValue = if (pressed && enabled && !reduced) 0.88f else 1f,
-        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "RoundAction press",
     )
     val shape = if (roundedSquare) RoundedCornerShape(16.dp) else CircleShape
@@ -147,17 +147,17 @@ internal fun Action(
     val pressed by interaction.collectIsPressedAsState()
     val corner by animateDpAsState(
         targetValue = if (pressed && enabled && !reduced) 14.dp else 24.dp,
-        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = NeonMotion.SpringSnappyEasing),
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "Action corner",
     )
     val scaleX by animateFloatAsState(
         targetValue = if (pressed && enabled && !reduced) 0.94f else 1f,
-        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "Action scaleX",
     )
     val scaleY by animateFloatAsState(
         targetValue = if (pressed && enabled && !reduced) 0.96f else 1f,
-        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "Action scaleY",
     )
     val shape = RoundedCornerShape(corner)
@@ -240,7 +240,7 @@ internal fun ListRow(
     val pressed by interaction.collectIsPressedAsState()
     val pressScale = animateFloatAsState(
         targetValue = if (pressed && enabled && !reduced) 0.988f else 1f,
-        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = NeonMotion.SpringSnappyEasing),
+        animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "ListRow press",
     )
     if (helpAction != null) {
@@ -369,11 +369,11 @@ internal fun Sheet(
                     enterScaleX.animateTo(
                         1f,
                         androidx.compose.animation.core.keyframes {
-                            durationMillis = NeonMotion.SheetEnterMillis
+                            durationMillis = ElymBotMotion.SheetEnterMillis
                             0.97f at 0 using decel
                             1.004f at 372 using mid
                             0.999f at 520 using end
-                            1f at NeonMotion.SheetEnterMillis
+                            1f at ElymBotMotion.SheetEnterMillis
                         },
                     )
                 }
@@ -381,11 +381,11 @@ internal fun Sheet(
                     enterScaleY.animateTo(
                         1f,
                         androidx.compose.animation.core.keyframes {
-                            durationMillis = NeonMotion.SheetEnterMillis
+                            durationMillis = ElymBotMotion.SheetEnterMillis
                             0.94f at 0 using decel
                             1.012f at 372 using mid
                             0.997f at 520 using end
-                            1f at NeonMotion.SheetEnterMillis
+                            1f at ElymBotMotion.SheetEnterMillis
                         },
                     )
                 }
@@ -408,7 +408,7 @@ internal fun Sheet(
                 val dragging = sheetState.isAnimationRunning && sheetState.targetValue == SheetValue.Hidden
                 val handleWidth by animateDpAsState(
                     targetValue = if (dragging && !reduced) 52.dp else 38.dp,
-                    animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = NeonMotion.SpringSnappyEasing),
+                    animationSpec = if (reduced) snap() else androidx.compose.animation.core.tween(430, easing = ElymBotMotion.SpringSnappyEasing),
                     label = "Sheet drag handle width",
                 )
                 val handleColor by androidx.compose.animation.animateColorAsState(

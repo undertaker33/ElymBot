@@ -116,7 +116,7 @@ internal fun ChatPage(
         !conversation.generating && !hasActiveDelivery && conversation.issue == null
     val itemCount = conversation.messages.size + unreleasedReceipts.size + receipts.size +
         listOf(showEmpty, pendingTask != null, conversation.issue != null).count { it }
-    val replyFade = if (reduced) snap<Float>() else tween<Float>(NeonMotion.BubbleInMillis, easing = NeonMotion.SmoothDecelEasing)
+    val replyFade = if (reduced) snap<Float>() else tween<Float>(ElymBotMotion.BubbleInMillis, easing = ElymBotMotion.SmoothDecelEasing)
     val revealedSend = pendingSendScroll?.takeIf { it.hasNewEcho(conversation.messages) }
     val seenMessageIds = remember(id) { mutableStateOf<Set<String>?>(null) }
     val popInIds = remember(id) { mutableStateListOf<String>() }
@@ -136,12 +136,12 @@ internal fun ChatPage(
     }
     val menuIconRotation by animateFloatAsState(
         targetValue = if (current && menu && !reduced) 90f else 0f,
-        animationSpec = if (reduced) snap() else tween(NeonMotion.ChevronFlipMillis, easing = NeonMotion.ChevronSpringEasing),
+        animationSpec = if (reduced) snap() else tween(ElymBotMotion.ChevronFlipMillis, easing = ElymBotMotion.ChevronSpringEasing),
         label = "Chat menu rotation",
     )
     val menuButtonScale by animateFloatAsState(
         targetValue = if (current && menu && !reduced) 0.93f else 1f,
-        animationSpec = if (reduced) snap() else tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "Chat menu scale",
     )
 
@@ -416,7 +416,7 @@ internal fun ChatPage(
                         (draft.text.isNotBlank() || image != null)
                     val sendScale by animateFloatAsState(
                         targetValue = if (canSend) 1f else 0.92f,
-                        animationSpec = if (reduced) snap() else NeonMotion.bouncySpring(),
+                        animationSpec = if (reduced) snap() else ElymBotMotion.bouncySpring(),
                         label = "Send scale",
                     )
                     val sendDraft = { if (canSend) submit(draft.text.trim(), image?.let(Uri::parse)) }

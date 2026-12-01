@@ -208,7 +208,7 @@ private fun GalleryCard(persona: PersonaCard, featured: Boolean, active: Boolean
     val pressed by interaction.collectIsPressedAsState()
     val pressProgress = animateFloatAsState(
         targetValue = if (pressed && !reduced) 1f else 0f,
-        animationSpec = if (reduced) snap() else tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "Persona card press",
     )
     Box(

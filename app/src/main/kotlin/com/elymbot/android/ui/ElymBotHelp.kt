@@ -255,7 +255,7 @@ private fun FaqEntry(item: FaqAction, open: Boolean, toggle: () -> Unit, label: 
     val reduced = LocalReducedMotion.current
     val rotation by animateFloatAsState(
         if (open) 90f else 0f,
-        if (reduced) snap() else tween(220, easing = NeonMotion.SmoothDecelEasing),
+        if (reduced) snap() else tween(220, easing = ElymBotMotion.SmoothDecelEasing),
         label = "FAQ chevron",
     )
     val state = stringResource(if (open) R.string.elym_faq_expanded else R.string.elym_faq_collapsed)

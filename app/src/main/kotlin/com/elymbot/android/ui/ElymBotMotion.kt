@@ -82,7 +82,7 @@ import kotlinx.coroutines.launch
 
 internal val LocalReducedMotion = compositionLocalOf { false }
 
-internal object NeonMotion {
+internal object ElymBotMotion {
     const val PageForwardMillis = 620
     const val PageContainerMillis = 680
     const val PageTabMillis = 520
@@ -148,7 +148,7 @@ internal fun GuideStrip(
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed && !reduced) 0.984f else 1f,
-        animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+        animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "Guide strip press",
     )
     val shape = RoundedCornerShape(20.dp)
@@ -285,9 +285,9 @@ internal fun RightAlignedSwitch(
     val reduced = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val morphSpec = if (reduced) snap<Dp>() else tween(380, easing = NeonMotion.SpringSnappyEasing)
-    val slideSpec = if (reduced) snap<Dp>() else tween(NeonMotion.SwitchSlideMillis, easing = NeonMotion.SpringBouncyEasing)
-    val colorSpec = if (reduced) snap<Color>() else tween(320, easing = NeonMotion.EaseEffects)
+    val morphSpec = if (reduced) snap<Dp>() else tween(380, easing = ElymBotMotion.SpringSnappyEasing)
+    val slideSpec = if (reduced) snap<Dp>() else tween(ElymBotMotion.SwitchSlideMillis, easing = ElymBotMotion.SpringBouncyEasing)
+    val colorSpec = if (reduced) snap<Color>() else tween(320, easing = ElymBotMotion.EaseEffects)
 
     val trackColor by animateColorAsState(
         targetValue = if (checked) Accent else ElymColors.surfaceHigh,
@@ -411,7 +411,7 @@ internal fun HelpIconButton(
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed && !reduced) 0.86f else 1f,
-        animationSpec = if (reduced) snap() else tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "Help icon press",
     )
     Box(
@@ -448,7 +448,7 @@ internal fun ConfigHelpDialog(
     val progress = remember { Animatable(if (reduced) 1f else 0f) }
     LaunchedEffect(reduced) {
         if (!reduced) {
-            progress.animateTo(1f, tween(NeonMotion.DialogOpenMillis, easing = NeonMotion.SpringForwardEasing))
+            progress.animateTo(1f, tween(ElymBotMotion.DialogOpenMillis, easing = ElymBotMotion.SpringForwardEasing))
         }
     }
     Dialog(onDismissRequest = onDismiss) {
@@ -522,7 +522,7 @@ internal fun <T> AnimatedSegmentBar(
     val selectedIndex = items.indexOf(selected).coerceAtLeast(0)
     val animatedIndex by animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
-        animationSpec = if (reduced) snap() else tween(NeonMotion.SegmentSlideMillis, easing = NeonMotion.DockSlideEasing),
+        animationSpec = if (reduced) snap() else tween(ElymBotMotion.SegmentSlideMillis, easing = ElymBotMotion.DockSlideEasing),
         label = "Segment thumb",
     )
     BoxWithConstraints(
@@ -551,7 +551,7 @@ internal fun <T> AnimatedSegmentBar(
                 val pressed by interaction.collectIsPressedAsState()
                 val scale by animateFloatAsState(
                     targetValue = if (pressed && !reduced) 0.95f else 1f,
-                    animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+                    animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
                     label = "Segment button press",
                 )
                 Box(
@@ -626,11 +626,11 @@ internal fun FlClashAnchoredMenu(
                     scaleXAnim.animateTo(
                         1f,
                         keyframes {
-                            durationMillis = NeonMotion.PopupOpenMillis
+                            durationMillis = ElymBotMotion.PopupOpenMillis
                             0.22f at 0 using decel
                             1.026f at 336 using mid
                             0.994f at 476 using end
-                            1f at NeonMotion.PopupOpenMillis
+                            1f at ElymBotMotion.PopupOpenMillis
                         },
                     )
                 }
@@ -638,11 +638,11 @@ internal fun FlClashAnchoredMenu(
                     scaleYAnim.animateTo(
                         1f,
                         keyframes {
-                            durationMillis = NeonMotion.PopupOpenMillis
+                            durationMillis = ElymBotMotion.PopupOpenMillis
                             0.14f at 0 using decel
                             1.034f at 336 using mid
                             0.993f at 476 using end
-                            1f at NeonMotion.PopupOpenMillis
+                            1f at ElymBotMotion.PopupOpenMillis
                         },
                     )
                 }
@@ -653,7 +653,7 @@ internal fun FlClashAnchoredMenu(
                     translateYAnim.animateTo(
                         0f,
                         keyframes {
-                            durationMillis = NeonMotion.PopupOpenMillis
+                            durationMillis = ElymBotMotion.PopupOpenMillis
                             startY at 0 using decel
                             overY at 336 using mid
                             0f at 476
@@ -664,10 +664,10 @@ internal fun FlClashAnchoredMenu(
                     cornerAnim.animateTo(
                         22f,
                         keyframes {
-                            durationMillis = NeonMotion.PopupOpenMillis
+                            durationMillis = ElymBotMotion.PopupOpenMillis
                             32f at 0 using decel
                             21f at 336 using mid
-                            22f at NeonMotion.PopupOpenMillis
+                            22f at ElymBotMotion.PopupOpenMillis
                         },
                     )
                 }
@@ -677,7 +677,7 @@ internal fun FlClashAnchoredMenu(
                 mounted = false
             } else {
                 val endY = if (upward) 10f else -10f
-                val exitSpec = tween<Float>(NeonMotion.PopupCloseMillis, easing = NeonMotion.SmoothExitEasing)
+                val exitSpec = tween<Float>(ElymBotMotion.PopupCloseMillis, easing = ElymBotMotion.SmoothExitEasing)
                 val j1 = launch { scaleXAnim.animateTo(0.24f, exitSpec) }
                 val j2 = launch { scaleYAnim.animateTo(0.16f, exitSpec) }
                 val j3 = launch { alphaAnim.animateTo(0f, exitSpec) }
@@ -744,13 +744,13 @@ internal fun FlClashMenuItem(
     val pressed by interaction.collectIsPressedAsState()
     val pressScale = animateFloatAsState(
         targetValue = if (pressed && enabled && !reduced) 0.96f else 1f,
-        animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+        animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "Menu item press",
     )
     LaunchedEffect(reduced) {
         if (!reduced) {
-            delay(NeonMotion.PopupItemDelayBaseMillis + index * NeonMotion.PopupItemStaggerMillis)
-            enter.animateTo(1f, tween(NeonMotion.PopupItemMillis, easing = NeonMotion.PopupItemEasing))
+            delay(ElymBotMotion.PopupItemDelayBaseMillis + index * ElymBotMotion.PopupItemStaggerMillis)
+            enter.animateTo(1f, tween(ElymBotMotion.PopupItemMillis, easing = ElymBotMotion.PopupItemEasing))
         }
     }
     val tint = when {
@@ -811,17 +811,17 @@ internal fun PredictiveBackEdgeDroplet(
     val reduced = LocalReducedMotion.current
     val armedScale by animateFloatAsState(
         targetValue = if (armed && !reduced) 1.16f else 1f,
-        animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+        animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "Edge droplet armed",
     )
     val bg by animateColorAsState(
         targetValue = if (armed) Accent else ElymColors.glassSurface,
-        animationSpec = if (reduced) snap() else tween(260, easing = NeonMotion.EaseEffects),
+        animationSpec = if (reduced) snap() else tween(260, easing = ElymBotMotion.EaseEffects),
         label = "Edge droplet bg",
     )
     val fg by animateColorAsState(
         targetValue = if (armed) AccentInk else Ink,
-        animationSpec = if (reduced) snap() else tween(260, easing = NeonMotion.EaseEffects),
+        animationSpec = if (reduced) snap() else tween(260, easing = ElymBotMotion.EaseEffects),
         label = "Edge droplet fg",
     )
     val sign = if (fromRight) -1f else 1f

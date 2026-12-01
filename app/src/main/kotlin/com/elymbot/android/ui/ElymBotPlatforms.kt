@@ -237,22 +237,22 @@ private fun PlatformSplitLaunchFab(
 
     val chevronRotation by animateFloatAsState(
         targetValue = if (pickerOpen) 180f else 0f,
-        animationSpec = if (reduced) snap() else tween(NeonMotion.ChevronFlipMillis, easing = NeonMotion.ChevronSpringEasing),
+        animationSpec = if (reduced) snap() else tween(ElymBotMotion.ChevronFlipMillis, easing = ElymBotMotion.ChevronSpringEasing),
         label = "Split FAB chevron rotation",
     )
     val mainScaleX by animateFloatAsState(
         targetValue = if (mainPressed && !busy && !reduced) 0.94f else 1f,
-        animationSpec = if (reduced) snap() else tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "Split FAB main scaleX",
     )
     val mainScaleY by animateFloatAsState(
         targetValue = if (mainPressed && !busy && !reduced) 0.96f else 1f,
-        animationSpec = if (reduced) snap() else tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "Split FAB main scaleY",
     )
     val mainOuterCorner by animateDpAsState(
         targetValue = if (mainPressed && !busy && !reduced) 16.dp else 26.dp,
-        animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+        animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "Split FAB main corner",
     )
     val toggleScale by animateFloatAsState(
@@ -262,7 +262,7 @@ private fun PlatformSplitLaunchFab(
             pickerOpen -> 0.96f
             else -> 1f
         },
-        animationSpec = if (reduced) snap() else tween(560, easing = NeonMotion.SpringBouncyEasing),
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "Split FAB toggle scale",
     )
     val trailingInnerCorner by animateDpAsState(
@@ -271,7 +271,7 @@ private fun PlatformSplitLaunchFab(
             togglePressed && !reduced -> 14.dp
             else -> 8.dp
         },
-        animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+        animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "Split FAB trailing corner",
     )
     val primaryLabel = when {

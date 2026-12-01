@@ -242,7 +242,7 @@ internal fun ElymBotApp(
             if (reducedMotion) {
                 backProgress.snapTo(0f)
             } else {
-                backProgress.animateTo(0f, NeonMotion.plushSpring())
+                backProgress.animateTo(0f, ElymBotMotion.plushSpring())
             }
             throw cancelled
         }
@@ -318,40 +318,40 @@ internal fun ElymBotApp(
                         val zIndex: Float
                         when (kind) {
                             NavTransitionKind.Container -> {
-                                val d = NeonMotion.PageContainerMillis
-                                val ease = NeonMotion.SpringSpatialEasing
+                                val d = ElymBotMotion.PageContainerMillis
+                                val ease = ElymBotMotion.SpringSpatialEasing
                                 enter = slideInVertically(tween(d, easing = ease)) { with(density) { 26.dp.roundToPx() } } +
                                     scaleIn(tween(d, easing = ease), initialScale = 0.91f, transformOrigin = TransformOrigin(0.5f, 0.5f)) +
-                                    fadeIn(tween(160, easing = NeonMotion.EaseEffects), initialAlpha = 0.84f)
+                                    fadeIn(tween(160, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.84f)
                                 exit = ExitTransition.KeepUntilTransitionsFinished
                                 zIndex = 2f
                             }
                             NavTransitionKind.Forward -> {
-                                val d = NeonMotion.PageForwardMillis
-                                val ease = NeonMotion.SpringForwardEasing
+                                val d = ElymBotMotion.PageForwardMillis
+                                val ease = ElymBotMotion.SpringForwardEasing
                                 enter = slideInHorizontally(tween(d, easing = ease)) { with(density) { 30.dp.roundToPx() } } +
                                     scaleIn(tween(d, easing = ease), initialScale = 0.972f) +
-                                    fadeIn(tween(180, easing = NeonMotion.EaseEffects), initialAlpha = 0.80f)
+                                    fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.80f)
                                 exit = ExitTransition.KeepUntilTransitionsFinished
                                 zIndex = 2f
                             }
                             NavTransitionKind.Tab -> {
-                                val d = NeonMotion.PageTabMillis
-                                val ease = NeonMotion.SpringTabEasing
+                                val d = ElymBotMotion.PageTabMillis
+                                val ease = ElymBotMotion.SpringTabEasing
                                 enter = slideInVertically(tween(d, easing = ease)) { with(density) { 11.dp.roundToPx() } } +
                                     scaleIn(tween(d, easing = ease), initialScale = 0.985f) +
-                                    fadeIn(tween(180, easing = NeonMotion.EaseEffects), initialAlpha = 0.72f)
+                                    fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.72f)
                                 exit = ExitTransition.KeepUntilTransitionsFinished
                                 zIndex = 2f
                             }
                             NavTransitionKind.Back -> {
-                                enter = scaleIn(tween(NeonMotion.PageBackInMillis, easing = NeonMotion.SpringBackInEasing), initialScale = 0.955f) +
-                                    fadeIn(tween(240, easing = NeonMotion.EaseEffects), initialAlpha = 0.82f)
-                                exit = slideOutHorizontally(tween(NeonMotion.PageBackOutMillis, easing = NeonMotion.SpringBackOutEasing)) {
+                                enter = scaleIn(tween(ElymBotMotion.PageBackInMillis, easing = ElymBotMotion.SpringBackInEasing), initialScale = 0.955f) +
+                                    fadeIn(tween(240, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.82f)
+                                exit = slideOutHorizontally(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing)) {
                                     with(density) { 40.dp.roundToPx() }
                                 } +
-                                    scaleOut(tween(NeonMotion.PageBackOutMillis, easing = NeonMotion.SpringBackOutEasing), targetScale = 0.88f) +
-                                    fadeOut(tween(240, easing = NeonMotion.SpringBackOutEasing))
+                                    scaleOut(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing), targetScale = 0.88f) +
+                                    fadeOut(tween(240, easing = ElymBotMotion.SpringBackOutEasing))
                                 zIndex = 0f
                             }
                         }
@@ -587,16 +587,16 @@ internal fun ElymBotApp(
                 visible = destination.depth == 0 && !imeVisible,
                 modifier = Modifier.align(Alignment.BottomCenter),
                 enter = if (reducedMotion) EnterTransition.None else {
-                    slideInVertically(tween(NeonMotion.DockVisibilityMillis, easing = NeonMotion.SpringSpatialEasing)) {
+                    slideInVertically(tween(ElymBotMotion.DockVisibilityMillis, easing = ElymBotMotion.SpringSpatialEasing)) {
                         it + with(density) { 26.dp.roundToPx() }
-                    } + scaleIn(tween(NeonMotion.DockVisibilityMillis, easing = NeonMotion.SpringSpatialEasing), initialScale = 0.93f) +
-                        fadeIn(tween(340, easing = NeonMotion.EaseEffects))
+                    } + scaleIn(tween(ElymBotMotion.DockVisibilityMillis, easing = ElymBotMotion.SpringSpatialEasing), initialScale = 0.93f) +
+                        fadeIn(tween(340, easing = ElymBotMotion.EaseEffects))
                 },
                 exit = if (reducedMotion) ExitTransition.None else {
-                    slideOutVertically(tween(260, easing = NeonMotion.SmoothExitEasing)) {
+                    slideOutVertically(tween(260, easing = ElymBotMotion.SmoothExitEasing)) {
                         it + with(density) { 26.dp.roundToPx() }
-                    } + scaleOut(tween(260, easing = NeonMotion.SmoothExitEasing), targetScale = 0.93f) +
-                        fadeOut(tween(200, easing = NeonMotion.SmoothExitEasing))
+                    } + scaleOut(tween(260, easing = ElymBotMotion.SmoothExitEasing), targetScale = 0.93f) +
+                        fadeOut(tween(200, easing = ElymBotMotion.SmoothExitEasing))
                 },
                 label = "Root navigation",
             ) {

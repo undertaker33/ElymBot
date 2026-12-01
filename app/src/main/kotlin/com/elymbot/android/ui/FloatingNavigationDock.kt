@@ -84,12 +84,12 @@ internal fun FloatingNavigationDock(
     val restingCenter = (tabIndex + 0.5f) / count
     val center = animateFloatAsState(
         dragPosition ?: restingCenter,
-        if (dragging || reduced) snap() else tween(NeonMotion.DockSlideMillis, easing = NeonMotion.DockSlideEasing),
+        if (dragging || reduced) snap() else tween(ElymBotMotion.DockSlideMillis, easing = ElymBotMotion.DockSlideEasing),
         label = "Navigation lens position",
     )
     val lift = animateFloatAsState(
         if (dragging) 1f else 0f,
-        if (reduced) snap() else tween(320, easing = NeonMotion.EaseEffects),
+        if (reduced) snap() else tween(320, easing = ElymBotMotion.EaseEffects),
         label = "Navigation lens lift",
     )
     val shape = RoundedCornerShape(32.dp)
@@ -217,7 +217,7 @@ internal fun FloatingNavigationDock(
                 val pressed by interaction.collectIsPressedAsState()
                 val pressScale = animateFloatAsState(
                     targetValue = if (pressed && !reduced) 0.93f else 1f,
-                    animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+                    animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
                     label = "Dock item press",
                 )
                 var wasSelected by remember { mutableStateOf(isSelected) }
@@ -233,12 +233,12 @@ internal fun FloatingNavigationDock(
                             jellyX.animateTo(
                                 1f,
                                 keyframes {
-                                    durationMillis = NeonMotion.DockJellyMillis
+                                    durationMillis = ElymBotMotion.DockJellyMillis
                                     1f at 0 using decel
                                     1.14f at 186 using FastOutSlowInEasing
                                     0.96f at 372 using FastOutSlowInEasing
                                     1.018f at 508 using LinearOutSlowInEasing
-                                    1f at NeonMotion.DockJellyMillis
+                                    1f at ElymBotMotion.DockJellyMillis
                                 },
                             )
                         }
@@ -246,12 +246,12 @@ internal fun FloatingNavigationDock(
                             jellyY.animateTo(
                                 1f,
                                 keyframes {
-                                    durationMillis = NeonMotion.DockJellyMillis
+                                    durationMillis = ElymBotMotion.DockJellyMillis
                                     1f at 0 using decel
                                     0.89f at 186 using FastOutSlowInEasing
                                     1.07f at 372 using FastOutSlowInEasing
                                     0.992f at 508 using LinearOutSlowInEasing
-                                    1f at NeonMotion.DockJellyMillis
+                                    1f at ElymBotMotion.DockJellyMillis
                                 },
                             )
                         }
@@ -259,7 +259,7 @@ internal fun FloatingNavigationDock(
                             jellyOffsetY.animateTo(
                                 0f,
                                 keyframes {
-                                    durationMillis = NeonMotion.DockJellyMillis
+                                    durationMillis = ElymBotMotion.DockJellyMillis
                                     0f at 0 using decel
                                     0f at 186 using FastOutSlowInEasing
                                     -5f at 372 using FastOutSlowInEasing

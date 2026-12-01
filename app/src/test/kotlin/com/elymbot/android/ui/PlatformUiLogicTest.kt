@@ -6,7 +6,7 @@ import com.elymbot.core.contract.QqPlatformSettingsRejection
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-class NeonUiLogicTest {
+class PlatformUiLogicTest {
     @Test
     fun qqPolicyIssueLabelMapsAllFiveRejectionsDistinctly() {
         assertEquals(

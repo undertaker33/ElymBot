@@ -191,7 +191,7 @@ private fun SettingsGroup(entries: List<SettingsEntry>) {
             val pressed by interaction.collectIsPressedAsState()
             val scale = animateFloatAsState(
                 targetValue = if (pressed && !reduced) 0.988f else 1f,
-                animationSpec = if (reduced) snap() else tween(430, easing = NeonMotion.SpringSnappyEasing),
+                animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
                 label = "Settings row press",
             )
             Row(
