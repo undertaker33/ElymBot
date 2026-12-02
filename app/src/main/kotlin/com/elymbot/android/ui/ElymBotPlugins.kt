@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
+import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
 
@@ -196,12 +197,11 @@ internal fun PluginsPage(
                                 val installed = state?.installed.orEmpty().firstOrNull { it.pluginId == ref.pluginId }
                                 val sameVersion = installed != null && installed.publisherId == ref.publisherId && installed.version == ref.version
                                 val isUpdateOffer = installed?.availableUpdate == ref
-                                ListRow(
-                                    pluginName(ref.pluginId),
-                                    pluginIcon(ref.pluginId),
-                                    { if (current) onOpenPlugin(ref.pluginId, ref) },
-                                    subtitle = stringResource(R.string.elym_plugin_version, ref.version),
-                                    badge = stringResource(
+                                val liveTransfer = state?.transferProgress?.get(ref)
+                                val rowBadge = if (liveTransfer != null) {
+                                    transferCompactBadge(liveTransfer)
+                                } else {
+                                    stringResource(
                                         when {
                                             sameVersion -> R.string.elym_plugins_installed
                                             isUpdateOffer -> R.string.elym_plugin_update_available
@@ -209,10 +209,17 @@ internal fun PluginsPage(
                                             installed != null -> R.string.elym_plugin_compatible
                                             else -> R.string.elym_plugin_install
                                         },
-                                    ),
-                                    selected = sameVersion,
-                                    badgeDot = isUpdateOffer,
-                                    badgeDotDescription = if (isUpdateOffer) updateBadgeDesc else null,
+                                    )
+                                }
+                                ListRow(
+                                    pluginName(ref.pluginId),
+                                    pluginIcon(ref.pluginId),
+                                    { if (current) onOpenPlugin(ref.pluginId, ref) },
+                                    subtitle = stringResource(R.string.elym_plugin_version, ref.version),
+                                    badge = rowBadge,
+                                    selected = liveTransfer == null && sameVersion,
+                                    badgeDot = liveTransfer == null && isUpdateOffer,
+                                    badgeDotDescription = if (liveTransfer == null && isUpdateOffer) updateBadgeDesc else null,
                                 )
                             }
                         }
@@ -234,15 +241,21 @@ internal fun PluginsPage(
                             plugins.forEachIndexed { index, installed ->
                                 if (index > 0) HorizontalDivider(color = Line)
                                 val hasUpdate = installed.availableUpdate != null
+                                val liveTransfer = installed.availableUpdate?.let { state?.transferProgress?.get(it) }
+                                    ?: state?.transferProgress?.entries?.firstOrNull { it.key.pluginId == installed.pluginId }?.value
                                 ListRow(
                                     pluginName(installed.pluginId),
                                     pluginIcon(installed.pluginId),
                                     { if (current) onOpenPlugin(installed.pluginId, null) },
                                     subtitle = stringResource(R.string.elym_plugin_version, installed.version),
-                                    badge = stringResource(if (hasUpdate) R.string.elym_plugin_update_available else installed.statusLabel),
-                                    selected = !hasUpdate && installed.availability == PluginRuntimeAvailability.Active,
-                                    badgeDot = hasUpdate,
-                                    badgeDotDescription = if (hasUpdate) updateBadgeDesc else null,
+                                    badge = if (liveTransfer != null) {
+                                        transferCompactBadge(liveTransfer)
+                                    } else {
+                                        stringResource(if (hasUpdate) R.string.elym_plugin_update_available else installed.statusLabel)
+                                    },
+                                    selected = liveTransfer == null && !hasUpdate && installed.availability == PluginRuntimeAvailability.Active,
+                                    badgeDot = liveTransfer == null && hasUpdate,
+                                    badgeDotDescription = if (liveTransfer == null && hasUpdate) updateBadgeDesc else null,
                                 )
                             }
                         }
@@ -370,7 +383,11 @@ internal fun PluginDetailPage(
     }
     val profile = remember(pluginId) { pluginStoreProfile(pluginId) }
     val name = pluginName(pluginId)
-    val busy = activeAction != null
+    val activeTransferEntry = state?.transferProgress?.entries?.firstOrNull { (ref, _) ->
+        ref.pluginId == pluginId
+    }
+    val transferProgress = activeTransferEntry?.value
+    val busy = activeAction != null || transferProgress != null
     val trustReady = state?.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready
     val reduced = LocalReducedMotion.current
 
@@ -379,7 +396,7 @@ internal fun PluginDetailPage(
         version: String? = null,
         request: suspend ElymBotUiService.() -> PluginManagementActionResult,
     ) {
-        if (!current || activeAction != null) return
+        if (!current || activeAction != null || transferProgress != null) return
         activeAction = kind
         activeTargetVersion = version
         failure = null
@@ -514,17 +531,22 @@ internal fun PluginDetailPage(
                         }
                     }
 
+                    val progressVisible = activeAction != null || transferProgress != null
                     AnimatedVisibility(
-                        visible = activeAction != null,
+                        visible = progressVisible,
                         enter = if (reduced) EnterTransition.None else fadeIn(tween(160)) + expandVertically(tween(220, easing = ElymBotMotion.SpringSnappyEasing)),
                         exit = if (reduced) ExitTransition.None else fadeOut(tween(140)) + shrinkVertically(tween(180)),
                     ) {
-                        activeAction?.let { kind ->
-                            PluginActionProgressPanel(
-                                kind = kind,
-                                targetVersion = activeTargetVersion,
-                            )
+                        val effectiveKind = activeAction ?: if (installed != null) {
+                            PluginDetailActionKind.Updating
+                        } else {
+                            PluginDetailActionKind.Installing
                         }
+                        PluginActionProgressPanel(
+                            kind = effectiveKind,
+                            targetVersion = activeTargetVersion ?: activeTransferEntry?.key?.version,
+                            transferProgress = transferProgress,
+                        )
                     }
 
                     AnimatedVisibility(
@@ -791,6 +813,7 @@ internal fun PluginDetailPage(
                         }
                     },
                     danger = true,
+                    enabled = !busy,
                 )
                 Action(stringResource(R.string.elym_cancel), dismiss)
             }
@@ -948,15 +971,33 @@ private fun PluginStoreEmblem(pluginId: String) {
 private fun PluginActionProgressPanel(
     kind: PluginDetailActionKind,
     targetVersion: String?,
+    transferProgress: ArtifactTransferProgress? = null,
 ) {
     val reduced = LocalReducedMotion.current
     val shape = RoundedCornerShape(16.dp)
-    val labelRes = when (kind) {
+    val isUpdate = kind == PluginDetailActionKind.Updating
+    val isTransferAction = kind == PluginDetailActionKind.Installing || kind == PluginDetailActionKind.Updating
+    val activeTransfer = transferProgress?.takeIf { isTransferAction }
+    val labelRes = activeTransfer?.phaseLabelRes(isUpdate = isUpdate) ?: when (kind) {
         PluginDetailActionKind.Installing -> R.string.elym_plugin_progress_installing
         PluginDetailActionKind.Updating -> R.string.elym_plugin_progress_updating
         PluginDetailActionKind.Enabling -> R.string.elym_plugin_progress_enabling
         PluginDetailActionKind.Disabling -> R.string.elym_plugin_progress_disabling
         PluginDetailActionKind.Uninstalling -> R.string.elym_plugin_progress_uninstalling
+    }
+    val percent = activeTransfer?.takeIf { it.phase == ArtifactTransferPhase.Downloading }?.percentage
+    val animatedFraction by animateFloatAsState(
+        targetValue = (percent ?: 0) / 100f,
+        animationSpec = if (reduced) snap() else tween(160),
+        label = "Plugin transfer progress",
+    )
+    val byteSummary = activeTransfer?.takeIf { it.phase == ArtifactTransferPhase.Downloading }?.byteSummaryText()
+    val rightTag = when {
+        percent != null -> stringResource(R.string.elym_progress_percent, percent)
+        activeTransfer != null && activeTransfer.phase != ArtifactTransferPhase.Downloading ->
+            stringResource(R.string.elym_progress_percent, 100)
+        targetVersion != null -> stringResource(R.string.elym_plugin_version, targetVersion)
+        else -> null
     }
     Column(
         Modifier
@@ -970,7 +1011,7 @@ private fun PluginActionProgressPanel(
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = stringResource(labelRes),
@@ -979,31 +1020,94 @@ private fun PluginActionProgressPanel(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
-            if (targetVersion != null) {
+            if (rightTag != null) {
                 Text(
-                    text = stringResource(R.string.elym_plugin_version, targetVersion),
+                    text = rightTag,
                     color = Accent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                 )
             }
         }
-        if (reduced) {
-            Box(
+        when {
+            percent != null -> LinearProgressIndicator(
+                progress = { animatedFraction.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                color = Accent,
+                trackColor = Line,
+                strokeCap = StrokeCap.Round,
+            )
+            reduced -> Box(
                 Modifier
                     .fillMaxWidth()
                     .height(7.dp)
                     .clip(CircleShape)
                     .background(Accent.copy(alpha = 0.45f)),
             )
-        } else {
-            LinearProgressIndicator(
+            else -> LinearProgressIndicator(
                 modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
                 color = Accent,
                 trackColor = Line,
                 strokeCap = StrokeCap.Round,
             )
         }
+        val footerText = listOfNotNull(
+            byteSummary,
+            targetVersion?.takeIf { percent != null || activeTransfer != null }?.let {
+                stringResource(R.string.elym_plugin_version, it)
+            },
+        ).joinToString(" · ")
+        if (footerText.isNotEmpty()) {
+            Text(
+                text = footerText,
+                color = Muted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun transferCompactBadge(progress: ArtifactTransferProgress): String = when (progress.phase) {
+    ArtifactTransferPhase.Downloading -> {
+        val percent = progress.percentage
+        if (percent != null) stringResource(R.string.elym_transfer_badge_percent, percent)
+        else stringResource(R.string.elym_transfer_badge_downloading)
+    }
+    ArtifactTransferPhase.Verifying -> stringResource(R.string.elym_transfer_badge_verifying)
+    ArtifactTransferPhase.Installing -> stringResource(R.string.elym_transfer_badge_installing)
+}
+
+internal fun ArtifactTransferProgress.phaseLabelRes(isUpdate: Boolean = false): Int = when (phase) {
+    ArtifactTransferPhase.Downloading ->
+        if (resumed) R.string.elym_transfer_resuming else R.string.elym_transfer_downloading
+    ArtifactTransferPhase.Verifying -> R.string.elym_transfer_verifying
+    ArtifactTransferPhase.Installing ->
+        if (isUpdate) R.string.elym_plugin_progress_updating_install else R.string.elym_transfer_installing
+}
+
+internal fun ArtifactTransferProgress.byteSummaryText(): String? {
+    val downloaded = downloadedBytes.coerceAtLeast(0L)
+    val total = totalBytes?.takeIf { it > 0L }
+    return when {
+        total != null -> "${formatTransferBytes(downloaded)} / ${formatTransferBytes(total)}"
+        downloaded > 0L -> formatTransferBytes(downloaded)
+        else -> null
+    }
+}
+
+internal fun formatTransferBytes(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        safe >= gb -> String.format(Locale.US, "%.2f GB", safe / gb)
+        safe >= mb -> String.format(Locale.US, "%.1f MB", safe / mb)
+        safe >= kb -> String.format(Locale.US, "%.0f KB", safe / kb)
+        else -> "$safe B"
     }
 }
 

@@ -231,4 +231,24 @@
     <string name="elym_qq_dir_search_or_add_user">搜索昵称或输入 QQ 号</string>
     <string name="elym_qq_dir_search_or_add_group">搜索群名或输入群号</string>
     <string name="elym_qq_dir_open_group">进入群</string>
+    <string name="elym_progress_percent">%1$d%%</string>
+    <string name="elym_progress_approx_percent">约 %1$d%%</string>
+    <string name="elym_transfer_downloading">正在下载…</string>
+    <string name="elym_transfer_resuming">正在续传…</string>
+    <string name="elym_transfer_verifying">正在校验安装包…</string>
+    <string name="elym_transfer_installing">正在安装插件…</string>
+    <string name="elym_plugin_progress_updating_install">正在安装更新…</string>
+    <string name="elym_transfer_badge_percent">下载 %1$d%%</string>
+    <string name="elym_transfer_badge_downloading">下载中</string>
+    <string name="elym_transfer_badge_verifying">校验中</string>
+    <string name="elym_transfer_badge_installing">安装中</string>
+    <string name="elym_qq_stage_preparing_assets">正在准备运行包</string>
+    <string name="elym_qq_stage_extracting_rootfs">正在解压运行环境</string>
+    <string name="elym_qq_stage_initializing_runtime">正在初始化运行配置</string>
+    <string name="elym_qq_stage_starting_local_service">正在启动本地服务</string>
+    <string name="elym_qq_stage_starting_guest">正在启动 QQ 服务</string>
+    <string name="elym_qq_stage_connecting">正在连接 QQ 通道</string>
+    <string name="elym_qq_startup_notice_foreground">首次运行耗时可能较长，受设备性能与存储速度影响，请保持应用前台运行，尽量勿切后台。</string>
+    <string name="elym_qq_startup_notice_connecting">正在建立 QQ 连接，请保持网络稳定，稍后将显示登录状态。</string>
+    <string name="elym_about_version_number">版本号</string>
 </resources>

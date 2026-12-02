@@ -466,7 +466,10 @@ class QqPlatformUiTest {
                 }
             }
         }
-        compose.onNodeWithText(label(R.string.elym_qq_reject_invalid_alias)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_reject_invalid_alias))
+            .assertExists()
+            .performScrollTo()
+            .assertIsDisplayed()
     }
 
     @Test

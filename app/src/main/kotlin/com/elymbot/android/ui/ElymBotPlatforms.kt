@@ -8,6 +8,8 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -16,13 +18,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,8 +30,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -48,6 +50,8 @@ import com.elymbot.android.R
 import com.elymbot.core.contract.PlatformLoginChallenge
 import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.PlatformStartupStage
 import com.elymbot.core.contract.QqDirectoryResult
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformSettingsRejection
@@ -77,6 +81,10 @@ internal fun PlatformPage(
             ?.filter { it.availability != PlatformAvailability.NotInstalled }
             .orEmpty()
     }
+    val hasStartupProgress = installedConnections.any { connection ->
+        connection.availability == PlatformAvailability.Active && connection.runtime?.isShowingStartupProgress() == true
+    }
+    KeepScreenOnForStartup(current = current, startupActive = hasStartupProgress)
     var pickerOpen by remember { mutableStateOf(false) }
     var batchBusy by remember { mutableStateOf(false) }
     var batchAction by remember { mutableStateOf<PlatformBatchAction?>(null) }
@@ -120,13 +128,36 @@ internal fun PlatformPage(
                         } else Group {
                             visible.forEachIndexed { index, conn ->
                                 if (index > 0) HorizontalDivider(color = Line)
+                                val runtime = conn.runtime
+                                val startingRuntime = runtime?.takeIf {
+                                    conn.availability == PlatformAvailability.Active && it.isShowingStartupProgress()
+                                }
+                                val percent = startingRuntime?.progressPercent?.coerceIn(0, 100)
                                 ListRow(
                                     title = platformDisplayName(conn.pluginId),
                                     icon = R.drawable.elym_platform,
                                     onClick = { if (conn.pluginId == QqPluginId) onQq() },
-                                    subtitle = conn.runtime?.accountId,
-                                    badge = stringResource(conn.statusLabel),
+                                    subtitle = if (startingRuntime != null) {
+                                        stringResource(startingRuntime.startupLabelRes())
+                                    } else {
+                                        runtime?.accountId
+                                    },
+                                    badge = if (startingRuntime != null && percent != null) {
+                                        stringResource(R.string.elym_progress_approx_percent, percent)
+                                    } else {
+                                        stringResource(conn.statusLabel)
+                                    },
+                                    selected = conn.availability == PlatformAvailability.Active &&
+                                        runtime?.phase == PlatformRuntimePhase.CONNECTED,
                                 )
+                                if (startingRuntime != null) {
+                                    PlatformCompactStartupBar(
+                                        progressPercent = percent,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 57.dp, end = 14.dp, bottom = 12.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -553,6 +584,10 @@ internal fun QqPlatformPage(
     val runtime = connection?.runtime
     val phase = runtime?.phase
     val active = connection != null && connection.availability == PlatformAvailability.Active && connection.enabled
+    KeepScreenOnForStartup(
+        current = current,
+        startupActive = runtime?.isShowingStartupProgress() == true,
+    )
     val account = runtime?.accountId
     val binding = connection?.ownerBinding
     val availablePolicy = policyState?.takeIf { it.available && connection?.enabled == true && sessionId != null }
@@ -591,9 +626,8 @@ internal fun QqPlatformPage(
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(account?.let { stringResource(R.string.elym_qq_account, it) } ?: stringResource(R.string.elym_qq_signed_out), color = Ink)
                     Text(stringResource(connection?.statusLabel ?: R.string.elym_qq_unavailable), color = Muted)
-                    val percent = runtime?.progressPercent
-                    if (percent != null && phase in listOf(PlatformRuntimePhase.PREPARING, PlatformRuntimePhase.STARTING)) {
-                        LinearProgressIndicator(progress = { percent.coerceIn(0, 100) / 100f }, modifier = Modifier.fillMaxWidth())
+                    if (runtime != null && runtime.isShowingStartupProgress()) {
+                        PlatformStartupProgressPanel(runtime = runtime)
                     }
                     runtime?.failure?.let { Text(stringResource(it.reason.label), color = Danger) }
                     if (current && active && phase == PlatformRuntimePhase.WAITING_FOR_LOGIN) {
@@ -750,23 +784,30 @@ internal fun QqPlatformPage(
         }
     }
     confirmation?.takeIf { current && active }?.let { requested ->
-        AlertDialog(
+        ElymDialog(
             onDismissRequest = { confirmation = null },
-            title = { Text(stringResource(requested.label)) },
-            confirmButton = { TextButton(onClick = {
+            title = stringResource(requested.label),
+            confirmLabel = stringResource(requested.label),
+            onConfirm = {
                 confirmation = null
-                act { id -> when (requested) {
-                    QqConfirmation.Logout -> logoutPlatform(id, QqPluginId)
-                    QqConfirmation.Unbind -> unbindQqOwnerPrivate(id)
-                } }
-            }) { Text(stringResource(requested.label)) } },
-            dismissButton = { TextButton(onClick = { confirmation = null }) { Text(stringResource(R.string.elym_cancel)) } },
+                act { id ->
+                    when (requested) {
+                        QqConfirmation.Logout -> logoutPlatform(id, QqPluginId)
+                        QqConfirmation.Unbind -> unbindQqOwnerPrivate(id)
+                    }
+                }
+            },
+            confirmDanger = true,
+            dismissLabel = stringResource(R.string.elym_cancel),
+            onDismissAction = { confirmation = null },
         )
     }
     failure?.takeIf { current }?.let { reason ->
-        AlertDialog(
-            onDismissRequest = { failure = null }, text = { Text(stringResource(reason.label)) },
-            confirmButton = { TextButton(onClick = { failure = null }) { Text(stringResource(R.string.elym_close)) } },
+        ElymDialog(
+            onDismissRequest = { failure = null },
+            message = stringResource(reason.label),
+            confirmLabel = stringResource(R.string.elym_close),
+            onConfirm = { failure = null },
         )
     }
     helpTopic?.takeIf { current }?.let { topic ->
@@ -881,6 +922,153 @@ private fun QqLoginQr(challenge: PlatformLoginChallenge, modifier: Modifier = Mo
             }
         }
     }
+}
+
+@Composable
+private fun PlatformStartupProgressPanel(runtime: PlatformRuntimeState) {
+    val reduced = LocalReducedMotion.current
+    val shape = RoundedCornerShape(16.dp)
+    val percent = runtime.progressPercent?.coerceIn(0, 100)
+    val animatedFraction by animateFloatAsState(
+        targetValue = (percent ?: 0) / 100f,
+        animationSpec = if (reduced) snap() else tween(220),
+        label = "QQ startup progress",
+    )
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Soft.copy(alpha = 0.55f))
+            .border(1.dp, Line, shape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(runtime.startupLabelRes()),
+                color = Ink,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (percent != null) {
+                Text(
+                    text = stringResource(R.string.elym_progress_approx_percent, percent),
+                    color = Accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        when {
+            percent != null -> LinearProgressIndicator(
+                progress = { animatedFraction.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                color = Accent,
+                trackColor = Line,
+                strokeCap = StrokeCap.Round,
+            )
+            reduced -> Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(7.dp)
+                    .clip(CircleShape)
+                    .background(Accent.copy(alpha = 0.45f)),
+            )
+            else -> LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                color = Accent,
+                trackColor = Line,
+                strokeCap = StrokeCap.Round,
+            )
+        }
+        Text(
+            text = stringResource(runtime.startupNoticeRes()),
+            color = Muted,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+        )
+    }
+}
+
+@Composable
+private fun KeepScreenOnForStartup(current: Boolean, startupActive: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, current, startupActive) {
+        val keepScreenOn = current && startupActive
+        val previous = view.keepScreenOn
+        if (keepScreenOn) view.keepScreenOn = true
+        onDispose { if (keepScreenOn) view.keepScreenOn = previous }
+    }
+}
+
+@Composable
+private fun PlatformCompactStartupBar(
+    progressPercent: Int?,
+    modifier: Modifier = Modifier,
+) {
+    val reduced = LocalReducedMotion.current
+    val animatedFraction by animateFloatAsState(
+        targetValue = (progressPercent ?: 0) / 100f,
+        animationSpec = if (reduced) snap() else tween(220),
+        label = "Platform compact startup progress",
+    )
+    when {
+        progressPercent != null -> LinearProgressIndicator(
+            progress = { animatedFraction.coerceIn(0f, 1f) },
+            modifier = modifier.height(4.dp).clip(CircleShape),
+            color = Accent,
+            trackColor = Line,
+            strokeCap = StrokeCap.Round,
+        )
+        reduced -> Box(
+            modifier
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(Accent.copy(alpha = 0.45f)),
+        )
+        else -> LinearProgressIndicator(
+            modifier = modifier.height(4.dp).clip(CircleShape),
+            color = Accent,
+            trackColor = Line,
+            strokeCap = StrokeCap.Round,
+        )
+    }
+}
+
+internal fun PlatformRuntimeState.isShowingStartupProgress(): Boolean =
+    phase == PlatformRuntimePhase.PREPARING ||
+        phase == PlatformRuntimePhase.STARTING ||
+        phase == PlatformRuntimePhase.CONNECTING
+
+internal fun PlatformRuntimeState.startupLabelRes(): Int {
+    return startupStage?.labelRes ?: when (phase) {
+        PlatformRuntimePhase.PREPARING -> R.string.elym_qq_preparing
+        PlatformRuntimePhase.STARTING -> R.string.elym_qq_starting
+        PlatformRuntimePhase.CONNECTING -> R.string.elym_qq_connecting
+        else -> R.string.elym_qq_starting
+    }
+}
+
+internal fun PlatformRuntimeState.startupNoticeRes(): Int {
+    return if (phase == PlatformRuntimePhase.CONNECTING) {
+        R.string.elym_qq_startup_notice_connecting
+    } else {
+        R.string.elym_qq_startup_notice_foreground
+    }
+}
+
+internal val PlatformStartupStage.labelRes: Int get() = when (this) {
+    PlatformStartupStage.PREPARING_ASSETS -> R.string.elym_qq_stage_preparing_assets
+    PlatformStartupStage.EXTRACTING_ROOTFS -> R.string.elym_qq_stage_extracting_rootfs
+    PlatformStartupStage.INITIALIZING_RUNTIME -> R.string.elym_qq_stage_initializing_runtime
+    PlatformStartupStage.STARTING_LOCAL_SERVICE -> R.string.elym_qq_stage_starting_local_service
+    PlatformStartupStage.STARTING_GUEST -> R.string.elym_qq_stage_starting_guest
+    PlatformStartupStage.CONNECTING -> R.string.elym_qq_stage_connecting
 }
 
 private enum class QqConfirmation(val label: Int) {

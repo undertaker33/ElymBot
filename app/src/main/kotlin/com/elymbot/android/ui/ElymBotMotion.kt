@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -70,6 +72,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -507,6 +510,119 @@ internal fun ConfigHelpDialog(
                 Spacer(Modifier.height(16.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     Action(stringResource(R.string.elym_help_got_it), onDismiss, primary = true)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ElymDialog(
+    onDismissRequest: () -> Unit,
+    title: String? = null,
+    message: String? = null,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    confirmDanger: Boolean = false,
+    confirmEnabled: Boolean = true,
+    dismissLabel: String? = null,
+    onDismissAction: (() -> Unit)? = null,
+    dismissEnabled: Boolean = true,
+) {
+    val reduced = LocalReducedMotion.current
+    val progress = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(reduced) {
+        if (!reduced) {
+            progress.animateTo(1f, tween(ElymBotMotion.DialogOpenMillis, easing = ElymBotMotion.SpringForwardEasing))
+        }
+    }
+    Dialog(onDismissRequest = onDismissRequest) {
+        val shape = RoundedCornerShape(26.dp)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 356.dp)
+                .semantics { paneTitle = title?.takeIf { it.isNotBlank() } ?: message?.takeIf { it.isNotBlank() } ?: confirmLabel }
+                .graphicsLayer {
+                    val p = progress.value
+                    alpha = p.coerceIn(0f, 1f)
+                    val s = 0.90f + 0.10f * p
+                    scaleX = s
+                    scaleY = s
+                    translationY = (1f - p) * 18f
+                },
+            shape = shape,
+            color = SurfaceColor,
+            border = BorderStroke(1.dp, Line),
+            shadowElevation = 8.dp,
+        ) {
+            Column(
+                Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (title != null) {
+                    Text(
+                        text = title,
+                        color = Ink,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!message.isNullOrEmpty()) {
+                        Text(
+                            text = message,
+                            color = Muted,
+                            fontSize = 14.sp,
+                            lineHeight = 21.sp,
+                        )
+                    }
+                } else if (!message.isNullOrEmpty()) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(if (confirmDanger) Danger.copy(alpha = 0.12f) else Soft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Glyph(R.drawable.elym_info, Modifier.size(18.dp), if (confirmDanger) Danger else Accent)
+                        }
+                        Text(
+                            text = message,
+                            color = Ink,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 21.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (dismissLabel != null) {
+                        Action(
+                            label = dismissLabel,
+                            onClick = onDismissAction ?: onDismissRequest,
+                            enabled = dismissEnabled,
+                        )
+                    }
+                    Action(
+                        label = confirmLabel,
+                        onClick = onConfirm,
+                        primary = !confirmDanger,
+                        danger = confirmDanger,
+                        enabled = confirmEnabled,
+                    )
                 }
             }
         }
