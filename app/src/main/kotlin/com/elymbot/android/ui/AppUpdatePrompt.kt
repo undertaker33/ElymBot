@@ -3,12 +3,27 @@ package com.elymbot.android.ui
 import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
@@ -16,9 +31,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun AppUpdatePrompt(model: ElymBotViewModel, candidate: AppUpdateCandidate?, onDismiss: () -> Unit) {
+internal fun AppUpdatePrompt(
+    model: ElymBotViewModel,
+    candidate: AppUpdateCandidate?,
+    update: AppUpdateState = AppUpdateState(
+        status = if (candidate != null) AppUpdateUiStatus.UpdateAvailable else AppUpdateUiStatus.UpToDate,
+        availableUpdate = candidate,
+    ),
+    manualOpen: Boolean = false,
+    onCheckAgain: () -> Unit = {},
+    onDismiss: () -> Unit,
+) {
     val service = model.service
     val scope = rememberCoroutineScope()
+    val reduced = LocalReducedMotion.current
     var downloading by remember { mutableStateOf(false) }
     var failure by rememberSaveable { mutableStateOf<AppUpdateInstallFailure?>(null) }
     var ticketId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -34,6 +60,7 @@ internal fun AppUpdatePrompt(model: ElymBotViewModel, candidate: AppUpdateCandid
 
     fun prepare(offer: AppUpdateCandidate) {
         if (downloading || ticketId != null) return
+        failure = null
         if (!service.canRequestAppUpdateInstall()) {
             permissionRequired = true
             return
@@ -77,44 +104,330 @@ internal fun AppUpdatePrompt(model: ElymBotViewModel, candidate: AppUpdateCandid
         }
     }
 
+    val activeCandidate = candidate ?: update.availableUpdate?.takeIf {
+        manualOpen && update.status == AppUpdateUiStatus.UpdateAvailable
+    }
     val installFailure = failure
-    when {
-        installFailure != null -> AlertDialog(
-            onDismissRequest = { failure = null },
-            text = { Text(stringResource(installFailure.label)) },
-            confirmButton = { TextButton(onClick = { failure = null }) { Text(stringResource(R.string.elym_close)) } },
+    val visible = ticketId == null && (
+        installFailure != null ||
+            permissionRequired ||
+            activeCandidate != null ||
+            manualOpen
         )
-        permissionRequired -> AlertDialog(
-            onDismissRequest = { permissionRequired = false },
-            text = { Text(stringResource(R.string.elym_update_permission)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    try {
-                        settings.launch(service.appUpdatePermissionSettingsIntent())
-                    } catch (_: ActivityNotFoundException) {
-                        permissionRequired = false
-                        failure = AppUpdateInstallFailure.InstallerUnavailable
-                    } catch (_: SecurityException) {
-                        permissionRequired = false
-                        failure = AppUpdateInstallFailure.InstallerUnavailable
+    if (!visible) return
+
+    val dismissAll: () -> Unit = {
+        if (!downloading) {
+            failure = null
+            permissionRequired = false
+            onDismiss()
+        }
+    }
+
+    val titleRes = when {
+        permissionRequired -> R.string.elym_update_permission
+        installFailure != null -> R.string.elym_update_failed_title
+        activeCandidate != null -> R.string.elym_update_available
+        else -> R.string.elym_update_check
+    }
+
+    Sheet(stringResource(titleRes), dismissAll, canDismiss = !downloading) {
+        when {
+            installFailure != null -> {
+                Group {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(Danger.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(painterResource(R.drawable.elym_info), null, Modifier.size(19.dp), tint = Danger)
+                        }
+                        Text(
+                            text = stringResource(installFailure.label),
+                            color = Ink,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                }) { Text(stringResource(R.string.elym_update_permissions_settings)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { permissionRequired = false }) { Text(stringResource(R.string.elym_cancel)) }
-            },
-        )
-        candidate != null && ticketId == null -> AlertDialog(
-            onDismissRequest = { if (!downloading) onDismiss() },
-            title = { Text(stringResource(R.string.elym_update_available)) },
-            text = { Text(stringResource(R.string.elym_about_version, candidate.versionName)) },
-            confirmButton = {
-                TextButton(onClick = { prepare(candidate) }, enabled = !downloading) {
-                    Text(stringResource(if (downloading) R.string.elym_update_downloading else R.string.elym_update_download))
                 }
-            },
-            dismissButton = { TextButton(onClick = onDismiss, enabled = !downloading) { Text(stringResource(R.string.elym_guide_later)) } },
-        )
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (activeCandidate != null) {
+                        Action(
+                            label = stringResource(R.string.elym_retry),
+                            onClick = { prepare(activeCandidate) },
+                            primary = true,
+                        )
+                    }
+                    Action(stringResource(R.string.elym_close), dismissAll)
+                }
+            }
+
+            permissionRequired -> {
+                Group {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(Soft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(painterResource(R.drawable.elym_lock), null, Modifier.size(19.dp), tint = Accent)
+                        }
+                        Text(
+                            text = stringResource(R.string.elym_update_permission),
+                            color = Ink,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Action(
+                        label = stringResource(R.string.elym_update_permissions_settings),
+                        onClick = {
+                            try {
+                                settings.launch(service.appUpdatePermissionSettingsIntent())
+                            } catch (_: ActivityNotFoundException) {
+                                permissionRequired = false
+                                failure = AppUpdateInstallFailure.InstallerUnavailable
+                            } catch (_: SecurityException) {
+                                permissionRequired = false
+                                failure = AppUpdateInstallFailure.InstallerUnavailable
+                            }
+                        },
+                        primary = true,
+                    )
+                    Action(stringResource(R.string.elym_cancel), { permissionRequired = false })
+                }
+            }
+
+            activeCandidate != null -> {
+                Group {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Image(
+                            painter = painterResource(R.mipmap.icon),
+                            contentDescription = null,
+                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)),
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = stringResource(R.string.app_name),
+                                color = Ink,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = stringResource(R.string.elym_about_version, activeCandidate.versionName),
+                                color = Accent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            val currentVersion = update.installedVersionName?.takeIf { it.isNotBlank() }
+                            if (currentVersion != null) {
+                                Text(
+                                    text = stringResource(R.string.elym_update_current_version, currentVersion),
+                                    color = Muted,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                        Badge(stringResource(R.string.elym_update_available))
+                    }
+                    if (downloading) {
+                        HorizontalDivider(color = Line)
+                        UpdateProgressPanel(
+                            label = stringResource(R.string.elym_update_downloading_verifying),
+                            versionTag = activeCandidate.versionName,
+                            reduced = reduced,
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Action(
+                        label = stringResource(if (downloading) R.string.elym_update_downloading else R.string.elym_update_download),
+                        onClick = { prepare(activeCandidate) },
+                        primary = true,
+                        enabled = !downloading,
+                    )
+                    Action(
+                        label = stringResource(R.string.elym_guide_later),
+                        onClick = dismissAll,
+                        enabled = !downloading,
+                    )
+                }
+            }
+
+            update.status == AppUpdateUiStatus.Checking -> {
+                Group {
+                    UpdateProgressPanel(
+                        label = stringResource(R.string.elym_update_checking),
+                        versionTag = update.installedVersionName?.takeIf { it.isNotBlank() },
+                        reduced = reduced,
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Action(stringResource(R.string.elym_close), dismissAll)
+                }
+            }
+
+            update.status == AppUpdateUiStatus.UpToDate -> {
+                Group {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(ElymColors.successBackground),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(painterResource(R.drawable.elym_check), null, Modifier.size(20.dp), tint = ElymColors.success)
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(R.string.elym_update_current),
+                                color = Ink,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            val currentVersion = update.installedVersionName?.takeIf { it.isNotBlank() }
+                            if (currentVersion != null) {
+                                Text(
+                                    text = stringResource(R.string.elym_update_current_version, currentVersion),
+                                    color = Muted,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Action(stringResource(R.string.elym_help_got_it), dismissAll, primary = true)
+                    Action(stringResource(R.string.elym_update_check), onCheckAgain)
+                }
+            }
+
+            else -> {
+                Group {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(ElymColors.warningBackground),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(painterResource(R.drawable.elym_info), null, Modifier.size(20.dp), tint = ElymColors.warning)
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(update.status.label),
+                                color = Ink,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            val currentVersion = update.installedVersionName?.takeIf { it.isNotBlank() }
+                            if (currentVersion != null) {
+                                Text(
+                                    text = stringResource(R.string.elym_update_current_version, currentVersion),
+                                    color = Muted,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Action(stringResource(R.string.elym_retry), onCheckAgain, primary = true)
+                    Action(stringResource(R.string.elym_close), dismissAll)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateProgressPanel(
+    label: String,
+    versionTag: String?,
+    reduced: Boolean,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Soft.copy(alpha = 0.45f))
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = label,
+                color = Ink,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (versionTag != null) {
+                Text(
+                    text = versionTag,
+                    color = Accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        if (reduced) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(7.dp)
+                    .clip(CircleShape)
+                    .border(0.5.dp, Line, CircleShape)
+                    .background(Accent.copy(alpha = 0.45f)),
+            )
+        } else {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                color = Accent,
+                trackColor = Line,
+                strokeCap = StrokeCap.Round,
+            )
+        }
     }
 }
 

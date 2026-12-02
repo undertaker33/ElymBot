@@ -344,10 +344,12 @@ internal fun Sheet(
     onDismiss: () -> Unit,
     maxContentHeightFraction: Float = 1f,
     deliberateSwipe: Boolean = false,
+    canDismiss: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val reduced = LocalReducedMotion.current
-    val sheetState = rememberElymSheetState(deliberateSwipe, reduced)
+    val sheetState = rememberElymSheetState(deliberateSwipe, reduced, canDismiss)
+    val dismiss = { if (canDismiss) onDismiss() }
     val headerDrag = if (deliberateSwipe) Modifier.ignoreUpwardDragWhenExpanded(sheetState) else Modifier
     val scrollBoundary = if (deliberateSwipe) Modifier.nestedScroll(SheetContentFlingBoundary) else Modifier
     val enterScaleX = remember { androidx.compose.animation.core.Animatable(if (reduced) 1f else 0.97f) }
@@ -400,7 +402,7 @@ internal fun Sheet(
     }
     SheetMotion(reduced) {
         ModalBottomSheet(
-            onDismissRequest = onDismiss, containerColor = ElymColors.glassSurface,
+            onDismissRequest = dismiss, containerColor = ElymColors.glassSurface,
             contentColor = Ink, scrimColor = ElymColors.scrim,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             sheetState = sheetState,
@@ -419,7 +421,7 @@ internal fun Sheet(
                 Box(headerDrag.padding(top = 12.dp).size(handleWidth, 4.5.dp).background(handleColor, CircleShape))
             },
         ) {
-            BackHandler(enabled = reduced, onBack = onDismiss)
+            BackHandler(enabled = reduced, onBack = dismiss)
             val view = LocalView.current
             val lightBars = SurfaceColor.luminance() > 0.5f
             // Material applies its system-bar flags when it creates the sheet's window.
@@ -445,7 +447,7 @@ internal fun Sheet(
         ) {
                 Row(Modifier.fillMaxWidth().then(headerDrag), verticalAlignment = Alignment.CenterVertically) {
                     Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    RoundAction(R.drawable.elym_close, stringResource(R.string.elym_close), onDismiss)
+                    RoundAction(R.drawable.elym_close, stringResource(R.string.elym_close), dismiss, enabled = canDismiss)
                 }
                 Column(
                     Modifier.weight(1f, fill = false).then(scrollBoundary).verticalScroll(rememberScrollState()),
@@ -527,15 +529,21 @@ private fun Modifier.limitSheetContentHeight(fraction: Float): Modifier {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun rememberElymSheetState(deliberateSwipe: Boolean, reduced: Boolean): SheetState {
+private fun rememberElymSheetState(deliberateSwipe: Boolean, reduced: Boolean, canDismiss: Boolean): SheetState {
     val startsExpanded = remember { reduced }
+    val allowDismiss by rememberUpdatedState(canDismiss)
+    val confirmValueChange: (SheetValue) -> Boolean = remember {
+        { value -> value != SheetValue.Hidden || allowDismiss }
+    }
     if (!deliberateSwipe && !startsExpanded) {
-        return rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        return rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = confirmValueChange,
+        )
     }
     val density = LocalDensity.current
     val positionalThreshold = { with(density) { (if (deliberateSwipe) 112.dp else 56.dp).toPx() } }
     val velocityThreshold = { with(density) { (if (deliberateSwipe) 900.dp else 125.dp).toPx() } }
-    val confirmValueChange: (SheetValue) -> Boolean = { true }
     return rememberSaveable(
         density,
         deliberateSwipe,

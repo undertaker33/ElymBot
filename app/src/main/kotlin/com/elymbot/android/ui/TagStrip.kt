@@ -1,11 +1,9 @@
 package com.elymbot.android.ui
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.snap
@@ -15,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -47,27 +46,35 @@ internal fun TagStrip(
     scroll: ScrollState,
     content: @Composable RowScope.() -> Unit,
 ) {
+    val needsEdgeFade = scroll.canScrollBackward || scroll.canScrollForward
     Row(
         Modifier.fillMaxWidth()
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
-                val fade = 18.dp.toPx().coerceAtMost(size.width / 4f)
-                if (scroll.canScrollBackward && fade > 0f) {
-                    drawRect(
-                        Brush.horizontalGradient(listOf(Color.Transparent, Color.Black), 0f, fade),
-                        blendMode = BlendMode.DstIn,
-                    )
-                }
-                if (scroll.canScrollForward && fade > 0f) {
-                    drawRect(
-                        Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), size.width - fade, size.width),
-                        blendMode = BlendMode.DstIn,
-                    )
-                }
-            }
+            .then(
+                if (needsEdgeFade) {
+                    Modifier
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            val fade = 18.dp.toPx().coerceAtMost(size.width / 4f)
+                            if (scroll.canScrollBackward && fade > 0f) {
+                                drawRect(
+                                    Brush.horizontalGradient(listOf(Color.Transparent, Color.Black), 0f, fade),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                            if (scroll.canScrollForward && fade > 0f) {
+                                drawRect(
+                                    Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), size.width - fade, size.width),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        }
+                } else {
+                    Modifier
+                },
+            )
             .horizontalScroll(scroll)
-            .padding(horizontal = 18.dp, vertical = 2.dp),
+            .padding(horizontal = 18.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
@@ -129,7 +136,7 @@ internal fun TagChip(
         animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
         label = "TagChip select",
     )
-    val pressScale by animateFloatAsState(
+    val pressScale = animateFloatAsState(
         targetValue = if (pressed && !reduced) 0.92f else 1f,
         animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
         label = "TagChip press",
@@ -141,15 +148,11 @@ internal fun TagChip(
     val border = androidx.compose.ui.graphics.lerp(Line, Accent, t)
     val shape = RoundedCornerShape(corner)
     Box(
-        Modifier.heightIn(min = 48.dp)
-            .graphicsLayer {
-                scaleX = pressScale * bounceX.value
-                scaleY = pressScale * bounceY.value
-            }
-            .clip(shape)
+        Modifier
+            .heightIn(min = 48.dp)
             .combinedClickable(
                 interactionSource = interaction,
-                indication = ripple(bounded = true),
+                indication = null,
                 onClick = onClick,
                 onLongClickLabel = onLongClickLabel,
                 onLongClick = onLongClick,
@@ -161,8 +164,17 @@ internal fun TagChip(
         contentAlignment = Alignment.Center,
     ) {
         Row(
-            Modifier.height(34.dp).background(bg, shape)
+            Modifier
+                .height(34.dp)
+                .graphicsLayer {
+                    val s = pressScale.value
+                    scaleX = s * bounceX.value
+                    scaleY = s * bounceY.value
+                }
+                .clip(shape)
+                .background(bg, shape)
                 .border(1.dp, border, shape)
+                .indication(interaction, ripple(bounded = true))
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),

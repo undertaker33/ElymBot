@@ -124,7 +124,7 @@ internal fun AboutPage(
     }
 }
 
-private val AppUpdateUiStatus.label: Int get() = when (this) {
+internal val AppUpdateUiStatus.label: Int get() = when (this) {
     AppUpdateUiStatus.Checking -> R.string.elym_update_checking
     AppUpdateUiStatus.UpToDate -> R.string.elym_update_current
     AppUpdateUiStatus.UpdateAvailable -> R.string.elym_update_available

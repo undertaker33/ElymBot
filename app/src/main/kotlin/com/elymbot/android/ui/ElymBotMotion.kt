@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -38,6 +39,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -50,6 +53,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -466,9 +470,9 @@ internal fun ConfigHelpDialog(
                     translationY = (1f - p) * 20f
                 },
             shape = shape,
-            color = ElymColors.glassSurface,
-            border = BorderStroke(1.dp, ElymColors.glassBorder),
-            shadowElevation = 16.dp,
+            color = SurfaceColor,
+            border = BorderStroke(1.dp, Line),
+            shadowElevation = 8.dp,
         ) {
             Column(Modifier.padding(20.dp)) {
                 Row(
@@ -590,17 +594,19 @@ internal fun FlClashAnchoredMenu(
     alignment: Alignment = Alignment.TopEnd,
     offset: IntOffset = IntOffset.Zero,
     upward: Boolean = false,
-    minWidth: Dp = 216.dp,
-    maxWidth: Dp = 260.dp,
+    minWidth: Dp = 0.dp,
+    maxWidth: Dp = 248.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val reduced = LocalReducedMotion.current
+    val density = LocalDensity.current
+    val shadowInset = 14.dp
+    val shadowInsetPx = remember(density) { with(density) { shadowInset.roundToPx() } }
     var mounted by remember { mutableStateOf(expanded) }
     val scaleXAnim = remember { Animatable(if (reduced) 1f else 0.22f) }
     val scaleYAnim = remember { Animatable(if (reduced) 1f else 0.14f) }
     val alphaAnim = remember { Animatable(if (reduced) 1f else 0f) }
     val translateYAnim = remember { Animatable(if (reduced) 0f else if (upward) 10f else -10f) }
-    val cornerAnim = remember { Animatable(if (reduced) 22f else 32f) }
 
     LaunchedEffect(expanded, reduced) {
         if (expanded) {
@@ -610,7 +616,6 @@ internal fun FlClashAnchoredMenu(
                 scaleYAnim.snapTo(1f)
                 alphaAnim.snapTo(1f)
                 translateYAnim.snapTo(0f)
-                cornerAnim.snapTo(22f)
             } else {
                 val startY = if (upward) 10f else -10f
                 val overY = if (upward) -2f else 2f
@@ -618,7 +623,6 @@ internal fun FlClashAnchoredMenu(
                 scaleYAnim.snapTo(0.14f)
                 alphaAnim.snapTo(0f)
                 translateYAnim.snapTo(startY)
-                cornerAnim.snapTo(32f)
                 val decel = CubicBezierEasing(0.18f, 0.96f, 0.30f, 1f)
                 val mid = FastOutSlowInEasing
                 val end = LinearOutSlowInEasing
@@ -660,17 +664,6 @@ internal fun FlClashAnchoredMenu(
                         },
                     )
                 }
-                launch {
-                    cornerAnim.animateTo(
-                        22f,
-                        keyframes {
-                            durationMillis = ElymBotMotion.PopupOpenMillis
-                            32f at 0 using decel
-                            21f at 336 using mid
-                            22f at ElymBotMotion.PopupOpenMillis
-                        },
-                    )
-                }
             }
         } else if (mounted) {
             if (reduced) {
@@ -682,8 +675,7 @@ internal fun FlClashAnchoredMenu(
                 val j2 = launch { scaleYAnim.animateTo(0.16f, exitSpec) }
                 val j3 = launch { alphaAnim.animateTo(0f, exitSpec) }
                 val j4 = launch { translateYAnim.animateTo(endY, exitSpec) }
-                val j5 = launch { cornerAnim.animateTo(32f, exitSpec) }
-                j1.join(); j2.join(); j3.join(); j4.join(); j5.join()
+                j1.join(); j2.join(); j3.join(); j4.join()
                 mounted = false
             }
         }
@@ -691,39 +683,60 @@ internal fun FlClashAnchoredMenu(
 
     if (!mounted) return
 
+    val adjustedOffset = IntOffset(
+        x = offset.x + when (alignment) {
+            Alignment.TopStart, Alignment.BottomStart, Alignment.CenterStart -> -shadowInsetPx
+            Alignment.TopEnd, Alignment.BottomEnd, Alignment.CenterEnd -> shadowInsetPx
+            else -> 0
+        },
+        y = offset.y + when (alignment) {
+            Alignment.TopStart, Alignment.TopCenter, Alignment.TopEnd -> -shadowInsetPx
+            Alignment.BottomStart, Alignment.BottomCenter, Alignment.BottomEnd -> shadowInsetPx
+            else -> 0
+        },
+    )
+
     Popup(
         alignment = alignment,
-        offset = offset,
+        offset = adjustedOffset,
         onDismissRequest = onDismissRequest,
         properties = PopupProperties(focusable = expanded),
     ) {
+        val popupView = LocalView.current
+        SideEffect {
+            // Prevent OEM ROMs from painting a rectangular shadow for Compose PopupLayout's default 8dp view elevation.
+            if (popupView.elevation != 0f) popupView.elevation = 0f
+        }
         val pivotX = when (alignment) {
             Alignment.TopStart, Alignment.BottomStart, Alignment.CenterStart -> 0.08f
             Alignment.TopCenter, Alignment.BottomCenter, Alignment.Center -> 0.5f
             else -> 0.92f
         }
         val pivotY = if (upward) 1f else 0f
-        val shape = RoundedCornerShape(22.dp)
-        Surface(
-            modifier = Modifier
-                .widthIn(min = minWidth, max = maxWidth)
-                .graphicsLayer {
-                    transformOrigin = TransformOrigin(pivotX, pivotY)
-                    alpha = alphaAnim.value.coerceIn(0f, 1f)
-                    scaleX = scaleXAnim.value
-                    scaleY = scaleYAnim.value
-                    translationY = translateYAnim.value
-                },
-            shape = shape,
-            color = ElymColors.glassSurface,
-            border = BorderStroke(1.dp, ElymColors.glassBorder),
-            shadowElevation = 18.dp,
-        ) {
-            Column(
-                modifier = Modifier.padding(6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-                content = content,
-            )
+        val shape = RoundedCornerShape(20.dp)
+        Box(Modifier.padding(shadowInset)) {
+            Surface(
+                modifier = Modifier
+                    .width(IntrinsicSize.Max)
+                    .widthIn(min = minWidth, max = maxWidth)
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(pivotX, pivotY)
+                        alpha = alphaAnim.value.coerceIn(0f, 1f)
+                        scaleX = scaleXAnim.value
+                        scaleY = scaleYAnim.value
+                        translationY = translateYAnim.value
+                    },
+                shape = shape,
+                color = SurfaceColor,
+                border = BorderStroke(1.dp, Line),
+                shadowElevation = 6.dp,
+            ) {
+                Column(
+                    modifier = Modifier.padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    content = content,
+                )
+            }
         }
     }
 }
@@ -762,7 +775,7 @@ internal fun FlClashMenuItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp)
+            .heightIn(min = 46.dp)
             .graphicsLayer {
                 val p = enter.value
                 alpha = p.coerceIn(0f, 1f)
@@ -779,9 +792,9 @@ internal fun FlClashMenuItem(
                 role = Role.Button,
                 onClick = onClick,
             )
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(start = 12.dp, end = 18.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Icon(
             painter = painterResource(icon),
@@ -795,6 +808,7 @@ internal fun FlClashMenuItem(
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
     }

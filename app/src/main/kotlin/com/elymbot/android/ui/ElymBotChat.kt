@@ -387,9 +387,9 @@ internal fun ChatPage(
                     if (conversation.readOnly) {
                         Surface(
                             shape = CircleShape,
-                            color = ElymColors.glassSurface,
-                            border = BorderStroke(1.dp, ElymColors.glassBorder),
-                            shadowElevation = 6.dp,
+                            color = SurfaceColor,
+                            border = BorderStroke(1.dp, Line),
+                            shadowElevation = 4.dp,
                         ) {
                             Row(
                                 Modifier.padding(horizontal = 16.dp, vertical = 10.dp),

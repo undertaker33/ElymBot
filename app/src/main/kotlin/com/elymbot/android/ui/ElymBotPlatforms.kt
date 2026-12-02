@@ -292,7 +292,7 @@ private fun PlatformSplitLaunchFab(
     val isRunningTone = nextAction == PlatformBatchAction.Stop && !busy
     val primaryBg by animateColorAsState(
         targetValue = when {
-            isIdleEmpty -> ElymColors.glassSurface
+            isIdleEmpty -> SurfaceColor
             isRunningTone -> Soft
             else -> Accent
         },
@@ -308,7 +308,7 @@ private fun PlatformSplitLaunchFab(
         animationSpec = if (reduced) snap() else tween(260),
         label = "Split FAB fg",
     )
-    val fabBorder = if (isIdleEmpty || isRunningTone) BorderStroke(1.dp, ElymColors.glassBorder) else null
+    val fabBorder = if (isIdleEmpty || isRunningTone) BorderStroke(1.dp, Line) else null
     val primaryIcon = if (nextAction == PlatformBatchAction.Stop) R.drawable.elym_stop else R.drawable.elym_play
 
     Box {
@@ -326,7 +326,7 @@ private fun PlatformSplitLaunchFab(
                 ),
                 color = primaryBg,
                 border = fabBorder,
-                shadowElevation = 10.dp,
+                shadowElevation = 6.dp,
             ) {
                 Row(
                     Modifier
@@ -356,7 +356,7 @@ private fun PlatformSplitLaunchFab(
                 ),
                 color = primaryBg,
                 border = fabBorder,
-                shadowElevation = 10.dp,
+                shadowElevation = 6.dp,
             ) {
                 Box(
                     Modifier
@@ -385,8 +385,8 @@ private fun PlatformSplitLaunchFab(
             alignment = Alignment.BottomEnd,
             offset = IntOffset(0, menuOffsetY),
             upward = true,
-            minWidth = 228.dp,
-            maxWidth = 280.dp,
+            minWidth = 196.dp,
+            maxWidth = 260.dp,
         ) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
@@ -491,9 +491,9 @@ private fun PlatformBatchFeedbackBanner(
             .widthIn(max = 310.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
         shape = RoundedCornerShape(18.dp),
-        color = ElymColors.glassSurface,
-        border = BorderStroke(1.dp, ElymColors.glassBorder),
-        shadowElevation = 8.dp,
+        color = SurfaceColor,
+        border = BorderStroke(1.dp, Line),
+        shadowElevation = 4.dp,
     ) {
         Row(
             Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
