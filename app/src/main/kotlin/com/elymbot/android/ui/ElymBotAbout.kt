@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -13,6 +14,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -28,14 +30,21 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import com.elymbot.android.BuildConfig
 import com.elymbot.android.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private const val ProjectUrl = "https://github.com/undertaker33/ElymBot"
+
+private data class InstalledVersionInfo(
+    val versionName: String,
+    val versionCode: Long,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -46,8 +55,8 @@ internal fun AboutPage(
     onShowUpdate: () -> Unit,
 ) {
     val context = LocalContext.current
-    val version by produceState<String?>(null, context) {
-        value = withContext(Dispatchers.IO) { context.installedVersion() }
+    val versionInfo by produceState<InstalledVersionInfo?>(null, context) {
+        value = withContext(Dispatchers.IO) { context.installedVersionInfo() }
     }
     val license = stringResource(R.string.elym_about_mit)
 
@@ -82,13 +91,28 @@ internal fun AboutPage(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                version?.let { AboutChip(stringResource(R.string.elym_about_version, it), Accent, AccentInk) }
+                versionInfo?.let { info ->
+                    AboutChip(stringResource(R.string.elym_about_version, shortDisplayVersion(info.versionName)), Accent, AccentInk)
+                }
                 AboutChip(license, Soft, Ink)
             }
             Spacer(Modifier.height(40.dp))
 
             Column(Modifier.widthIn(max = 560.dp).fillMaxWidth()) {
                 Group {
+                    versionInfo?.let { info ->
+                        val fullVersion = formatFullVersionLabel(
+                            versionName = info.versionName,
+                            versionCode = info.versionCode,
+                            releaseChannel = BuildConfig.RELEASE_CHANNEL,
+                            isDebug = BuildConfig.DEBUG,
+                        )
+                        AboutVersionRow(
+                            title = stringResource(R.string.elym_about_version_number),
+                            value = fullVersion,
+                        )
+                        HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
+                    }
                     ListRow(
                         stringResource(R.string.elym_update_check), R.drawable.elym_clock, onCheckForUpdate,
                         subtitle = stringResource(update.status.label), enabled = update.status != AppUpdateUiStatus.Checking,
@@ -134,6 +158,49 @@ internal val AppUpdateUiStatus.label: Int get() = when (this) {
     AppUpdateUiStatus.IncompatiblePackage, AppUpdateUiStatus.IncompatibleInstallation -> R.string.elym_update_incompatible
 }
 
+internal fun shortDisplayVersion(versionName: String): String =
+    versionName.trim().substringBefore('-').substringBefore('+').trim()
+
+internal fun formatFullVersionLabel(
+    versionName: String,
+    versionCode: Long?,
+    releaseChannel: String,
+    isDebug: Boolean,
+): String {
+    val trimmed = versionName.trim()
+    val lower = trimmed.lowercase()
+    val full = buildString {
+        append(trimmed)
+        if (releaseChannel.equals("alpha", ignoreCase = true) && !lower.contains("-alpha")) {
+            append("-alpha")
+        }
+        if (isDebug && !lower.contains("-debug")) {
+            append("-debug")
+        }
+    }
+    return if (versionCode != null && versionCode > 0L) "$full ($versionCode)" else full
+}
+
+@Composable
+private fun AboutVersionRow(title: String, value: String) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 63.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(34.dp).background(Soft, RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
+            Icon(painterResource(R.drawable.elym_info), null, Modifier.size(18.dp), tint = Accent)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(value, fontSize = 12.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
 @Composable
 private fun AboutChip(label: String, background: Color, foreground: Color) {
     Text(
@@ -143,8 +210,11 @@ private fun AboutChip(label: String, background: Color, foreground: Color) {
 }
 
 @Suppress("DEPRECATION")
-private fun Context.installedVersion(): String? = try {
-    packageManager.getPackageInfo(packageName, 0).versionName
+private fun Context.installedVersionInfo(): InstalledVersionInfo? = try {
+    val info = packageManager.getPackageInfo(packageName, 0)
+    val name = info.versionName?.takeIf { it.isNotBlank() } ?: return null
+    val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
+    InstalledVersionInfo(versionName = name, versionCode = code)
 } catch (_: PackageManager.NameNotFoundException) {
     null
 }

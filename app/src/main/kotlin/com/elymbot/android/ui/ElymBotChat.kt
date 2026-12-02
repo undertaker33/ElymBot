@@ -462,12 +462,11 @@ internal fun ChatPage(
         }
     }
 
-    if (writable && showMissingMainModel) AlertDialog(
+    if (writable && showMissingMainModel) ElymDialog(
         onDismissRequest = { showMissingMainModel = false },
-        text = { Text(stringResource(R.string.elym_main_missing)) },
-        confirmButton = {
-            TextButton(onClick = { showMissingMainModel = false }) { Text(stringResource(R.string.elym_close)) }
-        },
+        message = stringResource(R.string.elym_main_missing),
+        confirmLabel = stringResource(R.string.elym_close),
+        onConfirm = { showMissingMainModel = false },
     )
 
     scheduledTaskDetailId?.takeIf { current }?.let { taskId ->
@@ -495,10 +494,11 @@ internal fun ChatPage(
         }
     }
     taskIssue?.takeIf { current }?.let { rejection ->
-        AlertDialog(
+        ElymDialog(
             onDismissRequest = { taskIssue = null },
-            text = { Text(stringResource(rejection.label)) },
-            confirmButton = { TextButton(onClick = { taskIssue = null }) { Text(stringResource(R.string.elym_close)) } },
+            message = stringResource(rejection.label),
+            confirmLabel = stringResource(R.string.elym_close),
+            onConfirm = { taskIssue = null },
         )
     }
 

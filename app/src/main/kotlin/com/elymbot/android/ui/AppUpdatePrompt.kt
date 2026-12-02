@@ -3,6 +3,9 @@ package com.elymbot.android.ui
 import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.elymbot.android.BuildConfig
 import com.elymbot.android.R
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
@@ -104,6 +108,16 @@ internal fun AppUpdatePrompt(
         }
     }
 
+    val transferProgress = update.transferProgress
+    val transferActive = downloading || transferProgress != null
+    val currentVersionLabel = update.installedVersionName?.takeIf { it.isNotBlank() }?.let {
+        formatFullVersionLabel(
+            versionName = it,
+            versionCode = update.installedVersionCode,
+            releaseChannel = BuildConfig.RELEASE_CHANNEL,
+            isDebug = BuildConfig.DEBUG,
+        )
+    }
     val activeCandidate = candidate ?: update.availableUpdate?.takeIf {
         manualOpen && update.status == AppUpdateUiStatus.UpdateAvailable
     }
@@ -117,7 +131,7 @@ internal fun AppUpdatePrompt(
     if (!visible) return
 
     val dismissAll: () -> Unit = {
-        if (!downloading) {
+        if (!transferActive) {
             failure = null
             permissionRequired = false
             onDismiss()
@@ -131,7 +145,7 @@ internal fun AppUpdatePrompt(
         else -> R.string.elym_update_check
     }
 
-    Sheet(stringResource(titleRes), dismissAll, canDismiss = !downloading) {
+    Sheet(stringResource(titleRes), dismissAll, canDismiss = !transferActive) {
         when {
             installFailure != null -> {
                 Group {
@@ -240,10 +254,9 @@ internal fun AppUpdatePrompt(
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
-                            val currentVersion = update.installedVersionName?.takeIf { it.isNotBlank() }
-                            if (currentVersion != null) {
+                            if (currentVersionLabel != null) {
                                 Text(
-                                    text = stringResource(R.string.elym_update_current_version, currentVersion),
+                                    text = stringResource(R.string.elym_update_current_version, currentVersionLabel),
                                     color = Muted,
                                     fontSize = 12.sp,
                                 )
@@ -251,12 +264,16 @@ internal fun AppUpdatePrompt(
                         }
                         Badge(stringResource(R.string.elym_update_available))
                     }
-                    if (downloading) {
+                    if (transferActive) {
                         HorizontalDivider(color = Line)
                         UpdateProgressPanel(
-                            label = stringResource(R.string.elym_update_downloading_verifying),
+                            label = stringResource(
+                                transferProgress?.phaseLabelRes(isUpdate = true)
+                                    ?: R.string.elym_update_downloading_verifying,
+                            ),
                             versionTag = activeCandidate.versionName,
                             reduced = reduced,
+                            transferProgress = transferProgress,
                         )
                     }
                 }
@@ -264,16 +281,25 @@ internal fun AppUpdatePrompt(
                     Modifier.fillMaxWidth().padding(top = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    val downloadPercent = transferProgress?.takeIf { it.phase == ArtifactTransferPhase.Downloading }?.percentage
+                    val ctaLabel = when {
+                        !transferActive -> stringResource(R.string.elym_update_download)
+                        transferProgress?.phase == ArtifactTransferPhase.Verifying ->
+                            stringResource(R.string.elym_transfer_badge_verifying)
+                        downloadPercent != null ->
+                            stringResource(R.string.elym_transfer_badge_percent, downloadPercent)
+                        else -> stringResource(R.string.elym_update_downloading)
+                    }
                     Action(
-                        label = stringResource(if (downloading) R.string.elym_update_downloading else R.string.elym_update_download),
+                        label = ctaLabel,
                         onClick = { prepare(activeCandidate) },
                         primary = true,
-                        enabled = !downloading,
+                        enabled = !transferActive,
                     )
                     Action(
                         label = stringResource(R.string.elym_guide_later),
                         onClick = dismissAll,
-                        enabled = !downloading,
+                        enabled = !transferActive,
                     )
                 }
             }
@@ -314,10 +340,9 @@ internal fun AppUpdatePrompt(
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                             )
-                            val currentVersion = update.installedVersionName?.takeIf { it.isNotBlank() }
-                            if (currentVersion != null) {
+                            if (currentVersionLabel != null) {
                                 Text(
-                                    text = stringResource(R.string.elym_update_current_version, currentVersion),
+                                    text = stringResource(R.string.elym_update_current_version, currentVersionLabel),
                                     color = Muted,
                                     fontSize = 12.sp,
                                 )
@@ -354,10 +379,9 @@ internal fun AppUpdatePrompt(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                             )
-                            val currentVersion = update.installedVersionName?.takeIf { it.isNotBlank() }
-                            if (currentVersion != null) {
+                            if (currentVersionLabel != null) {
                                 Text(
-                                    text = stringResource(R.string.elym_update_current_version, currentVersion),
+                                    text = stringResource(R.string.elym_update_current_version, currentVersionLabel),
                                     color = Muted,
                                     fontSize = 12.sp,
                                 )
@@ -382,18 +406,32 @@ private fun UpdateProgressPanel(
     label: String,
     versionTag: String?,
     reduced: Boolean,
+    transferProgress: ArtifactTransferProgress? = null,
 ) {
+    val percent = transferProgress?.takeIf { it.phase == ArtifactTransferPhase.Downloading }?.percentage
+    val animatedFraction by animateFloatAsState(
+        targetValue = (percent ?: 0) / 100f,
+        animationSpec = if (reduced) snap() else tween(160),
+        label = "App update transfer progress",
+    )
+    val byteSummary = transferProgress?.takeIf { it.phase == ArtifactTransferPhase.Downloading }?.byteSummaryText()
+    val rightTag = when {
+        percent != null -> stringResource(R.string.elym_progress_percent, percent)
+        transferProgress != null && transferProgress.phase != ArtifactTransferPhase.Downloading ->
+            stringResource(R.string.elym_progress_percent, 100)
+        else -> versionTag
+    }
     Column(
         Modifier
             .fillMaxWidth()
             .background(Soft.copy(alpha = 0.45f))
             .padding(horizontal = 14.dp, vertical = 13.dp),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = label,
@@ -402,17 +440,24 @@ private fun UpdateProgressPanel(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
-            if (versionTag != null) {
+            if (rightTag != null) {
                 Text(
-                    text = versionTag,
+                    text = rightTag,
                     color = Accent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                 )
             }
         }
-        if (reduced) {
-            Box(
+        when {
+            percent != null -> LinearProgressIndicator(
+                progress = { animatedFraction.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                color = Accent,
+                trackColor = Line,
+                strokeCap = StrokeCap.Round,
+            )
+            reduced -> Box(
                 Modifier
                     .fillMaxWidth()
                     .height(7.dp)
@@ -420,12 +465,18 @@ private fun UpdateProgressPanel(
                     .border(0.5.dp, Line, CircleShape)
                     .background(Accent.copy(alpha = 0.45f)),
             )
-        } else {
-            LinearProgressIndicator(
+            else -> LinearProgressIndicator(
                 modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
                 color = Accent,
                 trackColor = Line,
                 strokeCap = StrokeCap.Round,
+            )
+        }
+        if (byteSummary != null) {
+            Text(
+                text = byteSummary,
+                color = Muted,
+                fontSize = 11.sp,
             )
         }
     }

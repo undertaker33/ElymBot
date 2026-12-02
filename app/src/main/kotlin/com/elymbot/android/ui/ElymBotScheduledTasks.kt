@@ -4,11 +4,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -186,22 +184,26 @@ internal fun ScheduledTasksPage(
         }
     }
     deleting?.takeIf { current && available }?.let { task ->
-        AlertDialog(
+        ElymDialog(
             onDismissRequest = { deleting = null },
-            title = { Text(stringResource(R.string.elym_task_delete)) },
-            text = { Text(task.title) },
-            confirmButton = { TextButton(onClick = {
+            title = stringResource(R.string.elym_task_delete),
+            message = task.title,
+            confirmLabel = stringResource(R.string.elym_task_delete),
+            onConfirm = {
                 deleting = null
                 request(ScheduledTaskAction.Delete(task.id, task.revision))
-            }) { Text(stringResource(R.string.elym_task_delete)) } },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.elym_cancel)) } },
+            },
+            confirmDanger = true,
+            dismissLabel = stringResource(R.string.elym_cancel),
+            onDismissAction = { deleting = null },
         )
     }
     issue?.takeIf { current }?.let { rejection ->
-        AlertDialog(
+        ElymDialog(
             onDismissRequest = { issue = null },
-            text = { Text(stringResource(rejection.label)) },
-            confirmButton = { TextButton(onClick = { issue = null }) { Text(stringResource(R.string.elym_close)) } },
+            message = stringResource(rejection.label),
+            confirmLabel = stringResource(R.string.elym_close),
+            onConfirm = { issue = null },
         )
     }
 }

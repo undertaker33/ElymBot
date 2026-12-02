@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.elymbot.android.ui.shortDisplayVersion
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,9 +41,10 @@ class AboutSettingsTest {
         aboutEntry.assertIsDisplayed().performClick()
         compose.onNode(about and heading).assertIsDisplayed()
         compose.onNodeWithText(activity.getString(R.string.app_name)).assertIsDisplayed()
-        val versionLabel = activity.getString(R.string.elym_about_version, checkNotNull(version))
+        val versionLabel = activity.getString(R.string.elym_about_version, shortDisplayVersion(checkNotNull(version)))
         compose.waitUntil(5_000) { compose.onAllNodes(hasText(versionLabel)).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText(versionLabel).assertIsDisplayed()
+        compose.onNodeWithText(activity.getString(R.string.elym_about_version_number)).assertIsDisplayed()
         compose.onNodeWithText(activity.getString(R.string.elym_about_mit)).assertIsDisplayed()
 
         compose.onNodeWithContentDescription(activity.getString(R.string.elym_back)).performClick()

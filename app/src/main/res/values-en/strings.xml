@@ -374,4 +374,24 @@
     <string name="elym_qq_dir_search_or_add_user">Search name or enter QQ number</string>
     <string name="elym_qq_dir_search_or_add_group">Search group or enter group ID</string>
     <string name="elym_qq_dir_open_group">Open group</string>
+    <string name="elym_progress_percent">%1$d%%</string>
+    <string name="elym_progress_approx_percent">~%1$d%%</string>
+    <string name="elym_transfer_downloading">Downloading…</string>
+    <string name="elym_transfer_resuming">Resuming download…</string>
+    <string name="elym_transfer_verifying">Verifying package…</string>
+    <string name="elym_transfer_installing">Installing plugin…</string>
+    <string name="elym_plugin_progress_updating_install">Installing update…</string>
+    <string name="elym_transfer_badge_percent">Downloading %1$d%%</string>
+    <string name="elym_transfer_badge_downloading">Downloading</string>
+    <string name="elym_transfer_badge_verifying">Verifying</string>
+    <string name="elym_transfer_badge_installing">Installing</string>
+    <string name="elym_qq_stage_preparing_assets">Preparing runtime package</string>
+    <string name="elym_qq_stage_extracting_rootfs">Extracting runtime environment</string>
+    <string name="elym_qq_stage_initializing_runtime">Initializing runtime config</string>
+    <string name="elym_qq_stage_starting_local_service">Starting local service</string>
+    <string name="elym_qq_stage_starting_guest">Starting QQ service</string>
+    <string name="elym_qq_stage_connecting">Connecting QQ channel</string>
+    <string name="elym_qq_startup_notice_foreground">First launch may take several minutes depending on device performance and storage speed. Keep the app in the foreground.</string>
+    <string name="elym_qq_startup_notice_connecting">Connecting to QQ. Keep your network stable while sign-in status loads.</string>
+    <string name="elym_about_version_number">Version number</string>
 </resources>

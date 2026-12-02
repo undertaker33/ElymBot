@@ -697,10 +697,11 @@ internal fun ElymBotApp(
             }
         }
         model.issue?.let { issue ->
-            AlertDialog(
+            ElymDialog(
                 onDismissRequest = model::clearIssue,
-                text = { Text(stringResource(issueLabel(issue))) },
-                confirmButton = { TextButton(model::clearIssue) { Text(stringResource(R.string.elym_close)) } },
+                message = stringResource(issueLabel(issue)),
+                confirmLabel = stringResource(R.string.elym_close),
+                onConfirm = model::clearIssue,
             )
         }
         AppUpdatePrompt(

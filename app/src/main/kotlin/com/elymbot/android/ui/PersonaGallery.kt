@@ -129,36 +129,28 @@ internal fun GalleryPage(
     }
     tagToDelete?.takeIf { current }?.let { name ->
         var deleting by remember(name) { mutableStateOf(false) }
-        AlertDialog(
+        ElymDialog(
             onDismissRequest = { if (!deleting) tagToDelete = null },
-            title = {
-                Text(
-                    stringResource(R.string.elym_confirm_delete_tag, name),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            title = stringResource(R.string.elym_confirm_delete_tag, name),
+            message = stringResource(R.string.elym_delete_tag_effect),
+            confirmLabel = stringResource(R.string.elym_delete_tag),
+            onConfirm = {
+                deleting = true
+                model.perform {
+                    try {
+                        model.service.deletePersonaTag(name)
+                        if (customTag == name) customTag = null
+                        tagToDelete = null
+                    } finally {
+                        deleting = false
+                    }
+                }
             },
-            text = { Text(stringResource(R.string.elym_delete_tag_effect)) },
-            confirmButton = {
-                TextButton(
-                    enabled = !deleting,
-                    onClick = {
-                        deleting = true
-                        model.perform {
-                            try {
-                                model.service.deletePersonaTag(name)
-                                if (customTag == name) customTag = null
-                                tagToDelete = null
-                            } finally {
-                                deleting = false
-                            }
-                        }
-                    },
-                ) { Text(stringResource(R.string.elym_delete_tag), color = Danger) }
-            },
-            dismissButton = {
-                TextButton(onClick = { tagToDelete = null }, enabled = !deleting) { Text(stringResource(R.string.elym_cancel)) }
-            },
+            confirmDanger = true,
+            confirmEnabled = !deleting,
+            dismissLabel = stringResource(R.string.elym_cancel),
+            onDismissAction = { tagToDelete = null },
+            dismissEnabled = !deleting,
         )
     }
 }

@@ -3,7 +3,6 @@ package com.elymbot.android.ui
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -64,25 +63,22 @@ internal fun CheckpointsSheet(model: ElymBotViewModel, sessionId: String, runnin
         } else {
             R.string.elym_restore_checkpoint_message
         }
-        AlertDialog(
+        ElymDialog(
             onDismissRequest = { selected = null },
-            title = { Text(stringResource(R.string.elym_restore_checkpoint_title, point.displayNumber)) },
-            text = { Text(stringResource(warning)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        selected = null
-                        runCheckpointAction {
-                            service.restoreCheckpoint(sessionId, point.displayNumber, point.id)
-                            dismiss()
-                        }
-                    },
-                    enabled = enabled,
-                ) { Text(stringResource(R.string.elym_restore_checkpoint), color = if (enabled) Danger else Color.Unspecified) }
+            title = stringResource(R.string.elym_restore_checkpoint_title, point.displayNumber),
+            message = stringResource(warning),
+            confirmLabel = stringResource(R.string.elym_restore_checkpoint),
+            onConfirm = {
+                selected = null
+                runCheckpointAction {
+                    service.restoreCheckpoint(sessionId, point.displayNumber, point.id)
+                    dismiss()
+                }
             },
-            dismissButton = {
-                TextButton(onClick = { selected = null }) { Text(stringResource(R.string.elym_cancel)) }
-            },
+            confirmDanger = true,
+            confirmEnabled = enabled,
+            dismissLabel = stringResource(R.string.elym_cancel),
+            onDismissAction = { selected = null },
         )
     }
 }
