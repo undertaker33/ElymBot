@@ -31,7 +31,10 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
@@ -178,14 +181,24 @@ internal fun AppSetupPage(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (complete) {
-                            Glyph(R.drawable.elym_check, Modifier.size(20.dp).semanticsLabel(stringResource(R.string.elym_guide_complete)), Accent)
+                            Glyph(R.drawable.elym_check, Modifier.size(22.dp).semanticsLabel(stringResource(R.string.elym_guide_complete)), Accent)
                         } else Box(
-                            Modifier.size(20.dp).background(if (index == currentStep) Accent else Soft, CircleShape),
+                            Modifier.size(22.dp).background(if (index == currentStep) Accent else Soft, CircleShape),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                stringResource(R.string.elym_guide_step_number, index + 1),
-                                color = if (index == currentStep) AccentInk else Muted, fontSize = 12.sp,
+                                text = stringResource(R.string.elym_guide_step_number, index + 1),
+                                color = if (index == currentStep) AccentInk else Muted,
+                                style = TextStyle(
+                                    fontSize = 12.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                    lineHeightStyle = LineHeightStyle(
+                                        alignment = LineHeightStyle.Alignment.Center,
+                                        trim = LineHeightStyle.Trim.Both,
+                                    ),
+                                ),
                             )
                         }
                         Text(stringResource(label), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)

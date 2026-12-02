@@ -95,9 +95,9 @@ internal fun ChatComposer(
                 if (image != null) {
                     Surface(
                         shape = RoundedCornerShape(18.dp),
-                        color = ElymColors.glassSurface,
-                        border = BorderStroke(1.dp, ElymColors.glassBorder),
-                        shadowElevation = 4.dp,
+                        color = SurfaceColor,
+                        border = BorderStroke(1.dp, Line),
+                        shadowElevation = 3.dp,
                     ) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
@@ -113,9 +113,9 @@ internal fun ChatComposer(
                 if (match != null && candidates.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(20.dp),
-                        color = ElymColors.glassSurface,
-                        border = BorderStroke(1.dp, ElymColors.glassBorder),
-                        shadowElevation = 8.dp,
+                        color = SurfaceColor,
+                        border = BorderStroke(1.dp, Line),
+                        shadowElevation = 5.dp,
                     ) {
                         Column(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState())) {
                             candidates.forEach { (command, name) ->
@@ -140,9 +140,9 @@ internal fun ChatComposer(
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(28.dp),
-            color = ElymColors.glassSurface,
-            border = BorderStroke(1.dp, ElymColors.glassBorder),
-            shadowElevation = 8.dp,
+            color = SurfaceColor,
+            border = BorderStroke(1.dp, Line),
+            shadowElevation = 4.dp,
         ) {
             Row(
                 Modifier.fillMaxWidth().padding(FloatingComposerInnerPadding),
@@ -159,7 +159,6 @@ internal fun ChatComposer(
                         alignment = Alignment.BottomStart,
                         offset = IntOffset(0, popupOffsetY),
                         upward = true,
-                        minWidth = 188.dp,
                     ) {
                         FlClashMenuItem(
                             label = stringResource(R.string.elym_add_image),

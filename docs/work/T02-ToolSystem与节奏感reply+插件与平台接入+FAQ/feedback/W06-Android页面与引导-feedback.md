@@ -134,3 +134,10 @@
 - 用户反馈跨格触感偏轻。魅族 Android API 36 记录：旧 `SEGMENT_FREQUENT_TICK`（27）映射 `TEXTURE_TICK`；新 `SEGMENT_TICK`（26）多次记录 `played`（厂商映射 `MEDIUM`）。松手确认逻辑与旧 API 回退沿用。
 - 隔离 QA v7 编译与真机记录通过。AndroidTest 包安装受限，未运行仪器测试；正式双源与完整插件验收另行。
 - T02 合并索引的 32 个页面变更文件与 v7 源码核对通过；两个 `when` 分支位置不同但映射一致。合并后基础构建 `:app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 成功，基础 APK 不含 QA 插件分发资产。构建通过不代表仪器测试执行。
+
+## 2026-12-02 · 第二轮页面联编与定向复验
+
+- 页面分支 `4055764` 与 T02 `4763526` 无冲突联编，保留聊天定时任务卡和时间感知。第二轮更新了插件发现及已安装详情、目录刷新反馈、关于页检查更新、QQ 规则与目录选择界面，并调整了标签和聊天输入交互。
+- 修复三项审核问题。插件发现详情按发布者、插件 ID 和版本打开所选发行项，已安装入口按已安装实例打开，导航恢复兼容旧返回栈编码。更新下载期间保持弹窗可见，失败重试会清除上次错误并重新检查安装权限，权限已撤销时显示打开权限设置的入口。 [插件页](../../../../app/src/main/kotlin/com/elymbot/android/ui/ElymBotPlugins.kt) · [导航](../../../../app/src/main/kotlin/com/elymbot/android/ui/ElymBotApp.kt) · [更新弹窗](../../../../app/src/main/kotlin/com/elymbot/android/ui/AppUpdatePrompt.kt)
+- `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 成功。JVM 测试 27 项通过，无失败或跳过。
+- 魅族 Android 16 / API 36 使用 Debug App 与 AndroidTest APK，仪器测试结果为 `OK (7 tests)`。`TaskAndUpdateLifecycleTest` 四项，`AboutSettingsTest` 一项，`QqPlatformUiTest` 的只读会话与停止状态规则保存两项。测试使用合成服务数据，真实 QQ 接入与实际更新包下载仍待验证。 [任务与更新](../../../../app/src/androidTest/kotlin/com/elymbot/android/TaskAndUpdateLifecycleTest.kt) · [关于](../../../../app/src/androidTest/kotlin/com/elymbot/android/AboutSettingsTest.kt) · [QQ 页面](../../../../app/src/androidTest/kotlin/com/elymbot/android/QqPlatformUiTest.kt)

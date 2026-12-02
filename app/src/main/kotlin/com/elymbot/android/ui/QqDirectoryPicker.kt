@@ -46,8 +46,7 @@ internal fun QqDirectoryIdPickerSheet(
     onConfirm: (Set<String>) -> Unit,
 ) {
     var selected by remember(initialSelected) { mutableStateOf(initialSelected) }
-    var query by remember { mutableStateOf("") }
-    var manualInput by remember { mutableStateOf("") }
+    var inputText by remember { mutableStateOf("") }
     var refreshKey by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var result by remember { mutableStateOf<QqDirectoryResult?>(null) }
@@ -66,14 +65,15 @@ internal fun QqDirectoryIdPickerSheet(
     val entries = (result as? QqDirectoryResult.Available)?.entries.orEmpty()
     val entryById = remember(entries) { entries.associateBy { it.id } }
     val manualOnlySelected = remember(selected, entryById) { selected.filter { it !in entryById }.sorted() }
-    val filteredEntries = remember(entries, query) {
-        val needle = query.trim()
+    val filteredEntries = remember(entries, inputText) {
+        val needle = inputText.trim()
         if (needle.isEmpty()) entries
         else entries.filter {
             it.id.contains(needle, ignoreCase = true) ||
                 it.name.orEmpty().contains(needle, ignoreCase = true)
         }
     }
+    val manualCandidateId = inputText.trim().takeIf { it.length in 1..32 && it.all(Char::isDigit) }
 
     Sheet(
         title = title,
@@ -87,40 +87,25 @@ internal fun QqDirectoryIdPickerSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Input(
-                value = query,
-                onChange = { query = it },
-                hint = stringResource(R.string.elym_qq_dir_search),
-                modifier = Modifier.weight(1f),
-            )
-            RoundAction(
-                icon = R.drawable.elym_refresh,
-                label = stringResource(R.string.elym_qq_dir_refresh),
-                onClick = { refreshKey += 1 },
-                enabled = !loading,
-            )
-        }
-
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Input(
-                value = manualInput,
-                onChange = { manualInput = it.filterNot(Char::isWhitespace).take(32) },
+                value = inputText,
+                onChange = { inputText = it },
                 hint = stringResource(manualPlaceholder),
                 modifier = Modifier.weight(1f),
             )
             Action(
                 label = stringResource(R.string.elym_qq_dir_add),
                 onClick = {
-                    val trimmed = manualInput.trim()
-                    if (trimmed.isNotEmpty()) {
-                        selected = selected + trimmed
-                        manualInput = ""
-                    }
+                    val id = manualCandidateId ?: return@Action
+                    selected = selected + id
+                    inputText = ""
                 },
-                enabled = manualInput.isNotBlank(),
+                enabled = manualCandidateId != null,
+            )
+            RoundAction(
+                icon = R.drawable.elym_refresh,
+                label = stringResource(R.string.elym_qq_dir_refresh),
+                onClick = { refreshKey += 1 },
+                enabled = !loading,
             )
         }
 
@@ -193,9 +178,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
 ) {
     var selected by remember(initialSelected) { mutableStateOf(initialSelected) }
     var activeGroup by remember { mutableStateOf<QqDirectoryEntry?>(null) }
-    var query by remember { mutableStateOf("") }
-    var manualGroup by remember { mutableStateOf("") }
-    var manualUser by remember { mutableStateOf("") }
+    var inputText by remember { mutableStateOf("") }
     var refreshKey by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var result by remember { mutableStateOf<QqDirectoryResult?>(null) }
@@ -213,14 +196,26 @@ internal fun QqDirectoryGroupMemberPickerSheet(
     }
 
     val entries = (result as? QqDirectoryResult.Available)?.entries.orEmpty()
-    val filteredEntries = remember(entries, query) {
-        val needle = query.trim()
+    val filteredEntries = remember(entries, inputText) {
+        val needle = inputText.trim()
         if (needle.isEmpty()) entries
         else entries.filter {
             it.id.contains(needle, ignoreCase = true) ||
                 it.name.orEmpty().contains(needle, ignoreCase = true)
         }
     }
+    val trimmedInput = inputText.trim()
+    val directPair = remember(trimmedInput) {
+        val parts = trimmedInput.replace('，', ',').split(',')
+        if (parts.size == 2) {
+            val g = parts[0].trim()
+            val u = parts[1].trim()
+            if (g.length in 1..32 && u.length in 1..32 && g.all(Char::isDigit) && u.all(Char::isDigit)) {
+                QqGroupMember(userId = u, groupId = g)
+            } else null
+        } else null
+    }
+    val manualNumericId = trimmedInput.takeIf { it.length in 1..32 && it.all(Char::isDigit) }
 
     Sheet(
         title = title,
@@ -237,7 +232,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
             ) {
                 Action(stringResource(R.string.elym_qq_dir_back_groups), {
                     activeGroup = null
-                    query = ""
+                    inputText = ""
                 })
                 Text(
                     groupTitle,
@@ -257,48 +252,51 @@ internal fun QqDirectoryGroupMemberPickerSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Input(
-                value = query,
-                onChange = { query = it },
-                hint = stringResource(R.string.elym_qq_dir_search),
+                value = inputText,
+                onChange = { inputText = it },
+                hint = stringResource(
+                    if (activeGroup == null) R.string.elym_qq_dir_search_or_add_group
+                    else R.string.elym_qq_dir_search_or_add_user,
+                ),
                 modifier = Modifier.weight(1f),
             )
+            if (activeGroup == null) {
+                Action(
+                    label = stringResource(
+                        if (directPair != null) R.string.elym_qq_dir_add else R.string.elym_qq_dir_open_group,
+                    ),
+                    onClick = {
+                        when {
+                            directPair != null -> {
+                                selected = selected + directPair
+                                inputText = ""
+                            }
+                            manualNumericId != null -> {
+                                activeGroup = entries.firstOrNull { it.id == manualNumericId }
+                                    ?: QqDirectoryEntry(id = manualNumericId, name = null)
+                                inputText = ""
+                            }
+                        }
+                    },
+                    enabled = directPair != null || manualNumericId != null,
+                )
+            } else {
+                val currentGroupId = activeGroup!!.id
+                Action(
+                    label = stringResource(R.string.elym_qq_dir_add),
+                    onClick = {
+                        val userId = manualNumericId ?: return@Action
+                        selected = selected + QqGroupMember(userId = userId, groupId = currentGroupId)
+                        inputText = ""
+                    },
+                    enabled = manualNumericId != null,
+                )
+            }
             RoundAction(
                 icon = R.drawable.elym_refresh,
                 label = stringResource(R.string.elym_qq_dir_refresh),
                 onClick = { refreshKey += 1 },
                 enabled = !loading,
-            )
-        }
-
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Input(
-                value = manualGroup,
-                onChange = { manualGroup = it.filterNot(Char::isWhitespace).take(32) },
-                hint = stringResource(R.string.elym_qq_dir_manual_group),
-                modifier = Modifier.weight(1f),
-            )
-            Input(
-                value = manualUser,
-                onChange = { manualUser = it.filterNot(Char::isWhitespace).take(32) },
-                hint = stringResource(R.string.elym_qq_dir_manual_user),
-                modifier = Modifier.weight(1f),
-            )
-            Action(
-                label = stringResource(R.string.elym_qq_dir_add),
-                onClick = {
-                    val g = manualGroup.trim()
-                    val u = manualUser.trim()
-                    if (g.isNotEmpty() && u.isNotEmpty()) {
-                        selected = selected + QqGroupMember(userId = u, groupId = g)
-                        manualGroup = ""
-                        manualUser = ""
-                    }
-                },
-                enabled = manualGroup.isNotBlank() && manualUser.isNotBlank(),
             )
         }
 
@@ -334,7 +332,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
                         icon = R.drawable.elym_platform,
                         onClick = {
                             activeGroup = group
-                            query = ""
+                            inputText = ""
                         },
                         subtitle = subtitle,
                         badge = countInGroup.takeIf { it > 0 }?.let { stringResource(R.string.elym_qq_dir_selected_count, it) },

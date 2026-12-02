@@ -53,4 +53,57 @@ class PlatformUiLogicTest {
         assertEquals(R.string.elym_external_conversation, externalChannelLabelRes("other", ExternalConversationKind.GROUP))
         assertEquals(R.string.elym_external_conversation, externalChannelLabelRes(null, null))
     }
+
+    @Test
+    fun pluginRefreshFeedbackCoversReadyCachedAndFailures() {
+        val qqRef = PluginReleaseReference(pluginId = "qq", publisherId = "elymbot", version = "0.2.0")
+        val qqUpdate = PluginReleaseReference(pluginId = "qq", publisherId = "elymbot", version = "0.3.0")
+        val readyWithUpdate = PluginManagementState(
+            trustConfigurationStatus = PluginTrustConfigurationStatus.Ready,
+            trustConfigurationFailure = null,
+            restorationComplete = true,
+            directoryStatus = PluginDistributionStatus.Ready,
+            directoryFailure = null,
+            usingLastGoodDirectory = false,
+            releases = listOf(PluginReleaseOption(qqUpdate, compatible = true)),
+            installed = listOf(
+                InstalledPluginSummary(
+                    pluginId = "qq",
+                    publisherId = "elymbot",
+                    version = "0.2.0",
+                    enabled = true,
+                    availability = PluginRuntimeAvailability.Active,
+                    cleanupPending = false,
+                    availableUpdate = qqUpdate,
+                ),
+            ),
+        )
+        assertEquals(
+            PluginRefreshFeedback.Success(releaseCount = 1, updateCount = 1),
+            resolvePluginRefreshFeedback(readyWithUpdate),
+        )
+        assertEquals(
+            PluginRefreshFeedback.Cached(releaseCount = 1),
+            resolvePluginRefreshFeedback(readyWithUpdate.copy(usingLastGoodDirectory = true)),
+        )
+        assertEquals(
+            PluginRefreshFeedback.Failed(R.string.elym_plugins_network_error),
+            resolvePluginRefreshFeedback(
+                readyWithUpdate.copy(
+                    directoryStatus = PluginDistributionStatus.NetworkError,
+                    releases = listOf(PluginReleaseOption(qqRef, compatible = true)),
+                ),
+            ),
+        )
+        assertEquals(
+            PluginRefreshFeedback.Failed(R.string.elym_plugins_unconfigured),
+            resolvePluginRefreshFeedback(
+                readyWithUpdate.copy(trustConfigurationStatus = PluginTrustConfigurationStatus.NotConfigured),
+            ),
+        )
+        assertEquals(
+            PluginRefreshFeedback.Loading,
+            resolvePluginRefreshFeedback(readyWithUpdate.copy(directoryStatus = PluginDistributionStatus.Loading)),
+        )
+    }
 }

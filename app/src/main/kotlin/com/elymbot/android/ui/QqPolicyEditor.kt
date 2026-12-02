@@ -417,7 +417,7 @@ private fun QqPolicyFormContent(
         DirectoryTarget.AllowedSenders -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_allowed_senders),
             initialSelected = draft.allowedUserIds,
-            manualPlaceholder = R.string.elym_qq_dir_manual_user,
+            manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
             loadCandidates = loadFriends,
             onDismiss = { activePicker = null },
             onConfirm = { draft = draft.copy(allowedUserIds = it); activePicker = null },
@@ -425,7 +425,7 @@ private fun QqPolicyFormContent(
         DirectoryTarget.AllowedPrivate -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_allowed_private),
             initialSelected = draft.allowedPrivateUserIds,
-            manualPlaceholder = R.string.elym_qq_dir_manual_user,
+            manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
             loadCandidates = loadFriends,
             onDismiss = { activePicker = null },
             onConfirm = { draft = draft.copy(allowedPrivateUserIds = it); activePicker = null },
@@ -433,7 +433,7 @@ private fun QqPolicyFormContent(
         DirectoryTarget.AllowedGroups -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_allowed_groups),
             initialSelected = draft.allowedGroupIds,
-            manualPlaceholder = R.string.elym_qq_dir_manual_group,
+            manualPlaceholder = R.string.elym_qq_dir_search_or_add_group,
             loadCandidates = loadGroups,
             onDismiss = { activePicker = null },
             onConfirm = { draft = draft.copy(allowedGroupIds = it); activePicker = null },
@@ -449,7 +449,7 @@ private fun QqPolicyFormContent(
         DirectoryTarget.Admins -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_admins),
             initialSelected = draft.adminUserIds,
-            manualPlaceholder = R.string.elym_qq_dir_manual_user,
+            manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
             loadCandidates = loadFriends,
             onDismiss = { activePicker = null },
             onConfirm = { draft = draft.copy(adminUserIds = it); activePicker = null },
@@ -457,7 +457,7 @@ private fun QqPolicyFormContent(
         DirectoryTarget.PublicHistoryGroups -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_public_history_groups),
             initialSelected = draft.publicGroupHistoryGroupIds,
-            manualPlaceholder = R.string.elym_qq_dir_manual_group,
+            manualPlaceholder = R.string.elym_qq_dir_search_or_add_group,
             loadCandidates = loadGroups,
             onDismiss = { activePicker = null },
             onConfirm = { draft = draft.copy(publicGroupHistoryGroupIds = it); activePicker = null },

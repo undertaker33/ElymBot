@@ -337,7 +337,7 @@ class QqPlatformUiTest {
             }
 
             compose.onNodeWithText(label(R.string.elym_qq_allowed_senders)).performScrollTo().performClick()
-            compose.onNodeWithContentDescription(label(R.string.elym_qq_dir_manual_user)).performTextInput("1000")
+            compose.onNodeWithContentDescription(label(R.string.elym_qq_dir_search_or_add_user)).performTextInput("1000")
             compose.onNodeWithText(label(R.string.elym_qq_dir_add)).performClick()
             compose.onNodeWithText(label(R.string.elym_done)).performScrollTo().performClick()
             compose.onNodeWithText(label(R.string.elym_save)).performScrollTo().performClick()

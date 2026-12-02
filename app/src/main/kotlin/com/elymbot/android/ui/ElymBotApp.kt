@@ -78,6 +78,7 @@ private enum class Page(val title: Int, val icon: Int) {
     Qq(R.string.elym_plugin_qq, R.drawable.elym_platform),
     QqRules(R.string.elym_qq_rules, R.drawable.elym_sliders),
     Plugins(R.string.elym_plugins, R.drawable.elym_plugin),
+    PluginDetail(R.string.elym_plugins, R.drawable.elym_plugin),
     Settings(R.string.elym_settings, R.drawable.elym_settings),
     About(R.string.elym_about, R.drawable.elym_settings),
     Faq(R.string.elym_faq, R.drawable.elym_info),
@@ -100,6 +101,8 @@ private data class Destination(
     val ownerId: String? = null,
     val sessionId: String? = null,
     val title: String = "",
+    val pluginId: String? = null,
+    val pluginRelease: PluginReleaseReference? = null,
     val transition: NavTransitionKind = NavTransitionKind.Tab,
     val backPages: List<Page> = emptyList(),
     val rulesEntry: Int = 0,
@@ -111,6 +114,7 @@ private data class Destination(
                 Page.Chat -> if (sessionId == null) 1 else sessionsDepth + 1
                 Page.Sessions -> sessionsDepth
                 Page.About, Page.Faq -> 1
+                Page.PluginDetail -> 1 + backPages.size
                 Page.Qq -> 1 + backPages.size
                 Page.QqRules -> 2 + backPages.size
                 Page.AppSetup -> 1 + backPages.size
@@ -120,11 +124,14 @@ private data class Destination(
         }
     val displayedChatId: String? get() = if (page == Page.Chat) sessionId ?: mainId else null
     val key: String get() = "${page.name}:$mainId:$ownerId:$sessionId" +
+        (if (pluginId != null) ":$pluginId" else "") +
+        (pluginRelease?.let { ":${it.publisherId}:${it.version}" } ?: "") +
         (if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")) +
         (if (page == Page.QqRules) ":$rulesEntry" else "")
 
     fun back(): Destination = when (page) {
         Page.QqRules -> copy(page = Page.Qq)
+        Page.PluginDetail -> Destination(Page.Plugins, backPages = backPages)
         else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
             Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
             Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
@@ -137,19 +144,45 @@ private data class Destination(
 
     companion object {
         val Saver = listSaver<Destination, String>(
-            save = { listOf(it.page.name, it.mainId.orEmpty(), it.ownerId.orEmpty(), it.sessionId.orEmpty(), it.title) + it.backPages.map(Page::name) },
+            save = { destination ->
+                val pluginId = if (destination.page == Page.PluginDetail) listOf(destination.pluginId.orEmpty()) else emptyList()
+                // An empty entry separates release metadata from the saved back stack.
+                val release = destination.pluginRelease?.let { listOf("", it.publisherId, it.version) }.orEmpty()
+                listOf(
+                    destination.page.name,
+                    destination.mainId.orEmpty(),
+                    destination.ownerId.orEmpty(),
+                    destination.sessionId.orEmpty(),
+                    destination.title,
+                ) + pluginId + destination.backPages.map(Page::name) + release
+            },
             restore = { saved ->
-                val (page, main, owner, session, title) = saved
+                val page = saved[0]
+                val main = saved[1]
+                val owner = saved[2]
+                val session = saved[3]
+                val title = saved[4]
                 val restoredPage = Page.valueOf(page)
+                val isPluginDetail = restoredPage == Page.PluginDetail
+                val pluginId = saved.getOrNull(5)?.takeIf { isPluginDetail && it.isNotEmpty() }
+                val savedTail = saved.drop(if (isPluginDetail) 6 else 5)
+                val backPages = savedTail.takeWhile { it.isNotEmpty() }
+                val publisherId = savedTail.getOrNull(backPages.size + 1)
+                val version = savedTail.getOrNull(backPages.size + 2)
+                val pluginRelease = if (pluginId != null && publisherId != null && version != null) {
+                    PluginReleaseReference(pluginId, publisherId, version)
+                } else null
                 // Earlier versions opened configuration over the current chat.
                 val target = if (restoredPage == Page.Models && (main.isNotEmpty() || session.isNotEmpty())) Page.Chat else restoredPage
                 Destination(
-                    target,
-                    main.ifEmpty { null },
-                    owner.ifEmpty { null },
-                    session.ifEmpty { null },
-                    title,
-                    backPages = saved.drop(5).map(Page::valueOf),
+                    page = target,
+                    mainId = main.ifEmpty { null },
+                    ownerId = owner.ifEmpty { null },
+                    sessionId = session.ifEmpty { null },
+                    title = title,
+                    pluginId = pluginId,
+                    pluginRelease = pluginRelease,
+                    backPages = backPages.map(Page::valueOf),
                 )
             },
         )
@@ -195,6 +228,7 @@ internal fun ElymBotApp(
     }
     var dismissedUpdateId by rememberSaveable { mutableStateOf<String?>(null) }
     var requestedUpdateId by rememberSaveable { mutableStateOf<String?>(null) }
+    var updateSheetOpen by rememberSaveable { mutableStateOf(false) }
     val availableUpdate = appUpdate.availableUpdate?.takeIf { appUpdate.status == AppUpdateUiStatus.UpdateAvailable }
     val visibleUpdate = availableUpdate?.takeIf { it.id != dismissedUpdateId || it.id == requestedUpdateId }
     val config by service.models.collectAsStateWithLifecycle(ModelConfiguration())
@@ -423,8 +457,18 @@ internal fun ElymBotApp(
                             }
                             Page.About -> AboutPage(
                                 backFromScreen, appUpdate,
-                                onCheckForUpdate = { if (current) model.perform { service.checkForAppUpdate(forceRefresh = true) } },
-                                onShowUpdate = { if (current) requestedUpdateId = availableUpdate?.id },
+                                onCheckForUpdate = {
+                                    if (current) {
+                                        updateSheetOpen = true
+                                        model.perform { service.checkForAppUpdate(forceRefresh = true) }
+                                    }
+                                },
+                                onShowUpdate = {
+                                    if (current) {
+                                        requestedUpdateId = availableUpdate?.id
+                                        updateSheetOpen = true
+                                    }
+                                },
                             )
                             Page.Faq -> stateHolder.SaveableStateProvider(screen.key) {
                                 FaqPage(
@@ -488,11 +532,33 @@ internal fun ElymBotApp(
                                         }
                                     },
                                     onBack = backFromScreen.takeIf { fromFaq },
-                                    onOpenQq = mainId?.takeIf { qqConnection != null }?.let { id ->
-                                        { if (current) navigate(Destination(Page.Qq, mainId = id, backPages = listOf(Page.Plugins))) }
+                                    onOpenPlugin = { id, release ->
+                                        if (current) {
+                                            navigate(
+                                                Destination(
+                                                    Page.PluginDetail,
+                                                    pluginId = id,
+                                                    pluginRelease = release,
+                                                    backPages = screen.backPages,
+                                                ),
+                                            )
+                                        }
                                     },
-                                    onOpenTasks = mainId?.takeIf { tasksAvailable }?.let { id ->
-                                        { if (current) navigate(Destination(Page.ScheduledTasks, mainId = id, backPages = listOf(Page.Plugins))) }
+                                )
+                            }
+                            Page.PluginDetail -> screen.pluginId?.let { id ->
+                                PluginDetailPage(
+                                    model = model,
+                                    pluginId = id,
+                                    releaseReference = screen.pluginRelease,
+                                    state = pluginManagement,
+                                    current = current,
+                                    onBack = backFromScreen,
+                                    onOpenQq = mainId?.takeIf { qqConnection != null }?.let { sessionId ->
+                                        { if (current) navigate(Destination(Page.Qq, mainId = sessionId, backPages = listOf(Page.Plugins))) }
+                                    },
+                                    onOpenTasks = mainId?.takeIf { tasksAvailable }?.let { sessionId ->
+                                        { if (current) navigate(Destination(Page.ScheduledTasks, mainId = sessionId, backPages = listOf(Page.Plugins))) }
                                     },
                                 )
                             }
@@ -576,6 +642,7 @@ internal fun ElymBotApp(
                 mutableStateOf(
                     destination.page.takeIf { destination.depth == 0 } ?: when (destination.page) {
                         Page.About, Page.Faq -> Page.Settings
+                        Page.PluginDetail -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
                         Page.Qq, Page.QqRules -> if (destination.backPages.isEmpty()) Page.Platform else Page.Settings
                         Page.AppSetup -> destination.backPages.lastOrNull()?.let { Page.Settings } ?: Page.Gallery
                         else -> Page.Gallery
@@ -636,9 +703,17 @@ internal fun ElymBotApp(
                 confirmButton = { TextButton(model::clearIssue) { Text(stringResource(R.string.elym_close)) } },
             )
         }
-        AppUpdatePrompt(model, visibleUpdate) {
-            dismissedUpdateId = visibleUpdate?.id
-            requestedUpdateId = null
-        }
+        AppUpdatePrompt(
+            model = model,
+            update = appUpdate,
+            candidate = visibleUpdate,
+            manualOpen = updateSheetOpen,
+            onCheckAgain = { model.perform { service.checkForAppUpdate(forceRefresh = true) } },
+            onDismiss = {
+                dismissedUpdateId = (visibleUpdate ?: availableUpdate)?.id
+                requestedUpdateId = null
+                updateSheetOpen = false
+            },
+        )
     }
 }
