@@ -148,3 +148,12 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 
 - 用户发布 GitHub Alpha tag，指向 T02 commit 9c8c9ac，并同步到 Gitee。匿名双源核验确认 GitHub 与 Gitee 提供相同签名索引和三份制品。
 - 发布检查不代表设备端验收。App 内渠道切换与更新安装、定时任务实际使用及插件页用户问题仍待验证；T02 保持未验收。
+
+## 2026-12-03 · App 包身份、更新索引与数据库迁移核验
+
+- 稳定构建运行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease --offline --console=plain`，构建通过。另运行 `:app:processDebugMainManifest -PelymbotReleaseChannel=alpha --offline --console=plain`，合并 Manifest 确认 Alpha Debug 包名 `com.elymbot.android.alpha.debug`、标签 `ElymBot-α` 和 `alpha` 频道标记。
+- Stable Debug APK 与对应 AndroidTest APK 安装后，执行 `adb shell am instrument -w -r -e class com.elymbot.android.runtime.pluginpackage.OfficialAppUpdateServiceTest com.elymbot.android.debug.test/androidx.test.runner.AndroidJUnitRunner`，结果 `OK (14 tests)`。测试使用受控签名索引和本地 HTTP 响应，覆盖 Debug signer 匹配/不匹配、Release 与 Debug 记录选择、缺失更新记录、Alpha 旧包名拦截及已安装版本与索引版本相等时的 `UP_TO_DATE`；稳定 APK 的 `versionCode=1`，因此更低正整数版本记录的情况未实测。测试不是公开索引或双源 OTA 验收。
+- Room v9 到 v10 的定向迁移用例在 Android 设备上 `OK (1 test)`。该结果只证明迁移用例，不代表从已发布 Alpha.1 包完成 App 覆盖安装。
+- App sidecar 校验接受带正确频道元数据的 Stable Release 与 Stable Debug APK；错误频道和其他 Debug 签名均被拒绝。Release-index 脚本完成 AST 语法核对，并以本地生成的 RSA 签名索引验证 Stable `app` 与 `debugApp` 记录；输入中的已签 Alpha.1 频道记录被保留，Alpha `debugApp` 和不完整的 Debug 输入组被拒绝。该合成索引未发布。
+- 复制历史包身份用于解释新旧升级边界：已发布 Stable `v0.1.0` 为 `com.elymbot.android`、`versionCode=1`，Release 证书摘要见前文「现有正式发行基线」；Alpha.1 tag `Alpha` 指向 `9c8c9ac`，该源码的 Alpha 包名仍是 `com.elymbot.android`，Room schema 为 v9，既有发布记录为 `0.2.0-alpha.1` / `versionCode=2`。新 Alpha.2 使用独立包名 `com.elymbot.android.alpha`，Room v10，与旧 `.android` 包的数据隔离；从 Alpha.1 到 Alpha.2 的覆盖安装未执行。
+- 本节不记录页面 UI 或公开候选 OTA 结果；相应证据待实际验收后追加。T02 仍未验收。

@@ -6,6 +6,12 @@ param(
     [Parameter(Mandatory)]
     [string]$ApkAssetName,
 
+    [ValidateSet('release', 'debug')]
+    [string]$Variant = 'release',
+
+    [ValidateSet('stable', 'alpha')]
+    [string]$ExpectedChannel,
+
     [switch]$ValidateOnly
 )
 
@@ -117,9 +123,10 @@ try {
         [string]$packageLine,
         "^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']*)'"
     )
-    if (-not $packageMatch.Success -or $packageMatch.Groups[1].Value -cne 'com.elymbot.android') {
-        throw 'Candidate APK package metadata does not match the App updater identity.'
+    if (-not $packageMatch.Success) {
+        throw 'Candidate APK package and version metadata could not be read.'
     }
+    $packageName = $packageMatch.Groups[1].Value
     $versionCode = [long]0
     if (-not [long]::TryParse($packageMatch.Groups[2].Value, [ref]$versionCode) -or $versionCode -le 0) {
         throw 'Candidate APK versionCode is invalid.'
@@ -131,10 +138,120 @@ try {
         throw 'Candidate APK versionName is invalid.'
     }
 
+    $channelMetadataName = 'com.elymbot.android.RELEASE_CHANNEL'
+    $xmlTree = & $aapt 'dump' 'xmltree' $snapshotApk.FullName 'AndroidManifest.xml' 2>&1
+    if ($LASTEXITCODE -ne 0) { throw 'Android aapt could not read the candidate APK manifest.' }
+    $xmlTreeLines = @($xmlTree | ForEach-Object { [string]$_ })
+    $channelValues = [System.Collections.Generic.List[string]]::new()
+    $applicationIndent = $null
+    $misplacedChannelMetadataFound = $false
+    for ($lineIndex = 0; $lineIndex -lt $xmlTreeLines.Count; $lineIndex++) {
+        $line = $xmlTreeLines[$lineIndex]
+        if ($line -match '^(?<indent>\s*)E:\s+application(?:\s|$)') {
+            $applicationIndent = $Matches['indent'].Length
+            continue
+        }
+        if ($line -notmatch '^(?<indent>\s*)E:\s+meta-data(?:\s|$)') { continue }
+        $metadataIndent = $Matches['indent'].Length
+        $metadataName = $null
+        $metadataValue = $null
+        for ($childIndex = $lineIndex + 1; $childIndex -lt $xmlTreeLines.Count; $childIndex++) {
+            $childLine = $xmlTreeLines[$childIndex]
+            if ([string]::IsNullOrWhiteSpace($childLine)) { continue }
+            $childIndent = [Regex]::Match($childLine, '^\s*').Length
+            if ($childIndent -le $metadataIndent) { break }
+            if ($childLine -match '\bA:\s+android:name(?:\([^)]*\))?="([^"]*)"') {
+                $metadataName = $Matches[1]
+            }
+            if ($childLine -match '\bA:\s+android:value(?:\([^)]*\))?="([^"]*)"') {
+                $metadataValue = $Matches[1]
+            }
+        }
+        if ($metadataName -ceq $channelMetadataName) {
+            if ($null -eq $applicationIndent -or $metadataIndent -ne $applicationIndent + 2) {
+                $misplacedChannelMetadataFound = $true
+                continue
+            }
+            if ($null -eq $metadataValue) {
+                throw 'APK release-channel metadata has no readable value.'
+            }
+            $channelValues.Add($metadataValue)
+        }
+    }
+    if ($misplacedChannelMetadataFound) {
+        throw 'APK release-channel metadata must be a direct child of the application element.'
+    }
+    if ($null -eq $applicationIndent) { throw 'APK application element could not be read.' }
+    if ($channelValues.Count -gt 1) { throw 'APK contains duplicate release-channel metadata.' }
+    $channelMetadataPresent = $channelValues.Count -eq 1
+    $actualChannel = if ($channelMetadataPresent) { $channelValues[0] } else { $null }
+    if ($channelMetadataPresent -and $actualChannel -cnotin @('stable', 'alpha')) {
+        throw 'APK release-channel metadata has an unsupported value.'
+    }
+
+    $expectedChannelWasSupplied = $PSBoundParameters.ContainsKey('ExpectedChannel')
+    if ($expectedChannelWasSupplied -and -not $channelMetadataPresent) {
+        throw 'APK release-channel metadata is required when ExpectedChannel is supplied.'
+    }
+    if ($expectedChannelWasSupplied -and $actualChannel -cne $ExpectedChannel) {
+        throw 'APK release-channel metadata does not match ExpectedChannel.'
+    }
+
+    $legacyIdentityOnly = $false
+    if ($channelMetadataPresent) {
+        $channelToValidate = $actualChannel
+    } elseif (-not $expectedChannelWasSupplied -and $versionCode -eq 1 -and (
+        ($Variant -ceq 'release' -and $versionName -ceq '0.1.0') -or
+        ($Variant -ceq 'debug' -and $versionName -cin @('0.1.0', '0.1.0-debug'))
+    )) {
+        $channelToValidate = 'stable'
+        $legacyIdentityOnly = $true
+    } else {
+        throw 'APK release-channel metadata is missing; only historical stable v0.1.0 APKs may omit it.'
+    }
+    if ($expectedChannelWasSupplied) { $channelToValidate = $ExpectedChannel }
+    if ($Variant -ceq 'debug' -and $channelToValidate -cne 'stable') {
+        throw 'Only stable-channel Debug APKs can be validated for official distribution.'
+    }
+    if ($channelToValidate -ceq 'alpha' -and $versionName -cnotmatch '^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-alpha\.[1-9][0-9]*$') {
+        throw 'Public Alpha APK versionName must use the canonical <x.y.z>-alpha.<N> form.'
+    }
+    $expectedPackageName = if ($Variant -ceq 'debug') {
+        'com.elymbot.android.debug'
+    } elseif ($channelToValidate -ceq 'alpha') {
+        'com.elymbot.android.alpha'
+    } else {
+        'com.elymbot.android'
+    }
+    if ($packageName -cne $expectedPackageName) {
+        throw "Candidate APK package name must be '$expectedPackageName' for the selected channel and variant."
+    }
+    if ($Variant -ceq 'release') {
+        $expectedAssetName = if ($channelToValidate -ceq 'alpha') {
+            "ElymBot-v$versionName.apk"
+        } else {
+            "ElymBot-v$versionName-release.apk"
+        }
+    } elseif ($legacyIdentityOnly) {
+        $expectedAssetName = 'ElymBot-v0.1.0-debug.apk'
+    } else {
+        if (-not $versionName.EndsWith('-debug', [StringComparison]::Ordinal) -or
+            $versionName.EndsWith('-debug-debug', [StringComparison]::Ordinal)
+        ) {
+            throw 'Debug APK versionName must end with exactly one -debug suffix.'
+        }
+        $expectedAssetName = "ElymBot-v$versionName.apk"
+    }
+    if ($ApkAssetName -cne $expectedAssetName) {
+        throw "APK asset name must be exactly '$expectedAssetName' for this variant."
+    }
+
     $updaterSourcePath = Join-Path $repoRoot 'app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/OfficialAppUpdateService.kt'
     $updaterSource = Get-Content -LiteralPath $updaterSourcePath -Raw
-    $signerMatch = [Regex]::Match($updaterSource, 'OFFICIAL_SIGNER_SHA256\s*=\s*"([0-9a-fA-F]{64})"')
-    if (-not $signerMatch.Success) { throw 'App updater trusted signer digest could not be read.' }
+    $signerConstant = if ($Variant -ceq 'debug') { 'OFFICIAL_DEBUG_SIGNER_SHA256' } else { 'OFFICIAL_SIGNER_SHA256' }
+    $signerPattern = $signerConstant + '\s*=\s*"([0-9a-fA-F]{64})"'
+    $signerMatch = [Regex]::Match($updaterSource, $signerPattern)
+    if (-not $signerMatch.Success) { throw "App updater trusted $Variant signer digest could not be read." }
     $expectedSigner = $signerMatch.Groups[1].Value.ToLowerInvariant()
 
     $signerOutput = & $apksigner 'verify' '--print-certs' $snapshotApk.FullName 2>&1
@@ -146,13 +263,13 @@ try {
         }
     }
     if ($signerDigests.Count -ne 1 -or -not $signerDigests.Contains($expectedSigner)) {
-        throw 'Candidate APK signer does not match the App updater trusted signer.'
+        throw "Candidate APK signer does not match the App updater trusted $Variant signer."
     }
 
     $apkSha256 = (Get-FileHash -LiteralPath $snapshotApk.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $metadata = [ordered]@{
         formatVersion = 1
-        packageName = 'com.elymbot.android'
+        packageName = $packageName
         versionCode = $versionCode
         versionName = $versionName
         apkAssetName = $ApkAssetName
@@ -163,7 +280,10 @@ try {
 
     if ($ValidateOnly) {
         return [pscustomobject]@{
-            PackageName = 'com.elymbot.android'
+            PackageName = $packageName
+            ReleaseChannel = $channelToValidate
+            ChannelMetadataPresent = $channelMetadataPresent
+            Variant = $Variant
             VersionCode = $versionCode
             VersionName = $versionName
             ApkAssetName = $ApkAssetName
@@ -191,7 +311,10 @@ try {
         ReleaseAssetsDirectory = Join-Path $outputDirectory 'release-assets'
         ApkSha256 = $apkSha256
         SidecarSha256 = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($metadataBytes)).ToLowerInvariant()
-        PackageName = 'com.elymbot.android'
+        PackageName = $packageName
+        ReleaseChannel = $channelToValidate
+        ChannelMetadataPresent = $channelMetadataPresent
+        Variant = $Variant
         VersionCode = $versionCode
         VersionName = $versionName
     }

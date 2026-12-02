@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.elymbot.android.BuildConfig
 import com.elymbot.android.ui.ArtifactTransferPhase
 import com.elymbot.android.ui.ArtifactTransferProgress
 import com.elymbot.android.ui.AppUpdateUiStatus
@@ -44,6 +45,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -105,22 +107,57 @@ class OfficialAppUpdateServiceTest {
     }
 
     @Test
-    fun defaultProductionConfigurationRejectsDebugPackageBeforeNetwork() = runBlocking {
-        val context = isolatedContext()
-        val server = LocalHttpServer()
-        try {
-            val service = OfficialAppUpdateService(context)
-            val result = service.checkForUpdate()
-            assertEquals(AppUpdateStatus.INCOMPATIBLE_PACKAGE, result.status)
-            assertEquals(0, server.requestCount("/latest"))
-        } finally {
-            server.close()
-            context.close()
-        }
+    fun productionConfigurationSelectsPackageSignerAndReleaseRecordForEachBuild() {
+        val stableRelease = OfficialAppUpdateConfiguration.forBuild(debugBuild = false, releaseChannel = "stable")
+        assertEquals(OfficialAppUpdateConfiguration.OFFICIAL_PACKAGE_NAME, stableRelease.packageName)
+        assertEquals(OfficialAppUpdateConfiguration.OFFICIAL_SIGNER_SHA256, stableRelease.trustedSignerSha256)
+        assertEquals(false, stableRelease.debugBuild)
+
+        val stableDebug = OfficialAppUpdateConfiguration.forBuild(debugBuild = true, releaseChannel = "stable")
+        assertEquals(OfficialAppUpdateConfiguration.OFFICIAL_DEBUG_PACKAGE_NAME, stableDebug.packageName)
+        assertEquals(OfficialAppUpdateConfiguration.OFFICIAL_DEBUG_SIGNER_SHA256, stableDebug.trustedSignerSha256)
+        assertEquals(true, stableDebug.debugBuild)
+
+        val alphaRelease = OfficialAppUpdateConfiguration.forBuild(debugBuild = false, releaseChannel = "alpha")
+        assertEquals(OfficialAppUpdateConfiguration.OFFICIAL_ALPHA_PACKAGE_NAME, alphaRelease.packageName)
+        assertEquals(OfficialAppUpdateConfiguration.OFFICIAL_SIGNER_SHA256, alphaRelease.trustedSignerSha256)
+        assertEquals(false, alphaRelease.debugBuild)
+
+        val alphaDebug = OfficialAppUpdateConfiguration.forBuild(debugBuild = true, releaseChannel = "alpha")
+        assertEquals(OfficialAppUpdateConfiguration.OFFICIAL_ALPHA_DEBUG_PACKAGE_NAME, alphaDebug.packageName)
+        assertEquals(OfficialAppUpdateConfiguration.OFFICIAL_DEBUG_SIGNER_SHA256, alphaDebug.trustedSignerSha256)
+        assertEquals(true, alphaDebug.debugBuild)
     }
 
     @Test
-    fun signedChannelWithoutAnAppRecordDoesNotOfferAnUpdate() = runBlocking {
+    fun productionConfigurationUsesTheGeneratedBuildTypeAndChannel() {
+        val configuration = OfficialAppUpdateConfiguration.currentBuild()
+        val isDebug = BuildConfig.DEBUG
+        val expectedChannel = OfficialReleaseChannel.fromWireName(BuildConfig.RELEASE_CHANNEL)
+        val expectedPackage = when (expectedChannel) {
+            OfficialReleaseChannel.STABLE -> if (isDebug) {
+                OfficialAppUpdateConfiguration.OFFICIAL_DEBUG_PACKAGE_NAME
+            } else {
+                OfficialAppUpdateConfiguration.OFFICIAL_PACKAGE_NAME
+            }
+            OfficialReleaseChannel.ALPHA -> if (isDebug) {
+                OfficialAppUpdateConfiguration.OFFICIAL_ALPHA_DEBUG_PACKAGE_NAME
+            } else {
+                OfficialAppUpdateConfiguration.OFFICIAL_ALPHA_PACKAGE_NAME
+            }
+        }
+        assertEquals(expectedPackage, configuration.packageName)
+        assertEquals(isDebug, configuration.debugBuild)
+        assertEquals(expectedChannel, configuration.releaseChannel)
+        assertEquals(
+            if (isDebug) OfficialAppUpdateConfiguration.OFFICIAL_DEBUG_SIGNER_SHA256
+            else OfficialAppUpdateConfiguration.OFFICIAL_SIGNER_SHA256,
+            configuration.trustedSignerSha256,
+        )
+    }
+
+    @Test
+    fun signedChannelWithoutAnAppRecordReportsMissingMetadata() = runBlocking {
         val context = isolatedContext()
         val server = LocalHttpServer()
         val app = installedApp(context)
@@ -133,8 +170,215 @@ class OfficialAppUpdateServiceTest {
         try {
             val service = service(context, app, releaseIndexProvider(context, rootKey, server.port))
             val result = service.checkForUpdate()
-            assertEquals(AppUpdateStatus.UP_TO_DATE, result.status)
+            assertEquals(AppUpdateStatus.METADATA_MISSING, result.status)
             assertNull(result.availableUpdate)
+        } finally {
+            server.close()
+            context.close()
+        }
+    }
+
+    @Test
+    fun matchingInstalledDebugSignerSelectsTheDebugRecord() = runBlocking {
+        assumeTrue(BuildConfig.RELEASE_CHANNEL == OfficialReleaseChannel.STABLE.wireName)
+        val context = isolatedContext()
+        val server = LocalHttpServer()
+        val app = installedApp(context)
+        val rootKey = newKeyPair()
+        val apkBytes = "debug APK fixture".toByteArray(UTF_8)
+        server.respond(
+            "/latest",
+            200,
+            releaseIndex(
+                rootKey = rootKey,
+                app = appRecord(
+                    packageName = app.packageName,
+                    versionCode = app.versionCode + 5,
+                    versionName = "0.1.5-release-fixture",
+                    apkBytes = apkBytes,
+                    githubUrl = "http://localhost:${server.port}/release.apk",
+                ),
+                debugApp = appRecord(
+                    packageName = app.packageName,
+                    versionCode = app.versionCode + 1,
+                    versionName = "0.1.1-debug-fixture",
+                    apkBytes = apkBytes,
+                    githubUrl = "http://localhost:${server.port}/debug.apk",
+                ),
+            ),
+        )
+
+        try {
+            val configuration = testConfiguration(
+                app = app,
+                debugBuild = true,
+                trustedSignerSha256 = app.signerSha256,
+            )
+            val result = service(
+                context,
+                app,
+                releaseIndexProvider(context, rootKey, server.port),
+                configuration,
+            ).checkForUpdate()
+            assertEquals(AppUpdateStatus.UPDATE_AVAILABLE, result.status)
+            assertEquals(app.versionCode + 1, result.availableUpdate?.versionCode)
+            assertEquals("0.1.1-debug-fixture", result.availableUpdate?.versionName)
+        } finally {
+            server.close()
+            context.close()
+        }
+    }
+
+    @Test
+    fun otherInstalledDebugSignerIsRejectedBeforeNetwork() = runBlocking {
+        val context = isolatedContext()
+        val server = LocalHttpServer()
+        val app = installedApp(context)
+        val rootKey = newKeyPair()
+        try {
+            val otherSigner = if (app.signerSha256.equals(
+                    OfficialAppUpdateConfiguration.OFFICIAL_DEBUG_SIGNER_SHA256,
+                    ignoreCase = true,
+                )
+            ) {
+                OfficialAppUpdateConfiguration.OFFICIAL_SIGNER_SHA256
+            } else {
+                OfficialAppUpdateConfiguration.OFFICIAL_DEBUG_SIGNER_SHA256
+            }
+            val result = service(
+                context,
+                app,
+                releaseIndexProvider(context, rootKey, server.port),
+                testConfiguration(app, debugBuild = true, trustedSignerSha256 = otherSigner),
+            ).checkForUpdate()
+            assertEquals(AppUpdateStatus.INCOMPATIBLE_INSTALLATION, result.status)
+            assertEquals(0, server.requestCount("/latest"))
+            assertEquals(0, server.requestCount("/mirror-index"))
+        } finally {
+            server.close()
+            context.close()
+        }
+    }
+
+    @Test
+    fun debugBuildWithoutDebugRecordReportsMissingMetadataEvenWhenAppRecordExists() = runBlocking {
+        val context = isolatedContext()
+        val server = LocalHttpServer()
+        val app = installedApp(context)
+        val rootKey = newKeyPair()
+        server.respond(
+            "/latest",
+            200,
+            releaseIndex(
+                rootKey = rootKey,
+                app = appRecord(
+                    packageName = app.packageName,
+                    versionCode = app.versionCode + 1,
+                    versionName = "0.1.1-release-fixture",
+                    apkBytes = "release APK fixture".toByteArray(UTF_8),
+                    githubUrl = "http://localhost:${server.port}/release.apk",
+                ),
+            ),
+        )
+        try {
+            val result = service(
+                context,
+                app,
+                releaseIndexProvider(context, rootKey, server.port),
+                testConfiguration(app, debugBuild = true),
+            ).checkForUpdate()
+            assertEquals(AppUpdateStatus.METADATA_MISSING, result.status)
+            assertNull(result.availableUpdate)
+        } finally {
+            server.close()
+            context.close()
+        }
+    }
+
+    @Test
+    fun alphaDebugWithoutDebugRecordReportsMissingMetadata() = runBlocking {
+        val context = isolatedContext()
+        val server = LocalHttpServer()
+        val app = installedApp(context)
+        val rootKey = newKeyPair()
+        server.respond(
+            "/latest",
+            200,
+            releaseIndex(
+                rootKey = rootKey,
+                app = appRecord(
+                    packageName = OfficialAppUpdateConfiguration.OFFICIAL_ALPHA_PACKAGE_NAME,
+                    versionCode = app.versionCode + 1,
+                    versionName = "0.2.0-alpha-fixture",
+                    apkBytes = "alpha APK fixture".toByteArray(UTF_8),
+                    githubUrl = "http://localhost:${server.port}/alpha.apk",
+                ),
+                channel = OfficialReleaseChannel.ALPHA.wireName,
+            ),
+        )
+        try {
+            val result = service(
+                context,
+                app,
+                releaseIndexProvider(context, rootKey, server.port, OfficialReleaseChannel.ALPHA),
+                testConfiguration(app, debugBuild = true, releaseChannel = OfficialReleaseChannel.ALPHA),
+            ).checkForUpdate()
+            assertEquals(AppUpdateStatus.METADATA_MISSING, result.status)
+            assertNull(result.availableUpdate)
+        } finally {
+            server.close()
+            context.close()
+        }
+    }
+
+    @Test
+    fun alphaReleaseUsesAppRecordAndDoesNotOfferLegacyStablePackage() = runBlocking {
+        val context = isolatedContext()
+        val server = LocalHttpServer()
+        val app = installedApp(context)
+        val rootKey = newKeyPair()
+        val alphaApk = "alpha APK fixture".toByteArray(UTF_8)
+        val provider = releaseIndexProvider(context, rootKey, server.port, OfficialReleaseChannel.ALPHA)
+        val alphaConfiguration = testConfiguration(app, releaseChannel = OfficialReleaseChannel.ALPHA)
+        try {
+            server.respond(
+                "/latest",
+                200,
+                releaseIndex(
+                    rootKey = rootKey,
+                    app = appRecord(
+                        packageName = app.packageName,
+                        versionCode = app.versionCode + 1,
+                        versionName = "0.2.0-alpha-fixture",
+                        apkBytes = alphaApk,
+                        githubUrl = "http://localhost:${server.port}/alpha.apk",
+                    ),
+                    channel = OfficialReleaseChannel.ALPHA.wireName,
+                ),
+            )
+            val matchingAlpha = service(context, app, provider, alphaConfiguration).checkForUpdate()
+            assertEquals(AppUpdateStatus.UPDATE_AVAILABLE, matchingAlpha.status)
+            assertEquals(app.versionCode + 1, matchingAlpha.availableUpdate?.versionCode)
+
+            server.replace(
+                "/latest",
+                200,
+                releaseIndex(
+                    rootKey = rootKey,
+                    app = appRecord(
+                        packageName = OfficialAppUpdateConfiguration.OFFICIAL_PACKAGE_NAME,
+                        versionCode = app.versionCode + 10,
+                        versionName = "0.2.0-alpha-legacy-fixture",
+                        apkBytes = alphaApk,
+                        githubUrl = "http://localhost:${server.port}/legacy.apk",
+                    ),
+                    channel = OfficialReleaseChannel.ALPHA.wireName,
+                ),
+            )
+            val legacyAlpha = service(context, app, provider, alphaConfiguration).checkForUpdate(forceRefresh = true)
+            assertEquals(AppUpdateStatus.METADATA_MISSING, legacyAlpha.status)
+            assertNull(legacyAlpha.availableUpdate)
+            assertEquals(0, server.requestCount("/legacy.apk"))
         } finally {
             server.close()
             context.close()
@@ -302,10 +546,32 @@ class OfficialAppUpdateServiceTest {
         )
 
         try {
-            val result = service(context, app, releaseIndexProvider(context, rootKey, server.port)).checkForUpdate()
+            val service = service(context, app, releaseIndexProvider(context, rootKey, server.port))
+            val result = service.checkForUpdate()
             assertEquals(AppUpdateStatus.UP_TO_DATE, result.status)
             assertNull(result.availableUpdate)
             assertEquals(0, server.requestCount("/app.apk"))
+
+            if (app.versionCode > 1L) {
+                server.replace(
+                    "/latest",
+                    200,
+                    releaseIndex(
+                        rootKey,
+                        appRecord(
+                            packageName = app.packageName,
+                            versionCode = app.versionCode - 1,
+                            versionName = "0.1.0-older-fixture",
+                            apkBytes = apkBytes,
+                            githubUrl = "http://localhost:${server.port}/older.apk",
+                        ),
+                    ),
+                )
+                val older = service.checkForUpdate(forceRefresh = true)
+                assertEquals(AppUpdateStatus.UP_TO_DATE, older.status)
+                assertNull(older.availableUpdate)
+                assertEquals(0, server.requestCount("/older.apk"))
+            }
         } finally {
             server.close()
             context.close()
@@ -409,14 +675,24 @@ class OfficialAppUpdateServiceTest {
         context: Context,
         app: InstalledApp,
         indexProvider: OfficialReleaseIndexProvider,
+        configuration: OfficialAppUpdateConfiguration = testConfiguration(app),
     ) = OfficialAppUpdateService(
         context = context,
-        configuration = OfficialAppUpdateConfiguration(
-            packageName = app.packageName,
-            trustedSignerSha256 = app.signerSha256,
-            allowInsecureLocalhostForTests = true,
-        ),
+        configuration = configuration,
         releaseIndexProvider = indexProvider,
+    )
+
+    private fun testConfiguration(
+        app: InstalledApp,
+        debugBuild: Boolean = false,
+        releaseChannel: OfficialReleaseChannel = OfficialReleaseChannel.STABLE,
+        trustedSignerSha256: String = app.signerSha256,
+    ) = OfficialAppUpdateConfiguration(
+        packageName = app.packageName,
+        trustedSignerSha256 = trustedSignerSha256,
+        allowInsecureLocalhostForTests = true,
+        releaseChannel = releaseChannel,
+        debugBuild = debugBuild,
     )
 
     private data class InstalledApp(
@@ -426,11 +702,16 @@ class OfficialAppUpdateServiceTest {
         val signerSha256: String,
     )
 
-    private fun releaseIndexProvider(context: Context, rootKey: KeyPair, port: Int) = OfficialReleaseIndexProvider(
+    private fun releaseIndexProvider(
+        context: Context,
+        rootKey: KeyPair,
+        port: Int,
+        channel: OfficialReleaseChannel = OfficialReleaseChannel.STABLE,
+    ) = OfficialReleaseIndexProvider(
         context = context,
         trustedRootKey = rootKey.public,
         settings = OfficialReleaseIndexSettings(
-            channel = OfficialReleaseChannel.STABLE,
+            channel = channel,
             githubIndexUrl = "http://localhost:$port/latest",
             giteeIndexUrl = "http://localhost:$port/mirror-index",
             allowInsecureLocalhostForTests = true,
@@ -454,9 +735,15 @@ class OfficialAppUpdateServiceTest {
         .put("githubUrl", githubUrl)
         .apply { giteeUrl?.let { put("giteeUrl", it) } }
 
-    private fun releaseIndex(rootKey: KeyPair, app: JSONObject?, channel: String = "stable"): ByteArray {
+    private fun releaseIndex(
+        rootKey: KeyPair,
+        app: JSONObject?,
+        channel: String = "stable",
+        debugApp: JSONObject? = null,
+    ): ByteArray {
         val channelValue = JSONObject()
         app?.let { channelValue.put("app", it) }
+        debugApp?.let { channelValue.put("debugApp", it) }
         val payload = JSONObject()
             .put("formatVersion", 1)
             .put("channels", JSONObject().put(channel, channelValue))

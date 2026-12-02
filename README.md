@@ -105,7 +105,7 @@ API Key 在 App 中配置。不要把真实密钥写入 README、源码、测试
 - [重构待办清单](docs/重构待办清单.md)
 - [功能盘点与产品决策](docs/product/ElymBot-重构前功能盘点.md)
 - [Minimal Core 设计](docs/architecture/ElymBot-Minimal-Core设计.md) · [代码组织](docs/architecture/ElymBot-代码组织.md)
-- [界面约束](docs/rules/界面约束.md) · [工作包规则](docs/rules/WorkPackageRules.md)
+- [界面约束](docs/rules/界面约束.md) · [工作包规则](docs/rules/WorkPackageRules.md) · [发布与签名规则](docs/rules/发布与签名规则.md)
 - [工作记录](docs/records/工作记录.md) · [T01 任务书](docs/work/T01-Core和基础app重构/T01-Core和基础app重构.md)
 
 - [v0.1.0 更新日志](updates/v0.1.0/CHANGELOG.md)

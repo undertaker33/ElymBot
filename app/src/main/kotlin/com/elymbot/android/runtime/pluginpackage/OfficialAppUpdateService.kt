@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
+import com.elymbot.android.BuildConfig
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -26,6 +27,8 @@ internal data class OfficialAppUpdateConfiguration(
     val packageName: String = OFFICIAL_PACKAGE_NAME,
     val trustedSignerSha256: String = OFFICIAL_SIGNER_SHA256,
     internal val allowInsecureLocalhostForTests: Boolean = false,
+    internal val releaseChannel: OfficialReleaseChannel = OfficialReleaseChannel.STABLE,
+    internal val debugBuild: Boolean = false,
 ) {
     init {
         require(packageName.matches(PACKAGE_NAME_PATTERN))
@@ -34,9 +37,38 @@ internal data class OfficialAppUpdateConfiguration(
 
     internal companion object {
         const val OFFICIAL_PACKAGE_NAME = "com.elymbot.android"
+        const val OFFICIAL_DEBUG_PACKAGE_NAME = "com.elymbot.android.debug"
+        const val OFFICIAL_ALPHA_PACKAGE_NAME = "com.elymbot.android.alpha"
+        const val OFFICIAL_ALPHA_DEBUG_PACKAGE_NAME = "com.elymbot.android.alpha.debug"
         const val OFFICIAL_SIGNER_SHA256 = "FD4EF592C4DDB82BB26411F977180F689313E8138F1795BA18064B301CF1928F"
+        const val OFFICIAL_DEBUG_SIGNER_SHA256 = "77D9E4AD129D8792D44B30CCB1D06A534633D8E568F6E99537230E44B6ACDC52"
         val PACKAGE_NAME_PATTERN = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
         val SHA256_PATTERN = Regex("[0-9a-fA-F]{64}")
+
+        fun currentBuild(): OfficialAppUpdateConfiguration = forBuild(
+            debugBuild = BuildConfig.DEBUG,
+            releaseChannel = BuildConfig.RELEASE_CHANNEL,
+        )
+
+        internal fun forBuild(
+            debugBuild: Boolean,
+            releaseChannel: String,
+            allowInsecureLocalhostForTests: Boolean = false,
+        ): OfficialAppUpdateConfiguration {
+            val channel = OfficialReleaseChannel.fromWireName(releaseChannel)
+            val packageName = when (channel) {
+                OfficialReleaseChannel.STABLE -> if (debugBuild) OFFICIAL_DEBUG_PACKAGE_NAME else OFFICIAL_PACKAGE_NAME
+                OfficialReleaseChannel.ALPHA -> if (debugBuild) OFFICIAL_ALPHA_DEBUG_PACKAGE_NAME else OFFICIAL_ALPHA_PACKAGE_NAME
+            }
+            val signerSha256 = if (debugBuild) OFFICIAL_DEBUG_SIGNER_SHA256 else OFFICIAL_SIGNER_SHA256
+            return OfficialAppUpdateConfiguration(
+                packageName = packageName,
+                trustedSignerSha256 = signerSha256,
+                allowInsecureLocalhostForTests = allowInsecureLocalhostForTests,
+                releaseChannel = channel,
+                debugBuild = debugBuild,
+            )
+        }
     }
 }
 
@@ -91,7 +123,7 @@ internal class VerifiedAppUpdateApk internal constructor(
 /** Checks the official release once per call and downloads an APK only after an explicit caller action. */
 internal class OfficialAppUpdateService(
     context: Context,
-    private val configuration: OfficialAppUpdateConfiguration = OfficialAppUpdateConfiguration(),
+    private val configuration: OfficialAppUpdateConfiguration = OfficialAppUpdateConfiguration.currentBuild(),
     releaseIndexProvider: OfficialReleaseIndexProvider? = null,
 ) {
     private val appContext = context.applicationContext
@@ -100,6 +132,7 @@ internal class OfficialAppUpdateService(
         trustedRootKey = (OfficialPluginDistributionConfiguration.load(appContext) as? OfficialPluginDistributionConfigurationLoad.Ready)
             ?.configuration?.trustedDirectoryKey,
         settings = OfficialReleaseIndexSettings(
+            channel = configuration.releaseChannel,
             allowInsecureLocalhostForTests = configuration.allowInsecureLocalhostForTests,
         ),
     )
@@ -139,9 +172,24 @@ internal class OfficialAppUpdateService(
                 OfficialReleaseIndexFailure.INVALID -> invalid(AppUpdateFailure.RELEASE_METADATA)
                 null -> Unit
             }
-            val release = indexResult.index?.app
+            val releaseIndex = indexResult.index
+            val release = releaseIndex?.let { index -> if (configuration.debugBuild) index.debugApp else index.app }
             if (release == null) {
-                AppUpdateSnapshot(AppUpdateStatus.UP_TO_DATE, installed.versionCode, installed.versionName)
+                AppUpdateSnapshot(
+                    AppUpdateStatus.METADATA_MISSING,
+                    installed.versionCode,
+                    installed.versionName,
+                    failure = AppUpdateFailure.RELEASE_METADATA,
+                )
+            } else if (configuration.releaseChannel == OfficialReleaseChannel.ALPHA &&
+                release.packageName == OfficialAppUpdateConfiguration.OFFICIAL_PACKAGE_NAME
+            ) {
+                AppUpdateSnapshot(
+                    AppUpdateStatus.METADATA_MISSING,
+                    installed.versionCode,
+                    installed.versionName,
+                    failure = AppUpdateFailure.RELEASE_METADATA,
+                )
             } else if (release.packageName != configuration.packageName ||
                 release.size !in 1..MAX_APK_BYTES || !OfficialAppUpdateConfiguration.SHA256_PATTERN.matches(release.sha256) ||
                 !isAllowedAppUrl(release.githubUrl, configuration.allowInsecureLocalhostForTests, AppDownloadSource.GITHUB) ||

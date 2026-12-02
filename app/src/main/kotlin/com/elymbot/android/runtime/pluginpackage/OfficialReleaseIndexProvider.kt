@@ -90,6 +90,7 @@ internal data class OfficialReleaseArtifact(
 internal data class VerifiedReleaseIndex(
     val app: OfficialReleaseArtifact?,
     val pluginDirectoryJson: ByteArray?,
+    val debugApp: OfficialReleaseArtifact? = null,
 )
 
 internal enum class OfficialReleaseIndexFailure { NOT_CONFIGURED, TRANSFER, INVALID }
@@ -320,7 +321,7 @@ internal class OfficialReleaseIndexProvider(
             when (channel) {
                 OfficialReleaseChannel.STABLE.wireName,
                 OfficialReleaseChannel.ALPHA.wireName -> {
-                    val channelIndex = parseChannel(reader)
+                    val channelIndex = parseChannel(reader, channel)
                     channels[channel] = channelIndex
                 }
                 else -> invalid("Index contains an unknown release channel")
@@ -330,9 +331,10 @@ internal class OfficialReleaseIndexProvider(
         return channels
     }
 
-    private fun parseChannel(reader: JsonReader): VerifiedReleaseIndex {
+    private fun parseChannel(reader: JsonReader, channel: String): VerifiedReleaseIndex {
         var app: OfficialReleaseArtifact? = null
         var pluginDirectory: ByteArray? = null
+        var debugApp: OfficialReleaseArtifact? = null
         val seen = mutableSetOf<String>()
         reader.beginObject()
         while (reader.hasNext()) {
@@ -340,6 +342,16 @@ internal class OfficialReleaseIndexProvider(
             if (!seen.add(field)) invalid("Channel repeats a field")
             when (field) {
                 "app" -> app = parseArtifact(reader)
+                "debugApp" -> {
+                    if (channel != OfficialReleaseChannel.STABLE.wireName) {
+                        invalid("Debug App is supported only for the stable channel")
+                    }
+                    val artifact = parseArtifact(reader)
+                    if (artifact.packageName != "com.elymbot.android.debug") {
+                        invalid("Debug App package name is invalid")
+                    }
+                    debugApp = artifact
+                }
                 "pluginDirectory" -> {
                     if (reader.peek() != JsonToken.BEGIN_OBJECT) invalid("Plugin directory must be an object")
                     pluginDirectory = captureJsonObject(reader)
@@ -348,7 +360,7 @@ internal class OfficialReleaseIndexProvider(
             }
         }
         reader.endObject()
-        return VerifiedReleaseIndex(app, pluginDirectory)
+        return VerifiedReleaseIndex(app, pluginDirectory, debugApp)
     }
 
     private fun parseArtifact(reader: JsonReader): OfficialReleaseArtifact {

@@ -14,6 +14,11 @@ param(
     [string]$AppGitHubUrl,
     [string]$AppGiteeUrl,
 
+    [string]$DebugAppSidecarJsonPath,
+    [string]$DebugAppApkPath,
+    [string]$DebugAppGitHubUrl,
+    [string]$DebugAppGiteeUrl,
+
     [string]$PluginDirectoryJsonPath,
     [string]$PluginDirectorySignaturePath
 )
@@ -286,26 +291,37 @@ function Assert-DirectoryObject([System.Text.Json.JsonElement]$Directory) {
     }
 }
 
-function Assert-AppRecord([System.Text.Json.JsonElement]$App) {
-    $fields = Assert-Fields $App @('packageName', 'versionCode', 'versionName', 'size', 'sha256', 'githubUrl') @('giteeUrl') 'App record'
-    if ((Get-JsonString $App 'packageName' 'App record') -cne 'com.elymbot.android') {
-        throw 'App record packageName does not match the updater identity.'
+function Assert-AppRecord(
+    [System.Text.Json.JsonElement]$App,
+    [string]$Channel,
+    [bool]$IsDebugApp = $false
+) {
+    $description = if ($IsDebugApp) { 'Debug App record' } else { 'App record' }
+    $fields = Assert-Fields $App @('packageName', 'versionCode', 'versionName', 'size', 'sha256', 'githubUrl') @('giteeUrl') $description
+    $packageName = Get-JsonString $App 'packageName' $description
+    $packageMatches = if ($IsDebugApp) {
+        $packageName -ceq 'com.elymbot.android.debug'
+    } elseif ($Channel -ceq 'stable') {
+        $packageName -ceq 'com.elymbot.android'
+    } else {
+        $packageName -cin @('com.elymbot.android', 'com.elymbot.android.alpha')
     }
-    if ((Get-JsonLong $App 'versionCode' 'App record') -le 0) { throw 'App record versionCode is invalid.' }
-    $versionName = Get-JsonString $App 'versionName' 'App record'
+    if (-not $packageMatches) { throw "$description packageName is invalid for its release channel." }
+    if ((Get-JsonLong $App 'versionCode' $description) -le 0) { throw "$description versionCode is invalid." }
+    $versionName = Get-JsonString $App 'versionName' $description
     if ([string]::IsNullOrWhiteSpace($versionName) -or $versionName.Length -gt 80 -or
         ($versionName.ToCharArray() | Where-Object { [char]::IsControl($_) })
     ) {
-        throw 'App record versionName is invalid.'
+        throw "$description versionName is invalid."
     }
-    $size = Get-JsonLong $App 'size' 'App record'
-    $digest = Get-JsonString $App 'sha256' 'App record'
+    $size = Get-JsonLong $App 'size' $description
+    $digest = Get-JsonString $App 'sha256' $description
     if ($size -lt 1 -or $size -gt $maxApkBytes -or $digest -cnotmatch $sha256Pattern) {
-        throw 'App record size or SHA-256 is invalid.'
+        throw "$description size or SHA-256 is invalid."
     }
-    Assert-DownloadUrl (Get-JsonString $App 'githubUrl' 'App record') 'GitHub'
+    Assert-DownloadUrl (Get-JsonString $App 'githubUrl' $description) 'GitHub'
     if ($fields.Contains('giteeUrl')) {
-        Assert-DownloadUrl (Get-JsonString $App 'giteeUrl' 'App record') 'Gitee'
+        Assert-DownloadUrl (Get-JsonString $App 'giteeUrl' $description) 'Gitee'
     }
 }
 
@@ -322,15 +338,145 @@ function Assert-Payload([byte[]]$PayloadBytes, [string]$Description) {
             if ($channelProperty.Name -cnotin @('stable', 'alpha')) { throw "$Description contains an unknown channel." }
             $channelNames.Add($channelProperty.Name)
             $channel = $channelProperty.Value
-            $channelFields = Assert-Fields $channel @() @('app', 'pluginDirectory') "$Description channel"
+            $channelFields = Assert-Fields $channel @() @('app', 'debugApp', 'pluginDirectory') "$Description channel"
             if ($channelFields.Count -lt 1) { throw "$Description channel must contain a release block." }
-            if ($channelFields.Contains('app')) { Assert-AppRecord $channel.GetProperty('app') }
+            if ($channelFields.Contains('app')) {
+                Assert-AppRecord $channel.GetProperty('app') $channelProperty.Name
+            }
+            if ($channelFields.Contains('debugApp')) {
+                if ($channelProperty.Name -cne 'stable') { throw "$Description debugApp is supported only for stable." }
+                Assert-AppRecord $channel.GetProperty('debugApp') $channelProperty.Name $true
+            }
             if ($channelFields.Contains('pluginDirectory')) { Assert-DirectoryObject $channel.GetProperty('pluginDirectory') }
         }
         if ($channelNames.Count -lt 1) { throw "$Description must contain at least one channel." }
         return ConvertFrom-Json -InputObject $payloadInfo.Text -AsHashtable -Depth 32
     } finally {
         $payloadInfo.Document.Dispose()
+    }
+}
+
+function Get-VerifiedAppReleaseRecord {
+    param(
+        [Parameter(Mandatory)]
+        [string]$SidecarJsonPath,
+
+        [Parameter(Mandatory)]
+        [string]$ApkPath,
+
+        [Parameter(Mandatory)]
+        [string]$GitHubUrl,
+
+        [string]$GiteeUrl,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('release', 'debug')]
+        [string]$Variant,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('stable', 'alpha')]
+        [string]$Channel,
+
+        [Parameter(Mandatory)]
+        [string]$WorkRoot
+    )
+
+    $isDebugApp = $Variant -ceq 'debug'
+    $description = if ($isDebugApp) { 'Debug App' } else { 'App' }
+    $sidecarDescription = "$description release sidecar"
+    $snapshotPrefix = if ($isDebugApp) { 'debug-app' } else { 'app' }
+    $expectedPackageName = if ($isDebugApp) {
+        'com.elymbot.android.debug'
+    } elseif ($Channel -ceq 'alpha') {
+        'com.elymbot.android.alpha'
+    } else {
+        'com.elymbot.android'
+    }
+
+    $sidecarSnapshotPath = Join-Path $WorkRoot ('{0}-sidecar.json' -f $snapshotPrefix)
+    $sidecarFile = Save-Snapshot $SidecarJsonPath $sidecarSnapshotPath $maxSidecarBytes $sidecarDescription
+    $sidecarBytes = [System.IO.File]::ReadAllBytes($sidecarFile.FullName)
+    $sidecarInfo = Read-StrictJson $sidecarBytes $maxSidecarBytes $sidecarDescription
+    try {
+        $sidecarRoot = $sidecarInfo.Document.RootElement
+        [void](Assert-Fields $sidecarRoot @(
+            'formatVersion', 'packageName', 'versionCode', 'versionName', 'apkAssetName', 'apkSha256'
+        ) @() $sidecarDescription)
+        $sidecarPackageName = Get-JsonString $sidecarRoot 'packageName' $sidecarDescription
+        if ((Get-JsonLong $sidecarRoot 'formatVersion' $sidecarDescription) -ne 1 -or
+            $sidecarPackageName -cne $expectedPackageName
+        ) {
+            throw "$sidecarDescription identity or version is unsupported."
+        }
+        $sidecarVersionCode = Get-JsonLong $sidecarRoot 'versionCode' $sidecarDescription
+        $sidecarVersionName = Get-JsonString $sidecarRoot 'versionName' $sidecarDescription
+        $apkAssetName = Get-JsonString $sidecarRoot 'apkAssetName' $sidecarDescription
+        $sidecarDigest = Get-JsonString $sidecarRoot 'apkSha256' $sidecarDescription
+        if ($sidecarVersionCode -le 0 -or [string]::IsNullOrWhiteSpace($sidecarVersionName) -or
+            $sidecarVersionName.Length -gt 80 -or
+            ($sidecarVersionName.ToCharArray() | Where-Object { [char]::IsControl($_) }) -or
+            $apkAssetName -cnotmatch $assetNamePattern -or
+            -not $apkAssetName.EndsWith('.apk', [StringComparison]::OrdinalIgnoreCase) -or
+            $sidecarDigest -cnotmatch $sha256Pattern
+        ) {
+            throw "$sidecarDescription values do not match the supported APK metadata format."
+        }
+    } finally {
+        $sidecarInfo.Document.Dispose()
+    }
+
+    $apkDescription = "Candidate $description APK"
+    $apkSource = Get-RegularFile $ApkPath $apkDescription $maxApkBytes
+    if ($apkSource.Name -cne $apkAssetName) {
+        throw "$apkDescription name does not match its release sidecar."
+    }
+    $apkSnapshotPath = Join-Path $WorkRoot $apkAssetName
+    $apkFile = Save-Snapshot $apkSource.FullName $apkSnapshotPath $maxApkBytes $apkDescription
+
+    $sidecarVerifier = Join-Path $PSScriptRoot 'create-app-release-sidecar.ps1'
+    $verifiedSidecar = & $sidecarVerifier -AppApkPath $apkFile.FullName -ApkAssetName $apkAssetName -ValidateOnly -Variant $Variant -ExpectedChannel $Channel
+    if ($verifiedSidecar.ReleaseChannel -cne $Channel -or
+        $verifiedSidecar.Variant -cne $Variant -or
+        $verifiedSidecar.PackageName -cne $sidecarPackageName -or
+        $verifiedSidecar.PackageName -cne $expectedPackageName -or
+        [long]$verifiedSidecar.VersionCode -ne $sidecarVersionCode -or
+        $verifiedSidecar.VersionName -cne $sidecarVersionName -or
+        $verifiedSidecar.ApkAssetName -cne $apkAssetName -or
+        $verifiedSidecar.ApkSha256 -cne $sidecarDigest.ToLowerInvariant() -or
+        [long]$verifiedSidecar.Size -ne [long]$apkFile.Length
+    ) {
+        throw "Verified $description metadata or APK bytes do not match the supplied sidecar."
+    }
+
+    $githubUri = [Uri]::new($GitHubUrl, [UriKind]::Absolute)
+    $githubLeaf = [Uri]::UnescapeDataString($githubUri.Segments[-1])
+    if ($githubLeaf -cne $verifiedSidecar.ApkAssetName) {
+        throw "$description GitHub URL leaf does not match the verified APK asset name."
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($GiteeUrl)) {
+        $giteeUri = [Uri]::new($GiteeUrl, [UriKind]::Absolute)
+        $giteeLeaf = [Uri]::UnescapeDataString($giteeUri.Segments[-1])
+        if ($giteeLeaf -cne $verifiedSidecar.ApkAssetName) {
+            throw "$description Gitee URL leaf does not match the verified APK asset name."
+        }
+    }
+
+    $record = [ordered]@{
+        packageName = $verifiedSidecar.PackageName
+        versionCode = $sidecarVersionCode
+        versionName = $sidecarVersionName
+        size = [long]$verifiedSidecar.Size
+        sha256 = $verifiedSidecar.ApkSha256
+        githubUrl = $GitHubUrl
+    }
+    if (-not [string]::IsNullOrWhiteSpace($GiteeUrl)) { $record.giteeUrl = $GiteeUrl }
+    return [pscustomobject]@{
+        Record = $record
+        VersionCode = $sidecarVersionCode
+        VersionName = $sidecarVersionName
+        Size = [long]$verifiedSidecar.Size
+        Sha256 = $verifiedSidecar.ApkSha256
     }
 }
 
@@ -351,14 +497,35 @@ if ([string]::IsNullOrWhiteSpace($AppSidecarJsonPath) -xor [string]::IsNullOrWhi
 if (-not [string]::IsNullOrWhiteSpace($AppGiteeUrl) -and [string]::IsNullOrWhiteSpace($AppSidecarJsonPath)) {
     throw 'An App Gitee URL requires App sidecar and APK inputs.'
 }
+$debugAppSidecarSupplied = -not [string]::IsNullOrWhiteSpace($DebugAppSidecarJsonPath)
+$debugAppApkSupplied = -not [string]::IsNullOrWhiteSpace($DebugAppApkPath)
+$debugAppGitHubUrlSupplied = -not [string]::IsNullOrWhiteSpace($DebugAppGitHubUrl)
+$debugAppGiteeUrlSupplied = -not [string]::IsNullOrWhiteSpace($DebugAppGiteeUrl)
+$debugAppInputsSupplied = $debugAppSidecarSupplied -or $debugAppApkSupplied -or
+    $debugAppGitHubUrlSupplied -or $debugAppGiteeUrlSupplied
+if (($debugAppSidecarSupplied -xor $debugAppApkSupplied) -or
+    ($debugAppSidecarSupplied -xor $debugAppGitHubUrlSupplied)
+) {
+    throw 'Debug App sidecar, APK, and GitHub URL must be supplied together.'
+}
+if ($debugAppInputsSupplied -and $Channel -cne 'stable') {
+    throw 'Debug App release records are supported only for the stable channel.'
+}
+if ($debugAppGiteeUrlSupplied -and -not $debugAppSidecarSupplied) {
+    throw 'A Debug App Gitee URL requires Debug App sidecar and APK inputs.'
+}
 if ([string]::IsNullOrWhiteSpace($PluginDirectoryJsonPath) -xor [string]::IsNullOrWhiteSpace($PluginDirectorySignaturePath)) {
     throw 'Plugin directory JSON and signature must be supplied together.'
 }
-if ([string]::IsNullOrWhiteSpace($AppSidecarJsonPath) -and [string]::IsNullOrWhiteSpace($PluginDirectoryJsonPath)) {
+if ([string]::IsNullOrWhiteSpace($AppSidecarJsonPath) -and
+    -not $debugAppSidecarSupplied -and [string]::IsNullOrWhiteSpace($PluginDirectoryJsonPath)
+) {
     throw 'At least one App or plugin directory release block is required.'
 }
 if (-not [string]::IsNullOrWhiteSpace($AppGitHubUrl)) { Assert-DownloadUrl $AppGitHubUrl 'GitHub' }
 if (-not [string]::IsNullOrWhiteSpace($AppGiteeUrl)) { Assert-DownloadUrl $AppGiteeUrl 'Gitee' }
+if ($debugAppGitHubUrlSupplied) { Assert-DownloadUrl $DebugAppGitHubUrl 'GitHub' }
+if ($debugAppGiteeUrlSupplied) { Assert-DownloadUrl $DebugAppGiteeUrl 'Gitee' }
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $buildRoot = Assert-BuildDirectory (Join-Path $repoRoot 'build')
@@ -392,73 +559,11 @@ try {
 
     $snapshots = [ordered]@{}
     if (-not [string]::IsNullOrWhiteSpace($AppSidecarJsonPath)) {
-        $sidecarSnapshotPath = Join-Path $workRoot 'app-sidecar.json'
-        $sidecarFile = Save-Snapshot $AppSidecarJsonPath $sidecarSnapshotPath $maxSidecarBytes 'App release sidecar'
-        $sidecarBytes = [System.IO.File]::ReadAllBytes($sidecarFile.FullName)
-        $sidecarInfo = Read-StrictJson $sidecarBytes $maxSidecarBytes 'App release sidecar'
-        try {
-            $sidecarRoot = $sidecarInfo.Document.RootElement
-            [void](Assert-Fields $sidecarRoot @(
-                'formatVersion', 'packageName', 'versionCode', 'versionName', 'apkAssetName', 'apkSha256'
-            ) @() 'App release sidecar')
-            if ((Get-JsonLong $sidecarRoot 'formatVersion' 'App release sidecar') -ne 1 -or
-                (Get-JsonString $sidecarRoot 'packageName' 'App release sidecar') -cne 'com.elymbot.android'
-            ) {
-                throw 'App release sidecar identity or version is unsupported.'
-            }
-            $sidecarVersionCode = Get-JsonLong $sidecarRoot 'versionCode' 'App release sidecar'
-            $sidecarVersionName = Get-JsonString $sidecarRoot 'versionName' 'App release sidecar'
-            $apkAssetName = Get-JsonString $sidecarRoot 'apkAssetName' 'App release sidecar'
-            $sidecarDigest = Get-JsonString $sidecarRoot 'apkSha256' 'App release sidecar'
-            $sidecarPackageName = Get-JsonString $sidecarRoot 'packageName' 'App release sidecar'
-            if ($sidecarVersionCode -le 0 -or [string]::IsNullOrWhiteSpace($sidecarVersionName) -or
-                $sidecarVersionName.Length -gt 80 -or
-                ($sidecarVersionName.ToCharArray() | Where-Object { [char]::IsControl($_) }) -or
-                $apkAssetName -cnotmatch $assetNamePattern -or
-                -not $apkAssetName.EndsWith('.apk', [StringComparison]::OrdinalIgnoreCase) -or
-                $sidecarDigest -cnotmatch $sha256Pattern
-            ) {
-                throw 'App release sidecar values do not match the supported APK metadata format.'
-            }
-        } finally {
-            $sidecarInfo.Document.Dispose()
-        }
+        $snapshots.App = Get-VerifiedAppReleaseRecord -SidecarJsonPath $AppSidecarJsonPath -ApkPath $AppApkPath -GitHubUrl $AppGitHubUrl -GiteeUrl $AppGiteeUrl -Variant release -Channel $Channel -WorkRoot $workRoot
+    }
 
-        $apkSource = Get-RegularFile $AppApkPath 'Candidate App APK' $maxApkBytes
-        if ($apkSource.Name -cne $apkAssetName) { throw 'Candidate APK name does not match its release sidecar.' }
-        $apkSnapshotPath = Join-Path $workRoot $apkAssetName
-        $apkFile = Save-Snapshot $apkSource.FullName $apkSnapshotPath $maxApkBytes 'Candidate App APK'
-
-        $sidecarVerifier = Join-Path $PSScriptRoot 'create-app-release-sidecar.ps1'
-        $verifiedSidecar = & $sidecarVerifier -AppApkPath $apkFile.FullName -ApkAssetName $apkAssetName -ValidateOnly
-        if ($verifiedSidecar.PackageName -cne $sidecarPackageName -or
-            $verifiedSidecar.PackageName -cne 'com.elymbot.android' -or
-            [long]$verifiedSidecar.VersionCode -ne $sidecarVersionCode -or
-            $verifiedSidecar.VersionName -cne $sidecarVersionName -or
-            $verifiedSidecar.ApkAssetName -cne $apkAssetName -or
-            $verifiedSidecar.ApkSha256 -cne $sidecarDigest.ToLowerInvariant() -or
-            [long]$verifiedSidecar.Size -ne [long]$apkFile.Length
-        ) {
-            throw 'Verified App metadata or APK bytes do not match the supplied sidecar.'
-        }
-        $apkSha256 = $verifiedSidecar.ApkSha256
-
-        $appRecord = [ordered]@{
-            packageName = $verifiedSidecar.PackageName
-            versionCode = $sidecarVersionCode
-            versionName = $sidecarVersionName
-            size = [long]$verifiedSidecar.Size
-            sha256 = $apkSha256
-            githubUrl = $AppGitHubUrl
-        }
-        if (-not [string]::IsNullOrWhiteSpace($AppGiteeUrl)) { $appRecord.giteeUrl = $AppGiteeUrl }
-        $snapshots.App = [pscustomobject]@{
-            Record = $appRecord
-            VersionCode = $sidecarVersionCode
-            VersionName = $sidecarVersionName
-            Size = [long]$verifiedSidecar.Size
-            Sha256 = $apkSha256
-        }
+    if ($debugAppSidecarSupplied) {
+        $snapshots.DebugApp = Get-VerifiedAppReleaseRecord -SidecarJsonPath $DebugAppSidecarJsonPath -ApkPath $DebugAppApkPath -GitHubUrl $DebugAppGitHubUrl -GiteeUrl $DebugAppGiteeUrl -Variant debug -Channel $Channel -WorkRoot $workRoot
     }
 
     if (-not [string]::IsNullOrWhiteSpace($PluginDirectoryJsonPath)) {
@@ -537,6 +642,7 @@ try {
 
     $channelRecord = [ordered]@{}
     if ($snapshots.Contains('App')) { $channelRecord.app = $snapshots.App.Record }
+    if ($snapshots.Contains('DebugApp')) { $channelRecord.debugApp = $snapshots.DebugApp.Record }
     if ($snapshots.Contains('PluginDirectory')) { $channelRecord.pluginDirectory = $snapshots.PluginDirectory.Record }
     if ($channelRecord.Count -eq 0) { throw 'The selected channel has no release records.' }
     $channels[$Channel] = $channelRecord
@@ -579,8 +685,8 @@ try {
     [pscustomobject]@{
         Channel = $Channel
         IndexPath = Join-Path $finalDirectory 'release-index.json'
-        VersionCode = if ($snapshots.Contains('App')) { $snapshots.App.VersionCode } else { $null }
-        VersionName = if ($snapshots.Contains('App')) { $snapshots.App.VersionName } else { $null }
+        VersionCode = if ($snapshots.Contains('App')) { $snapshots.App.VersionCode } elseif ($snapshots.Contains('DebugApp')) { $snapshots.DebugApp.VersionCode } else { $null }
+        VersionName = if ($snapshots.Contains('App')) { $snapshots.App.VersionName } elseif ($snapshots.Contains('DebugApp')) { $snapshots.DebugApp.VersionName } else { $null }
         PluginReleaseCount = if ($snapshots.Contains('PluginDirectory')) { $snapshots.PluginDirectory.PluginCount } else { 0 }
         Signature = 'RSA PKCS#1 v1.5 with SHA-256; Base64'
         ExistingIndexVerified = -not [string]::IsNullOrWhiteSpace($ExistingIndexPath)

@@ -39,7 +39,36 @@ val elymbotReleaseChannel = providers.gradleProperty("elymbotReleaseChannel")
 if (elymbotReleaseChannel !in setOf("stable", "alpha")) {
     throw GradleException("elymbotReleaseChannel must be stable or alpha.")
 }
-val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orNull?.trim()?.let { value ->
+val elymbotStableBaseVersionName = providers.gradleProperty("elymbotStableBaseVersionName")
+    .orElse("0.1.0")
+    .get()
+    .trim()
+val stableVersionNamePattern = Regex("(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)")
+if (!stableVersionNamePattern.matches(elymbotStableBaseVersionName)) {
+    throw GradleException("elymbotStableBaseVersionName must be a pure x.y.z version.")
+}
+val stableVersionCode = providers.gradleProperty("elymbotStableVersionCode").orElse("1").get().trim().let { value ->
+    value.toIntOrNull()?.takeIf { it > 0 }
+        ?: throw GradleException("elymbotStableVersionCode must be a positive integer.")
+}
+val stableVersionPropertiesWereSupplied = listOf(
+    "elymbotStableBaseVersionName",
+    "elymbotStableVersionCode",
+).any { providers.gradleProperty(it).isPresent }
+val elymbotAlphaBaseVersionName = providers.gradleProperty("elymbotAlphaBaseVersionName")
+    .orElse("0.2.0")
+    .get()
+    .trim()
+    .takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
+    ?: throw GradleException("elymbotAlphaBaseVersionName must be non-empty and contain no control characters.")
+if (!stableVersionNamePattern.matches(elymbotAlphaBaseVersionName)) {
+    throw GradleException("elymbotAlphaBaseVersionName must be a pure x.y.z version.")
+}
+val elymbotAlphaSequence = providers.gradleProperty("elymbotAlphaSequence").orElse("2").get().trim().let { value ->
+    value.toIntOrNull()?.takeIf { it > 0 }
+        ?: throw GradleException("elymbotAlphaSequence must be a positive integer.")
+}
+val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orElse("3").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotAlphaVersionCode must be a positive integer.")
 }
@@ -47,8 +76,17 @@ val elymbotAlphaVersionName = providers.gradleProperty("elymbotAlphaVersionName"
     value.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
         ?: throw GradleException("elymbotAlphaVersionName must be non-empty and contain no control characters.")
 }
-if (elymbotReleaseChannel != "alpha" && (elymbotAlphaVersionCode != null || elymbotAlphaVersionName != null)) {
-    throw GradleException("Alpha version overrides require -PelymbotReleaseChannel=alpha.")
+val alphaVersionPropertiesWereSupplied = listOf(
+    "elymbotAlphaBaseVersionName",
+    "elymbotAlphaSequence",
+    "elymbotAlphaVersionCode",
+    "elymbotAlphaVersionName",
+).any { providers.gradleProperty(it).isPresent }
+if (elymbotReleaseChannel != "alpha" && alphaVersionPropertiesWereSupplied) {
+    throw GradleException("Alpha version properties require -PelymbotReleaseChannel=alpha.")
+}
+if (elymbotReleaseChannel != "stable" && stableVersionPropertiesWereSupplied) {
+    throw GradleException("Stable version properties require -PelymbotReleaseChannel=stable.")
 }
 
 android {
@@ -57,22 +95,34 @@ android {
     buildToolsVersion = libs.versions.android.buildTools.get()
 
     defaultConfig {
-        applicationId = "com.elymbot.android"
+        applicationId = if (elymbotReleaseChannel == "alpha") {
+            "com.elymbot.android.alpha"
+        } else {
+            "com.elymbot.android"
+        }
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = stableVersionCode
+        versionName = elymbotStableBaseVersionName
         if (elymbotReleaseChannel == "alpha") {
-            versionCode = elymbotAlphaVersionCode ?: versionCode
-            versionName = elymbotAlphaVersionName ?: versionName
+            versionCode = elymbotAlphaVersionCode
+            versionName = elymbotAlphaVersionName ?: "$elymbotAlphaBaseVersionName-alpha.$elymbotAlphaSequence"
+            resValue("string", "app_name_alpha", "ElymBot-α")
         }
         buildConfigField("String", "RELEASE_CHANNEL", "\"$elymbotReleaseChannel\"")
+        manifestPlaceholders["releaseChannel"] = elymbotReleaseChannel
+        manifestPlaceholders["appLabel"] = if (elymbotReleaseChannel == "alpha") {
+            "@string/app_name_alpha"
+        } else {
+            "@string/app_name"
+        }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
         buildConfig = true
         compose = true
+        resValues = true
     }
 
     signingConfigs {
@@ -89,6 +139,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
         }
         if (localReleaseSigning != null) {
             getByName("release") {
