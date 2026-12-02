@@ -12,6 +12,7 @@ import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
@@ -25,6 +26,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -57,8 +59,33 @@ class QqPlatformPluginHandleRetryTest {
             assertEquals(1, host.processes.last().stopCalls)
             assertFalse(host.processes.last().isAlive)
             assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+            assertNull(handle.state.value.progressPercent)
+            assertNull(handle.state.value.startupStage)
         } finally {
             handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stopFailureStillClearsStartupProgress() = runBlocking {
+        val directory = Files.createTempDirectory("qq-stop-failure-progress").toFile()
+        val host = TestRuntimeHost()
+        val handle = newHandle(directory)
+
+        try {
+            handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted })
+            assertEquals(QqStartupProgressTracker.GUEST_START_PERCENT, handle.state.value.progressPercent)
+            host.processes.single().stopFailure = IOException("synthetic stop failure")
+
+            val stopFailure = runCatching { handle.stop() }.exceptionOrNull()
+
+            assertTrue(stopFailure is IOException)
+            assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+            assertNull(handle.state.value.progressPercent)
+            assertNull(handle.state.value.startupStage)
+        } finally {
             handle.close()
             directory.deleteRecursively()
         }
@@ -172,11 +199,14 @@ class QqPlatformPluginHandleRetryTest {
         var stopCalls: Int = 0
             private set
 
+        var stopFailure: Exception? = null
+
         override suspend fun awaitExit(timeoutMillis: Long): Int? = null
 
         override suspend fun stop() {
             delay(1)
             stopCalls += 1
+            stopFailure?.let { throw it }
             isAlive = false
         }
     }

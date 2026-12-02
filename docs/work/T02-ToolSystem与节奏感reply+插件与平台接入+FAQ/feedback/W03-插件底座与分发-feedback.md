@@ -231,3 +231,29 @@ Alpha Release 构建属性已在 README 记录为小写 `-PelymbotReleaseChannel
 | 公开索引与 Alpha 制品双源复验 | 匿名 HTTPS 完整读取 GitHub/Gitee raw 索引及 Release 附件；以打包 App 根公钥验签索引，并对 APK、QQ 插件包和定时任务插件包核对长度与 SHA-256 | App 版本 0.2.0-alpha.1，versionCode 2；GitHub `release-index` 提交 `109fd25`；Gitee 下载仓库 `main` 提交 `ac643d3` | 两个 raw 索引均 HTTP 200，均为 4,029 字节，SHA-256 `a77a4880ebc5bb7602721ba80f776eb1fa2aa30346e5ca7332c8f5310b085c7b`；打包 App 中的公开根 DER 验签通过。两源的三项制品均匿名完整下载，大小与 SHA-256 和本地签名包一致。GitHub 附件请求跳转至 `release-assets.githubusercontent.com`，Gitee 跳转至 `foruda.gitee.com` | GitHub 与 Gitee 提交；公开 raw 索引及 Release 附件响应 |
 
 本次覆盖公开 raw 索引和双源制品下载，不代表 App 端内索引读取或备用源故障恢复验收；设备内路径与备用故障注入未执行。T02.06 A12/A13 继续等待真实端内验收，不勾选。
+
+## 2026-12-02 下载进度 UI 状态契约
+
+- 在 `ElymBotUiService.kt` 增加 `ArtifactTransferProgress` 与 `ArtifactTransferPhase`（Downloading、Verifying、Installing）。`percentage` 从已下载和总字节数计算；总量未知或非正数时为 `null`，并将计算值限制在 0–100。`PluginManagementState.transferProgress` 以完整 `PluginReleaseReference` 为键，`AppUpdateState.transferProgress` 记录当前准备中的更新进度，默认值保持现有 fake/构造调用兼容。
+- `AppHostManagementUiService` 将插件下载 callback 透传到状态流；验签下载结束后切到 Installing，再进入插件运行时安装。每个 `pluginId` 同时只允许一个安装/升级操作，不同插件可并行；状态仍按具体 release reference 映射。目录刷新与状态重发使用活动进度快照，不覆盖下载进度。成功、失败和取消时均在 `finally` 清理活动键与进度，取消继续向上传播。
+- App 更新由当前 offer ID 占用唯一准备入口，将下载 callback 写入 `AppUpdateState.transferProgress`，准备结束或取消时清理进度与占用者；防止并发重复启动。
+- 新增 `PlatformUiLogicTest` 的百分比边界检查，以及 `OfficialPluginDistributionRepositoryTest` 的准确 release 键、同插件跨版本互斥、取消传播和进度清理用例。
+
+| 核验项 | 方法或操作 | 实际结果 | 证据 |
+| --- | --- | --- | --- |
+| Kotlin 单元测试与 App/AndroidTest 构建 | `:app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` | `BUILD SUCCESSFUL`；App JVM 28 项通过，无失败或跳过；App 与 AndroidTest APK 构建成功 | `PlatformUiLogicTest.kt`；`ResumableArtifactTransferTest.kt`；`OfficialAppUpdateServiceTest.kt` |
+| Android instrumentation | 安装 App 与 AndroidTest debug APK，在 `t02ScheduleUiProbe=true` 下运行 `ResumableArtifactTransferTest`、`OfficialAppUpdateServiceTest` 和 `OfficialPluginDistributionRepositoryTest` | Meizu Android 16 / API 36 / ARM64；`OK (25 tests)`，无跳过。包含本地签名 `.elymbot-plugin` 通过正式安装入口验签和安装 | 三个对应 AndroidTest 类 |
+
+### App 私有制品续传
+
+- `ResumableArtifactTransfer` 将未完成字节保存在 App 私有 `cacheDir/resumable-artifacts/`。`.part` 身份由制品类型、制品家族、签名版本和签名 SHA-256 共同确定；插件家族按 `publisherId + pluginId`，App 更新家族按 `packageName`。GitHub 与 Gitee 使用同一个身份和分片，主源传输失败后备用源从相同偏移继续。取消或连接中断保留分片；已完整的分片会先校验 SHA-256，再决定是否发起网络请求。整包摘要通过后才原子移交到插件或 App 更新目录；App updater 随后核对包名、版本和 App 签名，插件只读分发包的发布者签名仍由运行时安装阶段的 `PluginPackageStager` 核验。
+- 下载 URL 与每次重定向仍按其来源白名单检查，HTTP 客户端继续使用系统 TLS 校验；压缩编码设为 `identity`，使 Range 字节对应签名原始制品。摘要或签名不匹配不会尝试镜像。
+- HTTP `206` 仅在 `Content-Range` 的起始字节等于本地分片长度、结束字节等于签名大小减一、总长度等于签名大小且响应长度匹配时追加。请求带 Range 而服务返回 `200` 时截断旧分片并从零重新下载。`416` 会删除被拒绝分片；在服务报告长度不超过签名上限时最多发起一次完整 GET，报告长度超过签名大小则删除并终止。
+- 同一制品家族开始新的签名版本时清理非活动旧版本分片；并行活动分片和其他插件家族不受影响。剩余分片超过 7 天过期，分片总容量限制为 512 MiB。进度以签名总长度计算，包含已续传字节；网络阶段报告 `Downloading`，整包摘要与 App APK 身份核对报告 `Verifying`，整包 SHA-256 通过后插件 UI 进入 `Installing`，再由运行时安装执行原包签名核验。进度回调按 64 KiB 或 100 ms 节流。
+
+| 核验项 | 方法或操作 | 实际结果 | 证据 |
+| --- | --- | --- | --- |
+| 续传协议、字节进度和缓存所有权 | 本地 HTTP 合成响应覆盖有效 `206`、拒绝 Range 的 `200`、`416` 长度范围、超签名长度、摘要错误、取消、完整分片复用及同家族切版 | 有效 `206` 从精确偏移恢复并校验整包；`200` 重置为零；合规 `416` 只尝试一次完整请求，超签名长度清理后拒绝；摘要失败删除分片；取消保留部分字节；新版本清除同家族非活动旧分片并保留另一家族分片 | `ResumableArtifactTransferTest.kt` |
+| App 更新服务进度接线 | 本地签名索引与摘要错误 APK 输入，收集 `downloadAndVerify` callback | callback 报告真实下载字节和 `Verifying` 总长度；摘要错误拒绝且不请求 Gitee 镜像 | `OfficialAppUpdateServiceTest.kt` |
+
+本轮设备测试使用本地合成 HTTP 与本地签名插件输入，不代表公开 GitHub/Gitee 上的 App 更新或官方插件双源故障恢复验收。真实双源端内验证仍按 T02.06 A12/A13 待办记录。

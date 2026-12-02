@@ -4,8 +4,11 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.elymbot.android.ui.ArtifactTransferPhase
+import com.elymbot.android.ui.PluginDistributionStatus
 import com.elymbot.android.ui.PluginManagementActionResult
 import com.elymbot.android.ui.PluginManagementFailure
+import com.elymbot.android.ui.PluginReleaseOption
 import com.elymbot.android.ui.PluginReleaseReference
 import com.elymbot.android.ui.PluginRuntimeAvailability
 import java.io.BufferedInputStream
@@ -27,6 +30,7 @@ import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
@@ -38,6 +42,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -109,6 +114,99 @@ class OfficialPluginDistributionRepositoryTest {
                 assertEquals(1, server.requestCount("/tasks"))
                 assertEquals(PluginManagementActionResult.Completed, service.uninstallPlugin(reference.pluginId, deleteData = true))
                 assertTrue(service.pluginManagement.value.installed.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun pluginTransferProgressIsKeyedByReleaseAndClearedAfterCancellation() = runBlocking<Unit> {
+        val dexBytes = readTestDex()
+        val rootKey = newKeyPair()
+        val publisherKey = newKeyPair()
+        val firstReference = PluginReleaseReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")
+        val secondReference = PluginReleaseReference(PLUGIN_ID, PUBLISHER_ID, "1.1.0")
+        val firstPackage = signedDexPackage(publisherKey, firstReference.version, dexBytes)
+        val secondPackage = signedDexPackage(publisherKey, secondReference.version, dexBytes)
+
+        LocalHttpServer().use { server ->
+            val releases = listOf(
+                release(
+                    firstReference.version,
+                    publisherKey,
+                    firstPackage,
+                    "http://localhost:${server.port}/plugin/${firstReference.version}",
+                ),
+                release(
+                    secondReference.version,
+                    publisherKey,
+                    secondPackage,
+                    "http://localhost:${server.port}/plugin/${secondReference.version}",
+                ),
+            )
+            val directory = signedDirectory(rootKey, releases)
+            server.respond("/latest", 200, releaseApi(server.port, directory))
+            server.respond("/directory", 200, directory.bytes)
+            server.respond("/signature", 200, directory.signature)
+            val transferResponseGate = server.respondUntilReleased(
+                "/plugin/${firstReference.version}",
+                200,
+                firstPackage,
+            )
+            server.respond("/plugin/${secondReference.version}", 200, secondPackage)
+
+            isolatedContext().use { context ->
+                val configuration = configuration(rootKey, server.port)
+                val indexProvider = releaseIndexProvider(context, rootKey, server.port)
+                val manager = PluginRuntimeManager(context)
+                val service = AppHostManagementUiService(
+                    context,
+                    manager,
+                    OfficialPluginDistributionConfigurationLoad.Ready(configuration),
+                    OfficialPluginDistributionRepository(context, configuration, indexProvider),
+                    OfficialAppUpdateService(context, releaseIndexProvider = indexProvider),
+                    CoroutineScope(Job().apply { cancel() } + Dispatchers.IO),
+                )
+                service.restorePlugins()
+                service.refreshPluginDirectory()
+                assertEquals(PluginDistributionStatus.Ready, service.pluginManagement.value.directoryStatus)
+                assertEquals(
+                    setOf(firstReference, secondReference),
+                    service.pluginManagement.value.releases.map(PluginReleaseOption::reference).toSet(),
+                )
+
+                val installation = async(Dispatchers.IO) { service.installPlugin(firstReference) }
+                try {
+                    withTimeout(5_000) {
+                        while (server.requestCount("/plugin/${firstReference.version}") == 0 && !installation.isCompleted) {
+                            delay(10)
+                        }
+                    }
+                    val earlyResult = if (installation.isCompleted) runCatching { installation.await() }.toString() else null
+                    assertFalse("Install ended before the fixture transfer was held: $earlyResult", installation.isCompleted)
+                    assertEquals(1, server.requestCount("/plugin/${firstReference.version}"))
+                    val progress = service.pluginManagement.value.transferProgress
+                    assertEquals(setOf(firstReference), progress.keys)
+                    assertEquals(ArtifactTransferPhase.Downloading, progress[firstReference]?.phase)
+                    assertEquals(0L, progress[firstReference]?.downloadedBytes)
+                    assertEquals(firstPackage.size.toLong(), progress[firstReference]?.totalBytes)
+                    assertFalse(progress[firstReference]?.resumed ?: true)
+                    assertNull(progress[secondReference])
+                    assertEquals(
+                        PluginManagementActionResult.Rejected(PluginManagementFailure.InstallFailed),
+                        service.installPlugin(secondReference),
+                    )
+                    assertEquals(0, server.requestCount("/plugin/${secondReference.version}"))
+
+                    installation.cancel()
+                    transferResponseGate.countDown()
+                    withTimeout(5_000) { installation.join() }
+                    assertTrue(installation.isCancelled)
+                    assertTrue(service.pluginManagement.value.transferProgress.isEmpty())
+                } finally {
+                    installation.cancel()
+                    transferResponseGate.countDown()
+                    withTimeout(5_000) { installation.join() }
+                }
             }
         }
     }
@@ -711,6 +809,12 @@ class OfficialPluginDistributionRepositoryTest {
             responses[path] = Response(status, body, delayMillis)
         }
 
+        fun respondUntilReleased(path: String, status: Int, body: ByteArray): CountDownLatch {
+            val gate = CountDownLatch(1)
+            responses[path] = Response(status, body, responseGate = gate)
+            return gate
+        }
+
         fun requestCount(path: String): Int = requests[path]?.get() ?: 0
 
         private fun respond(socket: Socket) {
@@ -722,6 +826,7 @@ class OfficialPluginDistributionRepositoryTest {
             requests.computeIfAbsent(path) { AtomicInteger() }.incrementAndGet()
             val response = responses[path] ?: Response(404, byteArrayOf())
             if (response.delayMillis > 0) Thread.sleep(response.delayMillis)
+            response.responseGate?.await()
             val reason = when (response.status) {
                 200 -> "OK"
                 503 -> "Service Unavailable"
@@ -754,7 +859,12 @@ class OfficialPluginDistributionRepositoryTest {
             executor.shutdownNow()
         }
 
-        private data class Response(val status: Int, val body: ByteArray, val delayMillis: Long = 0L)
+        private data class Response(
+            val status: Int,
+            val body: ByteArray,
+            val delayMillis: Long = 0L,
+            val responseGate: CountDownLatch? = null,
+        )
     }
 
     private class TestStorageContext(base: Context) : ContextWrapper(base), Closeable {

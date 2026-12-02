@@ -60,6 +60,64 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 
+internal class QqStartupProgressTracker {
+    private var generation = 0L
+    private var progressPercent: Int? = null
+
+    @Synchronized
+    fun begin(): Long {
+        generation += 1
+        progressPercent = PREPARATION_START_PERCENT
+        return generation
+    }
+
+    @Synchronized
+    fun report(attempt: Long, candidatePercent: Int): Int? {
+        if (attempt != generation) return null
+        val current = progressPercent ?: return null
+        val next = maxOf(current, candidatePercent.coerceIn(PREPARATION_START_PERCENT, COMPLETE_PERCENT))
+        progressPercent = next
+        return next
+    }
+
+    @Synchronized
+    fun reportGuestSample(attempt: Long, guestPercent: Int?): Int? {
+        if (attempt != generation) return null
+        val current = progressPercent ?: return null
+        val candidate = guestPercent?.let(::mapGuestProgress) ?: current
+        val next = maxOf(current, candidate)
+        progressPercent = next
+        return next
+    }
+
+    @Synchronized
+    fun current(attempt: Long): Int? = progressPercent.takeIf { attempt == generation }
+
+    @Synchronized
+    fun currentAttempt(): Long? = generation.takeIf { progressPercent != null }
+
+    @Synchronized
+    fun isCurrent(attempt: Long): Boolean = attempt == generation && progressPercent != null
+
+    @Synchronized
+    fun invalidate(attempt: Long? = null) {
+        if (attempt == null || attempt == generation) {
+            generation += 1
+            progressPercent = null
+        }
+    }
+
+    companion object {
+        const val PREPARATION_START_PERCENT = 5
+        const val GUEST_START_PERCENT = 55
+        const val CONNECTING_PERCENT = 95
+        const val COMPLETE_PERCENT = 100
+
+        fun mapGuestProgress(progressPercent: Int): Int = GUEST_START_PERCENT +
+            (progressPercent.coerceIn(0, 100) * (CONNECTING_PERCENT - GUEST_START_PERCENT) / 100)
+    }
+}
+
 /** Public no-argument entrypoint declared by the signed QQ plugin package. */
 class QqPluginEntrypoint : PluginEntrypoint {
     override fun prepare(context: PluginHostContext): PluginHandle = QqPlatformPluginHandleImpl(context)
@@ -94,6 +152,8 @@ internal class QqPlatformPluginHandleImpl(
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val replayWakeups = Channel<Unit>(Channel.CONFLATED)
     private val qrChallengeLock = Any()
+    private val startupStateLock = Any()
+    private val startupProgress = QqStartupProgressTracker()
     private val closed = AtomicBoolean(false)
     private val mutableState = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.STOPPED))
 
@@ -137,21 +197,24 @@ internal class QqPlatformPluginHandleImpl(
                 startGuestLocked(runtimeHost)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) { stopGuestLocked() }
-                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
                 throw cancelled
             } catch (failure: Exception) {
                 cleanupAfterFailure()
-                mutableState.value = PlatformRuntimeState(
-                    phase = PlatformRuntimePhase.FAILED,
-                    failure = PlatformRuntimeFailure(
-                        reason = if (failure is QqRuntimePreparationException) {
-                            PlatformRuntimeFailureReason.ASSET_PREPARATION
-                        } else {
-                            PlatformRuntimeFailureReason.STARTUP
-                        },
-                        retryable = true,
-                    ),
-                )
+                synchronized(startupStateLock) {
+                    if (!closed.get()) {
+                        mutableState.value = PlatformRuntimeState(
+                            phase = PlatformRuntimePhase.FAILED,
+                            failure = PlatformRuntimeFailure(
+                                reason = if (failure is QqRuntimePreparationException) {
+                                    PlatformRuntimeFailureReason.ASSET_PREPARATION
+                                } else {
+                                    PlatformRuntimeFailureReason.STARTUP
+                                },
+                                retryable = true,
+                            ),
+                        )
+                    }
+                }
                 throw failure
             }
         }
@@ -159,11 +222,17 @@ internal class QqPlatformPluginHandleImpl(
 
     override suspend fun refreshLogin() {
         check(guestProcess?.isAlive == true) { "QQ runtime is not running" }
+        val attempt = startupProgress.currentAttempt() ?: return
         clearQrChallengeCache()
         inboundAdapter.clearStashes()
-        mutableState.value = mutableState.value.copy(accountId = null, loginChallenge = null)
+        synchronized(startupStateLock) {
+            if (!startupProgress.isCurrent(attempt) || guestProcess?.isAlive != true) return
+            mutableState.value = mutableState.value.copy(accountId = null, loginChallenge = null)
+        }
         loginApi.refreshQr()
-        refreshObservedLoginState()
+        if (startupProgress.isCurrent(attempt) && guestProcess?.isAlive == true) {
+            refreshObservedLoginState(attempt)
+        }
     }
 
     override suspend fun stop() {
@@ -182,21 +251,24 @@ internal class QqPlatformPluginHandleImpl(
                 startGuestLocked(host)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) { stopGuestLocked() }
-                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
                 throw cancelled
             } catch (failure: Exception) {
                 cleanupAfterFailure()
-                mutableState.value = PlatformRuntimeState(
-                    phase = PlatformRuntimePhase.FAILED,
-                    failure = PlatformRuntimeFailure(
-                        if (failure is QqRuntimePreparationException) {
-                            PlatformRuntimeFailureReason.ASSET_PREPARATION
-                        } else {
-                            PlatformRuntimeFailureReason.STARTUP
-                        },
-                        retryable = true,
-                    ),
-                )
+                synchronized(startupStateLock) {
+                    if (!closed.get()) {
+                        mutableState.value = PlatformRuntimeState(
+                            phase = PlatformRuntimePhase.FAILED,
+                            failure = PlatformRuntimeFailure(
+                                if (failure is QqRuntimePreparationException) {
+                                    PlatformRuntimeFailureReason.ASSET_PREPARATION
+                                } else {
+                                    PlatformRuntimeFailureReason.STARTUP
+                                },
+                                retryable = true,
+                            ),
+                        )
+                    }
+                }
                 throw failure
             }
         }
@@ -216,21 +288,24 @@ internal class QqPlatformPluginHandleImpl(
                 startGuestLocked(host)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) { stopGuestLocked() }
-                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
                 throw cancelled
             } catch (failure: Exception) {
                 cleanupAfterFailure()
-                mutableState.value = PlatformRuntimeState(
-                    phase = PlatformRuntimePhase.FAILED,
-                    failure = PlatformRuntimeFailure(
-                        if (failure is QqRuntimePreparationException) {
-                            PlatformRuntimeFailureReason.ASSET_PREPARATION
-                        } else {
-                            PlatformRuntimeFailureReason.STARTUP
-                        },
-                        retryable = true,
-                    ),
-                )
+                synchronized(startupStateLock) {
+                    if (!closed.get()) {
+                        mutableState.value = PlatformRuntimeState(
+                            phase = PlatformRuntimePhase.FAILED,
+                            failure = PlatformRuntimeFailure(
+                                if (failure is QqRuntimePreparationException) {
+                                    PlatformRuntimeFailureReason.ASSET_PREPARATION
+                                } else {
+                                    PlatformRuntimeFailureReason.STARTUP
+                                },
+                                retryable = true,
+                            ),
+                        )
+                    }
+                }
                 throw IOException("QQ logout restart failed", failure)
             }
 
@@ -244,11 +319,22 @@ internal class QqPlatformPluginHandleImpl(
                     null
                 }
                 if (guestProcess?.isAlive == true && login != null && !login.isLoggedIn) {
-                    mutableState.value = PlatformRuntimeState(
-                        phase = PlatformRuntimePhase.WAITING_FOR_LOGIN,
-                        progressPercent = readProgress(),
-                        loginChallenge = loginChallenge(login.qrContent),
-                    )
+                    val attempt = startupProgress.currentAttempt() ?: return@withLock
+                    val challenge = loginChallenge(login.qrContent)
+                    readProgress(attempt)
+                    synchronized(startupStateLock) {
+                        if (!startupProgress.isCurrent(attempt)) return@withLock
+                        val currentProgress = if (challenge != null) {
+                            reportStartupProgress(attempt, QqStartupProgressTracker.COMPLETE_PERCENT)
+                        } else {
+                            startupProgress.current(attempt)
+                        } ?: return@withLock
+                        mutableState.value = PlatformRuntimeState(
+                            phase = PlatformRuntimePhase.WAITING_FOR_LOGIN,
+                            progressPercent = currentProgress,
+                            loginChallenge = challenge,
+                        )
+                    }
                     return@withLock
                 }
             }
@@ -345,7 +431,10 @@ internal class QqPlatformPluginHandleImpl(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         inboundAdapter.clearStashes()
-        mutableState.value = mutableState.value.copy(phase = PlatformRuntimePhase.STOPPING)
+        synchronized(startupStateLock) {
+            startupProgress.invalidate()
+            mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPING)
+        }
         oneBotServer?.close()
         val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         cleanupScope.launch {
@@ -366,7 +455,9 @@ internal class QqPlatformPluginHandleImpl(
                 }
                 runtimeScope.cancel()
                 clearQrChallengeCache()
-                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+                synchronized(startupStateLock) {
+                    mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+                }
             }
             cleanupScope.cancel()
         }
@@ -382,31 +473,53 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     private suspend fun startGuestLocked(host: PlatformRuntimeHost) {
-        mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.PREPARING)
+        val attempt = synchronized(startupStateLock) {
+            check(!closed.get()) { "QQ plugin installation is closed" }
+            val currentAttempt = startupProgress.begin()
+            mutableState.value = PlatformRuntimeState(
+                phase = PlatformRuntimePhase.PREPARING,
+                progressPercent = QqStartupProgressTracker.PREPARATION_START_PERCENT,
+            )
+            currentAttempt
+        }
+        oneBotServer?.close()
+        oneBotServer = null
         val preparationOverride = runtimeAssetPreparationOverride
         if (preparationOverride == null) {
-            withContext(Dispatchers.IO) { assets.prepare() }
+            withContext(Dispatchers.IO) { assets.prepare { progress -> reportStartupProgress(attempt, progress) } }
         } else {
             preparationOverride()
         }
         currentCoroutineContext().ensureActive()
         check(!closed.get()) { "QQ plugin installation is closed" }
+        reportStartupProgress(attempt, 50)
         val serverStartOverride = oneBotServerStartOverride
-        if (serverStartOverride == null) ensureOneBotServer() else serverStartOverride()
-        mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STARTING, progressPercent = 0)
+        if (serverStartOverride == null) ensureOneBotServer(attempt) else serverStartOverride()
+        assets.resetGuestProgress()
+        val guestStartProgress = reportStartupProgress(attempt, QqStartupProgressTracker.GUEST_START_PERCENT)
+            ?: throw CancellationException("QQ runtime startup attempt is no longer active")
+        synchronized(startupStateLock) {
+            if (!startupProgress.isCurrent(attempt)) {
+                throw CancellationException("QQ runtime startup attempt is no longer active")
+            }
+            mutableState.value = PlatformRuntimeState(
+                phase = PlatformRuntimePhase.STARTING,
+                progressPercent = maxOf(guestStartProgress, startupProgress.current(attempt) ?: guestStartProgress),
+            )
+        }
         launchGuest(host)
         currentCoroutineContext().ensureActive()
-        startMonitor()
+        startMonitor(attempt)
         startStashReplay()
         wakeStashReplayIfPending()
     }
 
-    private fun ensureOneBotServer() {
+    private fun ensureOneBotServer(attempt: Long) {
         if (oneBotServer?.isConnected == true || oneBotServer != null) return
         if (activeInboundSink == null) throw IllegalStateException("QQ inbound sink is unavailable")
         val server = QqOneBotReverseWebSocketServer(
             onEvent = ::acceptOneBotPayload,
-            onConnectionChanged = ::onOneBotConnectionChanged,
+            onConnectionChanged = { connected -> onOneBotConnectionChanged(attempt, connected) },
             token = assets.oneBotToken(),
         )
         server.start(runtimeScope)
@@ -459,27 +572,32 @@ internal class QqPlatformPluginHandleImpl(
         if (inboundAdapter.hasPendingStash()) replayWakeups.trySend(Unit)
     }
 
-    private fun startMonitor() {
+    private fun startMonitor(attempt: Long) {
         monitorJob?.cancel()
         monitorJob = runtimeScope.launch {
-            monitorRuntime()
+            monitorRuntime(attempt)
         }
     }
 
-    private suspend fun monitorRuntime() {
-        while (currentCoroutineContext().isActive && !closed.get()) {
+    private suspend fun monitorRuntime(attempt: Long) {
+        while (currentCoroutineContext().isActive && !closed.get() && startupProgress.isCurrent(attempt)) {
             val process = guestProcess
             if (process == null || !process.isAlive) {
-                inboundAdapter.clearStashes()
                 operationMutex.withLock {
-                    mutableState.value = PlatformRuntimeState(
-                        phase = PlatformRuntimePhase.FAILED,
-                        failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.STARTUP, retryable = true),
-                    )
+                    synchronized(startupStateLock) {
+                        if (!startupProgress.isCurrent(attempt)) return@withLock
+                        startupProgress.invalidate(attempt)
+                        inboundAdapter.clearStashes()
+                        mutableState.value = PlatformRuntimeState(
+                            phase = PlatformRuntimePhase.FAILED,
+                            failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.STARTUP, retryable = true),
+                        )
+                    }
                 }
                 return
             }
-            val progress = readProgress()
+            readProgress(attempt)
+            if (!startupProgress.isCurrent(attempt)) return
             if (loginApi.isReachable()) {
                 try {
                     val login = loginApi.status()
@@ -491,55 +609,76 @@ internal class QqPlatformPluginHandleImpl(
                         loginChallenge(login.qrContent)
                     }
                     operationMutex.withLock {
-                        val accountId = verifiedAccount?.takeIf(::isCurrentOneBotAccount)?.accountId
-                        clearStashesForAccountChange(login.isLoggedIn, accountId)
-                        mutableState.value = PlatformRuntimeState(
-                            phase = when {
-                                accountId != null -> PlatformRuntimePhase.CONNECTED
-                                login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
-                                login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
-                                else -> PlatformRuntimePhase.STARTING
-                            },
-                            progressPercent = progress,
-                            accountId = accountId,
-                            loginChallenge = challenge,
-                        )
+                        synchronized(startupStateLock) {
+                            if (!startupProgress.isCurrent(attempt)) return@withLock
+                            val accountId = verifiedAccount?.takeIf(::isCurrentOneBotAccount)?.accountId
+                            clearStashesForAccountChange(login.isLoggedIn, accountId)
+                            val currentProgress = when {
+                                accountId != null || challenge != null ->
+                                    reportStartupProgress(attempt, QqStartupProgressTracker.COMPLETE_PERCENT)
+                                login.isLoggedIn ->
+                                    reportStartupProgress(attempt, QqStartupProgressTracker.CONNECTING_PERCENT)
+                                else -> startupProgress.current(attempt)
+                            } ?: return@withLock
+                            mutableState.value = PlatformRuntimeState(
+                                phase = when {
+                                    accountId != null -> PlatformRuntimePhase.CONNECTED
+                                    login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
+                                    login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
+                                    else -> PlatformRuntimePhase.STARTING
+                                },
+                                progressPercent = currentProgress,
+                                accountId = accountId,
+                                loginChallenge = challenge,
+                            )
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    inboundAdapter.clearStashes()
                     operationMutex.withLock {
-                        mutableState.value = mutableState.value.copy(
-                            phase = if (oneBotServer?.isConnected == true) {
-                                PlatformRuntimePhase.CONNECTING
-                            } else {
-                                PlatformRuntimePhase.STARTING
-                            },
-                            progressPercent = progress,
-                            accountId = null,
-                            loginChallenge = null,
-                            failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
-                        )
+                        synchronized(startupStateLock) {
+                            if (!startupProgress.isCurrent(attempt)) return@withLock
+                            inboundAdapter.clearStashes()
+                            val currentProgress = startupProgress.current(attempt) ?: return@withLock
+                            val connected = oneBotServer?.isConnected == true
+                            if (connected) reportStartupProgress(attempt, QqStartupProgressTracker.CONNECTING_PERCENT)
+                            mutableState.value = mutableState.value.copy(
+                                phase = if (connected) PlatformRuntimePhase.CONNECTING else PlatformRuntimePhase.STARTING,
+                                progressPercent = maxOf(
+                                    mutableState.value.progressPercent ?: 0,
+                                    startupProgress.current(attempt) ?: currentProgress,
+                                ),
+                                accountId = null,
+                                loginChallenge = null,
+                                failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
+                            )
+                        }
                     }
                 }
             } else {
-                clearQrChallengeCache()
-                inboundAdapter.clearStashes()
                 operationMutex.withLock {
-                    mutableState.value = mutableState.value.copy(
-                        phase = PlatformRuntimePhase.STARTING,
-                        progressPercent = progress,
-                        accountId = null,
-                        loginChallenge = null,
-                    )
+                    synchronized(startupStateLock) {
+                        if (!startupProgress.isCurrent(attempt)) return@withLock
+                        clearQrChallengeCache()
+                        inboundAdapter.clearStashes()
+                        mutableState.value = mutableState.value.copy(
+                            phase = PlatformRuntimePhase.STARTING,
+                            progressPercent = maxOf(
+                                mutableState.value.progressPercent ?: 0,
+                                startupProgress.current(attempt) ?: return@withLock,
+                            ),
+                            accountId = null,
+                            loginChallenge = null,
+                        )
+                    }
                 }
             }
             delay(LOGIN_POLL_INTERVAL_MILLIS)
         }
     }
 
-    private suspend fun refreshObservedLoginState() {
+    private suspend fun refreshObservedLoginState(attempt: Long) {
         if (!loginApi.isReachable()) throw IOException("NapCat login service is not available")
         val login = loginApi.status()
         val verifiedAccount = resolveOneBotAccount(login)
@@ -550,36 +689,54 @@ internal class QqPlatformPluginHandleImpl(
             loginChallenge(login.qrContent)
         }
         operationMutex.withLock {
-            val accountId = verifiedAccount?.takeIf(::isCurrentOneBotAccount)?.accountId
-            clearStashesForAccountChange(login.isLoggedIn, accountId)
-            mutableState.value = PlatformRuntimeState(
-                phase = when {
-                    accountId != null -> PlatformRuntimePhase.CONNECTED
-                    login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
-                    login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
-                    else -> PlatformRuntimePhase.STARTING
-                },
-                progressPercent = readProgress(),
-                accountId = accountId,
-                loginChallenge = challenge,
-            )
+            synchronized(startupStateLock) {
+                if (!startupProgress.isCurrent(attempt)) return@withLock
+                val accountId = verifiedAccount?.takeIf(::isCurrentOneBotAccount)?.accountId
+                clearStashesForAccountChange(login.isLoggedIn, accountId)
+                val currentProgress = when {
+                    accountId != null || challenge != null ->
+                        reportStartupProgress(attempt, QqStartupProgressTracker.COMPLETE_PERCENT)
+                    login.isLoggedIn ->
+                        reportStartupProgress(attempt, QqStartupProgressTracker.CONNECTING_PERCENT)
+                    else -> startupProgress.current(attempt)
+                } ?: return@withLock
+                mutableState.value = PlatformRuntimeState(
+                    phase = when {
+                        accountId != null -> PlatformRuntimePhase.CONNECTED
+                        login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
+                        login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
+                        else -> PlatformRuntimePhase.STARTING
+                    },
+                    progressPercent = currentProgress,
+                    accountId = accountId,
+                    loginChallenge = challenge,
+                )
+            }
         }
     }
 
     private suspend fun stopGuestLocked() {
-        inboundAdapter.clearStashes()
-        monitorJob?.cancelAndJoin()
-        monitorJob = null
-        stashReplayJob?.cancelAndJoin()
-        stashReplayJob = null
-        oneBotServer?.close()
-        oneBotServer = null
-        guestProcess?.let { process ->
-            guestProcess = null
-            process.stop()
+        synchronized(startupStateLock) {
+            startupProgress.invalidate()
         }
-        clearQrChallengeCache()
-        mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+        try {
+            inboundAdapter.clearStashes()
+            monitorJob?.cancelAndJoin()
+            monitorJob = null
+            stashReplayJob?.cancelAndJoin()
+            stashReplayJob = null
+            oneBotServer?.close()
+            oneBotServer = null
+            guestProcess?.let { process ->
+                guestProcess = null
+                process.stop()
+            }
+        } finally {
+            clearQrChallengeCache()
+            synchronized(startupStateLock) {
+                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+            }
+        }
     }
 
     private fun loginChallenge(content: String?): PlatformLoginChallenge? {
@@ -615,28 +772,65 @@ internal class QqPlatformPluginHandleImpl(
         }
     }
 
-    private fun readProgress(): Int? = runCatching {
-        val file = assets.guestProgressFile()
-        if (!file.isFile || file.length() > MAX_PROGRESS_FILE_BYTES) return null
-        file.readText(Charsets.UTF_8).trim().toIntOrNull()?.coerceIn(0, 100)
-    }.getOrNull()
+    private fun readProgress(attempt: Long): Int? {
+        val guestProgress = runCatching {
+            val file = assets.guestProgressFile()
+            if (!file.isFile || file.length() > MAX_PROGRESS_FILE_BYTES) null
+            else file.readText(Charsets.UTF_8).trim().toIntOrNull()?.coerceIn(0, 100)
+        }.getOrNull()
+        return reportGuestProgress(attempt, guestProgress)
+    }
 
-    private fun onOneBotConnectionChanged(connected: Boolean) {
+    private fun reportStartupProgress(attempt: Long, candidatePercent: Int): Int? = synchronized(startupStateLock) {
+        val progress = startupProgress.report(attempt, candidatePercent) ?: return@synchronized null
+        publishProgress(progress)
+        progress
+    }
+
+    private fun reportGuestProgress(attempt: Long, guestPercent: Int?): Int? = synchronized(startupStateLock) {
+        val progress = startupProgress.reportGuestSample(attempt, guestPercent) ?: return@synchronized null
+        publishProgress(progress)
+        progress
+    }
+
+    private fun publishProgress(progress: Int) {
         val current = mutableState.value
-        if (current.phase == PlatformRuntimePhase.STOPPED || current.phase == PlatformRuntimePhase.STOPPING ||
-            current.phase == PlatformRuntimePhase.FAILED
-        ) return
-        inboundAdapter.clearStashes()
-        mutableState.value = if (connected) {
-            current.copy(phase = PlatformRuntimePhase.CONNECTING, accountId = null, failure = null)
-        } else if (current.phase == PlatformRuntimePhase.CONNECTED || current.accountId != null) {
-            current.copy(
-                phase = PlatformRuntimePhase.CONNECTING,
-                accountId = null,
-                failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
-            )
-        } else {
-            current.copy(accountId = null)
+        if (current.phase == PlatformRuntimePhase.PREPARING ||
+            current.phase == PlatformRuntimePhase.STARTING ||
+            current.phase == PlatformRuntimePhase.CONNECTING ||
+            current.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN ||
+            current.phase == PlatformRuntimePhase.CONNECTED
+        ) {
+            val monotonicProgress = maxOf(current.progressPercent ?: 0, progress)
+            mutableState.value = current.copy(progressPercent = monotonicProgress)
+        }
+    }
+
+    private fun onOneBotConnectionChanged(attempt: Long, connected: Boolean) {
+        synchronized(startupStateLock) {
+            if (!startupProgress.isCurrent(attempt)) return
+            val current = mutableState.value
+            if (current.phase == PlatformRuntimePhase.STOPPED || current.phase == PlatformRuntimePhase.STOPPING ||
+                current.phase == PlatformRuntimePhase.FAILED
+            ) return
+            inboundAdapter.clearStashes()
+            mutableState.value = if (connected) {
+                val progress = reportStartupProgress(attempt, QqStartupProgressTracker.CONNECTING_PERCENT) ?: return
+                current.copy(
+                    phase = PlatformRuntimePhase.CONNECTING,
+                    progressPercent = maxOf(current.progressPercent ?: 0, progress),
+                    accountId = null,
+                    failure = null,
+                )
+            } else if (current.phase == PlatformRuntimePhase.CONNECTED || current.accountId != null) {
+                current.copy(
+                    phase = PlatformRuntimePhase.CONNECTING,
+                    accountId = null,
+                    failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
+                )
+            } else {
+                current.copy(accountId = null)
+            }
         }
     }
 

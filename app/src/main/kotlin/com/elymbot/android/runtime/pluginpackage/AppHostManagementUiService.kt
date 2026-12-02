@@ -3,6 +3,8 @@ package com.elymbot.android.runtime.pluginpackage
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import com.elymbot.android.ui.ArtifactTransferPhase
+import com.elymbot.android.ui.ArtifactTransferProgress
 import com.elymbot.android.ui.AppUpdateCandidate
 import com.elymbot.android.ui.AppUpdateInstallFailure
 import com.elymbot.android.ui.AppUpdateInstallResult
@@ -54,11 +56,14 @@ internal class AppHostManagementUiService(
     private val stateLock = Any()
     private val updateCheckLock = Mutex()
     private val directoryLock = Mutex()
+    private val activePluginInstallIds = mutableSetOf<String>()
+    private val activePluginTransferProgress = mutableMapOf<PluginReleaseReference, ArtifactTransferProgress>()
     private val updateOffers = mutableMapOf<String, AppUpdateOffer>()
     private val verifiedUpdates = mutableMapOf<String, VerifiedAppUpdateApk>()
     private val updateTickets = appContext.getSharedPreferences(UPDATE_TICKETS_PREFERENCES, Context.MODE_PRIVATE)
     private var directorySnapshot: PluginDirectorySnapshot? = null
     private var completedUpdateCheck = false
+    private var appUpdateDownloadOwner: String? = null
 
     private val mutablePluginManagement = MutableStateFlow(initialPluginManagementState())
     val pluginManagement: StateFlow<PluginManagementState> = mutablePluginManagement.asStateFlow()
@@ -108,18 +113,33 @@ internal class AppHostManagementUiService(
         val packageReference = reference.toPackageReference()
         val expectation = distributionRepository.resolveExpectation(packageReference)
             ?: return PluginManagementActionResult.Rejected(PluginManagementFailure.ReleaseNotVerified)
-        return try {
-            distributionRepository.downloadPlugin(packageReference).use { download ->
+        if (!startPluginTransfer(reference)) {
+            return PluginManagementActionResult.Rejected(PluginManagementFailure.InstallFailed)
+        }
+        var latestProgress = ArtifactTransferProgress(
+            phase = ArtifactTransferPhase.Downloading,
+            downloadedBytes = 0,
+            totalBytes = null,
+        )
+        val result = try {
+            distributionRepository.downloadPlugin(packageReference) { progress ->
+                latestProgress = progress
+                publishPluginTransferProgress(reference, progress)
+            }.use { download ->
+                latestProgress = latestProgress.copy(phase = ArtifactTransferPhase.Installing)
+                publishPluginTransferProgress(reference, latestProgress)
                 runtimeManager.install(download.packageFile, expectation)
             }
-            publishPluginManagementState()
             PluginManagementActionResult.Completed
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            publishPluginManagementState()
             PluginManagementActionResult.Rejected(PluginManagementFailure.InstallFailed)
+        } finally {
+            finishPluginTransfer(reference)
         }
+        publishPluginManagementState()
+        return result
     }
 
     suspend fun enablePlugin(pluginId: String): PluginManagementActionResult {
@@ -186,29 +206,53 @@ internal class AppHostManagementUiService(
 
     suspend fun prepareAppUpdateInstall(offerId: String): AppUpdateInstallResult {
         if (!canRequestAppUpdateInstall()) return AppUpdateInstallResult.InstallerPermissionRequired
-        return updateCheckLock.withLock {
-            val offer = updateOffers[offerId]
-                ?: return@withLock AppUpdateInstallResult.Rejected(AppUpdateInstallFailure.OfferExpired)
-            var verified: VerifiedAppUpdateApk? = null
-            try {
-                val downloaded = appUpdateService.downloadAndVerify(offer)
-                verified = downloaded
-                val ticketId = UUID.randomUUID().toString()
-                val intent = appUpdateService.installerIntent(appContext, downloaded)
-                synchronized(stateLock) { verifiedUpdates[ticketId] = downloaded }
-                updateTickets.edit()
-                    .putString(ticketId, "${downloaded.versionCode}|${downloaded.packageFile.name}")
-                    .commit()
-                AppUpdateInstallResult.Ready(
-                    AppUpdateInstallTicket(ticketId, intent, downloaded.versionCode, downloaded.versionName),
-                )
-            } catch (cancelled: CancellationException) {
-                verified?.close()
-                throw cancelled
-            } catch (_: Exception) {
-                verified?.close()
-                AppUpdateInstallResult.Rejected(AppUpdateInstallFailure.DownloadFailed)
+        val claimed = synchronized(stateLock) {
+            if (appUpdateDownloadOwner != null) {
+                false
+            } else {
+                appUpdateDownloadOwner = offerId
+                true
             }
+        }
+        if (!claimed) return AppUpdateInstallResult.Rejected(AppUpdateInstallFailure.DownloadFailed)
+
+        return try {
+            updateCheckLock.withLock {
+                val offer = updateOffers[offerId]
+                    ?: return@withLock AppUpdateInstallResult.Rejected(AppUpdateInstallFailure.OfferExpired)
+                publishAppUpdateTransferProgress(
+                    offerId,
+                    ArtifactTransferProgress(
+                        phase = ArtifactTransferPhase.Downloading,
+                        downloadedBytes = 0,
+                        totalBytes = offer.downloadSize.takeIf { it > 0 },
+                    ),
+                )
+                var verified: VerifiedAppUpdateApk? = null
+                try {
+                    val downloaded = appUpdateService.downloadAndVerify(offer) { progress ->
+                        publishAppUpdateTransferProgress(offerId, progress)
+                    }
+                    verified = downloaded
+                    val ticketId = UUID.randomUUID().toString()
+                    val intent = appUpdateService.installerIntent(appContext, downloaded)
+                    synchronized(stateLock) { verifiedUpdates[ticketId] = downloaded }
+                    updateTickets.edit()
+                        .putString(ticketId, "${downloaded.versionCode}|${downloaded.packageFile.name}")
+                        .commit()
+                    AppUpdateInstallResult.Ready(
+                        AppUpdateInstallTicket(ticketId, intent, downloaded.versionCode, downloaded.versionName),
+                    )
+                } catch (cancelled: CancellationException) {
+                    verified?.close()
+                    throw cancelled
+                } catch (_: Exception) {
+                    verified?.close()
+                    AppUpdateInstallResult.Rejected(AppUpdateInstallFailure.DownloadFailed)
+                }
+            }
+        } finally {
+            finishAppUpdateTransfer(offerId)
         }
     }
 
@@ -270,7 +314,59 @@ internal class AppHostManagementUiService(
                 usingLastGoodDirectory = snapshot?.usingLastGoodDirectory ?: false,
                 releases = releases,
                 installed = installedWithUpdates,
+                transferProgress = activePluginTransferProgress.toMap(),
             )
+        }
+    }
+
+    private fun startPluginTransfer(reference: PluginReleaseReference): Boolean = synchronized(stateLock) {
+        if (!activePluginInstallIds.add(reference.pluginId)) return@synchronized false
+        activePluginTransferProgress[reference] = ArtifactTransferProgress(
+            phase = ArtifactTransferPhase.Downloading,
+            downloadedBytes = 0,
+            totalBytes = null,
+        )
+        mutablePluginManagement.value = mutablePluginManagement.value.copy(
+            transferProgress = activePluginTransferProgress.toMap(),
+        )
+        true
+    }
+
+    private fun publishPluginTransferProgress(
+        reference: PluginReleaseReference,
+        progress: ArtifactTransferProgress,
+    ) {
+        synchronized(stateLock) {
+            if (reference !in activePluginTransferProgress) return
+            activePluginTransferProgress[reference] = progress
+            mutablePluginManagement.value = mutablePluginManagement.value.copy(
+                transferProgress = activePluginTransferProgress.toMap(),
+            )
+        }
+    }
+
+    private fun finishPluginTransfer(reference: PluginReleaseReference) {
+        synchronized(stateLock) {
+            activePluginInstallIds.remove(reference.pluginId)
+            activePluginTransferProgress.remove(reference)
+            mutablePluginManagement.value = mutablePluginManagement.value.copy(
+                transferProgress = activePluginTransferProgress.toMap(),
+            )
+        }
+    }
+
+    private fun publishAppUpdateTransferProgress(offerId: String, progress: ArtifactTransferProgress) {
+        synchronized(stateLock) {
+            if (appUpdateDownloadOwner != offerId) return
+            mutableAppUpdate.value = mutableAppUpdate.value.copy(transferProgress = progress)
+        }
+    }
+
+    private fun finishAppUpdateTransfer(offerId: String) {
+        synchronized(stateLock) {
+            if (appUpdateDownloadOwner != offerId) return
+            appUpdateDownloadOwner = null
+            mutableAppUpdate.value = mutableAppUpdate.value.copy(transferProgress = null)
         }
     }
 

@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.elymbot.android.ui.ArtifactTransferPhase
+import com.elymbot.android.ui.ArtifactTransferProgress
 import com.elymbot.android.ui.AppUpdateUiStatus
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -243,8 +245,16 @@ class OfficialAppUpdateServiceTest {
         try {
             val badDigest = service.checkForUpdate()
             assertEquals(AppUpdateStatus.UPDATE_AVAILABLE, badDigest.status)
-            val downloadFailure = runCatching { service.downloadAndVerify(requireNotNull(badDigest.availableUpdate)) }.exceptionOrNull()
+            val progress = mutableListOf<ArtifactTransferProgress>()
+            val downloadFailure = runCatching {
+                service.downloadAndVerify(requireNotNull(badDigest.availableUpdate)) { progress.add(it) }
+            }.exceptionOrNull()
             assertNotNull(downloadFailure)
+            assertTrue(progress.any { it.phase == ArtifactTransferPhase.Downloading && it.downloadedBytes == apkBytes.size.toLong() })
+            assertTrue(progress.any {
+                it.phase == ArtifactTransferPhase.Verifying &&
+                    it.downloadedBytes == apkBytes.size.toLong() && it.totalBytes == apkBytes.size.toLong()
+            })
             assertEquals(1, server.requestCount("/app.apk"))
             assertEquals(0, server.requestCount("/mirror.apk"))
 

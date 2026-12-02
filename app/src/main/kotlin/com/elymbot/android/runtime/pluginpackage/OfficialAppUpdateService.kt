@@ -9,15 +9,12 @@ import android.os.Build
 import androidx.core.content.FileProvider
 import java.io.Closeable
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
-import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import com.elymbot.android.ui.ArtifactTransferProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -204,7 +201,10 @@ internal class OfficialAppUpdateService(
     }
 
     /** Call only after the user confirms the available release. */
-    suspend fun downloadAndVerify(offer: AppUpdateOffer): VerifiedAppUpdateApk {
+    suspend fun downloadAndVerify(
+        offer: AppUpdateOffer,
+        onProgress: (ArtifactTransferProgress) -> Unit = {},
+    ): VerifiedAppUpdateApk {
         if (offer.ownerToken !== serviceToken || currentOffer !== offer) {
             throw AppUpdateException("Update offer is no longer current")
         }
@@ -218,34 +218,57 @@ internal class OfficialAppUpdateService(
 
         val pendingFile = AtomicReference<File?>(null)
         return try {
-            val file = withContext(Dispatchers.IO) {
-                val output = createTemporaryApk()
-                pendingFile.set(output)
-                try {
-                    try {
-                        downloadAndVerifyBytes(offer, offer.downloadUrl, AppDownloadSource.GITHUB, output)
-                    } catch (failure: AppTransferFailure) {
-                        val mirror = offer.mirrorDownloadUrl ?: throw failure
-                        downloadAndVerifyBytes(offer, mirror, AppDownloadSource.GITEE, output)
-                    }
-                    if (!output.setReadable(false, false) || !output.setReadable(true, true) ||
-                        !output.setWritable(false, false) || output.canWrite()
-                    ) {
-                        throw AppUpdateException("Verified APK permissions could not be applied")
-                    }
-                    verifyDownloadedApk(output, offer)
-                    output
-                } catch (failure: Throwable) {
-                    output.delete()
-                    pendingFile.set(null)
-                    throw failure
+            val sources = buildList {
+                add(
+                    ArtifactTransferSource(offer.downloadUrl) { value ->
+                        isAllowedAppUrl(value, configuration.allowInsecureLocalhostForTests, AppDownloadSource.GITHUB)
+                    },
+                )
+                offer.mirrorDownloadUrl?.let { url ->
+                    add(
+                        ArtifactTransferSource(url) { value ->
+                            isAllowedAppUrl(value, configuration.allowInsecureLocalhostForTests, AppDownloadSource.GITEE)
+                        },
+                    )
                 }
+            }
+            val file = ResumableArtifactTransfer.download(
+                context = appContext,
+                kind = ArtifactTransferKind.APP_UPDATE,
+                familyId = offer.packageName,
+                signedVersion = "${offer.versionCode}-${offer.versionName}",
+                signedSha256 = offer.downloadSha256,
+                expectedSize = offer.downloadSize,
+                maxBytes = MAX_APK_BYTES,
+                sources = sources,
+                destinationDirectoryName = APP_UPDATE_DIRECTORY,
+                destinationPrefix = "elymbot-update-",
+                destinationSuffix = ".apk",
+                onProgress = onProgress,
+                onHandoff = pendingFile::set,
+            )
+            withContext(Dispatchers.IO) {
+                if (!file.setReadable(false, false) || !file.setReadable(true, true) ||
+                    !file.setWritable(false, false) || file.canWrite()
+                ) {
+                    throw AppUpdateException("Verified APK permissions could not be applied")
+                }
+                verifyDownloadedApk(file, offer)
             }
             currentCoroutineContext().ensureActive()
             pendingFile.set(null)
             VerifiedAppUpdateApk(file, offer.versionCode, offer.versionName, serviceToken)
         } catch (failure: CancellationException) {
             withContext(NonCancellable + Dispatchers.IO) { pendingFile.getAndSet(null)?.delete() }
+            throw failure
+        } catch (failure: ArtifactIntegrityFailure) {
+            pendingFile.getAndSet(null)?.delete()
+            invalid(AppUpdateFailure.RELEASE_ASSET_DIGEST)
+        } catch (failure: ArtifactTransferFailure) {
+            pendingFile.getAndSet(null)?.delete()
+            throw AppTransferFailure("App release transfer failed", failure)
+        } catch (failure: Throwable) {
+            pendingFile.getAndSet(null)?.delete()
             throw failure
         }
     }
@@ -326,111 +349,6 @@ internal class OfficialAppUpdateService(
         }
     }
 
-    private suspend fun downloadAndVerifyBytes(
-        offer: AppUpdateOffer,
-        url: String,
-        source: AppDownloadSource,
-        output: File,
-    ) {
-        val digest = MessageDigest.getInstance(SHA256_ALGORITHM)
-        val copied = streamToFile(url, offer.downloadSize, MAX_APK_BYTES, source, output, digest)
-        if (copied != offer.downloadSize || digest.digest().toHex() != offer.downloadSha256) {
-            throw InvalidAppRelease(AppUpdateFailure.RELEASE_ASSET_DIGEST)
-        }
-    }
-
-    private suspend fun streamToFile(
-        initialUrl: String,
-        expectedSize: Long,
-        maxBytes: Long,
-        source: AppDownloadSource,
-        output: File,
-        digest: MessageDigest,
-    ): Long =
-        FileOutputStream(output).use { fileOutput ->
-            stream(initialUrl, expectedSize, maxBytes, source) { buffer, count ->
-                digest.update(buffer, 0, count)
-                fileOutput.write(buffer, 0, count)
-            }
-        }
-
-    private suspend fun stream(
-        initialUrl: String,
-        expectedSize: Long?,
-        maxBytes: Long,
-        source: AppDownloadSource,
-        consume: (ByteArray, Int) -> Unit,
-    ): Long {
-        var current = URI(initialUrl)
-        var redirects = 0
-        while (true) {
-            if (!isAllowedAppUrl(current.toString(), configuration.allowInsecureLocalhostForTests, source)) {
-                throw AppTransferFailure("App release URL is not allowed")
-            }
-            val connection = (URL(current.toString()).openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = false
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/octet-stream")
-                setRequestProperty("User-Agent", "ElymBot-Android")
-            }
-            try {
-                val status = connection.responseCode
-                if (status in 300..399) {
-                    if (++redirects > MAX_REDIRECTS) throw AppTransferFailure("Too many release redirects")
-                    val location = connection.getHeaderField("Location") ?: throw AppTransferFailure("Release redirect has no target")
-                    current = current.resolve(location)
-                    continue
-                }
-                if (status !in 200..299) throw AppTransferFailure("Release request failed with HTTP $status")
-                val contentLength = connection.getHeaderFieldLong("Content-Length", -1L)
-                if (contentLength > maxBytes || (expectedSize != null && contentLength >= 0 && contentLength != expectedSize)) {
-                    invalid(AppUpdateFailure.RELEASE_ASSET_DIGEST)
-                }
-                var copied = 0L
-                connection.inputStream.use { input ->
-                    val buffer = ByteArray(COPY_BUFFER_BYTES)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        copied += count
-                        if (copied > maxBytes || (expectedSize != null && copied > expectedSize)) {
-                            invalid(AppUpdateFailure.RELEASE_ASSET_DIGEST)
-                        }
-                        consume(buffer, count)
-                    }
-                }
-                return copied
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (failure: InvalidAppRelease) {
-                throw failure
-            } catch (failure: AppTransferFailure) {
-                throw failure
-            } catch (failure: IOException) {
-                throw AppTransferFailure("Release transfer failed", failure)
-            } finally {
-                connection.disconnect()
-            }
-        }
-    }
-
-    private fun createTemporaryApk(): File {
-        val cacheRoot = appContext.cacheDir.canonicalFile
-        val directory = File(cacheRoot, APP_UPDATE_DIRECTORY)
-        if (!directory.exists() && !directory.mkdir() && !directory.isDirectory) {
-            throw AppUpdateException("Private update directory is unavailable")
-        }
-        if (!directory.isDirectory || Files.isSymbolicLink(directory.toPath()) ||
-            !directory.canonicalFile.toPath().startsWith(cacheRoot.toPath())
-        ) {
-            throw AppUpdateException("Private update directory is unsafe")
-        }
-        return Files.createTempFile(directory.toPath(), "elymbot-update-", ".apk").toFile()
-    }
-
     private fun packageVersionCode(info: PackageInfo): Long = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         info.longVersionCode
     } else {
@@ -460,10 +378,6 @@ internal class OfficialAppUpdateService(
 
     private companion object {
         const val MAX_APK_BYTES = 256 * 1024 * 1024L
-        const val CONNECT_TIMEOUT_MS = 15_000
-        const val READ_TIMEOUT_MS = 30_000
-        const val MAX_REDIRECTS = 5
-        const val COPY_BUFFER_BYTES = 16 * 1024
         const val APP_UPDATE_DIRECTORY = "app-updates"
         const val SHA256_ALGORITHM = "SHA-256"
         const val APK_MIME_TYPE = "application/vnd.android.package-archive"

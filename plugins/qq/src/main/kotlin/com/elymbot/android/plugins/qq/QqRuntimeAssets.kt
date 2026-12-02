@@ -3,7 +3,9 @@ package com.elymbot.android.plugins.qq
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -31,6 +33,44 @@ internal class QqRuntimePreparationException(
     cause: Throwable? = null,
 ) : IOException("QQ runtime preparation failed: $reason", cause)
 
+internal class QqCompressedArchiveProgressInputStream(
+    input: InputStream,
+    totalBytes: Long,
+    private val onProgress: (Int) -> Unit,
+) : FilterInputStream(input) {
+    private val totalBytes = totalBytes.coerceAtLeast(1L)
+    private var bytesRead = 0L
+    private var lastProgress = START_PERCENT
+
+    override fun read(): Int {
+        val value = super.read()
+        if (value >= 0) reportBytesRead(1)
+        return value
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val count = super.read(buffer, offset, length)
+        if (count > 0) reportBytesRead(count)
+        return count
+    }
+
+    private fun reportBytesRead(count: Int) {
+        bytesRead = (bytesRead + count).coerceAtMost(totalBytes)
+        val mapped = START_PERCENT + ((bytesRead * PROGRESS_RANGE) / totalBytes).toInt()
+            .coerceAtMost(LAST_IN_PROGRESS_PERCENT - START_PERCENT)
+        if (mapped > lastProgress) {
+            lastProgress = mapped
+            onProgress(mapped)
+        }
+    }
+
+    private companion object {
+        const val START_PERCENT = 15
+        const val LAST_IN_PROGRESS_PERCENT = 44
+        const val PROGRESS_RANGE = 30
+    }
+}
+
 /** Stages only the signed plugin resources needed by ON-04 into its host-owned private directory. */
 internal class QqRuntimeAssets(
     dataDirectory: File,
@@ -45,20 +85,30 @@ internal class QqRuntimeAssets(
     val rootfsRelativePath: String = ROOTFS_RELATIVE_PATH
     val guestEntryPath: String = "/root/$GUEST_ENTRY_PATH"
 
-    fun prepare() {
+    fun prepare() = prepare {}
+
+    fun prepare(onProgress: (Int) -> Unit) {
+        onProgress(5)
         ensurePrivateDirectory(runtimeDirectory)
         ensurePrivateDirectory(assetDirectory)
-        stageRootfsArchive()
+        stageRootfsArchive(onProgress)
         try {
-            QqRootfsInstaller.ensureExtracted(rootfsArchive, rootfsDirectory)
+            QqRootfsInstaller.ensureExtracted(rootfsArchive, rootfsDirectory, onProgress)
             stageGuestFiles()
+            onProgress(46)
             prepareGuestNetwork()
+            onProgress(48)
             ensureRuntimeSecrets()
+            onProgress(50)
         } catch (failure: QqRuntimePreparationException) {
             throw failure
         } catch (failure: Exception) {
             throw QqRuntimePreparationException(QqRuntimePreparationFailure.ROOTFS_EXTRACTION_FAILED, failure)
         }
+    }
+
+    fun resetGuestProgress() {
+        Files.deleteIfExists(guestProgressFile().toPath())
     }
 
     fun guestProgressFile(): File = File(rootfsDirectory, "root/.elymbot/runtime/run/napcat_progress")
@@ -120,8 +170,24 @@ internal class QqRuntimeAssets(
         }
     }
 
-    private fun stageRootfsArchive() {
-        if (isExpectedAsset(rootfsArchive, ROOTFS_SIZE_BYTES, ROOTFS_SHA256)) return
+    private fun stageRootfsArchive(onProgress: (Int) -> Unit) {
+        onProgress(5)
+        val assetExists = rootfsArchive.exists()
+        var lastValidationProgress = 5
+        val expectedAsset = isExpectedAsset(rootfsArchive, ROOTFS_SIZE_BYTES, ROOTFS_SHA256) { bytesRead, totalBytes ->
+            val progress = progressForBytes(bytesRead, totalBytes, start = 5, end = 10)
+            if (progress > lastValidationProgress) {
+                lastValidationProgress = progress
+                onProgress(progress)
+            }
+        }
+        if (expectedAsset) {
+            onProgress(15)
+            return
+        }
+        val copyProgressStart = if (assetExists) 10 else 5
+        if (copyProgressStart == 10) onProgress(copyProgressStart)
+        var lastCopyProgress = copyProgressStart
         stageVerifiedResource(
             resourcePath = ROOTFS_RESOURCE_PATH,
             destination = rootfsArchive,
@@ -129,7 +195,15 @@ internal class QqRuntimeAssets(
             expectedSha256 = ROOTFS_SHA256,
             missingReason = QqRuntimePreparationFailure.ROOTFS_ASSET_MISSING,
             invalidReason = QqRuntimePreparationFailure.ROOTFS_ASSET_INVALID,
+            onBytesCopied = { bytesRead, totalBytes ->
+                val progress = progressForBytes(bytesRead, totalBytes, start = copyProgressStart, end = 15)
+                if (progress > lastCopyProgress) {
+                    lastCopyProgress = progress
+                    onProgress(progress)
+                }
+            },
         )
+        onProgress(15)
     }
 
     private fun stageGuestFiles() {
@@ -211,6 +285,7 @@ internal class QqRuntimeAssets(
         expectedSha256: String,
         missingReason: QqRuntimePreparationFailure,
         invalidReason: QqRuntimePreparationFailure,
+        onBytesCopied: (Long, Long) -> Unit,
     ) {
         val input = resourceLoader.getResourceAsStream(resourcePath)
             ?: throw QqRuntimePreparationException(missingReason)
@@ -229,6 +304,7 @@ internal class QqRuntimeAssets(
                         if (copied > expectedSize) throw QqRuntimePreparationException(invalidReason)
                         digest.update(buffer, 0, count)
                         output.write(buffer, 0, count)
+                        onBytesCopied(copied, expectedSize)
                     }
                     output.flush()
                     fileOutput.fd.sync()
@@ -275,9 +351,16 @@ internal class QqRuntimeAssets(
         }
     }
 
-    private fun isExpectedAsset(file: File, expectedSize: Long, expectedSha256: String): Boolean {
+    private fun isExpectedAsset(
+        file: File,
+        expectedSize: Long,
+        expectedSha256: String,
+        onBytesRead: (Long, Long) -> Unit,
+    ): Boolean {
         if (!file.isFile || Files.isSymbolicLink(file.toPath()) || file.length() != expectedSize) return false
-        return runCatching { sha256(file) == expectedSha256 }.getOrDefault(false)
+        return runCatching {
+            sha256(file) { bytesRead -> onBytesRead(bytesRead, expectedSize) } == expectedSha256
+        }.getOrDefault(false)
     }
 
     private fun ensurePrivateDirectory(directory: File) {
@@ -331,17 +414,26 @@ internal class QqRuntimeAssets(
         }
     }
 
-    private fun sha256(file: File): String {
+    private fun sha256(file: File, onBytesRead: (Long) -> Unit = {}): String {
         val digest = MessageDigest.getInstance("SHA-256")
+        var bytesRead = 0L
         file.inputStream().buffered().use { input ->
             val buffer = ByteArray(COPY_BUFFER_BYTES)
             while (true) {
                 val count = input.read(buffer)
                 if (count < 0) break
                 digest.update(buffer, 0, count)
+                bytesRead += count
+                onBytesRead(bytesRead)
             }
         }
         return digest.digest().toHex()
+    }
+
+    private fun progressForBytes(bytesRead: Long, totalBytes: Long, start: Int, end: Int): Int {
+        if (totalBytes <= 0L) return end
+        val boundedRead = bytesRead.coerceIn(0L, totalBytes)
+        return start + ((boundedRead * (end - start)) / totalBytes).toInt()
     }
 
     private fun sha256(bytes: ByteArray): String =
@@ -406,7 +498,14 @@ internal object QqRootfsInstaller {
     private const val ROOTFS_MARKER = ".elymbot_qq_rootfs_v1"
 
     fun ensureExtracted(archiveFile: File, rootfsDirectory: File) {
-        if (isValidRootfs(rootfsDirectory)) return
+        ensureExtracted(archiveFile, rootfsDirectory) {}
+    }
+
+    fun ensureExtracted(archiveFile: File, rootfsDirectory: File, onProgress: (Int) -> Unit) {
+        if (isValidRootfs(rootfsDirectory)) {
+            onProgress(45)
+            return
+        }
         val parent = rootfsDirectory.parentFile ?: throw IOException("QQ rootfs parent is unavailable")
         if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) throw IOException("QQ rootfs parent is unavailable")
 
@@ -415,7 +514,7 @@ internal object QqRootfsInstaller {
         if (!extractionDirectory.mkdirs()) throw IOException("QQ rootfs staging directory is unavailable")
         var movedOld = false
         try {
-            extractArchive(archiveFile, extractionDirectory)
+            extractArchive(archiveFile, extractionDirectory, onProgress)
             val extractedRoot = selectSourceRoot(extractionDirectory)
             if (!isValidRootfsContents(extractedRoot)) throw IOException("ON-04 Ubuntu rootfs layout is invalid")
             File(extractedRoot, ROOTFS_MARKER).writeText(ROOTFS_SHA256)
@@ -440,11 +539,17 @@ internal object QqRootfsInstaller {
                 Files.move(backupDirectory.toPath(), rootfsDirectory.toPath())
             }
         }
+        onProgress(45)
     }
 
-    private fun extractArchive(archiveFile: File, destination: File) {
+    private fun extractArchive(archiveFile: File, destination: File, onProgress: (Int) -> Unit) {
         if (!archiveFile.isFile || Files.isSymbolicLink(archiveFile.toPath())) throw IOException("QQ rootfs archive is unavailable")
-        XZInputStream(FileInputStream(archiveFile)).use { xzInput ->
+        val progressInput = QqCompressedArchiveProgressInputStream(
+            input = FileInputStream(archiveFile),
+            totalBytes = archiveFile.length(),
+            onProgress = onProgress,
+        )
+        XZInputStream(progressInput).use { xzInput ->
             TarArchiveInputStream(xzInput).use { tarInput ->
                 var entry = tarInput.nextEntry
                 while (entry != null) {

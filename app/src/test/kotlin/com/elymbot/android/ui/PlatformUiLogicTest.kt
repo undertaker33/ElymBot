@@ -8,6 +8,26 @@ import org.junit.Test
 
 class PlatformUiLogicTest {
     @Test
+    fun artifactTransferPercentageHandlesUnknownAndOutOfRangeTotals() {
+        assertEquals(
+            25,
+            ArtifactTransferProgress(ArtifactTransferPhase.Downloading, downloadedBytes = 25, totalBytes = 100).percentage,
+        )
+        assertEquals(
+            100,
+            ArtifactTransferProgress(ArtifactTransferPhase.Verifying, downloadedBytes = 150, totalBytes = 100).percentage,
+        )
+        assertEquals(
+            null,
+            ArtifactTransferProgress(ArtifactTransferPhase.Downloading, downloadedBytes = 25, totalBytes = null).percentage,
+        )
+        assertEquals(
+            null,
+            ArtifactTransferProgress(ArtifactTransferPhase.Downloading, downloadedBytes = 25, totalBytes = 0).percentage,
+        )
+    }
+
+    @Test
     fun qqPolicyIssueLabelMapsAllFiveRejectionsDistinctly() {
         assertEquals(
             R.string.elym_qq_reject_invalid_settings,

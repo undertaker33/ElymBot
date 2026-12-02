@@ -127,7 +127,40 @@ data class PlatformRuntimeState(
     /** UI-only QR modules; implementations must not persist them or write them to logs or model context. */
     val loginChallenge: PlatformLoginChallenge? = null,
     val failure: PlatformRuntimeFailure? = null,
-)
+) {
+    /** A stable, host-readable startup stage derived from the safe progress range. */
+    val startupStage: PlatformStartupStage?
+        get() = PlatformStartupStage.from(phase, progressPercent)
+}
+
+/** Coarse startup stages; platform-specific progress labels are intentionally not exposed. */
+enum class PlatformStartupStage {
+    PREPARING_ASSETS,
+    EXTRACTING_ROOTFS,
+    INITIALIZING_RUNTIME,
+    STARTING_LOCAL_SERVICE,
+    STARTING_GUEST,
+    CONNECTING;
+
+    companion object {
+        internal fun from(phase: PlatformRuntimePhase, progressPercent: Int?): PlatformStartupStage? {
+            val progress = progressPercent?.takeIf { it in 1..99 } ?: return null
+            return when (phase) {
+                PlatformRuntimePhase.PREPARING -> when {
+                    progress < 15 -> PREPARING_ASSETS
+                    progress < 45 -> EXTRACTING_ROOTFS
+                    progress < 50 -> INITIALIZING_RUNTIME
+                    else -> STARTING_LOCAL_SERVICE
+                }
+
+                PlatformRuntimePhase.STARTING -> if (progress < 95) STARTING_GUEST else CONNECTING
+                PlatformRuntimePhase.CONNECTING -> CONNECTING
+                PlatformRuntimePhase.WAITING_FOR_LOGIN -> CONNECTING
+                else -> null
+            }
+        }
+    }
+}
 
 data class PlatformLoginChallenge(
     val qrMatrix: PlatformQrMatrix,

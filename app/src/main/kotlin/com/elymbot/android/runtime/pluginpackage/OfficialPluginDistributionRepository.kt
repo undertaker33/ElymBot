@@ -7,12 +7,9 @@ import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.StringReader
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.PublicKey
@@ -21,6 +18,7 @@ import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import com.elymbot.android.ui.ArtifactTransferProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -162,7 +160,10 @@ internal class OfficialPluginDistributionRepository(
         )
     }
 
-    suspend fun downloadPlugin(reference: PluginPackageReference): VerifiedPluginDownload {
+    suspend fun downloadPlugin(
+        reference: PluginPackageReference,
+        onProgress: (ArtifactTransferProgress) -> Unit = {},
+    ): VerifiedPluginDownload {
         val config = configuration ?: throw PluginDistributionException("Plugin directory trust is not configured")
         val directory = verifiedDirectory(config)
             ?: throw PluginDistributionException("No verified plugin directory is available")
@@ -173,28 +174,50 @@ internal class OfficialPluginDistributionRepository(
 
         val pendingFile = AtomicReference<File?>(null)
         return try {
-            val file = withContext(Dispatchers.IO) {
-                val output = createDownloadFile()
-                pendingFile.set(output)
-                try {
-                    try {
-                        downloadAndVerify(release, release.githubUrl, DistributionSourceKind.GITHUB, output, config)
-                    } catch (failure: TransferFailure) {
-                        val mirror = release.giteeUrl ?: throw failure
-                        downloadAndVerify(release, mirror, DistributionSourceKind.GITEE, output, config)
-                    }
-                    output
-                } catch (failure: Throwable) {
-                    output.delete()
-                    pendingFile.set(null)
-                    throw failure
+            val sources = buildList {
+                add(
+                    ArtifactTransferSource(release.githubUrl) { value ->
+                        isAllowedUrl(value, config.allowInsecureLocalhostForTests, DistributionSourceKind.GITHUB)
+                    },
+                )
+                release.giteeUrl?.let { url ->
+                    add(
+                        ArtifactTransferSource(url) { value ->
+                            isAllowedUrl(value, config.allowInsecureLocalhostForTests, DistributionSourceKind.GITEE)
+                        },
+                    )
                 }
             }
+            val file = ResumableArtifactTransfer.download(
+                context = appContext,
+                kind = ArtifactTransferKind.PLUGIN_PACKAGE,
+                familyId = "${release.publisherId}:${release.pluginId}",
+                signedVersion = release.version,
+                signedSha256 = release.packageSha256,
+                expectedSize = release.packageSize,
+                maxBytes = MAX_PLUGIN_PACKAGE_BYTES,
+                sources = sources,
+                destinationDirectoryName = PLUGIN_DOWNLOAD_DIRECTORY,
+                destinationPrefix = "verified-plugin-",
+                destinationSuffix = ".elymplug",
+                onProgress = onProgress,
+                onHandoff = pendingFile::set,
+            )
             currentCoroutineContext().ensureActive()
+            if (!file.setReadOnly() || file.canWrite()) invalid("Verified plugin download could not be made read-only")
             pendingFile.set(null)
             VerifiedPluginDownload(file)
         } catch (failure: CancellationException) {
             withContext(NonCancellable + Dispatchers.IO) { pendingFile.getAndSet(null)?.delete() }
+            throw failure
+        } catch (failure: ArtifactIntegrityFailure) {
+            pendingFile.getAndSet(null)?.delete()
+            invalid("Downloaded plugin package failed its signed size or digest check", failure)
+        } catch (failure: ArtifactTransferFailure) {
+            pendingFile.getAndSet(null)?.delete()
+            throw PluginDistributionException("Plugin package transfer failed", failure)
+        } catch (failure: Throwable) {
+            pendingFile.getAndSet(null)?.delete()
             throw failure
         }
     }
@@ -327,103 +350,6 @@ internal class OfficialPluginDistributionRepository(
         )
     }
 
-    private suspend fun downloadAndVerify(
-        release: DirectoryPluginRelease,
-        url: String,
-        source: DistributionSourceKind,
-        destination: File,
-        config: PluginDistributionConfiguration,
-    ) {
-        if (!isAllowedUrl(url, config.allowInsecureLocalhostForTests, source)) invalid("Plugin download URL is not allowed")
-        val digest = MessageDigest.getInstance(SHA256_ALGORITHM)
-        val copied = streamToFile(url, release.packageSize, MAX_PLUGIN_PACKAGE_BYTES, destination, config, source, digest)
-        if (copied != release.packageSize || digest.digest().toHex() != release.packageSha256) {
-            destination.delete()
-            invalid("Downloaded plugin package failed its signed size or digest check")
-        }
-        destination.setReadOnly()
-        if (destination.canWrite()) invalid("Verified plugin download could not be made read-only")
-    }
-
-    private suspend fun streamToFile(
-        initialUrl: String,
-        expectedSize: Long?,
-        maxBytes: Long,
-        destination: File,
-        config: PluginDistributionConfiguration,
-        source: DistributionSourceKind,
-        digest: MessageDigest,
-    ): Long = FileOutputStream(destination).use { output ->
-        stream(initialUrl, expectedSize, maxBytes, config, source) { buffer, count ->
-            digest.update(buffer, 0, count)
-            output.write(buffer, 0, count)
-        }
-    }
-
-    private suspend fun stream(
-        initialUrl: String,
-        expectedSize: Long?,
-        maxBytes: Long,
-        config: PluginDistributionConfiguration,
-        source: DistributionSourceKind,
-        consume: (ByteArray, Int) -> Unit,
-    ): Long {
-        var current = URI(initialUrl)
-        var redirectCount = 0
-        while (true) {
-            if (!isAllowedUrl(current.toString(), config.allowInsecureLocalhostForTests, source)) {
-                throw TransferFailure("Distribution host is not allowed")
-            }
-            val connection = (URL(current.toString()).openConnection() as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = false
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/octet-stream")
-                setRequestProperty("User-Agent", "ElymBot-Android")
-            }
-            try {
-                val status = connection.responseCode
-                if (status in 300..399) {
-                    if (++redirectCount > MAX_REDIRECTS) throw TransferFailure("Too many distribution redirects")
-                    val location = connection.getHeaderField("Location") ?: throw TransferFailure("Distribution redirect has no location")
-                    current = current.resolve(location)
-                    continue
-                }
-                if (status !in 200..299) throw TransferFailure("Distribution request failed with HTTP $status")
-                val declaredLength = connection.getHeaderFieldLong("Content-Length", -1L)
-                if (declaredLength > maxBytes || (expectedSize != null && declaredLength >= 0 && declaredLength != expectedSize)) {
-                    invalid("Distribution response size is invalid")
-                }
-                var copied = 0L
-                connection.inputStream.use { input ->
-                    val buffer = ByteArray(COPY_BUFFER_BYTES)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        copied += count
-                        if (copied > maxBytes || (expectedSize != null && copied > expectedSize)) {
-                            invalid("Distribution response exceeds its declared size")
-                        }
-                        consume(buffer, count)
-                    }
-                }
-                return copied
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (failure: InvalidDistribution) {
-                throw failure
-            } catch (failure: TransferFailure) {
-                throw failure
-            } catch (failure: IOException) {
-                throw TransferFailure("Distribution transfer failed", failure)
-            } finally {
-                connection.disconnect()
-            }
-        }
-    }
-
     private fun verifyRootSignature(bytes: ByteArray, signatureBytes: ByteArray, key: PublicKey) {
         if (signatureBytes.isEmpty() || signatureBytes.size > MAX_SIGNATURE_BYTES) invalid("Directory signature size is invalid")
         val verifier = Signature.getInstance(SIGNATURE_ALGORITHM)
@@ -483,16 +409,6 @@ internal class OfficialPluginDistributionRepository(
         if (!directory.exists() && !directory.mkdir() && !directory.isDirectory) return null
         if (!directory.isDirectory || Files.isSymbolicLink(directory.toPath()) || !directory.canonicalFile.toPath().startsWith(parent.toPath())) return null
         return directory.canonicalFile
-    }
-
-    private fun createDownloadFile(): File {
-        val root = appContext.cacheDir.canonicalFile
-        val directory = File(root, PLUGIN_DOWNLOAD_DIRECTORY)
-        if (!directory.exists() && !directory.mkdir() && !directory.isDirectory) throw IOException("Private plugin download directory is unavailable")
-        if (!directory.isDirectory || Files.isSymbolicLink(directory.toPath()) || !directory.canonicalFile.toPath().startsWith(root.toPath())) {
-            throw IOException("Private plugin download path is unsafe")
-        }
-        return Files.createTempFile(directory.toPath(), "verified-plugin-", ".elymplug").toFile()
     }
 
     private fun snapshot(
@@ -555,7 +471,7 @@ internal class OfficialPluginDistributionRepository(
         return String(chars)
     }
 
-    private fun invalid(message: String): Nothing = throw InvalidDistribution(message)
+    private fun invalid(message: String, cause: Throwable? = null): Nothing = throw InvalidDistribution(message, cause)
 
     private data class VerifiedDirectory(val plugins: List<DirectoryPluginRelease>)
     private data class DirectoryPluginRelease(
@@ -571,7 +487,6 @@ internal class OfficialPluginDistributionRepository(
         val giteeUrl: String?,
     )
 
-    private class TransferFailure(message: String, cause: Throwable? = null) : IOException(message, cause)
     private class InvalidDistribution(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     private companion object {
@@ -587,10 +502,6 @@ internal class OfficialPluginDistributionRepository(
         const val MAX_DIRECTORY_PLUGINS = 128
         const val MAX_DIRECTORY_ABIS = 16
         const val MAX_PLUGIN_PACKAGE_BYTES = 128 * 1024 * 1024L
-        const val CONNECT_TIMEOUT_MS = 15_000
-        const val READ_TIMEOUT_MS = 30_000
-        const val MAX_REDIRECTS = 5
-        const val COPY_BUFFER_BYTES = 16 * 1024
         const val SIGNATURE_ALGORITHM = "SHA256withRSA"
         const val SHA256_ALGORITHM = "SHA-256"
         val IDENTIFIER_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")

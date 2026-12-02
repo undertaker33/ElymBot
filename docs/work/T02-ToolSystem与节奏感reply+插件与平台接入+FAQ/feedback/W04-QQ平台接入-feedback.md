@@ -146,3 +146,16 @@
 - unsupportedMediaReturnsControlledFailureForEveryMediaKind 覆盖正式出站适配器不支持的四类媒体；均返回类型化、不可重试的受控失败，测试通过。
 - :plugins:qq:testDebugUnitTest 共 64 项、15 个 suite，0 failures。用例位置：[入站适配器测试](../../../../plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqOneBotInboundAdapterTest.kt) · [出站媒体测试](../../../../plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqPlatformOutboundMediaTest.kt)
 - 以上均为合成 JVM 证据，不覆盖实际媒体下载、宿主模型投影或真实 QQ 登录与消息收发。只关闭 Checklist 中 A05 正式 OneBot 适配入口这一项；模型投影、设备与其他 A05 验收保持原状态。
+
+## 2026-12-02 · QQ 启动进度与兼容性
+
+- `PlatformRuntimeState` 保留原主构造及 `copy$default` 签名，仅新增由 phase/percent 推导的 `startupStage`。总控用 `javap -s -public` 对照，确认旧 17 个 descriptor 全部保留，只新增 `getStartupStage()`。
+- `start`、`reconnect` 和 `logout` 重启共用代次隔离的启动路径。准备阶段从 5 开始：资源释放/校验到 15；冷路径按 XZ 压缩流实际读取字节从 15 推进到 44，解压完成到 45；脚本、网络配置和密钥准备到 50；本地 OneBot 服务绑定后到 55。rootfs 已有效时跳过解压并从资源校验阶段到 45。
+- guest 原始 0–100 映射到 55–95；缺失或无效进度文件沿用当前代次最后进度。连接阶段为 95；二维码矩阵就绪或账号核验连接成功时为 100，并不再提供启动阶段。停止、取消和失败会清除进度；代次检查阻止旧 monitor 或 OneBot 回调覆盖新状态。
+- JVM 回归覆盖 `QqStartupProgressTest.guestProgressMapsTo55Through95AndMissingSamplesKeepTheLastValue`、`invalidatingStartupClearsProgressAndRejectsStaleUpdates`、`compressedArchiveProgressTracksBytesReadAndStopsBeforeCompletionStage`、`platformRuntimeStatePublishesTypedStagesWithoutChangingLegacyJvmSignatures`，以及 `QqPlatformPluginHandleRetryTest.stopFailureStillClearsStartupProgress` 和重连取消后的进度清理。
+
+| 检查 | 方法或命令 | 环境 / 输入 | 结果与限制 |
+| --- | --- | --- | --- |
+| Core 与 QQ JVM | 总控执行 `.\gradlew.bat :core:test :plugins:qq:testDebugUnitTest --offline --console=plain` | Windows 11 amd64；Gradle Wrapper 9.9.1、Microsoft JDK 17.0.17、AGP 9.5.1；合成 JVM 输入 | Core 96/96、QQ 69/69 通过，0 失败、0 跳过。覆盖进度映射、缺省样本保持、压缩流字节映射、typed stage、ABI 反射签名及停止失败复位 |
+| 二进制签名 | 总控执行 `javap -s -public` 对照 | `PlatformRuntimeState` 公共字节码 | 原 17 个 descriptor 均保留；只增加 `getStartupStage()` |
+| QQ 冷启动与二维码 | 未执行设备操作 | 无真实 QQ 账号或设备输入 | 没有真实 QQ 冷启动、二维码扫码、登录或收发证据。暖 rootfs 跳过是代码路径核对；压缩流用例使用合成字节，不代表实际 64 MiB rootfs 解压体验 |

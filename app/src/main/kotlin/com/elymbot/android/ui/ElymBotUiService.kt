@@ -267,6 +267,23 @@ data class PluginReleaseOption(
     val compatible: Boolean,
 )
 
+enum class ArtifactTransferPhase { Downloading, Verifying, Installing }
+
+data class ArtifactTransferProgress(
+    val phase: ArtifactTransferPhase,
+    val downloadedBytes: Long,
+    val totalBytes: Long?,
+    val resumed: Boolean = false,
+) {
+    val percentage: Int?
+        get() {
+            val total = totalBytes?.takeIf { it > 0 } ?: return null
+            return ((downloadedBytes.coerceAtLeast(0).toDouble() / total.toDouble()) * 100)
+                .toInt()
+                .coerceIn(0, 100)
+        }
+}
+
 enum class PluginTrustConfigurationStatus { NotConfigured, Ready, Invalid }
 
 enum class PluginTrustConfigurationFailure { EmptyKey, KeyTooLarge, InvalidRsaKey, UnsupportedAbi, ReadFailed }
@@ -296,6 +313,7 @@ data class PluginManagementState(
     val usingLastGoodDirectory: Boolean = false,
     val releases: List<PluginReleaseOption> = emptyList(),
     val installed: List<InstalledPluginSummary> = emptyList(),
+    val transferProgress: Map<PluginReleaseReference, ArtifactTransferProgress> = emptyMap(),
 ) {
     val availableUpdateCount: Int get() = installed.count { it.availableUpdate != null }
     val hasAvailableUpdates: Boolean get() = availableUpdateCount > 0
@@ -343,6 +361,7 @@ data class AppUpdateState(
     val installedVersionName: String? = null,
     val availableUpdate: AppUpdateCandidate? = null,
     val failure: AppUpdateUiFailure? = null,
+    val transferProgress: ArtifactTransferProgress? = null,
 )
 
 data class PlatformConnectionsState(
