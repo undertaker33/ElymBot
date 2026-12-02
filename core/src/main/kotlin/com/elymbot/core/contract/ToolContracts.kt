@@ -139,3 +139,8 @@ interface ToolSource {
         onProgress: suspend (ToolProgress) -> Unit,
     ): ToolExecutionResult
 }
+
+/** Marks calls whose successful execution has no externally visible side effect. */
+interface ReadOnlyToolSource : ToolSource {
+    fun isReadOnly(call: ModelToolCall): Boolean
+}

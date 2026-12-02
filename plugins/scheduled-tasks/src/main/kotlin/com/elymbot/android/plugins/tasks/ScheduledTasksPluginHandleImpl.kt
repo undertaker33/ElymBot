@@ -66,6 +66,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 /** Public no-argument entrypoint declared by the signed plugin package manifest. */
@@ -81,11 +82,12 @@ internal class ScheduledTasksPluginHandleImpl(
     private val installationIdentity: ToolInstallationIdentity,
     private val clock: Clock = Clock.systemUTC(),
     confirmationTtl: Duration = Duration.ofMinutes(5),
+    private val systemZoneIdProvider: () -> ZoneId = ZoneId::systemDefault,
 ) : ScheduledTasksPluginHandle, ScheduledTasksUiHandle {
     private val service = ScheduledTasksService(repository, installationIdentity, clock, confirmationTtl)
     private val scheduler = ScheduledTaskScheduler(repository, installationIdentity)
 
-    override val toolSources: List<ToolSource> = listOf(ScheduledTasksToolSource(this))
+    override val toolSources: List<ToolSource> = listOf(ScheduledTasksToolSource(this, systemZoneIdProvider))
 
     override suspend fun snapshot(
         access: ScheduledTaskAccessContext,
@@ -132,7 +134,11 @@ internal class ScheduledTasksPluginHandleImpl(
         return try {
             if (access.origin == ScheduledTaskAccessOrigin.APP_AGENT_MAIN) {
                 withContext(Dispatchers.IO) {
-                    service.propose(access, requestId, action, clock.instant())
+                    if (action is ScheduledTaskAction.Create) {
+                        service.apply(requestId, action, TaskCreationSource.AGENT, clock.instant())
+                    } else {
+                        service.propose(access, requestId, action, clock.instant())
+                    }
                 }
             } else {
                 withContext(Dispatchers.IO) {
@@ -162,6 +168,14 @@ internal class ScheduledTasksPluginHandleImpl(
         } catch (_: Exception) {
             ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.STORE_UNAVAILABLE)
         }
+    }
+
+    internal suspend fun validationErrorForTool(action: ScheduledTaskAction): String? = try {
+        withContext(Dispatchers.IO) { service.validationErrorForTool(action, clock.instant()) }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
 
     override suspend fun nextWakeAt(
@@ -371,6 +385,35 @@ private class ScheduledTasksService(
     private suspend fun awaitUiChange(dataRevision: Long, observedUiRevision: Long) {
         combine(repository.dataRevision, uiRevision) { data, ui -> data to ui }
             .first { (data, ui) -> data != dataRevision || ui != observedUiRevision }
+    }
+
+    fun validationErrorForTool(action: ScheduledTaskAction, now: Instant): String? {
+        return when (action) {
+            is ScheduledTaskAction.Create -> TaskDraftValidator.validationError(action.draft.toDomain(), now)?.withTaskField()
+            is ScheduledTaskAction.Update -> {
+                val existing = repository.snapshot().tasks[action.taskId] ?: return null
+                if (existing.revision != action.expectedRevision) return null
+                TaskDraftValidator.validationError(action.draft.toDomain(), now, existing)?.withTaskField()
+            }
+            else -> null
+        }
+    }
+
+    private fun String.withTaskField(): String {
+        val field = when {
+            startsWith("Task title") -> "title"
+            startsWith("Task prompt") -> "prompt"
+            startsWith("Task time must") || startsWith("The selected local time") ||
+                startsWith("A new one-time task") -> "startLocalDateTime"
+            startsWith("Task time zone") -> "timeZoneId"
+            startsWith("This repeat rule") -> "repeatRule"
+            startsWith("An interval") || startsWith("The interval") -> "repeatRule.hours"
+            startsWith("One-time tasks") || startsWith("An end condition") -> "endCondition"
+            startsWith("An end date") || startsWith("The end date") -> "endCondition.date"
+            startsWith("An execution count") || startsWith("The execution count") -> "endCondition.count"
+            else -> null
+        }
+        return if (field == null) this else "$field: $this"
     }
 
     fun propose(
@@ -967,12 +1010,13 @@ private class ScheduledTasksService(
 }
 
 private class ScheduledTasksToolSource(
-    private val handle: ScheduledTasksPluginHandle,
+    private val handle: ScheduledTasksPluginHandleImpl,
+    private val systemZoneIdProvider: () -> ZoneId,
 ) : ToolSource {
     override val definition = ToolDefinition(
         id = "elymbot.scheduled-tasks",
         name = "ScheduledTasks",
-        description = "View and manage scheduled tasks for the App main session. Changes and immediate runs require user confirmation.",
+        description = "For the App main session. list is read-only and returns the current local time and time zone. A create action saves immediately and returns SAVED; other changes and immediate runs require user confirmation and return PENDING_CONFIRMATION. Reply from SAVED or PENDING_CONFIRMATION directly; do not poll with list.",
         parametersJsonSchema = PARAMETERS_SCHEMA,
         scopes = setOf(ToolScope.MAIN_SESSION),
     )
@@ -983,25 +1027,34 @@ private class ScheduledTasksToolSource(
         onProgress: suspend (ToolProgress) -> Unit,
     ): ToolExecutionResult {
         val access = context.toTaskAccessContext()
-            ?: return rejected(call.callId, ScheduledTaskRejection.UNAUTHORIZED)
-        val args = runCatching { Json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrNull()
-            ?: return rejected(call.callId, ScheduledTaskRejection.INVALID_INPUT)
+            ?: return rejected(call.callId, "Scheduled task access is limited to the App main session.")
+        val args = try {
+            Json.parseToJsonElement(call.argumentsJson).jsonObject
+        } catch (_: Exception) {
+            return rejected(call.callId, "arguments must be a valid JSON object.")
+        }
         val actionName = args.string("action")
-            ?: return rejected(call.callId, ScheduledTaskRejection.INVALID_INPUT)
+            ?: return rejected(call.callId, "action is required and must be a string.")
         onProgress(ToolProgress("Checking scheduled tasks"))
         if (actionName == "list") {
+            if ("taskId" in args && args.string("taskId") == null) {
+                return rejected(call.callId, "taskId must be a string when provided.")
+            }
             return when (val result = handle.snapshot(access, args.string("taskId"))) {
                 is ScheduledTaskSnapshotResult.Visible -> ToolExecutionResult(
                     callId = call.callId,
                     status = ToolResultStatus.SUCCESS,
-                    content = result.snapshot.toJson().toString(),
+                    content = result.snapshot.toJson(systemZoneIdProvider()).toString(),
                 )
                 is ScheduledTaskSnapshotResult.Rejected -> rejected(call.callId, result.reason)
             }
         }
 
-        val action = runCatching { args.toAction() }.getOrNull()
-            ?: return rejected(call.callId, ScheduledTaskRejection.INVALID_INPUT)
+        val action = try {
+            args.toAction(actionName)
+        } catch (error: ToolInputException) {
+            return rejected(call.callId, error.message ?: "Invalid scheduled task input.")
+        }
         val requestId = listOf(
             context.executionId,
             context.attemptId,
@@ -1010,7 +1063,14 @@ private class ScheduledTasksToolSource(
             call.callId,
         ).joinToString(":")
         return when (val result = handle.requestAction(access, requestId, action)) {
-            is ScheduledTaskActionResult.Rejected -> rejected(call.callId, result.reason)
+            is ScheduledTaskActionResult.Rejected -> {
+                val validationError = if (result.reason == ScheduledTaskRejection.INVALID_INPUT) {
+                    handle.validationErrorForTool(action)
+                } else {
+                    null
+                }
+                rejected(call.callId, validationError ?: result.reason.message())
+            }
             else -> ToolExecutionResult(
                 callId = call.callId,
                 status = ToolResultStatus.SUCCESS,
@@ -1034,53 +1094,94 @@ private class ScheduledTasksToolSource(
         )
     }
 
-    private fun JsonObject.toAction(): ScheduledTaskAction? = when (string("action")) {
-        "create" -> string("title")?.let { title ->
-            string("prompt")?.let { prompt ->
-                taskDraft(title, prompt)?.let { draft -> ScheduledTaskAction.Create(draft) }
-            }
-        }
-        "update" -> string("taskId")?.let { taskId ->
-            long("expectedRevision")?.let { revision ->
-                string("title")?.let { title ->
-                    string("prompt")?.let { prompt ->
-                        taskDraft(title, prompt)?.let { draft -> ScheduledTaskAction.Update(taskId, revision, draft) }
-                    }
-                }
-            }
-        }
-        "pause" -> string("taskId")?.let { taskId -> long("expectedRevision")?.let { ScheduledTaskAction.Pause(taskId, it) } }
-        "resume" -> string("taskId")?.let { taskId -> long("expectedRevision")?.let { ScheduledTaskAction.Resume(taskId, it) } }
-        "delete" -> string("taskId")?.let { taskId -> long("expectedRevision")?.let { ScheduledTaskAction.Delete(taskId, it) } }
-        "run_now" -> string("taskId")?.let { taskId -> long("expectedRevision")?.let { ScheduledTaskAction.RunNow(taskId, it) } }
-        else -> null
+    private class ToolInputException(message: String) : Exception(message)
+
+    private fun JsonObject.toAction(actionName: String): ScheduledTaskAction = when (actionName) {
+        "create" -> ScheduledTaskAction.Create(taskDraft("create"))
+        "update" -> ScheduledTaskAction.Update(
+            taskId = requiredString("taskId", "update"),
+            expectedRevision = requiredPositiveLong("expectedRevision", "update"),
+            draft = taskDraft("update"),
+        )
+        "pause" -> ScheduledTaskAction.Pause(
+            taskId = requiredString("taskId", "pause"),
+            expectedRevision = requiredPositiveLong("expectedRevision", "pause"),
+        )
+        "resume" -> ScheduledTaskAction.Resume(
+            taskId = requiredString("taskId", "resume"),
+            expectedRevision = requiredPositiveLong("expectedRevision", "resume"),
+        )
+        "delete" -> ScheduledTaskAction.Delete(
+            taskId = requiredString("taskId", "delete"),
+            expectedRevision = requiredPositiveLong("expectedRevision", "delete"),
+        )
+        "run_now" -> ScheduledTaskAction.RunNow(
+            taskId = requiredString("taskId", "run_now"),
+            expectedRevision = requiredPositiveLong("expectedRevision", "run_now"),
+        )
+        else -> throw ToolInputException("action must be one of list, create, update, pause, resume, delete, or run_now.")
     }
 
-    private fun JsonObject.taskDraft(title: String, prompt: String): ApiTaskDraft? {
-        val start = string("startLocalDateTime")?.let { value ->
-            runCatching { LocalDateTime.parse(value) }.getOrNull()
-        } ?: return null
-        val zone = string("timeZoneId") ?: return null
-        runCatching { ZoneId.of(zone) }.getOrNull() ?: return null
-        val repeat = this["repeatRule"]?.jsonObject?.toRepeatRule() ?: return null
-        val end = this["endCondition"]?.jsonObject?.toEndCondition() ?: return null
+    private fun JsonObject.taskDraft(actionName: String): ApiTaskDraft {
+        val title = requiredString("title", actionName)
+        val prompt = requiredString("prompt", actionName)
+        val startValue = requiredString("startLocalDateTime", actionName)
+        if (!LOCAL_DATE_TIME_PATTERN.matches(startValue)) {
+            throw ToolInputException("startLocalDateTime must use local minute precision in YYYY-MM-DDTHH:mm format, without an offset.")
+        }
+        val start = try {
+            LocalDateTime.parse(startValue)
+        } catch (_: Exception) {
+            throw ToolInputException("startLocalDateTime must be a valid local date and time in YYYY-MM-DDTHH:mm format.")
+        }
+        val zone = requiredString("timeZoneId", actionName)
+        if (zone !in ZoneId.getAvailableZoneIds()) {
+            throw ToolInputException("timeZoneId must be a valid IANA time zone ID, such as Asia/Shanghai or UTC.")
+        }
+        val repeat = requiredObject("repeatRule", actionName).toRepeatRule()
+        val end = if ("endCondition" in this) {
+            requiredObject("endCondition", actionName).toEndCondition()
+        } else {
+            ApiEndCondition.Never
+        }
         return ApiTaskDraft(title, prompt, start, zone, repeat, end)
     }
 
-    private fun JsonObject.toRepeatRule(): ApiRepeatRule? = when (string("kind")) {
+    private fun JsonObject.toRepeatRule(): ApiRepeatRule = when (requiredString("kind", "repeatRule")) {
         "ONCE" -> ApiRepeatRule.Once
         "DAILY" -> ApiRepeatRule.Daily
         "WEEKLY" -> ApiRepeatRule.Weekly
-        "INTERVAL_HOURS" -> int("hours")?.let { hours -> ApiRepeatRule.IntervalHours(hours) }
-        else -> null
+        "INTERVAL_HOURS" -> ApiRepeatRule.IntervalHours(requiredInt("hours", "repeatRule"))
+        else -> throw ToolInputException("repeatRule.kind must be ONCE, DAILY, WEEKLY, or INTERVAL_HOURS.")
     }
 
-    private fun JsonObject.toEndCondition(): ApiEndCondition? = when (string("kind")) {
+    private fun JsonObject.toEndCondition(): ApiEndCondition = when (requiredString("kind", "endCondition")) {
         "NEVER" -> ApiEndCondition.Never
-        "DATE" -> string("date")?.let { value -> runCatching { ApiEndCondition.OnDate(LocalDate.parse(value)) }.getOrNull() }
-        "COUNT" -> int("count")?.let { count -> ApiEndCondition.AfterOccurrences(count) }
-        else -> null
+        "DATE" -> {
+            val value = requiredString("date", "endCondition")
+            val date = try {
+                LocalDate.parse(value)
+            } catch (_: Exception) {
+                throw ToolInputException("endCondition.date must be a valid date in YYYY-MM-DD format.")
+            }
+            ApiEndCondition.OnDate(date)
+        }
+        "COUNT" -> ApiEndCondition.AfterOccurrences(requiredInt("count", "endCondition"))
+        else -> throw ToolInputException("endCondition.kind must be NEVER, DATE, or COUNT.")
     }
+
+    private fun JsonObject.requiredObject(name: String, actionName: String): JsonObject =
+        this[name] as? JsonObject ?: throw ToolInputException("$name is required for $actionName and must be an object.")
+
+    private fun JsonObject.requiredString(name: String, actionName: String): String =
+        string(name) ?: throw ToolInputException("$name is required for $actionName and must be a string.")
+
+    private fun JsonObject.requiredInt(name: String, actionName: String): Int =
+        int(name) ?: throw ToolInputException("$name is required for $actionName and must be an integer.")
+
+    private fun JsonObject.requiredPositiveLong(name: String, actionName: String): Long =
+        long(name)?.takeIf { it > 0L }
+            ?: throw ToolInputException("$name is required for $actionName and must be a positive integer.")
 
     private fun JsonObject.string(name: String): String? = (this[name] as? JsonPrimitive)
         ?.takeIf(JsonPrimitive::isString)
@@ -1094,14 +1195,31 @@ private class ScheduledTasksToolSource(
         ?.takeIf { !it.isString }
         ?.longOrNull
 
-    private fun rejected(callId: String, reason: ScheduledTaskRejection) = ToolExecutionResult(
+    private fun rejected(callId: String, reason: ScheduledTaskRejection) = rejected(callId, reason.message())
+
+    private fun ScheduledTaskRejection.message(): String = when (this) {
+        ScheduledTaskRejection.UNAUTHORIZED -> "Scheduled task access is limited to the App main session."
+        ScheduledTaskRejection.INACTIVE_INSTALLATION -> "The scheduled tasks plugin is no longer active."
+        ScheduledTaskRejection.TASK_NOT_FOUND -> "The requested task does not exist."
+        ScheduledTaskRejection.REVISION_CONFLICT -> "The task changed; list it again before applying the change."
+        ScheduledTaskRejection.INVALID_INPUT -> "The scheduled task input is invalid."
+        ScheduledTaskRejection.TASK_NOT_ENABLED -> "The task is paused and cannot be run by its schedule."
+        ScheduledTaskRejection.CONFIRMATION_EXPIRED -> "The confirmation expired; submit the action again."
+        ScheduledTaskRejection.CONFIRMATION_DECLINED -> "The requested change was declined."
+        ScheduledTaskRejection.IDEMPOTENCY_CONFLICT -> "This request ID was already used for a different action."
+        ScheduledTaskRejection.STORE_UNAVAILABLE -> "The scheduled task store is unavailable; no result was confirmed."
+    }
+
+    private fun rejected(callId: String, message: String) = ToolExecutionResult(
         callId = callId,
         status = ToolResultStatus.REJECTED,
-        content = "Scheduled task request was rejected: ${reason.name}.",
+        content = message,
     )
 
-    private fun ScheduledTaskSnapshot.toJson() = buildJsonObject {
+    private fun ScheduledTaskSnapshot.toJson(currentZone: ZoneId) = buildJsonObject {
         put("capturedAt", capturedAt.toString())
+        put("currentTimeZoneId", currentZone.id)
+        put("currentLocalDateTime", capturedAt.atZone(currentZone).format(LOCAL_DATE_TIME_FORMATTER))
         put("tasks", buildJsonArray { tasks.forEach { add(it.toJson()) } })
         put("runs", buildJsonArray { runs.forEach { add(it.toJson()) } })
     }
@@ -1234,36 +1352,61 @@ private class ScheduledTasksToolSource(
     private companion object {
         const val APP_CHANNEL_ID = "app"
         const val APP_USER_ID = "local-user"
+        val LOCAL_DATE_TIME_PATTERN = Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$")
+        val LOCAL_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm")
         private const val PARAMETERS_SCHEMA = """
             {
               "type": "object",
+              "description": "Use create for an immediate save. Required fields by action are enforced below; endCondition defaults to NEVER for create/update when omitted.",
               "properties": {
-                "action": {"type":"string","enum":["list","create","update","pause","resume","delete","run_now"]},
-                "taskId": {"type":"string"},
-                "expectedRevision": {"type":"integer","minimum":1},
-                "title": {"type":"string","minLength":1,"maxLength":40},
-                "prompt": {"type":"string","minLength":1,"maxLength":1600},
-                "startLocalDateTime": {"type":"string","format":"date-time"},
-                "timeZoneId": {"type":"string"},
+                "action": {"type":"string","enum":["list","create","update","pause","resume","delete","run_now"],"description":"list is read-only. create saves directly. update, pause, resume, delete, and run_now require user confirmation."},
+                "taskId": {"type":"string","minLength":1,"description":"Required for update, pause, resume, delete, and run_now. Optional for list to request one task and its history."},
+                "expectedRevision": {"type":"integer","minimum":1,"description":"Required for update, pause, resume, delete, and run_now."},
+                "title": {"type":"string","minLength":1,"maxLength":40,"description":"Required for create and update; at most 40 characters."},
+                "prompt": {"type":"string","minLength":1,"maxLength":1600,"description":"Required for create and update; at most 1600 characters."},
+                "startLocalDateTime": {"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$","description":"Required for create and update. Local minute precision as YYYY-MM-DDTHH:mm, with no seconds or UTC offset. Values such as 09:00 are valid."},
+                "timeZoneId": {"type":"string","description":"Required for create and update. Use an IANA time zone ID such as Asia/Shanghai or UTC."},
                 "repeatRule": {
                   "type":"object",
+                  "description":"Required for create and update. Use ONCE, DAILY, WEEKLY, or INTERVAL_HOURS with hours from 1 to 168.",
                   "properties": {
-                    "kind":{"type":"string","enum":["ONCE","DAILY","WEEKLY","INTERVAL_HOURS"]},
-                    "hours":{"type":"integer","minimum":1,"maximum":168}
+                    "kind":{"type":"string","enum":["ONCE","DAILY","WEEKLY","INTERVAL_HOURS"],"description":"The schedule frequency."},
+                    "hours":{"type":"integer","minimum":1,"maximum":168,"description":"Required when kind is INTERVAL_HOURS."}
                   },
-                  "required":["kind"],"additionalProperties":false
+                  "required":["kind"],"additionalProperties":false,
+                  "oneOf":[
+                    {"properties":{"kind":{"const":"ONCE"}},"required":["kind"]},
+                    {"properties":{"kind":{"const":"DAILY"}},"required":["kind"]},
+                    {"properties":{"kind":{"const":"WEEKLY"}},"required":["kind"]},
+                    {"properties":{"kind":{"const":"INTERVAL_HOURS"}},"required":["kind","hours"]}
+                  ]
                 },
                 "endCondition": {
                   "type":"object",
+                  "description":"Optional for create and update; defaults to NEVER. ONCE only supports NEVER. Repeating tasks support NEVER, DATE, or COUNT.",
                   "properties": {
-                    "kind":{"type":"string","enum":["NEVER","DATE","COUNT"]},
-                    "date":{"type":"string","format":"date"},
-                    "count":{"type":"integer","minimum":1,"maximum":999}
+                    "kind":{"type":"string","enum":["NEVER","DATE","COUNT"],"description":"When the repeating schedule ends."},
+                    "date":{"type":"string","format":"date","description":"Required when kind is DATE; on or after the task start date."},
+                    "count":{"type":"integer","minimum":1,"maximum":999,"description":"Required when kind is COUNT."}
                   },
-                  "required":["kind"],"additionalProperties":false
+                  "required":["kind"],"additionalProperties":false,
+                  "oneOf":[
+                    {"properties":{"kind":{"const":"NEVER"}},"required":["kind"]},
+                    {"properties":{"kind":{"const":"DATE"}},"required":["kind","date"]},
+                    {"properties":{"kind":{"const":"COUNT"}},"required":["kind","count"]}
+                  ]
                 }
               },
-              "required":["action"],"additionalProperties":false
+              "required":["action"],"additionalProperties":false,
+              "oneOf":[
+                {"properties":{"action":{"const":"list"}},"required":["action"]},
+                {"properties":{"action":{"const":"create"}},"required":["action","title","prompt","startLocalDateTime","timeZoneId","repeatRule"]},
+                {"properties":{"action":{"const":"update"}},"required":["action","taskId","expectedRevision","title","prompt","startLocalDateTime","timeZoneId","repeatRule"]},
+                {"properties":{"action":{"const":"pause"}},"required":["action","taskId","expectedRevision"]},
+                {"properties":{"action":{"const":"resume"}},"required":["action","taskId","expectedRevision"]},
+                {"properties":{"action":{"const":"delete"}},"required":["action","taskId","expectedRevision"]},
+                {"properties":{"action":{"const":"run_now"}},"required":["action","taskId","expectedRevision"]}
+              ]
             }
         """
     }

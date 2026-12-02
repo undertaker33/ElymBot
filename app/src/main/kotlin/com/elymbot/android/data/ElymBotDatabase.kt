@@ -35,7 +35,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -388,6 +388,12 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE `messages` ADD COLUMN `scheduledTaskId` TEXT")
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -401,6 +407,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
+                    MIGRATION_9_10,
                 )
                 .build()
     }

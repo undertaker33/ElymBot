@@ -165,3 +165,12 @@ UTF-8 guard:
 - `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 成功；App JVM 25 项通过，Debug 与 AndroidTest APK 均构建完成。
 - Meizu 上通过已配置的 DeepSeek 服务连续完成 4 轮专属会话。四轮分别投递 2、1、4、1 条消息；第 3 轮跨 3 个 Reply 步骤投递，每轮内精确重复消息数为 0。实际 Reply 与 UI 入口检查通过。
 - AndroidTest APK 已构建，但安装到 Meizu 时返回 `INSTALL_FAILED_USER_RESTRICTED`，因此未执行仪器测试；不据此声称仪器测试已通过。
+
+## 2026-12-02 · 时间感知与主会话定时任务卡
+
+- `ElymBotUiService` 增加 App 全局 `timeAwarenessEnabled` 状态和设置动作。`TimeAwarenessPreferences` 默认启用并持久化设置；写入在 IO dispatcher 提交，单个 App 服务实例内串行更新 Flow。既有 fake service 的默认实现保持启用且 setter 不写入。
+- 每轮开始时快照时间感知设置。启用时 App 为所有 Agent 轮注册 host-owned 只读 `CurrentTime` 工具，并将设备 IANA 时区写入 `AgentRequest.localTimeZoneId`；工具通过可注入的 `Clock` 和 `ZoneId` 返回秒精度 UTC instant、本地时间及 offset。关闭时不注册时钟、不提供时区，并从该轮模型注册集过滤 scheduled-tasks 插件工具。App 手动任务动作和系统调度路径不受该开关影响。
+- 仅当 host-attested 的 active `scheduled-tasks` 安装在 App 主会话执行 `create`，且插件原样返回 `SUCCESS` 和 `status=SAVED, task:{id,title}` 时，App 持久化 `SCHEDULED_TASK` 类别的独立消息卡并刷新计划。卡片消息 ID 由安装身份、会话轮次、执行与调用身份及 task ID 稳定散列，Room 事务内回查后再插入，重复响应保持一条卡片。卡片写入与计划刷新均在 `NonCancellable` 中执行，先写卡片再刷新计划，两步分别失败时均保留插件已确认成功的结果，不诱导重做。
+- `MessageEntity` 新增可空 `scheduledTaskId`，Room 升级到 v10；`ChatMessage.scheduledTaskId` 供页面识别点击目标，标题复用 `text`，详情仍由 `scheduledTasksSnapshot(sessionId, taskId)` 读取。会话 transcript 投影仅隐藏与 `origin=SCHEDULED` 对应的首条自动用户输入；其持久 `HISTORY` 仍可供模型、重试和检查点使用，`MANUAL` 输入仍显示。
+- 总控运行命令：`.\gradlew.bat :core:test :plugins:scheduled-tasks:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain`，Core 96、插件 22、App JVM 26 项通过，均无失败或跳过，Debug 与 AndroidTest APK 构建成功。Meizu Android 16 / API 36 安装两个 APK 后，定向运行 `workerWakeWaitsForRepositoryRecovery`、`scheduledPromptProjectionHidesOnlyAutomaticInputsAndKeepsBothInHistory`、`timeAwarenessPreferenceDefaultsOnAndSurvivesServiceRecreation`，结果 `OK (3 tests)`。
+- 以上仪器测试分别验证调度服务等待存储恢复、自动/手动投影及模型历史保留、偏好默认值与重建后持久化。第四项 `runNowPersistsOnceAndWaitsForTheBusyMainSession` 在 Meizu Android 16 / API 36 上使用新版真实签名 scheduled-tasks 插件 DEX、合成模型和 `RecordingScheduler` 定向运行，结果 `OK (1 test)`。用例通过实际插件 Agent `create` 保存、同请求重放、卡片持久化与回读、任务详情快照及 schedule 刷新检查；不代表真实模型调用或任务自然到时后的系统后台验收。

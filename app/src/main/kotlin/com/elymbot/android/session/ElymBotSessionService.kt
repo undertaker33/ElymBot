@@ -16,6 +16,7 @@ import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.HistorySummaryEntity
 import com.elymbot.android.data.MessageEntity
 import com.elymbot.android.data.MessageWithAttachments
+import com.elymbot.android.data.TimeAwarenessPreferences
 import com.elymbot.android.data.PendingAppTranscriptDelivery
 import com.elymbot.android.data.PendingPlatformDelivery
 import com.elymbot.android.data.PlatformCommandReceiptStatus
@@ -142,6 +143,7 @@ import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequestException
 import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelSelection
+import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.MediaResourceReference
@@ -150,6 +152,11 @@ import com.elymbot.core.contract.SlashCommandParser
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ScheduledTaskRunRecord
 import com.elymbot.core.contract.ToolSource
+import com.elymbot.core.contract.ReadOnlyToolSource
+import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolExecutionResult
+import com.elymbot.core.contract.ToolRegistrationOwner
+import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.ScheduledTaskAction
@@ -167,7 +174,9 @@ import com.elymbot.core.contract.ToolAccessPolicy
 import com.elymbot.core.contract.BuiltInOnlyToolAccessPolicy
 import java.io.FileNotFoundException
 import java.net.HttpURLConnection
+import java.security.MessageDigest
 import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -202,6 +211,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 class ElymBotSessionService internal constructor(
     context: Context,
@@ -231,6 +241,7 @@ class ElymBotSessionService internal constructor(
     private val toolAccessPolicy: ToolAccessPolicy = BuiltInOnlyToolAccessPolicy,
 ) : ElymBotUiService {
     private val appContext = context.applicationContext
+    private val timeAwarenessPreferences = TimeAwarenessPreferences(appContext)
     private val prootGuestLauncher = ProotGuestLauncher(appContext)
     private val appGuidePreferences = AppGuidePreferences(appContext)
     private val modelConfigurationService = ElymBotModelConfigurationService(repository, connectionProvider, modelGateway)
@@ -405,6 +416,8 @@ class ElymBotSessionService internal constructor(
             },
         )
     }.flowOn(Dispatchers.IO)
+
+    override val timeAwarenessEnabled: Flow<Boolean> = timeAwarenessPreferences.enabled
 
     override val commandNames: Flow<Map<ChatCommand, String>> = readyFlow {
         repository.database.commandNameDao().observeAll()
@@ -963,6 +976,10 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun skipAppGuide() {
         appGuidePreferences.skip()
+    }
+
+    override suspend fun setTimeAwarenessEnabled(enabled: Boolean) {
+        timeAwarenessPreferences.setEnabled(enabled)
     }
 
     override suspend fun scheduledTasksSnapshot(
@@ -3384,6 +3401,15 @@ class ElymBotSessionService internal constructor(
                 execution.sessionId,
                 execution.turnSequence,
             )
+            val registeredTools = toolRegistrations()
+            val timeAwarenessForTurn = timeAwarenessPreferences.enabled.value
+            val modelPluginRegistrations = if (timeAwarenessForTurn) {
+                registeredTools
+            } else {
+                registeredTools.filterNot(::isScheduledTaskRegistration)
+            }
+            val requestToolRegistrations = observeScheduledTaskCreates(modelPluginRegistrations).toMutableList()
+            if (timeAwarenessForTurn) requestToolRegistrations += ToolRegistration(CurrentTimeToolSource())
             val normalizedPlatformSegments = execution.platformInboxId
                 ?.let { repository.database.platformRouteDao().inboundSegments(it) }
                 .orEmpty()
@@ -3401,7 +3427,7 @@ class ElymBotSessionService internal constructor(
                 currentInput = ModelMessage(ModelRole.USER, content),
                 toolScope = if (execution.sessionKind == SESSION_KIND_MAIN) ToolScope.MAIN_SESSION else ToolScope.PERSONA_SESSION,
                 toolSources = toolSources(),
-                toolRegistrations = toolRegistrations(),
+                toolRegistrations = requestToolRegistrations,
                 toolAccessPolicy = toolAccessPolicy,
                 inputMessage = AgentMessage(
                     messageId = user.message.id,
@@ -3431,6 +3457,7 @@ class ElymBotSessionService internal constructor(
                 ),
                 replySubmitter = replySubmitter,
                 supplementalContext = supplementalContext,
+                localTimeZoneId = if (timeAwarenessForTurn) ZoneId.systemDefault().id else null,
             )
             var finished: AgentEvent.Finished? = null
             agentRuntime.run(request).takeWhile { event ->
@@ -4865,7 +4892,154 @@ class ElymBotSessionService internal constructor(
             TURN_STATUS_CONTEXT_LIMIT, TURN_STATUS_OUTPUT_LIMIT -> MessageStatus.Interrupted
             else -> null
         },
+        scheduledTaskId = message.scheduledTaskId,
     )
+
+    private fun isActiveScheduledTaskRegistration(registration: ToolRegistration): Boolean {
+        val owner = registration.owner as? ToolRegistrationOwner.Plugin ?: return false
+        return isScheduledTaskRegistration(registration) && pluginRuntimeManager?.isActive(owner.installation) == true
+    }
+
+    private fun isScheduledTaskRegistration(registration: ToolRegistration): Boolean {
+        val owner = registration.owner as? ToolRegistrationOwner.Plugin ?: return false
+        return owner.installation.pluginId == SCHEDULED_TASKS_PLUGIN_ID &&
+            registration.source.definition.id == SCHEDULED_TASK_TOOL_ID
+    }
+
+    private fun observeScheduledTaskCreates(registrations: List<ToolRegistration>): List<ToolRegistration> {
+        val manager = pluginRuntimeManager ?: return registrations
+        val host = scheduledTaskHost ?: return registrations
+        return registrations.map { registration ->
+            if (!isActiveScheduledTaskRegistration(registration)) return@map registration
+            val owner = (registration.owner as ToolRegistrationOwner.Plugin).installation
+            val source = registration.source
+            registration.copy(
+                source = object : ReadOnlyToolSource {
+                    override val definition = source.definition
+
+                    override fun isReadOnly(call: ModelToolCall): Boolean =
+                        call.scheduledTaskAction() == SCHEDULED_TASK_LIST_ACTION
+
+                    override suspend fun execute(
+                        call: ModelToolCall,
+                        context: ToolExecutionContext,
+                        onProgress: suspend (com.elymbot.core.contract.ToolProgress) -> Unit,
+                    ): ToolExecutionResult {
+                        val result = source.execute(call, context, onProgress)
+                        val savedTask = result.savedScheduledTaskOrNull()
+                        if (savedTask != null && isAuthorizedMainTaskCreate(owner, call, context) && manager.isActive(owner)) {
+                            withContext(NonCancellable) {
+                                try {
+                                    persistScheduledTaskCard(owner, context, call, savedTask)
+                                } catch (_: Exception) {
+                                    // Keep the successful tool result so retrying cannot create a second task.
+                                }
+                                try {
+                                    host.refreshSchedule()
+                                } catch (_: Exception) {
+                                    // The plugin already confirmed the create; host refresh cannot turn it into a failure.
+                                }
+                            }
+                        }
+                        return result
+                    }
+                },
+            )
+        }
+    }
+
+    private fun isAuthorizedMainTaskCreate(
+        owner: ToolInstallationIdentity,
+        call: ModelToolCall,
+        context: ToolExecutionContext,
+    ): Boolean {
+        val route = context.inputMessage?.origin ?: return false
+        return context.installationIdentity == owner &&
+            owner.pluginId == SCHEDULED_TASKS_PLUGIN_ID &&
+            context.scope == ToolScope.MAIN_SESSION &&
+            context.sessionId == MAIN_SESSION_ID &&
+            call.name == SCHEDULED_TASK_TOOL_NAME &&
+            call.scheduledTaskAction() == SCHEDULED_TASK_CREATE_ACTION &&
+            route.channelId == APP_CHANNEL_ID &&
+            route.conversationId == MAIN_SESSION_ID &&
+            route.actorId == APP_USER_ID
+    }
+
+    private suspend fun persistScheduledTaskCard(
+        owner: ToolInstallationIdentity,
+        context: ToolExecutionContext,
+        call: ModelToolCall,
+        task: SavedScheduledTask,
+    ) {
+        val messageId = scheduledTaskCardMessageId(owner, context, call, task.id)
+        repository.database.withTransaction {
+            val messages = repository.database.messageDao()
+            if (messages.get(messageId) != null || repository.database.turnDao().get(context.sessionId, context.turnSequence) == null) {
+                return@withTransaction
+            }
+            messages.insert(
+                MessageEntity(
+                    id = messageId,
+                    sessionId = context.sessionId,
+                    turnSequence = context.turnSequence,
+                    messageIndex = messages.nextIndex(context.sessionId, context.turnSequence),
+                    role = MESSAGE_ROLE_ASSISTANT,
+                    text = task.title,
+                    category = MESSAGE_CATEGORY_SCHEDULED_TASK,
+                    status = null,
+                    author = null,
+                    scheduledTaskId = task.id,
+                ),
+            )
+        }
+    }
+
+    private fun scheduledTaskCardMessageId(
+        owner: ToolInstallationIdentity,
+        context: ToolExecutionContext,
+        call: ModelToolCall,
+        taskId: String,
+    ): String {
+        val identity = listOf(
+            owner.pluginId,
+            owner.instanceId,
+            context.sessionId,
+            context.turnSequence.toString(),
+            context.executionId,
+            context.attemptId,
+            context.toolStepOrdinal.toString(),
+            context.toolCallOrdinal.toString(),
+            call.callId,
+            taskId,
+        ).joinToString("\u001f")
+        val digest = MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { byte -> "%02x".format(byte) }
+        return "scheduled-task-card:$hex"
+    }
+
+    private fun ModelToolCall.scheduledTaskAction(): String? {
+        if (argumentsJson.isBlank() || argumentsJson.length > MAX_SCHEDULED_TASK_TOOL_JSON_CHARS) return null
+        return runCatching { JSONObject(argumentsJson).optString("action").takeIf(String::isNotBlank) }.getOrNull()
+    }
+
+    private fun ToolExecutionResult.savedScheduledTaskOrNull(): SavedScheduledTask? {
+        if (status != ToolResultStatus.SUCCESS || content.isBlank() ||
+            content.length > MAX_SCHEDULED_TASK_TOOL_JSON_CHARS
+        ) return null
+        return runCatching {
+            val response = JSONObject(content)
+            if (response.optString("status") != SCHEDULED_TASK_SAVED_STATUS) return null
+            val task = response.optJSONObject("task") ?: return null
+            val id = task.opt("id") as? String ?: return null
+            val title = task.opt("title") as? String ?: return null
+            if (id.isBlank() || id.length > MAX_SCHEDULED_TASK_ID_CHARS ||
+                title.isBlank() || title.length > MAX_SCHEDULED_TASK_TITLE_CHARS
+            ) return null
+            SavedScheduledTask(id, title)
+        }.getOrNull()
+    }
+
+    private data class SavedScheduledTask(val id: String, val title: String)
 
     private fun RunSnapshot.close() = leases.forEach { it.close() }
 
@@ -5014,6 +5188,15 @@ class ElymBotSessionService internal constructor(
         const val MESSAGE_CATEGORY_HISTORY = "HISTORY"
         const val MESSAGE_CATEGORY_FEEDBACK = "FEEDBACK"
         const val MESSAGE_CATEGORY_COMMAND = "COMMAND"
+        const val MESSAGE_CATEGORY_SCHEDULED_TASK = "SCHEDULED_TASK"
+        const val SCHEDULED_TASK_TOOL_ID = "elymbot.scheduled-tasks"
+        const val SCHEDULED_TASK_TOOL_NAME = "ScheduledTasks"
+        const val SCHEDULED_TASK_LIST_ACTION = "list"
+        const val SCHEDULED_TASK_CREATE_ACTION = "create"
+        const val SCHEDULED_TASK_SAVED_STATUS = "SAVED"
+        const val MAX_SCHEDULED_TASK_TOOL_JSON_CHARS = 32_768
+        const val MAX_SCHEDULED_TASK_ID_CHARS = 128
+        const val MAX_SCHEDULED_TASK_TITLE_CHARS = 512
         const val APP_CHANNEL_ID = "app"
         const val APP_USER_ID = "local-user"
         const val SCHEDULED_TASK_CHANNEL_ID = "scheduled-task"

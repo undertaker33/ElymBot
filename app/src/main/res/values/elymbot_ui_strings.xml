@@ -341,4 +341,5 @@
     <string name="elym_plugin_uninstall">卸载插件</string>
     <string name="elym_plugin_clear_data">清除插件数据</string>
     <string name="elym_faq_open_plugins">查看已安装插件</string>
+    <string name="elym_time_awareness">时间感知</string>
 </resources>

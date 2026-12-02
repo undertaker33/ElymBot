@@ -333,7 +333,6 @@ class ContextCompiler(
             }
         }
         turns.forEach { turn -> turn.toModelMessages().forEach { add(it) } }
-        hostInstruction?.takeIf(String::isNotBlank)?.let { add(systemMessage(it.take(MAX_HOST_INSTRUCTION_CHARACTERS))) }
         add(request.currentInput)
         toolBatchSummary?.takeIf(String::isNotBlank)?.let {
             add(ModelMessage(ModelRole.ASSISTANT, listOf(com.elymbot.core.contract.ModelContentPart.Text(
@@ -341,6 +340,7 @@ class ContextCompiler(
             ))))
         }
         batches.forEach { addAll(it) }
+        hostInstruction?.takeIf(String::isNotBlank)?.let { add(systemMessage(it.take(MAX_HOST_INSTRUCTION_CHARACTERS))) }
     }
 
     private fun selectToolBatchPrefix(

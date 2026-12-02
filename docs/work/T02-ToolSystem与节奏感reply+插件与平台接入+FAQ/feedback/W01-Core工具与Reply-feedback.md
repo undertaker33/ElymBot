@@ -89,3 +89,17 @@
 - V4 实际 Room 验收中，字节完全一致的 `[A,B]` 批次分别在模型步骤 0 和 2 被受理并成功投递；该复现发生在重复修复前。V5 是后续重复修复基线，关联检查点为 `c0f2890`。扩大修复前，Core JVM 共运行 84 项。
 - V6 将同轮相邻的历史助手片段合并后再编入上下文；宿主纠正请求使用当前轮最近上下文，并配置独立且有界的尝试预算；只有此前已有 Reply 被受理后，空白尾部才作为无操作处理；Reply-only 容量上限在 Reply 结算后执行。
 - `.\gradlew.bat :core:test` 通过，91 项测试、9 个 suite、0 失败。
+
+## 2026-12-02 · 定时任务 Core 上下文与 Reply 触顶收尾
+
+- `AgentRequest` 末尾新增可选 `localTimeZoneId: String? = null`。ReAct 在每轮开始仅从注入的 `Clock` 读取一次，以 `Locale.ROOT` 将时间格式化到分钟并附请求中的时区 ID；App 按默认开启的全局时钟配置逐轮提供时区。Core 不设置人工时区默认值；空值时不添加时间信息，也不依赖定时任务插件。
+- 时间快照与 Reply 纠偏合并到当轮宿主说明，ContextCompiler 将该说明放在当前输入及全部保留的完整工具批次之后，并纳入输入预算估算。时间信息不进入 persona、历史或稳定提示前缀。
+- 新增 `ReadOnlyToolSource.isReadOnly(call: ModelToolCall)` 标记与 `ToolRegistry.isReadOnly(call)` 查询。只有实际 accepted Reply 之后连续成功且被已注册 source 标记为只读的调用，才可在模型调用上限处安全收尾。失败、拒绝及成功的非 Reply 写操作使该后缀不可安全收尾；后续只读成功不会恢复。新一次实际 accepted Reply 才重置后缀安全状态；重复或空白 Reply 成功不重置。失败和未标记的旧工具保持原有上限保护。
+- 新增 Core JVM 回归，覆盖纠偏尾部顺序及完整工具批次相邻关系、接受 Reply 后只读工具触顶、后续失败/写入后只读调用仍失败、同批 Reply 后写操作，以及固定区名下的一轮时钟快照一致性。
+
+### 验证
+
+| 检查 | 命令或方法 | 实际结果 | 证据 |
+| --- | --- | --- | --- |
+| Core JVM 回归 | `.\gradlew.bat :core:test --offline --console=plain` | 通过，96 项，0 失败、0 跳过。 | [ReAct 测试](../../../../core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt) · [上下文编译器测试](../../../../core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt) |
+| 源码与差异核对 | 检查 Core 改动及工作区状态 | 已完成静态审阅；未声称构建、测试或设备验证通过。 | [ReAct 运行时](../../../../core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt) · [ToolRegistry](../../../../core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt) |

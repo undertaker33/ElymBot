@@ -2,4 +2,5 @@
 <resources>
     <string name="elym_output_limit">Reply reached the output limit</string>
     <string name="elym_execution_limit">This turn reached the execution limit</string>
+    <string name="elym_time_awareness">Time awareness</string>
 </resources>

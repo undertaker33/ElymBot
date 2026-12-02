@@ -6,6 +6,7 @@ import com.elymbot.core.contract.ToolAccessContext
 import com.elymbot.core.contract.ToolAccessDecision
 import com.elymbot.core.contract.ToolAccessDenial
 import com.elymbot.core.contract.ToolAccessPolicy
+import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolExecutionResult
@@ -67,6 +68,16 @@ class ToolRegistry(
                 canAdvertise(registration, context.withInstallation(registration.installationIdentity()))
         }
         .map { it.source.definition }
+
+    /** Reads the trusted registered source marker; unmarked or throwing sources fail closed. */
+    fun isReadOnly(call: ModelToolCall): Boolean {
+        val source = registrationsByName[call.name]?.source as? ReadOnlyToolSource ?: return false
+        return try {
+            source.isReadOnly(call)
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     suspend fun execute(
         call: ModelToolCall,

@@ -36,6 +36,8 @@ data class AgentRequest(
     val replySubmitter: ReplySubmitter,
     /** App-authorized shared context that must not be folded into per-session summaries. */
     val supplementalContext: List<AgentSupplementalContext> = emptyList(),
+    /** Optional local time zone for turn-scoped time context, supplied by capable hosts. */
+    val localTimeZoneId: String? = null,
 )
 
 enum class AgentTerminalStatus {

@@ -25,6 +25,7 @@ interface ElymBotUiService {
     val mainSession: Flow<ConversationSummary?>
     val models: Flow<ModelConfiguration>
     val appGuide: Flow<AppGuideState>
+    val timeAwarenessEnabled: Flow<Boolean> get() = flowOf(true)
     val commandNames: Flow<Map<ChatCommand, String>>
     val pluginManagement: Flow<PluginManagementState>
     val appUpdate: Flow<AppUpdateState>
@@ -49,6 +50,7 @@ interface ElymBotUiService {
     suspend fun retry(sessionId: String)
     suspend fun retryDelivery(messageId: String, deliveryId: String)
     suspend fun skipAppGuide()
+    suspend fun setTimeAwarenessEnabled(enabled: Boolean) = Unit
     suspend fun scheduledTasksSnapshot(
         sessionId: String,
         taskId: String? = null,
@@ -184,6 +186,7 @@ data class ChatMessage(
     val status: MessageStatus? = null,
     val localReceipt: Boolean = false,
     val deliveryTargets: List<ChatDeliveryTarget> = emptyList(),
+    val scheduledTaskId: String? = null,
 )
 
 data class ChatDeliveryTarget(

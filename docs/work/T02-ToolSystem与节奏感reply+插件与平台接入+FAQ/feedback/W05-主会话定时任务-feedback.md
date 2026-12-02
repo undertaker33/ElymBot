@@ -62,3 +62,17 @@ UTF-8 guard:
 
 - 宿主保留已完成的轮次和投递结果。插件安装身份永久失效时，清除待交给旧插件的回执标记。插件正在恢复或者暂不可用时仍保留回执等待后续写回。用已签名插件覆盖停用前留下待交接回执、停用后保留原成功状态以及重新启用使用新安装身份。
 - MuMu Android 15 / x86_64 的 [ScheduledTaskHostIntegrationTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/ScheduledTaskHostIntegrationTest.kt) 3/3 通过，无跳过，同一候选制品与媒体测试联跑 13/13。[联编制品摘要](W02-Android会话与投递-feedback.md#2026-11-24-平台媒体入站与账号复核) · [系统登记与补跑证据](W07-集成与验收-feedback.md)
+
+## 2026-12-02 · Agent Create 与工具时间上下文
+
+- 仅获准的 `APP_AGENT_MAIN` Create 直接经 `service.apply(..., TaskCreationSource.AGENT, ...)` 保存，沿用原 request ID mutation receipt 幂等。更新、暂停、恢复、删除和立即运行仍进入现有确认流程；拒绝、过期和其他会话授权继续受原校验保护。
+- 工具定义为各 action 声明必需字段。`startLocalDateTime` 使用无 offset 的 `YYYY-MM-DDTHH:mm`，`timeZoneId` 仅接受 IANA zone ID；缺省 `endCondition` 解析为 `NEVER`。插件在参数解析失败时返回字段级错误，在业务校验失败时透传 `TaskDraftValidator` 原因并标出对应字段，不将提示词或其他输入值放入错误内容或日志。
+- `list` 在每次调用时读取注入的系统时区，并在既有快照上增加当前时区和本地时间字段。成功 Create 沿用 `{"status":"SAVED","task":...}` 结构，任务对象包含 `id`、`title`；`PENDING_CONFIRMATION` 仍供其余已确认操作使用，工具描述要求模型直接基于结果回复，不轮询列表。
+- 新增的 JVM 场景覆盖主会话 Agent Create 直接保存及请求 ID 重放、重放时任务时间已过去、非 App 来源/专属会话拒绝、其他写操作仍需确认、action schema、`ONCE` 默认结束条件、COUNT 与 ONCE 不匹配的字段错误、时间格式和 IANA zone 错误，以及逐次读取系统时区。`ReadOnlyToolSource` 不作为插件类的新增父接口，以兼容仍加载该公开 Alpha 插件的旧 Core；只读标记由新版 App 可信注册 wrapper 负责。该版直接创建依赖新版宿主配套接线。旧 Alpha 虽可按 ABI v1 加载插件，但不会自动刷新系统唤醒或消息卡，因此新插件不得独立投向旧宿主可见的发行索引。
+- 静态检查：Kotlin 内嵌工具 schema 可由 JSON 解析器读取；解码后的本地时间正则接受 `YYYY-MM-DDTHH:mm` 并拒绝 offset。Worker 未运行 Gradle；总控已反馈首轮插件定向测试 22 项通过。最终源码增量复验仍待总控集中执行，定向测试目标为 `:plugins:scheduled-tasks:testDebugUnitTest --tests com.elymbot.android.plugins.tasks.ScheduledTasksHandleTest`。本轮未运行 Android 或 ADB，也未执行 Git 写或发布操作。主会话 Room 卡片刷新和详情入口仍由宿主集成验收。
+- 产品和架构同步：Minimal Core、D11 功能简表/正文及 T02 Spec 现行决策补充已对齐 Create、其他变更确认、时间感知前置与自动/手动触发的会话显示行为。
+
+## 2026-12-02 · 总控最终 JVM 复验与签名集成验收
+
+- 总控执行 `.\gradlew.bat :plugins:scheduled-tasks:testDebugUnitTest --offline --console=plain`，并与 Core、App 及两个 APK 构建联跑成功；定时任务插件 JVM 测试 22 项通过，0 失败、0 跳过。
+- Android 16 ARM64 真机使用临时测试发布者签名的新版 debug fixture、模拟模型和记录型 scheduler 完成签名集成仪器用例，1/1 通过；直接 Create、相同 request ID 幂等重放、保存卡片及宿主刷新整体通过，包含历史 synthetic 回执断言。记录型 scheduler 结果不代表系统后台唤醒实测。

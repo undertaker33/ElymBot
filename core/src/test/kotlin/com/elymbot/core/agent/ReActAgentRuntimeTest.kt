@@ -32,6 +32,7 @@ import com.elymbot.core.contract.ModelSelection
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PersonaPrompt
+import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.SummaryCommitResult
@@ -49,6 +50,10 @@ import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
@@ -716,6 +721,123 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
+    fun acceptedReplyCanBeFollowedBySuccessfulReadOnlyCallsAtTheModelCallLimit() = runTest {
+        val order = mutableListOf<String>()
+        val gateway = FakeGateway { call, _ ->
+            val toolCall = if (call == 1) {
+                ModelToolCall("reply-id", "reply", """{"messages":[{"text":"queued"}]}""")
+            } else {
+                ModelToolCall("list-id", "list", "{}")
+            }
+            modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(toolCall))) }
+        }
+        val input = request(toolSources = listOf(ReadOnlyTestTool("list", order))).copy(
+            replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("queued")) },
+        )
+
+        val events = runtime(gateway, maxModelCalls = 2).run(input).toList()
+        val finished = events.last() as AgentEvent.Finished
+
+        assertEquals(listOf("list"), order)
+        assertEquals(2, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+        assertFalse(finished.successfulSilence)
+    }
+
+    @Test
+    fun laterReadOnlySuccessCannotHideFailureOrSideEffectAfterAcceptedReply() = runTest {
+        suspend fun finishAfterUnsettledCall(name: String, status: ToolResultStatus): Pair<AgentEvent.Finished, List<String>> {
+            val order = mutableListOf<String>()
+            val gateway = FakeGateway { call, _ ->
+                val requested = when (call) {
+                    1 -> ModelToolCall("reply-id", "reply", """{"messages":[{"text":"queued"}]}""")
+                    2 -> ModelToolCall("middle-id", name, "{}")
+                    else -> ModelToolCall("list-id", "list", "{}")
+                }
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(requested))) }
+            }
+            val input = request(
+                toolSources = listOf(StatusTool(name, status, order), ReadOnlyTestTool("list", order)),
+            ).copy(
+                replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("queued")) },
+            )
+            val events = runtime(gateway, maxModelCalls = 3).run(input).toList()
+            return (events.last() as AgentEvent.Finished) to order
+        }
+
+        val (failedToolFinish, failedToolOrder) = finishAfterUnsettledCall("failed", ToolResultStatus.FAILED)
+        val (sideEffectFinish, sideEffectOrder) = finishAfterUnsettledCall("write", ToolResultStatus.SUCCESS)
+
+        assertEquals(listOf("failed", "list"), failedToolOrder)
+        assertEquals(listOf("write", "list"), sideEffectOrder)
+        assertEquals(AgentTerminalStatus.FAILED, failedToolFinish.status)
+        assertEquals(AgentFailureKind.EXECUTION_LIMIT, failedToolFinish.failure?.kind)
+        assertEquals(AgentTerminalStatus.FAILED, sideEffectFinish.status)
+        assertEquals(AgentFailureKind.EXECUTION_LIMIT, sideEffectFinish.failure?.kind)
+    }
+
+    @Test
+    fun sideEffectAfterAcceptedReplyInSameBatchPreventsLimitCloseout() = runTest {
+        val order = mutableListOf<String>()
+        val gateway = FakeGateway { _, _ ->
+            modelResponse {
+                emit(
+                    ModelResponsePart.Terminal(
+                        ModelFinishReason.TOOL_CALLS,
+                        listOf(
+                            ModelToolCall("reply-id", "reply", """{"messages":[{"text":"queued"}]}"""),
+                            ModelToolCall("write-id", "write", "{}"),
+                        ),
+                    ),
+                )
+            }
+        }
+        val input = request(toolSources = listOf(StatusTool("write", ToolResultStatus.SUCCESS, order))).copy(
+            replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("queued")) },
+        )
+
+        val events = runtime(gateway, maxModelCalls = 1).run(input).toList()
+        val finished = events.last() as AgentEvent.Finished
+
+        assertEquals(listOf("write"), order)
+        assertEquals(AgentTerminalStatus.FAILED, finished.status)
+        assertEquals(AgentFailureKind.EXECUTION_LIMIT, finished.failure?.kind)
+    }
+
+    @Test
+    fun localTimeUsesOneConfiguredZoneSnapshotForTheWholeTurn() = runTest {
+        val clock = IncrementingClock()
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) {
+                modelResponse {
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("lookup-id", "lookup", "{}"))))
+                }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val input = request(toolSources = listOf(RecordingTool("lookup", mutableListOf())))
+            .copy(localTimeZoneId = "Asia/Shanghai")
+
+        runtime(gateway, clock = clock).run(input).toList()
+
+        val timeMessages = gateway.requests.map { request -> request.messages.last() }
+        val timeTexts = timeMessages.map { message ->
+            assertEquals(ModelRole.SYSTEM, message.role)
+            message.content.filterIsInstance<ModelContentPart.Text>().single().value
+        }
+        val expected = "Current local date and time: 2025-04-05T21:06 [Asia/Shanghai]"
+
+        assertEquals(1, clock.reads)
+        assertEquals(listOf(expected, expected), timeTexts)
+        assertTrue(gateway.requests.all { request ->
+            request.messages.take(2).none { message ->
+                message.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains(expected) }
+            }
+        })
+    }
+
+    @Test
     fun replyModeDoesNotCorrectAfterAReplyHasBeenAccepted() = runTest {
         val rawBody = "ordinary response after accepted reply"
         val gateway = FakeGateway { call, _ ->
@@ -814,7 +936,12 @@ class ReActAgentRuntimeTest {
         assertTrue(job.isCancelled)
     }
 
-    private fun runtime(gateway: FakeGateway, maxModelCalls: Int = 8, maxToolCalls: Int = 16) = ReActAgentRuntime(
+    private fun runtime(
+        gateway: FakeGateway,
+        maxModelCalls: Int = 8,
+        maxToolCalls: Int = 16,
+        clock: Clock = Clock.systemUTC(),
+    ) = ReActAgentRuntime(
         modelGateway = gateway,
         contextCompiler = ContextCompiler(
             historyReader = EmptyHistoryReader,
@@ -826,6 +953,7 @@ class ReActAgentRuntimeTest {
         maxModelCalls = maxModelCalls,
         maxToolCalls = maxToolCalls,
         turnTimeoutMillis = 20_000,
+        clock = clock,
     )
 
     private fun request(toolSources: List<ToolSource> = emptyList()) = AgentRequest(
@@ -870,6 +998,52 @@ class ReActAgentRuntimeTest {
             onProgress(ToolProgress("Started ${call.name}"))
             return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, result)
         }
+    }
+
+    private class ReadOnlyTestTool(
+        name: String,
+        private val order: MutableList<String>,
+    ) : ReadOnlyToolSource {
+        override val definition = agentTestTool(name)
+
+        override fun isReadOnly(call: ModelToolCall): Boolean = true
+
+        override suspend fun execute(
+            call: ModelToolCall,
+            context: ToolExecutionContext,
+            onProgress: suspend (ToolProgress) -> Unit,
+        ): ToolExecutionResult {
+            order += call.name
+            return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "result:${call.name}")
+        }
+    }
+
+    private class StatusTool(
+        name: String,
+        private val status: ToolResultStatus,
+        private val order: MutableList<String>,
+    ) : ToolSource {
+        override val definition = agentTestTool(name)
+
+        override suspend fun execute(
+            call: ModelToolCall,
+            context: ToolExecutionContext,
+            onProgress: suspend (ToolProgress) -> Unit,
+        ): ToolExecutionResult {
+            order += call.name
+            return ToolExecutionResult(call.callId, status, "result:${call.name}")
+        }
+    }
+
+    private class IncrementingClock : Clock() {
+        var reads = 0
+            private set
+
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+
+        override fun withZone(zone: ZoneId): Clock = this
+
+        override fun instant(): Instant = Instant.parse("2025-04-05T13:06:07Z").plusSeconds(reads++.toLong())
     }
 
     private class FakeGateway(

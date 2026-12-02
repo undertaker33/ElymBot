@@ -32,6 +32,10 @@ import com.elymbot.core.contract.ModelContentPart.Text
 import com.elymbot.core.tool.HistoryReadToolSource
 import com.elymbot.core.tool.ReplyToolSource
 import com.elymbot.core.tool.ToolRegistry
+import java.time.Clock
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -48,6 +52,7 @@ class ReActAgentRuntime(
     private val maxToolCalls: Int = DEFAULT_MAX_TOOL_CALLS,
     private val toolTimeoutMillis: Long = ToolRegistry.DEFAULT_TOOL_TIMEOUT_MILLIS,
     private val turnTimeoutMillis: Long = DEFAULT_TURN_TIMEOUT_MILLIS,
+    private val clock: Clock = Clock.systemUTC(),
 ) : AgentRuntime {
     init {
         require(maxModelCalls > 0)
@@ -99,6 +104,7 @@ class ReActAgentRuntime(
         originalRequest: AgentRequest,
         emitEvent: suspend (AgentEvent) -> Unit,
     ): Boolean {
+        val localTimeInstruction = localTimeInstruction(originalRequest)
         val request = prepareVision(originalRequest)
         // UNKNOWN means there is no capability evidence, not that the provider refused tools.
         if (request.primaryModel.capabilities.structuredToolCalls == CapabilityStatus.UNSUPPORTED) {
@@ -151,12 +157,12 @@ class ReActAgentRuntime(
         var repairableReplyCorrectionUsed = false
         var replyCorrectionInstruction: String? = null
         var unresolvedReplyRejection = false
-        var lastToolBatchReplyOnly = false
+        var acceptedReplyTailSafeToClose = false
         var contextRecoveryUsed = false
 
         while (true) {
             if (modelCalls >= maxModelCalls) {
-                if (acceptedReplies > 0 && !unresolvedReplyRejection && lastToolBatchReplyOnly) return false
+                if (acceptedReplies > 0 && !unresolvedReplyRejection && acceptedReplyTailSafeToClose) return false
                 throw AgentRunFailure(
                     AgentTerminalStatus.FAILED,
                     AgentFailure(AgentFailureKind.EXECUTION_LIMIT, retryable = false),
@@ -169,7 +175,7 @@ class ReActAgentRuntime(
                     tools,
                     batches,
                     toolBatchSummary = toolBatchSummary,
-                    hostInstruction = replyCorrectionInstruction,
+                    hostInstruction = listOfNotNull(localTimeInstruction, replyCorrectionInstruction).joinToString("\n"),
                 )
             } catch (limit: ContextLimitExceededException) {
                 throw limit
@@ -204,7 +210,7 @@ class ReActAgentRuntime(
                         batches,
                         forceCompaction = true,
                         toolBatchSummary = toolBatchSummary,
-                        hostInstruction = replyCorrectionInstruction,
+                        hostInstruction = listOfNotNull(localTimeInstruction, replyCorrectionInstruction).joinToString("\n"),
                     )
                 } catch (limit: ContextLimitExceededException) {
                     throw limit
@@ -283,7 +289,6 @@ class ReActAgentRuntime(
                     var replyCorrectionAllowed = true
                     var replyExecutionFailed = false
                     var replyAcceptedInBatch = false
-                    lastToolBatchReplyOnly = modelAttempt.toolCalls.all { it.name == ReplyToolSource.TOOL_NAME }
                     val currentToolStepOrdinal = toolStepOrdinal++
                     for ((toolCallOrdinal, call) in modelAttempt.toolCalls.withIndex()) {
                         val isReplyCall = call.name == ReplyToolSource.TOOL_NAME
@@ -312,11 +317,17 @@ class ReActAgentRuntime(
                                 },
                             )
                         }
-                        if (isReplyCall && result.status == ToolResultStatus.SUCCESS &&
+                        val acceptedReplyOnThisCall = isReplyCall && result.status == ToolResultStatus.SUCCESS &&
                             replyToolSource.acceptedBatchCount > acceptedReplyBatchCountBefore
-                        ) {
+                        if (acceptedReplyOnThisCall) {
                             acceptedReplies += 1
                             replyAcceptedInBatch = true
+                            acceptedReplyTailSafeToClose = true
+                        } else if (acceptedReplies > 0 &&
+                            (result.status != ToolResultStatus.SUCCESS ||
+                                (!isReplyCall && !registry.isReadOnly(call)))
+                        ) {
+                            acceptedReplyTailSafeToClose = false
                         }
                         if (isReplyCall && result.status == ToolResultStatus.REJECTED) {
                             replyRejected = true
@@ -381,6 +392,14 @@ class ReActAgentRuntime(
         } catch (_: Exception) {
             throw ModelRequestException.Protocol("The model response could not be completed.")
         }
+    }
+
+    private fun localTimeInstruction(request: AgentRequest): String? {
+        val zoneId = request.localTimeZoneId?.let { id -> runCatching { ZoneId.of(id) }.getOrNull() } ?: return null
+        val localTime = DateTimeFormatter
+            .ofPattern("uuuu-MM-dd'T'HH:mm '['VV']'", Locale.ROOT)
+            .format(clock.instant().atZone(zoneId))
+        return "Current local date and time: $localTime"
     }
 
     private suspend fun prepareVision(original: AgentRequest): AgentRequest {

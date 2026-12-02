@@ -24,6 +24,7 @@ import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelSelection
+import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.PersonaPrompt
 import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ReplySubmitter
@@ -80,8 +81,43 @@ class ContextCompilerTest {
         )
         assertTrue(hostRules.contains("already-delivered transcript"))
         assertTrue(hostRules.contains("`reply` tool only"))
-        assertEquals(lastHistoricalIndex + 1, correctionIndex)
-        assertEquals(correctionIndex + 1, currentInputIndex)
+        assertEquals(lastHistoricalIndex + 1, currentInputIndex)
+        assertEquals(currentInputIndex + 1, correctionIndex)
+        assertEquals(compiled.messages.lastIndex, correctionIndex)
+    }
+
+    @Test
+    fun appendsHostCorrectionAfterCurrentInputAndCompleteToolBatch() = kotlinx.coroutines.runBlocking {
+        val call = ModelToolCall("lookup-id", "lookup", "{}")
+        val batch = listOf(
+            ModelMessage(
+                role = ModelRole.ASSISTANT,
+                content = listOf(ModelContentPart.Text("Checking.")),
+                toolCalls = listOf(call),
+            ),
+            ModelMessage(
+                role = ModelRole.TOOL,
+                content = listOf(ModelContentPart.Text("Found it.")),
+                toolCallId = call.callId,
+            ),
+        )
+        val correction = "Use the Reply tool for the current answer."
+        val compiled = compiler(
+            FakeHistoryReader(emptyList()),
+            FakeSummaryStore(),
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
+        ).compile(request(), emptyList(), activeToolBatches = listOf(batch), hostInstruction = correction)
+
+        val inputIndex = compiled.messages.indexOf(request().currentInput)
+        val assistantIndex = compiled.messages.indexOf(batch.first())
+        val resultIndex = compiled.messages.indexOf(batch.last())
+        val correctionIndex = compiled.messages.indexOfLast { message ->
+            message.content.filterIsInstance<ModelContentPart.Text>().any { it.value == correction }
+        }
+
+        assertTrue(inputIndex < assistantIndex)
+        assertEquals(assistantIndex + 1, resultIndex)
+        assertEquals(compiled.messages.lastIndex, correctionIndex)
     }
 
     @Test

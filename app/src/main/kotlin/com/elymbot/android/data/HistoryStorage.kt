@@ -39,6 +39,7 @@ data class MessageEntity(
     val category: String,
     val status: String?,
     val author: String?,
+    val scheduledTaskId: String? = null,
 )
 
 @Entity(
@@ -128,7 +129,7 @@ data class HistoryMessageCountByTurn(
 @Dao
 interface MessageDao {
     @Transaction
-    @Query("SELECT * FROM messages WHERE sessionId = :sessionId AND (NOT EXISTS (SELECT 1 FROM reply_submissions rs WHERE rs.messageId = messages.id) OR EXISTS (SELECT 1 FROM reply_deliveries rd WHERE rd.messageId = messages.id AND rd.targetKind = 'APP_TRANSCRIPT' AND rd.status = 'DELIVERED') OR EXISTS (SELECT 1 FROM reply_deliveries rd WHERE rd.messageId = messages.id AND rd.historyVisibilityGate = 1 AND rd.status = 'DELIVERED')) ORDER BY turnSequence, messageIndex")
+    @Query("SELECT * FROM messages WHERE sessionId = :sessionId AND NOT (role = 'USER' AND messageIndex = 0 AND turnSequence IN (SELECT turnSequence FROM scheduled_task_run_inbox WHERE sessionId = :sessionId AND origin = 'SCHEDULED' AND turnSequence IS NOT NULL)) AND (NOT EXISTS (SELECT 1 FROM reply_submissions rs WHERE rs.messageId = messages.id) OR EXISTS (SELECT 1 FROM reply_deliveries rd WHERE rd.messageId = messages.id AND rd.targetKind = 'APP_TRANSCRIPT' AND rd.status = 'DELIVERED') OR EXISTS (SELECT 1 FROM reply_deliveries rd WHERE rd.messageId = messages.id AND rd.historyVisibilityGate = 1 AND rd.status = 'DELIVERED')) ORDER BY turnSequence, messageIndex")
     fun observeForSession(sessionId: String): Flow<List<MessageWithAttachments>>
 
     @Query(

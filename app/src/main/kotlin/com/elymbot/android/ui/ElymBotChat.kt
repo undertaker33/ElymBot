@@ -82,6 +82,7 @@ internal fun ChatPage(
     var submitting by remember { mutableStateOf(false) }
     var stopping by remember(id) { mutableStateOf(false) }
     var showMissingMainModel by remember { mutableStateOf(false) }
+    var scheduledTaskDetailId by remember(id, current) { mutableStateOf<String?>(null) }
     var confirmationId by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var confirmingTask by remember(id) { mutableStateOf(false) }
     var taskIssue by remember(id) { mutableStateOf<ScheduledTaskRejection?>(null) }
@@ -329,7 +330,10 @@ internal fun ChatPage(
                         EmptyMessage(stringResource(R.string.elym_no_messages), R.drawable.elym_chat)
                     }
                     items(conversation.messages, key = { it.id }) { message ->
-                        if (message.localReceipt) LocalChatReceipt(message.text)
+                        val taskId = message.scheduledTaskId
+                        if (taskId != null) {
+                            ScheduledTaskChatEntry(message.text, enabled = current) { scheduledTaskDetailId = taskId }
+                        } else if (message.localReceipt) LocalChatReceipt(message.text)
                         else MessageBubble(
                             message, persona.name,
                             modifier = if (!reduced && message.assistant && message.deliveryTargets.isNotEmpty()) {
@@ -465,6 +469,12 @@ internal fun ChatPage(
             TextButton(onClick = { showMissingMainModel = false }) { Text(stringResource(R.string.elym_close)) }
         },
     )
+
+    scheduledTaskDetailId?.takeIf { current }?.let { taskId ->
+        key(id, taskId) {
+            ScheduledTaskChatDetail(service, id, taskId) { scheduledTaskDetailId = null }
+        }
+    }
 
     pendingTask?.takeIf { current && it.confirmationId == confirmationId }?.let { pending ->
         ScheduledTaskConfirmation(pending, confirmingTask) { approved ->

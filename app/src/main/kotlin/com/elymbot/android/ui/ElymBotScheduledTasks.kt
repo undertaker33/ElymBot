@@ -18,6 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -215,6 +216,50 @@ private fun ScheduledTaskGuide(onCreate: () -> Unit, onSkip: () -> Unit) {
     )
 }
 
+@Composable
+internal fun ScheduledTaskChatEntry(title: String, enabled: Boolean, onOpen: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(title, Modifier.weight(1f, fill = false), color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Action(stringResource(R.string.elym_task_detail), onOpen, enabled = enabled)
+    }
+}
+
+@Composable
+internal fun ScheduledTaskChatDetail(
+    service: ElymBotUiService,
+    sessionId: String,
+    taskId: String,
+    onDismiss: () -> Unit,
+) {
+    val outcome by remember(service, sessionId, taskId) {
+        service.scheduledTaskUiState(sessionId, taskId)
+    }.collectAsStateWithLifecycle(initialValue = null)
+
+    Sheet(
+        stringResource(R.string.elym_task_detail), onDismiss,
+        maxContentHeightFraction = 0.88f, deliberateSwipe = true,
+    ) {
+        when (val result = outcome) {
+            null -> LinearProgressIndicator(
+                Modifier.fillMaxWidth().semanticsLabel(stringResource(R.string.elym_task_loading)),
+            )
+            is ScheduledTaskUiStateResult.Rejected -> EmptyMessage(stringResource(result.reason.label), R.drawable.elym_clock)
+            is ScheduledTaskUiStateResult.Visible -> {
+                val snapshot = result.state.snapshot
+                val task = snapshot.tasks.firstOrNull { it.id == taskId }
+                if (task == null) {
+                    EmptyMessage(stringResource(R.string.elym_task_not_found), R.drawable.elym_clock)
+                } else {
+                    ScheduledTaskDetailContent(task, snapshot.runs)
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ScheduledTaskDetail(
@@ -226,13 +271,25 @@ internal fun ScheduledTaskDetail(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    ScheduledTaskDetailContent(task, runs) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(stringResource(R.string.elym_task_run_now), onRun, primary = true, enabled = !busy)
+            Action(stringResource(if (task.enabled) R.string.elym_task_pause else R.string.elym_task_resume), onToggle, enabled = !busy)
+            Action(stringResource(R.string.elym_task_edit), onEdit, enabled = !busy)
+        }
+    }
+    Action(stringResource(R.string.elym_task_delete), onDelete, danger = true, enabled = !busy)
+}
+
+@Composable
+private fun ScheduledTaskDetailContent(
+    task: ScheduledTask,
+    runs: List<ScheduledTaskRunRecord>,
+    actions: @Composable () -> Unit = {},
+) {
     Text(task.title, color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold)
     Text(stringResource(task.statusLabel), color = Muted, fontSize = 14.sp)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Action(stringResource(R.string.elym_task_run_now), onRun, primary = true, enabled = !busy)
-        Action(stringResource(if (task.enabled) R.string.elym_task_pause else R.string.elym_task_resume), onToggle, enabled = !busy)
-        Action(stringResource(R.string.elym_task_edit), onEdit, enabled = !busy)
-    }
+    actions()
     TaskDetails(task.prompt, task.startLocalDateTime.toString().replace('T', ' '), task.timeZoneId, task.repeatRule, task.endCondition)
     task.nextRunAt?.let { Text(stringResource(R.string.elym_task_next_at, taskTime(it, task.timeZoneId)), color = Muted) }
     Text(stringResource(if (task.creationSource == ScheduledTaskCreationSource.APP) R.string.elym_task_origin_app else R.string.elym_task_origin_agent), color = Muted)
@@ -251,7 +308,6 @@ internal fun ScheduledTaskDetail(
             }
         }
     }
-    Action(stringResource(R.string.elym_task_delete), onDelete, danger = true, enabled = !busy)
 }
 
 @Composable
