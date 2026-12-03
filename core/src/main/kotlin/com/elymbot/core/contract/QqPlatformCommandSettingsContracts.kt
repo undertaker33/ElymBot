@@ -19,7 +19,7 @@ data class QqPlatformCommandSettingsSnapshot(
 )
 
 data class QqPlatformCommandSettings(
-    val pluginCommandsAdminOnlyEnabled: Boolean = false,
+    val pluginCommandsAdminOnlyEnabled: Boolean = true,
     val replyWhenPermissionDenied: Boolean = false,
 )
 

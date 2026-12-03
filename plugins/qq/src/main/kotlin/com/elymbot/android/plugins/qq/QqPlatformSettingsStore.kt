@@ -128,7 +128,7 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
 
     private fun loadCommandSettingsSnapshot(): QqPlatformCommandSettingsSnapshot {
         if (!settingsFile.isFile || Files.isSymbolicLink(settingsFile.toPath())) {
-            return QqPlatformCommandSettingsSnapshot(0, QqPlatformCommandSettings())
+            return QqPlatformCommandSettingsSnapshot(0, DEFAULT_COMMAND_SETTINGS)
         }
         return runCatching {
             require(settingsFile.length() <= MAX_SETTINGS_BYTES)
@@ -149,14 +149,17 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
                     settings = QqPlatformCommandSettings(
                         pluginCommandsAdminOnlyEnabled = legacySettings.boolean(
                             "pluginCommandsAdminOnlyEnabled",
-                            false,
+                            DEFAULT_COMMAND_SETTINGS.pluginCommandsAdminOnlyEnabled,
                         ),
-                        replyWhenPermissionDenied = legacySettings.boolean("replyWhenPermissionDenied", false),
+                        replyWhenPermissionDenied = legacySettings.boolean(
+                            "replyWhenPermissionDenied",
+                            DEFAULT_COMMAND_SETTINGS.replyWhenPermissionDenied,
+                        ),
                     ),
                 )
             }
         }.getOrElse {
-            QqPlatformCommandSettingsSnapshot(0, QqPlatformCommandSettings())
+            QqPlatformCommandSettingsSnapshot(0, DEFAULT_COMMAND_SETTINGS)
         }
     }
 
@@ -284,8 +287,14 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
     )
 
     private fun JsonObject.toCommandSettings() = QqPlatformCommandSettings(
-        pluginCommandsAdminOnlyEnabled = boolean("pluginCommandsAdminOnlyEnabled", false),
-        replyWhenPermissionDenied = boolean("replyWhenPermissionDenied", false),
+        pluginCommandsAdminOnlyEnabled = boolean(
+            "pluginCommandsAdminOnlyEnabled",
+            DEFAULT_COMMAND_SETTINGS.pluginCommandsAdminOnlyEnabled,
+        ),
+        replyWhenPermissionDenied = boolean(
+            "replyWhenPermissionDenied",
+            DEFAULT_COMMAND_SETTINGS.replyWhenPermissionDenied,
+        ),
     )
 
     private fun JsonObject.rateLimit(key: String): QqPlatformRateLimitSettings? {
@@ -392,6 +401,7 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
         const val MAX_RATE_MESSAGES = 100_000
         const val MAX_STASHED_MESSAGES = 1_024
         const val MAX_STASH_AGE_MILLIS = 7L * 24 * 60 * 60 * 1_000
+        val DEFAULT_COMMAND_SETTINGS = QqPlatformCommandSettings()
         val DEFAULT_SETTINGS = QqPlatformSettings()
         val JSON = Json
     }

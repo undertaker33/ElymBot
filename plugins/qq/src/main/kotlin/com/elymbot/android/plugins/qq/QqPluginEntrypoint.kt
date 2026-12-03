@@ -353,35 +353,40 @@ internal class QqPlatformPluginHandleImpl(
         if (text.isBlank() && request.reference == null) {
             return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.MESSAGE_REJECTED, retryable = false)
         }
-        val message = buildJsonArray {
-            request.reference?.takeIf { isSameRoute(it.route, request.target) }?.let { reference ->
-                add(buildJsonObject {
-                    put("type", "reply")
-                    put("data", buildJsonObject { put("id", reference.messageId) })
-                })
+        val reference = request.reference?.takeIf { isSameRoute(it.route, request.target) }
+        return deliverQqTextChunks(text, includeReplyReference = reference != null) { chunk, includeReference ->
+            val message = buildJsonArray {
+                if (includeReference) {
+                    reference?.let { replyReference ->
+                        add(buildJsonObject {
+                            put("type", "reply")
+                            put("data", buildJsonObject { put("id", replyReference.messageId) })
+                        })
+                    }
+                }
+                if (chunk.isNotEmpty()) {
+                    add(buildJsonObject {
+                        put("type", "text")
+                        put("data", buildJsonObject { put("text", chunk) })
+                    })
+                }
             }
-            if (text.isNotEmpty()) {
-                add(buildJsonObject {
-                    put("type", "text")
-                    put("data", buildJsonObject { put("text", text) })
-                })
+            val params = buildJsonObject {
+                when (destination) {
+                    is QqOutboundTarget.Private -> put("user_id", destination.id)
+                    is QqOutboundTarget.Group -> put("group_id", destination.id)
+                }
+                put("message", message)
             }
-        }
-        val params = buildJsonObject {
-            when (destination) {
-                is QqOutboundTarget.Private -> put("user_id", destination.id)
-                is QqOutboundTarget.Group -> put("group_id", destination.id)
+            when (val result = oneBotServer?.sendAction(destination.action, params)
+                ?: QqOneBotActionResult.NotConnected
+            ) {
+                QqOneBotActionResult.NotConnected ->
+                    PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = true)
+                QqOneBotActionResult.Unknown ->
+                    PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST)
+                is QqOneBotActionResult.Response -> result.json.toQqDeliveryResult()
             }
-            put("message", message)
-        }
-        return when (val result = oneBotServer?.sendAction(destination.action, params)
-            ?: QqOneBotActionResult.NotConnected
-        ) {
-            QqOneBotActionResult.NotConnected ->
-                PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = true)
-            QqOneBotActionResult.Unknown ->
-                PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST)
-            is QqOneBotActionResult.Response -> result.json.toQqDeliveryResult()
         }
     }
 
@@ -405,7 +410,27 @@ internal class QqPlatformPluginHandleImpl(
         maxBytes: Long,
     ): PlatformMediaReadResult = withContext(Dispatchers.IO) {
         val source = mediaSources.find(reference.resourceId) ?: return@withContext PlatformMediaReadResult.NotFound
-        assets.copyMedia(source, destination, maxBytes)
+        assets.copyMedia(source, destination, maxBytes) { resolveOneBotImage(source) }
+    }
+
+    private suspend fun resolveOneBotImage(source: OneBotMediaSource): OneBotMediaSource? {
+        val fileToken = source.fileToken?.takeIf(String::isNotBlank) ?: return null
+        val result = oneBotServer?.sendAction(
+            action = "get_image",
+            params = buildJsonObject { put("file", fileToken) },
+        ) as? QqOneBotActionResult.Response ?: return null
+        val response = result.json
+        if ((response["status"] as? JsonPrimitive)?.contentOrNull != "ok" ||
+            (response["retcode"] as? JsonPrimitive)?.contentOrNull != "0"
+        ) return null
+        val data = response["data"] as? JsonObject ?: return null
+        val resolvedFile = (data["file"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
+        val resolvedUrl = (data["url"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
+        if (resolvedFile == null && resolvedUrl == null) return null
+        return source.copy(
+            fileToken = resolvedFile ?: source.fileToken,
+            downloadUrl = resolvedUrl ?: source.downloadUrl,
+        )
     }
 
     override suspend fun updateSettings(

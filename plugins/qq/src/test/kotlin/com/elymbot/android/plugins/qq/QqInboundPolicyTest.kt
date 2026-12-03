@@ -203,6 +203,22 @@ class QqInboundPolicyTest {
         assertTrue(atOnlyDecision is QqInboundDecision.Trigger)
     }
 
+    @Test
+    fun groupMentionTriggersWithMediaEvenWhenBareMentionRepliesAreDisabled() {
+        val bareMention = groupMessage("", mentionSelf = true)
+        assertEquals(
+            QqInboundDecision.Dropped(QqInboundDropReason.NO_TRIGGER),
+            policy.evaluate(bareMention, configuration(replyOnAtOnlyEnabled = false)),
+        )
+
+        val mentionWithImage = parseEvent(
+            """{"post_type":"message","message_type":"group","self_id":"1000","user_id":"2000","group_id":"3000","message_id":"4001","message":[{"type":"at","data":{"qq":"1000"}},{"type":"image","data":{"file":"image-token"}}]}""",
+        )
+        assertTrue(
+            policy.evaluate(mentionWithImage, configuration(replyOnAtOnlyEnabled = false)) is QqInboundDecision.Trigger,
+        )
+    }
+
     private fun configuration(
         ignoreSelfMessageEnabled: Boolean = true,
         ignoreAtAllEventEnabled: Boolean = true,

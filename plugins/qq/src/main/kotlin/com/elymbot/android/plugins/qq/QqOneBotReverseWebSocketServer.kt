@@ -14,13 +14,16 @@ import java.nio.charset.Charset
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -47,6 +50,7 @@ internal class QqOneBotReverseWebSocketServer(
     private val onConnectionChanged: (Boolean) -> Unit,
     private val token: String,
     private val port: Int = ONEBOT_PORT,
+    private val eventQueueCapacity: Int = EVENT_QUEUE_CAPACITY,
 ) : AutoCloseable {
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -58,8 +62,6 @@ internal class QqOneBotReverseWebSocketServer(
     private var currentConnectionRevision = 0L
 
     private var acceptJob: Job? = null
-    private var scope: CoroutineScope? = null
-
     val isConnected: Boolean
         get() = currentConnection?.isOpen == true
 
@@ -69,11 +71,11 @@ internal class QqOneBotReverseWebSocketServer(
     @Synchronized
     fun start(runtimeScope: CoroutineScope) {
         if (acceptJob?.isActive == true) return
+        require(eventQueueCapacity > 0)
         val listeningSocket = ServerSocket()
         listeningSocket.reuseAddress = true
         listeningSocket.bind(InetSocketAddress(InetAddress.getByName(LOOPBACK_HOST), port), 1)
         serverSocket = listeningSocket
-        scope = runtimeScope
         acceptJob = runtimeScope.launch(Dispatchers.IO) {
             while (isActive) {
                 val client = try {
@@ -83,7 +85,7 @@ internal class QqOneBotReverseWebSocketServer(
                 } catch (_: IOException) {
                     if (!isActive) break else continue
                 }
-                runtimeScope.launch(Dispatchers.IO) { handleClient(client) }
+                runtimeScope.launch(Dispatchers.IO) { handleClient(client, runtimeScope) }
             }
         }
     }
@@ -107,10 +109,9 @@ internal class QqOneBotReverseWebSocketServer(
         currentConnection?.close()
         currentConnection = null
         onConnectionChanged(false)
-        scope = null
     }
 
-    private suspend fun handleClient(socket: Socket) {
+    private suspend fun handleClient(socket: Socket, eventScope: CoroutineScope) {
         socket.use { client ->
             try {
                 if (!client.inetAddress.isLoopbackAddress) return
@@ -139,7 +140,14 @@ internal class QqOneBotReverseWebSocketServer(
                         ).toByteArray(UTF8),
                 )
                 output.flush()
-                val connection = QqOneBotSocketConnection(client, input, output, onEvent) { closed ->
+                val connection = QqOneBotSocketConnection(
+                    socket = client,
+                    input = input,
+                    output = output,
+                    eventScope = eventScope,
+                    eventQueueCapacity = eventQueueCapacity,
+                    onEvent = onEvent,
+                ) { closed ->
                     synchronized(this) {
                         if (currentConnection === closed) {
                             currentConnection = null
@@ -211,6 +219,7 @@ internal class QqOneBotReverseWebSocketServer(
         const val LOOPBACK_HOST = "127.0.0.1"
         const val ONEBOT_PORT = 6199
         const val MAX_HANDSHAKE_BYTES = 16 * 1024
+        const val EVENT_QUEUE_CAPACITY = 16
         const val REQUEST_LINE_HEADER = "<request-line>"
         const val WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         val UTF8: Charset = Charsets.UTF_8
@@ -221,21 +230,38 @@ private class QqOneBotSocketConnection(
     val socket: Socket,
     private val input: BufferedInputStream,
     private val output: BufferedOutputStream,
+    eventScope: CoroutineScope,
+    eventQueueCapacity: Int,
     private val onEvent: suspend (String) -> Unit,
     private val onClosed: (QqOneBotSocketConnection) -> Unit,
 ) : AutoCloseable {
     private val pendingActions = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
+    private val queuedEvents = Channel<String>(eventQueueCapacity)
     private val writeLock = Any()
+    private val closed = AtomicBoolean(false)
+    private val eventProcessor = eventScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+        try {
+            for (event in queuedEvents) onEvent(event)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            close()
+        }
+    }
 
     @Volatile
     var isOpen: Boolean = true
         private set
 
     suspend fun sendAction(action: String, params: JsonObject): QqOneBotActionResult {
-        if (!isOpen || socket.isClosed) return QqOneBotActionResult.NotConnected
+        if (!isOpen || closed.get() || socket.isClosed) return QqOneBotActionResult.NotConnected
         val echo = UUID.randomUUID().toString()
         val response = CompletableDeferred<JsonObject>()
         pendingActions[echo] = response
+        if (!isOpen || closed.get() || socket.isClosed) {
+            pendingActions.remove(echo)
+            return QqOneBotActionResult.Unknown
+        }
         val request = buildJsonObject {
             put("action", action)
             put("params", params)
@@ -302,12 +328,15 @@ private class QqOneBotSocketConnection(
         }
     }
 
-    private suspend fun handleText(payload: ByteArray) {
+    private fun handleText(payload: ByteArray) {
         val text = String(payload, UTF8)
         val response = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
         val echo = response?.get("echo")?.jsonPrimitive?.contentOrNull
         if (echo != null && pendingActions.remove(echo)?.complete(response) == true) return
-        onEvent(text)
+        if (queuedEvents.trySend(text).isFailure) {
+            close()
+            throw IOException("OneBot event queue is full")
+        }
     }
 
     private fun readFrame(): WebSocketFrame? {
@@ -341,7 +370,7 @@ private class QqOneBotSocketConnection(
     }
 
     private fun writeFrame(opcode: Int, payload: ByteArray) {
-        if (!isOpen) throw IOException("OneBot connection is closed")
+        if (!isOpen || closed.get()) throw IOException("OneBot connection is closed")
         if (payload.size > MAX_FRAME_BYTES) throw IOException("WebSocket payload exceeded its limit")
         synchronized(writeLock) {
             output.write(0x80 or opcode)
@@ -375,10 +404,12 @@ private class QqOneBotSocketConnection(
     }
 
     override fun close() {
-        if (!isOpen) return
+        if (!closed.compareAndSet(false, true)) return
         isOpen = false
         pendingActions.values.forEach { it.completeExceptionally(IOException("OneBot connection closed")) }
         pendingActions.clear()
+        queuedEvents.cancel()
+        eventProcessor.cancel()
         runCatching { socket.close() }
         onClosed(this)
     }

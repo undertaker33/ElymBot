@@ -56,8 +56,59 @@ class QqPlatformSettingsStoreTest {
             assertEquals(8, reloaded.settings.value.revision)
             assertEquals(1, reloaded.commandSettings.value.revision)
             assertEquals(false, reloaded.settings.value.settings.whitelistEnabled)
-            assertEquals(false, reloaded.commandSettings.value.settings.pluginCommandsAdminOnlyEnabled)
+            assertEquals(true, reloaded.commandSettings.value.settings.pluginCommandsAdminOnlyEnabled)
             assertEquals(false, reloaded.commandSettings.value.settings.replyWhenPermissionDenied)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun newAndLegacyMissingFieldsUseUpdatedDefaultsWhileExplicitValuesRemainStored() {
+        val directory = Files.createTempDirectory("qq-settings-defaults-test").toFile()
+        try {
+            val fresh = QqPlatformSettingsStore(directory)
+            assertEquals(
+                QqPlatformSettings(
+                    ignoreSelfMessageEnabled = false,
+                    adminGroupBypassWhitelistEnabled = true,
+                    adminPrivateBypassWhitelistEnabled = true,
+                    privateChatRequiresWakeWord = false,
+                    replyOnAtOnlyEnabled = true,
+                ),
+                fresh.settings.value.settings.copy(
+                    ignoreAtAllEventEnabled = true,
+                    whitelistEnabled = true,
+                    allowedUserIds = emptySet(),
+                    allowedPrivateUserIds = emptySet(),
+                    allowedGroupIds = emptySet(),
+                    allowedGroupMembers = emptySet(),
+                    adminUserIds = emptySet(),
+                    wakeWordsAdminOnlyEnabled = false,
+                    wakeWords = emptyList(),
+                    triggerWords = emptyList(),
+                    keywordDetectionEnabled = false,
+                    keywordPatterns = emptyList(),
+                    publicGroupHistoryGroupIds = emptySet(),
+                    commandAliases = emptyMap(),
+                    privateRateLimit = null,
+                    groupRateLimit = null,
+                ),
+            )
+            assertEquals(true, fresh.commandSettings.value.settings.pluginCommandsAdminOnlyEnabled)
+
+            File(directory, "qq-settings.json").writeText(
+                """{"schemaVersion":1,"revision":9,"settings":{"ignoreSelfMessageEnabled":true,"adminGroupBypassWhitelistEnabled":false,"adminPrivateBypassWhitelistEnabled":false,"privateChatRequiresWakeWord":true,"replyOnAtOnlyEnabled":false},"commandSettings":{"pluginCommandsAdminOnlyEnabled":false}}""",
+                Charsets.UTF_8,
+            )
+            val explicit = QqPlatformSettingsStore(directory)
+            assertEquals(true, explicit.settings.value.settings.ignoreSelfMessageEnabled)
+            assertEquals(false, explicit.settings.value.settings.adminGroupBypassWhitelistEnabled)
+            assertEquals(false, explicit.settings.value.settings.adminPrivateBypassWhitelistEnabled)
+            assertEquals(true, explicit.settings.value.settings.privateChatRequiresWakeWord)
+            assertEquals(false, explicit.settings.value.settings.replyOnAtOnlyEnabled)
+            assertEquals(false, explicit.commandSettings.value.settings.pluginCommandsAdminOnlyEnabled)
+            assertEquals(false, explicit.commandSettings.value.settings.replyWhenPermissionDenied)
         } finally {
             directory.deleteRecursively()
         }

@@ -7,6 +7,8 @@ import com.elymbot.core.contract.PlatformInboundSink
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PluginHostContext
+import com.elymbot.core.contract.QqPlatformCommandSettings
+import com.elymbot.core.contract.QqPlatformCommandSettingsUpdateResult
 import com.elymbot.core.contract.QqPlatformRateLimitSettings
 import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
@@ -112,6 +114,12 @@ class QqPlatformPluginHandleRetryTest {
         val currentSettings = handle.settings.value
 
         try {
+            assertTrue(
+                handle.updateCommandSettings(
+                    handle.commandSettings.value.revision,
+                    QqPlatformCommandSettings(pluginCommandsAdminOnlyEnabled = false),
+                ) is QqPlatformCommandSettingsUpdateResult.Saved,
+            )
             val save = handle.updateSettings(
                 expectedRevision = currentSettings.revision,
                 settings = currentSettings.settings.copy(

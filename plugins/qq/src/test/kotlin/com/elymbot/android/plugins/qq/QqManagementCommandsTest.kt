@@ -509,7 +509,7 @@ class QqManagementCommandsTest {
             assertEquals(0, hostCalls)
             assertEquals("Slash commands are restricted to administrators.", harness.replies.single().text)
 
-            harness.updateCommandSettings(QqPlatformCommandSettings())
+            harness.updateCommandSettings(QqPlatformCommandSettings(pluginCommandsAdminOnlyEnabled = false))
             val forwarded = harness.adapter.accept(privatePayload("evt-2", "/help"), harness.settings(), sink)
             assertTrue(forwarded is QqOneBotIngressResult.Forwarded)
             assertEquals(1, hostCalls)

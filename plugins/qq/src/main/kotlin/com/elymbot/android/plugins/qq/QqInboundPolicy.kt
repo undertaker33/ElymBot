@@ -67,7 +67,8 @@ internal class QqInboundPolicy {
         val isTriggered = when (inbound.conversationKind) {
             OneBotConversationKind.PRIVATE -> isCommand || !configuration.privateChatRequiresWakeWord || wakeMatched
             OneBotConversationKind.GROUP -> isCommand ||
-                (inbound.mentionsSelf && (event.text.isNotBlank() || configuration.replyOnAtOnlyEnabled)) ||
+                (inbound.mentionsSelf &&
+                    (event.text.isNotBlank() || inbound.mediaSources.isNotEmpty() || configuration.replyOnAtOnlyEnabled)) ||
                 inbound.mentionsAll ||
                 wakeMatched
         }

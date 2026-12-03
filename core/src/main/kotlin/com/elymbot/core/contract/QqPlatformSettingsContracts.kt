@@ -21,7 +21,7 @@ data class QqPlatformSettingsSnapshot(
 /** Persistent inbound and history policy. New installations begin with no allowed sender. */
 data class QqPlatformSettings(
     // Shared inbound-policy fields.
-    val ignoreSelfMessageEnabled: Boolean = true,
+    val ignoreSelfMessageEnabled: Boolean = false,
     // QQ-specific: ignore @all events.
     val ignoreAtAllEventEnabled: Boolean = true,
     // Shared inbound-policy fields continue.
@@ -33,11 +33,11 @@ data class QqPlatformSettings(
     val allowedGroupIds: Set<String> = emptySet(),
     val allowedGroupMembers: Set<QqGroupMember> = emptySet(),
     val adminUserIds: Set<String> = emptySet(),
-    val adminGroupBypassWhitelistEnabled: Boolean = false,
-    val adminPrivateBypassWhitelistEnabled: Boolean = false,
-    val privateChatRequiresWakeWord: Boolean = true,
+    val adminGroupBypassWhitelistEnabled: Boolean = true,
+    val adminPrivateBypassWhitelistEnabled: Boolean = true,
+    val privateChatRequiresWakeWord: Boolean = false,
     // QQ-specific: allow an @only group message to trigger a reply.
-    val replyOnAtOnlyEnabled: Boolean = false,
+    val replyOnAtOnlyEnabled: Boolean = true,
     // Shared inbound-policy fields continue.
     val wakeWordsAdminOnlyEnabled: Boolean = false,
     val wakeWords: List<String> = emptyList(),
