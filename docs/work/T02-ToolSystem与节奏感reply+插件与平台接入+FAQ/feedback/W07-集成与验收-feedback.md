@@ -217,3 +217,11 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 | `qq@0.1.0-alpha.2`、`scheduled-tasks@0.1.0-alpha.2` | 3 | `0.2.0-alpha.2` |
 
 当次如有新增或更新的插件，使用随发 APK 的版本。仅更新 App 时，沿用原签名插件包，不把旧插件提升到本次 APK 的门槛。新索引按[双源制品与索引顺序](../../../rules/发布与签名规则.md#双源制品与索引顺序)同步。
+
+<a id="alpha-3-gitee-index-2026-12-03"></a>
+
+## 2026-12-03 · Alpha.3 发版前 Gitee 索引复验
+
+- App 更新和插件目录共用的索引提供器，允许 Gitee 索引重定向到 `giteeusercontent.com` 及其子域名，保留 HTTPS、端口、用户信息和片段校验。APK 与插件包备源当前均由 `gitee.com` 跳转到 `foruda.gitee.com`，已有下载规则覆盖。
+- `:app:testDebugUnitTest` 通过 43/43，包含域名边界、仿冒域名和 URL 限制回归。最终版 Alpha Debug 在魅族运行 AndroidTest 定向用例，2/2 通过，分别覆盖 Gitee 302 后的索引验签和签名 App 制品地址的域名限制。Alpha 频道的本地 `0.2.0-alpha.2-gitee-validation (3)` Release APK 构建成功，签名证书与公开 Alpha 一致。
+- 魅族 20 Pro、Android 16、ARM64 新建测试用户，首次启动 App 时无索引缓存。设备未配置系统 HTTP 代理，GitHub Raw 直连连接重置，Gitee Raw 匿名请求跟随一次重定向后返回 HTTP 200。「关于」手动检查后显示「已是最新版本」，「插件」刷新后显示 QQ 与定时任务的 `0.1.0-alpha.2`。线上仍提供 Alpha.2 签名索引，结果覆盖两个正式入口的 Gitee 索引回退。

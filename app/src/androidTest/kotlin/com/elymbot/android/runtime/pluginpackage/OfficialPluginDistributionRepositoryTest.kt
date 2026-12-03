@@ -16,9 +16,11 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -421,6 +423,97 @@ class OfficialPluginDistributionRepositoryTest {
                     assertEquals(OfficialReleaseIndexFailure.INVALID, rejected.failure)
                     assertNull(rejected.index)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun giteeusercontentRedirectLoadsRootSignedIndex() = runBlocking {
+        isolatedContext().use { context ->
+            LocalHttpServer().use { server ->
+                val rootKey = newKeyPair()
+                val plugin = release(
+                    version = "1.0.0",
+                    publisherKey = newKeyPair(),
+                    packageBytes = "signed plugin fixture".toByteArray(UTF_8),
+                    githubUrl = "https://github.com/undertaker33/ElymBot/releases/download/v0.1.0/synthetic-plugin.elymbot-plugin",
+                )
+                val signedDirectory = signedDirectory(rootKey, listOf(plugin))
+                val signedIndex = releaseApi(server.port, signedDirectory)
+                server.respond("/latest", 503, ByteArray(0))
+                server.redirect(
+                    "/mirror-index",
+                    "https://raw.giteeusercontent.com/untarz/elymbot-plugin-download/raw/main/release-index.json",
+                )
+                server.respond("/signed-index", 200, signedIndex)
+
+                val pluginConfiguration = configuration(rootKey, server.port)
+                val validationRepository = OfficialPluginDistributionRepository(context, pluginConfiguration)
+                val provider = OfficialReleaseIndexProvider(
+                    context = context,
+                    trustedRootKey = rootKey.public,
+                    settings = OfficialReleaseIndexSettings(
+                        channel = OfficialReleaseChannel.STABLE,
+                        githubIndexUrl = "http://localhost:${server.port}/latest",
+                        giteeIndexUrl = "http://localhost:${server.port}/mirror-index",
+                        allowInsecureLocalhostForTests = true,
+                    ),
+                    pluginDirectoryValidator = validationRepository::validateDirectoryForIndex,
+                    connectionFactory = { url ->
+                        if (url.host == "raw.giteeusercontent.com") {
+                            URL("http://localhost:${server.port}/signed-index").openConnection() as HttpURLConnection
+                        } else {
+                            url.openConnection() as HttpURLConnection
+                        }
+                    },
+                )
+
+                val result = provider.load(forceRefresh = true)
+
+                assertNull(result.failure)
+                assertEquals(OfficialReleaseIndexSource.GITEE, result.source)
+                assertNotNull(result.index?.pluginDirectoryJson)
+                assertEquals(1, server.requestCount("/latest"))
+                assertEquals(1, server.requestCount("/mirror-index"))
+                assertEquals(1, server.requestCount("/signed-index"))
+            }
+        }
+    }
+
+    @Test
+    fun giteeusercontentIsNotAllowedForSignedAppArtifact() = runBlocking {
+        isolatedContext().use { context ->
+            LocalHttpServer().use { server ->
+                val rootKey = newKeyPair()
+                val signedDirectory = signedDirectory(rootKey, emptyList())
+                val signedIndex = releaseApi(
+                    server.port,
+                    signedDirectory,
+                    appGiteeUrl = "https://raw.giteeusercontent.com/untarz/elymbot-plugin-download/releases/download/v0.2.0-alpha.2/ElymBot-v0.2.0-alpha.2.apk",
+                )
+                server.respond("/latest", 200, signedIndex)
+                server.respond("/mirror-index", 200, signedIndex)
+
+                val pluginConfiguration = configuration(rootKey, server.port)
+                val validationRepository = OfficialPluginDistributionRepository(context, pluginConfiguration)
+                val provider = OfficialReleaseIndexProvider(
+                    context = context,
+                    trustedRootKey = rootKey.public,
+                    settings = OfficialReleaseIndexSettings(
+                        channel = OfficialReleaseChannel.STABLE,
+                        githubIndexUrl = "http://localhost:${server.port}/latest",
+                        giteeIndexUrl = "http://localhost:${server.port}/mirror-index",
+                        allowInsecureLocalhostForTests = true,
+                    ),
+                    pluginDirectoryValidator = validationRepository::validateDirectoryForIndex,
+                )
+
+                val result = provider.load(forceRefresh = true)
+
+                assertEquals(OfficialReleaseIndexFailure.INVALID, result.failure)
+                assertNull(result.index)
+                assertEquals(1, server.requestCount("/latest"))
+                assertEquals(1, server.requestCount("/mirror-index"))
             }
         }
     }
@@ -936,11 +1029,30 @@ class OfficialPluginDistributionRepositoryTest {
         return SignedDirectory(json, signer.sign(), rootKey)
     }
 
-    private fun releaseApi(port: Int, directory: SignedDirectory, channel: String = "stable"): ByteArray {
+    private fun releaseApi(
+        port: Int,
+        directory: SignedDirectory,
+        channel: String = "stable",
+        appGiteeUrl: String? = null,
+    ): ByteArray {
+        val channelIndex = JSONObject().put("pluginDirectory", JSONObject(directory.bytes.toString(UTF_8)))
+        appGiteeUrl?.let { url ->
+            channelIndex.put(
+                "app",
+                JSONObject()
+                    .put("packageName", "com.elymbot.android")
+                    .put("versionCode", 1)
+                    .put("versionName", "0.1.0")
+                    .put("size", 1)
+                    .put("sha256", "0".repeat(64))
+                    .put("githubUrl", "https://github.com/undertaker33/ElymBot/releases/download/v0.1.0/ElymBot.apk")
+                    .put("giteeUrl", url),
+            )
+        }
         val payload = JSONObject()
             .put(
                 "channels",
-                JSONObject().put(channel, JSONObject().put("pluginDirectory", JSONObject(directory.bytes.toString(UTF_8)))),
+                JSONObject().put(channel, channelIndex),
             )
             .put("formatVersion", 1)
             .toString()
@@ -1007,6 +1119,10 @@ class OfficialPluginDistributionRepositoryTest {
             responses[path] = Response(status, body, delayMillis)
         }
 
+        fun redirect(path: String, location: String) {
+            responses[path] = Response(status = 302, body = ByteArray(0), headers = mapOf("Location" to location))
+        }
+
         fun replace(path: String, status: Int, body: ByteArray, delayMillis: Long = 0L) {
             responses[path] = Response(status, body, delayMillis)
         }
@@ -1031,6 +1147,7 @@ class OfficialPluginDistributionRepositoryTest {
             response.responseGate?.await()
             val reason = when (response.status) {
                 200 -> "OK"
+                302 -> "Found"
                 503 -> "Service Unavailable"
                 else -> "Not Found"
             }
@@ -1038,6 +1155,9 @@ class OfficialPluginDistributionRepositoryTest {
             output.write("HTTP/1.1 ${response.status} $reason\r\n".toByteArray(UTF_8))
             output.write("Content-Length: ${response.body.size}\r\n".toByteArray(UTF_8))
             output.write("Content-Type: application/octet-stream\r\n".toByteArray(UTF_8))
+            response.headers.forEach { (name, value) ->
+                output.write("$name: $value\r\n".toByteArray(UTF_8))
+            }
             output.write("Connection: close\r\n\r\n".toByteArray(UTF_8))
             output.write(response.body)
             output.flush()
@@ -1066,6 +1186,7 @@ class OfficialPluginDistributionRepositoryTest {
             val body: ByteArray,
             val delayMillis: Long = 0L,
             val responseGate: CountDownLatch? = null,
+            val headers: Map<String, String> = emptyMap(),
         )
     }
 

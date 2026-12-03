@@ -62,7 +62,14 @@ internal data class OfficialReleaseIndexSettings(
 ) {
     init {
         require(isAllowedIndexUrl(githubIndexUrl, allowInsecureLocalhostForTests, OfficialReleaseIndexSource.GITHUB))
-        require(isAllowedIndexUrl(giteeIndexUrl, allowInsecureLocalhostForTests, OfficialReleaseIndexSource.GITEE))
+        require(
+            isAllowedIndexUrl(
+                giteeIndexUrl,
+                allowInsecureLocalhostForTests,
+                OfficialReleaseIndexSource.GITEE,
+                allowGiteeusercontentHost = true,
+            ),
+        )
         require(
             allowInsecureLocalhostForTests ||
                 (githubIndexUrl == OFFICIAL_GITHUB_INDEX_URL && giteeIndexUrl == OFFICIAL_GITEE_INDEX_URL),
@@ -108,6 +115,9 @@ internal class OfficialReleaseIndexProvider(
     private val trustedRootKey: PublicKey?,
     private val settings: OfficialReleaseIndexSettings = OfficialReleaseIndexSettings(),
     private val pluginDirectoryValidator: ((ByteArray) -> Unit)? = null,
+    private val connectionFactory: (URL) -> HttpURLConnection = { url ->
+        url.openConnection() as HttpURLConnection
+    },
 ) {
     private val appContext = context.applicationContext
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -206,10 +216,16 @@ internal class OfficialReleaseIndexProvider(
         var current = URI(initialUrl)
         var redirects = 0
         while (true) {
-            if (!isAllowedIndexUrl(current.toString(), settings.allowInsecureLocalhostForTests, source)) {
+            if (!isAllowedIndexUrl(
+                    current.toString(),
+                    settings.allowInsecureLocalhostForTests,
+                    source,
+                    allowGiteeusercontentHost = source == OfficialReleaseIndexSource.GITEE,
+                )
+            ) {
                 throw InvalidReleaseIndex("Release index URL is not allowed")
             }
-            val connection = (URL(current.toString()).openConnection() as HttpURLConnection).apply {
+            val connection = connectionFactory(URL(current.toString())).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = false
@@ -610,6 +626,7 @@ private fun isAllowedIndexUrl(
     value: String,
     allowInsecureLocalhost: Boolean,
     source: OfficialReleaseIndexSource,
+    allowGiteeusercontentHost: Boolean = false,
 ): Boolean {
     val uri = try { URI(value) } catch (_: Exception) { return false }
     val scheme = uri.scheme?.lowercase(Locale.ROOT)
@@ -621,6 +638,9 @@ private fun isAllowedIndexUrl(
     return when (source) {
         OfficialReleaseIndexSource.GITHUB ->
             host == "github.com" || host.endsWith(".github.com") || host == "githubusercontent.com" || host.endsWith(".githubusercontent.com")
-        OfficialReleaseIndexSource.GITEE -> host == "gitee.com" || host.endsWith(".gitee.com")
+        OfficialReleaseIndexSource.GITEE ->
+            host == "gitee.com" || host.endsWith(".gitee.com") ||
+                (allowGiteeusercontentHost &&
+                    (host == "giteeusercontent.com" || host.endsWith(".giteeusercontent.com")))
     }
 }
