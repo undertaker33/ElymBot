@@ -9,11 +9,11 @@ ElymBot 是基于 Kotlin 和 Jetpack Compose 的原生 Android 个人助手。Ap
 
 [功能概览](#功能概览) · [技术栈](#技术栈) · [项目结构](#项目结构) · [开发环境](#开发环境) · [构建与测试](#构建与测试) · [文档与版本记录](#文档与版本记录)
 
-Stable **v0.1.0** 是当前公开稳定版，已通过 T01 用户验收。Alpha **v0.2.0-alpha.2** 是已完成签名、构建和设备安装核验的本地候选，公开 Release、双源索引和线上升级尚未完成；T02 尚未通过用户验收。详细证据见 [当前上下文](docs/Context-Index.md#current-status) 和 [W07 集成与验收记录](docs/work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#alpha-2-a10-a12-2026-12-03)。
+Stable **v0.1.0** 是当前公开稳定版，已通过 T01 用户验收。Alpha **v0.2.0-alpha.2** 已在 GitHub 与 Gitee 以版本 tag 发布，两个平台的三项资产均与本地候选字节一致。双源索引已同步并通过匿名读取和官方根签名核验。设备端公开更新与 T02 整体验收仍待完成。详细证据见 [当前上下文](docs/Context-Index.md#current-status) 和 [W07 集成与验收记录](docs/work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#alpha-2-publication-status-2026-12-03)。
 
 ## 功能概览
 
-| 模块 | 当前 Alpha.2 候选能力 |
+| 模块 | 当前 Alpha.2 能力 |
 | --- | --- |
 | 人格与会话 | 创建、编辑、搜索和按标签筛选人格；使用可切换人格的主会话或固定归属的专属会话；各会话分别保存历史和检查点，支持批量删除和新消息提示。 |
 | 聊天 | 文字和图片输入、停止和重试。模型返回完整响应后，Reply 可分条投递并按内容调整间隔。支持五种可改名的 Slash Command。 |

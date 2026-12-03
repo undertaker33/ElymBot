@@ -23,6 +23,6 @@
 | 版本线 | 当前版本与状态 |
 | --- | --- |
 | Stable | [v0.1.0](../updates/stable/v0.1.0/CHANGELOG.md) 已公开发布。 |
-| Alpha | [v0.2.0-alpha.2](../updates/alpha/v0.2.0-alpha.2/CHANGELOG.md) 为首个 Alpha 版本，签名候选已就绪。公开 Release、双源索引和线上升级验收待执行。 |
+| Alpha | [v0.2.0-alpha.2](../updates/alpha/v0.2.0-alpha.2/CHANGELOG.md) 已在 GitHub 与 Gitee 按版本 tag 发布。两端三项资产与本地候选字节一致，双源 Raw 索引 6,941 字节一致并通过官方根签名验证。设备端公开 App 更新和 QQ 功能未在本次发布后复验。 |
 
 早期 Alpha.1 试制包沿用旧包名。两套版本历史与安装关系见[发布与签名规则](rules/发布与签名规则.md)。

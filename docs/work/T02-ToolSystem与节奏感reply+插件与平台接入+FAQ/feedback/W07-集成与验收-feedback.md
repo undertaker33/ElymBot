@@ -194,3 +194,11 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 | `ElymBot-v0.2.0-alpha.2.apk` | 12477441 | `e335ef34b44552f4c1cf04abf9676c9c24e4dde13060aa3db823985ad8177a28` |
 | `qq-0.1.0-alpha.2.elymbot-plugin` | 65752347 | `ef2fa3274351a95ce48e41e2da8225ac8c9c2ae3f3371a241d20b4b846415992` |
 | `scheduled-tasks-0.1.0-alpha.2.elymbot-plugin` | 203043 | `0b0c35fdf4037ad9855cbbec7883e29c9407de461a04a2b65c924cccae651e05` |
+
+<a id="alpha-2-publication-status-2026-12-03"></a>
+
+## 2026-12-03 · Alpha.2 双源发布核验
+
+- **Release 与制品。** GitHub 版本预发布 tag `v0.2.0-alpha.2` 指向 `c4f03ac`。Gitee 同版本 Release ID 为 `1400582`。两端均匿名完整下载了 APK、QQ 插件包和定时任务插件包，文件名、大小及 SHA-256 与上方最终 Alpha.2 候选表一致。[GitHub Release](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-alpha.2) · [Gitee Release](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-alpha.2)
+- **索引。** GitHub `release-index` 分支提交 `a0d233a`，Gitee `main` 提交 `57023d1`。两端默认 Raw 地址返回相同的 6,941 字节，SHA-256 为 `0ffba32fcc230f6ed65de104151b7738dcaa83708b3e7267c0dda26ff880ebfc`；索引通过官方根 RSA 签名验证。`channels.alpha.app` 指向 `com.elymbot.android.alpha` / `0.2.0-alpha.2` / `versionCode=3`，插件目录保留两个旧 `0.1.0-alpha.1` 条目并包含两个新版 `0.1.0-alpha.2` 条目。
+- **设备与验收。** 此前装机测试使用正式签名的 Alpha.2 候选 `0.2.0-alpha.2 (3)`。发布后未实测设备端 App OTA 安装或 QQ 功能；此前记录的验收限制保持不变，T02 仍未通过用户验收，系统后台自然唤醒仍归 T03。

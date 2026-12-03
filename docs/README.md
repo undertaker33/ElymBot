@@ -16,7 +16,7 @@
 | [重构待办清单](重构待办清单.md) | F001–F059 的新版状态及新旧行为差异 |
 | [工作记录](records/工作记录.md) | 项目文件改动记录与工作包起止时间 |
 | [Stable v0.1.0 更新日志](../updates/stable/v0.1.0/CHANGELOG.md) | 当前公开 Stable 版记录 |
-| [Alpha v0.2.0-alpha.2 更新日志](../updates/alpha/v0.2.0-alpha.2/CHANGELOG.md) | Alpha.2 本地候选记录 |
+| [Alpha v0.2.0-alpha.2 更新日志](../updates/alpha/v0.2.0-alpha.2/CHANGELOG.md) | GitHub/Gitee 已发布，双源索引已核验 |
 
 ## 产品与架构
 
