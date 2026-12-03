@@ -157,3 +157,22 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - App sidecar 校验接受带正确频道元数据的 Stable Release 与 Stable Debug APK；错误频道和其他 Debug 签名均被拒绝。Release-index 脚本完成 AST 语法核对，并以本地生成的 RSA 签名索引验证 Stable `app` 与 `debugApp` 记录；输入中的已签 Alpha.1 频道记录被保留，Alpha `debugApp` 和不完整的 Debug 输入组被拒绝。该合成索引未发布。
 - 复制历史包身份用于解释新旧升级边界：已发布 Stable `v0.1.0` 为 `com.elymbot.android`、`versionCode=1`，Release 证书摘要见前文「现有正式发行基线」；Alpha.1 tag `Alpha` 指向 `9c8c9ac`，该源码的 Alpha 包名仍是 `com.elymbot.android`，Room schema 为 v9，既有发布记录为 `0.2.0-alpha.1` / `versionCode=2`。新 Alpha.2 使用独立包名 `com.elymbot.android.alpha`，Room v10，与旧 `.android` 包的数据隔离；从 Alpha.1 到 Alpha.2 的覆盖安装未执行。
 - 本节不记录页面 UI 或公开候选 OTA 结果；相应证据待实际验收后追加。T02 仍未验收。
+
+
+<a id="alpha-2-candidate-2026-12-03"></a>
+
+## 2026-12-03 · T02 页面集成与 Alpha.2 发布候选
+
+- **源码与构建。** 页面经复审后合入 T02 `75c1493`。最终候选构建自 `659d0a1`，区别为定时任务插件两语说明校正。合并后运行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 通过，JVM 31/31。最终 APK 运行 `:app:assembleRelease -PelymbotReleaseChannel=alpha --offline --console=plain` 通过。
+- **受控页面验证。** 魅族上的 QQ 拒绝原因滚动、插件进度、App 更新进度、关于页共 4 项通过。进度测试使用可控状态流，覆盖续传字节与百分比、HTTP 200 对应归零、校验、插件安装、失败与重试。更新服务 14 项和 Room 9→10 迁移 1 项的证据见上节。
+- **APK 静态核验。** `aapt`、`apksigner` 与严格 sidecar 核对 `com.elymbot.android.alpha`、`0.2.0-alpha.2`、`versionCode=3`、桌面名称 `ElymBot-α`、`alpha` 渠道和正式签名。APK 内的目录根 DER 与仓库一致，SHA-256 为 `ce097ac1f107e93d5d2f899376171c70f29a59ab60500924278b0358b1a871a2`。
+- **插件静态核验。** 两个 `arm64-v8a` 插件由 `scripts/package-plugin.ps1` 生成并由目录脚本验签。最终改动仅涉及 App 字符串，沿用合并提交所产插件。已签本地目录保留线上两个 `0.1.0-alpha.1` 原记录，并加入两个 `0.1.0-alpha.2`。
+- **实际目录与安装。** 魅族的预览版从公开 Alpha 索引看到 QQ 和定时任务 `0.1.0-alpha.1`，经详情页下载并启用旧版定时任务。该安装保留为后续线上升级的起点。
+- **实际设备覆盖与共存。** 魅族先安装独立预览包名、同渠道、同正式签名的内部 vc2 夹具，再由 ADB 覆盖到 vc3。最终 APK 重装并正常启动。Stable 本地 vc4 与 Alpha.2 在同机均可启动，包名和数据目录独立。最终 APK 的关于页显示 `0.2.0-alpha.2 (3)`，对当前公开旧包名记录显示「未找到更新信息」。
+- **公开 OTA 边界。** 公开 Alpha.1 仍是旧包名。公开 App 内更新和两个新版插件的线上升级使用各自渠道制品发布后另行验收，候选与双源索引待授权。定时任务后台自然唤醒归 T03。
+
+| 发布资产 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `ElymBot-v0.2.0-alpha.2.apk` | 12477241 | `578d2281d32cfa8800567c3b12d4093ac6fe91f83f1b62c4c520f086ecc9d5ba` |
+| `qq-0.1.0-alpha.2.elymbot-plugin` | 65752347 | `ef2fa3274351a95ce48e41e2da8225ac8c9c2ae3f3371a241d20b4b846415992` |
+| `scheduled-tasks-0.1.0-alpha.2.elymbot-plugin` | 203043 | `0b0c35fdf4037ad9855cbbec7883e29c9407de461a04a2b65c924cccae651e05` |
