@@ -234,9 +234,18 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - APK 实测包名 `com.elymbot.android.alpha`，版本 `0.2.0-alpha.3 (4)`，清单渠道为 `alpha`。App sidecar 的 `-ValidateOnly` 通过，`apksigner verify --print-certs` 确认正式证书 SHA-256 为 `fd4ef592c4ddb82bb26411f977180f689313e8138f1795ba18064b301cf1928f`。APK 内目录根 DER 与仓库一致，SHA-256 为 `ce097ac1f107e93d5d2f899376171c70f29a59ab60500924278b0358b1a871a2`。
 - QQ 发布者签名、载荷摘要、Ubuntu rootfs 摘要和启动脚本校验常量均通过制品核对。真机结果见[索引直连复验](#alpha-3-gitee-index-2026-12-03)和[QQ 冷启动验证](W04-QQ平台接入-feedback.md#alpha-3-qq-cold-start-2026-12-03)。
 - Alpha.1 两个既有插件均从更名后的两端 Release 直链匿名完整下载，大小和摘要与已签目录匹配。Alpha.2 既有插件沿用已验证的发行附件。四个历史插件条目已按随发版本重建本地签名输入，门槛分别为 2、3。新 QQ 插件将在两端资产核验后按门槛 4 加入。
-- GitHub 与 Gitee 的公开签名索引仍一致，SHA-256 为 `0ffba32fcc230f6ed65de104151b7738dcaa83708b3e7267c0dda26ff880ebfc`，App 条目仍为 `0.2.0-alpha.2`，两类插件各保留 Alpha.1、Alpha.2。当前交付范围为本地发布候选。用户发布 GitHub 预发行版后继续核验、镜像和索引同步。公开渠道 OTA 与正式插件生命周期继续待验。
+- GitHub 与 Gitee 的公开签名索引仍一致，SHA-256 为 `0ffba32fcc230f6ed65de104151b7738dcaa83708b3e7267c0dda26ff880ebfc`，App 条目仍为 `0.2.0-alpha.2`，两类插件各保留 Alpha.1、Alpha.2。当前交付范围为本地发布候选。用户发布 GitHub 预发行版后继续核验、镜像和索引同步。公开渠道 OTA 与正式插件生命周期继续待验。 [Alpha.3 更新日志](../../../../updates/alpha/v0.2.0-alpha.3/CHANGELOG.md)
 
 | 发布资产 | 字节数 | SHA-256 |
 | --- | ---: | --- |
 | `ElymBot-v0.2.0-alpha.3.apk` | 12497093 | `ba8555300bc89b8b39e7d00c02fd79d1bb75bb778ddb037b1cdb34b4eff49861` |
 | `qq-0.1.0-alpha.3.elymbot-plugin` | 65755719 | `a60596c664984dd8a0ddb791900fb3a616b2f4d1b9425bcfb8776653688a72da` |
+
+<a id="alpha-3-publication-2026-12-03"></a>
+
+## 2026-12-03 · Alpha.3 双源发布
+
+- GitHub 预发行 tag `v0.2.0-alpha.3` 指向 `5791b09`，与构建提交 `a316fd3` 的 App、Core、插件、脚本和 Gradle 构建输入一致。Gitee 同名预发行 ID 为 `1403265`，使用 GitHub 发布说明。[GitHub Release](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-alpha.3) · [Gitee Release](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-alpha.3)
+- 两端均匿名完整下载 APK 与 QQ 签名插件，HTTP 200，文件名、字节数和 SHA-256 与[发布候选](#alpha-3-release-candidate-2026-12-03)一致。定时任务沿用原发布资产。
+- 签名索引同步到 GitHub `release-index` 的 `7c75a45` 与 Gitee `main` 的 `73233ad`。GitHub Raw 在缓存刷新后与 Gitee Raw 匿名返回同一份 8,801 字节索引，SHA-256 为 `c7f3d5187a4d3728fd742c5d7c251894f3472b88a51b5fdf101d26b685674498`，两份响应均使用 App 内官方根 DER 验签通过。
+- Alpha App 条目为 `0.2.0-alpha.3`、`versionCode=4`。目录保留 QQ 与定时任务的 Alpha.1、Alpha.2 各两项，按首次随发宿主回填门槛 2、3，并加入门槛为 4 的 `qq@0.1.0-alpha.3`。Alpha.2 用户按更新日志手动覆盖安装。
