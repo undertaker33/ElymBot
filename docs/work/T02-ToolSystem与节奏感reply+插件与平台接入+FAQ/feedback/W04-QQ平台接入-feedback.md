@@ -180,3 +180,14 @@ GitHub 和 Gitee 的既有 `v0.2.0-alpha.1` 发行版分别为 Release ID `46474
 
 - `bash -n plugins/qq/src/main/resources/runtime/root_launcher.sh` 通过。启动脚本保持 LF，共 19,221 字节，SHA-256 为 `2eaad6ebe59f100fac08b9856cd9e8f0104da5ce3fe309508cdb7f574846cecf`，对应 `QqRuntimeAssets` 校验常量。
 - `./gradlew :plugins:qq:testDebugUnitTest :plugins:qq:assembleDebug --offline --console=plain` 成功。最终单元测试复跑通过 76/76，其中 `QqRuntimeDownloadTest` 通过 7/7。启动脚本用例用模拟 curl 验证两源 URL 约束、慢速主源切换、同一 `.part` 续传、Gitee HTTP 200 后清理重下、HTTP 416、摘要校验和有效分片复用。
+
+<a id="alpha-3-qq-cold-start-2026-12-03"></a>
+
+## 2026-12-03 · Alpha.3 发版前冷启动验证
+
+- NapCat 三份运行附件仍从 GitHub 与 Gitee 的 Alpha.1 发行版按固定摘要获取。最后一个源的传输有界重试并退避。服务器不接受 Range 时清理旧分片后重下。NapCat ZIP 单次下载超时放宽到 600 秒。
+- LinuxQQ 改为腾讯官方 `3.2.36-55173` ARM64 正式版。官方签名接口在每次尝试时签发下载地址。校验下载字节数、SHA-256 与 DEB 包名、版本、架构后才进入安装。腾讯下载实测 HTTP 200、210,101,232 字节，SHA-256 为 `e2d1d25df57ff4c705f95f479f2bbb14be6478a5d3e092bd9de475ec68d2eb80`，魅族同一网络的字节范围请求返回 HTTP 206。[QQ Linux 官方配置](https://cdn-go.cn/qq-web/im.qq.com_new/latest/rainbow/linuxConfig.js)
+- 首装与中断恢复使用清华 TUNA 和中科大 USTC 的 HTTPS Ubuntu Ports 镜像。启动器恢复 dpkg 中断状态，先安装并确认 LinuxQQ 与依赖，再让固定 NapCat 安装器解压和编译。保留 dpkg 锁，由包管理器等待和释放。
+- `:plugins:qq:testDebugUnitTest --offline --console=plain` 通过 81/81，0 失败、0 跳过。包含 `QqRuntimeDownloadTest` 12/12 和 `QqStartupProgressTest` 4/4。模拟传输覆盖最后一源重试上限、Gitee 不支持 Range 后重下、腾讯签名及断点恢复、APT 镜像切换和 dpkg 配置恢复。
+- 魅族 20 Pro、Android 16、ARM64，无系统代理，从新用户下的 Alpha Debug 正常导航进入「平台 → QQ → 启动 QQ」。用本地签名目录安装测试签名插件 `qq@0.1.0-alpha.3-cold-probe`，容器安装使用设备直连公开源。启动通过 NapCat 下载、LinuxQQ 下载、APT 安装、NapCat 编译及启动，约 5 分钟后页面显示「等待扫码登录」与实际二维码。dpkg 确认 `linuxqq` 为 `install ok installed`。设备验证后，仅将脚本的 `wc` 字节数输出按空白规范化，最终字节已由 JVM 资源摘要和脚本测试复核。
+- 固定 NapCat 4.18.42 的包内映射可找到 `3.2.34-53644-arm64`，尚无 `3.2.36-55173` 的显式映射。实际扫码后的登录、重连、OneBot 消息和权限按原 Checklist 待验。

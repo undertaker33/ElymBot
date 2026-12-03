@@ -447,8 +447,8 @@ internal class QqRuntimeAssets(
         const val ROOTFS_SIZE_BYTES = 64_133_552L
         const val ROOTFS_SHA256 = "91acaa786b8e2fbba56a9fd0f8a1188cee482b5c7baeed707b29ddaa9a294daa"
         const val ROOT_LAUNCHER_RESOURCE_PATH = "runtime/root_launcher.sh"
-        const val ROOT_LAUNCHER_SIZE_BYTES = 19_221L
-        const val ROOT_LAUNCHER_SHA256 = "2eaad6ebe59f100fac08b9856cd9e8f0104da5ce3fe309508cdb7f574846cecf"
+        const val ROOT_LAUNCHER_SIZE_BYTES = 29_783L
+        const val ROOT_LAUNCHER_SHA256 = "dfde19f0bdbe063ca6a76a87399f506dd778c8cd77993dca79df657601644d5b"
         const val ROOT_LAUNCHER_GUEST_PATH = "elymbot_napcat_entry.sh"
         const val GUEST_ENTRY_PATH = "elymbot_qq_guest_entry.sh"
         const val COPY_BUFFER_BYTES = 16 * 1024
@@ -461,7 +461,7 @@ internal class QqRuntimeAssets(
         val SECRET_VALUE_PATTERN = Regex("[A-Za-z0-9_-]{16,128}")
         val SECURE_RANDOM = SecureRandom()
         const val RESOLVER_CONFIGURATION = "nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\n"
-        const val APT_MIRROR = "http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports"
+        const val APT_MIRROR = "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports"
         val APT_SOURCES_CONFIGURATION = """
             deb [trusted=yes] $APT_MIRROR noble main restricted universe multiverse
             deb [trusted=yes] $APT_MIRROR noble-updates main restricted universe multiverse

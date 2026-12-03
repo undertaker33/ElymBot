@@ -36,6 +36,18 @@ GITHUB_RUNTIME_RELEASE_TAG="v0.2.0-alpha.1"
 GITEE_RUNTIME_RELEASE_TAG="v0.2.0-alpha.1"
 GITHUB_RUNTIME_RELEASE_BASE="https://github.com/undertaker33/ElymBot/releases/download/$GITHUB_RUNTIME_RELEASE_TAG"
 GITEE_RUNTIME_RELEASE_BASE="https://gitee.com/untarz/elymbot-plugin-download/releases/download/$GITEE_RUNTIME_RELEASE_TAG"
+QQ_SIGN_ENDPOINT="https://im.qq.com/http2rpc/gotrpc/noauth/trpc.qqntv2.urlsign.UrlSign/GetSign"
+QQ_DEB_STATIC_URL="https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/94678ac2/QQ_3.2.36_261202_arm64_01.deb"
+QQ_DEB_SIZE_BYTES=210101232
+QQ_DEB_SHA256="e2d1d25df57ff4c705f95f479f2bbb14be6478a5d3e092bd9de475ec68d2eb80"
+QQ_DEB_PACKAGE="linuxqq"
+QQ_DEB_VERSION="3.2.36-55173"
+QQ_DEB_ARCHITECTURE="arm64"
+QQ_REQUIRED_BUILD_VERSION=53644
+APT_PRIMARY_MIRROR="${ELYMBOT_APT_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports}"
+APT_FALLBACK_MIRROR="https://mirrors.ustc.edu.cn/ubuntu-ports"
+APT_CURRENT_MIRROR="$APT_PRIMARY_MIRROR"
+APT_SOURCES_FILE="/etc/apt/sources.list"
 
 runtime_asset_name_allowed() {
   case "$1" in
@@ -68,13 +80,14 @@ is_allowed_runtime_download_url() {
 
 download_runtime_source() {
   local url="$1" partial="$2" accept="$3" low_speed_guard="$4" had_partial="$5"
+  local max_time="${6:-130}"
   local http_status="" curl_status=0
   local -a curl_args=(
     -fLsS
     --proto '=https'
     --proto-redir '=https'
     --connect-timeout 10
-    --max-time 130
+    --max-time "$max_time"
     -H "Accept: $accept"
   )
   if [ "$low_speed_guard" = "1" ]; then
@@ -83,6 +96,9 @@ download_runtime_source() {
   curl_args+=("$url" -C - -o "$partial" --write-out '%{http_code}')
 
   if http_status="$(curl "${curl_args[@]}")"; then
+    if [ "$had_partial" = "1" ] && [ "$http_status" = "200" ]; then
+      return 75
+    fi
     return 0
   else
     curl_status=$?
@@ -95,10 +111,20 @@ download_runtime_source() {
   return "$curl_status"
 }
 
+runtime_retry_backoff() {
+  local retry_number="$1" delay
+  case "$retry_number" in
+    1) delay=1 ;;
+    *) delay=2 ;;
+  esac
+  sleep "$delay"
+}
+
 fetch_verified() {
   local url="$1" digest="$2" destination="$3" label="$4"
   local accept="${5:-application/octet-stream}" mirror_url="${6:-}"
-  local partial="${destination}.part" source_index full_retry_used=0
+  local max_time="${7:-130}"
+  local partial="${destination}.part" source_index clean_retry_used final_retry_count
   local source_count=1 source current_url rc had_partial low_speed_guard
   local asset="${url##*/}"
   local -a source_urls=("$url")
@@ -126,6 +152,8 @@ fetch_verified() {
   echo "downloading $label from $url"
   for ((source_index = 0; source_index < source_count; source_index += 1)); do
     current_url="${source_urls[$source_index]}"
+    clean_retry_used=0
+    final_retry_count=0
     low_speed_guard=0
     if [ "$source_index" = "0" ] && [ -n "$mirror_url" ]; then
       low_speed_guard=1
@@ -134,21 +162,22 @@ fetch_verified() {
     while true; do
       had_partial=0
       if [ -s "$partial" ]; then had_partial=1; fi
-      if download_runtime_source "$current_url" "$partial" "$accept" "$low_speed_guard" "$had_partial"; then
+      if download_runtime_source "$current_url" "$partial" "$accept" "$low_speed_guard" "$had_partial" "$max_time"; then
         if printf '%s  %s\n' "$digest" "$partial" | sha256sum --check --status; then
           mv -f "$partial" "$destination" || return $?
           return 0
         fi
         echo "checksum mismatch for $label from $current_url" >&2
-        if [ "$full_retry_used" = "0" ]; then
-          full_retry_used=1
-          rm -f "$partial" || return $?
-          if [ "$source_index" -lt "$((source_count - 1))" ]; then
-            break
-          fi
+        rm -f "$partial" || return $?
+        if [ "$source_index" -lt "$((source_count - 1))" ]; then
+          break
+        fi
+        if [ "$final_retry_count" -lt 2 ]; then
+          final_retry_count=$((final_retry_count + 1))
+          echo "retrying $label from final source after checksum mismatch" >&2
+          runtime_retry_backoff "$final_retry_count"
           continue
         fi
-        rm -f "$partial" || return $?
         return 1
       else
         rc=$?
@@ -158,23 +187,138 @@ fetch_verified() {
             return 0
           fi
           echo "server does not support resuming $label from $current_url" >&2
-          if [ "$full_retry_used" = "0" ]; then
-            full_retry_used=1
-            rm -f "$partial" || return $?
+          rm -f "$partial" || return $?
+          if [ "$clean_retry_used" = "0" ]; then
+            clean_retry_used=1
+            if [ "$source_index" = "$((source_count - 1))" ]; then
+              if [ "$final_retry_count" -ge 2 ]; then return 1; fi
+              final_retry_count=$((final_retry_count + 1))
+              runtime_retry_backoff "$final_retry_count"
+            fi
             continue
           fi
-          rm -f "$partial" || return $?
+          if [ "$source_index" -lt "$((source_count - 1))" ]; then break; fi
+          if [ "$final_retry_count" -lt 2 ]; then
+            final_retry_count=$((final_retry_count + 1))
+            runtime_retry_backoff "$final_retry_count"
+            continue
+          fi
           return 1
         fi
         echo "download failed for $label from $current_url; keeping partial data" >&2
         if [ "$source_index" -lt "$((source_count - 1))" ]; then
           break
         fi
+        if [ "$final_retry_count" -lt 2 ]; then
+          final_retry_count=$((final_retry_count + 1))
+          echo "retrying $label from final source after download failure" >&2
+          runtime_retry_backoff "$final_retry_count"
+          continue
+        fi
         return "$rc"
       fi
     done
   done
   return 1
+}
+
+is_valid_tencent_qq_signed_url() {
+  local signed_url="$1" static_url="$2"
+  case "$signed_url" in
+    "$static_url"\?*) ;;
+    *) return 1 ;;
+  esac
+  [ "${#signed_url}" -gt "$(( ${#static_url} + 1 ))" ] || return 1
+  case "$signed_url" in
+    *'#'*|*[[:space:]]*) return 1 ;;
+  esac
+}
+
+request_tencent_qq_signed_url() {
+  local static_url="$1" request_body response signed_url
+  request_body="$(jq -cn --arg url "$static_url" '{url:$url}')" || return $?
+  response="$(curl -fLsS \
+    --proto '=https' \
+    --proto-redir '=https' \
+    --connect-timeout 10 \
+    --max-time 30 \
+    --request POST \
+    -H 'Content-Type: application/json' \
+    -H 'x-oidb: {"uint32_command":"0x9b8e","uint32_service_type":1}' \
+    -H 'Origin: https://im.qq.com' \
+    -H 'Referer: https://im.qq.com/' \
+    --data-binary "$request_body" \
+    "$QQ_SIGN_ENDPOINT")" || return $?
+  signed_url="$(printf '%s' "$response" | jq -er '.data.url | strings')" || return $?
+  if ! is_valid_tencent_qq_signed_url "$signed_url" "$static_url"; then
+    echo "Tencent returned an unexpected QQ package URL" >&2
+    return 1
+  fi
+  printf '%s\n' "$signed_url"
+}
+
+verify_qq_deb_identity() {
+  local file="$1" expected_package="$2" expected_version="$3" expected_architecture="$4"
+  [ "$(dpkg-deb -f "$file" Package 2>/dev/null)" = "$expected_package" ] || return 1
+  [ "$(dpkg-deb -f "$file" Version 2>/dev/null)" = "$expected_version" ] || return 1
+  [ "$(dpkg-deb -f "$file" Architecture 2>/dev/null)" = "$expected_architecture" ]
+}
+
+verify_pinned_qq_deb() {
+  local file="$1" digest="$2" expected_size="$3"
+  local expected_package="$4" expected_version="$5" expected_architecture="$6"
+  [ -f "$file" ] || return 1
+  [ "$(wc -c < "$file" | tr -d '[:space:]')" = "$expected_size" ] || return 1
+  printf '%s  %s\n' "$digest" "$file" | sha256sum --check --status || return 1
+  verify_qq_deb_identity "$file" "$expected_package" "$expected_version" "$expected_architecture"
+}
+
+fetch_tencent_qq_deb() {
+  local destination="$1" static_url="$2" digest="$3" expected_size="$4"
+  local expected_package="$5" expected_version="$6" expected_architecture="$7"
+  local max_time="${8:-1800}" partial="${destination}.part"
+  local attempt signed_url rc had_partial
+
+  if verify_pinned_qq_deb "$destination" "$digest" "$expected_size" \
+    "$expected_package" "$expected_version" "$expected_architecture"; then
+    return 0
+  fi
+  if verify_pinned_qq_deb "$partial" "$digest" "$expected_size" \
+    "$expected_package" "$expected_version" "$expected_architecture"; then
+    mv -f "$partial" "$destination" || return $?
+    return 0
+  fi
+
+  for attempt in 0 1 2; do
+    if signed_url="$(request_tencent_qq_signed_url "$static_url")"; then
+      had_partial=0
+      if [ -s "$partial" ]; then had_partial=1; fi
+      if download_runtime_source "$signed_url" "$partial" application/octet-stream 0 \
+        "$had_partial" "$max_time"; then
+        if verify_pinned_qq_deb "$partial" "$digest" "$expected_size" \
+          "$expected_package" "$expected_version" "$expected_architecture"; then
+          mv -f "$partial" "$destination" || return $?
+          return 0
+        fi
+        echo "downloaded QQ package does not match its pinned hash or package identity" >&2
+        rm -f "$partial" || return $?
+        rc=1
+      else
+        rc=$?
+        if [ "$rc" = "75" ]; then
+          echo "Tencent did not resume the QQ package; restarting from byte zero" >&2
+          rm -f "$partial" || return $?
+        else
+          echo "QQ package download failed on signed attempt $((attempt + 1))" >&2
+        fi
+      fi
+    else
+      rc=$?
+      echo "could not obtain a signed URL for QQ $expected_version" >&2
+    fi
+    if [ "$attempt" -lt 2 ]; then runtime_retry_backoff "$((attempt + 1))"; fi
+  done
+  return "${rc:-1}"
 }
 # <<< verified runtime download helpers <<<
 
@@ -245,8 +389,12 @@ prepare_online_napcat_installer() {
     "$(github_runtime_asset_url 'NapCat.Shell-v4.18.42.zip')" \
     '02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d' \
     '/root/napcat-shell-v4.18.42.zip' 'NapCat Shell' 'application/octet-stream' \
-    "$(gitee_runtime_asset_url 'NapCat.Shell-v4.18.42.zip')" || return $?
+    "$(gitee_runtime_asset_url 'NapCat.Shell-v4.18.42.zip')" 600 || return $?
   ln -sfn /root/napcat-shell-v4.18.42.zip /root/NapCat.Shell.zip
+  write_progress 60 "download-napcat" 1
+  fetch_tencent_qq_deb \
+    '/root/QQ.deb' "$QQ_DEB_STATIC_URL" "$QQ_DEB_SHA256" "$QQ_DEB_SIZE_BYTES" \
+    "$QQ_DEB_PACKAGE" "$QQ_DEB_VERSION" "$QQ_DEB_ARCHITECTURE" 1800 || return $?
   mark_installer_cached 1
 }
 
@@ -315,6 +463,7 @@ prepare_bundled_launcher_shim() {
   g++ -shared -fPIC /root/launcher.cpp -o "$NAPCAT_LAUNCHER_SO" -ldl
 }
 
+# >>> apt recovery helpers >>>
 dpkg_cmd() {
   if [ "$DPKG_ADMINDIR" = "/var/lib/dpkg" ]; then
     dpkg "$@"
@@ -327,16 +476,133 @@ apt_cmd() {
   if [ "$DPKG_ADMINDIR" = "/var/lib/dpkg" ] \
     && [ "$ELYMBOT_APT_STATE_DIR" = "/var/lib/apt" ] \
     && [ "$ELYMBOT_APT_CACHE_DIR" = "/var/cache/apt" ]; then
-    apt-get -o APT::Sandbox::User=root "$@"
+    apt-get \
+      -o APT::Sandbox::User=root \
+      -o APT::Update::Error-Mode=any \
+      -o DPkg::Lock::Timeout=30 \
+      -o Dir::Etc::sourcelist="$APT_SOURCES_FILE" \
+      -o Dir::Etc::sourceparts=- \
+      "$@"
   else
     apt-get \
       -o APT::Sandbox::User=root \
+      -o APT::Update::Error-Mode=any \
+      -o DPkg::Lock::Timeout=30 \
+      -o Dir::Etc::sourcelist="$APT_SOURCES_FILE" \
+      -o Dir::Etc::sourceparts=- \
       -o "Dir::State=$ELYMBOT_APT_STATE_DIR" \
       -o "Dir::State::status=$DPKG_ADMINDIR/status" \
       -o "Dir::Cache=$ELYMBOT_APT_CACHE_DIR" \
       -o "DPkg::Options::=--admindir=$DPKG_ADMINDIR" \
       "$@"
   fi
+}
+
+apt_codename() {
+  local codename=""
+  if [ -r /etc/os-release ]; then
+    codename="$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release | tr -d '"' | head -n 1)"
+  fi
+  if [ -z "$codename" ] && [ -r "$APT_SOURCES_FILE" ]; then
+    codename="$(awk '$1 == "deb" { if ($2 ~ /^\[/) print $4; else print $3; exit }' "$APT_SOURCES_FILE")"
+    codename="${codename%-updates}"
+    codename="${codename%-security}"
+    codename="${codename%-backports}"
+  fi
+  printf '%s\n' "${codename:-noble}"
+}
+
+set_apt_mirror() {
+  local mirror="$1" codename temporary_file
+  codename="$(apt_codename)"
+  temporary_file="${APT_SOURCES_FILE}.elymbot-tmp"
+  mkdir -p "$(dirname "$APT_SOURCES_FILE")"
+  cat > "$temporary_file" <<EOF
+deb [trusted=yes] $mirror $codename main restricted universe multiverse
+deb [trusted=yes] $mirror $codename-updates main restricted universe multiverse
+deb [trusted=yes] $mirror $codename-security main restricted universe multiverse
+deb [trusted=yes] $mirror $codename-backports main restricted universe multiverse
+EOF
+  mv -f "$temporary_file" "$APT_SOURCES_FILE"
+  APT_CURRENT_MIRROR="$mirror"
+  export ELYMBOT_APT_MIRROR="$mirror"
+}
+
+apt_update_with_fallback() {
+  set_apt_mirror "$APT_PRIMARY_MIRROR"
+  if apt_cmd update; then return 0; fi
+  echo "apt update failed on TUNA; retrying with domestic ubuntu-ports" >&2
+  set_apt_mirror "$APT_FALLBACK_MIRROR"
+  apt_cmd update
+}
+
+apt_install_with_fallback() {
+  if apt_cmd install "$@"; then return 0; fi
+  if [ "$APT_CURRENT_MIRROR" != "$APT_FALLBACK_MIRROR" ]; then
+    echo "apt install failed on TUNA; retrying with domestic ubuntu-ports" >&2
+    set_apt_mirror "$APT_FALLBACK_MIRROR"
+    apt_cmd update || return $?
+    apt_cmd install "$@"
+    return $?
+  fi
+  return 1
+}
+
+verify_installed_qq_package() {
+  local installed_identity installed_status build_version
+  installed_identity="$(dpkg-query -W -f='${Package}|${Version}|${Architecture}' "$QQ_DEB_PACKAGE" 2>/dev/null)" || {
+    echo "pinned LinuxQQ package is not installed" >&2
+    return 1
+  }
+  if [ "$installed_identity" != "$QQ_DEB_PACKAGE|$QQ_DEB_VERSION|$QQ_DEB_ARCHITECTURE" ]; then
+    echo "installed LinuxQQ identity does not match the pinned package" >&2
+    return 1
+  fi
+  installed_status="$(dpkg-query -W -f='${Status}' "$QQ_DEB_PACKAGE" 2>/dev/null)" || {
+    echo "LinuxQQ package status is unavailable after installation" >&2
+    return 1
+  }
+  if [ "$installed_status" != "install ok installed" ]; then
+    echo "LinuxQQ package is not fully configured" >&2
+    return 1
+  fi
+  if [ ! -x /opt/QQ/qq ] || [ ! -f /opt/QQ/resources/app/package.json ]; then
+    echo "pinned LinuxQQ files are unavailable after installation" >&2
+    return 1
+  fi
+  build_version="$(jq -er '.buildVersion | tonumber' /opt/QQ/resources/app/package.json)" || {
+    echo "LinuxQQ build version is unavailable after installation" >&2
+    return 1
+  }
+  if [ "$build_version" -lt "$QQ_REQUIRED_BUILD_VERSION" ]; then
+    echo "LinuxQQ build version is below the installer minimum" >&2
+    return 1
+  fi
+}
+
+install_verified_qq_package() {
+  local alsa_package="libasound2"
+  verify_pinned_qq_deb /root/QQ.deb "$QQ_DEB_SHA256" "$QQ_DEB_SIZE_BYTES" \
+    "$QQ_DEB_PACKAGE" "$QQ_DEB_VERSION" "$QQ_DEB_ARCHITECTURE" || {
+      echo "verified LinuxQQ package is unavailable before installation" >&2
+      return 1
+    }
+
+  if apt-cache show libasound2t64 >/dev/null 2>&1; then
+    alsa_package="libasound2t64"
+  fi
+
+  repair_dpkg_state || return $?
+  apt_update_with_fallback || return $?
+  if ! apt_install_with_fallback -f -y --allow-downgrades -qq \
+    ./QQ.deb libnss3 libgbm1 "$alsa_package" libgssapi-krb5-2; then
+    echo "LinuxQQ package install failed; retrying after dpkg recovery" >&2
+    repair_dpkg_state || return $?
+    apt_update_with_fallback || return $?
+    apt_install_with_fallback -f -y --allow-downgrades -qq \
+      ./QQ.deb libnss3 libgbm1 "$alsa_package" libgssapi-krb5-2 || return $?
+  fi
+  verify_installed_qq_package
 }
 
 prepare_writable_paths() {
@@ -376,10 +642,9 @@ repair_dpkg_state() {
   fi
 
   echo "dpkg recovery: first configure pass failed"
-  rm -f "$DPKG_ADMINDIR/lock" "$DPKG_ADMINDIR/lock-frontend" "$ELYMBOT_APT_CACHE_DIR/archives/lock" || true
-  apt_cmd update || true
-  apt_cmd install -f -y || true
-  dpkg_cmd --configure -a >/dev/null 2>&1 || true
+  apt_update_with_fallback || return $?
+  apt_install_with_fallback -f -y || return $?
+  dpkg_cmd --configure -a
 }
 
 ensure_base_packages() {
@@ -397,18 +662,23 @@ ensure_base_packages() {
 
   write_progress 15 "install-base" 1
   echo "installing base dependencies from network"
-  apt_cmd update
-  if apt_cmd install -y curl ca-certificates zip unzip jq xvfb screen xauth procps g++; then
+  if ! repair_dpkg_state; then
+    echo "dpkg recovery failed before base package installation" >&2
+    return 1
+  fi
+  apt_update_with_fallback || return $?
+  if apt_install_with_fallback -y curl ca-certificates zip unzip jq xvfb screen xauth procps g++; then
     write_progress 30 "base-ready" 0
     return 0
   fi
 
   echo "base package install failed, retrying after dpkg recovery"
-  repair_dpkg_state || true
-  apt_cmd update
-  apt_cmd install -y curl ca-certificates zip unzip jq xvfb screen xauth procps g++
+  repair_dpkg_state || return $?
+  apt_update_with_fallback || return $?
+  apt_install_with_fallback -y curl ca-certificates zip unzip jq xvfb screen xauth procps g++ || return $?
   write_progress 30 "base-ready" 0
 }
+# <<< apt recovery helpers <<<
 
 backup_napcat_config() {
   if [ -d "$NAPCAT_CONFIG_DIR" ]; then
@@ -543,6 +813,11 @@ ensure_napcat_installed() {
     installer_mode="upstream"
   fi
 
+  if [ "$installer_mode" = "upstream" ]; then
+    write_progress 60 "install-base" 1
+    install_verified_qq_package || return $?
+  fi
+
   write_progress 65 "run-installer" 1
   if [ "$installer_mode" = "bundled" ]; then
     echo "running bundled napcat installer"
@@ -551,6 +826,7 @@ ensure_napcat_installed() {
     echo "running upstream napcat installer"
     NAPCAT_CONNECT_TIMEOUT=12 NAPCAT_DOWNLOAD_TIMEOUT=210 \
       /bin/bash "$NAPCAT_INSTALLER_CACHE" --github-proxy 0 --launcher-source "$ONLINE_LAUNCHER_SOURCE" --skip-deps
+    rm -f /root/QQ.deb
   fi
 
   restore_napcat_config

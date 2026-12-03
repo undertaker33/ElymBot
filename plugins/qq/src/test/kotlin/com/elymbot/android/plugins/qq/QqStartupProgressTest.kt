@@ -31,6 +31,8 @@ class QqStartupProgressTest {
         }
 
         assertEquals(55, QqStartupProgressTracker.mapGuestProgress(0))
+        assertEquals(77, QqStartupProgressTracker.mapGuestProgress(55))
+        assertEquals(81, QqStartupProgressTracker.mapGuestProgress(65))
         assertEquals(95, QqStartupProgressTracker.mapGuestProgress(100))
         assertEquals(95, tracker.reportGuestSample(attempt, null))
         assertEquals(95, tracker.reportGuestSample(attempt, 10))
