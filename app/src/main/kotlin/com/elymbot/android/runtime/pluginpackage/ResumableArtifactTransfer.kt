@@ -33,6 +33,26 @@ internal data class ArtifactTransferSource(
     val isAllowed: (String) -> Boolean,
 )
 
+internal data class ArtifactTransferLowSpeedPolicy(
+    val warmupMillis: Long = 5_000L,
+    val windowMillis: Long = 10_000L,
+    val minimumAverageBytesPerSecond: Long = 30L * 1024L,
+) {
+    init {
+        require(warmupMillis in 1..60_000L)
+        require(windowMillis in 1..60_000L)
+        require(minimumAverageBytesPerSecond > 0L)
+    }
+
+    internal val warmupNanos: Long get() = warmupMillis * NANOS_PER_MILLI
+    internal val windowNanos: Long get() = windowMillis * NANOS_PER_MILLI
+
+    companion object {
+        private const val NANOS_PER_MILLI = 1_000_000L
+        val DEFAULT = ArtifactTransferLowSpeedPolicy()
+    }
+}
+
 internal class ArtifactTransferFailure(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 internal class ArtifactIntegrityFailure(message: String, cause: Throwable? = null) : IOException(message, cause)
@@ -68,6 +88,7 @@ internal object ResumableArtifactTransfer {
         destinationSuffix: String,
         onProgress: (ArtifactTransferProgress) -> Unit = {},
         onHandoff: (File) -> Unit = {},
+        lowSpeedPolicy: ArtifactTransferLowSpeedPolicy = ArtifactTransferLowSpeedPolicy.DEFAULT,
     ): File = withContext(Dispatchers.IO) {
         require(signedVersion.isNotBlank())
         require(familyId.isNotBlank())
@@ -112,13 +133,23 @@ internal object ResumableArtifactTransfer {
 
                 var fullRetryUsed = false
                 var transferFailure: ArtifactTransferFailure? = null
-                for (source in sources) {
+                for ((sourceIndex, source) in sources.withIndex()) {
+                    currentCoroutineContext().ensureActive()
                     try {
                         while (true) {
                             val offset = part.takeIf(File::isFile)?.length() ?: 0L
                             reporter.emit(ArtifactTransferPhase.Downloading, offset, resumed = offset > 0L, force = true)
                             try {
-                                transferSource(source, part, offset, expectedSize, maxBytes, reporter)
+                                transferSource(
+                                    source = source,
+                                    part = part,
+                                    offset = offset,
+                                    expectedSize = expectedSize,
+                                    maxBytes = maxBytes,
+                                    reporter = reporter,
+                                    hasNextMirror = sourceIndex < sources.lastIndex,
+                                    lowSpeedPolicy = lowSpeedPolicy,
+                                )
                                 break
                             } catch (failure: RangeNotSatisfiable) {
                                 part.delete()
@@ -165,6 +196,8 @@ internal object ResumableArtifactTransfer {
         expectedSize: Long,
         maxBytes: Long,
         reporter: ProgressReporter,
+        hasNextMirror: Boolean,
+        lowSpeedPolicy: ArtifactTransferLowSpeedPolicy,
     ) {
         var current = URI(source.url)
         var redirects = 0
@@ -172,7 +205,11 @@ internal object ResumableArtifactTransfer {
             if (!source.isAllowed(current.toString())) throw ArtifactTransferFailure("Artifact URL is not allowed")
             val connection = (URL(current.toString()).openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = if (hasNextMirror) {
+                    minOf(READ_TIMEOUT_MS.toLong(), lowSpeedPolicy.warmupMillis + lowSpeedPolicy.windowMillis).toInt()
+                } else {
+                    READ_TIMEOUT_MS
+                }
                 instanceFollowRedirects = false
                 requestMethod = "GET"
                 setRequestProperty("Accept", "application/octet-stream")
@@ -240,6 +277,11 @@ internal object ResumableArtifactTransfer {
                 var copied = 0L
                 try {
                     connection.inputStream.use { input ->
+                        val lowSpeedMonitor = if (hasNextMirror) {
+                            LowSpeedWindowMonitor(lowSpeedPolicy, System.nanoTime())
+                        } else {
+                            null
+                        }
                         val options = buildSet<OpenOption> {
                             add(StandardOpenOption.CREATE)
                             add(StandardOpenOption.WRITE)
@@ -262,6 +304,14 @@ internal object ResumableArtifactTransfer {
                                 output.write(buffer, 0, count)
                                 reporter.markResumed(append)
                                 reporter.emit(ArtifactTransferPhase.Downloading, totalCopied, resumed = append)
+                                currentCoroutineContext().ensureActive()
+                                if (totalCopied < expectedSize &&
+                                    lowSpeedMonitor?.recordAndIsBelowThreshold(count, System.nanoTime()) == true
+                                ) {
+                                    currentCoroutineContext().ensureActive()
+                                    channel.force(true)
+                                    throw ArtifactTransferFailure("Artifact source transfer remained below the low-speed threshold")
+                                }
                             }
                             channel.force(true)
                         }
@@ -269,6 +319,8 @@ internal object ResumableArtifactTransfer {
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: ArtifactIntegrityFailure) {
+                    throw failure
+                } catch (failure: ArtifactTransferFailure) {
                     throw failure
                 } catch (failure: IOException) {
                     throw ArtifactTransferFailure("Artifact transfer was interrupted", failure)
@@ -434,6 +486,51 @@ internal object ResumableArtifactTransfer {
             lastBytes = downloadedBytes
             lastAtNanos = now
             runCatching { callback(ArtifactTransferProgress(phase, downloadedBytes, totalBytes, resumed)) }
+        }
+    }
+
+    private class LowSpeedWindowMonitor(
+        private val policy: ArtifactTransferLowSpeedPolicy,
+        private val responseReadStartedAtNanos: Long,
+    ) {
+        private data class Sample(val bucketIndex: Long, val byteCount: Long)
+
+        private val samples = java.util.ArrayDeque<Sample>()
+        private var bytesInWindow = 0L
+        private val bucketWidthNanos = maxOf(1L, policy.windowNanos / MAX_BUCKETS)
+
+        fun recordAndIsBelowThreshold(byteCount: Int, nowNanos: Long): Boolean {
+            if (byteCount <= 0) return false
+            val sinceReadStarted = nowNanos - responseReadStartedAtNanos
+            if (sinceReadStarted < policy.warmupNanos) return false
+
+            val elapsedInWindow = sinceReadStarted - policy.warmupNanos
+            val bucketIndex = elapsedInWindow / bucketWidthNanos
+            val lastSample = samples.peekLast()
+            if (lastSample?.bucketIndex == bucketIndex) {
+                val updated = samples.removeLast().copy(byteCount = lastSample.byteCount + byteCount)
+                samples.addLast(updated)
+            } else {
+                samples.addLast(Sample(bucketIndex, byteCount.toLong()))
+            }
+            bytesInWindow += byteCount
+
+            val cutoff = elapsedInWindow - policy.windowNanos
+            while (samples.peekFirst()?.bucketIndex?.let { firstBucket ->
+                    firstBucket * bucketWidthNanos + bucketWidthNanos <= cutoff
+                } == true
+            ) {
+                bytesInWindow -= samples.removeFirst().byteCount
+            }
+            if (elapsedInWindow < policy.windowNanos) return false
+
+            val averageBytesPerSecond = bytesInWindow.toDouble() * NANOS_PER_SECOND / policy.windowNanos
+            return averageBytesPerSecond < policy.minimumAverageBytesPerSecond.toDouble()
+        }
+
+        private companion object {
+            const val NANOS_PER_SECOND = 1_000_000_000.0
+            const val MAX_BUCKETS = 100L
         }
     }
 

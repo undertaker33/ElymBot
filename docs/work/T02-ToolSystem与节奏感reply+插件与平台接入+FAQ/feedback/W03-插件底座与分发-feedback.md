@@ -259,3 +259,10 @@ Alpha Release 构建属性已在 README 记录为小写 `-PelymbotReleaseChannel
 | App 更新服务进度接线 | 本地签名索引与摘要错误 APK 输入，收集 `downloadAndVerify` callback | callback 报告真实下载字节和 `Verifying` 总长度；摘要错误拒绝且不请求 Gitee 镜像 | `OfficialAppUpdateServiceTest.kt` |
 
 本轮设备测试使用本地合成 HTTP 与本地签名插件输入，不代表公开 GitHub/Gitee 上的 App 更新或官方插件双源故障恢复验收。真实双源端内验证仍按 T02.06 A12/A13 待办记录。
+
+## 2026-12-03 · App 与插件共用下载低速切源
+
+- `OfficialAppUpdateService` 和 `OfficialPluginDistributionRepository` 沿用共享的 `ResumableArtifactTransfer`。有后续镜像时，当前源预热 5 秒后评估最近 10 秒的下载速率，低于 30 KiB/s 切换。未返回数据时，主源读超时受预热加窗口时长约束。切换保留 `.part`，按已写入字节续传。末源保持原常规读超时；索引获取顺序和整包验签保持原规则。
+- `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 成功。JVM 通过 34/34。
+- 魅族 ARM64 通过 15 项本地 HTTP 仪器测试。全量执行 `ResumableArtifactTransferTest`，另定向执行 `OfficialAppUpdateServiceTest#appDownloadUsesGiteeOnlyAfterGithubTransferFailure`、`#wrongPackageIsRejectedAndApkDigestMismatchDoesNotUseMirror` 和 `OfficialPluginDistributionRepositoryTest#giteeIsUsedOnlyAfterGithubTransferFailureAndMustMatchSignedDigest`、`#primaryIntegrityFailureIsRejectedWithoutTryingGitee`。
+- 新的慢源用例用独立本地服务模拟主备源。观察到低速主源切换后由备源返回有效 `Range 206`，整包摘要正确。末源持续低速时只请求一次并完成。静默主源触发读超时后进入备源，取消用例确认无新的备源请求。

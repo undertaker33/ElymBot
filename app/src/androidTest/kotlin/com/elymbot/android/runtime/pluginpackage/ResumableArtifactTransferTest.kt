@@ -36,6 +36,139 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ResumableArtifactTransferTest {
     @Test
+    fun lowSpeedGithubResumesOnGiteeWithExactRangeAndSignedDigest() = runBlocking {
+        val bytes = artifactBytes(80 * 1024)
+        val policy = ArtifactTransferLowSpeedPolicy(
+            warmupMillis = 150,
+            windowMillis = 450,
+            minimumAverageBytesPerSecond = 30L * 1024L,
+        )
+        TestStorageContext(targetContext()).use { context ->
+            LocalHttpServer().use { github ->
+                LocalHttpServer().use { gitee ->
+                    github.respond(
+                        "/artifact",
+                        HttpResponse(200, bytes, chunkBytes = 768, delayBetweenChunksMs = 120),
+                    )
+                    gitee.handle("/artifact") { request ->
+                        val rangeStart = request.headers["range"]
+                            ?.removePrefix("bytes=")
+                            ?.removeSuffix("-")
+                            ?.toInt()
+                            ?: error("Gitee resume request did not include Range")
+                        HttpResponse(
+                            status = 206,
+                            body = bytes.copyOfRange(rangeStart, bytes.size),
+                            headers = mapOf("Content-Range" to "bytes $rangeStart-${bytes.lastIndex}/${bytes.size}"),
+                        )
+                    }
+
+                    val output = transferWithSources(
+                        context = context,
+                        bytes = bytes,
+                        sources = listOf(
+                            source(github, "/artifact"),
+                            source(gitee, "/artifact"),
+                        ),
+                        lowSpeedPolicy = policy,
+                    )
+                    try {
+                        assertArrayEquals(bytes, output.readBytes())
+                        assertEquals(1, github.requestCount("/artifact"))
+                        assertEquals(1, gitee.requestCount("/artifact"))
+                        val range = gitee.requests("/artifact").single().headers["range"]
+                        assertNotNull(range)
+                        val rangeStart = range!!.removePrefix("bytes=").removeSuffix("-").toInt()
+                        assertTrue(rangeStart in 1 until bytes.size)
+                        assertTrue(partFiles(context).isEmpty())
+                    } finally {
+                        output.delete()
+                    }
+                    assertTrue(outputFiles(context).isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun slowFinalGiteeCompletesOnceWithLowSpeedPolicyEnabled() = runBlocking {
+        val bytes = artifactBytes(16 * 1024, salt = 17)
+        val policy = ArtifactTransferLowSpeedPolicy(
+            warmupMillis = 150,
+            windowMillis = 450,
+            minimumAverageBytesPerSecond = 30L * 1024L,
+        )
+        TestStorageContext(targetContext()).use { context ->
+            LocalHttpServer().use { github ->
+                LocalHttpServer().use { gitee ->
+                    github.respond("/artifact", HttpResponse(503, byteArrayOf()))
+                    gitee.respond(
+                        "/artifact",
+                        HttpResponse(200, bytes, chunkBytes = 512, delayBetweenChunksMs = 80),
+                    )
+
+                    val output = transferWithSources(
+                        context = context,
+                        bytes = bytes,
+                        sources = listOf(
+                            source(github, "/artifact"),
+                            source(gitee, "/artifact"),
+                        ),
+                        lowSpeedPolicy = policy,
+                    )
+                    try {
+                        assertArrayEquals(bytes, output.readBytes())
+                        assertEquals(1, github.requestCount("/artifact"))
+                        assertEquals(1, gitee.requestCount("/artifact"))
+                        assertFalse(gitee.requests("/artifact").single().headers.containsKey("range"))
+                        assertTrue(partFiles(context).isEmpty())
+                    } finally {
+                        output.delete()
+                    }
+                    assertTrue(outputFiles(context).isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun silentGithubBodyTimesOutToGiteeWithoutReenteringGithub() = runBlocking {
+        val bytes = artifactBytes(12 * 1024, salt = 23)
+        val policy = ArtifactTransferLowSpeedPolicy(
+            warmupMillis = 100,
+            windowMillis = 150,
+            minimumAverageBytesPerSecond = 30L * 1024L,
+        )
+        TestStorageContext(targetContext()).use { context ->
+            LocalHttpServer().use { github ->
+                LocalHttpServer().use { gitee ->
+                    github.respond("/artifact", HttpResponse(200, bytes, initialDelayMs = 800))
+                    gitee.respond("/artifact", HttpResponse(200, bytes))
+
+                    val output = transferWithSources(
+                        context = context,
+                        bytes = bytes,
+                        sources = listOf(
+                            source(github, "/artifact"),
+                            source(gitee, "/artifact"),
+                        ),
+                        lowSpeedPolicy = policy,
+                    )
+                    try {
+                        assertArrayEquals(bytes, output.readBytes())
+                        assertEquals(1, github.requestCount("/artifact"))
+                        assertEquals(1, gitee.requestCount("/artifact"))
+                        assertFalse(gitee.requests("/artifact").single().headers.containsKey("range"))
+                        assertTrue(partFiles(context).isEmpty())
+                    } finally {
+                        output.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun interruptedTransferResumesWithExact206AndReportsResumedBytes() = runBlocking {
         val bytes = artifactBytes(192 * 1024)
         val partialLength = 64 * 1024
@@ -187,13 +320,26 @@ class ResumableArtifactTransferTest {
         TestStorageContext(targetContext()).use { context ->
             LocalHttpServer().use { server ->
                 server.respond("/artifact", HttpResponse(200, bytes))
+                server.respond("/mirror", HttpResponse(503, byteArrayOf()))
+                val policy = ArtifactTransferLowSpeedPolicy(
+                    warmupMillis = 150,
+                    windowMillis = 450,
+                    minimumAverageBytesPerSecond = 30L * 1024L,
+                )
                 lateinit var transferJob: Job
                 transferJob = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                    transfer(context, server, bytes) { progress ->
-                        if (progress.phase == ArtifactTransferPhase.Downloading && progress.downloadedBytes >= partialLength) {
-                            transferJob.cancel()
-                        }
-                    }
+                    transfer(
+                        context,
+                        server,
+                        bytes,
+                        sourcePaths = listOf("/artifact", "/mirror"),
+                        lowSpeedPolicy = policy,
+                        onProgress = { progress ->
+                            if (progress.phase == ArtifactTransferPhase.Downloading && progress.downloadedBytes >= partialLength) {
+                                transferJob.cancel()
+                            }
+                        },
+                    )
                 }
                 transferJob.start()
                 transferJob.join()
@@ -202,6 +348,7 @@ class ResumableArtifactTransferTest {
                 val partial = partFiles(context).single()
                 assertTrue(partial.length() >= partialLength)
                 assertTrue(partial.length() < bytes.size)
+                assertEquals(0, server.requestCount("/mirror"))
             }
         }
     }
@@ -214,13 +361,18 @@ class ResumableArtifactTransferTest {
                 server.respond("/artifact", HttpResponse(200, bytes))
                 lateinit var transferJob: Job
                 transferJob = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                    transfer(context, server, bytes) { progress ->
-                        if (progress.phase == ArtifactTransferPhase.Downloading &&
-                            progress.downloadedBytes == bytes.size.toLong()
-                        ) {
-                            transferJob.cancel()
-                        }
-                    }
+                    transfer(
+                        context,
+                        server,
+                        bytes,
+                        onProgress = { progress ->
+                            if (progress.phase == ArtifactTransferPhase.Downloading &&
+                                progress.downloadedBytes == bytes.size.toLong()
+                            ) {
+                                transferJob.cancel()
+                            }
+                        },
+                    )
                 }
                 transferJob.start()
                 transferJob.join()
@@ -287,22 +439,51 @@ class ResumableArtifactTransferTest {
         signedVersion: String = "1.0.0",
         signedSha256: String = sha256(bytes),
         onProgress: (ArtifactTransferProgress) -> Unit = {},
+        sourcePaths: List<String> = listOf(path),
+        lowSpeedPolicy: ArtifactTransferLowSpeedPolicy = ArtifactTransferLowSpeedPolicy.DEFAULT,
     ): File {
-        val url = "http://localhost:${server.port}$path"
-        return ResumableArtifactTransfer.download(
+        return transferWithSources(
             context = context,
+            bytes = bytes,
+            sources = sourcePaths.map { source(server, it) },
             kind = kind,
             familyId = familyId,
             signedVersion = signedVersion,
             signedSha256 = signedSha256,
-            expectedSize = bytes.size.toLong(),
-            maxBytes = bytes.size.toLong(),
-            sources = listOf(ArtifactTransferSource(url) { candidate -> candidate.startsWith("http://localhost:${server.port}/") }),
-            destinationDirectoryName = "transfer-tests",
-            destinationPrefix = "artifact-",
-            destinationSuffix = ".bin",
             onProgress = onProgress,
+            lowSpeedPolicy = lowSpeedPolicy,
         )
+    }
+
+    private suspend fun transferWithSources(
+        context: Context,
+        bytes: ByteArray,
+        sources: List<ArtifactTransferSource>,
+        kind: ArtifactTransferKind = ArtifactTransferKind.PLUGIN_PACKAGE,
+        familyId: String = "test-publisher:test-plugin",
+        signedVersion: String = "1.0.0",
+        signedSha256: String = sha256(bytes),
+        onProgress: (ArtifactTransferProgress) -> Unit = {},
+        lowSpeedPolicy: ArtifactTransferLowSpeedPolicy = ArtifactTransferLowSpeedPolicy.DEFAULT,
+    ): File = ResumableArtifactTransfer.download(
+        context = context,
+        kind = kind,
+        familyId = familyId,
+        signedVersion = signedVersion,
+        signedSha256 = signedSha256,
+        expectedSize = bytes.size.toLong(),
+        maxBytes = bytes.size.toLong(),
+        sources = sources,
+        destinationDirectoryName = "transfer-tests",
+        destinationPrefix = "artifact-",
+        destinationSuffix = ".bin",
+        onProgress = onProgress,
+        lowSpeedPolicy = lowSpeedPolicy,
+    )
+
+    private fun source(server: LocalHttpServer, path: String): ArtifactTransferSource {
+        val prefix = "http://localhost:${server.port}/"
+        return ArtifactTransferSource("$prefix${path.removePrefix("/")}") { candidate -> candidate.startsWith(prefix) }
     }
 
     private fun partFiles(context: Context): List<File> =
@@ -328,6 +509,7 @@ class ResumableArtifactTransferTest {
         val bodyBytesToSend: Int = body.size,
         val chunkBytes: Int = 8 * 1024,
         val delayBetweenChunksMs: Long = 0,
+        val initialDelayMs: Long = 0,
     )
 
     private class LocalHttpServer : Closeable {
@@ -392,6 +574,7 @@ class ResumableArtifactTransferTest {
             response.headers.forEach { (name, value) -> output.write("$name: $value\r\n".toByteArray(UTF_8)) }
             output.write("Connection: close\r\n\r\n".toByteArray(UTF_8))
             output.flush()
+            if (response.initialDelayMs > 0) Thread.sleep(response.initialDelayMs)
             var sent = 0
             val limit = response.bodyBytesToSend.coerceIn(0, response.body.size)
             while (sent < limit) {
