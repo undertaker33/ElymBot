@@ -143,4 +143,4 @@
 - 在 T02 基线 `fa43757` 上核对插件目录、安装与版本详情。安装前和下载入口检查签名目录的兼容声明，版本提醒只使用兼容候选。客户端与脚本对门槛字段要求相同，拒绝小数、指数和缺少 versionCode 的版本名称。旧目录无门槛字段仍可读取。
 - 复核修复历史版本及不同发布者可覆盖安装、错误及重试串到其他版本、切换后短暂残留其他版本进度，以及数字与旧式版本标签混排时选错默认版本。历史版本可查看，已有安装时只提供同一发布者的严格更新。
 - 本地联编执行 `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain`，成功，JVM 40/40 通过。PowerShell 7 两份脚本语法通过，目录生成器正反例验证了整数输入及 JSON 数字输出。交接记录的签名目录与索引实测、真机定向 3/3 为返工前证据。
-- 魅族安装最终 Debug App 成功。AndroidTest APK 安装在流式和推送入口均遇到 `INSTALL_FAILED_USER_RESTRICTED`，本次返工后的定向仪器测试未执行。线上 GitHub 和 Gitee 的索引仍为 Alpha.2 同一份字节，未写入门槛。下次 Alpha 直接切换，并在该次更新日志提示旧 Alpha.2 手动安装。见 [发布切换说明](../../../rules/发布与签名规则.md#下次-alpha-发布直接切换)。
+- 魅族安装最终 Debug App 成功。AndroidTest APK 安装在流式和推送入口均遇到 `INSTALL_FAILED_USER_RESTRICTED`，本次返工后的定向仪器测试未执行。线上 GitHub 和 Gitee 的索引仍为 Alpha.2 同一份字节，未写入门槛。下次 Alpha 直接切换，并在该次更新日志提示旧 Alpha.2 手动安装。见 [T02 发布切换说明](W07-集成与验收-feedback.md#t02-alpha-host-version-cutover)。

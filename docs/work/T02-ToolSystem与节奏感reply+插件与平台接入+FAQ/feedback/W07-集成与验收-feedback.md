@@ -202,3 +202,18 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - **Release 与制品。** GitHub 版本预发布 tag `v0.2.0-alpha.2` 指向 `c4f03ac`。Gitee 同版本 Release ID 为 `1400582`。两端均匿名完整下载了 APK、QQ 插件包和定时任务插件包，文件名、大小及 SHA-256 与上方最终 Alpha.2 候选表一致。[GitHub Release](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-alpha.2) · [Gitee Release](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-alpha.2)
 - **索引。** GitHub `release-index` 分支提交 `a0d233a`，Gitee `main` 提交 `57023d1`。两端默认 Raw 地址返回相同的 6,941 字节，SHA-256 为 `0ffba32fcc230f6ed65de104151b7738dcaa83708b3e7267c0dda26ff880ebfc`；索引通过官方根 RSA 签名验证。`channels.alpha.app` 指向 `com.elymbot.android.alpha` / `0.2.0-alpha.2` / `versionCode=3`，插件目录保留两个旧 `0.1.0-alpha.1` 条目并包含两个新版 `0.1.0-alpha.2` 条目。
 - **设备与验收。** 此前装机测试使用正式签名的 Alpha.2 候选 `0.2.0-alpha.2 (3)`。发布后未实测设备端 App OTA 安装或 QQ 功能；此前记录的验收限制保持不变，T02 仍未通过用户验收，系统后台自然唤醒仍归 T03。
+
+<a id="t02-alpha-host-version-cutover"></a>
+
+## T02 下次 Alpha 发布 · 插件门槛直接切换
+
+用户已确认本次直接切换。下次 Alpha 发布启用签名目录中的门槛字段。旧版 `0.2.0-alpha.2` 的严格解析器会拒绝含未知插件字段的共享索引，应用内检查更新和插件目录刷新都会受影响。该次 `CHANGELOG.md` 必须明确提示旧版用户从 GitHub Release 手动下载并安装新版 APK。历史 Alpha.1 的包名不同，按新包安装。
+
+用仍应提供的签名插件包及当前核验通过的双源直链重建 `channels.alpha.pluginDirectory`。首个条目从空目录开始生成，后续条目传入上一轮新生成的目录与签名，按首次随发 APK 回填以下字段。Alpha.1 发行标签已改为 `v0.2.0-alpha.1`，重建时核验新标签的附件直链。
+
+| 插件版本 | `minHostVersionCode` | `minHostVersionName` |
+| --- | --- | --- |
+| `qq@0.1.0-alpha.1`、`scheduled-tasks@0.1.0-alpha.1` | 2 | `0.2.0-alpha.1` |
+| `qq@0.1.0-alpha.2`、`scheduled-tasks@0.1.0-alpha.2` | 3 | `0.2.0-alpha.2` |
+
+当次如有新增或更新的插件，使用随发 APK 的版本。仅更新 App 时，沿用原签名插件包，不把旧插件提升到本次 APK 的门槛。新索引按[双源制品与索引顺序](../../../rules/发布与签名规则.md#双源制品与索引顺序)同步。

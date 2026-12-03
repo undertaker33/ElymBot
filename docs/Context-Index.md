@@ -16,7 +16,7 @@
 | 编号 | 工作包 | 状态 | 更新日期与验收证据 |
 | --- | --- | --- | --- |
 | T01 | [Core 和基础 App 重构](work/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `implemented_unarchived` | 2026-11-22 实体设备验收通过。T01.07、T01.08 的验收条目据此关闭；剩余补充核验未执行且按原证据等级保留，详见 W01/W04/W05 Feedback。见 [Checklist](work/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) 和 [T01 交付回顾](work/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭)。插件分发欠账已由 T02 部分回补，见 [能力欠账](OutstandingDebtList.md)。 |
-| T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `not_implemented` | 2026-12-03：Alpha.2 正式签名候选已通过构建、安装及版本核验。真机验证了主会话免确认创建定时任务、修改确认与拒绝、历史任务详情，以及官方目录推荐。修正后的「立即运行」实测两次完成、一次响应格式异常。QQ 新版插件联调、消息与权限、媒体链路、FAQ 与引导动效及整包用户验收待完成。插件发行版本门槛与市场按插件分组已接入。下次 Alpha 发布按已确认的流程直接切换签名索引，旧 Alpha.2 手动安装新版 APK。[发布切换说明](rules/发布与签名规则.md#下次-alpha-发布直接切换) · 系统后台自然唤醒归 T03。[W07 真机复验](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#alpha-2-a10-a12-2026-12-03) |
+| T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `not_implemented` | 2026-12-03：Alpha.2 正式签名候选已通过构建、安装及版本核验。真机验证了主会话免确认创建定时任务、修改确认与拒绝、历史任务详情，以及官方目录推荐。修正后的「立即运行」实测两次完成、一次响应格式异常。QQ 新版插件联调、消息与权限、媒体链路、FAQ 与引导动效及整包用户验收待完成。插件发行版本门槛与市场按插件分组已接入。下次 Alpha 发布按已确认的流程直接切换签名索引，旧 Alpha.2 手动安装新版 APK。[T02 发布切换说明](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-alpha-host-version-cutover) · 系统后台自然唤醒归 T03。[W07 真机复验](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#alpha-2-a10-a12-2026-12-03) |
 
 ## 当前发布
 
