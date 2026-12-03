@@ -176,3 +176,21 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 | `ElymBot-v0.2.0-alpha.2.apk` | 12477241 | `578d2281d32cfa8800567c3b12d4093ac6fe91f83f1b62c4c520f086ecc9d5ba` |
 | `qq-0.1.0-alpha.2.elymbot-plugin` | 65752347 | `ef2fa3274351a95ce48e41e2da8225ac8c9c2ae3f3371a241d20b4b846415992` |
 | `scheduled-tasks-0.1.0-alpha.2.elymbot-plugin` | 203043 | `0b0c35fdf4037ad9855cbbec7883e29c9407de461a04a2b65c924cccae651e05` |
+
+<a id="alpha-2-a10-a12-2026-12-03"></a>
+
+## 2026-12-03 · A10、A12 真机复验与 Alpha.2 重打
+
+- **A12 目录推荐。** `928bded` 为只读目录工具提供已验签、兼容且尚未安装的插件列表。运行时仍在恢复或缺少已验签目录时返回不可用。魅族上使用已配置的真实模型，模型只推荐未安装的 `qq@0.1.0-alpha.1`，识别定时任务已安装，并说明安装由用户操作。安装状态检查确认 QQ 仍未安装。
+- **A10 创建与修改。** 使用基于 `30f718f` 的独立本地 Release 测试构建，包名、频道和 APK 签名与正式 Alpha 相同，通过隔离测试索引从官方签名的 `scheduled-tasks@0.1.0-alpha.1` 升到 `0.1.0-alpha.2`。App 主会话真实模型于 09:14 免确认创建 `A10Water`，聊天保留一个可打开的任务入口，计划为 09:44、时区 `Asia/Shanghai`。拒绝调整到 10:15 后仍是 09:44，批准另一项修改后变为 11:00。强制停止再打开 App，仍可从原聊天入口查看任务详情。
+- **A10 立即运行。** 初次试跑生成执行记录，但模型把 `Drink water` 当作普通对话并误称任务不存在。`1acc74a` 为手动和计划触发提供仅模型可见的任务上下文。手动提示词仍原样显示，自动触发的提示词在聊天中隐藏。包含修复的隔离测试构建上，11:07 一次真实模型调用仍报「模型服务响应格式异常」，原因未查明。11:10 和 11:11 两次均记录「已完成 · 手动触发」，聊天显示原始用户消息及正确的喝水提醒，任务计划保持不变。
+- **本地构建与仪器测试。** `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 成功。JVM 通过 34/34，含 3 项目录工具回归。魅族 ARM64 使用签名测试插件，在 `ScheduledTaskHostIntegrationTest` 中运行 `scheduledPromptProjectionHidesOnlyAutomaticInputsAndKeepsBothInHistory` 与 `runNowPersistsOnceAndWaitsForTheBusyMainSession`（`am instrument -w -e t02ScheduleProbe true` 并限定这两项），通过 2/2。
+- **最终发布候选。** T02 任务分支从 `1acc74a` 的无未提交运行时代码重打（仅验收记录在整理）。`./gradlew :app:assembleRelease -PelymbotReleaseChannel=alpha --offline --console=plain` 成功。`aapt dump badging` 确认 `com.elymbot.android.alpha`、`ElymBot-α`、`0.2.0-alpha.2`、`versionCode=3`。`apksigner verify --print-certs` 核对正式证书 SHA-256 `fd4ef592c4ddb82bb26411f977180f689313e8138f1795ba18064b301cf1928f`，sidecar 使用 `-Variant release -ExpectedChannel alpha -ValidateOnly` 通过。APK 中官方目录根 SHA-256 与仓库一致（`ce097ac1f107e93d5d2f899376171c70f29a59ab60500924278b0358b1a871a2`）。
+- **实际装机与验证范围。** 正式候选覆盖本地测试构建后，魅族「关于」显示 `0.2.0-alpha.2 (3)`，定时任务已恢复为当前公开目录可安装的 `0.1.0-alpha.1`，验收任务保持暂停。已公开的 App 条目仍是旧包名的 Alpha.1，候选显示「未找到更新信息」。本轮的插件升级和真实模型测试使用本地测试索引与签名插件。公开 Release、双源索引与线上升级尚未执行，系统后台自然唤醒归 T03。QQ 本轮只验证目录推荐。
+- **最终制品。** APK 以下表为准。两个插件的模块输入未变，沿用先前签名的 Alpha.2 包与签名目录输入。
+
+| 发布资产 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `ElymBot-v0.2.0-alpha.2.apk` | 12477441 | `e335ef34b44552f4c1cf04abf9676c9c24e4dde13060aa3db823985ad8177a28` |
+| `qq-0.1.0-alpha.2.elymbot-plugin` | 65752347 | `ef2fa3274351a95ce48e41e2da8225ac8c9c2ae3f3371a241d20b4b846415992` |
+| `scheduled-tasks-0.1.0-alpha.2.elymbot-plugin` | 203043 | `0b0c35fdf4037ad9855cbbec7883e29c9407de461a04a2b65c924cccae651e05` |
