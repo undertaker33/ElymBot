@@ -5,7 +5,7 @@
 | [product/](product/) | 产品范围、功能盘点与用户决策 |
 | [architecture/](architecture/) | Minimal Core、插件边界与代码组织 |
 | [任务书模板](templates/任务书模板.md) | 用户确认目标、范围、行为和验收条件 |
-| [更新日志模板](templates/更新日志模板.md) | GitHub Release 说明 |
+| [更新日志模板](templates/更新日志模板.md) | Alpha 与 Stable 各自维护按版本分开的用户更新日志 |
 | [PR 说明模板](templates/PR说明模板.md) | 改动摘要、验证结果与兼容性 |
 | [Feedback 模板](templates/Feedback模板.md) | 工作包实际结果与验收证据 |
 | `docs/work/` | 工作包目录。每项任务单独建目录，存放原任务书、Spec、Tasks、Checklist、Worker Prompt 和 Feedback。待归档的工作包仍放在这里，已归档的工作包放在 `docs/work/archive/`。 |
@@ -15,6 +15,8 @@
 | [能力欠账](OutstandingDebtList.md) | 工作包因后置依赖而明确暂缓的事项 |
 | [重构待办清单](重构待办清单.md) | F001–F059 的新版状态及新旧行为差异 |
 | [工作记录](records/工作记录.md) | 项目文件改动记录与工作包起止时间 |
+| [Stable v0.1.0 更新日志](../updates/stable/v0.1.0/CHANGELOG.md) | 当前公开 Stable 版记录 |
+| [Alpha v0.2.0-alpha.2 更新日志](../updates/alpha/v0.2.0-alpha.2/CHANGELOG.md) | Alpha.2 本地候选记录 |
 
 ## 产品与架构
 

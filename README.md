@@ -9,23 +9,25 @@ ElymBot 是基于 Kotlin 和 Jetpack Compose 的原生 Android 个人助手。Ap
 
 [功能概览](#功能概览) · [技术栈](#技术栈) · [项目结构](#项目结构) · [开发环境](#开发环境) · [构建与测试](#构建与测试) · [文档与版本记录](#文档与版本记录)
 
-稳定版 **v0.1.0** 已完成 T01 用户验收，包含原生流式回复，以及可用性、视觉和原生流式模型探测。T02 Alpha **v0.2.0-alpha.1** 可从 [GitHub Alpha](https://github.com/undertaker33/ElymBot/releases/tag/Alpha) 获取，包含工具系统、Reply 节奏、QQ 与定时任务插件、FAQ 和更新/插件分发候选。该候选已完成本地构建、自动化检查和公开双源制品核对；T02 真机插件与端到端验收仍待完成。
+Stable **v0.1.0** 是当前公开稳定版，已通过 T01 用户验收。Alpha **v0.2.0-alpha.2** 是已完成签名、构建和设备安装核验的本地候选，公开 Release、双源索引和线上升级尚未完成；T02 尚未通过用户验收。详细证据见 [当前上下文](docs/Context-Index.md#current-status) 和 [W07 集成与验收记录](docs/work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#alpha-2-a10-a12-2026-12-03)。
 
 ## 功能概览
 
-| 模块 | 当前能力 |
+| 模块 | 当前 Alpha.2 候选能力 |
 | --- | --- |
-| 人格与会话 | 创建、编辑、搜索和按标签筛选人格；使用一个可切换人格的主会话，也可从人格入口创建固定归属的专属会话；各会话分别保存历史和检查点，支持批量删除和新消息提示。 |
-| 聊天 | 文字和图片输入、完整模型回复、停止和重试；T02 Alpha 的 Reply 默认不使用原生流式输出；支持五种可改名的 Slash Command。 |
-| 模型 | 配置 OpenAI 兼容服务、API Key 和模型 ID，拉取模型列表并分配文本与视觉模型；T02 Alpha 提供可用性、视觉和结构化工具调用三项模型探测。 |
-| 上下文与工具 | Core 按模型预算装配上下文、压缩较早历史并保留原文；内置 HistoryRead，支持宿主按序调用工具并接收结果。 |
-| 设置 | 支持浅色、深色和跟随系统；「关于」页从 Android 已安装应用信息读取版本，并显示 MIT 许可及项目链接。 |
+| 人格与会话 | 创建、编辑、搜索和按标签筛选人格；使用可切换人格的主会话或固定归属的专属会话；各会话分别保存历史和检查点，支持批量删除和新消息提示。 |
+| 聊天 | 文字和图片输入、停止和重试。模型返回完整响应后，Reply 可分条投递并按内容调整间隔。支持五种可改名的 Slash Command。 |
+| 模型 | 配置 OpenAI 兼容服务、API Key 和模型 ID，拉取模型列表并设置文本与视觉用途；提供可用性、视觉和结构化工具调用探测。 |
+| 上下文与工具 | Core 按模型预算装配上下文并压缩较早历史；HistoryRead 可回读保留的原始对话；时间感知默认开启，工具调用按序执行。 |
+| 插件与平台 | 可安装和管理独立签名插件；目录列出可用插件并可由 Agent 推荐，安装由用户发起；平台接入设置按需启用。 |
+| 定时任务 | 主会话支持创建和经确认修改定时任务，任务入口可继续查看详情，并可手动运行。 |
+| 设置 | 主题可选择浅色、深色或跟随系统；「关于」显示完整安装版本、MIT 许可和项目链接，也可检查应用更新。 |
 
-T01「Core 和基础 App 重构」已于 2026-11-22 验收通过，详见 [交付回顾](docs/work/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭)。
+T01「Core 和基础 App 重构」已于 2026-11-22 验收通过，详见 [交付回顾](docs/work/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭)。Stable v0.1.0 的正式版功能记录见 [Stable 更新日志](updates/stable/v0.1.0/CHANGELOG.md)。
 
-当前没有预置人格、模型服务或 API Key。首次使用时先在人格库创建人格，再配置可用的 OpenAI 兼容服务并选择文本模型；图片对话还需配置合适的视觉路由。配置页的「上下文」和「工具」分类目前没有独立配置内容。
+当前没有预置人格、模型服务或 API Key。首次使用时先在人格库创建人格，再配置可用的 OpenAI 兼容服务并选择文本模型；图片对话还需配置合适的视觉路由。「上下文」中的「时间感知」默认开启。
 
-`plugins/qq` 和 `plugins/scheduled-tasks` 是独立 Android Library 模块，可构建 AAR 用于开发验证；T02 Alpha 另提供按需安装的签名插件文件包。插件模块不作为基础 APK 的项目依赖。
+`plugins/qq` 和 `plugins/scheduled-tasks` 是独立 Android Library 模块，可构建 AAR 用于开发验证；插件模块不作为基础 APK 的项目依赖。支持插件市场的 App 按所属频道读取签名目录。
 
 ## 技术栈
 
@@ -50,6 +52,7 @@ ElymBot/
 │   ├── qq/                      # QQ Android Library 模块
 │   └── scheduled-tasks/         # 定时任务 Android Library 模块
 ├── docs/                        # 产品决策、架构、工作包和开发记录
+├── updates/                     # Alpha 和 Stable 的版本目录与更新日志
 ├── AGENTS.md                    # 项目边界、实施约束和 Git 流程
 └── README.md                    # 项目介绍与开发入口
 ```
@@ -108,7 +111,8 @@ API Key 在 App 中配置。不要把真实密钥写入 README、源码、测试
 - [界面约束](docs/rules/界面约束.md) · [工作包规则](docs/rules/WorkPackageRules.md) · [发布与签名规则](docs/rules/发布与签名规则.md)
 - [工作记录](docs/records/工作记录.md) · [T01 任务书](docs/work/T01-Core和基础app重构/T01-Core和基础app重构.md)
 
-- [v0.1.0 更新日志](updates/v0.1.0/CHANGELOG.md)
+- [Stable v0.1.0 更新日志](updates/stable/v0.1.0/CHANGELOG.md)
+- [Alpha v0.2.0-alpha.2 更新日志](updates/alpha/v0.2.0-alpha.2/CHANGELOG.md)
 
 ## 许可证
 

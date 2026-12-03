@@ -185,6 +185,8 @@ App APK SHA-256：`6946D5265E119A07BFBE2DF7178657C7B7A27AA793C2F416645EE37918F3F
 
 ## 2026-11-24 本地签名目录与 App sidecar 生成入口
 
+> 本文验证命令中的 Stable v0.1.0 APK 路径已按现行发布目录更新。制品和历史验证结果保持原样。
+
 - 新增 scripts/create-official-plugin-directory.ps1，按 App 实际解析格式从一个已签插件文件包生成签名发行目录。脚本先对输入包和可选历史目录材料创建有界临时快照，再对快照检查外层 ZIP 成员、插件 RSA 签名、manifest 身份、DEX JAR 长度与摘要，最终把同一份经验证快照移入 release-assets，避免验证后重新打开源路径。目录项按 App 要求排序，重复版本被拒绝；提供历史目录时，先用同一显式目录根公钥验签并保留此前版本。输出 JSON 和签名资产使用 App 固定文件名，目录根公钥 DER 另置 review 子目录，仅供审阅，不会自动接入 App。输出已存在时拒绝覆盖。
 - 新增 scripts/create-app-release-sidecar.ps1，调用 Android SDK Build Tools 的 aapt 与 apksigner 检查候选 APK 的正式包名、数值版本及当前 updater 固定的正式签名证书。它校验与交付均使用同一只读快照，并将 APK 与 elymbot-release.json 写入忽略的 build/outputs；不改 Gradle 版本、不触发安装、不发布资产。
 - 更新 README 的本地发行目录和 sidecar 使用说明。正式目录根密钥、插件发布者生产公钥和 Gitee 镜像地址尚未由发布方提供；本次没有生成、读取或导入任何生产私钥，也没有修改 Application 的未配置状态或远端发布内容。
@@ -193,7 +195,7 @@ App APK SHA-256：`6946D5265E119A07BFBE2DF7178657C7B7A27AA793C2F416645EE37918F3F
 | --- | --- | --- | --- | --- |
 | PowerShell 脚本语法 | 对两个新增脚本调用 PowerShell AST Parser | PowerShell 7 | 两个脚本均无解析错误 | scripts/create-official-plugin-directory.ps1；scripts/create-app-release-sidecar.ps1 |
 | 插件发行目录合成烟测 | 使用两份已签 W05 包、显式合成发布者公钥与临时目录根密钥生成新目录并合并已签历史目录；独立复核目录 RSA 签名，再以错误发布者公钥重跑拒绝路径 | 合成 publisher、合成 root key、合成 GitHub URL；未访问真实发布端 | 成功保留 2 个版本；有效目录签名通过独立 RSA/SPKI 验证，错误发布者公钥明确拒绝。最近包快照 75,505 字节，SHA-256 E9F1392B9F72F436D8830C8356114C0277A58A14490E0DB7641ECD9E235E51D2；目录 JSON 1,797 字节，SHA-256 302568A5ED8B0E459FE5F560839E91B5B01C100C197A26B6650D46FA3691C307 | scripts/create-official-plugin-directory.ps1；本地 build/outputs 产物未纳入仓库 |
-| App sidecar 正向生成 | .\scripts\create-app-release-sidecar.ps1 -AppApkPath updates/v0.1.0/ElymBot-v0.1.0-release.apk -ApkAssetName ElymBot-v0.1.0-release.apk | Android SDK Build Tools 37.0.0；现有公开 release APK | 通过 aapt、apksigner、包名/版本/证书核验；生成 sidecar 216 字节。sidecar 记录 versionCode 1、versionName 0.1.0，APK SHA-256 6861704B7CA84E63A2E000A94F19EFAF69E8B2B2C57219E9A1EAC16E3907AC3B；sidecar SHA-256 8C75B1F8058F38FC4F95437A89730FCFF29F7160B0DD0DD8B9456A43F68BA12F | scripts/create-app-release-sidecar.ps1；输出留在忽略的 build/outputs |
+| App sidecar 正向生成 | .\scripts\create-app-release-sidecar.ps1 -AppApkPath updates/stable/v0.1.0/ElymBot-v0.1.0-release.apk -ApkAssetName ElymBot-v0.1.0-release.apk | Android SDK Build Tools 37.0.0；现有公开 release APK | 通过 aapt、apksigner、包名/版本/证书核验；生成 sidecar 216 字节。sidecar 记录 versionCode 1、versionName 0.1.0，APK SHA-256 6861704B7CA84E63A2E000A94F19EFAF69E8B2B2C57219E9A1EAC16E3907AC3B；sidecar SHA-256 8C75B1F8058F38FC4F95437A89730FCFF29F7160B0DD0DD8B9456A43F68BA12F | scripts/create-app-release-sidecar.ps1；输出留在忽略的 build/outputs |
 | App sidecar 反例拒绝 | 对同包名、同数值版本但由临时非官方证书重签的 APK 运行 sidecar；另将公开 debug APK 作为输入 | 本地 APK 校验；临时签名副本与密钥随后清理 | 重签 APK 在证书摘要比对阶段拒绝；debug APK 在包名元数据检查阶段拒绝；原 release APK SHA-256 保持不变，未生成反例 release 输出 | scripts/create-app-release-sidecar.ps1 |
 
 本次验证证明本地合成签名目录和现有公开 App APK sidecar 的生成格式；未生成或发布正式插件目录，未加入正式目录根公钥，未验证真实 Gitee 回退或新的 App 系统安装。
@@ -211,7 +213,7 @@ App APK SHA-256：`6946D5265E119A07BFBE2DF7178657C7B7A27AA793C2F416645EE37918F3F
 | 验证项 | 方法或命令 | 环境与输入 | 实际结果 | 证据 |
 | --- | --- | --- | --- | --- |
 | PowerShell 语法 | AST Parser 解析 `create-app-release-sidecar.ps1` 与 `create-signed-release-index.ps1` | PowerShell 7 | 两个脚本均无解析错误 | `scripts/create-app-release-sidecar.ps1`；`scripts/create-signed-release-index.ps1` |
-| App APK 验证入口 | `.\scripts\create-app-release-sidecar.ps1 -AppApkPath updates/v0.1.0/ElymBot-v0.1.0-release.apk -ApkAssetName ElymBot-v0.1.0-release.apk -ValidateOnly` | Android SDK Build Tools 37.0.0；仓库已发布的 v0.1.0 APK | 校验通过；包名 `com.elymbot.android`、versionCode 1、versionName 0.1.0；11,179,702 字节，SHA-256 `6861704b7ca84e63a2e000a94f19efaf69e8b2b2c57219e9a1eac16e3907ac3b`。只读 APK 输入，未读取生产私钥 | `scripts/create-app-release-sidecar.ps1`；`gradle/libs.versions.toml` |
+| App APK 验证入口 | `.\scripts\create-app-release-sidecar.ps1 -AppApkPath updates/stable/v0.1.0/ElymBot-v0.1.0-release.apk -ApkAssetName ElymBot-v0.1.0-release.apk -ValidateOnly` | Android SDK Build Tools 37.0.0；仓库已发布的 v0.1.0 APK | 校验通过；包名 `com.elymbot.android`、versionCode 1、versionName 0.1.0；11,179,702 字节，SHA-256 `6861704b7ca84e63a2e000a94f19efaf69e8b2b2c57219e9a1eac16e3907ac3b`。只读 APK 输入，未读取生产私钥 | `scripts/create-app-release-sidecar.ps1`；`gradle/libs.versions.toml` |
 | 合成索引签名与频道合并 | 使用合成 2048-bit RSA 根、公钥 DER、目录 JSON/签名、sidecar 与前序 Base64 索引调用 `create-signed-release-index.ps1`；独立解码并 `VerifyData` 检查输出 | 合成 root DER 294 字节；合成目录 JSON 847 字节、目录签名 256 字节；App 校验输入为已发布 APK；未访问发布端 | 生成 envelope 2,313 字节、payload 1,453 字节；payload 与签名均为 canonical Base64，原始 payload 验签通过。保留 stable versionCode 77，并生成 alpha App 与目录记录。再次仅提交目录输入时保留 stable 并替换 alpha | `scripts/create-signed-release-index.ps1`；合成输入仅在忽略的 `build/` 下，未纳入仓库 |
 | 拒绝路径 | 合成输入覆盖旧对象型 payload、不规范 Base64、解码后超过 2 MiB 的 payload、篡改目录/索引签名、无效插件发布者公钥、sidecar 摘要不匹配及修改后的 APK | 合成 RSA 根与目录；篡改 APK/sidecar 只用于本地拒绝路径 | 旧 envelope 格式、不规范或超限 payload、错误签名/目录元数据、sidecar 摘要错误和 APK 修改均被拒绝 | `scripts/create-signed-release-index.ps1`；`scripts/create-app-release-sidecar.ps1` |
 | 真实索引发布状态 | 总控对当前正式候选输入进行本地索引 round-trip；检查 Gitee Release 下载 URL 路由 | 正式候选输入只在总控本地验签；Gitee Release 路由以 CLI 参照源验证 | 本地 Base64 round-trip 通过。当前仓库的 Gitee `main` 索引尚未发布；非交互 push dry-run 返回 HTTP 403。未完成真实 GitHub/Gitee 双源附件上传或 App 端到端读取，T02.06 A12/A13 与 T02.12 发布端验收仍待补 | 总控本地验收结果；发布端尚无本仓库对应证据 |
