@@ -56,6 +56,7 @@ internal class AppHostManagementUiService(
     private val stateLock = Any()
     private val updateCheckLock = Mutex()
     private val directoryLock = Mutex()
+    private val pluginManagementPublishLock = Mutex()
     private val activePluginInstallIds = mutableSetOf<String>()
     private val activePluginTransferProgress = mutableMapOf<PluginReleaseReference, ArtifactTransferProgress>()
     private val updateOffers = mutableMapOf<String, AppUpdateOffer>()
@@ -71,7 +72,9 @@ internal class AppHostManagementUiService(
     private val mutableAppUpdate = MutableStateFlow(AppUpdateState())
     val appUpdate: StateFlow<AppUpdateState> = mutableAppUpdate.asStateFlow()
 
-    val catalogTool: ToolSource = OfficialPluginCatalogToolSource(this)
+    val catalogTool: ToolSource = OfficialPluginCatalogToolSource(pluginManagement) {
+        refreshPluginDirectory()
+    }
 
     init {
         scope.launch { checkForAppUpdate(forceRefresh = false) }
@@ -281,7 +284,8 @@ internal class AppHostManagementUiService(
         }
     }
 
-    private suspend fun publishPluginManagementState() {
+    private suspend fun publishPluginManagementState() = pluginManagementPublishLock.withLock {
+        val restorationComplete = runtimeManager.isRestorationComplete
         val installed = runtimeManager.statusSnapshot().map { status ->
             InstalledPluginSummary(
                 pluginId = status.pluginId,
@@ -304,7 +308,6 @@ internal class AppHostManagementUiService(
             releases = releases,
             trustConfigurationReady = configurationLoad is OfficialPluginDistributionConfigurationLoad.Ready,
         )
-        val restorationComplete = runtimeManager.isRestorationComplete
         synchronized(stateLock) {
             mutablePluginManagement.value = mutablePluginManagement.value.copy(
                 restorationComplete = restorationComplete,
@@ -495,13 +498,14 @@ internal class AppHostManagementUiService(
 
 private data class InstalledAppVersion(val versionCode: Long, val versionName: String)
 
-private class OfficialPluginCatalogToolSource(
-    private val host: AppHostManagementUiService,
+internal class OfficialPluginCatalogToolSource(
+    private val pluginManagement: StateFlow<PluginManagementState>,
+    private val refreshDirectory: suspend () -> Unit,
 ) : ToolSource {
     override val definition = ToolDefinition(
         id = "official_plugin_catalog",
         name = "official_plugin_catalog",
-        description = "Read the verified official plugin catalog and host compatibility. This tool is read-only and cannot install or change plugins.",
+        description = "Read the verified official plugin catalog and host compatibility. Use uninstalledCompatibleReleases for recommendations. This tool is read-only and cannot install or change plugins.",
         parametersJsonSchema = "{}",
         scopes = setOf(ToolScope.MAIN_SESSION),
     )
@@ -515,26 +519,50 @@ private class OfficialPluginCatalogToolSource(
             return ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Plugin recommendations are only available in the App main session.")
         }
         return try {
-            host.refreshPluginDirectory()
-            val state = host.pluginManagement.value
-            val content = buildString {
-                append("directoryStatus=").append(state.directoryStatus.name)
-                append("; trust=").append(state.trustConfigurationStatus.name)
-                append("; releases=")
-                append(state.releases.filter(PluginReleaseOption::compatible).joinToString { release ->
-                    "${release.reference.pluginId}@${release.reference.version}"
-                }.ifEmpty { "none" })
-            }
+            refreshDirectory()
+            val state = pluginManagement.value
             val status = if (state.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready) {
                 ToolResultStatus.SUCCESS
             } else {
                 ToolResultStatus.REJECTED
             }
-            ToolExecutionResult(call.callId, status, content)
+            ToolExecutionResult(call.callId, status, state.toOfficialPluginCatalogContent())
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "The verified plugin directory is unavailable.")
         }
     }
+}
+
+private fun PluginManagementState.toOfficialPluginCatalogContent(): String = buildString {
+    append("directoryStatus=").append(directoryStatus.name)
+    append("; usingLastGoodDirectory=").append(usingLastGoodDirectory)
+    append("; trust=").append(trustConfigurationStatus.name)
+    append("; releases=")
+    append(releases.filter(PluginReleaseOption::compatible).joinToString { release ->
+        "${release.reference.pluginId}@${release.reference.version}"
+    }.ifEmpty { "none" })
+    if (!restorationComplete) {
+        append("; installationStatus=Restoring")
+        append("; uninstalledCompatibleReleases=unavailable")
+        return@buildString
+    }
+
+    append("; installationStatus=Ready")
+    if (directoryStatus != PluginDistributionStatus.Ready && !usingLastGoodDirectory) {
+        append("; uninstalledCompatibleReleases=unavailable")
+        return@buildString
+    }
+
+    val installedPluginIds = installed.mapTo(hashSetOf()) { it.pluginId }
+    val candidates = releases.asSequence()
+        .filter { it.compatible && it.reference.pluginId !in installedPluginIds }
+        .map(PluginReleaseOption::reference)
+        .distinct()
+        .toList()
+    append("; uninstalledCompatibleReleases=")
+    append(candidates.joinToString(separator = " | ") { reference ->
+        "pluginId=${reference.pluginId}, publisherId=${reference.publisherId}, version=${reference.version}"
+    }.ifEmpty { "none" })
 }
