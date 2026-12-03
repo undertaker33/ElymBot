@@ -225,3 +225,18 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - App 更新和插件目录共用的索引提供器，允许 Gitee 索引重定向到 `giteeusercontent.com` 及其子域名，保留 HTTPS、端口、用户信息和片段校验。APK 与插件包备源当前均由 `gitee.com` 跳转到 `foruda.gitee.com`，已有下载规则覆盖。
 - `:app:testDebugUnitTest` 通过 43/43，包含域名边界、仿冒域名和 URL 限制回归。最终版 Alpha Debug 在魅族运行 AndroidTest 定向用例，2/2 通过，分别覆盖 Gitee 302 后的索引验签和签名 App 制品地址的域名限制。Alpha 频道的本地 `0.2.0-alpha.2-gitee-validation (3)` Release APK 构建成功，签名证书与公开 Alpha 一致。
 - 魅族 20 Pro、Android 16、ARM64 新建测试用户，首次启动 App 时无索引缓存。设备未配置系统 HTTP 代理，GitHub Raw 直连连接重置，Gitee Raw 匿名请求跟随一次重定向后返回 HTTP 200。「关于」手动检查后显示「已是最新版本」，「插件」刷新后显示 QQ 与定时任务的 `0.1.0-alpha.2`。线上仍提供 Alpha.2 签名索引，结果覆盖两个正式入口的 Gitee 索引回退。
+
+<a id="alpha-3-release-candidate-2026-12-03"></a>
+
+## 2026-12-03 · Alpha.3 签名发布候选
+
+- 从 T02 干净提交 `a316fd3` 构建。App 使用 `.\gradlew.bat :app:assembleRelease -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.2.0 -PelymbotAlphaSequence=3 -PelymbotAlphaVersionCode=4 --offline --console=plain`。QQ 由 `scripts/package-plugin.ps1` 构建独立签名包，版本为 `0.1.0-alpha.3`，ABI 为 `arm64-v8a`。
+- APK 实测包名 `com.elymbot.android.alpha`，版本 `0.2.0-alpha.3 (4)`，清单渠道为 `alpha`。App sidecar 的 `-ValidateOnly` 通过，`apksigner verify --print-certs` 确认正式证书 SHA-256 为 `fd4ef592c4ddb82bb26411f977180f689313e8138f1795ba18064b301cf1928f`。APK 内目录根 DER 与仓库一致，SHA-256 为 `ce097ac1f107e93d5d2f899376171c70f29a59ab60500924278b0358b1a871a2`。
+- QQ 发布者签名、载荷摘要、Ubuntu rootfs 摘要和启动脚本校验常量均通过制品核对。真机结果见[索引直连复验](#alpha-3-gitee-index-2026-12-03)和[QQ 冷启动验证](W04-QQ平台接入-feedback.md#alpha-3-qq-cold-start-2026-12-03)。
+- Alpha.1 两个既有插件均从更名后的两端 Release 直链匿名完整下载，大小和摘要与已签目录匹配。Alpha.2 既有插件沿用已验证的发行附件。四个历史插件条目已按随发版本重建本地签名输入，门槛分别为 2、3。新 QQ 插件将在两端资产核验后按门槛 4 加入。
+- GitHub 与 Gitee 的公开签名索引仍一致，SHA-256 为 `0ffba32fcc230f6ed65de104151b7738dcaa83708b3e7267c0dda26ff880ebfc`，App 条目仍为 `0.2.0-alpha.2`，两类插件各保留 Alpha.1、Alpha.2。当前交付范围为本地发布候选。用户发布 GitHub 预发行版后继续核验、镜像和索引同步。公开渠道 OTA 与正式插件生命周期继续待验。
+
+| 发布资产 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `ElymBot-v0.2.0-alpha.3.apk` | 12497093 | `ba8555300bc89b8b39e7d00c02fd79d1bb75bb778ddb037b1cdb34b4eff49861` |
+| `qq-0.1.0-alpha.3.elymbot-plugin` | 65755719 | `a60596c664984dd8a0ddb791900fb3a616b2f4d1b9425bcfb8776653688a72da` |
