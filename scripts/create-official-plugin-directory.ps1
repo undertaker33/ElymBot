@@ -14,6 +14,13 @@ param(
     [Parameter(Mandatory)]
     [string]$DirectoryRootPrivateKeyPemPath,
 
+    [Parameter(Mandatory)]
+    [AllowNull()]
+    [AllowEmptyString()]
+    [object]$MinHostVersionCode,
+
+    [string]$MinHostVersionName,
+
     [string]$PreviousDirectoryJsonPath,
 
     [string]$PreviousDirectorySignaturePath
@@ -292,9 +299,9 @@ function Read-PreviousDirectory([byte[]]$JsonBytes, [byte[]]$SignatureBytes) {
             throw 'Previous directory does not leave room for the new release.'
         }
         foreach ($plugin in $plugins.EnumerateArray()) {
-            [void](Assert-Fields $plugin @(
+            $pluginFields = Assert-Fields $plugin @(
                     'publisherId', 'pluginId', 'version', 'hostApi', 'abis', 'publisherPublicKey', 'package'
-                ) @() 'Previous directory plugin')
+                ) @('minHostVersionCode', 'minHostVersionName') 'Previous directory plugin'
             $publisher = Get-JsonString $plugin 'publisherId' 'Previous directory plugin'
             $pluginId = Get-JsonString $plugin 'pluginId' 'Previous directory plugin'
             $version = Get-JsonString $plugin 'version' 'Previous directory plugin'
@@ -306,6 +313,28 @@ function Read-PreviousDirectory([byte[]]$JsonBytes, [byte[]]$SignatureBytes) {
             }
             $oldAbis = @(Get-JsonStringArray $plugin 'abis' 'Previous directory ABI')
             if ($oldAbis | Where-Object { $_ -cnotmatch $abiPattern }) { throw 'Previous directory ABI is invalid.' }
+            $hasOldMinHostCode = $false
+            if ($pluginFields.Contains('minHostVersionCode')) {
+                $oldMinHostCode = Get-JsonLong $plugin 'minHostVersionCode' 'Previous directory plugin'
+                if ($oldMinHostCode -le 0) { throw 'Previous directory minHostVersionCode must be a positive integer.' }
+                $hasOldMinHostCode = $true
+            }
+            if ($pluginFields.Contains('minHostVersionName')) {
+                if (-not $hasOldMinHostCode) {
+                    throw 'Previous directory minHostVersionName requires minHostVersionCode.'
+                }
+                $oldMinHostNameValue = $plugin.GetProperty('minHostVersionName')
+                if ($oldMinHostNameValue.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                    $oldMinHostName = $oldMinHostNameValue.GetString()
+                    if ([string]::IsNullOrWhiteSpace($oldMinHostName) -or $oldMinHostName.Length -gt 80 -or
+                        ($oldMinHostName.ToCharArray() | Where-Object { [char]::IsControl($_) })
+                    ) {
+                        throw 'Previous directory minHostVersionName is invalid.'
+                    }
+                } elseif ($oldMinHostNameValue.ValueKind -ne [System.Text.Json.JsonValueKind]::Null) {
+                    throw 'Previous directory minHostVersionName has an invalid type.'
+                }
+            }
             $encodedKey = Get-JsonString $plugin 'publisherPublicKey' 'Previous directory key'
             try { $decodedKey = [Convert]::FromBase64String($encodedKey) }
             catch { throw 'Previous directory publisher key is invalid.' }
@@ -348,6 +377,40 @@ function Read-PreviousDirectory([byte[]]$JsonBytes, [byte[]]$SignatureBytes) {
         return $model.plugins
     } finally {
         $documentInfo.Document.Dispose()
+    }
+}
+
+$minHostVersionCodeText = $null
+if ($MinHostVersionCode -is [string]) {
+    $minHostVersionCodeText = $MinHostVersionCode
+} elseif ($MinHostVersionCode -is [byte] -or $MinHostVersionCode -is [sbyte] -or
+    $MinHostVersionCode -is [short] -or $MinHostVersionCode -is [ushort] -or
+    $MinHostVersionCode -is [int] -or $MinHostVersionCode -is [uint32] -or
+    $MinHostVersionCode -is [long] -or $MinHostVersionCode -is [ulong]
+) {
+    $minHostVersionCodeText = $MinHostVersionCode.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+} else {
+    throw 'MinHostVersionCode must be a positive decimal integer within the Int64 range.'
+}
+
+[long]$parsedMinHostVersionCode = 0
+if ($minHostVersionCodeText -cnotmatch '^[0-9]+$' -or
+    -not [long]::TryParse(
+        $minHostVersionCodeText,
+        [System.Globalization.NumberStyles]::None,
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [ref]$parsedMinHostVersionCode
+    ) -or
+    $parsedMinHostVersionCode -le 0
+) {
+    throw 'MinHostVersionCode must be a positive decimal integer within the Int64 range.'
+}
+$MinHostVersionCode = $parsedMinHostVersionCode
+
+if (-not [string]::IsNullOrWhiteSpace($MinHostVersionName)) {
+    $MinHostVersionName = $MinHostVersionName.Trim()
+    if ($MinHostVersionName.Length -gt 80 -or ($MinHostVersionName.ToCharArray() | Where-Object { [char]::IsControl($_) })) {
+        throw 'MinHostVersionName must be non-empty, at most 80 characters, and contain no control characters.'
     }
 }
 
@@ -515,13 +578,17 @@ try {
         version = $manifest.version
         hostApi = $manifest.hostApi
         abis = [string[]]$manifest.abis
-        publisherPublicKey = [Convert]::ToBase64String($publicKeyBytes)
-        package = [ordered]@{
-            size = [long]$packageSnapshot.Length
-            sha256 = $packageSnapshot.Sha256
-            githubUrl = $GitHubPackageUrl
-            giteeUrl = if ($GiteePackageUrl) { $GiteePackageUrl } else { $null }
-        }
+        minHostVersionCode = $MinHostVersionCode
+    }
+    if (-not [string]::IsNullOrWhiteSpace($MinHostVersionName)) {
+        $newRecord.minHostVersionName = $MinHostVersionName
+    }
+    $newRecord.publisherPublicKey = [Convert]::ToBase64String($publicKeyBytes)
+    $newRecord.package = [ordered]@{
+        size = [long]$packageSnapshot.Length
+        sha256 = $packageSnapshot.Sha256
+        githubUrl = $GitHubPackageUrl
+        giteeUrl = if ($GiteePackageUrl) { $GiteePackageUrl } else { $null }
     }
     $newKey = Get-IdentityKey $newRecord.publisherId $newRecord.pluginId $newRecord.version
     if ($records.ContainsKey($newKey)) { throw 'This plugin release identity already exists in the signed directory.' }
@@ -572,6 +639,8 @@ try {
         RootPublicKeyDerSha256 = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($rootPublicDer)).ToLowerInvariant()
         PluginPackageSha256 = $packageSnapshot.Sha256
         PackageSizeBytes = $packageSnapshot.Length
+        MinHostVersionCode = $MinHostVersionCode
+        MinHostVersionName = if ([string]::IsNullOrWhiteSpace($MinHostVersionName)) { $null } else { $MinHostVersionName }
     }
 } finally {
     $publisherRsa.Dispose()

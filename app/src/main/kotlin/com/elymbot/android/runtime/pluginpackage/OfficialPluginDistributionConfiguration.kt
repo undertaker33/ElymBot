@@ -2,6 +2,7 @@ package com.elymbot.android.runtime.pluginpackage
 
 import android.content.Context
 import android.os.Build
+import com.elymbot.android.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -80,8 +81,23 @@ internal object OfficialPluginDistributionConfiguration {
                 trustedDirectoryKey = publicKey,
                 hostApi = CURRENT_HOST_API,
                 supportedAbis = abis,
+                hostVersionCode = readInstalledVersionCode(context.applicationContext),
             ),
         )
+    }
+
+    private fun readInstalledVersionCode(context: Context): Long = try {
+        @Suppress("DEPRECATION")
+        val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            packageInfo.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            packageInfo.versionCode.toLong()
+        }
+        versionCode.takeIf { it > 0L } ?: BuildConfig.VERSION_CODE.toLong()
+    } catch (_: Exception) {
+        BuildConfig.VERSION_CODE.toLong()
     }
 
     private fun readBoundedKey(input: java.io.InputStream): ByteArray {

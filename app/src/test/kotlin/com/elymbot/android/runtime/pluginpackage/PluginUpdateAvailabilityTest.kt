@@ -69,6 +69,96 @@ class PluginUpdateAvailabilityTest {
         assertFalse(pluginState(afterInstall).hasAvailableUpdates)
     }
 
+    @Test
+    fun hostVersionCodeGateBlocksOlderAppAllowsMatchingAndNewerApks() {
+        val hostApi = "elymbot-plugin-api-v1"
+        val abis = setOf("arm64-v8a")
+
+        // Alpha.1 (vc=2) cannot install plugin first released with Alpha.2 (minHostVersionCode=3),
+        // but can install Alpha.1 plugin (minHostVersionCode=2).
+        assertTrue(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = 2L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 2L),
+        )
+        assertFalse(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = 3L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 2L),
+        )
+
+        // Alpha.2 (vc=3) can install Alpha.2 plugin (minHostVersionCode=3) and Alpha.1 plugin (minHostVersionCode=2).
+        assertTrue(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = 3L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 3L),
+        )
+        assertTrue(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = 2L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 3L),
+        )
+
+        // APK-only bump (vc=4) keeps compatibility with existing plugins without modifying their threshold.
+        assertTrue(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = 2L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 4L),
+        )
+        assertTrue(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = 3L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 4L),
+        )
+
+        // Stable channel thresholds evaluate independently by actual versionCode; host API and ABI gates remain enforced.
+        assertFalse(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = 2L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 1L),
+        )
+        assertTrue(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = 2L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 2L),
+        )
+        assertFalse(
+            isPluginReleaseCompatible("elymbot-plugin-api-v2", abis, minHostVersionCode = 2L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 5L),
+        )
+        assertFalse(
+            isPluginReleaseCompatible(hostApi, setOf("x86_64"), minHostVersionCode = 2L, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 5L),
+        )
+
+        // Legacy entries without minHostVersionCode stay compatible when API and ABI match.
+        assertTrue(
+            isPluginReleaseCompatible(hostApi, abis, minHostVersionCode = null, hostApi = hostApi, supportedAbis = abis, hostVersionCode = 1L),
+        )
+    }
+
+    @Test
+    fun updateBadgeExcludesIncompatibleHostVersionUntilHostUpgrades() {
+        val installedAlpha1 = InstalledPluginSummary(
+            pluginId = "qq",
+            publisherId = "elymbot",
+            version = "0.1.0-alpha.1",
+            enabled = true,
+            availability = PluginRuntimeAvailability.Active,
+            cleanupPending = false,
+        )
+        val alpha1Releases = listOf(
+            PluginReleaseOption(
+                reference = PluginReleaseReference("qq", "elymbot", "0.1.0-alpha.1"),
+                compatible = true,
+                minHostVersionCode = 2L,
+                minHostVersionName = "0.2.0-alpha.1",
+                requiresHostUpdate = false,
+            ),
+            PluginReleaseOption(
+                reference = PluginReleaseReference("qq", "elymbot", "0.1.0-alpha.2"),
+                compatible = false,
+                minHostVersionCode = 3L,
+                minHostVersionName = "0.2.0-alpha.2",
+                requiresHostUpdate = true,
+            ),
+        )
+        val onAlpha1 = findAvailablePluginUpdates(listOf(installedAlpha1), alpha1Releases, trustConfigurationReady = true)
+        assertEquals(null, onAlpha1.single().availableUpdate)
+        assertEquals(0, pluginState(onAlpha1).availableUpdateCount)
+        assertFalse(pluginState(onAlpha1).hasAvailableUpdates)
+
+        val alpha2Releases = alpha1Releases.map {
+            it.copy(compatible = true, requiresHostUpdate = false)
+        }
+        val onAlpha2 = findAvailablePluginUpdates(listOf(installedAlpha1), alpha2Releases, trustConfigurationReady = true)
+        assertEquals(PluginReleaseReference("qq", "elymbot", "0.1.0-alpha.2"), onAlpha2.single().availableUpdate)
+        assertEquals(1, pluginState(onAlpha2).availableUpdateCount)
+        assertTrue(pluginState(onAlpha2).hasAvailableUpdates)
+    }
+
     private fun plugin(version: String) = InstalledPluginSummary(
         pluginId = "sample-plugin",
         publisherId = "trusted-publisher",

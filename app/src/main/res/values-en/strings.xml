@@ -394,4 +394,12 @@
     <string name="elym_qq_startup_notice_foreground">First launch may take several minutes depending on device performance and storage speed. Keep the app in the foreground.</string>
     <string name="elym_qq_startup_notice_connecting">Connecting to QQ. Keep your network stable while sign-in status loads.</string>
     <string name="elym_about_version_number">Version number</string>
+    <string name="elym_plugin_version_selector">Version</string>
+    <string name="elym_plugin_version_chip">v%1$s</string>
+    <string name="elym_plugin_version_chip_installed">v%1$s · Installed</string>
+    <string name="elym_plugin_info_selected_version">Selected version</string>
+    <string name="elym_plugin_info_min_host_version">Required App version</string>
+    <string name="elym_plugin_min_host_version_code">Build %1$d</string>
+    <string name="elym_plugin_min_host_version_full">%1$s (%2$d)</string>
+    <string name="elym_plugin_requires_app_version">Requires App %1$s</string>
 </resources>

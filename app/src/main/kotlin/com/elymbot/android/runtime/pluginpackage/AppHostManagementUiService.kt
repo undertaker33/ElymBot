@@ -107,15 +107,14 @@ internal class AppHostManagementUiService(
         if (!runtimeManager.isRestorationComplete) {
             return PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
         }
-        val currentOption = mutablePluginManagement.value.releases.singleOrNull {
-            it.reference == reference
-        } ?: return PluginManagementActionResult.Rejected(PluginManagementFailure.ReleaseNotVerified)
-        if (!currentOption.compatible) {
-            return PluginManagementActionResult.Rejected(PluginManagementFailure.IncompatibleRelease)
-        }
         val packageReference = reference.toPackageReference()
-        val expectation = distributionRepository.resolveExpectation(packageReference)
-            ?: return PluginManagementActionResult.Rejected(PluginManagementFailure.ReleaseNotVerified)
+        val expectation = when (val resolved = distributionRepository.resolveInstallExpectation(packageReference)) {
+            is PluginInstallExpectationResolution.Ready -> resolved.expectation
+            PluginInstallExpectationResolution.Incompatible ->
+                return PluginManagementActionResult.Rejected(PluginManagementFailure.IncompatibleRelease)
+            PluginInstallExpectationResolution.NotFound ->
+                return PluginManagementActionResult.Rejected(PluginManagementFailure.ReleaseNotVerified)
+        }
         if (!startPluginTransfer(reference)) {
             return PluginManagementActionResult.Rejected(PluginManagementFailure.InstallFailed)
         }
@@ -301,6 +300,9 @@ internal class AppHostManagementUiService(
             PluginReleaseOption(
                 reference = PluginReleaseReference(release.pluginId, release.publisherId, release.version),
                 compatible = release.compatible,
+                minHostVersionCode = release.minHostVersionCode,
+                minHostVersionName = release.minHostVersionName,
+                requiresHostUpdate = release.requiresHostUpdate,
             )
         }
         val installedWithUpdates = findAvailablePluginUpdates(

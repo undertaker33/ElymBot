@@ -36,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,6 +57,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
+import com.elymbot.android.runtime.pluginpackage.comparePluginVersionPrecedence
+import com.elymbot.android.runtime.pluginpackage.isPluginVersionNewer
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
@@ -71,6 +74,193 @@ internal sealed interface PluginRefreshFeedback {
     data class Failed(val reasonRes: Int) : PluginRefreshFeedback
 }
 
+internal data class PluginCatalogIdentity(
+    val publisherId: String,
+    val pluginId: String,
+)
+
+internal data class PluginDiscoverGroup(
+    val identity: PluginCatalogIdentity,
+    val releases: List<PluginReleaseOption>,
+    val installed: InstalledPluginSummary?,
+    val compatibleUpdate: PluginReleaseOption?,
+    val latestCompatible: PluginReleaseOption?,
+    val latestRelease: PluginReleaseOption,
+    val defaultSelection: PluginReleaseOption,
+)
+
+internal data class PluginDetailVersionItem(
+    val version: String,
+    val release: PluginReleaseOption?,
+    val isInstalled: Boolean,
+    val isCompatibleUpdate: Boolean,
+)
+
+internal enum class PluginDetailPrimaryActionKind {
+    Install,
+    Update,
+    Incompatible,
+    None,
+}
+
+internal data class PluginDetailVersionPresentation(
+    val selected: PluginDetailVersionItem,
+    val compatible: Boolean?,
+    val requiresHostUpdate: Boolean,
+    val minHostVersionCode: Long?,
+    val minHostVersionName: String?,
+    val primaryActionKind: PluginDetailPrimaryActionKind,
+    val primaryActionEnabled: Boolean,
+    val transferProgress: ArtifactTransferProgress?,
+)
+
+private fun comparePluginVersionsDescending(leftVersion: String, rightVersion: String): Int {
+    val precedence = comparePluginVersionPrecedence(rightVersion, leftVersion)
+    if (precedence != null) return precedence.takeIf { it != 0 } ?: rightVersion.compareTo(leftVersion)
+    val leftHasPrecedence = comparePluginVersionPrecedence(leftVersion, leftVersion) != null
+    val rightHasPrecedence = comparePluginVersionPrecedence(rightVersion, rightVersion) != null
+    return rightHasPrecedence.compareTo(leftHasPrecedence).takeIf { it != 0 }
+        ?: rightVersion.compareTo(leftVersion)
+}
+
+internal fun groupPluginDiscoverReleases(state: PluginManagementState?): List<PluginDiscoverGroup> {
+    val allReleases = state?.releases.orEmpty()
+    if (allReleases.isEmpty()) return emptyList()
+    val installedList = state?.installed.orEmpty()
+    val trustReady = state?.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready
+    val grouped = LinkedHashMap<PluginCatalogIdentity, MutableList<PluginReleaseOption>>()
+    for (release in allReleases) {
+        val key = PluginCatalogIdentity(release.reference.publisherId, release.reference.pluginId)
+        grouped.getOrPut(key) { mutableListOf() }.add(release)
+    }
+    return grouped.map { (identity, rawReleases) ->
+        val sorted = rawReleases.sortedWith { left, right ->
+            comparePluginVersionsDescending(left.reference.version, right.reference.version)
+        }
+        val installed = installedList.firstOrNull {
+            it.publisherId == identity.publisherId && it.pluginId == identity.pluginId
+        }
+        val compatibleUpdate = installed?.availableUpdate?.let { updateRef ->
+            sorted.firstOrNull { it.reference == updateRef && it.compatible }
+        } ?: if (installed != null && trustReady) {
+            sorted.firstOrNull { it.compatible && isPluginVersionNewer(installed.version, it.reference.version) }
+        } else {
+            null
+        }
+        val latestCompatible = sorted.firstOrNull { it.compatible }
+        val latestRelease = sorted.first()
+        val installedRelease = installed?.let { current ->
+            sorted.firstOrNull { it.reference.version == current.version }
+        }
+        val defaultSelection = compatibleUpdate ?: installedRelease ?: latestCompatible ?: latestRelease
+        PluginDiscoverGroup(
+            identity = identity,
+            releases = sorted,
+            installed = installed,
+            compatibleUpdate = compatibleUpdate,
+            latestCompatible = latestCompatible,
+            latestRelease = latestRelease,
+            defaultSelection = defaultSelection,
+        )
+    }
+}
+
+internal fun resolvePluginDetailVersions(
+    pluginId: String,
+    publisherId: String?,
+    state: PluginManagementState?,
+): Pair<List<PluginDetailVersionItem>, InstalledPluginSummary?> {
+    val installedList = state?.installed.orEmpty()
+    val allReleases = state?.releases.orEmpty()
+    val installed = if (publisherId != null) {
+        installedList.firstOrNull { it.pluginId == pluginId && it.publisherId == publisherId }
+    } else {
+        installedList.firstOrNull { it.pluginId == pluginId }
+    }
+    val effectivePublisherId = publisherId
+        ?: installed?.publisherId
+        ?: allReleases.firstOrNull { it.reference.pluginId == pluginId }?.reference?.publisherId
+    val matchingReleases = allReleases
+        .filter { release ->
+            release.reference.pluginId == pluginId &&
+                (effectivePublisherId == null || release.reference.publisherId == effectivePublisherId)
+        }
+        .sortedWith { left, right ->
+            comparePluginVersionsDescending(left.reference.version, right.reference.version)
+        }
+    val trustReady = state?.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready
+    val items = matchingReleases.map { release ->
+        val isInstalled = installed != null &&
+            installed.publisherId == release.reference.publisherId &&
+            installed.version == release.reference.version
+        val isCompatibleUpdate = installed != null &&
+            installed.publisherId == release.reference.publisherId &&
+            trustReady &&
+            release.compatible &&
+            isPluginVersionNewer(installed.version, release.reference.version)
+        PluginDetailVersionItem(
+            version = release.reference.version,
+            release = release,
+            isInstalled = isInstalled,
+            isCompatibleUpdate = isCompatibleUpdate,
+        )
+    }.toMutableList()
+    if (installed != null && items.none { it.isInstalled }) {
+        items.add(
+            PluginDetailVersionItem(
+                version = installed.version,
+                release = null,
+                isInstalled = true,
+                isCompatibleUpdate = false,
+            ),
+        )
+        items.sortWith { left, right -> comparePluginVersionsDescending(left.version, right.version) }
+    }
+    return items.toList() to installed
+}
+
+internal fun resolveDefaultPluginDetailVersion(
+    versions: List<PluginDetailVersionItem>,
+): PluginDetailVersionItem? =
+    versions.firstOrNull { it.isCompatibleUpdate }
+        ?: versions.firstOrNull { it.isInstalled }
+        ?: versions.firstOrNull { it.release?.compatible == true }
+        ?: versions.firstOrNull()
+
+internal fun resolvePluginDetailVersionPresentation(
+    selected: PluginDetailVersionItem,
+    installed: InstalledPluginSummary?,
+    installedById: InstalledPluginSummary?,
+    state: PluginManagementState?,
+    busy: Boolean,
+): PluginDetailVersionPresentation {
+    val release = selected.release
+    val trustReady = state?.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready
+    val transferProgress = release?.reference?.let { state?.transferProgress?.get(it) }
+    val activeInstalled = installed ?: installedById
+    val runtimeReadyForMutation = activeInstalled == null ||
+        (activeInstalled.availability != PluginRuntimeAvailability.Restoring && !activeInstalled.cleanupPending)
+    val (actionKind, actionEnabled) = when {
+        release == null -> PluginDetailPrimaryActionKind.None to false
+        !release.compatible -> PluginDetailPrimaryActionKind.Incompatible to false
+        selected.isInstalled -> PluginDetailPrimaryActionKind.None to false
+        activeInstalled == null -> PluginDetailPrimaryActionKind.Install to (!busy && trustReady)
+        installed != null && isPluginVersionNewer(installed.version, release.reference.version) ->
+            PluginDetailPrimaryActionKind.Update to (!busy && runtimeReadyForMutation && trustReady)
+        else -> PluginDetailPrimaryActionKind.None to false
+    }
+    return PluginDetailVersionPresentation(
+        selected = selected,
+        compatible = release?.compatible,
+        requiresHostUpdate = release?.requiresHostUpdate == true,
+        minHostVersionCode = release?.minHostVersionCode,
+        minHostVersionName = release?.minHostVersionName,
+        primaryActionKind = actionKind,
+        primaryActionEnabled = actionEnabled,
+        transferProgress = transferProgress,
+    )
+}
+
 internal fun resolvePluginRefreshFeedback(state: PluginManagementState?): PluginRefreshFeedback = when {
     state == null || state.directoryStatus == PluginDistributionStatus.Loading -> PluginRefreshFeedback.Loading
     state.trustConfigurationStatus == PluginTrustConfigurationStatus.NotConfigured ->
@@ -78,9 +268,9 @@ internal fun resolvePluginRefreshFeedback(state: PluginManagementState?): Plugin
     state.trustConfigurationStatus == PluginTrustConfigurationStatus.Invalid ->
         PluginRefreshFeedback.Failed(R.string.elym_plugins_trust_invalid)
     state.usingLastGoodDirectory ->
-        PluginRefreshFeedback.Cached(state.releases.size)
+        PluginRefreshFeedback.Cached(groupPluginDiscoverReleases(state).size)
     state.directoryStatus == PluginDistributionStatus.Ready ->
-        PluginRefreshFeedback.Success(state.releases.size, state.availableUpdateCount)
+        PluginRefreshFeedback.Success(groupPluginDiscoverReleases(state).size, state.availableUpdateCount)
     state.directoryStatus == PluginDistributionStatus.NetworkError ->
         PluginRefreshFeedback.Failed(R.string.elym_plugins_network_error)
     state.directoryStatus == PluginDistributionStatus.InvalidDirectory ->
@@ -97,7 +287,7 @@ internal fun PluginsPage(
     tab: PluginTab,
     onTabChange: (PluginTab) -> Unit,
     onBack: (() -> Unit)?,
-    onOpenPlugin: (String, PluginReleaseReference?) -> Unit,
+    onOpenPlugin: (String, String?) -> Unit,
 ) {
     var refreshing by remember { mutableStateOf(false) }
     var refreshFeedback by remember { mutableStateOf<PluginRefreshFeedback?>(null) }
@@ -177,12 +367,17 @@ internal fun PluginsPage(
             ) {
                 when (tab) {
                     PluginTab.Discover -> {
-                        val releases = state?.releases.orEmpty().filter {
-                            query.matchesPageSearch(pluginName(it.reference.pluginId), it.reference.publisherId, it.reference.version)
+                        val groups = groupPluginDiscoverReleases(state).filter { group ->
+                            val fields = buildList {
+                                add(pluginName(group.identity.pluginId))
+                                add(group.identity.publisherId)
+                                group.releases.forEach { add(it.reference.version) }
+                            }
+                            query.matchesPageSearch(*fields.toTypedArray())
                         }
-                        if (releases.isEmpty() && query != null) {
+                        if (groups.isEmpty() && query != null) {
                             EmptyMessage(stringResource(R.string.elym_no_search_results), R.drawable.elym_search)
-                        } else if (releases.isEmpty()) {
+                        } else if (groups.isEmpty()) {
                             val emptyLabel = state.directoryFailureLabel()
                                 ?: if (directoryLoading) R.string.elym_plugins_loading else R.string.elym_plugins_empty_directory
                             EmptyMessage(stringResource(emptyLabel), R.drawable.elym_plugin) {
@@ -191,35 +386,40 @@ internal fun PluginsPage(
                                 }
                             }
                         } else Group {
-                            releases.forEachIndexed { index, release ->
+                            groups.forEachIndexed { index, group ->
                                 if (index > 0) HorizontalDivider(color = Line)
-                                val ref = release.reference
-                                val installed = state?.installed.orEmpty().firstOrNull { it.pluginId == ref.pluginId }
-                                val sameVersion = installed != null && installed.publisherId == ref.publisherId && installed.version == ref.version
-                                val isUpdateOffer = installed?.availableUpdate == ref
-                                val liveTransfer = state?.transferProgress?.get(ref)
+                                val identity = group.identity
+                                val liveTransferEntry = state?.transferProgress?.entries?.firstOrNull { (ref, _) ->
+                                    ref.publisherId == identity.publisherId && ref.pluginId == identity.pluginId
+                                }
+                                val liveTransfer = liveTransferEntry?.value
+                                val hasCompatibleUpdate = group.compatibleUpdate != null
+                                val displayVersion = liveTransferEntry?.key?.version
+                                    ?: group.compatibleUpdate?.reference?.version
+                                    ?: group.installed?.version
+                                    ?: group.latestCompatible?.reference?.version
+                                    ?: group.latestRelease.reference.version
                                 val rowBadge = if (liveTransfer != null) {
                                     transferCompactBadge(liveTransfer)
                                 } else {
                                     stringResource(
                                         when {
-                                            sameVersion -> R.string.elym_plugins_installed
-                                            isUpdateOffer -> R.string.elym_plugin_update_available
-                                            !release.compatible -> R.string.elym_plugin_incompatible
-                                            installed != null -> R.string.elym_plugin_compatible
-                                            else -> R.string.elym_plugin_install
+                                            hasCompatibleUpdate -> R.string.elym_plugin_update_available
+                                            group.installed != null -> R.string.elym_plugins_installed
+                                            group.latestCompatible != null -> R.string.elym_plugin_install
+                                            else -> R.string.elym_plugin_incompatible
                                         },
                                     )
                                 }
                                 ListRow(
-                                    pluginName(ref.pluginId),
-                                    pluginIcon(ref.pluginId),
-                                    { if (current) onOpenPlugin(ref.pluginId, ref) },
-                                    subtitle = stringResource(R.string.elym_plugin_version, ref.version),
+                                    pluginName(identity.pluginId),
+                                    pluginIcon(identity.pluginId),
+                                    { if (current) onOpenPlugin(identity.pluginId, identity.publisherId) },
+                                    subtitle = stringResource(R.string.elym_plugin_version, displayVersion),
                                     badge = rowBadge,
-                                    selected = liveTransfer == null && sameVersion,
-                                    badgeDot = liveTransfer == null && isUpdateOffer,
-                                    badgeDotDescription = if (liveTransfer == null && isUpdateOffer) updateBadgeDesc else null,
+                                    selected = liveTransfer == null && !hasCompatibleUpdate && group.installed != null,
+                                    badgeDot = liveTransfer == null && hasCompatibleUpdate,
+                                    badgeDotDescription = if (liveTransfer == null && hasCompatibleUpdate) updateBadgeDesc else null,
                                 )
                             }
                         }
@@ -242,11 +442,13 @@ internal fun PluginsPage(
                                 if (index > 0) HorizontalDivider(color = Line)
                                 val hasUpdate = installed.availableUpdate != null
                                 val liveTransfer = installed.availableUpdate?.let { state?.transferProgress?.get(it) }
-                                    ?: state?.transferProgress?.entries?.firstOrNull { it.key.pluginId == installed.pluginId }?.value
+                                    ?: state?.transferProgress?.entries?.firstOrNull {
+                                        it.key.publisherId == installed.publisherId && it.key.pluginId == installed.pluginId
+                                    }?.value
                                 ListRow(
                                     pluginName(installed.pluginId),
                                     pluginIcon(installed.pluginId),
-                                    { if (current) onOpenPlugin(installed.pluginId, null) },
+                                    { if (current) onOpenPlugin(installed.pluginId, installed.publisherId) },
                                     subtitle = stringResource(R.string.elym_plugin_version, installed.version),
                                     badge = if (liveTransfer != null) {
                                         transferCompactBadge(liveTransfer)
@@ -300,6 +502,12 @@ private enum class PluginDetailActionKind {
     Disabling,
     Uninstalling,
 }
+
+private data class PluginDetailActionFailure(
+    val reason: PluginManagementFailure,
+    val kind: PluginDetailActionKind,
+    val request: suspend ElymBotUiService.() -> PluginManagementActionResult,
+)
 
 private data class PluginShowcaseSpec(
     val icon: Int,
@@ -355,70 +563,77 @@ private fun pluginStoreProfile(pluginId: String): PluginStoreProfile? = when (pl
 internal fun PluginDetailPage(
     model: ElymBotViewModel,
     pluginId: String,
-    releaseReference: PluginReleaseReference?,
+    publisherId: String?,
     state: PluginManagementState?,
     current: Boolean,
     onBack: () -> Unit,
     onOpenQq: (() -> Unit)? = null,
     onOpenTasks: (() -> Unit)? = null,
 ) {
-    var activeAction by remember(pluginId) { mutableStateOf<PluginDetailActionKind?>(null) }
-    var activeTargetVersion by remember(pluginId) { mutableStateOf<String?>(null) }
-    var failure by remember(pluginId) { mutableStateOf<PluginManagementFailure?>(null) }
-    var lastRetry by remember(pluginId) { mutableStateOf<(() -> Unit)?>(null) }
-    var confirmUninstall by remember(pluginId) { mutableStateOf(false) }
-    var deleteData by remember(pluginId) { mutableStateOf(false) }
+    val detailKey = "$pluginId:${publisherId.orEmpty()}"
+    var activeAction by remember(detailKey) { mutableStateOf<PluginDetailActionKind?>(null) }
+    var activeTarget by remember(detailKey) { mutableStateOf<PluginReleaseReference?>(null) }
+    var failures by remember(detailKey) {
+        mutableStateOf<Map<PluginReleaseReference?, PluginDetailActionFailure>>(emptyMap())
+    }
+    var confirmUninstall by remember(detailKey) { mutableStateOf(false) }
+    var deleteData by remember(detailKey) { mutableStateOf(false) }
+    var userSelectedVersion by rememberSaveable(detailKey) { mutableStateOf<String?>(null) }
 
+    val (versions, installed) = remember(pluginId, publisherId, state) {
+        resolvePluginDetailVersions(pluginId, publisherId, state)
+    }
     val installedById = state?.installed.orEmpty().firstOrNull { it.pluginId == pluginId }
-    val installedReference = installedById?.let { PluginReleaseReference(it.pluginId, it.publisherId, it.version) }
-    val installed = installedById?.takeIf {
-        releaseReference == null || releaseReference == installedReference || releaseReference == it.availableUpdate
-    }
-    val catalogReference = releaseReference ?: installed?.availableUpdate ?: installedReference
-    val releases = state?.releases.orEmpty()
-    val release = if (catalogReference != null) {
-        releases.singleOrNull { it.reference == catalogReference }
-    } else {
-        releases.singleOrNull { it.reference.pluginId == pluginId }
-    }
+    val defaultVersionItem = remember(versions) { resolveDefaultPluginDetailVersion(versions) }
+    val selectedItem = versions.firstOrNull { it.version == userSelectedVersion } ?: defaultVersionItem
+    val selectedRelease = selectedItem?.release
+    val selectedReference = selectedRelease?.reference
+    val failureTarget = selectedReference?.takeIf(failures::containsKey)
+    val selectedFailure = failures[failureTarget]
     val profile = remember(pluginId) { pluginStoreProfile(pluginId) }
     val name = pluginName(pluginId)
-    val activeTransferEntry = state?.transferProgress?.entries?.firstOrNull { (ref, _) ->
-        ref.pluginId == pluginId
+    val anyPluginTransferActive = state?.transferProgress?.keys?.any { it.pluginId == pluginId } == true
+    val busy = activeAction != null || anyPluginTransferActive
+    val presentation = selectedItem?.let { item ->
+        resolvePluginDetailVersionPresentation(
+            selected = item,
+            installed = installed,
+            installedById = installedById,
+            state = state,
+            busy = busy,
+        )
     }
-    val transferProgress = activeTransferEntry?.value
-    val busy = activeAction != null || transferProgress != null
     val trustReady = state?.trustConfigurationStatus == PluginTrustConfigurationStatus.Ready
     val reduced = LocalReducedMotion.current
+    val updateBadgeDesc = stringResource(R.string.elym_plugin_update_badge)
 
     fun runAction(
         kind: PluginDetailActionKind,
-        version: String? = null,
+        target: PluginReleaseReference? = null,
         request: suspend ElymBotUiService.() -> PluginManagementActionResult,
     ) {
-        if (!current || activeAction != null || transferProgress != null) return
+        if (!current || activeAction != null || anyPluginTransferActive) return
         activeAction = kind
-        activeTargetVersion = version
-        failure = null
-        lastRetry = { runAction(kind, version, request) }
+        activeTarget = target
+        failures = failures - target
         model.perform {
             try {
                 val result = model.service.request()
                 if (result is PluginManagementActionResult.Rejected) {
-                    failure = result.reason
-                } else {
-                    lastRetry = null
+                    failures = failures + (target to PluginDetailActionFailure(result.reason, kind, request))
                 }
             } finally {
                 activeAction = null
-                activeTargetVersion = null
+                activeTarget = null
             }
         }
     }
 
-    val publisher = releaseReference?.publisherId ?: installed?.publisherId ?: release?.reference?.publisherId
+    val publisher = publisherId ?: installed?.publisherId ?: selectedRelease?.reference?.publisherId
     val categoryLabel = stringResource(profile?.categoryRes ?: R.string.elym_plugin_cat_general)
-    val updateRef = installed?.availableUpdate?.takeIf { releaseReference == null || it == releaseReference }
+    val requiredHostVersionText = presentation?.minHostVersionCode?.let { code ->
+        formatRequiredHostVersion(code, presentation.minHostVersionName)
+    }
     val quickEntry = if (installed?.availability == PluginRuntimeAvailability.Active) {
         when {
             pluginId == QqPluginId && onOpenQq != null ->
@@ -449,7 +664,7 @@ internal fun PluginDetailPage(
             )
         }
 
-        if (installed == null && release == null) {
+        if (selectedItem == null || presentation == null) {
             Box(Modifier.fillMaxSize().padding(horizontal = 18.dp), contentAlignment = Alignment.Center) {
                 EmptyMessage(stringResource(R.string.elym_plugin_not_found), R.drawable.elym_plugin) {
                     Action(stringResource(R.string.elym_back), onBack)
@@ -510,93 +725,144 @@ internal fun PluginDetailPage(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                val displayVersion = releaseReference?.version ?: installed?.version ?: release?.reference?.version
-                                if (displayVersion != null) {
-                                    Badge(stringResource(R.string.elym_plugin_version, displayVersion))
-                                }
-                                when {
-                                    updateRef != null -> Badge(stringResource(R.string.elym_plugin_update_available))
-                                    installed != null -> Badge(
+                                Badge(stringResource(R.string.elym_plugin_version, selectedItem.version))
+                                if (selectedItem.isInstalled && installed != null) {
+                                    Badge(
                                         label = stringResource(installed.statusLabel),
                                         success = installed.availability == PluginRuntimeAvailability.Active,
                                     )
-                                    release != null -> Badge(
+                                } else if (selectedItem.isCompatibleUpdate) {
+                                    Badge(stringResource(R.string.elym_plugin_update_available))
+                                }
+                                presentation.compatible?.let { isCompatible ->
+                                    Badge(
                                         label = stringResource(
-                                            if (release.compatible) R.string.elym_plugin_compatible else R.string.elym_plugin_incompatible,
+                                            if (isCompatible) R.string.elym_plugin_compatible else R.string.elym_plugin_incompatible,
                                         ),
-                                        success = release.compatible,
+                                        success = isCompatible,
                                     )
                                 }
                             }
                         }
                     }
 
-                    val progressVisible = activeAction != null || transferProgress != null
-                    AnimatedVisibility(
-                        visible = progressVisible,
-                        enter = if (reduced) EnterTransition.None else fadeIn(tween(160)) + expandVertically(tween(220, easing = ElymBotMotion.SpringSnappyEasing)),
-                        exit = if (reduced) ExitTransition.None else fadeOut(tween(140)) + shrinkVertically(tween(180)),
-                    ) {
-                        val effectiveKind = activeAction ?: if (installed != null) {
-                            PluginDetailActionKind.Updating
-                        } else {
-                            PluginDetailActionKind.Installing
+                    if (versions.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = stringResource(R.string.elym_plugin_version_selector),
+                                color = Muted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                versions.forEach { item ->
+                                    val chipLabel = if (item.isInstalled) {
+                                        stringResource(R.string.elym_plugin_version_chip_installed, item.version)
+                                    } else {
+                                        stringResource(R.string.elym_plugin_version_chip, item.version)
+                                    }
+                                    TagChip(
+                                        label = chipLabel,
+                                        selected = item.version == selectedItem.version,
+                                        badgeDot = item.isCompatibleUpdate,
+                                        badgeDotDescription = if (item.isCompatibleUpdate) updateBadgeDesc else null,
+                                        onClick = { userSelectedVersion = item.version },
+                                    )
+                                }
+                            }
                         }
-                        PluginActionProgressPanel(
-                            kind = effectiveKind,
-                            targetVersion = activeTargetVersion ?: activeTransferEntry?.key?.version,
-                            transferProgress = transferProgress,
-                        )
                     }
 
-                    AnimatedVisibility(
-                        visible = failure != null,
-                        enter = if (reduced) EnterTransition.None else fadeIn(tween(160)) + expandVertically(tween(220, easing = ElymBotMotion.SpringSnappyEasing)),
-                        exit = if (reduced) ExitTransition.None else fadeOut(tween(140)) + shrinkVertically(tween(180)),
-                    ) {
-                        failure?.let { reason ->
-                            PluginInlineFailureBanner(
-                                reason = reason,
-                                onRetry = lastRetry?.takeIf { !busy },
-                                onDismiss = { failure = null },
+                    key(selectedItem.version, selectedReference) {
+                        val actionMatchesSelected = activeAction != null &&
+                            (activeTarget == null || activeTarget == selectedReference)
+                        val selectedTransfer = presentation.transferProgress
+                        AnimatedVisibility(
+                            visible = actionMatchesSelected || selectedTransfer != null,
+                            enter = if (reduced) EnterTransition.None else fadeIn(tween(160)) + expandVertically(tween(220, easing = ElymBotMotion.SpringSnappyEasing)),
+                            exit = if (reduced) ExitTransition.None else fadeOut(tween(140)) + shrinkVertically(tween(180)),
+                        ) {
+                            val effectiveKind = activeAction?.takeIf { actionMatchesSelected } ?: if (
+                                installed != null && isPluginVersionNewer(installed.version, selectedItem.version)
+                            ) {
+                                PluginDetailActionKind.Updating
+                            } else {
+                                PluginDetailActionKind.Installing
+                            }
+                            PluginActionProgressPanel(
+                                kind = effectiveKind,
+                                targetVersion = if (selectedTransfer != null) selectedItem.version else activeTarget?.version,
+                                transferProgress = selectedTransfer,
                             )
                         }
                     }
 
-                    if (installedById == null && release != null) {
-                        val canInstall = !busy && release.compatible && trustReady
-                        val buttonLabel = when {
-                            !release.compatible -> stringResource(R.string.elym_plugin_incompatible)
-                            !trustReady -> stringResource(R.string.elym_plugins_unconfigured)
-                            else -> stringResource(R.string.elym_plugin_install_version, release.reference.version)
+                    selectedFailure?.let { feedback ->
+                        val canRetry = !busy && when (feedback.kind) {
+                            PluginDetailActionKind.Installing ->
+                                presentation.primaryActionEnabled && presentation.primaryActionKind == PluginDetailPrimaryActionKind.Install
+                            PluginDetailActionKind.Updating ->
+                                presentation.primaryActionEnabled && presentation.primaryActionKind == PluginDetailPrimaryActionKind.Update
+                            PluginDetailActionKind.Enabling, PluginDetailActionKind.Disabling, PluginDetailActionKind.Uninstalling ->
+                                installed != null && installed.availability != PluginRuntimeAvailability.Restoring && !installed.cleanupPending
                         }
-                        PluginStorePrimaryButton(
-                            label = buttonLabel,
-                            primary = true,
-                            enabled = canInstall,
-                            onClick = {
-                                runAction(PluginDetailActionKind.Installing, release.reference.version) {
-                                    installPlugin(release.reference)
-                                }
-                            },
+                        PluginInlineFailureBanner(
+                            reason = feedback.reason,
+                            onRetry = { runAction(feedback.kind, failureTarget, feedback.request) }.takeIf { canRetry },
+                            onDismiss = { failures = failures - failureTarget },
                         )
-                    } else if (installed != null) {
-                        if (updateRef != null) {
-                            val canUpdate = !busy &&
-                                installed.availability != PluginRuntimeAvailability.Restoring &&
-                                !installed.cleanupPending &&
-                                trustReady
+                    }
+
+                    when (presentation.primaryActionKind) {
+                        PluginDetailPrimaryActionKind.Install -> if (selectedRelease != null) {
+                            val label = if (!trustReady) {
+                                stringResource(R.string.elym_plugins_unconfigured)
+                            } else {
+                                stringResource(R.string.elym_plugin_install_version, selectedRelease.reference.version)
+                            }
                             PluginStorePrimaryButton(
-                                label = stringResource(R.string.elym_plugin_update_version, updateRef.version),
+                                label = label,
                                 primary = true,
-                                enabled = canUpdate,
+                                enabled = presentation.primaryActionEnabled,
                                 onClick = {
-                                    runAction(PluginDetailActionKind.Updating, updateRef.version) {
-                                        installPlugin(updateRef)
+                                    runAction(PluginDetailActionKind.Installing, selectedRelease.reference) {
+                                        installPlugin(selectedRelease.reference)
                                     }
                                 },
                             )
                         }
+                        PluginDetailPrimaryActionKind.Update -> if (selectedRelease != null) {
+                            PluginStorePrimaryButton(
+                                label = stringResource(R.string.elym_plugin_update_version, selectedRelease.reference.version),
+                                primary = true,
+                                enabled = presentation.primaryActionEnabled,
+                                onClick = {
+                                    runAction(PluginDetailActionKind.Updating, selectedRelease.reference) {
+                                        installPlugin(selectedRelease.reference)
+                                    }
+                                },
+                            )
+                        }
+                        PluginDetailPrimaryActionKind.Incompatible -> {
+                            val label = if (presentation.requiresHostUpdate && requiredHostVersionText != null) {
+                                stringResource(R.string.elym_plugin_requires_app_version, requiredHostVersionText)
+                            } else {
+                                stringResource(R.string.elym_plugin_incompatible)
+                            }
+                            PluginStorePrimaryButton(
+                                label = label,
+                                primary = true,
+                                enabled = false,
+                                onClick = {},
+                            )
+                        }
+                        PluginDetailPrimaryActionKind.None -> Unit
+                    }
+
+                    if (installed != null) {
                         if (quickEntry != null) {
                             PluginStorePrimaryButton(
                                 label = stringResource(quickEntry.first),
@@ -676,6 +942,21 @@ internal fun PluginDetailPage(
                         if (publisher != null) {
                             add(stringResource(R.string.elym_plugin_info_publisher) to publisher)
                         }
+                        add(
+                            stringResource(R.string.elym_plugin_info_selected_version) to
+                                stringResource(R.string.elym_plugin_version, selectedItem.version),
+                        )
+                        presentation.compatible?.let { isCompatible ->
+                            add(
+                                stringResource(R.string.elym_plugin_info_compatibility) to
+                                    stringResource(
+                                        if (isCompatible) R.string.elym_plugin_compatible else R.string.elym_plugin_incompatible,
+                                    ),
+                            )
+                        }
+                        if (requiredHostVersionText != null) {
+                            add(stringResource(R.string.elym_plugin_info_min_host_version) to requiredHostVersionText)
+                        }
                         if (installed != null) {
                             add(
                                 stringResource(R.string.elym_plugin_info_installed_version) to
@@ -684,18 +965,6 @@ internal fun PluginDetailPage(
                             add(
                                 stringResource(R.string.elym_plugin_info_runtime_status) to
                                     stringResource(installed.statusLabel),
-                            )
-                        }
-                        if (release != null) {
-                            add(
-                                stringResource(R.string.elym_plugin_info_catalog_version) to
-                                    stringResource(R.string.elym_plugin_version, release.reference.version),
-                            )
-                            add(
-                                stringResource(R.string.elym_plugin_info_compatibility) to
-                                    stringResource(
-                                        if (release.compatible) R.string.elym_plugin_compatible else R.string.elym_plugin_incompatible,
-                                    ),
                             )
                         }
                         add(stringResource(R.string.elym_plugin_info_id) to pluginId)
@@ -1329,6 +1598,14 @@ private fun PluginPermissionRow(spec: PluginPermissionSpec) {
         }
     }
 }
+
+@Composable
+private fun formatRequiredHostVersion(versionCode: Long, versionName: String?): String =
+    if (!versionName.isNullOrBlank()) {
+        stringResource(R.string.elym_plugin_min_host_version_full, versionName, versionCode)
+    } else {
+        stringResource(R.string.elym_plugin_min_host_version_code, versionCode)
+    }
 
 @Composable
 private fun pluginName(id: String): String = when (id) {

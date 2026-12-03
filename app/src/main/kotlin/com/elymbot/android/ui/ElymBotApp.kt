@@ -102,7 +102,7 @@ private data class Destination(
     val sessionId: String? = null,
     val title: String = "",
     val pluginId: String? = null,
-    val pluginRelease: PluginReleaseReference? = null,
+    val pluginPublisherId: String? = null,
     val transition: NavTransitionKind = NavTransitionKind.Tab,
     val backPages: List<Page> = emptyList(),
     val rulesEntry: Int = 0,
@@ -125,7 +125,7 @@ private data class Destination(
     val displayedChatId: String? get() = if (page == Page.Chat) sessionId ?: mainId else null
     val key: String get() = "${page.name}:$mainId:$ownerId:$sessionId" +
         (if (pluginId != null) ":$pluginId" else "") +
-        (pluginRelease?.let { ":${it.publisherId}:${it.version}" } ?: "") +
+        (if (pluginPublisherId != null) ":$pluginPublisherId" else "") +
         (if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")) +
         (if (page == Page.QqRules) ":$rulesEntry" else "")
 
@@ -146,15 +146,15 @@ private data class Destination(
         val Saver = listSaver<Destination, String>(
             save = { destination ->
                 val pluginId = if (destination.page == Page.PluginDetail) listOf(destination.pluginId.orEmpty()) else emptyList()
-                // An empty entry separates release metadata from the saved back stack.
-                val release = destination.pluginRelease?.let { listOf("", it.publisherId, it.version) }.orEmpty()
+                // An empty entry separates publisher metadata from the saved back stack.
+                val publisher = destination.pluginPublisherId?.let { listOf("", it) }.orEmpty()
                 listOf(
                     destination.page.name,
                     destination.mainId.orEmpty(),
                     destination.ownerId.orEmpty(),
                     destination.sessionId.orEmpty(),
                     destination.title,
-                ) + pluginId + destination.backPages.map(Page::name) + release
+                ) + pluginId + destination.backPages.map(Page::name) + publisher
             },
             restore = { saved ->
                 val page = saved[0]
@@ -167,11 +167,7 @@ private data class Destination(
                 val pluginId = saved.getOrNull(5)?.takeIf { isPluginDetail && it.isNotEmpty() }
                 val savedTail = saved.drop(if (isPluginDetail) 6 else 5)
                 val backPages = savedTail.takeWhile { it.isNotEmpty() }
-                val publisherId = savedTail.getOrNull(backPages.size + 1)
-                val version = savedTail.getOrNull(backPages.size + 2)
-                val pluginRelease = if (pluginId != null && publisherId != null && version != null) {
-                    PluginReleaseReference(pluginId, publisherId, version)
-                } else null
+                val pluginPublisherId = savedTail.getOrNull(backPages.size + 1)?.takeIf { isPluginDetail && it.isNotEmpty() }
                 // Earlier versions opened configuration over the current chat.
                 val target = if (restoredPage == Page.Models && (main.isNotEmpty() || session.isNotEmpty())) Page.Chat else restoredPage
                 Destination(
@@ -181,7 +177,7 @@ private data class Destination(
                     sessionId = session.ifEmpty { null },
                     title = title,
                     pluginId = pluginId,
-                    pluginRelease = pluginRelease,
+                    pluginPublisherId = pluginPublisherId,
                     backPages = backPages.map(Page::valueOf),
                 )
             },
@@ -532,13 +528,13 @@ internal fun ElymBotApp(
                                         }
                                     },
                                     onBack = backFromScreen.takeIf { fromFaq },
-                                    onOpenPlugin = { id, release ->
+                                    onOpenPlugin = { id, publisherId ->
                                         if (current) {
                                             navigate(
                                                 Destination(
                                                     Page.PluginDetail,
                                                     pluginId = id,
-                                                    pluginRelease = release,
+                                                    pluginPublisherId = publisherId,
                                                     backPages = screen.backPages,
                                                 ),
                                             )
@@ -550,7 +546,7 @@ internal fun ElymBotApp(
                                 PluginDetailPage(
                                     model = model,
                                     pluginId = id,
-                                    releaseReference = screen.pluginRelease,
+                                    publisherId = screen.pluginPublisherId,
                                     state = pluginManagement,
                                     current = current,
                                     onBack = backFromScreen,

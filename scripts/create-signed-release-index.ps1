@@ -218,9 +218,9 @@ function Assert-DirectoryObject([System.Text.Json.JsonElement]$Directory) {
     }
     $keys = [System.Collections.Generic.List[string]]::new()
     foreach ($plugin in $plugins.EnumerateArray()) {
-        [void](Assert-Fields $plugin @(
+        $pluginFields = Assert-Fields $plugin @(
             'publisherId', 'pluginId', 'version', 'hostApi', 'abis', 'publisherPublicKey', 'package'
-        ) @() 'Plugin directory entry')
+        ) @('minHostVersionCode', 'minHostVersionName') 'Plugin directory entry'
         $publisher = Get-JsonString $plugin 'publisherId' 'Plugin directory entry'
         $pluginId = Get-JsonString $plugin 'pluginId' 'Plugin directory entry'
         $version = Get-JsonString $plugin 'version' 'Plugin directory entry'
@@ -231,6 +231,30 @@ function Assert-DirectoryObject([System.Text.Json.JsonElement]$Directory) {
             throw 'Plugin directory identity is invalid.'
         }
         $keys.Add("$publisher$([char]0)$pluginId$([char]0)$version")
+
+        $hasMinHostCode = $false
+        if ($pluginFields.Contains('minHostVersionCode')) {
+            if ((Get-JsonLong $plugin 'minHostVersionCode' 'Plugin directory entry') -le 0) {
+                throw 'Plugin directory minHostVersionCode must be a positive integer.'
+            }
+            $hasMinHostCode = $true
+        }
+        if ($pluginFields.Contains('minHostVersionName')) {
+            if (-not $hasMinHostCode) {
+                throw 'Plugin directory minHostVersionName requires minHostVersionCode.'
+            }
+            $minHostNameValue = $plugin.GetProperty('minHostVersionName')
+            if ($minHostNameValue.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                $minHostName = $minHostNameValue.GetString()
+                if ([string]::IsNullOrWhiteSpace($minHostName) -or $minHostName.Length -gt 80 -or
+                    ($minHostName.ToCharArray() | Where-Object { [char]::IsControl($_) })
+                ) {
+                    throw 'Plugin directory minHostVersionName is invalid.'
+                }
+            } elseif ($minHostNameValue.ValueKind -ne [System.Text.Json.JsonValueKind]::Null) {
+                throw 'Plugin directory minHostVersionName has an invalid type.'
+            }
+        }
 
         $abis = $plugin.GetProperty('abis')
         if ($abis.ValueKind -ne [System.Text.Json.JsonValueKind]::Array -or

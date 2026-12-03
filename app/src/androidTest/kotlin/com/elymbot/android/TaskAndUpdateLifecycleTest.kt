@@ -9,10 +9,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -367,6 +370,63 @@ class TaskAndUpdateLifecycleTest {
         compose.waitUntil("plugin retry finishes", timeoutMillis = 5_000) { retryReturned.get() }
         compose.onNodeWithText(label(R.string.elym_plugin_progress_installing)).assertDoesNotExist()
         compose.onNodeWithText(installLabel).performScrollTo().assertIsEnabled()
+    }
+
+    @Test
+    fun pluginMarketGroupsVersionsAndDetailSwitchesCompatibleAndIncompatibleState() {
+        val qqV1 = PluginReleaseReference("qq", "elymbot", "0.1.0-alpha.1")
+        val qqV2 = PluginReleaseReference("qq", "elymbot", "0.1.0-alpha.2")
+        val tasksV1 = PluginReleaseReference("scheduled-tasks", "elymbot", "0.1.0-alpha.1")
+        val tasksV2 = PluginReleaseReference("scheduled-tasks", "elymbot", "0.1.0-alpha.2")
+        val state = PluginManagementState(
+            trustConfigurationStatus = PluginTrustConfigurationStatus.Ready,
+            restorationComplete = true,
+            directoryStatus = PluginDistributionStatus.Ready,
+            releases = listOf(
+                PluginReleaseOption(qqV1, compatible = true, minHostVersionCode = 2L, minHostVersionName = "0.2.0-alpha.1"),
+                PluginReleaseOption(qqV2, compatible = false, minHostVersionCode = 3L, minHostVersionName = "0.2.0-alpha.2", requiresHostUpdate = true),
+                PluginReleaseOption(tasksV1, compatible = true, minHostVersionCode = 2L, minHostVersionName = "0.2.0-alpha.1"),
+                PluginReleaseOption(tasksV2, compatible = false, minHostVersionCode = 3L, minHostVersionName = "0.2.0-alpha.2", requiresHostUpdate = true),
+            ),
+        )
+        compose.activityRule.scenario.onActivity { activity ->
+            val realService = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by realService {
+                override val appUpdate = flowOf(AppUpdateState())
+                override val pluginManagement = flowOf(state)
+            }
+            activity.viewModelStore.clear()
+            activity.setContent {
+                ElymBotApp(
+                    service, AppearanceMode.LIGHT, darkTheme = false, motionMode = MotionMode.REDUCED,
+                    onAppearanceModeChange = {},
+                )
+            }
+        }
+
+        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+        compose.onNode(tab and hasText(label(R.string.elym_plugins))).performClick()
+        compose.onAllNodesWithText(label(R.string.elym_plugin_qq)).assertCountEquals(1)
+        compose.onAllNodesWithText(label(R.string.elym_scheduled_tasks)).assertCountEquals(1)
+
+        compose.onNodeWithText(label(R.string.elym_plugin_qq)).performClick()
+        val installV1 = compose.activity.getString(R.string.elym_plugin_install_version, qqV1.version)
+        val requiredV2Text = compose.activity.getString(R.string.elym_plugin_min_host_version_full, "0.2.0-alpha.2", 3L)
+        val requiresV2Button = compose.activity.getString(R.string.elym_plugin_requires_app_version, requiredV2Text)
+        val chipV1 = compose.activity.getString(R.string.elym_plugin_version_chip, qqV1.version)
+        val chipV2 = compose.activity.getString(R.string.elym_plugin_version_chip, qqV2.version)
+
+        compose.onNodeWithText(installV1).performScrollTo().assertIsEnabled()
+        compose.onAllNodesWithText(label(R.string.elym_plugin_compatible)).assertCountEquals(2)
+
+        compose.onNodeWithText(chipV2).performScrollTo().performClick()
+        compose.onNodeWithText(requiresV2Button).performScrollTo().assertIsNotEnabled()
+        compose.onAllNodesWithText(label(R.string.elym_plugin_incompatible)).assertCountEquals(2)
+        compose.onNodeWithText(requiredV2Text).performScrollTo().assertIsDisplayed()
+
+        compose.onNodeWithText(chipV1).performScrollTo().performClick()
+        compose.onNodeWithText(installV1).performScrollTo().assertIsEnabled()
+        compose.onAllNodesWithText(label(R.string.elym_plugin_compatible)).assertCountEquals(2)
     }
 
     private fun label(resource: Int) = compose.activity.getString(resource)

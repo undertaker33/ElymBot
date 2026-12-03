@@ -251,4 +251,12 @@
     <string name="elym_qq_startup_notice_foreground">首次运行耗时可能较长，受设备性能与存储速度影响，请保持应用前台运行，尽量勿切后台。</string>
     <string name="elym_qq_startup_notice_connecting">正在建立 QQ 连接，请保持网络稳定，稍后将显示登录状态。</string>
     <string name="elym_about_version_number">版本号</string>
+    <string name="elym_plugin_version_selector">选择版本</string>
+    <string name="elym_plugin_version_chip">v%1$s</string>
+    <string name="elym_plugin_version_chip_installed">v%1$s · 已安装</string>
+    <string name="elym_plugin_info_selected_version">所选版本</string>
+    <string name="elym_plugin_info_min_host_version">所需应用版本</string>
+    <string name="elym_plugin_min_host_version_code">版本码 %1$d</string>
+    <string name="elym_plugin_min_host_version_full">%1$s (%2$d)</string>
+    <string name="elym_plugin_requires_app_version">需要应用 %1$s</string>
 </resources>

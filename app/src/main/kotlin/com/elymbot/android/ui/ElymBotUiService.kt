@@ -265,6 +265,9 @@ data class PluginReleaseReference(
 data class PluginReleaseOption(
     val reference: PluginReleaseReference,
     val compatible: Boolean,
+    val minHostVersionCode: Long? = null,
+    val minHostVersionName: String? = null,
+    val requiresHostUpdate: Boolean = false,
 )
 
 enum class ArtifactTransferPhase { Downloading, Verifying, Installing }

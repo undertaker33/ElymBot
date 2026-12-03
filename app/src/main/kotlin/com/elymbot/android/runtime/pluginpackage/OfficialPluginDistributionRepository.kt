@@ -18,6 +18,7 @@ import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import com.elymbot.android.BuildConfig
 import com.elymbot.android.ui.ArtifactTransferProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,7 @@ internal data class PluginDistributionConfiguration(
     val trustedDirectoryKey: PublicKey,
     val hostApi: String,
     val supportedAbis: Set<String>,
+    val hostVersionCode: Long = BuildConfig.VERSION_CODE.toLong(),
     internal val allowInsecureLocalhostForTests: Boolean = false,
 ) {
     init {
@@ -37,6 +39,7 @@ internal data class PluginDistributionConfiguration(
         require(trustedDirectoryKey.modulus.bitLength() in MIN_RSA_BITS..MAX_RSA_BITS)
         require(hostApi.matches(TOKEN_PATTERN))
         require(supportedAbis.isNotEmpty() && supportedAbis.all(ABI_PATTERN::matches))
+        require(hostVersionCode > 0L)
     }
 
     internal companion object {
@@ -76,7 +79,27 @@ internal data class PluginReleaseSummary(
     val publisherId: String,
     val version: String,
     val compatible: Boolean,
+    val minHostVersionCode: Long? = null,
+    val minHostVersionName: String? = null,
+    val requiresHostUpdate: Boolean = false,
 )
+
+internal sealed interface PluginInstallExpectationResolution {
+    data class Ready(val expectation: PluginPackageExpectation) : PluginInstallExpectationResolution
+    data object Incompatible : PluginInstallExpectationResolution
+    data object NotFound : PluginInstallExpectationResolution
+}
+
+internal fun isPluginReleaseCompatible(
+    releaseHostApi: String,
+    releaseAbis: Set<String>,
+    minHostVersionCode: Long?,
+    hostApi: String,
+    supportedAbis: Set<String>,
+    hostVersionCode: Long,
+): Boolean = releaseHostApi == hostApi &&
+    releaseAbis.any(supportedAbis::contains) &&
+    (minHostVersionCode == null || hostVersionCode >= minHostVersionCode)
 
 internal class VerifiedPluginDownload internal constructor(
     val packageFile: File,
@@ -143,20 +166,25 @@ internal class OfficialPluginDistributionRepository(
         }
     }
 
-    suspend fun resolveExpectation(reference: PluginPackageReference): PluginPackageExpectation? {
-        val config = configuration ?: return null
-        val directory = verifiedDirectory(config) ?: return null
+    suspend fun resolveExpectation(reference: PluginPackageReference): PluginPackageExpectation? =
+        (resolveInstallExpectation(reference) as? PluginInstallExpectationResolution.Ready)?.expectation
+
+    suspend fun resolveInstallExpectation(reference: PluginPackageReference): PluginInstallExpectationResolution {
+        val config = configuration ?: return PluginInstallExpectationResolution.NotFound
+        val directory = verifiedDirectory(config) ?: return PluginInstallExpectationResolution.NotFound
         val release = directory.plugins.singleOrNull {
             it.pluginId == reference.pluginId && it.publisherId == reference.publisherId && it.version == reference.version
-        } ?: return null
-        if (!isCompatible(release, config)) return null
-        return PluginPackageExpectation(
-            publisherId = release.publisherId,
-            pluginId = release.pluginId,
-            version = release.version,
-            hostApi = release.hostApi,
-            supportedAbis = config.supportedAbis,
-            trustedPublisherKey = release.publisherKey,
+        } ?: return PluginInstallExpectationResolution.NotFound
+        if (!isCompatible(release, config)) return PluginInstallExpectationResolution.Incompatible
+        return PluginInstallExpectationResolution.Ready(
+            PluginPackageExpectation(
+                publisherId = release.publisherId,
+                pluginId = release.pluginId,
+                version = release.version,
+                hostApi = release.hostApi,
+                supportedAbis = config.supportedAbis,
+                trustedPublisherKey = release.publisherKey,
+            ),
         )
     }
 
@@ -281,6 +309,8 @@ internal class OfficialPluginDistributionRepository(
         var version: String? = null
         var hostApi: String? = null
         var abis: Set<String>? = null
+        var minHostVersionCode: Long? = null
+        var minHostVersionName: String? = null
         var publisherKey: PublicKey? = null
         var size: Long? = null
         var sha256: String? = null
@@ -297,6 +327,8 @@ internal class OfficialPluginDistributionRepository(
                 "version" -> version = readString(reader)
                 "hostApi" -> hostApi = readString(reader)
                 "abis" -> abis = readStringSet(reader, MAX_DIRECTORY_ABIS)
+                "minHostVersionCode" -> minHostVersionCode = readIntegerLong(reader)
+                "minHostVersionName" -> minHostVersionName = readOptionalString(reader)
                 "publisherPublicKey" -> publisherKey = parsePublisherKey(readString(reader))
                 "package" -> {
                     reader.beginObject()
@@ -330,6 +362,10 @@ internal class OfficialPluginDistributionRepository(
         if (!IDENTIFIER_PATTERN.matches(publisher) || !IDENTIFIER_PATTERN.matches(plugin) ||
             !TOKEN_PATTERN.matches(releaseVersion) || !TOKEN_PATTERN.matches(api) ||
             supportedAbis.isEmpty() || supportedAbis.any { !ABI_PATTERN.matches(it) } ||
+            (minHostVersionCode != null && minHostVersionCode <= 0L) ||
+            (seen.contains("minHostVersionName") && minHostVersionCode == null) ||
+            (minHostVersionName != null && (minHostVersionName.isBlank() ||
+                minHostVersionName.length > MAX_VERSION_NAME_LENGTH || minHostVersionName.any(Char::isISOControl))) ||
             packageSize !in 1..MAX_PLUGIN_PACKAGE_BYTES || !SHA256_PATTERN.matches(digest) ||
             !isAllowedUrl(primaryUrl, config.allowInsecureLocalhostForTests, DistributionSourceKind.GITHUB) ||
             (giteeUrl != null && !isAllowedUrl(giteeUrl, config.allowInsecureLocalhostForTests, DistributionSourceKind.GITEE))
@@ -342,6 +378,8 @@ internal class OfficialPluginDistributionRepository(
             version = releaseVersion,
             hostApi = api,
             abis = supportedAbis,
+            minHostVersionCode = minHostVersionCode,
+            minHostVersionName = minHostVersionName,
             publisherKey = key,
             packageSize = packageSize,
             packageSha256 = digest.lowercase(Locale.ROOT),
@@ -420,7 +458,18 @@ internal class OfficialPluginDistributionRepository(
         return PluginDirectorySnapshot(
             status = status,
             releases = current?.plugins?.map { release ->
-                PluginReleaseSummary(release.pluginId, release.publisherId, release.version, configuration?.let { isCompatible(release, it) } == true)
+                val config = configuration
+                PluginReleaseSummary(
+                    pluginId = release.pluginId,
+                    publisherId = release.publisherId,
+                    version = release.version,
+                    compatible = config?.let { isCompatible(release, it) } == true,
+                    minHostVersionCode = release.minHostVersionCode,
+                    minHostVersionName = release.minHostVersionName,
+                    requiresHostUpdate = config != null &&
+                        release.minHostVersionCode != null &&
+                        config.hostVersionCode < release.minHostVersionCode,
+                )
             }.orEmpty(),
             usingLastGoodDirectory = usingCache,
             failure = failure,
@@ -428,7 +477,14 @@ internal class OfficialPluginDistributionRepository(
     }
 
     private fun isCompatible(release: DirectoryPluginRelease, config: PluginDistributionConfiguration): Boolean =
-        release.hostApi == config.hostApi && release.abis.any(config.supportedAbis::contains)
+        isPluginReleaseCompatible(
+            releaseHostApi = release.hostApi,
+            releaseAbis = release.abis,
+            minHostVersionCode = release.minHostVersionCode,
+            hostApi = config.hostApi,
+            supportedAbis = config.supportedAbis,
+            hostVersionCode = config.hostVersionCode,
+        )
 
     private fun readStringSet(reader: JsonReader, maximumCount: Int): Set<String> {
         val values = LinkedHashSet<String>()
@@ -458,6 +514,13 @@ internal class OfficialPluginDistributionRepository(
         return reader.nextLong()
     }
 
+    private fun readIntegerLong(reader: JsonReader): Long {
+        if (reader.peek() != JsonToken.NUMBER) invalid("Distribution number has the wrong type")
+        val value = reader.nextString()
+        if (!INTEGER_PATTERN.matches(value)) invalid("Distribution number must use integer syntax")
+        return value.toLongOrNull() ?: invalid("Distribution number is outside the supported range")
+    }
+
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance(SHA256_ALGORITHM).digest(bytes).toHex()
 
     private fun ByteArray.toHex(): String {
@@ -480,6 +543,8 @@ internal class OfficialPluginDistributionRepository(
         val version: String,
         val hostApi: String,
         val abis: Set<String>,
+        val minHostVersionCode: Long?,
+        val minHostVersionName: String?,
         val publisherKey: PublicKey,
         val packageSize: Long,
         val packageSha256: String,
@@ -501,12 +566,14 @@ internal class OfficialPluginDistributionRepository(
         const val MAX_CACHE_BYTES = MAX_DIRECTORY_BYTES + MAX_SIGNATURE_BYTES + 32L
         const val MAX_DIRECTORY_PLUGINS = 128
         const val MAX_DIRECTORY_ABIS = 16
+        const val MAX_VERSION_NAME_LENGTH = 80
         const val MAX_PLUGIN_PACKAGE_BYTES = 128 * 1024 * 1024L
         const val SIGNATURE_ALGORITHM = "SHA256withRSA"
         const val SHA256_ALGORITHM = "SHA-256"
         val IDENTIFIER_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         val TOKEN_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._+-]{0,79}")
         val ABI_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+        val INTEGER_PATTERN = Regex("-?(0|[1-9][0-9]*)")
         val ASSET_NAME_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._+-]{0,119}")
         val SHA256_PATTERN = Regex("[0-9a-fA-F]{64}")
     }

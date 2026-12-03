@@ -591,6 +591,194 @@ class OfficialPluginDistributionRepositoryTest {
         }
     }
 
+    @Test
+    fun directoryRequiresCodeForPresentMinHostNameAndRejectsNonIntegerNumberSyntax() {
+        val context = isolatedContext()
+        val rootKey = newKeyPair()
+        val publisherKey = newKeyPair()
+        val packageBytes = "synthetic package".toByteArray(UTF_8)
+        val config = configuration(rootKey, port = 1)
+        val repository = OfficialPluginDistributionRepository(
+            context,
+            config,
+            releaseIndexProvider(context, rootKey, port = 1, pluginConfiguration = config),
+        )
+
+        try {
+            val legacyDirectory = signedDirectory(
+                rootKey,
+                listOf(release("1.0.0", publisherKey, packageBytes, "http://localhost:1/plugin")),
+            )
+            repository.validateDirectoryForIndex(legacyDirectory.bytes)
+
+            val nullNameWithoutCode = JSONObject(legacyDirectory.bytes.toString(UTF_8))
+            nullNameWithoutCode.getJSONArray("plugins").getJSONObject(0)
+                .put("minHostVersionName", JSONObject.NULL)
+            val missingCodeFailure = runCatching {
+                repository.validateDirectoryForIndex(nullNameWithoutCode.toString().toByteArray(UTF_8))
+            }.exceptionOrNull()
+            assertNotNull("An explicit minHostVersionName requires minHostVersionCode even when null", missingCodeFailure)
+
+            val versionedDirectory = signedDirectory(
+                rootKey,
+                listOf(
+                    release(
+                        "1.0.0",
+                        publisherKey,
+                        packageBytes,
+                        "http://localhost:1/plugin",
+                        minHostVersionCode = 2L,
+                        minHostVersionName = "0.2.0",
+                    ),
+                ),
+            )
+            val versionedJson = versionedDirectory.bytes.toString(UTF_8)
+            for (numberToken in listOf("2.0", "2e0")) {
+                val invalidJson = versionedJson.replace(
+                    "\"minHostVersionCode\":2",
+                    "\"minHostVersionCode\":$numberToken",
+                )
+                assertFalse("The test must alter the numeric token", invalidJson == versionedJson)
+                val failure = runCatching {
+                    repository.validateDirectoryForIndex(invalidJson.toByteArray(UTF_8))
+                }.exceptionOrNull()
+                assertNotNull("minHostVersionCode token $numberToken must be rejected", failure)
+            }
+
+            val nullNameWithCode = JSONObject(versionedDirectory.bytes.toString(UTF_8))
+            nullNameWithCode.getJSONArray("plugins").getJSONObject(0)
+                .put("minHostVersionName", JSONObject.NULL)
+            repository.validateDirectoryForIndex(nullNameWithCode.toString().toByteArray(UTF_8))
+        } finally {
+            context.close()
+        }
+    }
+
+    @Test
+    fun hostVersionCodeGateBlocksAlpha1AllowsAlpha2AndKeepsLegacyOnNewerApk() = runBlocking<Unit> {
+        val dexBytes = readTestDex()
+        val rootKey = newKeyPair()
+        val publisherKey = newKeyPair()
+        val alpha1Ref = PluginReleaseReference(PLUGIN_ID, PUBLISHER_ID, "0.1.0-alpha.1")
+        val alpha2Ref = PluginReleaseReference(PLUGIN_ID, PUBLISHER_ID, "0.1.0-alpha.2")
+        val alpha1Package = signedDexPackage(publisherKey, alpha1Ref.version, dexBytes)
+        val alpha2Package = signedDexPackage(publisherKey, alpha2Ref.version, dexBytes)
+
+        LocalHttpServer().use { server ->
+            val directory = signedDirectory(
+                rootKey,
+                listOf(
+                    release(
+                        version = alpha1Ref.version,
+                        publisherKey = publisherKey,
+                        packageBytes = alpha1Package,
+                        githubUrl = "http://localhost:${server.port}/plugin/alpha1",
+                        minHostVersionCode = 2L,
+                        minHostVersionName = "0.2.0-alpha.1",
+                    ),
+                    release(
+                        version = alpha2Ref.version,
+                        publisherKey = publisherKey,
+                        packageBytes = alpha2Package,
+                        githubUrl = "http://localhost:${server.port}/plugin/alpha2",
+                        minHostVersionCode = 3L,
+                        minHostVersionName = "0.2.0-alpha.2",
+                    ),
+                ),
+            )
+            server.respond("/latest", 200, releaseApi(server.port, directory, channel = "alpha"))
+            server.respond("/plugin/alpha1", 200, alpha1Package)
+            server.respond("/plugin/alpha2", 200, alpha2Package)
+
+            // Alpha.1 host (versionCode = 2): can install alpha.1 plugin, cannot install alpha.2 plugin, no update badge.
+            isolatedContext().use { alpha1Context ->
+                val alpha1Config = configuration(rootKey, server.port, hostVersionCode = 2L)
+                val alpha1Provider = releaseIndexProvider(alpha1Context, rootKey, server.port, OfficialReleaseChannel.ALPHA, alpha1Config)
+                val alpha1Manager = PluginRuntimeManager(alpha1Context)
+                val alpha1Service = AppHostManagementUiService(
+                    alpha1Context,
+                    alpha1Manager,
+                    OfficialPluginDistributionConfigurationLoad.Ready(alpha1Config),
+                    OfficialPluginDistributionRepository(alpha1Context, alpha1Config, alpha1Provider),
+                    OfficialAppUpdateService(alpha1Context, releaseIndexProvider = alpha1Provider),
+                    CoroutineScope(Job().apply { cancel() } + Dispatchers.IO),
+                )
+                try {
+                    alpha1Service.restorePlugins()
+                    alpha1Service.refreshPluginDirectory()
+                    val v1Option = alpha1Service.pluginManagement.value.releases.single { it.reference == alpha1Ref }
+                    val v2Option = alpha1Service.pluginManagement.value.releases.single { it.reference == alpha2Ref }
+                    assertTrue(v1Option.compatible)
+                    assertFalse(v1Option.requiresHostUpdate)
+                    assertFalse(v2Option.compatible)
+                    assertTrue(v2Option.requiresHostUpdate)
+                    assertEquals(3L, v2Option.minHostVersionCode)
+                    assertEquals("0.2.0-alpha.2", v2Option.minHostVersionName)
+
+                    assertEquals(PluginManagementActionResult.Completed, alpha1Service.installPlugin(alpha1Ref))
+                    assertNull(alpha1Service.pluginManagement.value.installed.single().availableUpdate)
+                    assertFalse(alpha1Service.pluginManagement.value.hasAvailableUpdates)
+                    assertEquals(
+                        PluginManagementActionResult.Rejected(PluginManagementFailure.IncompatibleRelease),
+                        alpha1Service.installPlugin(alpha2Ref),
+                    )
+                    assertEquals(0, server.requestCount("/plugin/alpha2"))
+                } finally {
+                    runCatching { if (alpha1Manager.isRestorationComplete) alpha1Manager.uninstall(PLUGIN_ID, deleteData = true) }
+                }
+            }
+
+            // Alpha.2 host (versionCode = 3): can install alpha.2 plugin.
+            isolatedContext().use { alpha2Context ->
+                val alpha2Config = configuration(rootKey, server.port, hostVersionCode = 3L)
+                val alpha2Provider = releaseIndexProvider(alpha2Context, rootKey, server.port, OfficialReleaseChannel.ALPHA, alpha2Config)
+                val alpha2Manager = PluginRuntimeManager(alpha2Context)
+                val alpha2Service = AppHostManagementUiService(
+                    alpha2Context,
+                    alpha2Manager,
+                    OfficialPluginDistributionConfigurationLoad.Ready(alpha2Config),
+                    OfficialPluginDistributionRepository(alpha2Context, alpha2Config, alpha2Provider),
+                    OfficialAppUpdateService(alpha2Context, releaseIndexProvider = alpha2Provider),
+                    CoroutineScope(Job().apply { cancel() } + Dispatchers.IO),
+                )
+                try {
+                    alpha2Service.restorePlugins()
+                    alpha2Service.refreshPluginDirectory()
+                    assertTrue(alpha2Service.pluginManagement.value.releases.all(PluginReleaseOption::compatible))
+                    assertEquals(PluginManagementActionResult.Completed, alpha2Service.installPlugin(alpha2Ref))
+                    assertEquals(alpha2Ref.version, alpha2Service.pluginManagement.value.installed.single().version)
+                } finally {
+                    runCatching { if (alpha2Manager.isRestorationComplete) alpha2Manager.uninstall(PLUGIN_ID, deleteData = true) }
+                }
+            }
+
+            // Subsequent APK-only bump (versionCode = 4): older plugins remain compatible and installable as-is.
+            isolatedContext().use { alpha3Context ->
+                val alpha3Config = configuration(rootKey, server.port, hostVersionCode = 4L)
+                val alpha3Provider = releaseIndexProvider(alpha3Context, rootKey, server.port, OfficialReleaseChannel.ALPHA, alpha3Config)
+                val alpha3Manager = PluginRuntimeManager(alpha3Context)
+                val alpha3Service = AppHostManagementUiService(
+                    alpha3Context,
+                    alpha3Manager,
+                    OfficialPluginDistributionConfigurationLoad.Ready(alpha3Config),
+                    OfficialPluginDistributionRepository(alpha3Context, alpha3Config, alpha3Provider),
+                    OfficialAppUpdateService(alpha3Context, releaseIndexProvider = alpha3Provider),
+                    CoroutineScope(Job().apply { cancel() } + Dispatchers.IO),
+                )
+                try {
+                    alpha3Service.restorePlugins()
+                    alpha3Service.refreshPluginDirectory()
+                    assertTrue(alpha3Service.pluginManagement.value.releases.all(PluginReleaseOption::compatible))
+                    assertEquals(PluginManagementActionResult.Completed, alpha3Service.installPlugin(alpha1Ref))
+                    assertEquals(alpha2Ref, alpha3Service.pluginManagement.value.installed.single().availableUpdate)
+                    assertTrue(alpha3Service.pluginManagement.value.hasAvailableUpdates)
+                } finally {
+                    runCatching { if (alpha3Manager.isRestorationComplete) alpha3Manager.uninstall(PLUGIN_ID, deleteData = true) }
+                }
+            }
+        }
+    }
+
     private fun targetContext(): Context = InstrumentationRegistry.getInstrumentation().targetContext
 
     private fun isolatedContext(): TestStorageContext = TestStorageContext(targetContext())
@@ -598,11 +786,12 @@ class OfficialPluginDistributionRepositoryTest {
     private fun readTestDex(): ByteArray =
         InstrumentationRegistry.getInstrumentation().context.assets.open(PLUGIN_FIXTURE_DEX_ASSET).use { it.readBytes() }
 
-    private fun configuration(rootKey: KeyPair, port: Int): PluginDistributionConfiguration =
+    private fun configuration(rootKey: KeyPair, port: Int, hostVersionCode: Long = 1L): PluginDistributionConfiguration =
         PluginDistributionConfiguration(
             trustedDirectoryKey = rootKey.public,
             hostApi = HOST_API,
             supportedAbis = setOf("x86_64"),
+            hostVersionCode = hostVersionCode,
             allowInsecureLocalhostForTests = true,
         )
 
@@ -695,6 +884,8 @@ class OfficialPluginDistributionRepositoryTest {
         val pluginId: String = PLUGIN_ID,
         val publisherId: String = PUBLISHER_ID,
         val hostApi: String = HOST_API,
+        val minHostVersionCode: Long? = null,
+        val minHostVersionName: String? = null,
     )
 
     private data class SignedDirectory(val bytes: ByteArray, val signature: ByteArray, val rootKey: KeyPair)
@@ -705,7 +896,17 @@ class OfficialPluginDistributionRepositoryTest {
         packageBytes: ByteArray,
         githubUrl: String,
         giteeUrl: String? = null,
-    ) = PluginDefinition(version, publisherKey.public, packageBytes, githubUrl, giteeUrl)
+        minHostVersionCode: Long? = null,
+        minHostVersionName: String? = null,
+    ) = PluginDefinition(
+        version = version,
+        publisherKey = publisherKey.public,
+        packageBytes = packageBytes,
+        githubUrl = githubUrl,
+        giteeUrl = giteeUrl,
+        minHostVersionCode = minHostVersionCode,
+        minHostVersionName = minHostVersionName,
+    )
 
     private fun signedDirectory(rootKey: KeyPair, releases: List<PluginDefinition>): SignedDirectory {
         val ordered = releases.sortedBy(PluginDefinition::version)
@@ -716,16 +917,17 @@ class OfficialPluginDistributionRepositoryTest {
                 .put("sha256", sha256(release.packageBytes))
                 .put("githubUrl", release.githubUrl)
             release.giteeUrl?.let { packageMetadata.put("giteeUrl", it) }
-            plugins.put(
-                JSONObject()
-                    .put("publisherId", release.publisherId)
-                    .put("pluginId", release.pluginId)
-                    .put("version", release.version)
-                    .put("hostApi", release.hostApi)
-                    .put("abis", JSONArray().put("x86_64"))
-                    .put("publisherPublicKey", Base64.getEncoder().encodeToString(release.publisherKey.encoded))
-                    .put("package", packageMetadata),
-            )
+            val pluginObject = JSONObject()
+                .put("publisherId", release.publisherId)
+                .put("pluginId", release.pluginId)
+                .put("version", release.version)
+                .put("hostApi", release.hostApi)
+                .put("abis", JSONArray().put("x86_64"))
+                .put("publisherPublicKey", Base64.getEncoder().encodeToString(release.publisherKey.encoded))
+                .put("package", packageMetadata)
+            release.minHostVersionCode?.let { pluginObject.put("minHostVersionCode", it) }
+            release.minHostVersionName?.let { pluginObject.put("minHostVersionName", it) }
+            plugins.put(pluginObject)
         }
         val json = JSONObject().put("formatVersion", 1).put("plugins", plugins).toString().toByteArray(UTF_8)
         val signer = Signature.getInstance("SHA256withRSA")
