@@ -25,6 +25,7 @@ import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.android.ui.ModelRole as UiModelRole
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
 import com.elymbot.core.contract.AgentTerminalStatus
@@ -34,7 +35,9 @@ import com.elymbot.core.contract.HistoryReadRequest
 import com.elymbot.core.contract.HistoryRole
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.ModelCapabilityReport
+import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelGateway
+import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelResponse
@@ -52,8 +55,9 @@ import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskDraft
 import com.elymbot.core.contract.ScheduledTaskEndCondition
 import com.elymbot.core.contract.ScheduledTaskRepeatRule
-import com.elymbot.core.contract.ScheduledTaskRunStatus
 import com.elymbot.core.contract.ScheduledTaskRejection
+import com.elymbot.core.contract.ScheduledTaskRunOrigin
+import com.elymbot.core.contract.ScheduledTaskRunStatus
 import com.elymbot.core.contract.ScheduledTaskSnapshotResult
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ScheduledTasksPluginHandle
@@ -330,6 +334,37 @@ class ScheduledTaskHostIntegrationTest {
             val historyTexts = database.messageDao().history(main.id, Long.MAX_VALUE).map(MessageEntity::text)
             assertTrue(scheduledText in historyTexts)
             assertTrue(manualText in historyTexts)
+            assertEquals(1, historyTexts.count { it == scheduledText })
+            assertEquals(1, historyTexts.count { it == manualText })
+
+            val scheduledRun = requireNotNull(database.scheduledTaskRunInboxDao().get("scheduled-run"))
+            val manualRun = requireNotNull(database.scheduledTaskRunInboxDao().get("manual-run"))
+            val scheduledInput = scheduledTaskCurrentInput(
+                ScheduledTaskRunOrigin.valueOf(scheduledRun.origin),
+                listOf(ModelContentPart.Text(scheduledText)),
+            )
+            val manualInput = scheduledTaskCurrentInput(
+                ScheduledTaskRunOrigin.valueOf(manualRun.origin),
+                listOf(ModelContentPart.Text(manualText)),
+            )
+            assertEquals(ModelRole.USER, scheduledInput.role)
+            assertEquals(ModelRole.USER, manualInput.role)
+            val scheduledInputText = scheduledInput.content.filterIsInstance<ModelContentPart.Text>()
+            val manualInputText = manualInput.content.filterIsInstance<ModelContentPart.Text>()
+            assertTrue(
+                scheduledInputText.first().value.contains("scheduled time for an already saved task has arrived"),
+            )
+            assertTrue(
+                manualInputText.first().value.contains("user manually requested that an already saved scheduled task be run now"),
+            )
+            listOf(scheduledInputText, manualInputText).forEach { framedInput ->
+                assertTrue(framedInput.first().value.contains("Execute the saved task prompt below now"))
+                assertTrue(framedInput.first().value.contains("deliver the reminder to the user in your reply now"))
+                assertTrue(framedInput.first().value.contains("not for creating, editing, or listing scheduled tasks"))
+                assertTrue(framedInput.first().value.contains("Saved task prompt:"))
+            }
+            assertEquals(scheduledText, scheduledInputText.last().value)
+            assertEquals(manualText, manualInputText.last().value)
         } finally {
             database.close()
             assetRoot.deleteRecursively()
@@ -687,6 +722,7 @@ class ScheduledTaskHostIntegrationTest {
             val inbox = database.scheduledTaskRunInboxDao().get(firstQueued.run.runId)
             assertNotNull(inbox)
             assertEquals("QUEUED", inbox?.status)
+            assertEquals(ScheduledTaskRunOrigin.MANUAL.name, inbox?.origin)
             assertEquals(1, database.scheduledTaskRunInboxDao().queued().size)
             assertEquals("RUNNING", database.turnDao().latest(main.id)?.status)
             assertEquals(1, agentRequests.size)
@@ -701,6 +737,15 @@ class ScheduledTaskHostIntegrationTest {
             assertEquals("scheduled-task", scheduledRequest.inputMessage?.origin?.channelId)
             assertEquals(firstQueued.run.runId, scheduledRequest.inputMessage?.origin?.conversationId)
             assertEquals("scheduled-task", scheduledRequest.inputMessage?.origin?.actorId)
+            val manualModelInput = scheduledRequest.currentInput.content.filterIsInstance<ModelContentPart.Text>()
+            assertTrue(
+                manualModelInput.first().value.contains("user manually requested that an already saved scheduled task be run now"),
+            )
+            assertEquals(created.task.prompt, manualModelInput.last().value)
+            assertEquals(
+                listOf(AgentMessageSegment.Text(created.task.prompt)),
+                scheduledRequest.inputMessage?.segments,
+            )
 
             withTimeout(10_000) {
                 while (database.turnDao().latest(main.id)?.sequence != 2L ||

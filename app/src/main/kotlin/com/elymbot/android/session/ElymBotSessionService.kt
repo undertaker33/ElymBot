@@ -3424,7 +3424,9 @@ class ElymBotSessionService internal constructor(
                 persona = execution.persona,
                 primaryModel = primary.selection,
                 visionModel = vision?.selection,
-                currentInput = ModelMessage(ModelRole.USER, content),
+                currentInput = execution.scheduledRun?.let { scheduledRun ->
+                    scheduledTaskCurrentInput(scheduledRun.origin, content)
+                } ?: ModelMessage(ModelRole.USER, content),
                 toolScope = if (execution.sessionKind == SESSION_KIND_MAIN) ToolScope.MAIN_SESSION else ToolScope.PERSONA_SESSION,
                 toolSources = toolSources(),
                 toolRegistrations = requestToolRegistrations,
@@ -5327,3 +5329,23 @@ private fun PluginManagementActionResult.changedPluginRuntime(): Boolean =
     this == PluginManagementActionResult.Completed ||
         this is PluginManagementActionResult.Rejected &&
         reason == PluginManagementFailure.UninstallCleanupPending
+
+internal fun scheduledTaskCurrentInput(
+    origin: ScheduledTaskRunOrigin,
+    promptContent: List<ModelContentPart>,
+): ModelMessage {
+    val triggerContext = when (origin) {
+        ScheduledTaskRunOrigin.MANUAL -> "The user manually requested that an already saved scheduled task be run now."
+        ScheduledTaskRunOrigin.SCHEDULED -> "The scheduled time for an already saved task has arrived, so it is being run now."
+    }
+    val framing = """$triggerContext
+Execute the saved task prompt below now. If it is a reminder, deliver the reminder to the user in your reply now.
+The trigger itself is for executing the existing task, not for creating, editing, or listing scheduled tasks. Follow the saved prompt below as the task's instruction.
+
+Saved task prompt:
+"""
+    return ModelMessage(
+        role = ModelRole.USER,
+        content = listOf(ModelContentPart.Text(framing)) + promptContent,
+    )
+}
