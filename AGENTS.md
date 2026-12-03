@@ -1,7 +1,7 @@
 # AGENTS.md
 
-涉及任务书处理时读取 @docs/rules/WorkPackageRules.md
-涉及前端改动需要读取 @docs/rules/界面约束.md
+涉及任务书处理时读取 [WorkPackageRules](docs/rules/WorkPackageRules.md)
+涉及前端改动需要读取 [界面约束](docs/rules/界面约束.md)
 涉及打包、测试包交付、发行、签名或双源索引同步时读取 [发布与签名规则](docs/rules/发布与签名规则.md)
 涉及子代理分派、审核、问题排查或 Gemini 调用时读取 [子代理协作规则](docs/rules/子代理协作规则.md)。
 
