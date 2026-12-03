@@ -31,6 +31,153 @@ BUNDLED_LAUNCHER_CPP_SOURCE="$RUNTIME_ASSET_DIR/launcher.cpp"
 BUNDLED_OFFLINE_DEBS_ARCHIVE="$RUNTIME_ASSET_DIR/offline-debs.tar"
 OFFLINE_DEB_DIR="/root/offline-debs"
 
+# >>> verified runtime download helpers >>>
+GITHUB_RUNTIME_RELEASE_TAG="v0.2.0-alpha.1"
+GITEE_RUNTIME_RELEASE_TAG="v0.2.0-alpha.1"
+GITHUB_RUNTIME_RELEASE_BASE="https://github.com/undertaker33/ElymBot/releases/download/$GITHUB_RUNTIME_RELEASE_TAG"
+GITEE_RUNTIME_RELEASE_BASE="https://gitee.com/untarz/elymbot-plugin-download/releases/download/$GITEE_RUNTIME_RELEASE_TAG"
+
+runtime_asset_name_allowed() {
+  case "$1" in
+    napcat-installer-fb84f1f7.sh|launcher-557b5ea2.cpp|NapCat.Shell-v4.18.42.zip) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+github_runtime_asset_url() {
+  local asset="$1"
+  runtime_asset_name_allowed "$asset" || return 1
+  printf '%s/%s\n' "$GITHUB_RUNTIME_RELEASE_BASE" "$asset"
+}
+
+gitee_runtime_asset_url() {
+  local asset="$1"
+  runtime_asset_name_allowed "$asset" || return 1
+  printf '%s/%s\n' "$GITEE_RUNTIME_RELEASE_BASE" "$asset"
+}
+
+is_allowed_runtime_download_url() {
+  local url="$1" asset="$2" source="$3"
+  runtime_asset_name_allowed "$asset" || return 1
+  case "$source" in
+    github) [ "$url" = "$(github_runtime_asset_url "$asset")" ] ;;
+    gitee) [ "$url" = "$(gitee_runtime_asset_url "$asset")" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+download_runtime_source() {
+  local url="$1" partial="$2" accept="$3" low_speed_guard="$4" had_partial="$5"
+  local http_status="" curl_status=0
+  local -a curl_args=(
+    -fLsS
+    --proto '=https'
+    --proto-redir '=https'
+    --connect-timeout 10
+    --max-time 130
+    -H "Accept: $accept"
+  )
+  if [ "$low_speed_guard" = "1" ]; then
+    curl_args+=(--speed-limit 30720 --speed-time 10)
+  fi
+  curl_args+=("$url" -C - -o "$partial" --write-out '%{http_code}')
+
+  if http_status="$(curl "${curl_args[@]}")"; then
+    return 0
+  else
+    curl_status=$?
+  fi
+
+  if [ "$http_status" = "416" ] || [ "$curl_status" = "33" ] ||
+    { [ "$had_partial" = "1" ] && [ "$http_status" = "200" ]; }; then
+    return 75
+  fi
+  return "$curl_status"
+}
+
+fetch_verified() {
+  local url="$1" digest="$2" destination="$3" label="$4"
+  local accept="${5:-application/octet-stream}" mirror_url="${6:-}"
+  local partial="${destination}.part" source_index full_retry_used=0
+  local source_count=1 source current_url rc had_partial low_speed_guard
+  local asset="${url##*/}"
+  local -a source_urls=("$url")
+
+  if [ -f "$destination" ] && printf '%s  %s\n' "$digest" "$destination" | sha256sum --check --status; then
+    return 0
+  fi
+  if [ -f "$partial" ] && printf '%s  %s\n' "$digest" "$partial" | sha256sum --check --status; then
+    mv -f "$partial" "$destination" || return $?
+    return 0
+  fi
+  if ! is_allowed_runtime_download_url "$url" "$asset" github; then
+    echo "runtime download source is not allowed: $url" >&2
+    return 1
+  fi
+  if [ -n "$mirror_url" ]; then
+    if ! is_allowed_runtime_download_url "$mirror_url" "$asset" gitee; then
+      echo "runtime mirror source is not allowed: $mirror_url" >&2
+      return 1
+    fi
+    source_urls+=("$mirror_url")
+    source_count=2
+  fi
+
+  echo "downloading $label from $url"
+  for ((source_index = 0; source_index < source_count; source_index += 1)); do
+    current_url="${source_urls[$source_index]}"
+    low_speed_guard=0
+    if [ "$source_index" = "0" ] && [ -n "$mirror_url" ]; then
+      low_speed_guard=1
+    fi
+
+    while true; do
+      had_partial=0
+      if [ -s "$partial" ]; then had_partial=1; fi
+      if download_runtime_source "$current_url" "$partial" "$accept" "$low_speed_guard" "$had_partial"; then
+        if printf '%s  %s\n' "$digest" "$partial" | sha256sum --check --status; then
+          mv -f "$partial" "$destination" || return $?
+          return 0
+        fi
+        echo "checksum mismatch for $label from $current_url" >&2
+        if [ "$full_retry_used" = "0" ]; then
+          full_retry_used=1
+          rm -f "$partial" || return $?
+          if [ "$source_index" -lt "$((source_count - 1))" ]; then
+            break
+          fi
+          continue
+        fi
+        rm -f "$partial" || return $?
+        return 1
+      else
+        rc=$?
+        if [ "$rc" = "75" ]; then
+          if [ -f "$partial" ] && printf '%s  %s\n' "$digest" "$partial" | sha256sum --check --status; then
+            mv -f "$partial" "$destination" || return $?
+            return 0
+          fi
+          echo "server does not support resuming $label from $current_url" >&2
+          if [ "$full_retry_used" = "0" ]; then
+            full_retry_used=1
+            rm -f "$partial" || return $?
+            continue
+          fi
+          rm -f "$partial" || return $?
+          return 1
+        fi
+        echo "download failed for $label from $current_url; keeping partial data" >&2
+        if [ "$source_index" -lt "$((source_count - 1))" ]; then
+          break
+        fi
+        return "$rc"
+      fi
+    done
+  done
+  return 1
+}
+# <<< verified runtime download helpers <<<
+
 cd /root 2>/dev/null || cd / 2>/dev/null || true
 
 write_progress() {
@@ -81,37 +228,24 @@ mark_installer_cached() {
   fi
 }
 
-fetch_verified() {
-  local url="$1" digest="$2" destination="$3" label="$4" accept="${5:-application/vnd.github.raw+json}"
-  if [ -f "$destination" ] && printf '%s  %s\n' "$digest" "$destination" | sha256sum --check --status; then
-    return
-  fi
-
-  echo "downloading $label from $url"
-  local partial="${destination}.part"
-  curl -fLsS --proto '=https' --proto-redir '=https' \
-    -H "Accept: $accept" \
-    --connect-timeout 10 --max-time 130 --retry 2 --retry-all-errors --retry-max-time 160 \
-    "$url" -o "$partial"
-  printf '%s  %s\n' "$digest" "$partial" | sha256sum --check
-  mv -f "$partial" "$destination"
-}
-
 prepare_online_napcat_installer() {
   write_progress 45 "download-installer" 1
   fetch_verified \
-    'https://api.github.com/repos/towjf/napcat-linux-installer/contents/install.sh?ref=fb84f1f78db6ee74ab43d2410f590b844b1c9bf9' \
+    "$(github_runtime_asset_url 'napcat-installer-fb84f1f7.sh')" \
     'bd6a04d3f4b3fcf1bf4f33d8f02a28c829514497484cb149cc7eb27a59dc341b' \
-    "$NAPCAT_INSTALLER_CACHE" 'NapCat installer'
+    "$NAPCAT_INSTALLER_CACHE" 'NapCat installer' 'application/octet-stream' \
+    "$(gitee_runtime_asset_url 'napcat-installer-fb84f1f7.sh')" || return $?
   fetch_verified \
-    'https://api.github.com/repos/bianyuan456/napcat-linux-launcher/contents/launcher.cpp?ref=557b5ea2de8867ae8d72f5054ab0cdd96c0aa9c7' \
+    "$(github_runtime_asset_url 'launcher-557b5ea2.cpp')" \
     '4bb4c04b379cb6bb361dee6b3561ec24f85f32e13ca86a359895e9c67203e258' \
-    "$ONLINE_LAUNCHER_SOURCE" 'NapCat launcher source'
+    "$ONLINE_LAUNCHER_SOURCE" 'NapCat launcher source' 'application/octet-stream' \
+    "$(gitee_runtime_asset_url 'launcher-557b5ea2.cpp')" || return $?
   write_progress 55 "download-napcat" 1
   fetch_verified \
-    'https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.zip' \
+    "$(github_runtime_asset_url 'NapCat.Shell-v4.18.42.zip')" \
     '02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d' \
-    '/root/napcat-shell-v4.18.42.zip' 'NapCat Shell' 'application/octet-stream'
+    '/root/napcat-shell-v4.18.42.zip' 'NapCat Shell' 'application/octet-stream' \
+    "$(gitee_runtime_asset_url 'NapCat.Shell-v4.18.42.zip')" || return $?
   ln -sfn /root/napcat-shell-v4.18.42.zip /root/NapCat.Shell.zip
   mark_installer_cached 1
 }
@@ -405,7 +539,7 @@ ensure_napcat_installed() {
     echo "using bundled napcat installer assets"
   else
     echo "bundled napcat installer assets unavailable, falling back to upstream installer"
-    prepare_online_napcat_installer
+    prepare_online_napcat_installer || return $?
     installer_mode="upstream"
   fi
 

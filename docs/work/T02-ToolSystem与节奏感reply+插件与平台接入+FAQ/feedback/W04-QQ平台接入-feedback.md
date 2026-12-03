@@ -159,3 +159,24 @@
 | Core 与 QQ JVM | 总控执行 `.\gradlew.bat :core:test :plugins:qq:testDebugUnitTest --offline --console=plain` | Windows 11 amd64；Gradle Wrapper 9.9.1、Microsoft JDK 17.0.17、AGP 9.5.1；合成 JVM 输入 | Core 96/96、QQ 69/69 通过，0 失败、0 跳过。覆盖进度映射、缺省样本保持、压缩流字节映射、typed stage、ABI 反射签名及停止失败复位 |
 | 二进制签名 | 总控执行 `javap -s -public` 对照 | `PlatformRuntimeState` 公共字节码 | 原 17 个 descriptor 均保留；只增加 `getStartupStage()` |
 | QQ 冷启动与二维码 | 未执行设备操作 | 无真实 QQ 账号或设备输入 | 没有真实 QQ 冷启动、二维码扫码、登录或收发证据。暖 rootfs 跳过是代码路径核对；压缩流用例使用合成字节，不代表实际 64 MiB rootfs 解压体验 |
+
+## 2026-12-03 · QQ 首次启动固定资产双源核验
+
+GitHub 和 Gitee 的既有 `v0.2.0-alpha.1` 发行版分别为 Release ID `464742329` 和 `1393013`。此次新增三份运行附件。GitHub 原 APK/插件附件的 ID、大小和摘要复核一致。Gitee 原附件名称和直链在补传前后保持一致。[GitHub Release](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-alpha.1) · [Gitee Release](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-alpha.1)
+
+三份上游文件通过锁定 SHA-256 核验。两端均匿名 GET 完整下载，HTTP 200，大小和 SHA-256 与上游一致。
+
+| 运行附件 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `napcat-installer-fb84f1f7.sh` | 12293 | `bd6a04d3f4b3fcf1bf4f33d8f02a28c829514497484cb149cc7eb27a59dc341b` |
+| `launcher-557b5ea2.cpp` | 9992 | `4bb4c04b379cb6bb361dee6b3561ec24f85f32e13ca86a359895e9c67203e258` |
+| `NapCat.Shell-v4.18.42.zip` | 35967555 | `02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d` |
+
+请求 `Range: bytes=1024-2047` 时，GitHub 的 ZIP 附件返回 HTTP 206，`Content-Range` 和 1,024 字节均匹配。Gitee 的安装脚本和 ZIP 对相同的 Range 请求返回 HTTP 200，因此访问该备源时会用到全量回退。
+
+双源 `release-index.json` 仍为 Alpha.2 发布时记录的同一份签名索引，SHA-256 为 `0ffba32fcc230f6ed65de104151b7738dcaa83708b3e7267c0dda26ff880ebfc`。改用版本标签后，索引保留的旧 `0.1.0-alpha.1` 定时任务插件在两端的 `Alpha` 标签直链均返回 HTTP 404。新增运行附件使用版本标签直链。
+
+### 代码回归
+
+- `bash -n plugins/qq/src/main/resources/runtime/root_launcher.sh` 通过。启动脚本保持 LF，共 19,221 字节，SHA-256 为 `2eaad6ebe59f100fac08b9856cd9e8f0104da5ce3fe309508cdb7f574846cecf`，对应 `QqRuntimeAssets` 校验常量。
+- `./gradlew :plugins:qq:testDebugUnitTest :plugins:qq:assembleDebug --offline --console=plain` 成功。最终单元测试复跑通过 76/76，其中 `QqRuntimeDownloadTest` 通过 7/7。启动脚本用例用模拟 curl 验证两源 URL 约束、慢速主源切换、同一 `.part` 续传、Gitee HTTP 200 后清理重下、HTTP 416、摘要校验和有效分片复用。
