@@ -445,7 +445,7 @@ class ToolRegistryTest {
     }
 
     @Test
-    fun timesOutToolAndKeepsResultBounded() = runTest {
+    fun timesOutToolAndReturnsModelResultWithoutLegacyCharacterTruncation() = runTest {
         val slow = object : ToolSource {
             override val definition = registryTestDefinition("slow", setOf(ToolScope.MAIN_SESSION))
             override suspend fun execute(
@@ -457,7 +457,7 @@ class ToolRegistryTest {
                 return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "late")
             }
         }
-        val registry = ToolRegistry(listOf(slow), executionTimeoutMillis = 10, maxResultCharacters = 8)
+        val registry = ToolRegistry(listOf(slow), executionTimeoutMillis = 10)
         val timedOut = registry.execute(
             ModelToolCall("timeout", "slow", "{\"text\":\"ok\"}"),
             context(ToolScope.MAIN_SESSION),
@@ -473,11 +473,12 @@ class ToolRegistryTest {
                 onProgress: suspend (ToolProgress) -> Unit,
             ) = ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "123456789012345")
         }
-        val bounded = ToolRegistry(listOf(longResult), maxResultCharacters = 8).execute(
+        val result = ToolRegistry(listOf(longResult)).execute(
             ModelToolCall("bounded", "long", "{\"text\":\"ok\"}"),
             context(ToolScope.MAIN_SESSION),
         )
-        assertEquals("12345678…[truncated]", bounded.content)
+        assertEquals(ToolResultStatus.SUCCESS, result.status)
+        assertEquals("123456789012345", result.content)
     }
 
     @Test

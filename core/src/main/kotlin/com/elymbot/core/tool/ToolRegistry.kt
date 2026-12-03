@@ -13,7 +13,11 @@ import com.elymbot.core.contract.ToolExecutionResult
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.contract.ToolRegistrationOwner
+import com.elymbot.core.contract.ToolResultMaterialization
+import com.elymbot.core.contract.ToolResultMaterializer
+import com.elymbot.core.contract.ToolResultPersistenceStatus
 import com.elymbot.core.contract.ToolResultStatus
+import com.elymbot.core.contract.ToolResultStoreErrorCode
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
 import kotlinx.coroutines.CancellationException
@@ -35,15 +39,14 @@ import kotlinx.serialization.json.longOrNull
 class ToolRegistry(
     sources: List<ToolSource>,
     private val executionTimeoutMillis: Long = DEFAULT_TOOL_TIMEOUT_MILLIS,
-    private val maxResultCharacters: Int = DEFAULT_MAX_RESULT_CHARACTERS,
     registrations: List<ToolRegistration> = emptyList(),
     private val accessPolicy: ToolAccessPolicy = BuiltInOnlyToolAccessPolicy,
+    private val resultMaterializer: ToolResultMaterializer = DefaultToolResultMaterializer(),
 ) {
     private val registrationsByName: Map<String, ToolRegistration>
 
     init {
         require(executionTimeoutMillis > 0)
-        require(maxResultCharacters > 0)
         val allRegistrations = sources.map { ToolRegistration(it) } + registrations
         val duplicateIds = allRegistrations.groupBy { it.source.definition.id }.filterValues { it.size > 1 }.keys
         require(duplicateIds.isEmpty()) { "Tool source IDs must be unique." }
@@ -84,30 +87,37 @@ class ToolRegistry(
         context: ToolExecutionContext,
         onExecutionState: suspend (Boolean) -> Unit = {},
     ): ToolExecutionResult {
-        if (call.callId.isBlank()) return rejected(call.callId, "Missing tool call ID.")
-        val registration = registrationsByName[call.name] ?: return rejected(call.callId, "Unknown tool.")
+        return executeMaterialized(call, context, onExecutionState).modelResult
+    }
+
+    /** Executes a tool and returns only its bounded model-facing result and storage metadata. */
+    suspend fun executeMaterialized(
+        call: ModelToolCall,
+        context: ToolExecutionContext,
+        onExecutionState: suspend (Boolean) -> Unit = {},
+    ): ToolResultMaterialization {
+        if (call.callId.isBlank()) return inlineMaterialization(rejected(call.callId, "Missing tool call ID."))
+        val registration = registrationsByName[call.name]
+            ?: return inlineMaterialization(rejected(call.callId, "Unknown tool."))
         val definition = registration.source.definition
-        if (context.scope !in definition.scopes) return rejected(call.callId, "Tool is not available in this session.")
+        if (context.scope !in definition.scopes) {
+            return inlineMaterialization(rejected(call.callId, "Tool is not available in this session."))
+        }
         val validationError = validateArguments(definition, call.argumentsJson)
-        if (validationError != null) return rejected(call.callId, validationError)
+        if (validationError != null) return inlineMaterialization(rejected(call.callId, validationError))
 
         val registeredContext = context.copy(installationIdentity = registration.installationIdentity())
         val callerJob = currentCoroutineContext()[Job]
         var started = false
-        return try {
+        val executionResult = try {
             onExecutionState(true)
             started = true
-            val result = withTimeout(executionTimeoutMillis) {
+            withTimeout(executionTimeoutMillis) {
                 when (authorize(registration, registeredContext)) {
                     ToolAccessDecision.Allowed -> registration.source.execute(call, registeredContext) { _ -> }
                     is ToolAccessDecision.Rejected -> rejected(call.callId, "Tool access is not available.")
                 }
             }
-            ToolExecutionResult(
-                callId = call.callId,
-                status = result.status,
-                content = bounded(result.content, maxResultCharacters),
-            )
         } catch (timeout: TimeoutCancellationException) {
             if (callerJob?.isActive == false) throw timeout
             ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "Tool execution timed out.")
@@ -124,7 +134,30 @@ class ToolRegistry(
                 }
             }
         }
+        if (isTrustedToolResultReader(registration)) {
+            return inlineMaterialization(executionResult)
+        }
+        return try {
+            resultMaterializer.materialize(registeredContext, executionResult)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ToolResultMaterialization(
+                modelResult = executionResult.copy(
+                    content = "The tool result could not be stored. The action may have taken effect; check its state before repeating it.",
+                ),
+                persistenceStatus = ToolResultPersistenceStatus.FAILED,
+                failureCode = ToolResultStoreErrorCode.STORAGE_UNAVAILABLE,
+            )
+        }
     }
+
+    private fun inlineMaterialization(result: ToolExecutionResult) =
+        ToolResultMaterialization(result, ToolResultPersistenceStatus.INLINE)
+
+    private fun isTrustedToolResultReader(registration: ToolRegistration): Boolean =
+        registration.owner == ToolRegistrationOwner.Host &&
+            registration.source.javaClass == ToolResultReadToolSource::class.java
 
     private fun validateArguments(definition: ToolDefinition, raw: String): String? {
         val schema = parseSchema(definition.parametersJsonSchema)
@@ -252,9 +285,6 @@ class ToolRegistry(
         installationIdentity = installationIdentity,
     )
 
-    private fun bounded(value: String, limit: Int): String =
-        if (value.length <= limit) value else value.take(limit) + "…[truncated]"
-
     private fun rejected(callId: String, reason: String) = ToolExecutionResult(
         callId = callId,
         status = ToolResultStatus.REJECTED,
@@ -263,6 +293,7 @@ class ToolRegistry(
 
     companion object {
         const val DEFAULT_TOOL_TIMEOUT_MILLIS = 10_000L
+        @Deprecated("Tool outputs are bounded by ToolResultPolicy.")
         const val DEFAULT_MAX_RESULT_CHARACTERS = 16_000
     }
 }

@@ -38,6 +38,8 @@ data class AgentRequest(
     val supplementalContext: List<AgentSupplementalContext> = emptyList(),
     /** Optional local time zone for turn-scoped time context, supplied by capable hosts. */
     val localTimeZoneId: String? = null,
+    /** Optional host-owned storage for tool outputs that exceed the model's inline result budget. */
+    val toolResultStore: ToolResultStore? = null,
 )
 
 enum class AgentTerminalStatus {
