@@ -130,6 +130,37 @@ class PluginPackageStagerTest {
                 assertEquals("1", System.getProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY))
                 assertTrue(File(context.filesDir, "plugin-packages/installed/$PLUGIN_ID").listFiles().orEmpty().isNotEmpty())
 
+                val installedPackage = File(context.filesDir, "plugin-packages/installed/$PLUGIN_ID")
+                    .listFiles().orEmpty().single()
+                val payloadRoot = File(installedPackage, "payload")
+                val signedManifest = File(installedPackage, "manifest.json").readBytes()
+                val signedSignature = File(installedPackage, "signature.bin").readBytes()
+                val signedPluginJar = File(payloadRoot, PLUGIN_JAR_PATH).readBytes()
+                val artProfile = File(payloadRoot, LEGACY_ART_PROFILE_PATH)
+                val artProfileBytes = byteArrayOf(0x70, 0x72, 0x6f, 0x66)
+                Files.createDirectories(artProfile.parentFile!!.toPath())
+                PluginPackageStager(context).verifyInstalledPackage(installedPackage, fixture.expectation())
+                artProfile.writeBytes(artProfileBytes)
+
+                val unsignedPayload = File(artProfile.parentFile, "unsigned.bin").apply {
+                    writeBytes(byteArrayOf(0x01))
+                }
+                val unsignedPayloadFailure = runCatching {
+                    manager.enable(PLUGIN_ID, fixture.expectation())
+                }.exceptionOrNull()
+                assertTrue("Unrelated installed files must remain rejected", unsignedPayloadFailure is PluginPackageException)
+                assertTrue(unsignedPayload.delete())
+
+                assertTrue(artProfile.delete())
+                val profileTarget = File(fixture.root, "profile-target.prof").apply { writeBytes(artProfileBytes) }
+                Files.createSymbolicLink(artProfile.toPath(), profileTarget.toPath())
+                val symbolicProfileFailure = runCatching {
+                    manager.enable(PLUGIN_ID, fixture.expectation())
+                }.exceptionOrNull()
+                assertTrue("Symbolic ART profiles must remain rejected", symbolicProfileFailure is PluginPackageException)
+                Files.delete(artProfile.toPath())
+                artProfile.writeBytes(artProfileBytes)
+
                 System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
                 val retried = manager.enable(PLUGIN_ID, fixture.expectation())
                 assertEquals(PluginInstanceAvailability.ACTIVE, retried.availability)
@@ -137,8 +168,14 @@ class PluginPackageStagerTest {
                 assertTrue(manager.isActive(originalIdentity))
                 assertEquals("2", System.getProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY))
                 assertEquals(originalIdentity.instanceId, System.getProperty(SYNTHETIC_PREPARED_INSTANCE_PROPERTY))
+                assertRuntimeJarCopy(signedPluginJar, originalIdentity.instanceId)
+                assertArrayEquals(signedManifest, File(installedPackage, "manifest.json").readBytes())
+                assertArrayEquals(signedSignature, File(installedPackage, "signature.bin").readBytes())
+                assertArrayEquals(signedPluginJar, File(payloadRoot, PLUGIN_JAR_PATH).readBytes())
+                assertArrayEquals(artProfileBytes, artProfile.readBytes())
 
-                val registration = manager.activeRegistrations().single()
+                val registration = manager.activeRegistrations()
+                    .single { it.owner == ToolRegistrationOwner.Plugin(originalIdentity) }
                 assertEquals("synthetic.runtime-tool", registration.source.definition.id)
                 assertEquals("synthetic_runtime_tool", registration.source.definition.name)
                 assertEquals(ToolRegistrationOwner.Plugin(originalIdentity), registration.owner)
@@ -156,6 +193,7 @@ class PluginPackageStagerTest {
                     reenabled.installationIdentity.instanceId,
                     System.getProperty(SYNTHETIC_PREPARED_INSTANCE_PROPERTY),
                 )
+                assertRuntimeJarCopy(signedPluginJar, reenabled.installationIdentity.instanceId)
 
                 val invalidUpdate = fixture.createPackage(
                     payload = readTestDex(),
@@ -167,26 +205,37 @@ class PluginPackageStagerTest {
                 }.exceptionOrNull()
                 assertTrue("Invalid candidate should fail preparation", updateFailure is PluginRuntimeLoadException)
                 assertTrue(manager.isActive(reenabled.installationIdentity))
-                assertEquals("1.2.3", manager.statusSnapshot().single().version)
+                assertEquals("1.2.3", manager.statusSnapshot().single { it.pluginId == PLUGIN_ID }.version)
 
                 val restored = PluginRuntimeManager(context)
                 recoveredManager = restored
                 val restoredStatuses = restored.restore { reference ->
-                    fixture.expectation(pluginId = reference.pluginId, version = reference.version)
+                    if (reference.pluginId == PLUGIN_ID) {
+                        fixture.expectation(pluginId = reference.pluginId, version = reference.version)
+                    } else {
+                        null
+                    }
                 }
-                val restoredStatus = restoredStatuses.single()
+                val restoredStatus = restoredStatuses.single { it.pluginId == PLUGIN_ID }
                 assertEquals(reenabled.installationIdentity, restoredStatus.installationIdentity)
                 assertEquals(PluginInstanceAvailability.ACTIVE, restoredStatus.availability)
                 assertTrue(restored.isActive(reenabled.installationIdentity))
                 assertEquals(
                     ToolRegistrationOwner.Plugin(reenabled.installationIdentity),
-                    restored.activeRegistrations().single().owner,
+                    restored.activeRegistrations()
+                        .single { it.owner == ToolRegistrationOwner.Plugin(reenabled.installationIdentity) }
+                        .owner,
                 )
                 assertEquals("4", System.getProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY))
                 assertEquals(
                     reenabled.installationIdentity.instanceId,
                     System.getProperty(SYNTHETIC_PREPARED_INSTANCE_PROPERTY),
                 )
+                assertRuntimeJarCopy(signedPluginJar, reenabled.installationIdentity.instanceId)
+                assertArrayEquals(signedManifest, File(installedPackage, "manifest.json").readBytes())
+                assertArrayEquals(signedSignature, File(installedPackage, "signature.bin").readBytes())
+                assertArrayEquals(signedPluginJar, File(payloadRoot, PLUGIN_JAR_PATH).readBytes())
+                assertArrayEquals(artProfileBytes, artProfile.readBytes())
             }
         } finally {
             System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
@@ -219,6 +268,19 @@ class PluginPackageStagerTest {
     private fun assertNoStagedPackage() {
         val stagingRoot = File(context.filesDir, "plugin-packages/staging")
         assertTrue(stagingRoot.listFiles().orEmpty().isEmpty())
+    }
+
+    private fun assertRuntimeJarCopy(expectedJar: ByteArray, instanceId: String) {
+        val runtimeJar = File(context.codeCacheDir, "plugin-runtime/$PLUGIN_ID/$instanceId/$PLUGIN_JAR_PATH")
+        assertTrue("Runtime jar copy should exist in host code cache", runtimeJar.isFile)
+        assertFalse("Runtime jar copy should be read-only", runtimeJar.canWrite())
+        assertArrayEquals(expectedJar, runtimeJar.readBytes())
+        ZipFile(runtimeJar).use { jar ->
+            assertArrayEquals(
+                ROOTFS_FIXTURE_CONTENT.toByteArray(StandardCharsets.UTF_8),
+                jar.getInputStream(jar.getEntry(ROOTFS_FIXTURE_ENTRY)).use { it.readBytes() },
+            )
+        }
     }
 
     private fun readTestDex(): ByteArray {
@@ -319,6 +381,9 @@ class PluginPackageStagerTest {
                 output.putNextEntry(entry)
                 output.write(dexBytes)
                 output.closeEntry()
+                output.putNextEntry(ZipEntry(ROOTFS_FIXTURE_ENTRY))
+                output.write(ROOTFS_FIXTURE_CONTENT.toByteArray(StandardCharsets.UTF_8))
+                output.closeEntry()
             }
             return outputBytes.toByteArray()
         }
@@ -339,6 +404,9 @@ class PluginPackageStagerTest {
         const val HOST_API = "host-api-test-1"
         const val ABI = "arm64-v8a"
         const val PLUGIN_JAR_PATH = "plugin.jar"
+        const val LEGACY_ART_PROFILE_PATH = "oat/plugin.jar.cur.prof"
+        const val ROOTFS_FIXTURE_ENTRY = "rootfs/etc/fixture.txt"
+        const val ROOTFS_FIXTURE_CONTENT = "fixture rootfs resource"
         const val PLUGIN_FIXTURE_DEX_ASSET = "plugin-fixtures/signed-dex-plugin.dex"
         const val SYNTHETIC_ENTRY_CLASS = "com.elymbot.testfixture.SignedDexPluginEntrypoint"
     }

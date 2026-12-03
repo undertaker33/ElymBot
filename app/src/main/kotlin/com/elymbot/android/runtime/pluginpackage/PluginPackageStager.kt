@@ -132,7 +132,18 @@ internal class PluginPackageStager(context: Context) {
             }
             val actualPayloadPaths = collectPayloadPaths(payloadRoot)
             val expectedPayloadPaths = manifest.files.map { it.path }.toSet()
-            if (actualPayloadPaths != expectedPayloadPaths) reject("Installed plugin files do not match the signed manifest")
+            val unmanifestedPayloadPaths = actualPayloadPaths - expectedPayloadPaths
+            if (!actualPayloadPaths.containsAll(expectedPayloadPaths) ||
+                (unmanifestedPayloadPaths.isNotEmpty() && unmanifestedPayloadPaths != setOf(LEGACY_ART_PROFILE_PATH))
+            ) {
+                reject("Installed plugin files do not match the signed manifest")
+            }
+            if (LEGACY_ART_PROFILE_PATH in unmanifestedPayloadPaths) {
+                val artProfile = File(payloadRoot, LEGACY_ART_PROFILE_PATH)
+                if (!artProfile.isFile || Files.isSymbolicLink(artProfile.toPath())) {
+                    reject("Installed plugin ART profile is not a regular file")
+                }
+            }
 
             for (file in manifest.files) {
                 currentCoroutineContext().ensureActive()
@@ -510,7 +521,9 @@ internal class PluginPackageStager(context: Context) {
         var totalBytes = 0L
         fun visit(directory: File, prefix: String) {
             val children = directory.listFiles() ?: reject("Installed plugin payload cannot be read")
-            if (children.isEmpty()) reject("Installed plugin payload contains an empty directory")
+            if (children.isEmpty() && prefix != LEGACY_ART_DIRECTORY_PATH) {
+                reject("Installed plugin payload contains an empty directory")
+            }
             for (child in children) {
                 if (Files.isSymbolicLink(child.toPath())) reject("Installed plugin payload contains a symbolic link")
                 val relative = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
@@ -664,6 +677,8 @@ internal class PluginPackageStager(context: Context) {
         const val SIGNATURE_ENTRY = "signature.bin"
         const val PAYLOAD_DIRECTORY = "payload"
         const val PLUGIN_JAR_PATH = "plugin.jar"
+        const val LEGACY_ART_DIRECTORY_PATH = "oat"
+        const val LEGACY_ART_PROFILE_PATH = "oat/plugin.jar.cur.prof"
         const val PACKAGE_ROOT_NAME = "plugin-packages"
         const val INSTALLED_DIRECTORY_NAME = "installed"
         const val STAGING_DIRECTORY_NAME = "staging"

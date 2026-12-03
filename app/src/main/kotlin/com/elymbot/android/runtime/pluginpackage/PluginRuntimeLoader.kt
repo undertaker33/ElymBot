@@ -12,6 +12,8 @@ import java.io.File
 import java.io.IOException
 import java.lang.reflect.Modifier
 import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 import java.util.Enumeration
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -38,9 +40,10 @@ internal class PluginRuntimeLoader(context: Context) {
             verifyDexArchive(pluginJar)
             val dataDirectory = pluginDataDirectory(installationIdentity)
             optimizedDirectory = createOptimizedDirectory(installationIdentity)
+            val runtimePluginJar = copyVerifiedPluginJar(pluginJar, stagedPackage, optimizedDirectory)
 
             val classLoader = DexClassLoader(
-                pluginJar.absolutePath,
+                runtimePluginJar.absolutePath,
                 optimizedDirectory.absolutePath,
                 null,
                 PluginEntrypoint::class.java.classLoader,
@@ -100,6 +103,49 @@ internal class PluginRuntimeLoader(context: Context) {
             reject("Verified plugin archive is unavailable or writable")
         }
         return pluginJar
+    }
+
+    private fun copyVerifiedPluginJar(
+        sourceJar: File,
+        stagedPackage: StagedPluginPackage,
+        runtimeDirectory: File,
+    ): File {
+        val signedFile = stagedPackage.manifest.files.singleOrNull { it.path == PLUGIN_JAR_PATH }
+            ?: reject("Signed plugin archive is missing from the manifest")
+        if (signedFile.size !in 1L..MAX_PLUGIN_JAR_BYTES) {
+            reject("Signed plugin archive has an invalid size")
+        }
+
+        val runtimeJar = File(runtimeDirectory, PLUGIN_JAR_PATH)
+        val digest = MessageDigest.getInstance(SHA256_ALGORITHM)
+        var copied = 0L
+        Files.newInputStream(sourceJar.toPath()).use { input ->
+            Files.newOutputStream(
+                runtimeJar.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+            ).use { output ->
+                val buffer = ByteArray(COPY_BUFFER_BYTES)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    copied += count
+                    if (copied > signedFile.size) reject("Plugin archive changed while being copied")
+                    digest.update(buffer, 0, count)
+                    output.write(buffer, 0, count)
+                }
+            }
+        }
+        if (copied != signedFile.size || digest.digest().toHex() != signedFile.sha256) {
+            reject("Plugin archive does not match its signed manifest")
+        }
+        if (!runtimeJar.isFile || runtimeJar.length() != signedFile.size ||
+            !runtimeJar.setReadOnly() || runtimeJar.canWrite() ||
+            !runtimeJar.canonicalFile.toPath().startsWith(runtimeDirectory.canonicalFile.toPath())
+        ) {
+            reject("Host plugin archive cache could not be made read-only")
+        }
+        return runtimeJar.canonicalFile
     }
 
     private fun verifyDexArchive(pluginJar: File) {
@@ -178,6 +224,17 @@ internal class PluginRuntimeLoader(context: Context) {
 
     private fun reject(message: String): Nothing = throw PluginRuntimeLoadException(message)
 
+    private fun ByteArray.toHex(): String {
+        val digits = "0123456789abcdef"
+        val result = CharArray(size * 2)
+        forEachIndexed { index, byte ->
+            val value = byte.toInt() and 0xff
+            result[index * 2] = digits[value ushr 4]
+            result[index * 2 + 1] = digits[value and 0x0f]
+        }
+        return String(result)
+    }
+
     internal class LoadedPluginRuntime internal constructor(
         val manifest: PluginPackageManifest,
         val installationIdentity: ToolInstallationIdentity,
@@ -207,6 +264,9 @@ internal class PluginRuntimeLoader(context: Context) {
         const val PLUGIN_JAR_PATH = "plugin.jar"
         const val CLASSES_DEX_ENTRY = "classes.dex"
         const val OPTIMIZED_DIRECTORY_NAME = "plugin-runtime"
+        const val SHA256_ALGORITHM = "SHA-256"
+        const val COPY_BUFFER_BYTES = 16 * 1024
+        const val MAX_PLUGIN_JAR_BYTES = 64 * 1024 * 1024L
         const val PACKAGE_ROOT_NAME = "plugin-packages"
         const val DATA_DIRECTORY_NAME = "data"
         const val MAX_PLUGIN_DEX_BYTES = 64 * 1024 * 1024L

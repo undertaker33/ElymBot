@@ -249,3 +249,13 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - 两端均匿名完整下载 APK 与 QQ 签名插件，HTTP 200，文件名、字节数和 SHA-256 与[发布候选](#alpha-3-release-candidate-2026-12-03)一致。定时任务沿用原发布资产。
 - 签名索引同步到 GitHub `release-index` 的 `7c75a45` 与 Gitee `main` 的 `73233ad`。GitHub Raw 在缓存刷新后与 Gitee Raw 匿名返回同一份 8,801 字节索引，SHA-256 为 `c7f3d5187a4d3728fd742c5d7c251894f3472b88a51b5fdf101d26b685674498`，两份响应均使用 App 内官方根 DER 验签通过。
 - Alpha App 条目为 `0.2.0-alpha.3`、`versionCode=4`。目录保留 QQ 与定时任务的 Alpha.1、Alpha.2 各两项，按首次随发宿主回填门槛 2、3，并加入门槛为 4 的 `qq@0.1.0-alpha.3`。Alpha.2 用户按更新日志手动覆盖安装。
+
+<a id="alpha-3-release-qa-2026-12-04"></a>
+
+## 2026-12-04 · Alpha.3 正式插件生命周期、宿主恢复与立即运行
+
+- **正式插件市场。** 魅族 20 Pro、Android 16、ARM64 的独立临时用户使用 Alpha Debug 宿主，从公开签名目录安装 `qq@0.1.0-alpha.2`。宿主 versionCode 3 时，Alpha.3 详情显示需要宿主 `0.2.0-alpha.3 (4)`，无安装入口。宿主升级到 4 后，市场仍将 QQ 聚合为一项，升级到公开签名的 `qq@0.1.0-alpha.3`，可查旧版详情。随后从正式插件页停用、卸载及重装，重装后显示已启用。
+- **宿主恢复修复。** Android 16 在已加载的安装载荷旁生成 `payload/oat/plugin.jar.cur.prof`，升级宿主后同一路径也可留下空 `oat` 目录。旧校验会判定为未签名载荷并使插件不可用。恢复时只容忍这两个已观察到的旧状态，其余额外文件及符号链接继续拒绝。DexClassLoader 从宿主代码缓存中加载经大小和 SHA-256 复核的只读 JAR 副本。临时用户覆盖升级到修复 Debug 包后，原正式签名 QQ 插件重开恢复为「已启用」，无需重装。通过 ADB 确认缓存中的只读 JAR 与签名载荷大小一致。
+- **构建与仪器测试。** `:app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest` 使用 Alpha 频道、versionCode 4、`0.2.0-alpha.3-art-validation`，JVM 43/43 通过，两个 APK 构建通过。修复后的魅族定向仪器测试 3/3 通过，覆盖签名插件升级失败保留旧版、旧 profile 与空目录恢复及反例、立即运行主会话只留一轮。立即运行用例使用签名的定时任务测试插件和合成目标，两个外部目标各有一条记录，失效后分别标记 `STALE`，App 历史不重复。此前同机通过的两个 App OTA 下载与校验用例沿用为合成证据。一次真实模型的响应格式异常缺少原始响应证据，具体原因仍待确认。
+- **公开 App 更新。** 在同一隔离用户使用支持新索引格式、正式 Release 签名的 versionCode 3 起点包。「关于」通过公开索引提示可更新至 Alpha.3，下载操作进入系统安装来源权限流程。Flyme 安装器首次启动提示需用户确认联网，停在确认前。公开 App OTA 完整下载与安装、新版真机 QQ 登录和消息互通仍待验。
+- **清理。** 原用户正式 Alpha.2 APK 已恢复，原用户应用数据保留。已切回原用户，确认测试用户及其数据已清除。
