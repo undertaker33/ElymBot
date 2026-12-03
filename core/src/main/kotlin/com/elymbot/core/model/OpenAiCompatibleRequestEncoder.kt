@@ -63,6 +63,11 @@ internal object OpenAiCompatibleRequestEncoder {
                     throw ModelRequestException.Protocol("A tool result is missing its call ID.")
                 }
             }
+            if (message.reasoningContent != null &&
+                (message.role != ModelRole.ASSISTANT || message.toolCalls.isEmpty())
+            ) {
+                throw ModelRequestException.Protocol("Provider reasoning is only valid on an assistant tool-call message.")
+            }
         }
         if (request.tools.map(ModelToolDefinition::name).any(String::isBlank)) {
             throw ModelRequestException.Protocol("A tool definition has no name.")
@@ -85,6 +90,7 @@ internal object OpenAiCompatibleRequestEncoder {
             content?.let { put("content", it) }
             if (message.role == ModelRole.TOOL) put("tool_call_id", message.toolCallId.orEmpty())
             if (message.role == ModelRole.ASSISTANT && message.toolCalls.isNotEmpty()) {
+                message.reasoningContent?.let { put("reasoning_content", it) }
                 put("tool_calls", buildJsonArray { message.toolCalls.forEach { add(serializeToolCall(it)) } })
             }
         }

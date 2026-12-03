@@ -224,7 +224,7 @@ class ReplyRuntimeMockWebServerTest {
     }
 
     @Test
-    fun emptyStopIsExplicitSilenceButOrdinaryTextWithoutReplyIsControlledFailure() = runBlocking {
+    fun emptyStopIsExplicitSilenceButOrdinaryTextFallsBackAfterOneCorrection() = runBlocking {
         Fixture().use { silent ->
             silent.answer(completion(null))
             val events = silent.run()
@@ -241,9 +241,9 @@ class ReplyRuntimeMockWebServerTest {
             val events = plainText.run()
             val finished = events.filterIsInstance<AgentEvent.Finished>().single()
             val requests = List(2) { plainText.takeRequest() }
-            assertEquals(AgentTerminalStatus.FAILED, finished.status)
+            assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
             assertFalse(finished.successfulSilence)
-            assertEquals(com.elymbot.core.contract.AgentFailureKind.PROTOCOL, finished.failure?.kind)
+            assertEquals(listOf("still ordinary response"), plainText.submissions.single().messages.map(ReplyMessage::text))
             assertTrue(events.none { it is AgentEvent.AssistantFeedback })
             assertTrue(requests[1].toString().contains("previous model turn returned ordinary assistant text"))
             assertTrue(requests[1].toString().contains("Do not emit ordinary assistant text"))

@@ -84,10 +84,12 @@ internal object OpenAiCompatibleResponseDecoder {
         if (finish == ModelFinishReason.TOOL_CALLS && toolCalls.isEmpty()) {
             throw ModelRequestException.Protocol("The chat completion ended with tool_calls but returned no calls.")
         }
-        if (finish == ModelFinishReason.STOP && toolCalls.isNotEmpty()) {
-            throw ModelRequestException.Protocol("The chat completion ended normally with an incomplete tool-call batch.")
+        val compatibleFinish = if (finish == ModelFinishReason.STOP && toolCalls.isNotEmpty()) {
+            ModelFinishReason.TOOL_CALLS
+        } else {
+            finish
         }
-        return ModelResponse(text, finish, toolCalls)
+        return ModelResponse(text, compatibleFinish, toolCalls, parseReasoningContent(message))
     }
 
     fun responseFailure(response: Response, connection: ModelServiceConnection): ModelRequestException {
@@ -118,7 +120,11 @@ internal object OpenAiCompatibleResponseDecoder {
     }
 
     private fun parseCompletedToolCalls(message: JsonObject): List<ModelToolCall> {
-        val elements = message["tool_calls"] as? JsonArray ?: return emptyList()
+        val elements = when (val rawCalls = message["tool_calls"]) {
+            null, JsonNull -> return emptyList()
+            is JsonArray -> rawCalls
+            else -> throw ModelRequestException.Protocol("The chat completion contains an invalid tool-call batch.")
+        }
         val ids = HashSet<String>()
         return elements.map { element ->
             val call = element as? JsonObject
@@ -136,6 +142,11 @@ internal object OpenAiCompatibleResponseDecoder {
             ModelToolCall(id, name, function.argumentJson("arguments"))
         }
     }
+
+    private fun parseReasoningContent(message: JsonObject): String? =
+        (message["reasoning_content"] as? JsonPrimitive)
+            ?.takeIf(JsonPrimitive::isString)
+            ?.content
 
     internal fun parseFinishReason(raw: String): ModelFinishReason = when (raw) {
         "stop" -> ModelFinishReason.STOP

@@ -202,10 +202,10 @@ class ReplyToolSource(
     companion object {
         const val TOOL_NAME = "reply"
         const val MAX_MESSAGES_PER_CALL = 8
-        const val MAX_MESSAGE_CHARACTERS = 4_000
-        const val MAX_TOTAL_CHARACTERS_PER_CALL = 12_000
+        const val MAX_MESSAGE_CHARACTERS = 32_000
+        const val MAX_TOTAL_CHARACTERS_PER_CALL = 64_000
         const val MAX_SUGGESTED_DELAY_MILLIS = 30_000
-        const val MAX_ARGUMENT_CHARACTERS = 32_768
+        const val MAX_ARGUMENT_CHARACTERS = 131_072
 
         private const val PARAMETERS_SCHEMA = """
             {
@@ -218,7 +218,7 @@ class ReplyToolSource(
                   "items": {
                     "type": "object",
                     "properties": {
-                      "text": {"type": "string", "maxLength": 4000},
+                      "text": {"type": "string", "maxLength": 32000},
                       "delayMillis": {
                         "type": "integer",
                         "minimum": 0,

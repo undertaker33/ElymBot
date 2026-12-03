@@ -66,7 +66,23 @@ data class ModelMessage(
     val content: List<ModelContentPart>,
     val toolCallId: String? = null,
     val toolCalls: List<ModelToolCall> = emptyList(),
-)
+) {
+    private var providerReasoningContent: String? = null
+
+    /** Same-turn provider metadata used only while replaying an assistant tool call. */
+    val reasoningContent: String?
+        get() = providerReasoningContent
+
+    constructor(
+        role: ModelRole,
+        content: List<ModelContentPart>,
+        toolCallId: String?,
+        toolCalls: List<ModelToolCall>,
+        reasoningContent: String?,
+    ) : this(role, content, toolCallId, toolCalls) {
+        providerReasoningContent = reasoningContent
+    }
+}
 
 data class ModelToolDefinition(
     val name: String,
@@ -98,7 +114,22 @@ data class ModelResponse(
     val text: String,
     val finishReason: ModelFinishReason,
     val toolCalls: List<ModelToolCall> = emptyList(),
-)
+) {
+    private var providerReasoningContent: String? = null
+
+    /** Provider reasoning kept only for same-turn assistant tool-call history. */
+    val reasoningContent: String?
+        get() = providerReasoningContent
+
+    constructor(
+        text: String,
+        finishReason: ModelFinishReason,
+        toolCalls: List<ModelToolCall>,
+        reasoningContent: String?,
+    ) : this(text, finishReason, toolCalls) {
+        providerReasoningContent = reasoningContent
+    }
+}
 
 /**
  * A typed, sanitized failure from a model request. Caller cancellation remains a

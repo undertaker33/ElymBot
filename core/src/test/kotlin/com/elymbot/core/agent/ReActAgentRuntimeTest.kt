@@ -48,8 +48,12 @@ import com.elymbot.core.contract.ToolProgress
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolResultStatus
+import com.elymbot.core.contract.ToolResultPage
+import com.elymbot.core.contract.ToolResultReference
+import com.elymbot.core.contract.ToolResultStore
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
+import com.elymbot.core.tool.ReplyToolSource
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -66,6 +70,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReActAgentRuntimeTest {
+    @Test
+    fun advertisesToolResultReadOnlyWhenTheHostProvidesAStore() = runTest {
+        val store = object : ToolResultStore {
+            override suspend fun persist(sessionId: String, content: String): ToolResultReference =
+                error("Not used")
+
+            override suspend fun readPage(
+                sessionId: String,
+                ref: String,
+                offset: Long,
+                limitBytes: Int,
+            ): ToolResultPage = error("Not used")
+        }
+        val withStore = FakeGateway { _, _ -> ModelResponse("", ModelFinishReason.STOP) }
+        val withoutStore = FakeGateway { _, _ -> ModelResponse("", ModelFinishReason.STOP) }
+
+        val withStoreEvents = runtime(withStore).run(request().copy(toolResultStore = store)).toList()
+        val withoutStoreEvents = runtime(withoutStore).run(request()).toList()
+
+        assertEquals(AgentTerminalStatus.COMPLETED, (withStoreEvents.last() as AgentEvent.Finished).status)
+        assertEquals(AgentTerminalStatus.COMPLETED, (withoutStoreEvents.last() as AgentEvent.Finished).status)
+        assertTrue(withStore.requests.single().tools.any { it.name == "ToolResultRead" })
+        assertFalse(withoutStore.requests.single().tools.any { it.name == "ToolResultRead" })
+    }
+
     @Test
     fun executesToolBatchInOrderReturnsResultsByIdAndContinues() = runTest {
         val gateway = FakeGateway { call, _ ->
@@ -114,6 +143,38 @@ class ReActAgentRuntimeTest {
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
         assertFalse((events.last() as AgentEvent.Finished).successfulSilence)
         assertTrue(events.all { it.executionId == "execution-1" && it.attemptId == "attempt-1" })
+    }
+
+    @Test
+    fun carriesProviderReasoningOnlyWithSameTurnAssistantToolCallHistory() = runTest {
+        val call = ModelToolCall("lookup-id", "lookup", "{}")
+        val reasoning = "Compare the lookup result with the current question."
+        val gateway = FakeGateway { callNumber, _ ->
+            if (callNumber == 1) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(call),
+                            reasoningContent = reasoning,
+                        ),
+                    )
+                }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+
+        val events = runtime(gateway)
+            .run(request(toolSources = listOf(RecordingTool("lookup", mutableListOf()))))
+            .toList()
+        val assistantToolCall = gateway.requests[1].messages.single { message ->
+            message.role == ModelRole.ASSISTANT && message.toolCalls.singleOrNull()?.callId == call.callId
+        }
+
+        assertEquals(reasoning, assistantToolCall.reasoningContent)
+        assertTrue(events.none { it is AgentEvent.AssistantFeedback && it.text.contains(reasoning) })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
     }
 
     @Test
@@ -588,8 +649,9 @@ class ReActAgentRuntimeTest {
         assertTrue(correctionPrompt.contains("reply"))
         assertTrue(correctionPrompt.contains("was withheld and was not delivered"))
         assertTrue(correctionPrompt.contains("Do not emit ordinary assistant text"))
-        assertEquals("Active persona: Persona\nBe helpful.", correctionSystemMessages[1])
-        assertTrue(correctionSystemMessages[2].contains("previous model turn returned ordinary assistant text"))
+        assertEquals(1, correctionSystemMessages.size)
+        assertTrue(correctionSystemMessages.single().contains("Active persona: Persona\nBe helpful."))
+        assertTrue(correctionSystemMessages.single().contains("previous model turn returned ordinary assistant text"))
         assertFalse(followUpPrompt.contains("previous model turn returned ordinary assistant text"))
         assertFalse(correctionRequest.messages.flatMap { it.content }
             .filterIsInstance<ModelContentPart.Text>().any { it.value.contains(rawBody) })
@@ -602,17 +664,20 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
-    fun replyModeFailsProtocolWhenCorrectedResponseIsStillPlainText() = runTest {
-        val rawBodies = listOf("first private body", "second private body")
+    fun replyModeFallsBackAfterOneCorrectionAndSplitsLongPlainText() = runTest {
+        val privateFirstBody = "first private body"
+        val longPlainText = "🧭界".repeat(16_000)
         val gateway = FakeGateway { call, _ ->
             modelResponse {
-                emit(ModelResponsePart.Text(rawBodies[call - 1]))
+                emit(ModelResponsePart.Text(if (call == 1) privateFirstBody else longPlainText))
                 emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
             }
         }
+        val submissions = mutableListOf<com.elymbot.core.contract.ReplySubmission>()
         val input = request().copy(
             currentInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("请回答。"))),
             replySubmitter = com.elymbot.core.contract.ReplySubmitter {
+                submissions += it
                 com.elymbot.core.contract.ReplySubmissionResult.Accepted(emptyList())
             },
         )
@@ -628,10 +693,81 @@ class ReActAgentRuntimeTest {
         assertEquals(2, gateway.requests.size)
         assertTrue(correctionPrompt.contains("reply"))
         assertFalse(gateway.requests[1].messages.flatMap { it.content }
-            .filterIsInstance<ModelContentPart.Text>().any { text -> rawBodies.any { text.value.contains(it) } })
+            .filterIsInstance<ModelContentPart.Text>().any { text -> text.value.contains(privateFirstBody) })
         assertTrue(events.none { it is AgentEvent.AssistantFeedback })
-        assertEquals(AgentTerminalStatus.FAILED, finish.status)
-        assertEquals(AgentFailureKind.PROTOCOL, finish.failure?.kind)
+        assertEquals(AgentTerminalStatus.COMPLETED, finish.status)
+        assertEquals(1, submissions.size)
+        assertEquals(longPlainText, submissions.single().messages.joinToString("") { it.text })
+        assertTrue(submissions.single().messages.size > 1)
+        assertTrue(submissions.single().messages.all { it.text.length <= ReplyToolSource.MAX_MESSAGE_CHARACTERS })
+        assertTrue(submissions.single().messages.all { !Character.isHighSurrogate(it.text.last()) })
+        assertTrue(submissions.single().messages.all { !Character.isLowSurrogate(it.text.first()) })
+        assertEquals("host-reply-fallback", submissions.single().context.toolCallId)
+    }
+
+    @Test
+    fun replyModeSkipsWhitespaceOnlyFallbackChunksInsteadOfFailingAValidReply() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            modelResponse {
+                emit(ModelResponsePart.Text(if (call == 1) "private response" else " ".repeat(32_001) + "Delivered."))
+                emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
+            }
+        }
+        val submissions = mutableListOf<com.elymbot.core.contract.ReplySubmission>()
+        val input = request().copy(
+            replySubmitter = ReplySubmitter {
+                submissions += it
+                ReplySubmissionResult.Accepted(emptyList())
+            },
+        )
+
+        val events = runtime(gateway).run(input).toList()
+
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(1, submissions.size)
+        assertTrue(submissions.single().messages.none { it.text.isBlank() })
+        assertEquals("Delivered.", submissions.single().messages.joinToString("") { it.text }.trimStart())
+    }
+
+    @Test
+    fun replyModeCorrectsArgumentsMustBeJsonObjectRejection() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("bad-reply", "reply", "not-json")),
+                        ),
+                    )
+                }
+                2 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("good-reply", "reply", """{"messages":[{"text":"Corrected."}]}""")),
+                        ),
+                    )
+                }
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val submissions = mutableListOf<com.elymbot.core.contract.ReplySubmission>()
+        val input = request().copy(
+            replySubmitter = ReplySubmitter {
+                submissions += it
+                ReplySubmissionResult.Accepted(listOf("accepted"))
+            },
+        )
+
+        val events = runtime(gateway).run(input).toList()
+        val correctionText = gateway.requests[1].messages.first { it.role == ModelRole.SYSTEM }
+            .content.filterIsInstance<ModelContentPart.Text>().single().value
+
+        assertEquals(3, gateway.requests.size)
+        assertTrue(correctionText.contains("Rejected results were not accepted"))
+        assertEquals(listOf("Corrected."), submissions.single().messages.map { it.text })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
     }
 
     @Test
@@ -821,7 +957,7 @@ class ReActAgentRuntimeTest {
 
         runtime(gateway, clock = clock).run(input).toList()
 
-        val timeMessages = gateway.requests.map { request -> request.messages.last() }
+        val timeMessages = gateway.requests.map { request -> request.messages.first() }
         val timeTexts = timeMessages.map { message ->
             assertEquals(ModelRole.SYSTEM, message.role)
             message.content.filterIsInstance<ModelContentPart.Text>().single().value
@@ -829,12 +965,8 @@ class ReActAgentRuntimeTest {
         val expected = "Current local date and time: 2025-04-05T21:06 [Asia/Shanghai]"
 
         assertEquals(1, clock.reads)
-        assertEquals(listOf(expected, expected), timeTexts)
-        assertTrue(gateway.requests.all { request ->
-            request.messages.take(2).none { message ->
-                message.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains(expected) }
-            }
-        })
+        assertTrue(timeTexts.all { expected in it })
+        assertTrue(gateway.requests.all { request -> request.messages.count { it.role == ModelRole.SYSTEM } == 1 })
     }
 
     @Test
@@ -1067,6 +1199,7 @@ class ReActAgentRuntimeTest {
         data class Terminal(
             val finishReason: ModelFinishReason,
             val toolCalls: List<ModelToolCall> = emptyList(),
+            val reasoningContent: String? = null,
         ) : ModelResponsePart
     }
 
@@ -1083,7 +1216,7 @@ class ReActAgentRuntimeTest {
 
         fun build(): ModelResponse {
             val result = terminal ?: error("A fake model response needs a terminal result.")
-            return ModelResponse(text.toString(), result.finishReason, result.toolCalls)
+            return ModelResponse(text.toString(), result.finishReason, result.toolCalls, result.reasoningContent)
         }
     }
 

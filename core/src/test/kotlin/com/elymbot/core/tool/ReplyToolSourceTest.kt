@@ -85,6 +85,29 @@ class ReplyToolSourceTest {
                 "Additional pause after the host's length-based typing interval",
             ),
         )
+        assertTrue(definition.parametersJsonSchema.contains("\"maxLength\": 32000"))
+    }
+
+    @Test
+    fun acceptsAndDurablySubmitsReplyLongerThanFourThousandCharacters() = runBlocking {
+        val text = "长回复。".repeat(1_500)
+        var submission: ReplySubmission? = null
+        val source = ReplyToolSource(ReplySubmitter {
+            submission = it
+            ReplySubmissionResult.Accepted(listOf("message-1"))
+        })
+        val arguments = buildJsonObject {
+            put("messages", buildJsonArray {
+                add(buildJsonObject { put("text", text) })
+            })
+        }.toString()
+
+        val result = source.execute(replyCall("long-reply", arguments), executionContext()) {}
+
+        assertEquals(ToolResultStatus.SUCCESS, result.status)
+        assertEquals(text, submission?.messages?.single()?.text)
+        assertTrue(text.length > 4_000)
+        assertTrue(text.length <= ReplyToolSource.MAX_MESSAGE_CHARACTERS)
     }
 
     @Test
@@ -99,7 +122,7 @@ class ReplyToolSourceTest {
         val registry = ToolRegistry(listOf(source))
         val arguments = buildJsonObject {
             put("messages", buildJsonArray {
-                repeat(4) {
+                repeat(3) {
                     add(buildJsonObject {
                         put("text", "x".repeat(ReplyToolSource.MAX_MESSAGE_CHARACTERS))
                         put("delayMillis", 0)
@@ -120,7 +143,7 @@ class ReplyToolSourceTest {
         )
 
         assertEquals(ToolResultStatus.REJECTED, result.status)
-        assertTrue(result.content.contains("messages[3].text"))
+        assertTrue(result.content.contains("messages[2].text"))
         assertTrue(result.content.length <= ToolRegistry.DEFAULT_MAX_RESULT_CHARACTERS)
         assertEquals(0, submissions)
     }

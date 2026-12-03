@@ -22,6 +22,10 @@ import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelSelection
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.ModelToolDefinition
+import com.elymbot.core.contract.ReplyMessage
+import com.elymbot.core.contract.ReplySubmission
+import com.elymbot.core.contract.ReplySubmissionContext
+import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ToolAccessContext
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolExecutionResult
@@ -31,6 +35,8 @@ import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ModelContentPart.Text
 import com.elymbot.core.tool.HistoryReadToolSource
 import com.elymbot.core.tool.ReplyToolSource
+import com.elymbot.core.tool.DefaultToolResultMaterializer
+import com.elymbot.core.tool.ToolResultReadToolSource
 import com.elymbot.core.tool.ToolRegistry
 import java.time.Clock
 import java.time.ZoneId
@@ -118,6 +124,9 @@ class ReActAgentRuntime(
             addAll(request.toolRegistrations)
             add(ToolRegistration(replyToolSource))
             add(ToolRegistration(HistoryReadToolSource(historyReader)))
+            request.toolResultStore?.let { store ->
+                add(ToolRegistration(ToolResultReadToolSource(store)))
+            }
         }
         val registry = try {
             ToolRegistry(
@@ -125,6 +134,7 @@ class ReActAgentRuntime(
                 executionTimeoutMillis = toolTimeoutMillis,
                 registrations = registrations,
                 accessPolicy = request.toolAccessPolicy,
+                resultMaterializer = DefaultToolResultMaterializer(store = request.toolResultStore),
             )
         } catch (_: IllegalArgumentException) {
             throw AgentRunFailure(
@@ -251,6 +261,10 @@ class ReActAgentRuntime(
                             replyCorrectionInstruction = UNSENT_REPLY_CORRECTION
                             continue
                         }
+                        if (acceptedReplies == 0 && !unresolvedReplyRejection && missingReplyCorrectionUsed) {
+                            submitUnsentPlainText(request, modelAttempt.text, toolStepOrdinal)
+                            return false
+                        }
                         throw protocolFailure()
                     }
                     if (modelAttempt.text.isBlank() && unresolvedReplyRejection) throw protocolFailure()
@@ -281,7 +295,9 @@ class ReActAgentRuntime(
                     val assistantMessage = ModelMessage(
                         role = ModelRole.ASSISTANT,
                         content = modelAttempt.text.takeIf(String::isNotEmpty)?.let { listOf(Text(it)) }.orEmpty(),
+                        toolCallId = null,
                         toolCalls = modelAttempt.toolCalls,
+                        reasoningContent = modelAttempt.reasoningContent,
                     )
                     val batchMessages = mutableListOf(assistantMessage)
                     var exceededToolLimit = false
@@ -392,6 +408,60 @@ class ReActAgentRuntime(
         } catch (_: Exception) {
             throw ModelRequestException.Protocol("The model response could not be completed.")
         }
+    }
+
+    private suspend fun submitUnsentPlainText(
+        request: AgentRequest,
+        text: String,
+        toolStepOrdinal: Int,
+    ) {
+        val messages = splitFallbackReply(text)
+        val submission = ReplySubmission(
+            context = ReplySubmissionContext(
+                sessionId = request.sessionId,
+                executionId = request.executionId,
+                attemptId = request.attemptId,
+                turnSequence = request.turnSequence,
+                toolStepOrdinal = toolStepOrdinal,
+                toolCallOrdinal = 0,
+                toolCallId = FALLBACK_REPLY_TOOL_CALL_ID,
+            ),
+            messages = messages,
+        )
+        val result = try {
+            request.replySubmitter.submit(submission)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw AgentRunFailure(
+                AgentTerminalStatus.FAILED,
+                AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+            )
+        }
+        when (result) {
+            is ReplySubmissionResult.Accepted -> Unit
+            is ReplySubmissionResult.Rejected -> throw protocolFailure()
+            is ReplySubmissionResult.Failed -> throw AgentRunFailure(
+                AgentTerminalStatus.FAILED,
+                AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+            )
+        }
+    }
+
+    private fun splitFallbackReply(text: String): List<ReplyMessage> {
+        val messages = mutableListOf<ReplyMessage>()
+        var start = 0
+        while (start < text.length) {
+            var end = minOf(start + ReplyToolSource.MAX_MESSAGE_CHARACTERS, text.length)
+            if (end < text.length && Character.isHighSurrogate(text[end - 1]) && Character.isLowSurrogate(text[end])) {
+                end -= 1
+            }
+            val chunk = text.substring(start, end)
+            if (chunk.isNotBlank()) messages += ReplyMessage(text = chunk, suggestedDelayMillis = 0)
+            start = end
+        }
+        if (messages.isEmpty()) throw protocolFailure()
+        return messages
     }
 
     private fun localTimeInstruction(request: AgentRequest): String? {
@@ -516,6 +586,7 @@ class ReActAgentRuntime(
         if (status != ToolResultStatus.REJECTED) return false
         if (content.startsWith("Reply was not accepted:")) return content.contains("INVALID_REQUEST")
         return content.startsWith("Tool arguments") || content.startsWith("arguments.") ||
+            content.startsWith("arguments must be a JSON object.") ||
             content == "arguments contains an unsupported field." ||
             content.startsWith("messages") || content.startsWith("Reply arguments")
     }
@@ -541,6 +612,7 @@ class ReActAgentRuntime(
         const val DEFAULT_MAX_MODEL_CALLS = 8
         const val DEFAULT_MAX_TOOL_CALLS = 16
         const val DEFAULT_TURN_TIMEOUT_MILLIS = 180_000L
+        private const val FALLBACK_REPLY_TOOL_CALL_ID = "host-reply-fallback"
         private const val MAX_VISION_DESCRIPTION_TOKENS = 1_024
         private const val MAX_VISION_DESCRIPTION_CHARACTERS = 12_000
         private const val UNSENT_REPLY_CORRECTION =

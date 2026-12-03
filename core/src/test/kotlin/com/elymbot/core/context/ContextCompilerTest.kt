@@ -62,7 +62,7 @@ class ContextCompilerTest {
         }
         val hostRules = compiled.messages.first().content.filterIsInstance<ModelContentPart.Text>().single().value
         val correctionIndex = compiled.messages.indexOfFirst { message ->
-            message.content.filterIsInstance<ModelContentPart.Text>().any { it.value == correctionInstruction }
+            message.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains(correctionInstruction) }
         }
         val currentInputIndex = compiled.messages.indexOfFirst { message ->
             message.role == ModelRole.USER &&
@@ -81,13 +81,15 @@ class ContextCompilerTest {
         )
         assertTrue(hostRules.contains("already-delivered transcript"))
         assertTrue(hostRules.contains("`reply` tool only"))
+        assertEquals(1, compiled.messages.count { it.role == ModelRole.SYSTEM })
+        assertEquals(0, correctionIndex)
+        assertTrue(hostRules.contains(correctionInstruction))
         assertEquals(lastHistoricalIndex + 1, currentInputIndex)
-        assertEquals(currentInputIndex + 1, correctionIndex)
-        assertEquals(compiled.messages.lastIndex, correctionIndex)
+        assertFalse(compiled.messages.drop(currentInputIndex + 1).any { it.role == ModelRole.SYSTEM })
     }
 
     @Test
-    fun appendsHostCorrectionAfterCurrentInputAndCompleteToolBatch() = kotlinx.coroutines.runBlocking {
+    fun placesHostCorrectionInTopSystemBeforeCurrentInputAndCompleteToolBatch() = kotlinx.coroutines.runBlocking {
         val call = ModelToolCall("lookup-id", "lookup", "{}")
         val batch = listOf(
             ModelMessage(
@@ -112,12 +114,14 @@ class ContextCompilerTest {
         val assistantIndex = compiled.messages.indexOf(batch.first())
         val resultIndex = compiled.messages.indexOf(batch.last())
         val correctionIndex = compiled.messages.indexOfLast { message ->
-            message.content.filterIsInstance<ModelContentPart.Text>().any { it.value == correction }
+            message.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains(correction) }
         }
 
+        assertEquals(1, compiled.messages.count { it.role == ModelRole.SYSTEM })
+        assertEquals(0, correctionIndex)
         assertTrue(inputIndex < assistantIndex)
         assertEquals(assistantIndex + 1, resultIndex)
-        assertEquals(compiled.messages.lastIndex, correctionIndex)
+        assertTrue(correctionIndex < inputIndex)
     }
 
     @Test

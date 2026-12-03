@@ -73,7 +73,9 @@ class OpenAiCompatibleModelGatewayTest {
                 ModelMessage(
                     ModelRole.ASSISTANT,
                     content = emptyList(),
+                    toolCallId = null,
                     toolCalls = listOf(ModelToolCall("call-1", "lookup", """{"q":"x"}""")),
+                    reasoningContent = "private same-turn reasoning",
                 ),
                 ModelMessage(ModelRole.TOOL, listOf(ModelContentPart.Text("found")), toolCallId = "call-1"),
             ),
@@ -103,6 +105,10 @@ class OpenAiCompatibleModelGatewayTest {
         val assistantCall = messages[2].jsonObject.getValue("tool_calls").jsonArray.single().jsonObject
         assertEquals("call-1", assistantCall.getValue("id").jsonPrimitive.content)
         assertEquals("{\"q\":\"x\"}", assistantCall.getValue("function").jsonObject.getValue("arguments").jsonPrimitive.content)
+        assertEquals(
+            "private same-turn reasoning",
+            messages[2].jsonObject.getValue("reasoning_content").jsonPrimitive.content,
+        )
         assertEquals("call-1", messages[3].jsonObject.getValue("tool_call_id").jsonPrimitive.content)
         assertFalse(recorded.body?.utf8().orEmpty().contains(API_KEY))
     }
@@ -122,6 +128,37 @@ class OpenAiCompatibleModelGatewayTest {
             listOf(ModelToolCall("call-a", "lookup", "{broken"), ModelToolCall("call-b", "other", "[]")),
             response.toolCalls,
         )
+    }
+
+    @Test
+    fun stopWithValidToolCallsPreservesSameTurnReasoningAsToolCalls() = runBlocking {
+        server.enqueue(
+            jsonResponse(
+                """{"choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"check the result before replying","tool_calls":[{"id":"call-a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"stop"}]}""",
+            ),
+        )
+
+        val response = gateway().complete(request())
+
+        assertEquals(ModelFinishReason.TOOL_CALLS, response.finishReason)
+        assertEquals(listOf(ModelToolCall("call-a", "lookup", "{}")), response.toolCalls)
+        assertEquals("check the result before replying", response.reasoningContent)
+    }
+
+    @Test
+    fun stopWithExplicitNullToolCallsRemainsNormalStop() = runBlocking {
+        server.enqueue(
+            jsonResponse(
+                """{"choices":[{"index":0,"message":{"role":"assistant","content":"done","tool_calls":null},"finish_reason":"stop"}]}""",
+            ),
+        )
+
+        val response = gateway().complete(request())
+
+        assertEquals("done", response.text)
+        assertEquals(ModelFinishReason.STOP, response.finishReason)
+        assertTrue(response.toolCalls.isEmpty())
+        assertNull(response.reasoningContent)
     }
 
     @Test
