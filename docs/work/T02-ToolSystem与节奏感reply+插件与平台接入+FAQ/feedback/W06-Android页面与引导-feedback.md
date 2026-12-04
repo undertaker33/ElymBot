@@ -141,3 +141,8 @@
 - 修复三项审核问题。插件发现详情按发布者、插件 ID 和版本打开所选发行项，已安装入口按已安装实例打开，导航恢复兼容旧返回栈编码。更新下载期间保持弹窗可见，失败重试会清除上次错误并重新检查安装权限，权限已撤销时显示打开权限设置的入口。 [插件页](../../../../app/src/main/kotlin/com/elymbot/android/ui/ElymBotPlugins.kt) · [导航](../../../../app/src/main/kotlin/com/elymbot/android/ui/ElymBotApp.kt) · [更新弹窗](../../../../app/src/main/kotlin/com/elymbot/android/ui/AppUpdatePrompt.kt)
 - `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 成功。JVM 测试 27 项通过，无失败或跳过。
 - 魅族 Android 16 / API 36 使用 Debug App 与 AndroidTest APK，仪器测试结果为 `OK (7 tests)`。`TaskAndUpdateLifecycleTest` 四项，`AboutSettingsTest` 一项，`QqPlatformUiTest` 的只读会话与停止状态规则保存两项。测试使用合成服务数据，真实 QQ 接入与实际更新包下载仍待验证。 [任务与更新](../../../../app/src/androidTest/kotlin/com/elymbot/android/TaskAndUpdateLifecycleTest.kt) · [关于](../../../../app/src/androidTest/kotlin/com/elymbot/android/AboutSettingsTest.kt) · [QQ 页面](../../../../app/src/androidTest/kotlin/com/elymbot/android/QqPlatformUiTest.kt)
+
+## 2026-12-04 · FAQ 首轮补充
+
+- 中英文 FAQ 补充跳过后重开首次配置、已安装插件的启停与版本兼容信息、QQ 扫码和私聊绑定、群聊准入与默认 @ 触发、新建定时任务与立即运行。沿用现有问答与导航。
+- 对照正式页面入口核对文案，复核四组中英文资源及 XML 解析。Alpha `:app:processDebugResources --offline --console=plain` 成功。设备端引导和动效仍按 T02 Checklist 验收。
