@@ -1,6 +1,6 @@
 # T02 — Spec
 
-> **现行入口（2026-12-03）**：下文保留 T02 立项时冻结的范围与验收基线；后续决定见文末「现行决策补充」。当前状态见[状态索引](../../Context-Index.md#current-status)和 [Alpha.2 真机复验](feedback/W07-集成与验收-feedback.md#alpha-2-a10-a12-2026-12-03)。T02 仍未通过用户验收。
+> **现行入口（2026-12-04）**：下文保留 T02 立项时冻结的范围与验收基线；后续决定见文末「现行决策补充」。当前状态见[状态索引](../../Context-Index.md#current-status)和 [QQ 与工具结果返工复验](feedback/W07-集成与验收-feedback.md#t02-qq-tool-rework-2026-12-04)。T02 仍未通过用户验收。
 
 [任务书](T02-ToolSystem与节奏感reply+插件与平台接入+FAQ.md) · [Tasks](T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-tasks.md) · [Checklist](T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-checklist.md) · [页面原型](ElymBot_T02.html)
 
@@ -52,3 +52,5 @@ T02 立项时，App 从 [ElymBotApplication](../../../app/src/main/kotlin/com/el
 
 - 2026-12-02：获准 App 主会话 Agent 的 Create 直接保存并沿用原请求 ID 幂等，主会话保留可打开详情的任务卡片和历史项；Update、Pause、Resume、Delete 与 RunNow 仍经用户确认。自动到期提示词进入模型输入但不显示用户气泡，手动立即运行仍在主会话显示。默认开启的时间感知提供 Agent 使用定时任务工具所需的当前时间和时区。
 - 2026-12-03：首个 Alpha 为 `v0.2.0-alpha.2`，按独立包名与 Stable 并行。正式候选已完成签名、安装与版本核验，真实模型已验证任务创建、修改、详情和手动运行，以及未安装插件的只读推荐。公开 Release 和双源索引已核验，设备端线上升级待验收。系统后台自然唤醒归 T03。
+- 2026-12-04：QQ 收发与复杂图片复现的六项验收返工见[用户要求](QQ收发与工具结果可靠性-返工要求.md)。大工具结果按 UTF-8 字节门槛存入 App 私有会话目录，模型用不透明引用分页读取。落盘失败时保留工具执行状态。长回复经宿主提交，QQ 按渠道上限分段发送。模型在一次纠偏后仍返回有效普通正文，且本轮没有已接受的回复或待处理的拒绝时，由宿主提交兜底回复。
+- 同轮支持携带合法工具调用的 STOP 和 `reasoning_content` 回传。QQ 侧补齐默认准入、事件读回包、收图和启用后的管理帮助。会话回退清理已送达残留，保留待确认状态及去重。验收覆盖见[补充 Checklist](T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-checklist.md#t02-qq-tool-rework-checklist)。

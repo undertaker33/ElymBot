@@ -17,6 +17,8 @@
 
 ## T02.02 非流式 Reply 与上下文
 
+验收返工增加了普通正文纠偏后的宿主兜底路径，现行复验条件见[补充 Checklist](#t02-qq-tool-rework-checklist)。
+
 证据记录在 `feedback/W01-Core工具与Reply-feedback.md`。
 
 - [x] **A02 · Mock HTTP + Core JVM** 主模型请求明确为非流式。一次 Reply 含多条，或连续 Reply 穿插普通工具，工具按序回填，入队确认后继续循环，普通正文和未经筛选的工具结果不外发。
@@ -116,3 +118,16 @@
 - [ ] **A12–A14 · 真实制品/发布端 + 反例** 有效 GitHub/Gitee 资产为同一制品。核对正式 App 签名更新和错误签名保留旧包，版本和错误状态正确。发布操作遵循用户授权。
 - [ ] **A16、A17 · 正式 App 入口** 首装和升级的 FAQ、模型配置、插件连接及任务引导走通。
 - [ ] **A01–A17 · 审核与用户验收** W08 逐项检查行为、共享边界、测试和证据等级，问题修复复验后关闭。W07 汇总可验收产物和最短操作步骤。用户反馈对应检查后再勾选用户验收。审核证据同时记入 `feedback/W08-独立审核-feedback.md`。
+
+<a id="t02-qq-tool-rework-checklist"></a>
+
+### 验收返工 · QQ 收发与工具结果可靠性
+
+本轮返工接续 T02.01–T02.04、T02.07–T02.08 和 T02.12。范围见[用户返工要求](QQ收发与工具结果可靠性-返工要求.md)，真机与合成证据见 [W07 复验](feedback/W07-集成与验收-feedback.md#t02-qq-tool-rework-2026-12-04)。
+
+- [x] **Core JVM** UTF-8 阈值以内内联。阈值以上返回预览、字节数、SHA-256 和引用，中文及 Emoji 分页可完整拼合，JSON 封包受限。覆盖硬上限、会话配额、偏移与引用反例及跨会话拒绝。持久化失败时独立保留副作用工具的执行状态。[W01 工具结果](feedback/W01-Core工具与Reply-feedback.md#t02-qq-tool-result-2026-12-04)
+- [x] **Core JVM 与合成 HTTP** 长回复经 Reply 提交。首次普通文本纠偏后仍有合法文本时仅交付一次。无效 JSON 对象可纠偏，STOP 携带合法调用可执行，同轮回传 `reasoning_content`，跨轮历史与顶部单一 system 通过回归。[W01 长回复](feedback/W01-Core工具与Reply-feedback.md#t02-long-reply-protocol-2026-12-04)
+- [x] **QQ JVM 与合成 OneBot** 新配置、旧缺省和已有显式值符合 D07。echo、断开、队列过载及同连接顺序通过回归。覆盖本地图片、`get_image`、HTTPS 回退和拒绝路径、纯图与带图 @ 触发、空 @ 及长文本按序分片。[W04 QQ 收发](feedback/W04-QQ平台接入-feedback.md#t02-qq-message-media-2026-12-04)
+- [x] **App JVM、Room/Android 与主会话入口** 工具结果按会话原子存储，回归配额、校验、并发、删会话及 AgentRequest 装配。检查点回退清除已有和新增 DELIVERED 回执，保留 UNKNOWN/SENDING 与去重。主会话 `/help` 随 QQ 启用状态切换，中英文资源通过核对。[W02 App 接入](feedback/W02-Android会话与投递-feedback.md#t02-qq-host-storage-2026-12-04)
+- [x] **模块、构建和 ARM64 冷启动** Core、QQ、App JVM 及必要仪器测试通过。依赖图与基础 APK 隔离通过核对。签名测试 QQ 冷启动进入「等待扫码登录」。[W07 复验](feedback/W07-集成与验收-feedback.md#t02-qq-tool-rework-2026-12-04)
+- [ ] **真实账号与模型** 绑定私聊、群聊 @、QQ 侧管理员帮助、纯图和图文同步、`/reset` 与 `/checkpoint` 回退回执，以及原多字图与超 4,000 字长回复在真实模型和 QQ 上通过。按 [W07 步骤](feedback/W07-集成与验收-feedback.md#真实账号与模型验收步骤) 验收。

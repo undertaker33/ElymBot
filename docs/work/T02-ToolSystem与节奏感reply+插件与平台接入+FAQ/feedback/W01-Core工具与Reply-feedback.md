@@ -103,3 +103,79 @@
 | --- | --- | --- | --- |
 | Core JVM 回归 | `.\gradlew.bat :core:test --offline --console=plain` | 通过，96 项，0 失败、0 跳过。 | [ReAct 测试](../../../../core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt) · [上下文编译器测试](../../../../core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt) |
 | 源码与差异核对 | 检查 Core 改动及工作区状态 | 已完成静态审阅；未声称构建、测试或设备验证通过。 | [ReAct 运行时](../../../../core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt) · [ToolRegistry](../../../../core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt) |
+
+<a id="t02-qq-tool-result-2026-12-04"></a>
+
+## 2026-12-04 · 工具结果存储与分页
+
+日期：2026-12-04
+状态：实现冻结，Core JVM 测试通过。
+
+### 实际改动
+
+| 文件 | 改动 |
+| --- | --- |
+| core/src/main/kotlin/com/elymbot/core/contract/AgentContracts.kt | 在 `AgentRequest` 末尾增加可选 `toolResultStore`，不改变既有必填参数顺序。 |
+| core/src/main/kotlin/com/elymbot/core/contract/ToolResultContracts.kt | 新增结果预算、存储、引用、分页、物化及带错误码的存储失败契约；公开 32 位小写十六进制引用校验。 |
+| core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt | 增加 `executeMaterialized`；既有 `execute` 仍返回 `ToolExecutionResult` 并直接交付模型结果，不按字符截断；只让宿主注册的精确 `ToolResultReadToolSource` 走分页专用出口。 |
+| core/src/main/kotlin/com/elymbot/core/tool/DefaultToolResultMaterializer.kt | 按 UTF-8 字节数内联或持久化结果；外置结果只向模型返回引用、摘要、摘要预览和读取提示；超限或存储失败时保留工具执行状态并返回受控提示。 |
+| core/src/main/kotlin/com/elymbot/core/tool/ToolResultUtf8.kt | 新增严格 UTF-8 编码、字节长度、完整码点预览与分页切片工具。 |
+| core/src/main/kotlin/com/elymbot/core/tool/ToolResultReadToolSource.kt | 新增当前会话引用读取工具；校验参数、偏移、摘要格式和分页进度，并将完整 JSON 响应控制在页面字节预算内。调用者指定的字节上限不能容纳下一个码点时返回受控拒绝。 |
+| core/src/test/kotlin/com/elymbot/core/tool/ToolRegistryTest.kt | 更新超时与旧字符截断断言，确认直接调用返回完整 `ToolExecutionResult` 内容。 |
+| core/src/test/kotlin/com/elymbot/core/tool/ToolResultMaterializerTest.kt | 覆盖 UTF-8 阈值、预览与摘要、硬上限、成功副作用后的配额/存储失败、取消、分页拼接、无效引用/偏移/跨会话、窄预算下的四字节码点、超 16 KiB Registry 分页及伪造读取器名称。 |
+
+### 实现边界
+
+- 默认预算为 8 KiB 内联、2 KiB 预览、单结果 1 MiB、单会话 8 MiB、分页 JSON 响应 64 KiB。App 实现 `ToolResultStore` 并负责实际持久化和会话配额。
+- 物化器仅在结果超过内联预算且不超过单结果上限时调用存储；超过硬上限不会尝试写入。存储层配额错误通过 `SESSION_QUOTA_EXCEEDED` 表达；任意未分类 I/O 统一映射为 `STORAGE_UNAVAILABLE`。
+- 持久化失败不会把已成功执行的工具改标为失败；结果提示用户检查实际状态后再决定是否重试。取消在持久化中继续向调用方传播。
+- `ToolResultRead` 固定使用 `ToolExecutionContext.sessionId` 读取，拒绝路径型引用；只有宿主拥有的精确 Core 读取器绕过再次物化。页面收缩在已校验分页内容的 UTF-8 前缀上完成，不重复读取存储。
+- 已发布 `ToolExecutionResult` 构造器与字段保持不变；直接 `ToolRegistry.execute` 继续返回该类型。新存储实现和 App 到设备的完整结果读取验收见 [W02 App 接入](W02-Android会话与投递-feedback.md#t02-qq-host-storage-2026-12-04)。
+
+### 验证
+
+- 总控在包含工具结果和模型协议返工实现的工作区执行 `.\gradlew.bat :core:test --offline --console=plain`：10 个套件、109 个测试，0 失败、0 跳过。
+- 本 Worker 执行 `git diff --check`：未发现空白错误。Git 对部分修改文件提示工作区 LF 行尾将在 Git 写入时规范化。
+- 本 Worker 未运行 Gradle、ADB 或设备操作。设备端大结果冷启动、读回和配额恢复路径仍待总控和 App 验收 按包级 Checklist 验收。
+
+UTF-8 guard：
+- 检查文件：本 Feedback。
+- 结果：通过。
+- 编码问题修复：无。
+
+<a id="t02-long-reply-protocol-2026-12-04"></a>
+
+## 2026-12-04 · 长回复与同轮模型协议
+
+日期：2026-12-04
+状态：实现已冻结，Core 定向回归通过。
+
+### 实际改动
+
+| 文件 | 改动 |
+| --- | --- |
+| core/src/main/kotlin/com/elymbot/core/tool/ReplyToolSource.kt | 将单条回复上限调至 32,000 字符、单次总上限调至 64,000、原始参数上限调至 131,072，并同步 JSON Schema。 |
+| core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt | 保留已接受回复和待处理拒绝的原有分支；一次纠偏后仍返回普通文本时经 ReplySubmitter 兜底提交，按单条上限切分并避开代理对；修正 arguments must be a JSON object. 的可纠偏判定；接入可选 toolResultStore 的默认结果物化器，并仅在宿主提供存储时注册 ToolResultRead。 |
+| core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt | 将宿主规则、人格、摘要和当轮宿主指令合并到首条 system 消息，避免在用户或工具消息之后追加 system 消息。 |
+| core/src/main/kotlin/com/elymbot/core/contract/ModelContracts.kt | 增加仅供当轮工具调用历史使用的 reasoningContent；通过次构造器保留原数据类主构造器与既有 copy() 签名。 |
+| core/src/main/kotlin/com/elymbot/core/model/OpenAiCompatibleResponseDecoder.kt、OpenAiCompatibleRequestEncoder.kt | 兼容 STOP 携带有效非空 tool_calls；允许显式 tool_calls: null 作为普通 STOP；拒绝非空且结构错误的调用形状；仅将字符串型 reasoning_content 透传到同轮工具调用请求。 |
+| core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt、ReplyRuntimeMockWebServerTest.kt、core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt、core/src/test/kotlin/com/elymbot/core/model/OpenAiCompatibleModelGatewayTest.kt、core/src/test/kotlin/com/elymbot/core/tool/ReplyToolSourceTest.kt | 覆盖长回复、兜底与代理对切分、空白分片、纠偏错误匹配、可选 ToolResultRead 注册、顶部 system 指令、同轮 reasoning 透传和响应解码兼容。 |
+
+W01 负责的 AgentRequest.toolResultStore 契约以及 ToolRegistry / ToolResultRead 实现与当前运行时按已冻结接口集成；未修改其所有权文件。
+
+### 关键实现决定
+
+- reasoningContent 是 ModelMessage / ModelResponse 的类体属性，不参与数据类相等、解构或 copy()。当前运行时将携带 reasoning 的助手消息对象直接放入当轮工具批次，没有复制该对象的路径。ContextCompiler 压缩工具批次时只整理工具参数、助手可见文本和工具结果，不把 reasoning 写入摘要；历史记录也不保存此字段。普通 STOP 不进入工具批次。
+- 若兜底文本切分得到纯空白单段，则不向 ReplySubmitter 发送不可投递的空消息；整体仍有可投递文本时继续提交非空分片。
+- 运行时只使用 ToolRegistry 返回的有界模型结果，不把未受限原始工具结果放入事件或长生命周期状态。
+
+### 验证
+
+- Worker 未运行 Gradle、ADB 或设备操作。
+- 总控执行 :core:test：编译成功，首次运行报告三个回复与上下文断言未随顶部 system / 普通文本兜底行为更新。已调整对应的空白分片、当地时间和 MockWebServer 断言；调整后定向复跑 ReActAgentRuntimeTest、ReplyRuntimeMockWebServerTest、ContextCompilerTest、OpenAiCompatibleModelGatewayTest 和 ReplyToolSourceTest，通过 88/88。
+- 本轮只做静态检查；git diff --check 未报告空白错误，Git 提示现有工作文件行尾会在 Git 写入时规范化。
+
+### 待验事项
+
+- 最终 Core 全套复跑通过 109/109。文件落盘与会话清理见 [W02 App 接入](W02-Android会话与投递-feedback.md#t02-qq-host-storage-2026-12-04)。
+- 包级 Checklist 与设备端长回复验收仍由总控按整包计划闭合。
