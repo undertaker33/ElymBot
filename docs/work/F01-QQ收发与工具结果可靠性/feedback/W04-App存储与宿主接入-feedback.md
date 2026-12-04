@@ -2,7 +2,7 @@
 
 日期：2026-12-04
 
-状态：实现已冻结；App JVM 测试 48/48、Android 16 ARM64 隔离用户真机定向测试 8/8 通过。验证 APK：Alpha `0.2.0-alpha.3-f01-validation`（versionCode 4）。
+状态：实现已冻结；App JVM 测试 48/48、Android 16 ARM64 隔离用户真机定向测试 8/8 通过。验证 APK：Alpha `0.2.0-alpha.3-f01-validation-debug`（versionCode 4）。
 
 ## 实际改动
 
