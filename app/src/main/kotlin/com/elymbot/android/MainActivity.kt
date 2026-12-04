@@ -19,14 +19,17 @@ import androidx.compose.runtime.setValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.elymbot.android.data.AppearanceMode
 import com.elymbot.android.data.AppearancePreferences
+import com.elymbot.android.data.MotionMode
 import com.elymbot.android.ui.ElymBotApp
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        val preferences = AppearancePreferences(this)
+        var motionMode by mutableStateOf(preferences.readMotionMode())
         splashScreen.setOnExitAnimationListener { splash ->
-            if (!ValueAnimator.areAnimatorsEnabled()) {
+            if (motionMode == MotionMode.REDUCED || !ValueAnimator.areAnimatorsEnabled()) {
                 splash.remove()
             } else {
                 val icon = splash.iconView
@@ -50,7 +53,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        val preferences = AppearancePreferences(this)
         var appearanceMode by mutableStateOf(preferences.read())
         val detectDarkMode: (Resources) -> Boolean = { resources ->
             val nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
@@ -64,6 +66,13 @@ class MainActivity : ComponentActivity() {
                 service = (application as ElymBotApplication).uiService,
                 appearanceMode = appearanceMode,
                 darkTheme = appearanceMode.useDarkTheme(isSystemInDarkTheme()),
+                motionMode = motionMode,
+                onMotionModeChange = { mode ->
+                    if (motionMode != mode) {
+                        preferences.writeMotionMode(mode)
+                        motionMode = mode
+                    }
+                },
                 onAppearanceModeChange = { mode ->
                     if (appearanceMode != mode) {
                         preferences.write(mode)

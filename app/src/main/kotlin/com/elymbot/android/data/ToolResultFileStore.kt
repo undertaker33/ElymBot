@@ -1,0 +1,447 @@
+package com.elymbot.android.data
+
+import com.elymbot.core.contract.ToolResultPage
+import com.elymbot.core.contract.ToolResultPolicy
+import com.elymbot.core.contract.ToolResultReference
+import com.elymbot.core.contract.ToolResultReferences
+import com.elymbot.core.contract.ToolResultStore
+import com.elymbot.core.contract.ToolResultStoreErrorCode
+import com.elymbot.core.contract.ToolResultStoreException
+import com.elymbot.core.tool.ToolResultUtf8
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.util.UUID
+
+/** App-private, session-scoped storage for complete tool results. */
+internal class ToolResultFileStore(
+    rootDirectory: File,
+    private val sessionExists: suspend (String) -> Boolean,
+    private val policy: ToolResultPolicy = ToolResultPolicy(),
+) : ToolResultStore {
+    private val rootPath = rootDirectory.absoluteFile.toPath().normalize()
+    private val operationMutex = Mutex()
+
+    init {
+        require(rootPath != rootPath.root) { "Tool result root must not be a filesystem root." }
+    }
+
+    override suspend fun persist(sessionId: String, content: String): ToolResultReference = operationMutex.withLock {
+        val pendingPath = java.util.concurrent.atomic.AtomicReference<Path?>(null)
+        try {
+            validateSessionId(sessionId)
+            if (!sessionExists(sessionId)) throw storeError(ToolResultStoreErrorCode.NOT_FOUND)
+
+            val prepared = withContext(Dispatchers.IO) {
+                val sizeBytes = ToolResultUtf8.byteLength(content)
+                if (sizeBytes > policy.singleResultHardCapBytes) {
+                    throw storeError(ToolResultStoreErrorCode.RESULT_TOO_LARGE)
+                }
+                val bytes = ToolResultUtf8.encode(content)
+                if (bytes.size.toLong() != sizeBytes) {
+                    throw storeError(ToolResultStoreErrorCode.INVALID_CONTENT)
+                }
+                PreparedResult(bytes, sha256(bytes), sizeBytes)
+            }
+
+            val reference = withContext(Dispatchers.IO) {
+                val resultsPath = sessionResultsPath(sessionId)
+                ensureDirectoryPath(resultsPath)
+                val usedBytes = measureSessionUsage(sessionId, resultsPath)
+                if (usedBytes > policy.sessionQuotaBytes ||
+                    prepared.sizeBytes > policy.sessionQuotaBytes - usedBytes
+                ) {
+                    throw storeError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED)
+                }
+
+                val ref = newReference(resultsPath)
+                val temporaryDirectory = resultsPath.resolve("$TEMP_PREFIX$ref")
+                assertSafePath(temporaryDirectory)
+                Files.createDirectory(temporaryDirectory)
+                pendingPath.set(temporaryDirectory)
+                assertSafePath(temporaryDirectory)
+                writeDurable(temporaryDirectory.resolve(CONTENT_FILE), prepared.bytes)
+                val metadata = metadataJson(sessionId, ref, prepared.sizeBytes, prepared.sha256)
+                writeDurable(temporaryDirectory.resolve(METADATA_FILE), metadata.toByteArray(StandardCharsets.UTF_8))
+
+                val publishedDirectory = resultsPath.resolve(ref)
+                assertSafePath(publishedDirectory)
+                if (Files.exists(publishedDirectory, LinkOption.NOFOLLOW_LINKS)) {
+                    throw IOException("Generated tool result reference already exists.")
+                }
+                Files.move(temporaryDirectory, publishedDirectory, StandardCopyOption.ATOMIC_MOVE)
+                pendingPath.set(publishedDirectory)
+                ToolResultReference(ref, sessionId, prepared.sizeBytes, prepared.sha256)
+            }
+            currentCoroutineContext().ensureActive()
+            pendingPath.set(null)
+            reference
+        } catch (failure: Throwable) {
+            cleanupPendingPath(pendingPath, failure)
+            throwAsStoreFailure(failure)
+        }
+    }
+
+    override suspend fun readPage(
+        sessionId: String,
+        ref: String,
+        offset: Long,
+        limitBytes: Int,
+    ): ToolResultPage = operationMutex.withLock {
+        try {
+            validateSessionId(sessionId)
+            validateReference(ref)
+            if (offset < 0 || offset > policy.singleResultHardCapBytes.toLong()) {
+                throw storeError(ToolResultStoreErrorCode.INVALID_OFFSET)
+            }
+            if (limitBytes <= 0 || limitBytes > policy.readPageLimitBytes) {
+                throw storeError(ToolResultStoreErrorCode.INVALID_OFFSET)
+            }
+            if (!sessionExists(sessionId)) throw storeError(ToolResultStoreErrorCode.NOT_FOUND)
+
+            val entry = withContext(Dispatchers.IO) { readEntry(sessionId, ref) }
+            if (offset > entry.bytes.size.toLong()) throw storeError(ToolResultStoreErrorCode.INVALID_OFFSET)
+            val slice = ToolResultUtf8.slice(entry.bytes, offset, limitBytes)
+            ToolResultPage(
+                ref = ref,
+                content = slice.content,
+                offset = slice.offset,
+                nextOffset = slice.nextOffset,
+                totalBytes = entry.bytes.size.toLong(),
+                sha256 = entry.metadata.sha256,
+                eof = slice.eof,
+            )
+        } catch (failure: Throwable) {
+            throwAsStoreFailure(failure)
+        }
+    }
+
+    /** Runs a session-delete transaction and removes its result trees before releasing the store gate. */
+    suspend fun <T> withDeletedSessions(delete: suspend () -> Pair<T, Collection<String>>): T =
+        operationMutex.withLock {
+            val (value, sessionIds) = delete()
+            var cleanupFailure: Throwable? = null
+            withContext(NonCancellable) {
+                for (sessionId in sessionIds.distinct()) {
+                    try {
+                        validateSessionId(sessionId)
+                        withContext(Dispatchers.IO) { deleteSessionResults(sessionId) }
+                    } catch (failure: Throwable) {
+                        if (failure is CancellationException) throw failure
+                        if (cleanupFailure == null) cleanupFailure = failure
+                        else cleanupFailure?.addSuppressed(failure)
+                    }
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            cleanupFailure?.let { failure ->
+                if (failure is ToolResultStoreException) throw failure
+                throw storeError(ToolResultStoreErrorCode.STORAGE_UNAVAILABLE, failure)
+            }
+            value
+        }
+
+    private suspend fun cleanupPendingPath(
+        pendingPath: java.util.concurrent.atomic.AtomicReference<Path?>,
+        originalFailure: Throwable,
+    ) {
+        try {
+            withContext(NonCancellable + Dispatchers.IO) {
+                pendingPath.getAndSet(null)?.let(::deleteTreeNoFollow)
+            }
+        } catch (cleanupFailure: Throwable) {
+            if (cleanupFailure !== originalFailure) originalFailure.addSuppressed(cleanupFailure)
+        }
+    }
+
+    private fun sessionResultsPath(sessionId: String): Path =
+        rootPath.resolve(sessionId).resolve(RESULTS_DIRECTORY)
+
+    private fun readEntry(sessionId: String, ref: String): StoredResult {
+        val resultsPath = sessionResultsPath(sessionId)
+        assertSafePath(resultsPath)
+        if (!Files.exists(resultsPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.NOT_FOUND)
+        }
+        if (!Files.isDirectory(resultsPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+
+        val entryDirectory = resultsPath.resolve(ref)
+        assertSafePath(entryDirectory)
+        if (!Files.exists(entryDirectory, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.NOT_FOUND)
+        }
+        if (!Files.isDirectory(entryDirectory, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+        val entryFiles = Files.newDirectoryStream(entryDirectory).use { entries ->
+            entries.map { it.fileName.toString() }.toSet()
+        }
+        if (entryFiles != setOf(CONTENT_FILE, METADATA_FILE)) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+
+        val metadataText = decodeMetadata(readNoFollow(entryDirectory.resolve(METADATA_FILE), MAX_METADATA_BYTES))
+        val metadata = parseMetadata(metadataText)
+            ?: throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        if (metadata.sessionId != sessionId || metadata.ref != ref ||
+            metadata.sizeBytes > policy.singleResultHardCapBytes
+        ) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+
+        val bytes = readNoFollow(entryDirectory.resolve(CONTENT_FILE), policy.singleResultHardCapBytes)
+        if (bytes.size.toLong() != metadata.sizeBytes || sha256(bytes) != metadata.sha256) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+        return StoredResult(bytes, metadata)
+    }
+
+    private fun measureSessionUsage(sessionId: String, resultsPath: Path): Long {
+        var totalBytes = 0L
+        Files.newDirectoryStream(resultsPath).use { entries ->
+            for (entry in entries) {
+                val name = entry.fileName.toString()
+                if (name.startsWith(TEMP_PREFIX) && TEMP_REFERENCE_PATTERN.matches(name.removePrefix(TEMP_PREFIX))) {
+                    deleteTreeNoFollow(entry)
+                    continue
+                }
+                if (!ToolResultReferences.isValid(name) || Files.isSymbolicLink(entry) ||
+                    !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+                }
+                val stored = readEntry(sessionId, name)
+                val storedBytes = stored.bytes.size.toLong()
+                if (totalBytes > policy.sessionQuotaBytes ||
+                    storedBytes > policy.sessionQuotaBytes - totalBytes
+                ) {
+                    throw storeError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED)
+                }
+                totalBytes += storedBytes
+            }
+        }
+        return totalBytes
+    }
+
+    private fun deleteSessionResults(sessionId: String) {
+        assertSafePath(rootPath)
+        val sessionDirectory = rootPath.resolve(sessionId)
+        assertUnderRoot(sessionDirectory)
+        if (Files.isSymbolicLink(sessionDirectory)) {
+            Files.deleteIfExists(sessionDirectory)
+            return
+        }
+        val resultsPath = sessionDirectory.resolve(RESULTS_DIRECTORY)
+        assertUnderRoot(resultsPath)
+        if (Files.isSymbolicLink(resultsPath)) {
+            Files.deleteIfExists(resultsPath)
+            return
+        }
+        deleteTreeNoFollow(resultsPath)
+    }
+
+    private fun newReference(resultsPath: Path): String {
+        repeat(MAX_REFERENCE_ATTEMPTS) {
+            val reference = UUID.randomUUID().toString().replace("-", "")
+            if (!Files.exists(resultsPath.resolve(reference), LinkOption.NOFOLLOW_LINKS)) return reference
+        }
+        throw IOException("Unable to allocate a tool result reference.")
+    }
+
+    private fun ensureDirectoryPath(path: Path) {
+        assertUnderRoot(path)
+        assertSafeRootPath()
+        if (!Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)) Files.createDirectories(rootPath)
+        if (Files.isSymbolicLink(rootPath) || !Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+        var current = rootPath
+        for (part in rootPath.relativize(path)) {
+            current = current.resolve(part)
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    Files.createDirectory(current)
+                } catch (_: java.nio.file.FileAlreadyExistsException) {
+                    // Re-check the concurrently created path below.
+                }
+            }
+            if (Files.isSymbolicLink(current) || !Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)) {
+                throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+            }
+        }
+    }
+
+    private fun assertSafePath(path: Path) {
+        assertUnderRoot(path)
+        assertSafeRootPath()
+        var current = rootPath
+        for (part in rootPath.relativize(path.normalize())) {
+            current = current.resolve(part)
+            if (Files.isSymbolicLink(current)) throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+    }
+
+    private fun assertSafeRootPath() {
+        var current = rootPath.root ?: throw storeError(ToolResultStoreErrorCode.INVALID_REFERENCE)
+        for (part in rootPath) {
+            current = current.resolve(part)
+            if (Files.isSymbolicLink(current)) throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+    }
+
+    private fun assertUnderRoot(path: Path) {
+        val normalized = path.toAbsolutePath().normalize()
+        if (!normalized.startsWith(rootPath)) throw storeError(ToolResultStoreErrorCode.INVALID_REFERENCE)
+    }
+
+    private fun writeDurable(path: Path, bytes: ByteArray) {
+        assertSafePath(path)
+        FileChannel.open(
+            path,
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE,
+            LinkOption.NOFOLLOW_LINKS,
+        ).use { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) channel.write(buffer)
+            channel.force(true)
+        }
+    }
+
+    private fun readNoFollow(path: Path, maxBytes: Int): ByteArray {
+        assertSafePath(path)
+        if (maxBytes < 0 || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+        FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { channel ->
+            val size = channel.size()
+            if (size < 0 || size > maxBytes) throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+            val bytes = ByteArray(size.toInt())
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                if (channel.read(buffer) <= 0) throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+            }
+            if (channel.size() != size) throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+            return bytes
+        }
+    }
+
+    private fun decodeMetadata(bytes: ByteArray): String = try {
+        StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString()
+    } catch (failure: Exception) {
+        throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE, failure)
+    }
+
+    private fun parseMetadata(value: String): ResultMetadata? {
+        val match = METADATA_PATTERN.matchEntire(value) ?: return null
+        val size = match.groupValues[3].toLongOrNull() ?: return null
+        return ResultMetadata(
+            sessionId = match.groupValues[1],
+            ref = match.groupValues[2],
+            sizeBytes = size,
+            sha256 = match.groupValues[4],
+        )
+    }
+
+    private fun metadataJson(sessionId: String, ref: String, sizeBytes: Long, sha256: String): String =
+        """{"session_id":"$sessionId","ref":"$ref","size_bytes":$sizeBytes,"sha256":"$sha256"}"""
+
+    private fun deleteTreeNoFollow(path: Path) {
+        assertUnderRoot(path)
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
+        Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                Files.deleteIfExists(file)
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(directory: Path, failure: IOException?): FileVisitResult {
+                if (failure != null) throw failure
+                Files.deleteIfExists(directory)
+                return FileVisitResult.CONTINUE
+            }
+        })
+    }
+
+    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
+        .digest(bytes)
+        .joinToString("") { "%02x".format(it) }
+
+    private fun validateSessionId(sessionId: String) {
+        if (!SESSION_ID_PATTERN.matches(sessionId)) throw storeError(ToolResultStoreErrorCode.INVALID_REFERENCE)
+    }
+
+    private fun validateReference(ref: String) {
+        if (!ToolResultReferences.isValid(ref)) throw storeError(ToolResultStoreErrorCode.INVALID_REFERENCE)
+    }
+
+    private suspend fun throwAsStoreFailure(failure: Throwable): Nothing {
+        when (failure) {
+            is CancellationException -> throw failure
+            is ToolResultStoreException -> throw failure
+            is Exception -> throw storeError(ToolResultStoreErrorCode.STORAGE_UNAVAILABLE, failure)
+            else -> throw failure
+        }
+    }
+
+    private fun storeError(code: ToolResultStoreErrorCode, cause: Throwable? = null) =
+        ToolResultStoreException(code, cause)
+
+    private data class PreparedResult(
+        val bytes: ByteArray,
+        val sha256: String,
+        val sizeBytes: Long,
+    )
+
+    private data class ResultMetadata(
+        val sessionId: String,
+        val ref: String,
+        val sizeBytes: Long,
+        val sha256: String,
+    )
+
+    private data class StoredResult(
+        val bytes: ByteArray,
+        val metadata: ResultMetadata,
+    )
+
+    companion object {
+        private const val RESULTS_DIRECTORY = "tool-results"
+        private const val CONTENT_FILE = "content.bin"
+        private const val METADATA_FILE = "metadata.json"
+        private const val TEMP_PREFIX = ".tmp-"
+        private const val MAX_METADATA_BYTES = 512
+        private const val MAX_REFERENCE_ATTEMPTS = 8
+        private val SESSION_ID_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+        private val TEMP_REFERENCE_PATTERN = Regex(ToolResultReferences.REF_PATTERN)
+        private val METADATA_PATTERN = Regex(
+            """\{"session_id":"([A-Za-z0-9][A-Za-z0-9._-]{0,127})","ref":"([0-9a-f]{32})","size_bytes":(0|[1-9][0-9]*),"sha256":"([0-9a-f]{64})"\}""",
+        )
+    }
+}

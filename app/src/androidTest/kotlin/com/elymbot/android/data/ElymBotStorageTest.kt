@@ -50,10 +50,16 @@ import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRequestException
 import com.elymbot.core.contract.ModelRole as CoreModelRole
-import com.elymbot.core.contract.ModelStreamEvent
+import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.ReplyMessage
+import com.elymbot.core.contract.ReplySubmission
+import com.elymbot.core.contract.ReplySubmissionContext
+import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.SlashCommandParser
 import com.elymbot.core.contract.SummaryCommitResult
+import com.elymbot.core.contract.ToolResultStoreErrorCode
+import com.elymbot.core.contract.ToolResultStoreException
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.context.ContextBudget
 import com.elymbot.core.context.ContextCompiler
@@ -76,10 +82,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -88,6 +96,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -215,7 +225,7 @@ class ElymBotStorageTest {
                 runtime = AgentRuntime { request ->
                     flow {
                         sendBarrier.await()
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "reply"))
+                        assertTrue(request.submitTestReply("reply") is ReplySubmissionResult.Accepted)
                         emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                     }
                 },
@@ -294,7 +304,7 @@ class ElymBotStorageTest {
                         imageByteCount.set(images.single().bytes.size)
                     }
                     flow {
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "image received"))
+                        assertTrue(request.submitTestReply("image received") is ReplySubmissionResult.Accepted)
                         emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                     }
                 },
@@ -858,7 +868,6 @@ class ElymBotStorageTest {
                 modelId = "model-a",
                 baseUrl = baseUrl,
                 vision = CapabilityStatus.SUPPORTED,
-                nativeStreaming = CapabilityStatus.UNSUPPORTED,
             )
             val savedCredential = fixture.database.credentialDao().get(serviceId)!!
 
@@ -876,7 +885,7 @@ class ElymBotStorageTest {
             val unchangedCredential = fixture.database.credentialDao().get(serviceId)!!
             assertTrue(savedCredential.iv.contentEquals(unchangedCredential.iv))
             assertTrue(savedCredential.encryptedKey.contentEquals(unchangedCredential.encryptedKey))
-            assertEquals(4, dao.getProbes(serviceId, "model-a", baseUrl).size)
+            assertEquals(3, dao.getProbes(serviceId, "model-a", baseUrl).size)
             assertEquals(
                 ModelAssignmentEntity(UiModelRole.Text.name, serviceId, "model-a"),
                 dao.getAssignment(UiModelRole.Text.name),
@@ -896,7 +905,7 @@ class ElymBotStorageTest {
             val sameValueCredential = fixture.database.credentialDao().get(serviceId)!!
             assertTrue(savedCredential.iv.contentEquals(sameValueCredential.iv))
             assertTrue(savedCredential.encryptedKey.contentEquals(sameValueCredential.encryptedKey))
-            assertEquals(4, dao.getProbes(serviceId, "model-a", baseUrl).size)
+            assertEquals(3, dao.getProbes(serviceId, "model-a", baseUrl).size)
 
             service.saveModelService(
                 ModelServiceDraft(
@@ -916,7 +925,6 @@ class ElymBotStorageTest {
                 modelId = "model-a",
                 baseUrl = baseUrl,
                 vision = CapabilityStatus.SUPPORTED,
-                nativeStreaming = CapabilityStatus.UNSUPPORTED,
             )
             service.saveModelService(
                 ModelServiceDraft(
@@ -1084,7 +1092,7 @@ class ElymBotStorageTest {
                 runtime = AgentRuntime { request ->
                     requestPersonas.add(request.persona.name to request.persona.prompt)
                     flow {
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "reply"))
+                        assertTrue(request.submitTestReply("reply") is ReplySubmissionResult.Accepted)
                         emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                     }
                 },
@@ -1126,6 +1134,98 @@ class ElymBotStorageTest {
     }
 
     @Test
+    fun sessionAgentRequestReceivesTheAppOwnedToolResultStore() = runBlocking {
+        val fixture = Fixture(context)
+        val root = File(context.cacheDir, "tool-result-host-${UUID.randomUUID()}")
+        val requests = CopyOnWriteArrayList<AgentRequest>()
+        try {
+            fixture.initializeTestState()
+            val store = ToolResultFileStore(
+                rootDirectory = root,
+                sessionExists = { sessionId -> fixture.database.conversationDao().get(sessionId) != null },
+            )
+            val service = fixture.service(
+                runtime = AgentRuntime { request ->
+                    requests += request
+                    flow {
+                        emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                    }
+                },
+                toolResultFileStore = store,
+            )
+            fixture.saveServiceAndSelectModel(service)
+            val sessionId = service.newSession(fixture.personaId(1))
+
+            service.send(sessionId, "capture request", null)
+            fixture.awaitStatus(sessionId, "COMPLETED")
+
+            assertTrue(requests.single().toolResultStore === store)
+        } finally {
+            fixture.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deletingDedicatedSessionRemovesItsToolResultDirectory() = runBlocking {
+        val fixture = Fixture(context)
+        val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val root = File(context.cacheDir, "tool-result-session-delete-${UUID.randomUUID()}")
+        try {
+            fixture.initializeTestState()
+            val session = fixture.createSession(fixture.personaId(1))
+            val store = ToolResultFileStore(
+                rootDirectory = root,
+                sessionExists = { sessionId -> fixture.database.conversationDao().get(sessionId) != null },
+            )
+            val reference = store.persist(session.id, "stored output ".repeat(1_000))
+            val service = fixture.service(scope = serviceScope, toolResultFileStore = store)
+
+            service.deleteSessions(session.personaId, setOf(session.id))
+
+            assertFalse(File(root, "${session.id}/tool-results").exists())
+            val failure = runCatching { store.readPage(session.id, reference.ref, 0, 128) }.exceptionOrNull()
+            assertTrue(failure is ToolResultStoreException)
+            assertEquals(ToolResultStoreErrorCode.NOT_FOUND, (failure as ToolResultStoreException).code)
+        } finally {
+            serviceScope.coroutineContext[Job]?.cancelAndJoin()
+            fixture.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deletingPersonaRemovesToolResultsFromItsEmptyDraftSessions() = runBlocking {
+        val fixture = Fixture(context)
+        val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val root = File(context.cacheDir, "tool-result-persona-delete-${UUID.randomUUID()}")
+        try {
+            fixture.initializeTestState()
+            val personaId = fixture.personaId(2)
+            val draft = fixture.createSession(personaId)
+            val store = ToolResultFileStore(
+                rootDirectory = root,
+                sessionExists = { sessionId -> fixture.database.conversationDao().get(sessionId) != null },
+            )
+            val reference = store.persist(draft.id, "draft output ".repeat(1_000))
+            val service = fixture.service(scope = serviceScope, toolResultFileStore = store)
+
+            service.deletePersona(personaId)
+
+            assertNull(fixture.database.personaDao().get(personaId))
+            assertNull(fixture.database.conversationDao().get(draft.id))
+            assertFalse(File(root, "${draft.id}/tool-results").exists())
+            val failure = runCatching { store.readPage(draft.id, reference.ref, 0, 128) }.exceptionOrNull()
+            assertTrue(failure is ToolResultStoreException)
+            assertEquals(ToolResultStoreErrorCode.NOT_FOUND, (failure as ToolResultStoreException).code)
+        } finally {
+            serviceScope.coroutineContext[Job]?.cancelAndJoin()
+            fixture.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun retryReusesOneUserMessageAndCompletionUpdatesUnreadOnlyForHiddenConversation() = runBlocking {
         val fixture = Fixture(context)
         val calls = AtomicInteger()
@@ -1145,7 +1245,7 @@ class ElymBotStorageTest {
                                 ),
                             )
                         } else {
-                            emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "finished"))
+                            assertTrue(request.submitTestReply("finished") is ReplySubmissionResult.Accepted)
                             emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                         }
                     }
@@ -1179,11 +1279,23 @@ class ElymBotStorageTest {
         try {
             fixture.initializeTestState()
             val main = fixture.database.conversationDao().getMain()!!
+            val calls = AtomicInteger()
             val service = fixture.service(
                 runtime = AgentRuntime { request ->
                     flow {
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "partial"))
-                        emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                        if (calls.incrementAndGet() == 1) {
+                            emit(
+                                AgentEvent.Finished(
+                                    request.executionId,
+                                    request.attemptId,
+                                    AgentTerminalStatus.COMPLETED,
+                                    successfulSilence = true,
+                                ),
+                            )
+                        } else {
+                            assertTrue(request.submitTestReply("retried reply") is ReplySubmissionResult.Accepted)
+                            emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                        }
                     }
                 },
             )
@@ -1201,8 +1313,7 @@ class ElymBotStorageTest {
             val failedMessages = fixture.database.messageDao().forTurn(main.id, failedTurn.sequence)
             assertEquals(AgentFailureKind.INTERNAL.name, failedTurn.failureKind)
             assertTrue(failedTurn.retryable)
-            assertEquals(listOf("question", "partial"), failedMessages.map { it.message.text })
-            assertEquals("INTERRUPTED", failedMessages.last().message.status)
+            assertEquals(listOf("question"), failedMessages.map { it.message.text })
             assertEquals(UiIssue.Failed, service.conversation(main.id).first { !it.generating }.issue)
 
             fixture.database.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_completed_turn")
@@ -1212,7 +1323,7 @@ class ElymBotStorageTest {
             val completedMessages = fixture.database.messageDao().forTurn(main.id, failedTurn.sequence)
             assertEquals(1, completedMessages.count { it.message.role == "USER" })
             assertEquals(1, completedMessages.count { it.message.role == "ASSISTANT" && it.message.category == "HISTORY" })
-            assertEquals("partial", completedMessages.last().message.text)
+            assertEquals("retried reply", completedMessages.last().message.text)
         } finally {
             fixture.close()
         }
@@ -1231,7 +1342,7 @@ class ElymBotStorageTest {
                 },
                 runtime = AgentRuntime { request ->
                     flow {
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "reply-${request.turnSequence}"))
+                        assertTrue(request.submitTestReply("reply-${request.turnSequence}") is ReplySubmissionResult.Accepted)
                         emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                     }
                 },
@@ -1267,7 +1378,6 @@ class ElymBotStorageTest {
                 runtime = AgentRuntime { request ->
                     runtimeCalls.incrementAndGet()
                     flow {
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "unexpected"))
                         emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                     }
                 },
@@ -1284,7 +1394,7 @@ class ElymBotStorageTest {
             assertEquals(0, runtimeCalls.get())
             assertEquals("STOPPED", fixture.database.turnDao().latest(main.id)?.status)
             assertFalse(service.conversation(main.id).first().generating)
-            assertEquals(listOf("question", ""), fixture.database.messageDao().forTurn(main.id, 1).map { it.message.text })
+            assertEquals(listOf("question"), fixture.database.messageDao().forTurn(main.id, 1).map { it.message.text })
         } finally {
             pausedScope.cancel()
             fixture.close()
@@ -1341,14 +1451,13 @@ class ElymBotStorageTest {
             val service = fixture.service(
                 runtime = AgentRuntime { request ->
                     flow {
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "partial"))
                         emit(AgentEvent.ToolProgress(request.executionId, request.attemptId, active = true))
                         if (request.sessionId == first.id) firstStarted.complete(Unit)
                         if (request.sessionId == second.id) secondStarted.complete(Unit)
                         if (request.sessionId == first.id) awaitCancellation()
                         finishSecond.await()
                         emit(AgentEvent.ToolProgress(request.executionId, request.attemptId, active = false))
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, " reply"))
+                        assertTrue(request.submitTestReply("reply") is ReplySubmissionResult.Accepted)
                         emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                     }
                 },
@@ -1378,8 +1487,8 @@ class ElymBotStorageTest {
             val secondTurn = fixture.database.turnDao().latest(second.id)!!
             assertEquals("STOPPED", firstTurn.status)
             assertEquals("COMPLETED", secondTurn.status)
-            assertEquals("partial", fixture.database.messageDao().forTurn(first.id, firstTurn.sequence).last().message.text)
-            assertEquals("partial reply", fixture.database.messageDao().forTurn(second.id, secondTurn.sequence).last().message.text)
+            assertEquals(listOf("first question"), fixture.database.messageDao().forTurn(first.id, firstTurn.sequence).map { it.message.text })
+            assertEquals(listOf("second question", "reply"), fixture.database.messageDao().forTurn(second.id, secondTurn.sequence).map { it.message.text })
             assertFalse(service.conversation(second.id).first().toolProgressActive)
             assertTrue(fixture.database.conversationDao().get(first.id)!!.unread)
             assertTrue(fixture.database.conversationDao().get(second.id)!!.unread)
@@ -1399,9 +1508,8 @@ class ElymBotStorageTest {
                 runtime = AgentRuntime { request ->
                     flow {
                         val oldAttempt = "${request.attemptId}-old"
-                        emit(AgentEvent.TextDelta(request.executionId, oldAttempt, "stale output"))
                         emit(AgentEvent.Finished(request.executionId, oldAttempt, AgentTerminalStatus.FAILED))
-                        emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "current output"))
+                        assertTrue(request.submitTestReply("current output") is ReplySubmissionResult.Accepted)
                         emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                     }
                 },
@@ -1456,7 +1564,7 @@ class ElymBotStorageTest {
     @SdkSuppress(minSdkVersion = Build.VERSION_CODES.Q)
     fun nonStreamingVisionRoutesDirectAndThroughConfiguredFallback() = runBlocking {
         val fixture = Fixture(context)
-        val server = VisualCompletionServer(expectedRequests = 5)
+        val server = VisualCompletionServer(expectedRequests = 7)
         var imageUri: Uri? = null
         try {
             fixture.initializeTestState()
@@ -1484,6 +1592,28 @@ class ElymBotStorageTest {
             val serviceId = fixture.database.modelConfigurationDao().getServices().single().id
             service.setModel(UiModelRole.Text, ModelChoice(serviceId, "model-text"))
             service.setModel(UiModelRole.Vision, ModelChoice(serviceId, "model-vision"))
+            fixture.database.modelConfigurationDao().upsertProbe(
+                ModelProbeEntity(
+                    serviceId = serviceId,
+                    modelId = "model-text",
+                    baseUrl = server.baseUrl,
+                    target = "NATIVE_STREAMING",
+                    status = CapabilityStatus.SUPPORTED.name,
+                    failureKind = ModelProbeFailureKind.PROTOCOL.name,
+                    httpStatusCode = null,
+                ),
+            )
+            fixture.database.modelConfigurationDao().upsertProbe(
+                ModelProbeEntity(
+                    serviceId = serviceId,
+                    modelId = "model-text",
+                    baseUrl = server.baseUrl,
+                    target = ModelProbeTarget.STRUCTURED_TOOL_CALLS.name,
+                    status = CapabilityStatus.SUPPORTED.name,
+                    failureKind = null,
+                    httpStatusCode = null,
+                ),
+            )
             val session = service.newSession(fixture.personaId(0))
             val uri = fixture.createImageContentUri()
             imageUri = uri
@@ -1492,15 +1622,18 @@ class ElymBotStorageTest {
             fixture.awaitStatus(session, "COMPLETED")
             assertEquals("Direct visual answer", fixture.database.messageDao().forTurn(session, 1).last().message.text)
             val primaryProbes = fixture.database.modelConfigurationDao().getProbes(serviceId, "model-text", server.baseUrl)
-            assertEquals(listOf(ModelProbeTarget.VISION.name), primaryProbes.map { it.target })
-            assertEquals(CapabilityStatus.SUPPORTED.name, primaryProbes.single().status)
+                .associateBy { it.target }
+            assertEquals(CapabilityStatus.SUPPORTED.name, primaryProbes.getValue(ModelProbeTarget.VISION.name).status)
+            assertEquals(
+                CapabilityStatus.SUPPORTED.name,
+                primaryProbes.getValue(ModelProbeTarget.STRUCTURED_TOOL_CALLS.name).status,
+            )
 
             fixture.setModelProbe(
                 serviceId = serviceId,
                 modelId = "model-text",
                 baseUrl = server.baseUrl,
                 vision = CapabilityStatus.UNSUPPORTED,
-                nativeStreaming = CapabilityStatus.UNSUPPORTED,
                 structuredToolCalls = CapabilityStatus.SUPPORTED,
             )
             fixture.setModelProbe(
@@ -1508,7 +1641,6 @@ class ElymBotStorageTest {
                 modelId = "model-vision",
                 baseUrl = server.baseUrl,
                 vision = CapabilityStatus.UNKNOWN,
-                nativeStreaming = CapabilityStatus.SUPPORTED,
                 structuredToolCalls = CapabilityStatus.SUPPORTED,
             )
             service.send(session, "Describe the synthetic image through fallback", uri)
@@ -1518,35 +1650,36 @@ class ElymBotStorageTest {
 
             val requests = server.requests
             assertEquals(
-                listOf("model-text", "model-text", "model-vision", "model-vision", "model-text"),
+                listOf("model-text", "model-text", "model-text", "model-vision", "model-vision", "model-text", "model-text"),
                 requests.map { it.modelId },
             )
             assertTrue(requests.all { it.body.contains("\"stream\":false") })
             assertTrue(requests[0].body.contains("Name the four block colors in order"))
             assertFalse(requests[0].body.contains("Describe the synthetic image directly"))
             assertTrue(requests[1].body.contains("Describe the synthetic image directly"))
-            assertTrue(requests[2].body.contains("Name the four block colors in order"))
-            assertFalse(requests[2].body.contains("Describe the synthetic image through fallback"))
+            assertTrue(requests[2].body.contains("Reply accepted for durable delivery"))
+            assertTrue(requests[3].body.contains("Name the four block colors in order"))
             assertFalse(requests[3].body.contains("Describe the synthetic image through fallback"))
-            assertFalse(requests[4].body.contains("image_url"))
-            assertTrue(requests[4].body.contains("Image description:"))
-            assertTrue(requests[4].body.contains("Describe the synthetic image through fallback"))
+            assertFalse(requests[4].body.contains("Describe the synthetic image through fallback"))
+            assertFalse(requests[5].body.contains("image_url"))
+            assertTrue(requests[5].body.contains("Image description:"))
+            assertTrue(requests[5].body.contains("Describe the synthetic image through fallback"))
+            assertTrue(requests[6].body.contains("Reply accepted for durable delivery"))
             fun imageUrl(request: CapturedCompletionRequest): String? =
                 Regex("\"url\"\\s*:\\s*\"(data:image/png;base64,[^\"]+)\"")
                     .find(request.body)?.groupValues?.get(1)
             assertNotNull(imageUrl(requests[0]))
             assertNotNull(imageUrl(requests[1]))
-            assertNotNull(imageUrl(requests[2]))
             assertNotNull(imageUrl(requests[3]))
+            assertNotNull(imageUrl(requests[4]))
             assertTrue(imageUrl(requests[0]) != imageUrl(requests[1]))
-            assertTrue(imageUrl(requests[2]) != imageUrl(requests[3]))
-            assertEquals(imageUrl(requests[1]), imageUrl(requests[3]))
+            assertTrue(imageUrl(requests[3]) != imageUrl(requests[4]))
+            assertEquals(imageUrl(requests[1]), imageUrl(requests[4]))
 
             val visionProbes = fixture.database.modelConfigurationDao().getProbes(serviceId, "model-vision", server.baseUrl)
                 .associateBy { it.target }
             assertEquals(CapabilityStatus.SUPPORTED.name, visionProbes.getValue(ModelProbeTarget.VISION.name).status)
             assertEquals(CapabilityStatus.SUPPORTED.name, visionProbes.getValue(ModelProbeTarget.STRUCTURED_TOOL_CALLS.name).status)
-            assertEquals(CapabilityStatus.SUPPORTED.name, visionProbes.getValue(ModelProbeTarget.NATIVE_STREAMING.name).status)
         } finally {
             imageUri?.let { context.contentResolver.delete(it, null, null) }
             server.close()
@@ -1567,7 +1700,6 @@ class ElymBotStorageTest {
                 model = model,
                 availability = CapabilityStatus.UNKNOWN,
                 vision = CapabilityStatus.UNKNOWN,
-                nativeStreaming = CapabilityStatus.UNKNOWN,
                 structuredToolCalls = CapabilityStatus.UNKNOWN,
             )
 
@@ -1577,7 +1709,6 @@ class ElymBotStorageTest {
                     model = model,
                     availability = CapabilityStatus.UNKNOWN,
                     vision = CapabilityStatus.UNKNOWN,
-                    nativeStreaming = CapabilityStatus.UNKNOWN,
                     structuredToolCalls = CapabilityStatus.UNKNOWN,
                     failuresByTarget = mapOf(
                         ModelProbeTarget.VISION to ModelProbeFailure(
@@ -1589,9 +1720,7 @@ class ElymBotStorageTest {
                 )
             }
 
-            override fun stream(request: ModelRequest): Flow<ModelStreamEvent> = flow {
-                emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-            }
+            override suspend fun complete(request: ModelRequest) = ModelResponse("", ModelFinishReason.STOP)
         }
         val service = fixture.service(
             runtime = AgentRuntime { request ->
@@ -1640,7 +1769,7 @@ class ElymBotStorageTest {
     }
 
     @Test
-    fun historyReadCanReachCompressedTurnsPersistsFeedbackAndRollbackRemovesLaterHistory() = runBlocking {
+    fun historyReadCanReachCompressedTurnsWithoutFeedbackAndRollbackRemovesLaterHistory() = runBlocking {
         val fixture = Fixture(context)
         val historyStore = RoomHistoryStore(fixture.database)
         val summaryRequests = CopyOnWriteArrayList<ModelRequest>()
@@ -1652,59 +1781,73 @@ class ElymBotStorageTest {
                 model = model,
                 availability = CapabilityStatus.SUPPORTED,
                 vision = CapabilityStatus.UNSUPPORTED,
-                nativeStreaming = CapabilityStatus.UNSUPPORTED,
                 structuredToolCalls = CapabilityStatus.SUPPORTED,
             )
 
-            override fun stream(request: ModelRequest): Flow<ModelStreamEvent> = flow {
+            override suspend fun complete(request: ModelRequest): ModelResponse {
                 if (request.maxOutputTokens != null) {
                     summaryRequests += request
-                    emit(ModelStreamEvent.TextDelta("COMPRESSED_HISTORY_SUMMARY"))
-                    emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-                } else {
-                    val responseIndex = responseRequests.size
-                    responseRequests += request
-                    if (responseIndex == 0) {
-                        emit(
-                            ModelStreamEvent.Completed(
-                                ModelFinishReason.TOOL_CALLS,
-                                listOf(
-                                    ModelToolCall(
-                                        "history-valid-call",
-                                        "HistoryRead",
-                                        "{\"fromTurn\":1,\"toTurn\":1,\"limit\":8}",
-                                    ),
-                                    ModelToolCall(
-                                        "history-post-checkpoint-call",
-                                        "HistoryRead",
-                                        "{\"fromTurn\":9,\"toTurn\":9,\"limit\":8}",
-                                    ),
-                                    ModelToolCall("history-invalid-call", "HistoryRead", "{\"fromTurn\":1}"),
+                    return ModelResponse("COMPRESSED_HISTORY_SUMMARY", ModelFinishReason.STOP)
+                }
+
+                val responseIndex = responseRequests.size
+                responseRequests += request
+                return when {
+                    responseIndex == 0 -> ModelResponse(
+                        text = "",
+                        finishReason = ModelFinishReason.TOOL_CALLS,
+                        toolCalls = listOf(
+                            ModelToolCall(
+                                "history-valid-call",
+                                "HistoryRead",
+                                "{\"fromTurn\":1,\"toTurn\":1,\"limit\":8}",
+                            ),
+                            ModelToolCall(
+                                "history-post-checkpoint-call",
+                                "HistoryRead",
+                                "{\"fromTurn\":9,\"toTurn\":9,\"limit\":8}",
+                            ),
+                            ModelToolCall("history-invalid-call", "HistoryRead", "{\"fromTurn\":1}"),
+                        ),
+                    )
+
+                    responseIndex == 1 || responseIndex == 4 -> {
+                        val replyText = if (responseIndex == 1) {
+                            "I recovered the retained history and completed the request."
+                        } else {
+                            "I recovered the retained history after rollback."
+                        }
+                        ModelResponse(
+                            text = "",
+                            finishReason = ModelFinishReason.TOOL_CALLS,
+                            toolCalls = listOf(
+                                ModelToolCall(
+                                    "history-reply-$responseIndex",
+                                    "reply",
+                                    """{"messages":[{"text":"$replyText","delayMillis":0}]}""",
                                 ),
                             ),
                         )
-                    } else if (responseIndex == 2) {
-                        emit(
-                            ModelStreamEvent.Completed(
-                                ModelFinishReason.TOOL_CALLS,
-                                listOf(
-                                    ModelToolCall(
-                                        "after-rollback-retained-call",
-                                        "HistoryRead",
-                                        "{\"fromTurn\":1,\"toTurn\":1,\"limit\":8}",
-                                    ),
-                                    ModelToolCall(
-                                        "after-rollback-deleted-call",
-                                        "HistoryRead",
-                                        "{\"fromTurn\":9,\"toTurn\":9,\"limit\":8}",
-                                    ),
-                                ),
-                            ),
-                        )
-                    } else {
-                        emit(ModelStreamEvent.TextDelta("I recovered the retained history and completed the request."))
-                        emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
                     }
+
+                    responseIndex == 3 -> ModelResponse(
+                        text = "",
+                        finishReason = ModelFinishReason.TOOL_CALLS,
+                        toolCalls = listOf(
+                            ModelToolCall(
+                                "after-rollback-retained-call",
+                                "HistoryRead",
+                                "{\"fromTurn\":1,\"toTurn\":1,\"limit\":8}",
+                            ),
+                            ModelToolCall(
+                                "after-rollback-deleted-call",
+                                "HistoryRead",
+                                "{\"fromTurn\":9,\"toTurn\":9,\"limit\":8}",
+                            ),
+                        ),
+                    )
+
+                    else -> ModelResponse("", ModelFinishReason.STOP)
                 }
             }
         }
@@ -1757,7 +1900,6 @@ class ElymBotStorageTest {
                 modelId = "model-a",
                 baseUrl = "https://fixture.invalid/v1",
                 vision = CapabilityStatus.UNSUPPORTED,
-                nativeStreaming = CapabilityStatus.UNSUPPORTED,
                 structuredToolCalls = CapabilityStatus.SUPPORTED,
             )
 
@@ -1808,17 +1950,20 @@ class ElymBotStorageTest {
                 "Provide both fromTurn and toTurn, or neither.",
                 toolResults.last().content.filterIsInstance<ModelContentPart.Text>().single().value,
             )
+            val replyToolResult = responseRequests[2].messages.filter { it.role == CoreModelRole.TOOL }
+                .single { it.toolCallId == "history-reply-1" }
+            assertTrue(replyToolResult.content.filterIsInstance<ModelContentPart.Text>().single().value.contains("Reply accepted for durable delivery"))
 
             val turnMessages = fixture.database.messageDao().forTurn(main.id, firstTurnSequence)
-            val feedback = turnMessages.single { it.message.category == "FEEDBACK" }.message
+            assertTrue("HistoryRead rejection must stay inside model tool results", turnMessages.none { it.message.category == "FEEDBACK" })
             val finalAssistant = turnMessages.single { it.message.category == "HISTORY" && it.message.role == "ASSISTANT" }.message
-            assertEquals("HistoryRead: Provide both fromTurn and toTurn, or neither.", feedback.text)
             assertEquals("I recovered the retained history and completed the request.", finalAssistant.text)
-            assertTrue(feedback.messageIndex < finalAssistant.messageIndex)
-            assertEquals(
-                feedback.text,
-                service.conversation(main.id).first().messages.first { it.text == feedback.text }.text,
-            )
+            withTimeout(5_000) {
+                while (fixture.database.replyDeliveryDao().forMessage(finalAssistant.id).single().status != "DELIVERED") delay(10)
+            }
+            val transcript = service.conversation(main.id).first().messages.map { it.text }
+            assertTrue(finalAssistant.text in transcript)
+            assertTrue(transcript.none { it.startsWith("HistoryRead:") || it == "Provide both fromTurn and toTurn, or neither." })
 
             val checkpointToRestore = service.checkpoints(main.id).first().single { it.displayNumber == 2 }
             service.restoreCheckpoint(main.id, checkpointToRestore.displayNumber, checkpointToRestore.id)
@@ -1834,8 +1979,8 @@ class ElymBotStorageTest {
                 "COMPLETED",
                 afterRollbackTurn?.status,
             )
-            assertEquals(4, responseRequests.size)
-            val afterRollbackToolResults = responseRequests[3].messages.filter { it.role == CoreModelRole.TOOL }
+            assertEquals(6, responseRequests.size)
+            val afterRollbackToolResults = responseRequests[4].messages.filter { it.role == CoreModelRole.TOOL }
             assertEquals(
                 listOf("after-rollback-retained-call", "after-rollback-deleted-call"),
                 afterRollbackToolResults.map { it.toolCallId },
@@ -1849,6 +1994,9 @@ class ElymBotStorageTest {
             assertTrue(deletedAfterRollback.contains("\"records\":[]"))
             assertFalse(deletedAfterRollback.contains("POST_CHECKPOINT_MARKER"))
             assertFalse(service.conversation(main.id).first().messages.any { it.text.contains("POST_CHECKPOINT_MARKER") })
+            val afterRollbackReply = responseRequests[5].messages.filter { it.role == CoreModelRole.TOOL }
+                .single { it.toolCallId == "history-reply-4" }
+            assertTrue(afterRollbackReply.content.filterIsInstance<ModelContentPart.Text>().single().value.contains("Reply accepted for durable delivery"))
         } finally {
             fixture.close()
         }
@@ -1928,13 +2076,14 @@ class ElymBotStorageTest {
             parser: SlashCommandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
             runtime: AgentRuntime = AgentRuntime { request ->
                 flow {
-                    emit(AgentEvent.TextDelta(request.executionId, request.attemptId, "reply"))
+                    check(request.submitTestReply("reply") is ReplySubmissionResult.Accepted)
                     emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
                 }
             },
             connectionProvider: RoomModelServiceConnectionProvider = RoomModelServiceConnectionProvider(repository),
             modelGateway: ModelGateway = FakeModelGateway,
             scope: CoroutineScope = this.scope,
+            toolResultFileStore: ToolResultFileStore? = null,
         ) = ElymBotSessionService(
             context = appContext,
             repository = repository,
@@ -1944,6 +2093,10 @@ class ElymBotStorageTest {
             commandParser = parser,
             commandText = FakeCommandText,
             scope = scope,
+            toolResultFileStore = toolResultFileStore ?: ToolResultFileStore(
+                rootDirectory = File(appContext.cacheDir, "tool-result-service-${UUID.randomUUID()}"),
+                sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
+            ),
         )
 
         suspend fun createSession(personaId: String): ConversationEntity {
@@ -2028,14 +2181,12 @@ class ElymBotStorageTest {
             modelId: String,
             baseUrl: String,
             vision: CapabilityStatus,
-            nativeStreaming: CapabilityStatus,
             structuredToolCalls: CapabilityStatus = CapabilityStatus.UNKNOWN,
         ) {
             val dao = database.modelConfigurationDao()
             listOf(
                 ModelProbeTarget.AVAILABILITY to CapabilityStatus.SUPPORTED,
                 ModelProbeTarget.VISION to vision,
-                ModelProbeTarget.NATIVE_STREAMING to nativeStreaming,
                 ModelProbeTarget.STRUCTURED_TOOL_CALLS to structuredToolCalls,
             ).forEach { (target, status) ->
                 dao.upsertProbe(
@@ -2207,6 +2358,7 @@ class ElymBotStorageTest {
                         val request = readRequest(socket.getInputStream())
                         val modelId = MODEL_ID_PATTERN.find(request)?.groupValues?.get(1)
                             ?: error("Synthetic completion request omitted model ID")
+                        val requestIndex = requests.size
                         requests += CapturedCompletionRequest(modelId, request)
                         val includesImage = request.contains("data:image/png;base64,")
                         val isVisionProbe = request.contains("Name the four block colors in order")
@@ -2216,9 +2368,11 @@ class ElymBotStorageTest {
                             includesImage -> "Direct visual answer"
                             else -> "Fallback text answer"
                         }
-                        val responseBody = (
-                            "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"$answer\"},\"finish_reason\":\"stop\"}]}"
-                            ).toByteArray(Charsets.UTF_8)
+                        val responseBody = when (requestIndex) {
+                            1, 5 -> replyCompletion(answer)
+                            2, 6 -> emptyStopCompletion()
+                            else -> textCompletion(answer)
+                        }.toByteArray(Charsets.UTF_8)
                         val output = socket.getOutputStream()
                         output.write(
                             (
@@ -2259,6 +2413,54 @@ class ElymBotStorageTest {
             return String(body, Charsets.UTF_8)
         }
 
+        private fun textCompletion(text: String): String = JSONObject()
+            .put("id", "visual-text-completion")
+            .put("object", "chat.completion")
+            .put(
+                "choices",
+                JSONArray().put(
+                    JSONObject()
+                        .put("index", 0)
+                        .put("message", JSONObject().put("role", "assistant").put("content", text))
+                        .put("finish_reason", "stop"),
+                ),
+            )
+            .toString()
+
+        private fun replyCompletion(text: String): String {
+            val arguments = JSONObject().put(
+                "messages",
+                JSONArray().put(JSONObject().put("text", text).put("delayMillis", 0)),
+            ).toString()
+            val call = JSONObject()
+                .put("id", "visual-reply-call")
+                .put("type", "function")
+                .put("function", JSONObject().put("name", "reply").put("arguments", arguments))
+            return completionWithToolCall(call)
+        }
+
+        private fun emptyStopCompletion(): String = textCompletion("")
+
+        private fun completionWithToolCall(call: JSONObject): String = JSONObject()
+            .put("id", "visual-reply-completion")
+            .put("object", "chat.completion")
+            .put(
+                "choices",
+                JSONArray().put(
+                    JSONObject()
+                        .put("index", 0)
+                        .put(
+                            "message",
+                            JSONObject()
+                                .put("role", "assistant")
+                                .put("content", JSONObject.NULL)
+                                .put("tool_calls", JSONArray().put(call)),
+                        )
+                        .put("finish_reason", "tool_calls"),
+                ),
+            )
+            .toString()
+
         override fun close() {
             server.close()
             worker.join(1_000)
@@ -2280,13 +2482,10 @@ class ElymBotStorageTest {
             model = model,
             availability = CapabilityStatus.SUPPORTED,
             vision = CapabilityStatus.UNKNOWN,
-            nativeStreaming = CapabilityStatus.SUPPORTED,
             structuredToolCalls = CapabilityStatus.UNKNOWN,
         )
 
-        override fun stream(request: ModelRequest): Flow<ModelStreamEvent> = flow {
-            emit(ModelStreamEvent.Completed(ModelFinishReason.STOP))
-        }
+        override suspend fun complete(request: ModelRequest) = ModelResponse("", ModelFinishReason.STOP)
     }
 
     private object FakeCommandText : CommandTextProvider {
@@ -2300,5 +2499,22 @@ class ElymBotStorageTest {
         override fun noCheckpoints() = "empty"
         override fun noMarkBoundary() = "no boundary"
         override fun invalidCommand(helpName: String) = "invalid $helpName"
+        override fun unsupportedCommand(helpName: String) = "unsupported $helpName"
     }
 }
+
+private suspend fun AgentRequest.submitTestReply(text: String): ReplySubmissionResult =
+    requireNotNull(replySubmitter) { "The App fixture must provide its durable Reply port." }.submit(
+        ReplySubmission(
+            context = ReplySubmissionContext(
+                sessionId = sessionId,
+                executionId = executionId,
+                attemptId = attemptId,
+                turnSequence = turnSequence,
+                toolStepOrdinal = 0,
+                toolCallOrdinal = 0,
+                toolCallId = "storage-test-$turnSequence-$attemptId",
+            ),
+            messages = listOf(ReplyMessage(text, suggestedDelayMillis = 0)),
+        ),
+    )

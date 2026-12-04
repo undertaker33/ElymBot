@@ -1,6 +1,7 @@
 package com.elymbot.core.model
 
 import com.elymbot.core.contract.ModelFinishReason
+import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelRequestException
 import com.elymbot.core.contract.ModelToolCall
 import kotlinx.serialization.SerializationException
@@ -16,12 +17,6 @@ import java.util.Locale
 
 internal fun JsonObject.stringValue(name: String): String? =
     (this[name] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content
-
-internal data class ParsedCompletion(
-    val text: String,
-    val finishReason: ModelFinishReason,
-    val toolCalls: List<ModelToolCall>,
-)
 
 private const val MAX_ERROR_MESSAGE_LENGTH = 512
 
@@ -54,8 +49,6 @@ internal object OpenAiCompatibleResponseDecoder {
         "model_unsupported" to "model_unsupported",
         "unsupported_image_input" to "vision_unsupported",
         "vision_not_supported" to "vision_unsupported",
-        "unsupported_streaming" to "streaming_unsupported",
-        "streaming_unsupported" to "streaming_unsupported",
         "function_call_unsupported" to "tool_unsupported",
         "tool_calls_not_supported" to "tool_unsupported",
         "content_filter" to "content_filter",
@@ -73,7 +66,7 @@ internal object OpenAiCompatibleResponseDecoder {
         }.distinct()
     }
 
-    fun parseCompletion(body: String, connection: ModelServiceConnection): ParsedCompletion {
+    fun parseCompletion(body: String, connection: ModelServiceConnection): ModelResponse {
         val root = parseObject(body, "chat completion")
         (root["error"] as? JsonObject)?.let { throw apiFailure(it, connection) }
         val choices = root["choices"] as? JsonArray
@@ -86,15 +79,17 @@ internal object OpenAiCompatibleResponseDecoder {
         val text = parseCompletionText(message)
         val finish = choice.string("finish_reason")?.let(::parseFinishReason)
             ?: throw ModelRequestException.Protocol("The chat completion response is missing its finish reason.")
-        if (finish == ModelFinishReason.OUTPUT_LIMIT) return ParsedCompletion(text, finish, emptyList())
+        if (finish == ModelFinishReason.OUTPUT_LIMIT) return ModelResponse(text, finish)
         val toolCalls = parseCompletedToolCalls(message)
         if (finish == ModelFinishReason.TOOL_CALLS && toolCalls.isEmpty()) {
             throw ModelRequestException.Protocol("The chat completion ended with tool_calls but returned no calls.")
         }
-        if (finish == ModelFinishReason.STOP && toolCalls.isNotEmpty()) {
-            throw ModelRequestException.Protocol("The chat completion ended normally with an incomplete tool-call batch.")
+        val compatibleFinish = if (finish == ModelFinishReason.STOP && toolCalls.isNotEmpty()) {
+            ModelFinishReason.TOOL_CALLS
+        } else {
+            finish
         }
-        return ParsedCompletion(text, finish, toolCalls)
+        return ModelResponse(text, compatibleFinish, toolCalls, parseReasoningContent(message))
     }
 
     fun responseFailure(response: Response, connection: ModelServiceConnection): ModelRequestException {
@@ -125,7 +120,11 @@ internal object OpenAiCompatibleResponseDecoder {
     }
 
     private fun parseCompletedToolCalls(message: JsonObject): List<ModelToolCall> {
-        val elements = message["tool_calls"] as? JsonArray ?: return emptyList()
+        val elements = when (val rawCalls = message["tool_calls"]) {
+            null, JsonNull -> return emptyList()
+            is JsonArray -> rawCalls
+            else -> throw ModelRequestException.Protocol("The chat completion contains an invalid tool-call batch.")
+        }
         val ids = HashSet<String>()
         return elements.map { element ->
             val call = element as? JsonObject
@@ -143,6 +142,11 @@ internal object OpenAiCompatibleResponseDecoder {
             ModelToolCall(id, name, function.argumentJson("arguments"))
         }
     }
+
+    private fun parseReasoningContent(message: JsonObject): String? =
+        (message["reasoning_content"] as? JsonPrimitive)
+            ?.takeIf(JsonPrimitive::isString)
+            ?.content
 
     internal fun parseFinishReason(raw: String): ModelFinishReason = when (raw) {
         "stop" -> ModelFinishReason.STOP

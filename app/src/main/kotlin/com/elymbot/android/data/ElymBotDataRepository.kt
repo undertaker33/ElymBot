@@ -12,6 +12,7 @@ class ElymBotDataRepository(
     val assets: PrivateAssetStore = PrivateAssetStore(context.applicationContext),
     val credentials: CredentialVault = CredentialVault(database.credentialDao()),
     private val now: () -> Long = System::currentTimeMillis,
+    private val beforeInitialize: suspend () -> Unit = {},
 ) {
     private val initializationMutex = Mutex()
     @Volatile private var initialized = false
@@ -20,7 +21,9 @@ class ElymBotDataRepository(
         if (initialized) return
         initializationMutex.withLock {
             if (initialized) return
+            beforeInitialize()
             database.withTransaction {
+                database.replyDeliveryDao().recoverSendingAsUnknown(now())
                 val personas = database.personaDao()
                 val availablePersonas = personas.getAll()
                 val activePersona = availablePersonas.firstOrNull()
@@ -64,6 +67,12 @@ class ElymBotDataRepository(
 
                 val turns = database.turnDao()
                 turns.running().forEach { turn ->
+                    database.replyDeliveryDao().cancelPendingForAttempt(
+                        sessionId = turn.sessionId,
+                        executionId = turn.executionId,
+                        attemptId = turn.attemptId,
+                        now = now(),
+                    )
                     turns.update(
                         turn.copy(
                             status = TURN_STATUS_INTERRUPTED,
@@ -106,16 +115,18 @@ class ElymBotDataRepository(
 
     suspend fun cleanupUnreferencedAssets() {
         val attachmentPaths = database.attachmentDao().referencedPaths()
+        val inboundMediaPaths = database.platformRouteDao().referencedInboundMediaPaths()
         val coverPaths = database.personaDao().getAll().mapNotNull { it.coverPath }
-        assets.removeUnreferenced((attachmentPaths + coverPaths).toSet())
+        assets.removeUnreferenced((attachmentPaths + inboundMediaPaths + coverPaths).toSet())
     }
 
     suspend fun cleanupUnreferencedAssets(candidates: Collection<String>) {
         val candidatePaths = candidates.toSet()
         if (candidatePaths.isEmpty()) return
         val attachmentPaths = database.attachmentDao().referencedPaths()
+        val inboundMediaPaths = database.platformRouteDao().referencedInboundMediaPaths()
         val coverPaths = database.personaDao().getAll().mapNotNull { it.coverPath }
-        (candidatePaths - (attachmentPaths + coverPaths).toSet()).forEach { path ->
+        (candidatePaths - (attachmentPaths + inboundMediaPaths + coverPaths).toSet()).forEach { path ->
             assets.delete(path)
         }
     }

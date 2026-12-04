@@ -26,6 +26,20 @@ data class AgentRequest(
     val currentInput: ModelMessage,
     val toolScope: ToolScope,
     val toolSources: List<ToolSource> = emptyList(),
+    /** Host-normalized routing and media metadata; null for legacy T01 callers. */
+    val inputMessage: AgentMessage? = null,
+    /** Host-attested registrations supplied by the verified plugin loader. */
+    val toolRegistrations: List<ToolRegistration> = emptyList(),
+    /** Gate shared by tool advertisement and execution-time authorization. */
+    val toolAccessPolicy: ToolAccessPolicy = BuiltInOnlyToolAccessPolicy,
+    /** App-owned durable queue boundary required for every user-visible assistant reply. */
+    val replySubmitter: ReplySubmitter,
+    /** App-authorized shared context that must not be folded into per-session summaries. */
+    val supplementalContext: List<AgentSupplementalContext> = emptyList(),
+    /** Optional local time zone for turn-scoped time context, supplied by capable hosts. */
+    val localTimeZoneId: String? = null,
+    /** Optional host-owned storage for tool outputs that exceed the model's inline result budget. */
+    val toolResultStore: ToolResultStore? = null,
 )
 
 enum class AgentTerminalStatus {
@@ -61,12 +75,6 @@ sealed interface AgentEvent {
     val executionId: String
     val attemptId: String
 
-    data class TextDelta(
-        override val executionId: String,
-        override val attemptId: String,
-        val text: String,
-    ) : AgentEvent
-
     /** Ordinary assistant text intended for the chat transcript, not model history. */
     data class AssistantFeedback(
         override val executionId: String,
@@ -87,6 +95,8 @@ sealed interface AgentEvent {
         override val attemptId: String,
         val status: AgentTerminalStatus,
         val failure: AgentFailure? = null,
+        /** True only when an opted-in turn completed permitted empty STOP without a Reply attempt. */
+        val successfulSilence: Boolean = false,
     ) : AgentEvent
 }
 

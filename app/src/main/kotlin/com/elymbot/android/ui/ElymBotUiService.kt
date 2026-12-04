@@ -1,7 +1,22 @@
 package com.elymbot.android.ui
 
 import android.net.Uri
+import android.content.Intent
+import com.elymbot.core.contract.QqPlatformCommandSettings
+import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
+import com.elymbot.core.contract.QqDirectoryFailure
+import com.elymbot.core.contract.QqDirectoryResult
+import com.elymbot.core.contract.QqPlatformSettingsRejection
+import com.elymbot.core.contract.QqPlatformSettings
+import com.elymbot.core.contract.QqPlatformSettingsSnapshot
+import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.ScheduledTaskAction
+import com.elymbot.core.contract.ScheduledTaskActionResult
+import com.elymbot.core.contract.ScheduledTaskSnapshotResult
+import com.elymbot.core.contract.ScheduledTaskUiStateResult
+import com.elymbot.core.contract.ToolInstallationIdentity
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
 interface ElymBotUiService {
     val personas: Flow<List<PersonaCard>>
@@ -9,7 +24,12 @@ interface ElymBotUiService {
     val activePersonaId: Flow<String?>
     val mainSession: Flow<ConversationSummary?>
     val models: Flow<ModelConfiguration>
+    val appGuide: Flow<AppGuideState>
+    val timeAwarenessEnabled: Flow<Boolean> get() = flowOf(true)
     val commandNames: Flow<Map<ChatCommand, String>>
+    val pluginManagement: Flow<PluginManagementState>
+    val appUpdate: Flow<AppUpdateState>
+    val selectedLaunchPlatformIds: Flow<Set<String>> get() = flowOf(emptySet())
 
     fun sessions(personaId: String): Flow<List<ConversationSummary>>
     fun conversation(sessionId: String): Flow<Conversation>
@@ -28,6 +48,84 @@ interface ElymBotUiService {
     suspend fun send(sessionId: String, text: String, image: Uri?)
     suspend fun stop(sessionId: String)
     suspend fun retry(sessionId: String)
+    suspend fun retryDelivery(messageId: String, deliveryId: String)
+    suspend fun skipAppGuide()
+    suspend fun setTimeAwarenessEnabled(enabled: Boolean) = Unit
+    suspend fun scheduledTasksSnapshot(
+        sessionId: String,
+        taskId: String? = null,
+    ): ScheduledTaskSnapshotResult
+    fun scheduledTaskUiState(
+        sessionId: String,
+        taskId: String? = null,
+    ): Flow<ScheduledTaskUiStateResult>
+    fun scheduledTasksAvailable(sessionId: String): Flow<Boolean>
+    suspend fun skipScheduledTaskGuide(sessionId: String): ScheduledTaskUiStateResult
+    suspend fun requestScheduledTaskAction(
+        sessionId: String,
+        requestId: String,
+        action: ScheduledTaskAction,
+    ): ScheduledTaskActionResult
+    suspend fun confirmScheduledTaskAction(
+        sessionId: String,
+        confirmationId: String,
+        initiatingExecutionId: String,
+        approved: Boolean,
+    ): ScheduledTaskActionResult
+    suspend fun refreshPluginDirectory()
+    suspend fun installPlugin(reference: PluginReleaseReference): PluginManagementActionResult
+    suspend fun enablePlugin(pluginId: String): PluginManagementActionResult
+    suspend fun disablePlugin(pluginId: String): PluginManagementActionResult
+    suspend fun uninstallPlugin(pluginId: String, deleteData: Boolean): PluginManagementActionResult
+    suspend fun checkForAppUpdate(forceRefresh: Boolean = false)
+    fun canRequestAppUpdateInstall(): Boolean
+    fun appUpdatePermissionSettingsIntent(): Intent
+    suspend fun prepareAppUpdateInstall(offerId: String): AppUpdateInstallResult
+    suspend fun finishAppUpdateInstall(ticketId: String)
+    suspend fun setSelectedLaunchPlatformIds(
+        sessionId: String,
+        pluginIds: Set<String>,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    suspend fun startSelectedPlatforms(sessionId: String): PlatformBatchActionResult =
+        PlatformBatchActionResult(PlatformBatchAction.Start, listOf(PlatformBatchActionOutcome.Skipped(null, PlatformBatchSkipReason.NoSelection)))
+    suspend fun stopSelectedPlatforms(sessionId: String): PlatformBatchActionResult =
+        PlatformBatchActionResult(PlatformBatchAction.Stop, listOf(PlatformBatchActionOutcome.Skipped(null, PlatformBatchSkipReason.NoSelection)))
+    fun platformConnections(sessionId: String): Flow<PlatformConnectionsState> = flowOf(PlatformConnectionsState())
+    fun qqPlatformSettings(sessionId: String): Flow<QqPlatformSettingsUiState> = flowOf(QqPlatformSettingsUiState())
+    suspend fun listQqFriends(sessionId: String): QqDirectoryResult =
+        QqDirectoryResult.Failed(QqDirectoryFailure.UNSUPPORTED)
+    suspend fun listQqGroups(sessionId: String): QqDirectoryResult =
+        QqDirectoryResult.Failed(QqDirectoryFailure.UNSUPPORTED)
+    suspend fun listQqGroupMembers(sessionId: String, groupId: String): QqDirectoryResult =
+        QqDirectoryResult.Failed(QqDirectoryFailure.UNSUPPORTED)
+    suspend fun startPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    suspend fun stopPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    suspend fun bindQqOwnerPrivate(
+        sessionId: String,
+        accountId: String,
+        userId: String,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    suspend fun unbindQqOwnerPrivate(sessionId: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    suspend fun updateQqPlatformSettings(
+        sessionId: String,
+        expectedRevision: Long,
+        settings: QqPlatformSettings,
+    ): QqPlatformSettingsUiResult = QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    suspend fun updateQqPlatformCommandSettings(
+        sessionId: String,
+        expectedInstallation: ToolInstallationIdentity,
+        expectedRevision: Long,
+        settings: QqPlatformCommandSettings,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     suspend fun saveModelService(service: ModelServiceDraft)
     suspend fun deleteModelService(serviceId: String)
     suspend fun fetchModels(service: ModelServiceDraft): List<String>
@@ -57,6 +155,10 @@ data class ConversationSummary(
     val preview: String? = null,
     val running: Boolean = false,
     val unread: Boolean = false,
+    val readOnly: Boolean = false,
+    val platformChannelId: String? = null,
+    val externalConversationId: String? = null,
+    val externalConversationKind: ExternalConversationKind? = null,
 )
 
 data class Conversation(
@@ -65,7 +167,15 @@ data class Conversation(
     val issue: UiIssue? = null,
     val canRetry: Boolean = false,
     val toolProgressActive: Boolean = false,
+    val detachedDeliveryReceipts: List<ChatDetachedDeliveryReceipt> = emptyList(),
+    val pendingDeliveries: List<ChatPendingDelivery> = emptyList(),
+    val readOnly: Boolean = false,
+    val platformChannelId: String? = null,
+    val externalConversationId: String? = null,
+    val externalConversationKind: ExternalConversationKind? = null,
 )
+
+enum class ExternalConversationKind { PRIVATE, GROUP }
 
 data class ChatMessage(
     val id: String,
@@ -75,7 +185,46 @@ data class ChatMessage(
     val image: Uri? = null,
     val status: MessageStatus? = null,
     val localReceipt: Boolean = false,
+    val deliveryTargets: List<ChatDeliveryTarget> = emptyList(),
+    val scheduledTaskId: String? = null,
 )
+
+data class ChatDeliveryTarget(
+    val id: String,
+    val kind: String,
+    val channelId: String?,
+    val conversationId: String?,
+    val accountId: String?,
+    val status: ChatDeliveryStatus,
+)
+
+data class ChatDetachedDeliveryReceipt(
+    val id: String,
+    val turnSequence: Long,
+    val messageId: String,
+    val targetKey: String,
+    val channelId: String,
+    val conversationId: String,
+    val accountId: String?,
+    val pluginId: String,
+    val status: ChatDeliveryStatus,
+    val remoteMessageId: String?,
+)
+
+data class ChatPendingDelivery(
+    val id: String,
+    val messageId: String,
+    val targetKey: String,
+    val kind: String,
+    val channelId: String?,
+    val conversationId: String?,
+    val accountId: String?,
+    val status: ChatDeliveryStatus,
+    val availableAtEpochMillis: Long,
+    val releasesChatMessage: Boolean = false,
+)
+
+enum class ChatDeliveryStatus { Pending, Sending, Delivered, Failed, Unknown, Cancelled, Stale }
 
 data class ChatCheckpoint(
     val id: String,
@@ -89,7 +238,7 @@ enum class MessageStatus { Waiting, Stopped, Interrupted }
 enum class UiIssue {
     MainModelMissing, VisionModelMissing, VisionCapabilityUnknown, Authentication, Connection,
     ServiceResponse, ServiceRejected, ServiceProtocol, TimedOut, Busy, OwnedSessions, InvalidInput,
-    NoCheckpointBoundary, Failed,
+    OutputLimit, ExecutionLimit, NoCheckpointBoundary, ReadOnlyConversation, Failed,
 }
 
 class UiServiceException(val issue: UiIssue) : RuntimeException()
@@ -99,6 +248,217 @@ enum class ChatCommand(val defaultName: String) {
 }
 
 enum class ModelRole { Text, Vision }
+
+enum class AppGuideStatus { Unknown, NeedsSetup, Skipped, Ready }
+
+data class AppGuideState(
+    val status: AppGuideStatus,
+    val structuredToolCalls: ProbeStatus,
+)
+
+data class PluginReleaseReference(
+    val pluginId: String,
+    val publisherId: String,
+    val version: String,
+)
+
+data class PluginReleaseOption(
+    val reference: PluginReleaseReference,
+    val compatible: Boolean,
+    val minHostVersionCode: Long? = null,
+    val minHostVersionName: String? = null,
+    val requiresHostUpdate: Boolean = false,
+    val packageSizeBytes: Long? = null,
+)
+
+enum class ArtifactTransferPhase { Downloading, Verifying, Installing }
+
+data class ArtifactTransferProgress(
+    val phase: ArtifactTransferPhase,
+    val downloadedBytes: Long,
+    val totalBytes: Long?,
+    val resumed: Boolean = false,
+) {
+    val percentage: Int?
+        get() {
+            val total = totalBytes?.takeIf { it > 0 } ?: return null
+            return ((downloadedBytes.coerceAtLeast(0).toDouble() / total.toDouble()) * 100)
+                .toInt()
+                .coerceIn(0, 100)
+        }
+}
+
+enum class PluginTrustConfigurationStatus { NotConfigured, Ready, Invalid }
+
+enum class PluginTrustConfigurationFailure { EmptyKey, KeyTooLarge, InvalidRsaKey, UnsupportedAbi, ReadFailed }
+
+enum class PluginDistributionStatus { NotConfigured, Loading, Ready, DirectoryMissing, NetworkError, InvalidDirectory }
+
+enum class PluginDistributionFailure { Transfer, InvalidMetadata, PrivateStorage, Internal }
+
+enum class PluginRuntimeAvailability { Restoring, Active, Unavailable, Disabled }
+
+data class InstalledPluginSummary(
+    val pluginId: String,
+    val publisherId: String,
+    val version: String,
+    val enabled: Boolean,
+    val availability: PluginRuntimeAvailability,
+    val cleanupPending: Boolean,
+    val availableUpdate: PluginReleaseReference? = null,
+)
+
+data class PluginManagementState(
+    val trustConfigurationStatus: PluginTrustConfigurationStatus,
+    val trustConfigurationFailure: PluginTrustConfigurationFailure? = null,
+    val restorationComplete: Boolean = false,
+    val directoryStatus: PluginDistributionStatus,
+    val directoryFailure: PluginDistributionFailure? = null,
+    val usingLastGoodDirectory: Boolean = false,
+    val releases: List<PluginReleaseOption> = emptyList(),
+    val installed: List<InstalledPluginSummary> = emptyList(),
+    val transferProgress: Map<PluginReleaseReference, ArtifactTransferProgress> = emptyMap(),
+) {
+    val availableUpdateCount: Int get() = installed.count { it.availableUpdate != null }
+    val hasAvailableUpdates: Boolean get() = availableUpdateCount > 0
+}
+
+enum class PluginManagementFailure {
+    TrustNotConfigured,
+    DirectoryUnavailable,
+    ReleaseNotVerified,
+    IncompatibleRelease,
+    PluginNotInstalled,
+    RuntimeUnavailable,
+    InstallFailed,
+    UninstallCleanupPending,
+}
+
+sealed interface PluginManagementActionResult {
+    data object Completed : PluginManagementActionResult
+
+    data class Rejected(val reason: PluginManagementFailure) : PluginManagementActionResult
+}
+
+enum class AppUpdateUiStatus {
+    Checking,
+    UpToDate,
+    UpdateAvailable,
+    MetadataMissing,
+    NetworkError,
+    InvalidRelease,
+    IncompatiblePackage,
+    IncompatibleInstallation,
+}
+
+enum class AppUpdateUiFailure { Network, ReleaseMetadata, ReleaseAssetDigest, InstalledPackage }
+
+data class AppUpdateCandidate(
+    val id: String,
+    val versionCode: Long,
+    val versionName: String,
+)
+
+data class AppUpdateState(
+    val status: AppUpdateUiStatus = AppUpdateUiStatus.Checking,
+    val installedVersionCode: Long? = null,
+    val installedVersionName: String? = null,
+    val availableUpdate: AppUpdateCandidate? = null,
+    val failure: AppUpdateUiFailure? = null,
+    val transferProgress: ArtifactTransferProgress? = null,
+)
+
+data class PlatformConnectionsState(
+    val authorized: Boolean = false,
+    val restorationComplete: Boolean = false,
+    val connections: List<PlatformConnectionState> = emptyList(),
+)
+
+data class PlatformConnectionState(
+    val pluginId: String,
+    val enabled: Boolean,
+    val availability: PlatformAvailability,
+    val runtime: PlatformRuntimeState? = null,
+    val ownerBinding: QqOwnerBinding? = null,
+)
+
+enum class PlatformAvailability { NotInstalled, Disabled, Restoring, Active, Unavailable }
+
+data class QqOwnerBinding(
+    val accountId: String,
+    val userId: String,
+    val activeInstallation: Boolean,
+)
+
+data class QqPlatformSettingsUiState(
+    val available: Boolean = false,
+    val snapshot: QqPlatformSettingsSnapshot? = null,
+    val ownerBinding: QqOwnerBinding? = null,
+    val commandSettings: QqPlatformCommandSettingsUiState? = null,
+)
+
+data class QqPlatformCommandSettingsUiState(
+    val installationIdentity: ToolInstallationIdentity,
+    val snapshot: QqPlatformCommandSettingsSnapshot,
+)
+
+enum class PlatformUiFailure {
+    UnauthorizedSession,
+    PluginUnavailable,
+    RuntimeFailure,
+    InvalidBinding,
+    SettingsUnavailable,
+    SettingsConflict,
+}
+
+sealed interface PlatformUiActionResult {
+    data object Completed : PlatformUiActionResult
+
+    data class Rejected(val reason: PlatformUiFailure) : PlatformUiActionResult
+}
+
+enum class PlatformBatchAction { Start, Stop }
+
+enum class PlatformBatchSkipReason { NoSelection, NotSelected, PlatformUnavailable }
+
+sealed interface PlatformBatchActionOutcome {
+    data class Succeeded(val pluginId: String) : PlatformBatchActionOutcome
+    data class Failed(val pluginId: String?, val reason: PlatformUiFailure) : PlatformBatchActionOutcome
+    data class Skipped(val pluginId: String?, val reason: PlatformBatchSkipReason) : PlatformBatchActionOutcome
+}
+
+data class PlatformBatchActionResult(
+    val action: PlatformBatchAction,
+    val outcomes: List<PlatformBatchActionOutcome>,
+)
+
+sealed interface QqPlatformSettingsUiResult {
+    data class Saved(val snapshot: QqPlatformSettingsSnapshot) : QqPlatformSettingsUiResult
+
+    data class Conflict(val current: QqPlatformSettingsSnapshot) : QqPlatformSettingsUiResult
+
+    data class Rejected(
+        val reason: PlatformUiFailure,
+        val rejection: QqPlatformSettingsRejection? = null,
+    ) : QqPlatformSettingsUiResult
+}
+
+data class AppUpdateInstallTicket(
+    val id: String,
+    val intent: Intent,
+    val versionCode: Long,
+    val versionName: String,
+)
+
+enum class AppUpdateInstallFailure { OfferExpired, InstallerUnavailable, DownloadFailed }
+
+sealed interface AppUpdateInstallResult {
+    data class Ready(val ticket: AppUpdateInstallTicket) : AppUpdateInstallResult
+
+    data object InstallerPermissionRequired : AppUpdateInstallResult
+
+    data class Rejected(val reason: AppUpdateInstallFailure) : AppUpdateInstallResult
+}
 
 data class ModelChoice(val serviceId: String, val modelId: String)
 
@@ -132,14 +492,14 @@ data class ModelServiceDraft(
 
 enum class ProbeStatus { Waiting, Supported, Unsupported, Unknown }
 
-enum class ProbeTarget { Availability, Vision, Streaming }
+enum class ProbeTarget { Availability, StructuredToolCalls, Vision }
 
 data class ProbeFailure(val issue: UiIssue, val httpStatusCode: Int? = null)
 
 data class ModelProbe(
     val availability: ProbeStatus = ProbeStatus.Waiting,
+    val structuredToolCalls: ProbeStatus = ProbeStatus.Waiting,
     val vision: ProbeStatus = ProbeStatus.Waiting,
-    val streaming: ProbeStatus = ProbeStatus.Waiting,
     val issue: UiIssue? = null,
     val failuresByTarget: Map<ProbeTarget, ProbeFailure> = emptyMap(),
 )

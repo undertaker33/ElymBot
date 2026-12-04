@@ -7,6 +7,7 @@
 | Android 入口与基础界面 | [MainActivity.kt](../app/src/main/kotlin/com/elymbot/android/MainActivity.kt) |
 | App、Core 和插件的实际构建边界 | [模块注册](../settings.gradle.kts) · [App 依赖](../app/build.gradle.kts) · [Core 配置](../core/build.gradle.kts) |
 | 工具链、构建和检查 | [版本目录](../gradle/libs.versions.toml) · [构建入口](../README.md#构建与测试) |
+| App 打包、发布与签名索引 | [发布与签名规则](rules/发布与签名规则.md) · [签名索引生成器](../scripts/create-signed-release-index.ps1) |
 
 ## current-status
 
@@ -14,4 +15,14 @@
 
 | 编号 | 工作包 | 状态 | 更新日期与验收证据 |
 | --- | --- | --- | --- |
-| T01 | [Core 和基础 App 重构](work/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `implemented_unarchived` | 2026-11-22 实体设备验收通过。T01.07、T01.08 的验收条目据此关闭；剩余补充核验未执行且按原证据等级保留，详见 W01/W04/W05 Feedback。见 [Checklist](work/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) 和 [T01 交付回顾](work/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭)。插件包下载、安装和加载仍是已登记的后续能力欠账，见 [能力欠账](OutstandingDebtList.md)。 |
+| T01 | [Core 和基础 App 重构](work/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `implemented_unarchived` | 2026-11-22 实体设备验收通过。T01.07、T01.08 的验收条目据此关闭；剩余补充核验未执行且按原证据等级保留，详见 W01/W04/W05 Feedback。见 [Checklist](work/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) 和 [T01 交付回顾](work/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭)。插件分发欠账已由 T02 部分回补，见 [能力欠账](OutstandingDebtList.md)。 |
+| T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `not_implemented` | 2026-12-04：魅族验证真实 QQ 私聊、群聊 @、图片、长回复、回执和真实模型立即运行。MuMu 完成公开 Alpha.3 OTA 并拒绝异签覆盖。FAQ、首装、重装、减少动效、有配置覆盖升级及真实模型引导已复验。QQ JVM 98/98。用户已确认公开插件附件备源。Stable 同包迁移、两类插件清理后引导重置以及 Core 与插件的编译和制品隔离已补验。真实 QQ 加合成第二目标已在魅族前台完成同轮投递。五处界面调整已构建并覆盖安装到魅族验收用户。[Stable 候选](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-stable-ui-refresh-2026-12-04) 用户已确认走 Stable 发行并授权创建 PR，[PR 前版本核验](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-stable-pr-version-2026-12-04) 已通过。QQ 创建任务并入 T03 工具准入，QQ 权限、熄屏收发边界及后台自然唤醒归 T03。[余项补验](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-closeout-2026-12-04) · [W07 真机与公开 OTA](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-live-acceptance-2026-12-04) · [W06 引导与动效](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W06-Android页面与引导-feedback.md#t02-guide-motion-2026-12-04) · [W08 包级复核](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W08-独立审核-feedback.md#t02-package-review-2026-12-04) · [Alpha.3 双源发布](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#alpha-3-publication-2026-12-03) |
+
+## 当前发布
+
+| 版本线 | 当前版本与状态 |
+| --- | --- |
+| Stable | [v0.1.0](../updates/stable/v0.1.0/CHANGELOG.md) 已公开发布。 |
+| Alpha | [v0.2.0-alpha.3](../updates/alpha/v0.2.0-alpha.3/CHANGELOG.md) 已在 GitHub 与 Gitee 发布。两端 APK 和 QQ 插件与签名候选字节一致，双源 Raw 索引 8,801 字节一致并通过官方根签名验证。 |
+
+早期 Alpha.1 试制包沿用旧包名。两套版本历史与安装关系见[发布与签名规则](rules/发布与签名规则.md)。

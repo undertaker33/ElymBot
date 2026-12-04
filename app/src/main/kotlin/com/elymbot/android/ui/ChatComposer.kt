@@ -2,8 +2,7 @@ package com.elymbot.android.ui
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -22,19 +21,21 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
 
 private const val MaxDraftLength = 1800
-internal val FloatingComposerHorizontalMargin = 10.dp
-internal val FloatingComposerInnerPadding = 7.dp
+internal val FloatingComposerHorizontalMargin = 12.dp
+internal val FloatingComposerInnerPadding = 5.dp
 internal val FloatingComposerSingleLineHeight = 48.dp + FloatingComposerInnerPadding * 2
 
 private enum class ChatLayer { Composer, Timeline }
@@ -73,7 +74,8 @@ internal fun ChatComposer(
     var dismissed by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val shape = RoundedCornerShape(17.dp)
+    val density = LocalDensity.current
+    val popupOffsetY = remember(density) { with(density) { (-54).dp.roundToPx() } }
     val hint = stringResource(R.string.elym_type_message)
     val availableCommands = commandNames.filterKeys { main || it != ChatCommand.Persona }
     val match = SlashCommandTrigger.match(draft)
@@ -86,30 +88,42 @@ internal fun ChatComposer(
     BackHandler(candidates.isNotEmpty()) { dismissed = true }
     Column(
         Modifier.fillMaxWidth().onFocusChanged { composerHasFocus = it.hasFocus }.focusGroup(),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (image != null || candidates.isNotEmpty()) {
-            Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (image != null) {
-                    Row(
-                        Modifier.padding(horizontal = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = SurfaceColor,
+                        border = BorderStroke(1.dp, Line),
+                        shadowElevation = 3.dp,
                     ) {
-                        Photo(Uri.parse(image), Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)))
-                        Text(stringResource(R.string.elym_attachment), Modifier.weight(1f), color = Muted, fontSize = 12.sp)
-                        RoundAction(R.drawable.elym_close, stringResource(R.string.elym_remove_image), onRemoveImage)
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Photo(Uri.parse(image), Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)))
+                            Text(stringResource(R.string.elym_attachment), Modifier.weight(1f), color = Muted, fontSize = 12.sp)
+                            RoundAction(R.drawable.elym_close, stringResource(R.string.elym_remove_image), onRemoveImage)
+                        }
                     }
                 }
                 if (match != null && candidates.isNotEmpty()) {
-                    Surface(shape = shape, color = SurfaceColor, border = androidx.compose.foundation.BorderStroke(1.dp, Line)) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = SurfaceColor,
+                        border = BorderStroke(1.dp, Line),
+                        shadowElevation = 5.dp,
+                    ) {
                         Column(Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState())) {
                             candidates.forEach { (command, name) ->
                                 val literal = "/$name"
                                 val takesArgument = command == ChatCommand.Persona || command == ChatCommand.Checkpoint
                                 val selectedDraft = match.replace(draft.text, literal, takesArgument)
                                 DropdownMenuItem(
-                                    text = { Text(literal, fontSize = 14.sp) },
+                                    text = { Text(literal, fontSize = 14.sp, color = Ink) },
                                     enabled = selectedDraft.text.length <= MaxDraftLength,
                                     onClick = {
                                         dismissed = true
@@ -123,24 +137,45 @@ internal fun ChatComposer(
                 }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(28.dp),
+            color = SurfaceColor,
+            border = BorderStroke(1.dp, Line),
+            shadowElevation = 4.dp,
+        ) {
             Row(
-                Modifier.weight(1f).background(PaperTop, shape).border(1.dp, Line, shape),
+                Modifier.fillMaxWidth().padding(FloatingComposerInnerPadding),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Box {
                     RoundAction(
-                        R.drawable.elym_plus, stringResource(R.string.elym_composer_add), { expanded = true }, enabled = enabled,
+                        R.drawable.elym_plus, stringResource(R.string.elym_composer_add), { expanded = !expanded }, enabled = enabled,
                     )
-                    DropdownMenu(expanded, { expanded = false }, containerColor = SurfaceColor, shape = RoundedCornerShape(16.dp)) {
-                        ChatMenuItem(R.string.elym_add_image, R.drawable.elym_photo) {
+                    FlClashAnchoredMenu(
+                        expanded = expanded,
+                        onDismissRequest = { expanded = false },
+                        alignment = Alignment.BottomStart,
+                        offset = IntOffset(0, popupOffsetY),
+                        upward = true,
+                    ) {
+                        FlClashMenuItem(
+                            label = stringResource(R.string.elym_add_image),
+                            icon = R.drawable.elym_photo,
+                            index = 0,
+                            upward = true,
+                        ) {
                             expanded = false
                             dismissed = true
                             onPickImage()
                         }
-                        ChatMenuItem(
-                            R.string.elym_composer_commands, R.drawable.elym_chat,
+                        FlClashMenuItem(
+                            label = stringResource(R.string.elym_composer_commands),
+                            icon = R.drawable.elym_chat,
+                            index = 1,
                             enabled = commandDraft.text.length <= MaxDraftLength,
+                            upward = true,
                         ) {
                             expanded = false
                             dismissed = false
@@ -170,14 +205,14 @@ internal fun ChatComposer(
                     }),
                     modifier = Modifier.weight(1f).focusRequester(focusRequester).semanticsLabel(hint),
                     decorationBox = { field ->
-                        Box(Modifier.fillMaxWidth().padding(top = 11.dp, end = 11.dp, bottom = 11.dp)) {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 4.dp)) {
                             if (draft.text.isEmpty()) Text(hint, color = Muted, fontSize = 16.sp)
                             field()
                         }
                     },
                 )
+                sendAction()
             }
-            sendAction()
         }
     }
 }

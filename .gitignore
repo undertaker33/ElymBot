@@ -25,8 +25,12 @@ keystore.properties
 /探索/
 /验证/
 /updates/**
-!/updates/*/
-!/updates/*/CHANGELOG.md
+!/updates/alpha/
+!/updates/stable/
+!/updates/alpha/v*/
+!/updates/stable/v*/
+!/updates/alpha/v*/CHANGELOG.md
+!/updates/stable/v*/CHANGELOG.md
 *.log
 Thumbs.db
 .DS_Store

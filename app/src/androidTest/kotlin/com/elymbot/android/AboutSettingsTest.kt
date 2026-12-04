@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.elymbot.android.ui.shortDisplayVersion
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,22 +32,24 @@ class AboutSettingsTest {
         val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
         val about = hasText(activity.getString(R.string.elym_about))
         val search = activity.getString(R.string.elym_search)
+        val searchField = compose.onNode(hasContentDescription(search) and hasSetTextAction())
         val aboutEntry = compose.onNode(about and hasClickAction() and !hasSetTextAction())
 
         compose.onNode(settings and hasClickAction()).performClick()
         compose.onNodeWithContentDescription(search).performClick()
-        compose.onNode(hasContentDescription(search) and hasSetTextAction())
-            .performTextInput(activity.getString(R.string.elym_about))
+        searchField.performTextInput(activity.getString(R.string.elym_about))
         aboutEntry.assertIsDisplayed().performClick()
         compose.onNode(about and heading).assertIsDisplayed()
         compose.onNodeWithText(activity.getString(R.string.app_name)).assertIsDisplayed()
-        val versionLabel = activity.getString(R.string.elym_about_version, checkNotNull(version))
+        val versionLabel = activity.getString(R.string.elym_about_version, shortDisplayVersion(checkNotNull(version)))
         compose.waitUntil(5_000) { compose.onAllNodes(hasText(versionLabel)).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText(versionLabel).assertIsDisplayed()
+        compose.onNodeWithText(activity.getString(R.string.elym_about_version_number)).assertIsDisplayed()
         compose.onNodeWithText(activity.getString(R.string.elym_about_mit)).assertIsDisplayed()
 
         compose.onNodeWithContentDescription(activity.getString(R.string.elym_back)).performClick()
         compose.onNode(settings and heading).assertIsDisplayed()
+        searchField.assertDoesNotExist()
         aboutEntry.performClick()
         compose.onNode(about and heading).assertIsDisplayed()
         compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
