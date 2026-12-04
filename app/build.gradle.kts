@@ -40,14 +40,14 @@ if (elymbotReleaseChannel !in setOf("stable", "alpha")) {
     throw GradleException("elymbotReleaseChannel must be stable or alpha.")
 }
 val elymbotStableBaseVersionName = providers.gradleProperty("elymbotStableBaseVersionName")
-    .orElse("0.1.0")
+    .orElse("0.2.0")
     .get()
     .trim()
 val stableVersionNamePattern = Regex("(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)")
 if (!stableVersionNamePattern.matches(elymbotStableBaseVersionName)) {
     throw GradleException("elymbotStableBaseVersionName must be a pure x.y.z version.")
 }
-val stableVersionCode = providers.gradleProperty("elymbotStableVersionCode").orElse("1").get().trim().let { value ->
+val stableVersionCode = providers.gradleProperty("elymbotStableVersionCode").orElse("2").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotStableVersionCode must be a positive integer.")
 }

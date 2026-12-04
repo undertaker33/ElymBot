@@ -326,3 +326,11 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - 更新两份 APK 的 sidecar 和 Stable 候选签名索引。新索引中的摘要及大小与 APK 一致。两份正式签名插件和目录内容校验通过，沿用原插件制品与 Alpha 索引条目。
 - 魅族 20 Pro、Android 16、ARM64，在原独立验收用户以覆盖安装替换 Stable Debug 候选。设备安装包摘要与本地新版一致，「关于」显示 `0.2.0-debug (2)`，插件页仍显示原已安装的 QQ 与定时任务。本轮完成新版安装和制品核验，新增界面行为待验收。
 - 按用户要求结束本轮设备验收并恢复魅族。已切回机主并删除本轮 Stable 独立验收用户，机主原有 Alpha.2 APK 的 SHA-256 与归档一致，Flyme 系统分身保留。
+
+<a id="t02-stable-pr-version-2026-12-04"></a>
+
+## 2026-12-04 · Stable PR 版本核验
+
+- 用户确认本次走 Stable 发行并授权创建 PR。在 T02 提交 `7125f33` 上将 App 的 Stable 默认版本更新为 `0.2.0`、`versionCode=2`。Windows 本地以仓库 Wrapper 执行 `:app:assembleRelease :app:assembleDebug --offline --console=plain`，两份 APK 均构建成功。
+- `aapt dump badging` 与 `apksigner verify --print-certs` 确认 Release 为 `com.elymbot.android`、`0.2.0 (2)`，Debug 为 `com.elymbot.android.debug`、`0.2.0-debug (2)`，两者均使用各自正式签名。与前次签名候选比较，Debug APK SHA-256 一致，Release 的 ZIP 条目仅 AGP 源码版本元数据不同。
+- Release 装入 MuMu 独立临时用户，经「设置 → 关于」确认显示 `0.2.0 (2)`，随后切回机主并删除临时用户。正式发布制品以合并后的源码为基线。
