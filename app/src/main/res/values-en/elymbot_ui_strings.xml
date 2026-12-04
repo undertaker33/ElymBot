@@ -3,4 +3,7 @@
     <string name="elym_output_limit">Reply reached the output limit</string>
     <string name="elym_execution_limit">This turn reached the execution limit</string>
     <string name="elym_time_awareness">Time awareness</string>
+    <string name="elym_command_help_main">/%1$s: Show this help.\n/%2$s N: Switch the main-session persona by number; without a number, list personas.\n/%3$s N: Restore a checkpoint and delete later conversation and checkpoints; without a number, list checkpoints.\n/%4$s: Return to the current checkpoint and delete later conversation and checkpoints.\n/%5$s: Create a checkpoint after the most recent completed turn.</string>
+    <string name="elym_command_help_session">/%1$s: Show this help.\n/%2$s N: Restore a checkpoint and delete later conversation and checkpoints; without a number, list checkpoints.\n/%3$s: Return to the current checkpoint and delete later conversation and checkpoints.\n/%4$s: Create a checkpoint after the most recent completed turn.</string>
+    <string name="elym_command_help_qq">QQ plugin admin commands (available only to QQ-side admins):\n/op &lt;QQ ID&gt;: Add an admin.\n/deop &lt;QQ ID&gt;: Remove an admin.\n/wl &lt;target&gt;: Add an allowlist entry (QQ ID, group ID, or groupID_memberID).\n/dwl &lt;target&gt;: Remove an allowlist entry.</string>
 </resources>

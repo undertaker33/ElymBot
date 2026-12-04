@@ -6,6 +6,8 @@ import com.elymbot.core.contract.CommandNames
 
 interface CommandTextProvider {
     fun help(mainSession: Boolean, names: CommandNames): String
+    fun help(mainSession: Boolean, names: CommandNames, qqCommandsAvailable: Boolean): String =
+        help(mainSession, names)
     fun currentMarker(): String
     fun personaEntry(number: Int, name: String, current: Boolean): String
     fun personaSwitched(name: String): String
@@ -21,14 +23,24 @@ interface CommandTextProvider {
 class AndroidCommandTextProvider(context: Context) : CommandTextProvider {
     private val resources = context.applicationContext.resources
 
-    override fun help(mainSession: Boolean, names: CommandNames): String = resources.getString(
-        if (mainSession) R.string.elym_command_help_main else R.string.elym_command_help_session,
-        *if (mainSession) {
-            arrayOf(names.help, names.persona, names.checkpoint, names.reset, names.mark)
+    override fun help(mainSession: Boolean, names: CommandNames): String =
+        help(mainSession, names, qqCommandsAvailable = false)
+
+    override fun help(mainSession: Boolean, names: CommandNames, qqCommandsAvailable: Boolean): String {
+        val help = resources.getString(
+            if (mainSession) R.string.elym_command_help_main else R.string.elym_command_help_session,
+            *if (mainSession) {
+                arrayOf(names.help, names.persona, names.checkpoint, names.reset, names.mark)
+            } else {
+                arrayOf(names.help, names.checkpoint, names.reset, names.mark)
+            },
+        )
+        return if (qqCommandsAvailable) {
+            help + "\n\n" + resources.getString(R.string.elym_command_help_qq)
         } else {
-            arrayOf(names.help, names.checkpoint, names.reset, names.mark)
-        },
-    )
+            help
+        }
+    }
 
     override fun currentMarker(): String = resources.getString(R.string.elym_command_current_marker)
 

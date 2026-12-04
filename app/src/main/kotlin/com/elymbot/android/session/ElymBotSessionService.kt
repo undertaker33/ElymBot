@@ -17,6 +17,7 @@ import com.elymbot.android.data.HistorySummaryEntity
 import com.elymbot.android.data.MessageEntity
 import com.elymbot.android.data.MessageWithAttachments
 import com.elymbot.android.data.TimeAwarenessPreferences
+import com.elymbot.android.data.ToolResultFileStore
 import com.elymbot.android.data.PendingAppTranscriptDelivery
 import com.elymbot.android.data.PendingPlatformDelivery
 import com.elymbot.android.data.PlatformCommandReceiptStatus
@@ -239,6 +240,10 @@ class ElymBotSessionService internal constructor(
     private val pluginRuntimeManager: PluginRuntimeManager? = null,
     private val toolRegistrations: () -> List<ToolRegistration> = { emptyList() },
     private val toolAccessPolicy: ToolAccessPolicy = BuiltInOnlyToolAccessPolicy,
+    private val toolResultFileStore: ToolResultFileStore = ToolResultFileStore(
+        rootDirectory = context.applicationContext.filesDir,
+        sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
+    ),
 ) : ElymBotUiService {
     private val appContext = context.applicationContext
     private val timeAwarenessPreferences = TimeAwarenessPreferences(appContext)
@@ -770,21 +775,23 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun deletePersona(personaId: String) {
         repository.initialize()
-        val oldCover = repository.database.personaDao().get(personaId)?.coverPath
-        repository.database.withTransaction {
-            val persona = repository.database.personaDao().get(personaId) ?: fail(UiIssue.InvalidInput)
-            if (repository.database.personaDao().count() <= 1) fail(UiIssue.InvalidInput)
-            val drafts = repository.database.conversationDao().emptyDraftIds(personaId)
-            drafts.forEach { repository.database.checkpointDao().deleteForSession(it) }
-            if (drafts.isNotEmpty()) repository.database.conversationDao().delete(drafts)
-            if (repository.database.conversationDao().dedicatedCount(personaId) > 0) fail(UiIssue.OwnedSessions)
-            val main = repository.database.conversationDao().getMain() ?: fail(UiIssue.Failed)
-            if (main.personaId == personaId) {
-                if (repository.database.turnDao().isRunning(main.id)) fail(UiIssue.Busy)
-                val replacement = repository.database.personaDao().getAll().first { it.id != personaId }
-                repository.database.conversationDao().setActivePersona(replacement.id)
+        val oldCover = toolResultFileStore.withDeletedSessions {
+            repository.database.withTransaction {
+                val persona = repository.database.personaDao().get(personaId) ?: fail(UiIssue.InvalidInput)
+                if (repository.database.personaDao().count() <= 1) fail(UiIssue.InvalidInput)
+                val drafts = repository.database.conversationDao().emptyDraftIds(personaId)
+                drafts.forEach { repository.database.checkpointDao().deleteForSession(it) }
+                if (drafts.isNotEmpty()) repository.database.conversationDao().delete(drafts)
+                if (repository.database.conversationDao().dedicatedCount(personaId) > 0) fail(UiIssue.OwnedSessions)
+                val main = repository.database.conversationDao().getMain() ?: fail(UiIssue.Failed)
+                if (main.personaId == personaId) {
+                    if (repository.database.turnDao().isRunning(main.id)) fail(UiIssue.Busy)
+                    val replacement = repository.database.personaDao().getAll().first { it.id != personaId }
+                    repository.database.conversationDao().setActivePersona(replacement.id)
+                }
+                repository.database.personaDao().delete(persona.id)
+                persona.coverPath to drafts
             }
-            repository.database.personaDao().delete(persona.id)
         }
         repository.cleanupUnreferencedAssets(listOfNotNull(oldCover))
     }
@@ -810,17 +817,19 @@ class ElymBotSessionService internal constructor(
         if (sessions.any { it.kind != SESSION_KIND_DEDICATED || it.personaId != personaId }) fail(UiIssue.InvalidInput)
         if (ids.any { repository.database.platformRouteDao().getForSession(it) != null }) fail(UiIssue.ReadOnlyConversation)
         if (sessions.any { repository.database.turnDao().isRunning(it.id) }) fail(UiIssue.Busy)
-        var removedAssetPaths: List<String> = emptyList()
-        repository.database.withTransaction {
-            val current = ids.map { repository.database.conversationDao().get(it) ?: fail(UiIssue.InvalidInput) }
-            if (current.any { it.kind != SESSION_KIND_DEDICATED || it.personaId != personaId }) fail(UiIssue.InvalidInput)
-            if (ids.any { repository.database.platformRouteDao().getForSession(it) != null }) fail(UiIssue.ReadOnlyConversation)
-            if (current.any { repository.database.turnDao().isRunning(it.id) }) fail(UiIssue.Busy)
-            removedAssetPaths = repository.database.attachmentDao().pathsForSessions(ids)
-            ids.forEach { repository.database.checkpointDao().deleteForSession(it) }
-            repository.database.conversationDao().delete(ids)
-            repository.database.retiredReplyDao().deleteExecutionsForSessions(ids)
-            repository.database.retiredReplyDao().deleteReceiptsForSessions(ids)
+        val removedAssetPaths = toolResultFileStore.withDeletedSessions {
+            repository.database.withTransaction {
+                val current = ids.map { repository.database.conversationDao().get(it) ?: fail(UiIssue.InvalidInput) }
+                if (current.any { it.kind != SESSION_KIND_DEDICATED || it.personaId != personaId }) fail(UiIssue.InvalidInput)
+                if (ids.any { repository.database.platformRouteDao().getForSession(it) != null }) fail(UiIssue.ReadOnlyConversation)
+                if (current.any { repository.database.turnDao().isRunning(it.id) }) fail(UiIssue.Busy)
+                val removedPaths = repository.database.attachmentDao().pathsForSessions(ids)
+                ids.forEach { repository.database.checkpointDao().deleteForSession(it) }
+                repository.database.conversationDao().delete(ids)
+                repository.database.retiredReplyDao().deleteExecutionsForSessions(ids)
+                repository.database.retiredReplyDao().deleteReceiptsForSessions(ids)
+                removedPaths to ids
+            }
         }
         if (viewedSessionId.value in sessionIds) viewedSessionId.value = null
         commandMessages.update { current -> current - sessionIds }
@@ -3460,6 +3469,7 @@ class ElymBotSessionService internal constructor(
                 replySubmitter = replySubmitter,
                 supplementalContext = supplementalContext,
                 localTimeZoneId = if (timeAwarenessForTurn) ZoneId.systemDefault().id else null,
+                toolResultStore = toolResultFileStore,
             )
             var finished: AgentEvent.Finished? = null
             agentRuntime.run(request).takeWhile { event ->
@@ -4360,7 +4370,11 @@ class ElymBotSessionService internal constructor(
         val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
         return when (action) {
             CommandAction.Help -> CommandExecutionOutcome(
-                commandText.help(session.kind == SESSION_KIND_MAIN, names),
+                commandText.help(
+                    mainSession = session.kind == SESSION_KIND_MAIN,
+                    names = names,
+                    qqCommandsAvailable = activePlatformIdentity(QQ_PLATFORM_ID) != null,
+                ),
             )
             is CommandAction.Persona -> {
                 if (session.kind != SESSION_KIND_MAIN) {
@@ -4518,6 +4532,7 @@ class ElymBotSessionService internal constructor(
                 )
             }
         repository.database.retiredReplyDao().insertReceipts(detachedReceipts)
+        repository.database.retiredReplyDao().deleteDeliveredReceiptsForSession(sessionId)
         val removedAssetPaths = repository.database.attachmentDao()
             .pathsAfterTurn(sessionId, selected.boundaryTurnSequence)
         repository.database.turnDao().deleteAfter(sessionId, selected.boundaryTurnSequence)

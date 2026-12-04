@@ -58,6 +58,8 @@ import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.SlashCommandParser
 import com.elymbot.core.contract.SummaryCommitResult
+import com.elymbot.core.contract.ToolResultStoreErrorCode
+import com.elymbot.core.contract.ToolResultStoreException
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.context.ContextBudget
 import com.elymbot.core.context.ContextCompiler
@@ -80,10 +82,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -1130,6 +1134,98 @@ class ElymBotStorageTest {
     }
 
     @Test
+    fun sessionAgentRequestReceivesTheAppOwnedToolResultStore() = runBlocking {
+        val fixture = Fixture(context)
+        val root = File(context.cacheDir, "tool-result-host-${UUID.randomUUID()}")
+        val requests = CopyOnWriteArrayList<AgentRequest>()
+        try {
+            fixture.initializeTestState()
+            val store = ToolResultFileStore(
+                rootDirectory = root,
+                sessionExists = { sessionId -> fixture.database.conversationDao().get(sessionId) != null },
+            )
+            val service = fixture.service(
+                runtime = AgentRuntime { request ->
+                    requests += request
+                    flow {
+                        emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                    }
+                },
+                toolResultFileStore = store,
+            )
+            fixture.saveServiceAndSelectModel(service)
+            val sessionId = service.newSession(fixture.personaId(1))
+
+            service.send(sessionId, "capture request", null)
+            fixture.awaitStatus(sessionId, "COMPLETED")
+
+            assertTrue(requests.single().toolResultStore === store)
+        } finally {
+            fixture.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deletingDedicatedSessionRemovesItsToolResultDirectory() = runBlocking {
+        val fixture = Fixture(context)
+        val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val root = File(context.cacheDir, "tool-result-session-delete-${UUID.randomUUID()}")
+        try {
+            fixture.initializeTestState()
+            val session = fixture.createSession(fixture.personaId(1))
+            val store = ToolResultFileStore(
+                rootDirectory = root,
+                sessionExists = { sessionId -> fixture.database.conversationDao().get(sessionId) != null },
+            )
+            val reference = store.persist(session.id, "stored output ".repeat(1_000))
+            val service = fixture.service(scope = serviceScope, toolResultFileStore = store)
+
+            service.deleteSessions(session.personaId, setOf(session.id))
+
+            assertFalse(File(root, "${session.id}/tool-results").exists())
+            val failure = runCatching { store.readPage(session.id, reference.ref, 0, 128) }.exceptionOrNull()
+            assertTrue(failure is ToolResultStoreException)
+            assertEquals(ToolResultStoreErrorCode.NOT_FOUND, (failure as ToolResultStoreException).code)
+        } finally {
+            serviceScope.coroutineContext[Job]?.cancelAndJoin()
+            fixture.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deletingPersonaRemovesToolResultsFromItsEmptyDraftSessions() = runBlocking {
+        val fixture = Fixture(context)
+        val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val root = File(context.cacheDir, "tool-result-persona-delete-${UUID.randomUUID()}")
+        try {
+            fixture.initializeTestState()
+            val personaId = fixture.personaId(2)
+            val draft = fixture.createSession(personaId)
+            val store = ToolResultFileStore(
+                rootDirectory = root,
+                sessionExists = { sessionId -> fixture.database.conversationDao().get(sessionId) != null },
+            )
+            val reference = store.persist(draft.id, "draft output ".repeat(1_000))
+            val service = fixture.service(scope = serviceScope, toolResultFileStore = store)
+
+            service.deletePersona(personaId)
+
+            assertNull(fixture.database.personaDao().get(personaId))
+            assertNull(fixture.database.conversationDao().get(draft.id))
+            assertFalse(File(root, "${draft.id}/tool-results").exists())
+            val failure = runCatching { store.readPage(draft.id, reference.ref, 0, 128) }.exceptionOrNull()
+            assertTrue(failure is ToolResultStoreException)
+            assertEquals(ToolResultStoreErrorCode.NOT_FOUND, (failure as ToolResultStoreException).code)
+        } finally {
+            serviceScope.coroutineContext[Job]?.cancelAndJoin()
+            fixture.close()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun retryReusesOneUserMessageAndCompletionUpdatesUnreadOnlyForHiddenConversation() = runBlocking {
         val fixture = Fixture(context)
         val calls = AtomicInteger()
@@ -1987,6 +2083,7 @@ class ElymBotStorageTest {
             connectionProvider: RoomModelServiceConnectionProvider = RoomModelServiceConnectionProvider(repository),
             modelGateway: ModelGateway = FakeModelGateway,
             scope: CoroutineScope = this.scope,
+            toolResultFileStore: ToolResultFileStore? = null,
         ) = ElymBotSessionService(
             context = appContext,
             repository = repository,
@@ -1996,6 +2093,10 @@ class ElymBotStorageTest {
             commandParser = parser,
             commandText = FakeCommandText,
             scope = scope,
+            toolResultFileStore = toolResultFileStore ?: ToolResultFileStore(
+                rootDirectory = File(appContext.cacheDir, "tool-result-service-${UUID.randomUUID()}"),
+                sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
+            ),
         )
 
         suspend fun createSession(personaId: String): ConversationEntity {

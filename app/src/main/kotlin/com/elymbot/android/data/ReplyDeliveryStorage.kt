@@ -245,7 +245,7 @@ interface ReplySubmissionDao {
         INNER JOIN reply_deliveries ON reply_deliveries.messageId = reply_submissions.messageId
         WHERE reply_submissions.sessionId = :sessionId AND reply_submissions.turnSequence > :boundaryExclusive
             AND reply_deliveries.targetKind = 'PLATFORM'
-            AND reply_deliveries.status IN ('DELIVERED', 'UNKNOWN', 'SENDING')
+            AND reply_deliveries.status IN ('UNKNOWN', 'SENDING')
         """,
     )
     suspend fun externalEffectsAfter(
@@ -521,6 +521,9 @@ interface RetiredReplyDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertReceipts(items: List<RetiredReplyReceiptEntity>)
+
+    @Query("DELETE FROM retired_reply_receipts WHERE sessionId = :sessionId AND status = 'DELIVERED'")
+    suspend fun deleteDeliveredReceiptsForSession(sessionId: String)
 
     @Query("UPDATE retired_reply_receipts SET status = :status, remoteMessageId = :remoteMessageId WHERE sessionId = :sessionId AND messageId = :messageId AND targetKey = :targetKey AND status = 'UNKNOWN'")
     suspend fun resolveReceipt(

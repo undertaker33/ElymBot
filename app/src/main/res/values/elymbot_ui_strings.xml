@@ -31,6 +31,7 @@
     <string name="elym_command_help">列出指令</string>
     <string name="elym_command_help_main">/%1$s：显示本帮助。\n/%2$s N：按编号切换主会话人格；不带编号列出人格。\n/%3$s N：回到指定检查点并删除该点之后的全部对话和后续检查点；不带编号列出检查点。\n/%4$s：回到当前检查点，删除检查点之后的全部对话和检查点。\n/%5$s：在最近一个完整结束的轮次后创建检查点。</string>
     <string name="elym_command_help_session">/%1$s：显示本帮助。\n/%2$s N：回到指定检查点并删除该点之后的全部对话和后续检查点；不带编号列出检查点。\n/%3$s：回到当前检查点，删除检查点之后的全部对话和检查点。\n/%4$s：在最近一个完整结束的轮次后创建检查点。</string>
+    <string name="elym_command_help_qq">QQ 插件管理命令（仅 QQ 侧管理员可用）：\n/op &lt;QQ号&gt;：添加管理员。\n/deop &lt;QQ号&gt;：移除管理员。\n/wl &lt;目标&gt;：添加白名单（QQ号、群号或 群号_群员号）。\n/dwl &lt;目标&gt;：移除白名单。</string>
     <string name="elym_command_current_marker">（当前）</string>
     <string name="elym_command_persona_entry">%1$d · %2$s%3$s</string>
     <string name="elym_command_persona_switched">已切换到 %1$s。</string>

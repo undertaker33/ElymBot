@@ -296,7 +296,7 @@
     <string name="elym_help_got_it">Got it</string>
     <string name="elym_help_owner_binding">When bound, direct messages between this account and the selected contact join the main App conversation with shared history and persona.\n\nOther direct chats and group chats stay isolated and read-only inside the App.</string>
     <string name="elym_help_cmd_admin">When enabled, only users in the Administrators list can run slash commands on the platform.\n\nWhen disabled, allowlisted users can run regular commands; /op, /deop, /wl, and /dwl always require an administrator.</string>
-    <string name="elym_help_cmd_deny">When an unauthorized user runs a restricted command, enabling this sends a permission denial notice.\n\nWhen disabled, restricted commands are ignored silently.</string>
+    <string name="elym_help_cmd_deny">When enabled, a denial notice is sent when a message is blocked by the allowlist, wake-word check, rate-limit drop, or administrator-only command check.\n\nWhen disabled, these messages are ignored silently.</string>
     <string name="elym_help_ignore_self">Ignores messages sent by the signed-in account itself to avoid reply loops.</string>
     <string name="elym_help_ignore_at_all">Does not treat @everyone messages in QQ groups as mentioning the assistant.\n\nWhen disabled, @everyone messages can trigger a reply.</string>
     <string name="elym_help_whitelist">When enabled, only senders, direct contacts, groups, or group members in the allowlists below can trigger the assistant.\n\nNew installations start with empty allowlists.</string>

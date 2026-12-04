@@ -153,7 +153,7 @@
     <string name="elym_help_got_it">知道了</string>
     <string name="elym_help_owner_binding">绑定后，当前平台账号与指定联系人的私聊会直接接入 App 全局主会话，共享同一段上下文与人格。\n\n其他未绑定的私聊和群聊会按会话自动隔离，在 App 内仅作只读查看。</string>
     <string name="elym_help_cmd_admin">开启后，只有「管理员」名单中的用户才能在平台内执行斜杠命令。\n\n关闭时，通过白名单的普通用户也可使用普通命令；/op、/deop、/wl、/dwl 始终仅限管理员执行。</string>
-    <string name="elym_help_cmd_deny">当无权限用户发送受限命令被拦截时，开启此项会由机器人回复一条权限不足提示。\n\n关闭后则静默忽略，避免在群聊中打扰他人。</string>
+    <string name="elym_help_cmd_deny">开启后，消息因白名单、唤醒词、限频丢弃或管理员权限检查被拦截时，会发送拒绝提示。\n\n关闭后则静默忽略。</string>
     <string name="elym_help_ignore_self">忽略机器人当前登录账号自己发出的消息，防止自己回复自己导致循环。</string>
     <string name="elym_help_ignore_at_all">QQ 群内有人发 @全体成员 时，不视为在呼叫机器人。\n\n关闭后，群内的 @全体成员 消息也会触发机器人回复。</string>
     <string name="elym_help_whitelist">开启后，只有命中下方允许名单的用户、私聊联系人、群或群成员才能触发机器人。\n\n新安装默认名单为空，可避免误回复陌生人或未授权群聊。</string>

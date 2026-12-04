@@ -16,6 +16,7 @@ import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.ReplyDeliveryStatus
 import com.elymbot.android.data.ReplyDeliveryTargetKind
+import com.elymbot.android.data.RetiredReplyReceiptEntity
 import com.elymbot.android.data.RoomHistoryStore
 import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.ui.ChatDeliveryStatus
@@ -25,6 +26,7 @@ import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentRuntime
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.CapabilityStatus
+import com.elymbot.core.contract.CommandNames
 import com.elymbot.core.contract.CommandParseResult
 import com.elymbot.core.contract.HistoryDirection
 import com.elymbot.core.contract.HistoryMessageStatus
@@ -63,6 +65,26 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class RoomReplySubmitterTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun appTranscriptStoresTheCompleteLongReply() = runBlocking {
+        val database = newDatabase()
+        try {
+            val turn = seedRunningTurn(database, sequence = 1)
+            val longText = "复杂图片解析🙂。".repeat(1_100)
+            val submitter = RoomReplySubmitter(database, appTranscriptTarget())
+
+            val result = submitter.submit(submission(turn, 0, listOf(longText)))
+
+            assertTrue(result is ReplySubmissionResult.Accepted)
+            val assistantText = database.messageDao().forTurn(turn.sessionId, turn.sequence)
+                .single { it.message.role == "ASSISTANT" }.message.text
+            assertEquals(longText, assistantText)
+            assertTrue(assistantText.length > 4_000)
+        } finally {
+            database.close()
+        }
+    }
 
     @Test
     fun submissionsAreAtomicIdempotentAndHistoryWaitsForTheGate() = runBlocking {
@@ -537,6 +559,26 @@ class RoomReplySubmitterTest {
             val session = database.conversationDao().getMain()!!
             insertCompletedTurn(database, session, sequence = 1)
             val service = service(repository, scope)
+            database.retiredReplyDao().insertReceipts(
+                listOf(
+                    RetiredReplyReceiptEntity(
+                        id = "old-delivered-${UUID.randomUUID()}",
+                        sessionId = session.id,
+                        turnSequence = 0,
+                        messageId = "old-delivered-message",
+                        targetKey = "old-delivered-target",
+                        channelId = "qq",
+                        conversationId = "private:old",
+                        accountId = null,
+                        actorId = null,
+                        pluginId = "qq",
+                        installationInstanceId = "qq-installation",
+                        status = ReplyDeliveryStatus.DELIVERED.name,
+                        remoteMessageId = "remote-old-delivered",
+                        retiredAtEpochMillis = 1L,
+                    ),
+                ),
+            )
             service.saveCheckpoint(session.id)
             val checkpoint = service.checkpoints(session.id).first().single { it.displayNumber == 2 }
 
@@ -564,17 +606,33 @@ class RoomReplySubmitterTest {
                 submitter.submit(submission),
             )
             val receipts = database.retiredReplyDao().observeReceiptsForSession(session.id).first()
-            assertEquals(setOf("delivered", "unknown"), receipts.map { it.targetKey }.toSet())
+            assertEquals(setOf("unknown"), receipts.map { it.targetKey }.toSet())
+            assertEquals(setOf(ReplyDeliveryStatus.UNKNOWN.name), receipts.map { it.status }.toSet())
             assertEquals(
-                setOf(ReplyDeliveryStatus.DELIVERED.name, ReplyDeliveryStatus.UNKNOWN.name),
-                receipts.map { it.status }.toSet(),
+                setOf("unknown"),
+                service.conversation(session.id).first().detachedDeliveryReceipts.map { it.targetKey }.toSet(),
             )
-            assertTrue(service.conversation(session.id).first().detachedDeliveryReceipts.all { it.messageId == accepted.messageIds.single() })
             assertFalse(receipts.any { it.targetKey == "pending" || it.targetKey == "failed" })
         } finally {
             scope.cancel()
             database.close()
         }
+    }
+
+    @Test
+    fun helpIncludesQqManagementCommandsOnlyWhenQqIsAvailable() {
+        val text = AndroidCommandTextProvider(context)
+        val names = CommandNames()
+
+        val withoutQq = text.help(mainSession = true, names = names, qqCommandsAvailable = false)
+        val withQq = text.help(mainSession = true, names = names, qqCommandsAvailable = true)
+
+        assertFalse(withoutQq.contains("/op"))
+        assertTrue(withQq.contains("/op <QQ号>"))
+        assertTrue(withQq.contains("/deop <QQ号>"))
+        assertTrue(withQq.contains("/wl <目标>"))
+        assertTrue(withQq.contains("/dwl <目标>"))
+        assertTrue(withQq.contains("仅 QQ 侧管理员可用"))
     }
 
     @Test
@@ -791,7 +849,11 @@ class RoomReplySubmitterTest {
         assets = PrivateAssetStore(context, root = File(context.cacheDir, "reply-test-${UUID.randomUUID()}")),
     )
 
-    private fun service(repository: ElymBotDataRepository, scope: CoroutineScope) = ElymBotSessionService(
+    private fun service(
+        repository: ElymBotDataRepository,
+        scope: CoroutineScope,
+        toolResultFileStore: com.elymbot.android.data.ToolResultFileStore? = null,
+    ) = ElymBotSessionService(
         context = context,
         repository = repository,
         connectionProvider = com.elymbot.android.data.RoomModelServiceConnectionProvider(repository),
@@ -803,6 +865,10 @@ class RoomReplySubmitterTest {
         },
         commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
         scope = scope,
+        toolResultFileStore = toolResultFileStore ?: com.elymbot.android.data.ToolResultFileStore(
+            rootDirectory = File(context.cacheDir, "reply-tool-results-${UUID.randomUUID()}"),
+            sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
+        ),
     )
 
     private object TestModelGateway : ModelGateway {
