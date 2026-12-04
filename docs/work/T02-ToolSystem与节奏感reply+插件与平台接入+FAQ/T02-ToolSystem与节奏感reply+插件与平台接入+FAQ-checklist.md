@@ -114,7 +114,7 @@
 证据记录在 `feedback/W07-集成与验收-feedback.md`。 页面集成、签名制品与真机核验见 [Alpha.2 候选记录](feedback/W07-集成与验收-feedback.md#alpha-2-candidate-2026-12-03)。参见 [A10、A12 真机复验与 Alpha.2 制品](feedback/W07-集成与验收-feedback.md#alpha-2-a10-a12-2026-12-03)、[真实模型、QQ 私聊与公开 OTA](feedback/W07-集成与验收-feedback.md#t02-live-acceptance-2026-12-04)及[首装引导与动效](feedback/W06-Android页面与引导-feedback.md#t02-guide-motion-2026-12-04)。
 
 - [x] **A01–A05、A15 · 真实模型与 App + 定向回归** 有真实兼容模型在 App 中生成分条 Reply。异常、历史、旧数据升级和清理通过必要的合成/Android 验证。引用仍有效的前序证据，核对旧流式正文出口已从用户链路退出。T01 正式 Stable 数据覆盖至 T02 同包签名候选已补验。[迁移记录](feedback/W07-集成与验收-feedback.md#t02-closeout-2026-12-04)
-- [ ] **A06–A11、A17 · 受支持 ARM64 与合成补充** 从正式基础 App 安装两类签名插件并核查实际 APK；真机登录、OneBot 私聊与群聊往返和重连。QQ 加合成的第二目标与零外部目标各验证一次，任务只生成一轮、独立投递，失败与未知受控。覆盖重启、禁用及 15 分钟恢复。现有的真实单 QQ 目标、零外部目标及双合成目标可复用。真实 QQ 与合成第二目标同轮仍待补。QQ 权限和熄屏收发边界、后台自然唤醒按用户决定归 T03。
+- [x] **A06–A11、A17 · 受支持 ARM64 与合成补充** 从正式基础 App 安装两类签名插件并核查实际 APK；真机登录、OneBot 私聊与群聊往返和重连。QQ 加合成的第二目标与零外部目标各验证一次，任务只生成一轮、独立投递，失败与未知受控。覆盖重启、禁用及 15 分钟恢复。现有的真实单 QQ 目标、零外部目标及双合成目标可复用。真实 QQ 与合成第二目标已完成同轮验证。QQ 权限、熄屏收发边界与后台自然唤醒归 T03。[Stable 候选补验](feedback/W07-集成与验收-feedback.md#t02-stable-mixed-2026-12-04)
 - [x] **A12–A14 · 真实制品/发布端 + 反例** GitHub 和 Gitee 资产同字节，正式 App 签名升级及异签拒绝已复验。A13 的公开 Gitee 插件附件故障回退经用户确认可用。[补验记录](feedback/W07-集成与验收-feedback.md#t02-closeout-2026-12-04)
 - [x] **A06 · Core 与插件隔离补验** Core JVM 独立通过，基础 APK 与签名插件的类定义隔离。宿主和插件仍共享 Core 的公开能力契约与运行环境。[隔离记录](feedback/W07-集成与验收-feedback.md#t02-closeout-2026-12-04)
 - [x] **A16、A17 · 正式 App 入口** 首装和升级的 FAQ、模型配置、插件连接及任务引导走通。QQ 和定时任务清除数据后重装，首次引导重新出现。[补验记录](feedback/W07-集成与验收-feedback.md#t02-closeout-2026-12-04)

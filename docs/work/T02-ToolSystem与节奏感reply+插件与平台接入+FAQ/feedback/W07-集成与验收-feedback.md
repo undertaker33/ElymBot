@@ -308,3 +308,21 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - **Core 与插件的编译和制品隔离。** `:core:dependencies --configuration runtimeClasspath` 为 JVM 依赖，App 的 `releaseRuntimeClasspath` 只有 `:core` 工程依赖。两插件用 `compileOnly(project(":core"))`，其发行运行时依赖不带 Core，生产源码取用 `com.elymbot.core.contract`。Core JVM 109/109 通过。当前 Stable Release 的 3 个 DEX 有 333 个 Core 类定义和 0 个插件类定义，APK 未含 QQ 运行资产。公开 QQ Alpha.3 与定时任务 Alpha.2 各含独立 DEX 和各自清单入口，双方制品均有 0 个 Core 类定义。Stable 候选在无已安装插件的同包升级环境完成上述 Reply。
 - **契约与运行时耦合。** Core 的公开契约中保留 QQ 专属规则和定时任务能力接口。插件编译能看到整个 `:core`，当前的契约边界通过源码约束维持。App 以宿主契约类加载器作为 `DexClassLoader` 的父加载器，在同一进程按安装身份装配可选实现。结论为实现、构建、交付层隔离，接口与宿主运行时仍共享。[QQ 契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/QqPlatformSettingsContracts.kt) · [定时任务契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/ScheduledTaskContracts.kt) · [插件加载器](../../../../app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginRuntimeLoader.kt)
 - **混合目标。** 已有账号的真实 QQ 单目标、零外部目标及双合成目标仪器测试均保留。生产目标快照当前只向活动已绑定 QQ 添加外部目标，混合用例需要可登录的测试 QQ 和定向测试中的第二目标接线。实测同轮混合投递仍待补。[目标快照](../../../../app/src/main/kotlin/com/elymbot/android/session/AppReplyTargetSnapshotProvider.kt)
+
+<a id="t02-stable-mixed-2026-12-04"></a>
+
+## 2026-12-04 · Stable 候选同轮混合投递
+
+- 魅族 20 Pro、Android 16、ARM64。独立测试用户安装基于 `cbff95d` 的 `0.2.0-debug (2)` 候选，并由官方签名目录装载 QQ 与定时任务 `0.1.0`。通过宿主「立即运行」入口触发，由伴随仪器测试对这一轮增加一个未安装的合成目标。
+- 任务页显示任务已完成。仪器测试等待 300 秒时，主会话已落盘一条助手回复，App 为 `DELIVERED`，合成目标为 `STALE`（`inactive-installation`），QQ 为 `PENDING`。QQ 当时等待扫码。用户在 ElymBot 前台用同一账号重新扫码后，通过只读 Room 复核原轮次仍只有一条助手回复，App 和 QQ 均为 `DELIVERED`，合成目标仍为 `STALE`。期间只触发一次任务。
+- 本轮验证的是前台、真实 QQ 与第二合成目标的同轮投递和独立终态。后台保活与自然唤醒归 T03。整包用户签收和 Stable 公开发行仍待完成。
+- 用户确认 Stable v0.2.0 由 App 创建和管理任务，QQ 本人绑定私聊接收任务结果。QQ 创建任务纳入 T03 的 Tool System 工具准入。
+
+<a id="t02-stable-ui-refresh-2026-12-04"></a>
+
+## 2026-12-04 · Stable 界面候选覆盖安装
+
+- 在 T02 `cbff95d` 与工作区未提交的 App 局部界面改动上执行 `.\gradlew.bat :app:assembleRelease :app:assembleDebug "-PelymbotStableBaseVersionName=0.2.0" "-PelymbotStableVersionCode=2" --offline --console=plain`，构建成功。Release 为 `com.elymbot.android`、`0.2.0 (2)`，SHA-256 为 `df52b7c54d27f047a6ff6289aea8bf17e6286d7d5b9199a7447f350e4b48e0a4`。Debug 为 `com.elymbot.android.debug`、`0.2.0-debug (2)`，SHA-256 为 `cd03080422c9ff4d14752cb52db64f1266e3b8b08e85cd3b74e8fefdb5694f4b`。两包的官方签名及内置目录信任根已核验。 本轮构建使用的 App 界面改动已归档至 `79290e3`。
+- 更新两份 APK 的 sidecar 和 Stable 候选签名索引。新索引中的摘要及大小与 APK 一致。两份正式签名插件和目录内容校验通过，沿用原插件制品与 Alpha 索引条目。
+- 魅族 20 Pro、Android 16、ARM64，在原独立验收用户以覆盖安装替换 Stable Debug 候选。设备安装包摘要与本地新版一致，「关于」显示 `0.2.0-debug (2)`，插件页仍显示原已安装的 QQ 与定时任务。本轮完成新版安装和制品核验，新增界面行为待验收。
+- 按用户要求结束本轮设备验收并恢复魅族。已切回机主并删除本轮 Stable 独立验收用户，机主原有 Alpha.2 APK 的 SHA-256 与归档一致，Flyme 系统分身保留。
