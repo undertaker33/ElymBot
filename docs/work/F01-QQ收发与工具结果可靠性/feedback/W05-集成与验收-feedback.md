@@ -9,6 +9,7 @@ F01 基于 T02 的 `a3fe45d` 实施。验证构建输入为 F01 `d9c7eb9`。测�
 - `:app:dependencies --configuration debugRuntimeClasspath` 只包含 `:core` 工程依赖。Core 无 Android 或可选插件实现导入，App 无 QQ 实现引用。基础 APK 无 QQ/定时任务 DEX 定义、Ubuntu rootfs、LinuxQQ、NapCat 或插件 JAR。用 `dexdump -f` 检查了 14 个 DEX。拒绝提示和 QQ 指令帮助在默认与英文资源中对应键均各出现一次。
 - 独立回环测试构建 `0.2.0-alpha.3-f01-loopback-debug (4)` 使用单独的测试签名根和本机目录。通过实际插件市场安装签名的 `qq@0.1.0-f01-probe`，冷启动前显示「已启用」。从主会话调用 `/help`，未安装和停用时均只出现 5 条基础命令，启用后可见 `/op`、`/deop`、`/wl`、`/dwl`。重新启用后，QQ 配置页显示「仅管理员可用插件命令」已打开。
 - 测试目录索引和 QQ 安装包 manifest 使用各自的测试公钥验签成功，包体 65,775,826 字节，SHA-256 为 `948ebfb88ef1d46e51f3326738a936a4358ad5a840e7ebdbe525fa55cef3e784`。测试用户无既有 QQ 运行数据，设备未配置系统 HTTP 代理。由 QQ 配置页点「启动 QQ」，先后看到约 61%、79%，运行标记到 `start-napcat`，约 4 分半进入「等待扫码登录」。制品以本地签名索引安装，QQ 运行附件仍使用插件内固定源。
+- 本轮停在扫码页，未进行账号登录、发 QQ 消息或真实模型请求。已退出并确认临时 Android 用户清除，移除测试回环映射。原用户正式 Alpha.2 与原应用数据保留。
 
 ## 真实账号与模型验收步骤
 
