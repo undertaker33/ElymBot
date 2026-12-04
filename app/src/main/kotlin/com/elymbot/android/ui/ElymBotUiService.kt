@@ -268,6 +268,7 @@ data class PluginReleaseOption(
     val minHostVersionCode: Long? = null,
     val minHostVersionName: String? = null,
     val requiresHostUpdate: Boolean = false,
+    val packageSizeBytes: Long? = null,
 )
 
 enum class ArtifactTransferPhase { Downloading, Verifying, Installing }

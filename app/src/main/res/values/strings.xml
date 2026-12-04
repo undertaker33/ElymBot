@@ -208,12 +208,12 @@
     <string name="elym_plugin_qq_shot1_desc">支持群聊与私聊消息双向收发及主会话绑定</string>
     <string name="elym_plugin_qq_shot2_title">精细接入规则</string>
     <string name="elym_plugin_qq_shot2_desc">独立配置白名单、唤醒词、关键词拦截与限频</string>
-    <string name="elym_plugin_qq_perm1_title">网络连接与长连接保活</string>
-    <string name="elym_plugin_qq_perm1_desc">保持 QQ 通道在线并收发群聊与私聊消息</string>
-    <string name="elym_plugin_qq_perm2_title">会话接入与指令执行</string>
-    <string name="elym_plugin_qq_perm2_desc">将已授权消息交由宿主对话处理并按权限执行斜杠指令</string>
-    <string name="elym_plugin_qq_perm3_title">本地凭据与规则存储</string>
-    <string name="elym_plugin_qq_perm3_desc">在本地保存登录状态、管理员名单与群聊准入配置</string>
+    <string name="elym_plugin_qq_perm1_title">前台网络连接</string>
+    <string name="elym_plugin_qq_perm1_desc">应用前台运行时建立 QQ 网络连接，用于扫码登录与消息通道通信</string>
+    <string name="elym_plugin_qq_perm2_title">授权会话收发与接续</string>
+    <string name="elym_plugin_qq_perm2_desc">在已授权的群聊与私聊中收发消息、接续宿主对话，并按权限执行斜杠指令</string>
+    <string name="elym_plugin_qq_perm3_title">本地登录状态与规则</string>
+    <string name="elym_plugin_qq_perm3_desc">在本地保存 QQ 登录状态、主会话绑定、管理员名单与接入规则</string>
     <string name="elym_plugin_tasks_intro">支持从主会话创建单次、每日或每周任务，并在定时任务页查看和管理。</string>
     <string name="elym_plugin_tasks_shot1_title">单次与周期计划</string>
     <string name="elym_plugin_tasks_shot1_desc">按指定时间自动触发提醒或执行预定对话任务</string>
@@ -259,4 +259,8 @@
     <string name="elym_plugin_min_host_version_code">版本码 %1$d</string>
     <string name="elym_plugin_min_host_version_full">%1$s (%2$d)</string>
     <string name="elym_plugin_requires_app_version">需要应用 %1$s</string>
+    <string name="elym_plugin_version_option_with_size">v%1$s · %2$s</string>
+    <string name="elym_plugin_qq_risk_title">风险提示</string>
+    <string name="elym_plugin_qq_risk_message">QQ 插件基于非官方协议接入，使用过程中可能触发账号安全风控，导致限制登录、功能受限或封号。请谨慎使用，建议优先使用备用账号。</string>
+    <string name="elym_plugin_qq_risk_acknowledge">我已知晓</string>
 </resources>

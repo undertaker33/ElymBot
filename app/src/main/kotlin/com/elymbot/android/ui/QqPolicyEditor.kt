@@ -3,6 +3,7 @@ package com.elymbot.android.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -28,6 +29,16 @@ import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+private sealed interface QqPolicySaveCommand {
+    data object Changed : QqPolicySaveCommand
+    data class Drain(val completion: CompletableDeferred<Boolean>) : QqPolicySaveCommand
+}
 
 private enum class QqPolicyTab(val label: Int) {
     Access(R.string.elym_qq_access),
@@ -61,15 +72,17 @@ internal fun QqPolicyPage(
     loadFriends: suspend () -> QqDirectoryResult,
     loadGroups: suspend () -> QqDirectoryResult,
     loadGroupMembers: suspend (String) -> QqDirectoryResult,
-    save: (Long, QqPlatformSettings) -> Unit,
+    save: suspend (Long, QqPlatformSettings) -> QqPlatformSettingsUiResult,
 ) {
+    val latestBack by rememberUpdatedState(back)
+    val requestExit = remember { mutableStateOf<() -> Unit>({ latestBack() }) }
     Column(Modifier.fillMaxSize().imePadding()) {
         Surface(color = ElymColors.glassSurface) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), { if (!busy) back() })
+                RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), { requestExit.value() })
                 Text(
                     stringResource(R.string.elym_qq_rules),
                     Modifier.semantics { heading() },
@@ -99,6 +112,8 @@ internal fun QqPolicyPage(
                 loadGroups = loadGroups,
                 loadGroupMembers = loadGroupMembers,
                 save = save,
+                requestExit = requestExit,
+                onDismissAllowedChanged = {},
             )
         }
     }
@@ -114,13 +129,17 @@ internal fun QqPolicyEditor(
     loadFriends: suspend () -> QqDirectoryResult = { QqDirectoryResult.Failed(QqDirectoryFailure.UNSUPPORTED) },
     loadGroups: suspend () -> QqDirectoryResult = { QqDirectoryResult.Failed(QqDirectoryFailure.UNSUPPORTED) },
     loadGroupMembers: suspend (String) -> QqDirectoryResult = { QqDirectoryResult.Failed(QqDirectoryFailure.UNSUPPORTED) },
-    save: (Long, QqPlatformSettings) -> Unit,
+    save: suspend (Long, QqPlatformSettings) -> QqPlatformSettingsUiResult,
 ) {
+    var canDismiss by remember { mutableStateOf(true) }
+    val latestDismiss by rememberUpdatedState(dismiss)
+    val requestExit = remember { mutableStateOf<() -> Unit>({ latestDismiss() }) }
     Sheet(
         stringResource(R.string.elym_qq_rules),
-        { if (!busy) dismiss() },
+        { requestExit.value() },
         maxContentHeightFraction = 0.9f,
         deliberateSwipe = true,
+        canDismiss = canDismiss,
     ) {
         QqPolicyFormContent(
             original = original,
@@ -132,6 +151,8 @@ internal fun QqPolicyEditor(
             loadGroups = loadGroups,
             loadGroupMembers = loadGroupMembers,
             save = save,
+            requestExit = requestExit,
+            onDismissAllowedChanged = { canDismiss = it },
         )
     }
 }
@@ -146,14 +167,142 @@ private fun QqPolicyFormContent(
     loadFriends: suspend () -> QqDirectoryResult,
     loadGroups: suspend () -> QqDirectoryResult,
     loadGroupMembers: suspend (String) -> QqDirectoryResult,
-    save: (Long, QqPlatformSettings) -> Unit,
+    save: suspend (Long, QqPlatformSettings) -> QqPlatformSettingsUiResult,
+    requestExit: MutableState<() -> Unit>,
+    onDismissAllowedChanged: (Boolean) -> Unit,
 ) {
-    val initial = original.settings
-    var draft by remember(original) { mutableStateOf(initial) }
-    var invalidFields by remember(original) { mutableStateOf(emptySet<Int>()) }
-    var selectedTab by rememberSaveable(original.revision) { mutableStateOf(QqPolicyTab.Access) }
+    val initial = remember { original.settings }
+    var currentSnapshot by remember { mutableStateOf(original) }
+    var draft by remember { mutableStateOf(initial) }
+    var invalidFields by remember { mutableStateOf(emptySet<Int>()) }
+    var draftVersion by remember { mutableLongStateOf(0L) }
+    var completedVersion by remember { mutableLongStateOf(0L) }
+    var rejectedVersion by remember { mutableLongStateOf(-1L) }
+    var editReloadKey by remember { mutableIntStateOf(0) }
+    var saving by remember { mutableStateOf(false) }
+    var exitPending by remember { mutableStateOf(false) }
+    var selectedTab by rememberSaveable { mutableStateOf(QqPolicyTab.Access) }
     var activePicker by remember { mutableStateOf<DirectoryTarget?>(null) }
     var helpTopic by remember { mutableStateOf<QqHelpTopic?>(null) }
+
+    val latestBusy by rememberUpdatedState(busy)
+    val latestSave by rememberUpdatedState(save)
+    val latestDismiss by rememberUpdatedState(dismiss)
+    val latestDismissAllowedChanged by rememberUpdatedState(onDismissAllowedChanged)
+    val saveCommands = remember { Channel<QqPolicySaveCommand>(Channel.UNLIMITED) }
+    val scope = rememberCoroutineScope()
+
+    fun updateDismissAllowed() {
+        latestDismissAllowedChanged(draft == currentSnapshot.settings && !saving)
+    }
+
+    fun changeDraft(value: QqPlatformSettings) {
+        if (value != draft) {
+            draft = value
+            draftVersion += 1
+            updateDismissAllowed()
+            saveCommands.trySend(QqPolicySaveCommand.Changed)
+        }
+    }
+
+    val safeExit = remember(saveCommands, scope) {
+        {
+            if (!exitPending) {
+                if (!saving && (invalidFields.isNotEmpty() || rejectedVersion == draftVersion)) {
+                    latestDismiss()
+                } else {
+                    exitPending = true
+                    updateDismissAllowed()
+                    val completion = CompletableDeferred<Boolean>()
+                    if (saveCommands.trySend(QqPolicySaveCommand.Drain(completion)).isFailure) {
+                        exitPending = false
+                    } else {
+                        scope.launch {
+                            val saved = completion.await()
+                            exitPending = false
+                            if (saved) latestDismiss()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SideEffect { requestExit.value = safeExit }
+    val canDismiss = draft == currentSnapshot.settings && !saving
+    SideEffect { latestDismissAllowedChanged(canDismiss) }
+    BackHandler(enabled = !canDismiss, onBack = safeExit)
+
+    LaunchedEffect(saveCommands) {
+        suspend fun drain(): Boolean {
+            while (true) {
+                val version = draftVersion
+                val target = draft
+                val base = currentSnapshot
+                if (target == base.settings) {
+                    completedVersion = maxOf(completedVersion, version)
+                    updateDismissAllowed()
+                    return true
+                }
+                if (invalidFields.isNotEmpty()) return false
+                if (version <= completedVersion) return rejectedVersion != version
+                snapshotFlow { latestBusy }.first { !it }
+                if (draftVersion != version || draft != target || invalidFields.isNotEmpty()) {
+                    continue
+                }
+                saving = true
+                updateDismissAllowed()
+                val result = try {
+                    latestSave(base.revision, target)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.RuntimeFailure)
+                } finally {
+                    saving = false
+                }
+                completedVersion = maxOf(completedVersion, version)
+                when (result) {
+                    is QqPlatformSettingsUiResult.Saved -> {
+                        rejectedVersion = -1L
+                        currentSnapshot = result.snapshot
+                        if (draftVersion == version && draft == target) {
+                            draft = result.snapshot.settings
+                        }
+                        updateDismissAllowed()
+                        if (draftVersion > completedVersion && draft != currentSnapshot.settings) {
+                            continue
+                        }
+                        completedVersion = maxOf(completedVersion, draftVersion)
+                        return true
+                    }
+                    is QqPlatformSettingsUiResult.Conflict -> {
+                        currentSnapshot = result.current
+                        draft = result.current.settings
+                        draftVersion += 1
+                        completedVersion = draftVersion
+                        rejectedVersion = -1L
+                        invalidFields = emptySet()
+                        editReloadKey += 1
+                        updateDismissAllowed()
+                        return false
+                    }
+                    is QqPlatformSettingsUiResult.Rejected -> {
+                        rejectedVersion = version
+                        updateDismissAllowed()
+                        return false
+                    }
+                }
+            }
+        }
+
+        for (command in saveCommands) {
+            when (command) {
+                QqPolicySaveCommand.Changed -> drain()
+                is QqPolicySaveCommand.Drain -> command.completion.complete(drain())
+            }
+        }
+    }
 
     fun validity(field: Int, valid: Boolean) {
         invalidFields = if (valid) invalidFields - field else invalidFields + field
@@ -174,11 +323,11 @@ private fun QqPolicyFormContent(
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
                     PolicySwitch(R.string.elym_qq_ignore_self, draft.ignoreSelfMessageEnabled) {
-                        draft = draft.copy(ignoreSelfMessageEnabled = it)
+                        changeDraft(draft.copy(ignoreSelfMessageEnabled = it))
                     }
                     HorizontalDivider(color = Line)
                     PolicySwitch(R.string.elym_qq_allow_list, draft.whitelistEnabled) {
-                        draft = draft.copy(whitelistEnabled = it)
+                        changeDraft(draft.copy(whitelistEnabled = it))
                     }
                 }
             }
@@ -237,7 +386,7 @@ private fun QqPolicyFormContent(
                         helpAction = {
                             helpTopic = QqHelpTopic(R.string.elym_qq_admin_group_bypass, R.string.elym_help_admin_group_bypass, false)
                         },
-                    ) { draft = draft.copy(adminGroupBypassWhitelistEnabled = it) }
+                    ) { changeDraft(draft.copy(adminGroupBypassWhitelistEnabled = it)) }
                     HorizontalDivider(color = Line)
                     PolicySwitch(
                         label = R.string.elym_qq_admin_private_bypass,
@@ -245,7 +394,7 @@ private fun QqPolicyFormContent(
                         helpAction = {
                             helpTopic = QqHelpTopic(R.string.elym_qq_admin_private_bypass, R.string.elym_help_admin_private_bypass, false)
                         },
-                    ) { draft = draft.copy(adminPrivateBypassWhitelistEnabled = it) }
+                    ) { changeDraft(draft.copy(adminPrivateBypassWhitelistEnabled = it)) }
                 }
             }
             Section(
@@ -254,7 +403,7 @@ private fun QqPolicyFormContent(
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
                     PolicySwitch(R.string.elym_qq_ignore_at_all, draft.ignoreAtAllEventEnabled) {
-                        draft = draft.copy(ignoreAtAllEventEnabled = it)
+                        changeDraft(draft.copy(ignoreAtAllEventEnabled = it))
                     }
                 }
             }
@@ -267,15 +416,15 @@ private fun QqPolicyFormContent(
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
                     PolicySwitch(R.string.elym_qq_private_wake, draft.privateChatRequiresWakeWord) {
-                        draft = draft.copy(privateChatRequiresWakeWord = it)
+                        changeDraft(draft.copy(privateChatRequiresWakeWord = it))
                     }
                     HorizontalDivider(color = Line)
                     PolicySwitch(R.string.elym_qq_admin_wake, draft.wakeWordsAdminOnlyEnabled) {
-                        draft = draft.copy(wakeWordsAdminOnlyEnabled = it)
+                        changeDraft(draft.copy(wakeWordsAdminOnlyEnabled = it))
                     }
                     HorizontalDivider(color = Line)
                     PolicySwitch(R.string.elym_qq_keyword_detection, draft.keywordDetectionEnabled) {
-                        draft = draft.copy(keywordDetectionEnabled = it)
+                        changeDraft(draft.copy(keywordDetectionEnabled = it))
                     }
                 }
             }
@@ -290,7 +439,7 @@ private fun QqPolicyFormContent(
                         helpAction = {
                             helpTopic = QqHelpTopic(R.string.elym_qq_group_at, R.string.elym_help_reply_at_only, true)
                         },
-                    ) { draft = draft.copy(replyOnAtOnlyEnabled = it) }
+                    ) { changeDraft(draft.copy(replyOnAtOnlyEnabled = it)) }
                 }
             }
             Section(
@@ -300,7 +449,7 @@ private fun QqPolicyFormContent(
                 WordChipEditor(
                     words = draft.wakeWords,
                     placeholder = R.string.elym_qq_hint_wake,
-                    onChange = { draft = draft.copy(wakeWords = it) },
+                    onChange = { changeDraft(draft.copy(wakeWords = it)) },
                 )
             }
             Section(
@@ -313,7 +462,7 @@ private fun QqPolicyFormContent(
                 WordChipEditor(
                     words = draft.triggerWords,
                     placeholder = R.string.elym_qq_hint_trigger,
-                    onChange = { draft = draft.copy(triggerWords = it) },
+                    onChange = { changeDraft(draft.copy(triggerWords = it)) },
                 )
             }
             Section(
@@ -326,7 +475,7 @@ private fun QqPolicyFormContent(
                 WordChipEditor(
                     words = draft.keywordPatterns,
                     placeholder = R.string.elym_qq_hint_pattern,
-                    onChange = { draft = draft.copy(keywordPatterns = it) },
+                    onChange = { changeDraft(draft.copy(keywordPatterns = it)) },
                 )
             }
         }
@@ -355,7 +504,7 @@ private fun QqPolicyFormContent(
             ) {
                 CommandAliasEditor(
                     aliases = draft.commandAliases,
-                    onChange = { draft = draft.copy(commandAliases = it) },
+                    onChange = { changeDraft(draft.copy(commandAliases = it)) },
                 )
             }
         }
@@ -366,15 +515,17 @@ private fun QqPolicyFormContent(
                 scopeBadge = { RuleScopeBadge(qqOnly = false) },
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QqRateLimitEditor(
-                        title = R.string.elym_qq_private_rate,
-                        original = draft.privateRateLimit,
-                        onHelpStash = {
-                            helpTopic = QqHelpTopic(R.string.elym_qq_rate_stash, R.string.elym_help_rate_stash, false)
-                        },
-                    ) { value, valid ->
-                        validity(R.string.elym_qq_private_rate, valid)
-                        if (valid) draft = draft.copy(privateRateLimit = value)
+                    key("private-rate" to editReloadKey) {
+                        QqRateLimitEditor(
+                            title = R.string.elym_qq_private_rate,
+                            original = draft.privateRateLimit,
+                            onHelpStash = {
+                                helpTopic = QqHelpTopic(R.string.elym_qq_rate_stash, R.string.elym_help_rate_stash, false)
+                            },
+                        ) { value, valid ->
+                            validity(R.string.elym_qq_private_rate, valid)
+                            if (valid) changeDraft(draft.copy(privateRateLimit = value))
+                        }
                     }
                 }
             }
@@ -383,15 +534,17 @@ private fun QqPolicyFormContent(
                 scopeBadge = { RuleScopeBadge(qqOnly = false) },
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    QqRateLimitEditor(
-                        title = R.string.elym_qq_group_rate,
-                        original = draft.groupRateLimit,
-                        onHelpStash = {
-                            helpTopic = QqHelpTopic(R.string.elym_qq_rate_stash, R.string.elym_help_rate_stash, false)
-                        },
-                    ) { value, valid ->
-                        validity(R.string.elym_qq_group_rate, valid)
-                        if (valid) draft = draft.copy(groupRateLimit = value)
+                    key("group-rate" to editReloadKey) {
+                        QqRateLimitEditor(
+                            title = R.string.elym_qq_group_rate,
+                            original = draft.groupRateLimit,
+                            onHelpStash = {
+                                helpTopic = QqHelpTopic(R.string.elym_qq_rate_stash, R.string.elym_help_rate_stash, false)
+                            },
+                        ) { value, valid ->
+                            validity(R.string.elym_qq_group_rate, valid)
+                            if (valid) changeDraft(draft.copy(groupRateLimit = value))
+                        }
                     }
                 }
             }
@@ -404,13 +557,7 @@ private fun QqPolicyFormContent(
     }
 
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Action(
-            stringResource(R.string.elym_save),
-            { save(original.revision, draft) },
-            primary = true,
-            enabled = !busy && invalidFields.isEmpty() && failure != PlatformUiFailure.SettingsConflict,
-        )
-        Action(stringResource(R.string.elym_back), { if (!busy) dismiss() }, enabled = !busy)
+        Action(stringResource(R.string.elym_back), safeExit, enabled = !exitPending)
     }
 
     when (activePicker) {
@@ -420,7 +567,7 @@ private fun QqPolicyFormContent(
             manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
             loadCandidates = loadFriends,
             onDismiss = { activePicker = null },
-            onConfirm = { draft = draft.copy(allowedUserIds = it); activePicker = null },
+            onConfirm = { changeDraft(draft.copy(allowedUserIds = it)); activePicker = null },
         )
         DirectoryTarget.AllowedPrivate -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_allowed_private),
@@ -428,7 +575,7 @@ private fun QqPolicyFormContent(
             manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
             loadCandidates = loadFriends,
             onDismiss = { activePicker = null },
-            onConfirm = { draft = draft.copy(allowedPrivateUserIds = it); activePicker = null },
+            onConfirm = { changeDraft(draft.copy(allowedPrivateUserIds = it)); activePicker = null },
         )
         DirectoryTarget.AllowedGroups -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_allowed_groups),
@@ -436,7 +583,7 @@ private fun QqPolicyFormContent(
             manualPlaceholder = R.string.elym_qq_dir_search_or_add_group,
             loadCandidates = loadGroups,
             onDismiss = { activePicker = null },
-            onConfirm = { draft = draft.copy(allowedGroupIds = it); activePicker = null },
+            onConfirm = { changeDraft(draft.copy(allowedGroupIds = it)); activePicker = null },
         )
         DirectoryTarget.AllowedGroupMembers -> QqDirectoryGroupMemberPickerSheet(
             title = stringResource(R.string.elym_qq_group_members),
@@ -444,7 +591,7 @@ private fun QqPolicyFormContent(
             loadGroups = loadGroups,
             loadGroupMembers = loadGroupMembers,
             onDismiss = { activePicker = null },
-            onConfirm = { draft = draft.copy(allowedGroupMembers = it); activePicker = null },
+            onConfirm = { changeDraft(draft.copy(allowedGroupMembers = it)); activePicker = null },
         )
         DirectoryTarget.Admins -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_admins),
@@ -452,7 +599,7 @@ private fun QqPolicyFormContent(
             manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
             loadCandidates = loadFriends,
             onDismiss = { activePicker = null },
-            onConfirm = { draft = draft.copy(adminUserIds = it); activePicker = null },
+            onConfirm = { changeDraft(draft.copy(adminUserIds = it)); activePicker = null },
         )
         DirectoryTarget.PublicHistoryGroups -> QqDirectoryIdPickerSheet(
             title = stringResource(R.string.elym_qq_public_history_groups),
@@ -460,7 +607,7 @@ private fun QqPolicyFormContent(
             manualPlaceholder = R.string.elym_qq_dir_search_or_add_group,
             loadCandidates = loadGroups,
             onDismiss = { activePicker = null },
-            onConfirm = { draft = draft.copy(publicGroupHistoryGroupIds = it); activePicker = null },
+            onConfirm = { changeDraft(draft.copy(publicGroupHistoryGroupIds = it)); activePicker = null },
         )
         null -> Unit
     }

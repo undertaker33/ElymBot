@@ -303,6 +303,7 @@ internal class AppHostManagementUiService(
                 minHostVersionCode = release.minHostVersionCode,
                 minHostVersionName = release.minHostVersionName,
                 requiresHostUpdate = release.requiresHostUpdate,
+                packageSizeBytes = release.packageSizeBytes,
             )
         }
         val installedWithUpdates = findAvailablePluginUpdates(

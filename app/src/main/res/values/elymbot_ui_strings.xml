@@ -210,6 +210,10 @@
     <string name="elym_faq_models_question">在哪里更换对话模型？</string>
     <string name="elym_faq_models_answer">从底栏进入「配置」，在「模型」中打开「文本对话」，选择服务中的模型并保存。</string>
     <string name="elym_faq_open_models">打开模型配置</string>
+    <string name="elym_faq_main_session_question">主会话、切换人格和 QQ 私聊如何衔接？</string>
+    <string name="elym_faq_main_session_answer">应用内只有一个全局主会话。切换主会话人格时只变更当前人格设定，原有聊天历史会完整保留。绑定本人 QQ 私聊后，App 主会话与该私聊共用同一对话上下文，可在两侧接续聊天。</string>
+    <string name="elym_faq_checkpoints_question">如何使用检查点和回退对话？</string>
+    <string name="elym_faq_checkpoints_answer">发送 /mark 可创建检查点，发送 /reset 可回到当前检查点，发送 /checkpoint 可列出检查点或按编号恢复（如 /checkpoint 1）。回退会删除当前会话中对应检查点之后的聊天记录和后续检查点。</string>
     <string name="elym_faq_plugins_question">安装后在哪里管理插件？</string>
     <string name="elym_faq_plugins_answer">在插件页切换到「已安装」，可查看版本与启用状态。打开插件详情可停用或启用插件，并查看版本与兼容状态。</string>
     <string name="elym_faq_qq_question">在哪里进行 QQ 首次配置？</string>

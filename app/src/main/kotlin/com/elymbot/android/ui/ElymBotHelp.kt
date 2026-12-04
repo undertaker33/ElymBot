@@ -53,6 +53,27 @@ internal enum class FaqAction(val category: Int, val title: Int, val answer: Int
     Tasks(R.string.elym_plugins, R.string.elym_faq_tasks_question, R.string.elym_faq_tasks_answer),
 }
 
+private data class FaqItem(
+    val category: Int,
+    val title: Int,
+    val answer: Int,
+    val action: FaqAction? = null,
+    val actionLabel: Int? = null,
+)
+
+private val StaticFaqItems = listOf(
+    FaqItem(
+        category = R.string.elym_faq_models,
+        title = R.string.elym_faq_main_session_question,
+        answer = R.string.elym_faq_main_session_answer,
+    ),
+    FaqItem(
+        category = R.string.elym_faq_models,
+        title = R.string.elym_faq_checkpoints_question,
+        answer = R.string.elym_faq_checkpoints_answer,
+    ),
+)
+
 @Composable
 internal fun FaqPage(
     back: () -> Unit,
@@ -61,14 +82,25 @@ internal fun FaqPage(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf(FaqCategory.All) }
-    var open by rememberSaveable { mutableStateOf<FaqAction?>(null) }
+    var open by rememberSaveable { mutableStateOf<Int?>(null) }
     val scroll = rememberScrollState()
     val search = stringResource(R.string.elym_faq_search)
+    val items = buildList {
+        var insertedChatFaq = false
+        actions.forEach { (action, label) ->
+            add(FaqItem(action.category, action.title, action.answer, action, label))
+            if (action == FaqAction.Models) {
+                addAll(StaticFaqItems)
+                insertedChatFaq = true
+            }
+        }
+        if (!insertedChatFaq) addAll(StaticFaqItems)
+    }
     val categories = FaqCategory.entries.filter { item ->
-        item == FaqCategory.All || actions.keys.any { it.category == item.title }
+        item == FaqCategory.All || items.any { it.category == item.title }
     }
     val category = selectedCategory.takeIf { it in categories } ?: FaqCategory.All
-    val visible = actions.keys.filter { item ->
+    val visible = items.filter { item ->
         (category == FaqCategory.All || category.title == item.category) &&
             query.matchesPageSearch(stringResource(item.title), stringResource(item.answer), stringResource(item.category))
     }
@@ -93,9 +125,12 @@ internal fun FaqPage(
                 } else Group {
                     for ((index, item) in visible.withIndex()) {
                         if (index > 0) HorizontalDivider(color = Line)
-                        FaqEntry(item, item == open, { open = if (item == open) null else item }, actions.getValue(item)) {
-                            onAction(item)
-                        }
+                        FaqEntry(
+                            item = item,
+                            open = item.title == open,
+                            toggle = { open = if (item.title == open) null else item.title },
+                            action = item.action?.let { faqAction -> { onAction(faqAction) } },
+                        )
                     }
                 }
             }
@@ -264,7 +299,7 @@ internal fun AppSetupPage(
 }
 
 @Composable
-private fun FaqEntry(item: FaqAction, open: Boolean, toggle: () -> Unit, label: Int, action: () -> Unit) {
+private fun FaqEntry(item: FaqItem, open: Boolean, toggle: () -> Unit, action: (() -> Unit)?) {
     val reduced = LocalReducedMotion.current
     val rotation by animateFloatAsState(
         if (open) 90f else 0f,
@@ -295,7 +330,9 @@ private fun FaqEntry(item: FaqAction, open: Boolean, toggle: () -> Unit, label: 
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(stringResource(item.answer), color = Muted, fontSize = 14.sp, lineHeight = 21.sp)
-            Action(stringResource(label), { if (open) action() }, enabled = open)
+            if (item.actionLabel != null && action != null) {
+                Action(stringResource(item.actionLabel), { if (open) action() }, enabled = open)
+            }
         }
     }
 }

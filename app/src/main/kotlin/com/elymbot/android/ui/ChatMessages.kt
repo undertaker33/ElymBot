@@ -13,6 +13,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +29,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -163,6 +165,12 @@ internal fun MessageBubble(
             else if (message.status == MessageStatus.Waiting) {
                 WaitingDots(Modifier.semanticsLabel(stringResource(R.string.elym_waiting)))
             }
+            MessageDeliveryStatusIndicator(
+                targets = message.deliveryTargets,
+                onLeft = onLeft,
+                onRetryDelivery = onRetryDelivery,
+                modifier = Modifier.align(Alignment.End).padding(top = 4.dp),
+            )
         }
         val status = when (message.status) {
             MessageStatus.Stopped -> R.string.elym_stopped
@@ -170,14 +178,140 @@ internal fun MessageBubble(
             else -> null
         }
         if (status != null) Text(stringResource(status), Modifier.padding(horizontal = 4.dp, vertical = 5.dp), color = Muted, fontSize = 11.sp)
-        message.deliveryTargets.forEach { target ->
-            if (target.channelId != null || target.status != ChatDeliveryStatus.Delivered) {
-                ReplyDeliveryStatusLine(
-                    target.channelId, target.conversationId, target.status,
-                    onRetry = if (target.status == ChatDeliveryStatus.Failed && onRetryDelivery != null) {
-                        { onRetryDelivery(target.id) }
-                    } else null,
-                )
+    }
+}
+
+private fun deliveryStatusLabelRes(status: ChatDeliveryStatus): Int? = when (status) {
+    ChatDeliveryStatus.Pending, ChatDeliveryStatus.Sending -> null
+    ChatDeliveryStatus.Delivered -> R.string.elym_reply_delivery_delivered
+    ChatDeliveryStatus.Failed -> R.string.elym_reply_delivery_failed
+    ChatDeliveryStatus.Unknown -> R.string.elym_reply_delivery_unknown
+    ChatDeliveryStatus.Cancelled -> R.string.elym_reply_delivery_cancelled
+    ChatDeliveryStatus.Stale -> R.string.elym_reply_delivery_stale
+}
+
+@Composable
+private fun deliveryTargetPlatformLabel(channelId: String?): String = when {
+    channelId == null -> stringResource(R.string.elym_reply_target_app)
+    channelId.equals("qq", ignoreCase = true) -> stringResource(R.string.elym_plugin_qq)
+    else -> stringResource(R.string.elym_platform)
+}
+
+private fun deliveryPrimaryStatus(targets: List<ChatDeliveryTarget>): ChatDeliveryStatus = when {
+    targets.any { it.status == ChatDeliveryStatus.Failed } -> ChatDeliveryStatus.Failed
+    targets.any { it.status == ChatDeliveryStatus.Unknown } -> ChatDeliveryStatus.Unknown
+    targets.any { it.status == ChatDeliveryStatus.Stale } -> ChatDeliveryStatus.Stale
+    targets.any { it.status == ChatDeliveryStatus.Cancelled } -> ChatDeliveryStatus.Cancelled
+    else -> ChatDeliveryStatus.Delivered
+}
+
+@Composable
+private fun DeliveryStatusGlyph(
+    status: ChatDeliveryStatus,
+    size: Dp = 14.dp,
+    modifier: Modifier = Modifier,
+) {
+    val color = if (status == ChatDeliveryStatus.Failed) Danger else Muted
+    when (status) {
+        ChatDeliveryStatus.Delivered -> {
+            val shift = size * 0.36f
+            Box(modifier.width(size + shift).height(size), contentAlignment = Alignment.CenterStart) {
+                Glyph(R.drawable.elym_check, Modifier.size(size), color = color)
+                Glyph(R.drawable.elym_check, Modifier.offset(x = shift).size(size), color = color)
+            }
+        }
+        ChatDeliveryStatus.Failed -> Glyph(R.drawable.elym_info, modifier.size(size), color = color)
+        ChatDeliveryStatus.Unknown -> Glyph(R.drawable.elym_help, modifier.size(size), color = color)
+        ChatDeliveryStatus.Cancelled -> Glyph(R.drawable.elym_close, modifier.size(size), color = color)
+        ChatDeliveryStatus.Stale -> Glyph(R.drawable.elym_clock, modifier.size(size), color = color)
+        ChatDeliveryStatus.Pending, ChatDeliveryStatus.Sending -> Unit
+    }
+}
+
+@Composable
+private fun MessageDeliveryStatusIndicator(
+    targets: List<ChatDeliveryTarget>,
+    onLeft: Boolean,
+    onRetryDelivery: ((String) -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val visibleTargets = targets.filter { target ->
+        deliveryStatusLabelRes(target.status) != null &&
+            (target.channelId != null || target.status != ChatDeliveryStatus.Delivered)
+    }
+    if (visibleTargets.isEmpty()) return
+
+    var expanded by remember { mutableStateOf(false) }
+    val primaryStatus = deliveryPrimaryStatus(visibleTargets)
+    val primaryStatusLabel = deliveryStatusLabelRes(primaryStatus)?.let { stringResource(it) }.orEmpty()
+    val primaryTarget = visibleTargets.firstOrNull { it.status == primaryStatus } ?: visibleTargets.first()
+    val summaryLabel = stringResource(
+        R.string.elym_reply_target_status,
+        deliveryTargetPlatformLabel(primaryTarget.channelId),
+        primaryStatusLabel,
+    )
+
+    Box(modifier) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { expanded = true }
+                .padding(horizontal = 3.dp, vertical = 2.dp)
+                .semanticsLabel(summaryLabel),
+            contentAlignment = Alignment.Center,
+        ) {
+            DeliveryStatusGlyph(status = primaryStatus, size = 13.dp)
+        }
+        FlClashAnchoredMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            alignment = if (onLeft) Alignment.BottomStart else Alignment.BottomEnd,
+            upward = true,
+            maxWidth = 220.dp,
+        ) {
+            visibleTargets.forEach { target ->
+                val platformLabel = deliveryTargetPlatformLabel(target.channelId)
+                val statusLabel = deliveryStatusLabelRes(target.status)?.let { stringResource(it) }.orEmpty()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        platformLabel,
+                        modifier = Modifier.weight(1f),
+                        color = if (target.status == ChatDeliveryStatus.Failed) Danger else Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (target.status == ChatDeliveryStatus.Failed && onRetryDelivery != null) {
+                        Text(
+                            stringResource(R.string.elym_retry),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    expanded = false
+                                    onRetryDelivery(target.id)
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .semanticsLabel(stringResource(R.string.elym_reply_retry_target, platformLabel)),
+                            color = Accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    DeliveryStatusGlyph(
+                        status = target.status,
+                        size = 14.dp,
+                        modifier = Modifier.semanticsLabel(
+                            stringResource(R.string.elym_reply_target_status, platformLabel, statusLabel),
+                        ),
+                    )
+                }
             }
         }
     }
@@ -186,24 +320,13 @@ internal fun MessageBubble(
 @Composable
 internal fun ReplyDeliveryStatusLine(
     channelId: String?,
-    conversationId: String?,
+    @Suppress("UNUSED_PARAMETER") conversationId: String?,
     status: ChatDeliveryStatus,
     modifier: Modifier = Modifier,
     onRetry: (() -> Unit)? = null,
 ) {
-    val statusLabel = when (status) {
-        ChatDeliveryStatus.Pending, ChatDeliveryStatus.Sending -> return
-        ChatDeliveryStatus.Delivered -> R.string.elym_reply_delivery_delivered
-        ChatDeliveryStatus.Failed -> R.string.elym_reply_delivery_failed
-        ChatDeliveryStatus.Unknown -> R.string.elym_reply_delivery_unknown
-        ChatDeliveryStatus.Cancelled -> R.string.elym_reply_delivery_cancelled
-        ChatDeliveryStatus.Stale -> R.string.elym_reply_delivery_stale
-    }
-    val target = when {
-        channelId == null -> stringResource(R.string.elym_reply_target_app)
-        conversationId == null -> channelId
-        else -> stringResource(R.string.elym_reply_target_conversation, channelId, conversationId)
-    }
+    val statusLabel = deliveryStatusLabelRes(status) ?: return
+    val target = deliveryTargetPlatformLabel(channelId)
     Row(modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             stringResource(R.string.elym_reply_target_status, target, stringResource(statusLabel)),

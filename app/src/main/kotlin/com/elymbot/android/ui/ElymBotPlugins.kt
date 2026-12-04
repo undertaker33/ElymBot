@@ -3,6 +3,7 @@ package com.elymbot.android.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -46,16 +47,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.elymbot.android.R
 import com.elymbot.android.runtime.pluginpackage.comparePluginVersionPrecedence
 import com.elymbot.android.runtime.pluginpackage.isPluginVersionNewer
@@ -94,7 +100,13 @@ internal data class PluginDetailVersionItem(
     val release: PluginReleaseOption?,
     val isInstalled: Boolean,
     val isCompatibleUpdate: Boolean,
+    val packageSizeBytes: Long? = null,
 )
+
+internal fun requiresQqInstallRiskPrompt(
+    pluginId: String,
+    primaryActionKind: PluginDetailPrimaryActionKind,
+): Boolean = pluginId == QqPluginId && primaryActionKind == PluginDetailPrimaryActionKind.Install
 
 internal enum class PluginDetailPrimaryActionKind {
     Install,
@@ -203,6 +215,7 @@ internal fun resolvePluginDetailVersions(
             release = release,
             isInstalled = isInstalled,
             isCompatibleUpdate = isCompatibleUpdate,
+            packageSizeBytes = release.packageSizeBytes,
         )
     }.toMutableList()
     if (installed != null && items.none { it.isInstalled }) {
@@ -578,6 +591,7 @@ internal fun PluginDetailPage(
     }
     var confirmUninstall by remember(detailKey) { mutableStateOf(false) }
     var deleteData by remember(detailKey) { mutableStateOf(false) }
+    var pendingQqRiskInstall by remember(detailKey) { mutableStateOf<PluginReleaseReference?>(null) }
     var userSelectedVersion by rememberSaveable(detailKey) { mutableStateOf<String?>(null) }
 
     val (versions, installed) = remember(pluginId, publisherId, state) {
@@ -630,7 +644,6 @@ internal fun PluginDetailPage(
     }
 
     val publisher = publisherId ?: installed?.publisherId ?: selectedRelease?.reference?.publisherId
-    val categoryLabel = stringResource(profile?.categoryRes ?: R.string.elym_plugin_cat_general)
     val requiredHostVersionText = presentation?.minHostVersionCode?.let { code ->
         formatRequiredHostVersion(code, presentation.minHostVersionName)
     }
@@ -690,6 +703,8 @@ internal fun PluginDetailPage(
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    val selectedPackageSizeBytes = selectedItem.packageSizeBytes?.takeIf { it > 0L }
+                        ?: presentation.transferProgress?.totalBytes?.takeIf { it > 0L }
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -700,78 +715,66 @@ internal fun PluginDetailPage(
                             Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text(
-                                text = name,
-                                color = Ink,
-                                fontSize = 21.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val meta = if (publisher != null) {
-                                stringResource(R.string.elym_plugin_meta_line, publisher, categoryLabel)
-                            } else {
-                                categoryLabel
-                            }
-                            Text(
-                                text = meta,
-                                color = Muted,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Badge(stringResource(R.string.elym_plugin_version, selectedItem.version))
-                                if (selectedItem.isInstalled && installed != null) {
-                                    Badge(
-                                        label = stringResource(installed.statusLabel),
-                                        success = installed.availability == PluginRuntimeAvailability.Active,
+                                Text(
+                                    text = name,
+                                    modifier = Modifier.weight(1f),
+                                    color = Ink,
+                                    fontSize = 21.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (versions.isNotEmpty()) {
+                                    PluginVersionDropdown(
+                                        versions = versions,
+                                        selected = selectedItem,
+                                        state = state,
+                                        current = current,
+                                        updateBadgeDesc = updateBadgeDesc,
+                                        onSelect = { userSelectedVersion = it.version },
                                     )
-                                } else if (selectedItem.isCompatibleUpdate) {
-                                    Badge(stringResource(R.string.elym_plugin_update_available))
                                 }
-                                presentation.compatible?.let { isCompatible ->
-                                    Badge(
-                                        label = stringResource(
-                                            if (isCompatible) R.string.elym_plugin_compatible else R.string.elym_plugin_incompatible,
-                                        ),
-                                        success = isCompatible,
-                                    )
-                                }
+                            }
+                            if (selectedPackageSizeBytes != null) {
+                                Text(
+                                    text = formatTransferBytes(selectedPackageSizeBytes),
+                                    color = Muted,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
 
-                    if (versions.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = stringResource(R.string.elym_plugin_version_selector),
-                                color = Muted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                versions.forEach { item ->
-                                    val chipLabel = if (item.isInstalled) {
-                                        stringResource(R.string.elym_plugin_version_chip_installed, item.version)
-                                    } else {
-                                        stringResource(R.string.elym_plugin_version_chip, item.version)
-                                    }
-                                    TagChip(
-                                        label = chipLabel,
-                                        selected = item.version == selectedItem.version,
-                                        badgeDot = item.isCompatibleUpdate,
-                                        badgeDotDescription = if (item.isCompatibleUpdate) updateBadgeDesc else null,
-                                        onClick = { userSelectedVersion = item.version },
-                                    )
-                                }
+                    val hasStatusBadges = (selectedItem.isInstalled && installed != null) ||
+                        selectedItem.isCompatibleUpdate ||
+                        presentation.compatible != null
+                    if (hasStatusBadges) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (selectedItem.isInstalled && installed != null) {
+                                Badge(
+                                    label = stringResource(installed.statusLabel),
+                                    success = installed.availability == PluginRuntimeAvailability.Active,
+                                )
+                            } else if (selectedItem.isCompatibleUpdate) {
+                                Badge(stringResource(R.string.elym_plugin_update_available))
+                            }
+                            presentation.compatible?.let { isCompatible ->
+                                Badge(
+                                    label = stringResource(
+                                        if (isCompatible) R.string.elym_plugin_compatible else R.string.elym_plugin_incompatible,
+                                    ),
+                                    success = isCompatible,
+                                )
                             }
                         }
                     }
@@ -828,8 +831,12 @@ internal fun PluginDetailPage(
                                 primary = true,
                                 enabled = presentation.primaryActionEnabled,
                                 onClick = {
-                                    runAction(PluginDetailActionKind.Installing, selectedRelease.reference) {
-                                        installPlugin(selectedRelease.reference)
+                                    if (requiresQqInstallRiskPrompt(pluginId, presentation.primaryActionKind)) {
+                                        pendingQqRiskInstall = selectedRelease.reference
+                                    } else {
+                                        runAction(PluginDetailActionKind.Installing, selectedRelease.reference) {
+                                            installPlugin(selectedRelease.reference)
+                                        }
                                     }
                                 },
                             )
@@ -1018,6 +1025,19 @@ internal fun PluginDetailPage(
         }
     }
 
+    val qqRiskTarget = pendingQqRiskInstall
+    if (qqRiskTarget != null && installed == null && current) {
+        QqInstallRiskDialog(
+            onDismiss = { pendingQqRiskInstall = null },
+            onAcknowledge = {
+                pendingQqRiskInstall = null
+                runAction(PluginDetailActionKind.Installing, qqRiskTarget) {
+                    installPlugin(qqRiskTarget)
+                }
+            },
+        )
+    }
+
     if (confirmUninstall && installed != null && current) {
         val dismiss = { confirmUninstall = false }
         Sheet(stringResource(R.string.elym_plugin_uninstall), dismiss) {
@@ -1085,6 +1105,245 @@ internal fun PluginDetailPage(
                     enabled = !busy,
                 )
                 Action(stringResource(R.string.elym_cancel), dismiss)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PluginVersionDropdown(
+    versions: List<PluginDetailVersionItem>,
+    selected: PluginDetailVersionItem,
+    state: PluginManagementState?,
+    current: Boolean,
+    updateBadgeDesc: String,
+    onSelect: (PluginDetailVersionItem) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    var triggerHeightPx by remember { mutableIntStateOf(0) }
+    val reduced = LocalReducedMotion.current
+    val density = LocalDensity.current
+    val selectorLabel = stringResource(R.string.elym_plugin_version_selector)
+    val hasOtherUpdate = versions.any { it.isCompatibleUpdate && it.version != selected.version }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = if (reduced) snap() else tween(200, easing = ElymBotMotion.SpringSnappyEasing),
+        label = "Plugin version dropdown chevron",
+    )
+
+    LaunchedEffect(current) {
+        if (!current) expanded = false
+    }
+
+    Box {
+        val interaction = remember { MutableInteractionSource() }
+        val pressed by interaction.collectIsPressedAsState()
+        val scale by animateFloatAsState(
+            targetValue = if (pressed && !reduced) 0.96f else 1f,
+            animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
+            label = "Plugin version dropdown press",
+        )
+        Row(
+            modifier = Modifier
+                .onSizeChanged { triggerHeightPx = it.height }
+                .widthIn(max = 156.dp)
+                .heightIn(min = 32.dp)
+                .graphicsLayer { scaleX = scale; scaleY = scale }
+                .clip(CircleShape)
+                .background(Soft)
+                .border(1.dp, if (expanded) Accent.copy(alpha = 0.45f) else Line, CircleShape)
+                .clickable(
+                    interactionSource = interaction,
+                    indication = ripple(bounded = true),
+                    role = Role.DropdownList,
+                    onClickLabel = selectorLabel,
+                    onClick = { expanded = !expanded },
+                )
+                .padding(start = 10.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (hasOtherUpdate || selected.isCompatibleUpdate) {
+                UpdateDot(contentDescription = updateBadgeDesc, pulse = false)
+            }
+            Text(
+                text = stringResource(R.string.elym_plugin_version_chip, selected.version),
+                color = Accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Icon(
+                painter = painterResource(R.drawable.elym_chevron_down),
+                contentDescription = null,
+                modifier = Modifier
+                    .size(14.dp)
+                    .graphicsLayer { rotationZ = chevronRotation },
+                tint = Accent,
+            )
+        }
+
+        val menuGapPx = remember(density) { with(density) { 6.dp.roundToPx() } }
+        FlClashAnchoredMenu(
+            expanded = expanded && current,
+            onDismissRequest = { expanded = false },
+            alignment = Alignment.TopEnd,
+            offset = IntOffset(0, triggerHeightPx + menuGapPx),
+            minWidth = 144.dp,
+            maxWidth = 260.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 260.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                versions.forEach { item ->
+                    val isSelected = item.version == selected.version
+                    val itemSizeBytes = item.packageSizeBytes?.takeIf { it > 0L }
+                        ?: item.release?.reference?.let { ref ->
+                            state?.transferProgress?.get(ref)?.totalBytes?.takeIf { it > 0L }
+                        }
+                    val itemLabel = if (itemSizeBytes != null) {
+                        stringResource(
+                            R.string.elym_plugin_version_option_with_size,
+                            item.version,
+                            formatTransferBytes(itemSizeBytes),
+                        )
+                    } else {
+                        stringResource(R.string.elym_plugin_version_chip, item.version)
+                    }
+                    val itemShape = RoundedCornerShape(14.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 42.dp)
+                            .clip(itemShape)
+                            .then(if (isSelected) Modifier.background(Soft) else Modifier)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = ripple(bounded = true),
+                                onClick = {
+                                    expanded = false
+                                    onSelect(item)
+                                },
+                            )
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = itemLabel,
+                            color = if (isSelected) Accent else Ink,
+                            fontSize = 13.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (item.isCompatibleUpdate && !isSelected) {
+                            UpdateDot(contentDescription = updateBadgeDesc, pulse = false)
+                        }
+                        if (isSelected) {
+                            Icon(
+                                painter = painterResource(R.drawable.elym_check),
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                                tint = Accent,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QqInstallRiskDialog(
+    onDismiss: () -> Unit,
+    onAcknowledge: () -> Unit,
+) {
+    val reduced = LocalReducedMotion.current
+    val progress = remember { Animatable(if (reduced) 1f else 0f) }
+    val title = stringResource(R.string.elym_plugin_qq_risk_title)
+    LaunchedEffect(reduced) {
+        if (!reduced) {
+            progress.animateTo(1f, tween(ElymBotMotion.DialogOpenMillis, easing = ElymBotMotion.SpringForwardEasing))
+        }
+    }
+    Dialog(onDismissRequest = onDismiss) {
+        val shape = RoundedCornerShape(26.dp)
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 364.dp)
+                .semantics { paneTitle = title }
+                .graphicsLayer {
+                    val p = progress.value
+                    alpha = p.coerceIn(0f, 1f)
+                    val s = 0.90f + 0.10f * p
+                    scaleX = s
+                    scaleY = s
+                    translationY = (1f - p) * 18f
+                },
+            shape = shape,
+            color = SurfaceColor,
+            border = BorderStroke(1.dp, Line),
+            shadowElevation = 8.dp,
+        ) {
+            Column(
+                Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ElymColors.warningBackground),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Glyph(R.drawable.elym_info, Modifier.size(18.dp), ElymColors.warning)
+                    }
+                    Text(
+                        text = title,
+                        color = Ink,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    RoundAction(
+                        icon = R.drawable.elym_close,
+                        label = stringResource(R.string.elym_close),
+                        onClick = onDismiss,
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.elym_plugin_qq_risk_message),
+                    color = Muted,
+                    fontSize = 14.sp,
+                    lineHeight = 22.sp,
+                )
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    Action(
+                        label = stringResource(R.string.elym_plugin_qq_risk_acknowledge),
+                        onClick = onAcknowledge,
+                        primary = true,
+                    )
+                }
             }
         }
     }

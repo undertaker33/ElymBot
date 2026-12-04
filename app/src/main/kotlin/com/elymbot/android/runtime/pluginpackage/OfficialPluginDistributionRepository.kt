@@ -82,6 +82,7 @@ internal data class PluginReleaseSummary(
     val minHostVersionCode: Long? = null,
     val minHostVersionName: String? = null,
     val requiresHostUpdate: Boolean = false,
+    val packageSizeBytes: Long? = null,
 )
 
 internal sealed interface PluginInstallExpectationResolution {
@@ -469,6 +470,7 @@ internal class OfficialPluginDistributionRepository(
                     requiresHostUpdate = config != null &&
                         release.minHostVersionCode != null &&
                         config.hostVersionCode < release.minHostVersionCode,
+                    packageSizeBytes = release.packageSize,
                 )
             }.orEmpty(),
             usingLastGoodDirectory = usingCache,

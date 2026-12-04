@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package com.elymbot.android.ui
 
 import androidx.compose.animation.animateColorAsState
@@ -669,10 +671,21 @@ internal fun QqPlatformPage(
                         if (binding != null) {
                             Text(stringResource(R.string.elym_qq_binding_values, binding.accountId, binding.userId), color = Ink)
                             if (!binding.activeInstallation) Text(stringResource(R.string.elym_qq_binding_inactive), color = Muted)
-                            if (active) Action(stringResource(R.string.elym_qq_unbind), { confirmation = QqConfirmation.Unbind }, enabled = !working)
                         }
-                        if (active && account != null && phase == PlatformRuntimePhase.CONNECTED) {
-                            Action(stringResource(R.string.elym_qq_bind), { chooseBinding = true }, enabled = !working)
+                        val canBind = active && account != null && phase == PlatformRuntimePhase.CONNECTED
+                        val canUnbind = binding != null && active
+                        if (canBind || canUnbind) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (canBind) {
+                                    Action(stringResource(R.string.elym_qq_bind), { chooseBinding = true }, primary = true, enabled = !working)
+                                }
+                                if (canUnbind) {
+                                    Action(stringResource(R.string.elym_qq_unbind), { confirmation = QqConfirmation.Unbind }, enabled = !working)
+                                }
+                            }
                         }
                     }
                 }
@@ -717,36 +730,42 @@ internal fun QqPlatformPage(
     }
     editingSettings?.takeIf { current && policy != null && sessionId != null }?.let { original ->
         val id = checkNotNull(sessionId)
-        key(original.revision) {
-            QqPolicyEditor(
-                original = original,
-                busy = working,
-                failure = settingsFailure,
-                dismiss = { editingSettings = null },
-                rejection = settingsRejection,
-                loadFriends = { model.service.listQqFriends(id) },
-                loadGroups = { model.service.listQqGroups(id) },
-                loadGroupMembers = { groupId -> model.service.listQqGroupMembers(id, groupId) },
-            ) { revision, draft ->
-                if (!working) {
-                    settingsFailure = null
-                    settingsRejection = null
-                    working = true
-                    model.perform {
-                        try {
-                            when (val result = model.service.updateQqPlatformSettings(id, revision, draft)) {
-                                is QqPlatformSettingsUiResult.Saved -> editingSettings = null
-                                is QqPlatformSettingsUiResult.Conflict -> settingsFailure = PlatformUiFailure.SettingsConflict
-                                is QqPlatformSettingsUiResult.Rejected -> {
-                                    settingsFailure = result.reason
-                                    settingsRejection = result.rejection
-                                }
-                            }
-                        } finally {
-                            working = false
-                        }
+        QqPolicyEditor(
+            original = original,
+            busy = working,
+            failure = settingsFailure,
+            dismiss = { editingSettings = null },
+            rejection = settingsRejection,
+            loadFriends = { model.service.listQqFriends(id) },
+            loadGroups = { model.service.listQqGroups(id) },
+            loadGroupMembers = { groupId -> model.service.listQqGroupMembers(id, groupId) },
+        ) { revision, draft ->
+            settingsFailure = null
+            settingsRejection = null
+            working = true
+            try {
+                val result = model.service.updateQqPlatformSettings(id, revision, draft)
+                when (result) {
+                    is QqPlatformSettingsUiResult.Saved -> {
+                        if (editingSettings != null) editingSettings = result.snapshot
+                    }
+                    is QqPlatformSettingsUiResult.Conflict -> {
+                        editingSettings = result.current
+                        settingsFailure = PlatformUiFailure.SettingsConflict
+                    }
+                    is QqPlatformSettingsUiResult.Rejected -> {
+                        settingsFailure = result.reason
+                        settingsRejection = result.rejection
                     }
                 }
+                result
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                settingsFailure = PlatformUiFailure.RuntimeFailure
+                QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.RuntimeFailure)
+            } finally {
+                working = false
             }
         }
     }
@@ -849,7 +868,7 @@ internal fun QqRulesScreen(
     }
 
     key(sessionId, availablePolicy.commandSettings?.installationIdentity) {
-        val original = remember { snapshot }
+        var original by remember { mutableStateOf(snapshot) }
         var working by remember { mutableStateOf(false) }
         var failure by remember { mutableStateOf<PlatformUiFailure?>(null) }
         var rejection by remember { mutableStateOf<QqPlatformSettingsRejection?>(null) }
@@ -863,24 +882,34 @@ internal fun QqRulesScreen(
             loadGroups = { model.service.listQqGroups(sessionId) },
             loadGroupMembers = { groupId -> model.service.listQqGroupMembers(sessionId, groupId) },
         ) { revision, draft ->
-            if (current && !working) {
+            if (current) {
                 failure = null
                 rejection = null
                 working = true
-                model.perform {
-                    try {
-                        when (val result = model.service.updateQqPlatformSettings(sessionId, revision, draft)) {
-                            is QqPlatformSettingsUiResult.Saved -> back()
-                            is QqPlatformSettingsUiResult.Conflict -> failure = PlatformUiFailure.SettingsConflict
-                            is QqPlatformSettingsUiResult.Rejected -> {
-                                failure = result.reason
-                                rejection = result.rejection
-                            }
+                try {
+                    val result = model.service.updateQqPlatformSettings(sessionId, revision, draft)
+                    when (result) {
+                        is QqPlatformSettingsUiResult.Saved -> original = result.snapshot
+                        is QqPlatformSettingsUiResult.Conflict -> {
+                            original = result.current
+                            failure = PlatformUiFailure.SettingsConflict
                         }
-                    } finally {
-                        working = false
+                        is QqPlatformSettingsUiResult.Rejected -> {
+                            failure = result.reason
+                            rejection = result.rejection
+                        }
                     }
+                    result
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failure = PlatformUiFailure.RuntimeFailure
+                    QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.RuntimeFailure)
+                } finally {
+                    working = false
                 }
+            } else {
+                QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.UnauthorizedSession)
             }
         }
     }
