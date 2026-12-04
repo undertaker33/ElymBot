@@ -144,3 +144,14 @@
 - 复核修复历史版本及不同发布者可覆盖安装、错误及重试串到其他版本、切换后短暂残留其他版本进度，以及数字与旧式版本标签混排时选错默认版本。历史版本可查看，已有安装时只提供同一发布者的严格更新。
 - 本地联编执行 `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain`，成功，JVM 40/40 通过。PowerShell 7 两份脚本语法通过，目录生成器正反例验证了整数输入及 JSON 数字输出。交接记录的签名目录与索引实测、真机定向 3/3 为返工前证据。
 - 魅族安装最终 Debug App 成功。AndroidTest APK 安装在流式和推送入口均遇到 `INSTALL_FAILED_USER_RESTRICTED`，本次返工后的定向仪器测试未执行。线上 GitHub 和 Gitee 的索引仍为 Alpha.2 同一份字节，未写入门槛。下次 Alpha 直接切换，并在该次更新日志提示旧 Alpha.2 手动安装。见 [T02 发布切换说明](W07-集成与验收-feedback.md#t02-alpha-host-version-cutover)。
+
+<a id="t02-package-review-2026-12-04"></a>
+
+## 2026-12-04 · T02 包级证据复核
+
+GPT-6.2 Sol Medium 复核 T02 任务书、Checklist 和最新账本。验收结果分别按真实设备、合成测试和公开制品记录。
+
+- **QQ 收发返工。** ARM64 真机绑私聊、群聊 @、管理员帮助、原多字图片纯图和图文、回退及长回复已有真实证据。用户确认读图和 QQ 客户端分段。分片边界修复补齐 QQ JVM 98/98 与 Release AAR 构建。首条群聊约 115 秒，其中约 113 秒发生在 Reply 接受以前。[W07 真机验证](W07-集成与验收-feedback.md#t02-live-acceptance-2026-12-04) · [W04 边界回归](W04-QQ平台接入-feedback.md#t02-qq-chunk-boundary-2026-12-04)
+- **公开分发。** A12 实时目录与 A14 正式 OTA、异签覆盖拒绝可复用。A13 的双源制品同字节、合成下载故障回退和公开索引备源已有独立证据，App 公开附件最终下载源仍待无旁路复验。[W07 公开制品](W07-集成与验收-feedback.md#t02-live-acceptance-2026-12-04)
+- **任务和引导。** 真实立即运行覆盖绑定 QQ 与零外部目标，另有两个合成外部目标。真实 QQ 加合成第二目标同轮仍待补。系统后台自然唤醒归 T03。FAQ、首装、跳过、重装、标准与减少动效、真实模型的首次验证以及有配置同包升级已有独立证据。两类插件的主动清理后引导重置仍按 A17 验收。[W06 引导与动效](W06-Android页面与引导-feedback.md#t02-guide-motion-2026-12-04)
+- **其余包级条件。** 复用 A06–A10 的签名加载、原生隔离、市场生命周期与任务门禁证据。QQ 熄屏期间实际收发、限频和候选等真实权限边界，以及 T01 Stable 数据的同包迁移补证保留。整包用户验收仍待确认。

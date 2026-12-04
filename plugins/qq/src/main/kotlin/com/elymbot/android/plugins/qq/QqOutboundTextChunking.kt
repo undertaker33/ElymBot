@@ -28,7 +28,7 @@ internal fun splitQqOutboundText(
             } catch (_: IndexOutOfBoundsException) {
                 text.length
             }
-            val paragraphBreak = text.lastIndexOf("\n\n", hardEnd - 1)
+            val paragraphBreak = text.lastIndexOf("\n\n", hardEnd - 2)
                 .takeIf { it >= minimumPreferredBreak }
                 ?.plus(2)
             val lineBreak = text.lastIndexOf('\n', hardEnd - 1)

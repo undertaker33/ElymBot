@@ -33,6 +33,17 @@ class QqOutboundTextChunkingTest {
     }
 
     @Test
+    fun paragraphBoundaryAtHardLimitDoesNotOverflowChunk() {
+        val text = "a".repeat(QQ_OUTBOUND_TEXT_CHUNK_CODE_POINTS - 1) + "\n\n" + "b".repeat(2)
+
+        val chunks = splitQqOutboundText(text)
+
+        assertEquals(2, chunks.size)
+        assertEquals(text, chunks.joinToString(""))
+        assertTrue(chunks.all { chunk -> chunk.codePointCount(0, chunk.length) <= QQ_OUTBOUND_TEXT_CHUNK_CODE_POINTS })
+    }
+
+    @Test
     fun laterFailureAfterDeliveredPrefixBecomesUnknownAndReferenceIsSentOnce() = runBlocking {
         val text = "x".repeat(QQ_OUTBOUND_TEXT_CHUNK_CODE_POINTS + 1)
         val sent = mutableListOf<Pair<String, Boolean>>()

@@ -226,3 +226,10 @@ GitHub 和 Gitee 的既有 `v0.2.0-alpha.1` 发行版分别为 Release ID `46474
 - 总控运行 `gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain`：通过，97/97。
 - `git diff --check`：无空白错误；输出只有现有工作文件的行尾规范化提示。
 - 未运行设备测试。真机路径和整包 Checklist 由总控继续验收。
+
+<a id="t02-qq-chunk-boundary-2026-12-04"></a>
+
+## 2026-12-04 · 长文本分片边界复验
+
+- 双换行跨过 3,500 码点硬边界时，候选段落分隔符必须完整位于当前片内。修复后每片不超过 3,500 码点，保留原文拼接和发送顺序。新增跨界回归，`./gradlew :plugins:qq:testDebugUnitTest --tests com.elymbot.android.plugins.qq.QqOutboundTextChunkingTest` 通过。随后 `:plugins:qq:testDebugUnitTest :plugins:qq:assembleRelease --offline --console=plain` 成功，QQ JVM 98/98。Gemini 4 Neon Medium 独立审查无阻塞。
+- 魅族上的 8,481 字符真实回复验证使用边界修复前的测试制品。用户确认 QQ 客户端分段，边界修复使用上述定向 JVM 证据。[真实模型与 QQ](W07-集成与验收-feedback.md#t02-live-acceptance-2026-12-04)
