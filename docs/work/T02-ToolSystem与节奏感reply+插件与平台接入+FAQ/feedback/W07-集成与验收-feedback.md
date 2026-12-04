@@ -296,3 +296,15 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - **公开插件附件故障注入。** MuMu Android 15 使用公开 Alpha.3 与真实签名索引，应用安装并启用 `scheduled-tasks@0.1.0-alpha.2`。测试代理拒绝 GitHub 附件连接。在拒绝两个域的对照中仍可观察安装成功，并看到了 Gitee 的尝试。该注入无法排除代理外连接，最终下载源未确认，A13 的公开附件故障回退保持待验。测试结束已恢复 MuMu 网络配置并清理隔离用户。
 - **清理。** 魅族测试结束后切回原用户，确认测试用户和回环转发均已删除。原用户的正式 Alpha.2 保留。
 - **待验条件。** 准入边界、限频、已发消息候选和熄屏期间的实际收发仍待对应账号与消息。首次群聊长延时已定位到 Reply 入队前，模型请求级原因尚无证据。首次配置探针与已配置升级见 [W06 引导与动效](W06-Android页面与引导-feedback.md#t02-guide-motion-2026-12-04)。系统后台自然唤醒归 T03。
+
+<a id="t02-closeout-2026-12-04"></a>
+
+## 2026-12-04 · 余项补验与 Core 隔离
+
+- **用户验收与范围。** 用户确认 GitHub 主源受阻后的公开 Gitee 插件附件路径可用，关闭 A13。上一轮 MuMu 代理实验仍只计原有证据等级。QQ 准入边界、限频、已发消息候选与熄屏期间实际收发转 T03。既有 T02 QQ 功能验收和合成策略证据保留。
+- **Stable 同包迁移。** MuMu Android 15 隔离用户安装 T01 正式 `0.1.0 (1)`，通过原界面创建人格、选择测试模型并发出一条会话消息。用相同应用 ID 和相同签名证书覆盖到 T02 本地 Stable Release `0.2.0 (2)`，全程保留应用数据。旧人格、主会话、用户消息和模型服务分配可用，并通过原配置连接本地合成 HTTP 模型完成新一轮 Reply。保留前序 `Room9To10MigrationTest` 对迁移字段与既有消息的定向证据。MuMu 已清理该隔离用户。
+- **定时任务引导重置。** MuMu 用公开 Alpha.3 从市场安装签名 `scheduled-tasks@0.1.0-alpha.2`，先创建并暂停一个任务，确认引导消失和旧任务存在。勾选「清除插件数据」卸载并从市场重装，任务列表为空，「创建第一个定时任务」重新出现。
+- **QQ 清除数据后重装。** 魅族 20 Pro、Android 16、ARM64 隔离用户，Alpha Debug 5 从公开签名目录安装 `qq@0.1.0-alpha.3`。先保存非默认的「忽略自身消息」并核对私有设置，选择清除插件数据后卸载，原设置文件消失。重装后此项恢复默认关闭，无系统 HTTP 代理冷启动进入「等待扫码登录」。本轮验证设置清除与登录引导，未使用 QQ 账号。测试结束后移除隔离用户并切回原用户。
+- **Core 与插件的编译和制品隔离。** `:core:dependencies --configuration runtimeClasspath` 为 JVM 依赖，App 的 `releaseRuntimeClasspath` 只有 `:core` 工程依赖。两插件用 `compileOnly(project(":core"))`，其发行运行时依赖不带 Core，生产源码取用 `com.elymbot.core.contract`。Core JVM 109/109 通过。当前 Stable Release 的 3 个 DEX 有 333 个 Core 类定义和 0 个插件类定义，APK 未含 QQ 运行资产。公开 QQ Alpha.3 与定时任务 Alpha.2 各含独立 DEX 和各自清单入口，双方制品均有 0 个 Core 类定义。Stable 候选在无已安装插件的同包升级环境完成上述 Reply。
+- **契约与运行时耦合。** Core 的公开契约中保留 QQ 专属规则和定时任务能力接口。插件编译能看到整个 `:core`，当前的契约边界通过源码约束维持。App 以宿主契约类加载器作为 `DexClassLoader` 的父加载器，在同一进程按安装身份装配可选实现。结论为实现、构建、交付层隔离，接口与宿主运行时仍共享。[QQ 契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/QqPlatformSettingsContracts.kt) · [定时任务契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/ScheduledTaskContracts.kt) · [插件加载器](../../../../app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginRuntimeLoader.kt)
+- **混合目标。** 已有账号的真实 QQ 单目标、零外部目标及双合成目标仪器测试均保留。生产目标快照当前只向活动已绑定 QQ 添加外部目标，混合用例需要可登录的测试 QQ 和定向测试中的第二目标接线。实测同轮混合投递仍待补。[目标快照](../../../../app/src/main/kotlin/com/elymbot/android/session/AppReplyTargetSnapshotProvider.kt)
