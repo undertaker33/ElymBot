@@ -255,11 +255,10 @@ class ReActAgentRuntime(
                 modelCalls += 1
                 emitSnapshot(modelCalls, toolCalls, false)
                 compiled = try {
-                    contextCompiler.compile(
+                    contextCompiler.recoverAfterContextLimit(
                         request,
                         tools,
-                        batches,
-                        forceCompaction = true,
+                        activeToolBatches = batches,
                         toolBatchSummary = toolBatchSummary,
                         hostInstruction = listOfNotNull(localTimeInstruction, replyCorrectionInstruction).joinToString("\n"),
                     )

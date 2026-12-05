@@ -46,6 +46,17 @@
 | T03.02 ReAct ToolQuery 接线与 Reply 回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；Core JVM | 通过，33 tests、0 skipped、0 failures、0 errors。首次编译新增用例时有两处 Kotlin 测试夹具语法错误，修正后同命令通过。测试覆盖未查调用拒绝、成功查询后下一模型步只显示对应安装并执行、receipt 不跨安装/执行轮、查询后权限撤销拒绝、host initiator 传递；同类现有 Reply 参数纠偏及成功投递语义通过。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
 | 本批差异检查 | `git diff --check` | Git 工作树；Windows | 通过，无空白错误。 | `core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
 
+### 2026-12-05 · T03.03 上下文预算与压缩复审返工
+
+- 默认 ContextBudget 为 256,000 窗口、48,000 输出预留、208,000 有效输入与压缩触发线、96,000 压缩目标、4,096 摘要输出上限；小窗口按有效输入比例缩放目标。96,000 不再作为常规裁剪线：低于 208,000 且未被模型拒绝的上下文保持原历史。超有效输入上限才回退移除可选信息；实际收到模型 ContextLimit 时调用独立的一次强制恢复入口。
+- 历史投影保留未答用户事实，旧摘要不能覆盖未答、截断或近期轮次。新候选摘要只选择首个受保护实际轮次之前的完整前缀；实际序号有缺口时仍可连续投影。中断助手草稿不进入模型上下文。小窗口摘要按当前 `inputLimitTokens` 和输出预留限制输入/输出，候选占用严格下降才提交。
+- 完整文件清单：`core/src/main/kotlin/com/elymbot/core/context/ContextBudget.kt`、`core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt`、`core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt`、`docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md`。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| T03.03 ContextBudget、投影与超限恢复 | 首轮 `gradlew.bat :core:test --tests com.elymbot.core.context.ContextCompilerTest --offline --no-daemon --console=plain`；最终 `gradlew.bat :core:test --tests com.elymbot.core.context.ContextCompilerTest --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；Core JVM | 首轮夹具出现 2 个失败；复审后首次合并回归 57 项中 1 项失败，因服务端报 ContextLimit 时本地估算低于 96,000，未尝试工具批次摘要。改为实际拒绝路径也尝试一次压缩后，最终 57/57 通过：ContextCompilerTest 24/24、ReActAgentRuntimeTest 33/33，失败 0、错误 0、跳过 0。用例覆盖 96,000–208,000 保留、稀疏 answered–unanswered–answered 边界、小窗摘要输入输出预算、超限一次恢复、工具批次闭合及终态行为。 | `core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
+| 本阶段差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/context/ContextBudget.kt core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 当前 Windows 工作树 | 通过；检查范围仅为本阶段文件。 | 上述 5 个文件 |
+
 ## 限制与待验
 
 - Checklist 的 A03/A04/A05、A07/A08/A10 尚未完成；控制 DTO 尚未接入同轮运行状态机或宿主持久化。不能据此宣称 AskUser、暂停恢复、Stop 优先或跨进程续跑已可用。

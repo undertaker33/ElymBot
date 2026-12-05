@@ -37,6 +37,27 @@ import org.junit.Test
 
 class ContextCompilerTest {
     @Test
+    fun defaultAndSmallerBudgetsUseExpectedContextTargets() {
+        val defaults = ContextBudget()
+        assertEquals(256_000, defaults.contextWindowTokens)
+        assertEquals(48_000, defaults.outputReserveTokens)
+        assertEquals(208_000, defaults.inputLimitTokens)
+        assertEquals(208_000, defaults.compressionTriggerTokens)
+        assertEquals(96_000, defaults.effectiveCompactionTargetTokens)
+        assertEquals(4_096, defaults.maxSummaryOutputTokens)
+
+        val smaller = ContextBudget(
+            contextWindowTokens = 64_000,
+            outputReserveTokens = 12_000,
+            safetyMarginTokens = 2_000,
+        )
+        assertEquals(50_000, smaller.inputLimitTokens)
+        assertEquals(50_000, smaller.compressionTriggerTokens)
+        assertEquals(23_076, smaller.effectiveCompactionTargetTokens)
+        assertTrue(smaller.effectiveCompactionTargetTokens < smaller.inputLimitTokens)
+    }
+
+    @Test
     fun coalescesOnlyAdjacentAssistantChunksWithinHistoricalTurn() = kotlinx.coroutines.runBlocking {
         val records = listOf(
             HistoryRecord("u-1", 1, 0, HistoryRole.USER, "first question", HistoryMessageStatus.COMPLETE),
@@ -202,6 +223,76 @@ class ContextCompilerTest {
     }
 
     @Test
+    fun preservesHistoryBetweenCompactionTargetAndTrigger() = kotlinx.coroutines.runBlocking {
+        val store = FakeSummaryStore()
+        val gateway = FakeGateway { ModelResponse("", ModelFinishReason.STOP) }
+        val marker = "below-trigger-preserved"
+        val records = listOf(
+            HistoryRecord("u-large", 1, 0, HistoryRole.USER, "$marker-user " + "u".repeat(180_000), HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-large", 1, 1, HistoryRole.ASSISTANT, "$marker-assistant " + "a".repeat(180_000), HistoryMessageStatus.COMPLETE),
+        )
+
+        val compiled = ContextCompiler(
+            FakeHistoryReader(records),
+            store,
+            gateway,
+        ).compile(request(), emptyList())
+        val text = compiled.messages.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>()
+            .joinToString("\n") { it.value }
+        val budget = ContextBudget()
+
+        assertTrue(compiled.estimatedInputTokens > budget.effectiveCompactionTargetTokens)
+        assertTrue(compiled.estimatedInputTokens < budget.compressionTriggerTokens)
+        assertTrue(compiled.estimatedInputTokens <= budget.inputLimitTokens)
+        assertTrue(text.contains("$marker-user"))
+        assertTrue(text.contains("$marker-assistant"))
+        assertTrue(store.candidates.isEmpty())
+        assertEquals(0, gateway.calls)
+    }
+
+    @Test
+    fun actualContextLimitRecoveryCanPruneBelowTarget() = kotlinx.coroutines.runBlocking {
+        val budget = ContextBudget(
+            contextWindowTokens = 20_000,
+            outputReserveTokens = 2_000,
+            safetyMarginTokens = 0,
+            compressionTriggerRatio = 1.0,
+            recentCompleteTurnsToKeep = 0,
+        )
+        val marker = "server-rejected-context"
+        val summaryStore = FakeSummaryStore()
+        val gateway = FakeGateway { modelRequest ->
+            if (modelRequest.maxOutputTokens != null) {
+                ModelResponse("oversized " + "s".repeat(20_000), ModelFinishReason.STOP)
+            } else {
+                ModelResponse("", ModelFinishReason.STOP)
+            }
+        }
+        val compiler = ContextCompiler(
+            FakeHistoryReader(
+                listOf(
+                    HistoryRecord("u-large", 1, 0, HistoryRole.USER, "$marker-user " + "u".repeat(20_000), HistoryMessageStatus.COMPLETE),
+                    HistoryRecord("a-large", 1, 1, HistoryRole.ASSISTANT, "$marker-assistant " + "a".repeat(20_000), HistoryMessageStatus.COMPLETE),
+                ),
+            ),
+            summaryStore,
+            gateway,
+            DefaultModelContextBudgetProvider(budget),
+        )
+
+        val compiled = compiler.recoverAfterContextLimit(request(), emptyList())
+        val text = compiled.messages.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>()
+            .joinToString("\n") { it.value }
+
+        assertTrue(compiled.estimatedInputTokens <= budget.effectiveCompactionTargetTokens)
+        assertFalse(text.contains(marker))
+        assertTrue(summaryStore.candidates.isEmpty())
+        assertTrue(gateway.calls > 0)
+    }
+
+    @Test
     fun excludesInterruptedAndOutOfBoundTurnsFromModelContext() = kotlinx.coroutines.runBlocking {
         val records = completeTurns(2).filterNot { it.turnSequence == 2L && it.role == HistoryRole.ASSISTANT } +
             HistoryRecord("interrupted", 2, 1, HistoryRole.ASSISTANT, "unfinished-secret", HistoryMessageStatus.INTERRUPTED)
@@ -218,7 +309,7 @@ class ContextCompilerTest {
     }
 
     @Test
-    fun includesOnlyExplicitSilentInputsAndCompleteRepliesFromPartiallyFailedTurns() = kotlinx.coroutines.runBlocking {
+    fun retainsUnansweredInputsButExcludesInterruptedAssistantText() = kotlinx.coroutines.runBlocking {
         val records = listOf(
             HistoryRecord("u-silent", 1, 0, HistoryRole.USER, "successful silent input", HistoryMessageStatus.COMPLETE, successfulSilence = true),
             HistoryRecord("u-pending", 2, 0, HistoryRole.USER, "pending input", HistoryMessageStatus.COMPLETE),
@@ -237,13 +328,175 @@ class ContextCompilerTest {
             .joinToString("\n") { it.value }
 
         assertTrue(text.contains("successful silent input"))
+        assertTrue(text.contains("pending input"))
         assertTrue(text.contains("replied input"))
         assertTrue(text.contains("durably accepted reply"))
-        assertFalse(text.contains("pending input"))
         assertFalse(text.contains("pending draft"))
         assertFalse(text.contains("unfinished later reply"))
-        assertFalse(text.contains("failed input"))
+        assertTrue(text.contains("failed input"))
         assertFalse(text.contains("failed attempt"))
+    }
+
+    @Test
+    fun compressionStopsAtUnansweredTurnBetweenSparseAnsweredTurns() = kotlinx.coroutines.runBlocking {
+        val records = listOf(
+            HistoryRecord("u-10", 10, 0, HistoryRole.USER, "answered sparse input " + "a".repeat(500), HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-10", 10, 1, HistoryRole.ASSISTANT, "answered sparse reply", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("u-40", 40, 0, HistoryRole.USER, "unanswered sparse fact", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-40-draft", 40, 1, HistoryRole.ASSISTANT, "uncommitted sparse draft", HistoryMessageStatus.INTERRUPTED),
+            HistoryRecord("u-90", 90, 0, HistoryRole.USER, "later answered sparse input", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-90", 90, 1, HistoryRole.ASSISTANT, "later answered sparse reply", HistoryMessageStatus.COMPLETE),
+        )
+        val store = FakeSummaryStore()
+        var summarySource = ""
+        val gateway = FakeGateway { modelRequest ->
+            if (modelRequest.maxOutputTokens != null) {
+                summarySource = modelRequest.messages.flatMap { it.content }
+                    .filterIsInstance<ModelContentPart.Text>()
+                    .joinToString("\n") { it.value }
+                ModelResponse("summary of prior answer", ModelFinishReason.STOP)
+            } else {
+                ModelResponse("", ModelFinishReason.STOP)
+            }
+        }
+        val compiler = ContextCompiler(
+            FakeHistoryReader(records),
+            store,
+            gateway,
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 0)),
+        )
+
+        val compiled = compiler.compile(request(), emptyList(), forceCompaction = true)
+        val contextText = compiled.messages.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>()
+            .joinToString("\n") { it.value }
+
+        assertTrue(contextText.contains("unanswered sparse fact"))
+        assertFalse(contextText.contains("uncommitted sparse draft"))
+        assertTrue(contextText.contains("later answered sparse input"))
+        assertTrue(contextText.contains("later answered sparse reply"))
+        assertTrue(summarySource.contains("answered sparse input"))
+        assertFalse(summarySource.contains("unanswered sparse fact"))
+        assertFalse(summarySource.contains("later answered sparse input"))
+        assertEquals(1, store.candidates.size)
+        assertEquals(10L, store.candidates.single().toTurnInclusive)
+    }
+
+    @Test
+    fun existingSummaryThatCoversUnansweredSparseTurnDoesNotMaskRawFact() = kotlinx.coroutines.runBlocking {
+        val records = listOf(
+            HistoryRecord("u-10", 10, 0, HistoryRole.USER, "answered sparse input", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-10", 10, 1, HistoryRole.ASSISTANT, "answered sparse reply", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("u-90", 90, 0, HistoryRole.USER, "unanswered sparse fact", HistoryMessageStatus.COMPLETE),
+        )
+        val store = FakeSummaryStore(
+            listOf(HistorySummary("wide", "session-1", 10, 90, "stale summary masks pending fact")),
+        )
+
+        val compiled = compiler(
+            FakeHistoryReader(records),
+            store,
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
+        ).compile(request(), emptyList())
+        val text = compiled.messages.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>()
+            .joinToString("\n") { it.value }
+
+        assertTrue(text.contains("unanswered sparse fact"))
+        assertFalse(text.contains("stale summary masks pending fact"))
+    }
+
+    @Test
+    fun fallbackDropsAnsweredHistoryBeforeUnansweredFacts() = kotlinx.coroutines.runBlocking {
+        val budget = ContextBudget(
+            contextWindowTokens = 2_000,
+            outputReserveTokens = 300,
+            safetyMarginTokens = 200,
+            recentCompleteTurnsToKeep = 0,
+        )
+        val compiler = ContextCompiler(
+            FakeHistoryReader(
+                listOf(
+                    HistoryRecord("u-old", 1, 0, HistoryRole.USER, "old " + "o".repeat(1_000), HistoryMessageStatus.COMPLETE),
+                    HistoryRecord("a-old", 1, 1, HistoryRole.ASSISTANT, "answer " + "a".repeat(1_000), HistoryMessageStatus.COMPLETE),
+                    HistoryRecord("u-pending", 2, 0, HistoryRole.USER, "pending " + "p".repeat(400), HistoryMessageStatus.COMPLETE),
+                ),
+            ),
+            FakeSummaryStore(),
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
+            DefaultModelContextBudgetProvider(budget),
+            CharacterTokenCounter(),
+        )
+
+        val compiled = compiler.compile(request(), emptyList())
+        val text = compiled.messages.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>()
+            .joinToString("\n") { it.value }
+
+        assertTrue(text.contains("pending " + "p".repeat(400)))
+        assertFalse(text.contains("old " + "o".repeat(1_000)))
+        assertTrue(compiled.estimatedInputTokens <= budget.inputLimitTokens)
+    }
+
+    @Test
+    fun oversizedUnansweredInputFailsInsteadOfBeingSilentlyDiscarded() = kotlinx.coroutines.runBlocking {
+        val budget = ContextBudget(
+            contextWindowTokens = 2_000,
+            outputReserveTokens = 300,
+            safetyMarginTokens = 200,
+            recentCompleteTurnsToKeep = 0,
+        )
+        val compiler = ContextCompiler(
+            FakeHistoryReader(
+                listOf(HistoryRecord("u-pending", 1, 0, HistoryRole.USER, "x".repeat(1_800), HistoryMessageStatus.COMPLETE)),
+            ),
+            FakeSummaryStore(),
+            FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
+            DefaultModelContextBudgetProvider(budget),
+            CharacterTokenCounter(),
+        )
+
+        try {
+            compiler.compile(request(), emptyList())
+            throw AssertionError("Expected required unanswered input to exceed the hard context budget")
+        } catch (_: ContextLimitExceededException) {
+            // An unanswered user fact remains required even when it exceeds the effective input limit.
+        }
+    }
+
+    @Test
+    fun smallWindowBoundsSummaryInputAndOutputBudgets() = kotlinx.coroutines.runBlocking {
+        val budget = ContextBudget(
+            contextWindowTokens = 1_000,
+            outputReserveTokens = 100,
+            safetyMarginTokens = 100,
+            compressionTriggerRatio = 1.0,
+            recentCompleteTurnsToKeep = 0,
+            maxSummaryOutputTokens = 4_096,
+        )
+        val counter = CharacterTokenCounter()
+        val summaryRequests = mutableListOf<ModelRequest>()
+        val gateway = FakeGateway { modelRequest ->
+            if (modelRequest.maxOutputTokens != null) {
+                summaryRequests += modelRequest
+                ModelResponse("Short summary.", ModelFinishReason.STOP)
+            } else {
+                ModelResponse("", ModelFinishReason.STOP)
+            }
+        }
+        val compiler = ContextCompiler(
+            FakeHistoryReader(completeTurns(6)),
+            FakeSummaryStore(),
+            gateway,
+            DefaultModelContextBudgetProvider(budget),
+            counter,
+        )
+
+        compiler.compile(request(), emptyList(), forceCompaction = true)
+
+        assertTrue(summaryRequests.isNotEmpty())
+        assertTrue(summaryRequests.all { it.maxOutputTokens!! <= budget.outputReserveTokens })
+        assertTrue(summaryRequests.all { counter.estimate(it.messages, it.tools) <= budget.inputLimitTokens })
     }
 
     @Test
@@ -323,7 +576,7 @@ class ContextCompilerTest {
     }
 
     @Test
-    fun summarySourceContainsOnlyCompleteNonTruncatedTurns() = kotlinx.coroutines.runBlocking {
+    fun summarySourceStopsBeforeTruncatedTurn() = kotlinx.coroutines.runBlocking {
         val records = completeTurns(8)
             .filterNot { it.messageId == "a-5" }
             .map { record ->
@@ -363,8 +616,10 @@ class ContextCompilerTest {
         compiler.compile(request(), emptyList(), forceCompaction = true)
 
         val summaryInput = summaryInputs.single()
-        assertTrue(summaryInput.contains("U-7"))
-        assertTrue(summaryInput.contains("A-7"))
+        assertTrue(summaryInput.contains("U-1"))
+        assertTrue(summaryInput.contains("A-1"))
+        assertFalse(summaryInput.contains("U-7"))
+        assertFalse(summaryInput.contains("A-7"))
         assertFalse(summaryInput.contains("partial-secret"))
         assertFalse(summaryInput.contains("unfinished-secret"))
         assertFalse(summaryInput.contains("U-5"))
@@ -508,7 +763,11 @@ class ContextCompilerTest {
         val text = compiled.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
 
         assertTrue(compiled.droppedToolBatchCount >= 1)
-        assertEquals("Earlier results were summarized.", compiled.toolBatchSummary)
+        assertEquals(
+            "estimated=${compiled.estimatedInputTokens}, target=${budget.effectiveCompactionTargetTokens}, dropped=${compiled.droppedToolBatchCount}",
+            "Earlier results were summarized.",
+            compiled.toolBatchSummary,
+        )
         assertTrue(text.contains("Earlier results were summarized."))
         assertFalse(text.contains("old-private-one"))
         assertFalse(text.contains("old-private-two"))
