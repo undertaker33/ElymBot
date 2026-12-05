@@ -35,6 +35,34 @@ internal sealed interface QqInboundDecision {
 
 /** Applies the accepted D07 rules before a normalized event reaches the host. */
 internal class QqInboundPolicy {
+    fun allowsHistory(
+        event: OneBotInboundEvent,
+        scope: OneBotHistoryScope,
+        configuration: QqPlatformSettings,
+    ): Boolean {
+        if (event.accountId != scope.accountId || event.senderId == event.accountId ||
+            configuration.ignoreAtAllEventEnabled && event.mentionsAll
+        ) return false
+        if (event.conversationKind != scope.conversationKind ||
+            event.message.origin.accountId != scope.accountId
+        ) return false
+        val routeMatches = when (scope.conversationKind) {
+            OneBotConversationKind.PRIVATE ->
+                scope.historyVisibility == PlatformHistoryVisibility.PRIVATE &&
+                    event.senderId == scope.conversationId &&
+                    event.message.origin.conversationId == scope.canonicalConversationId
+            OneBotConversationKind.GROUP ->
+                scope.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC &&
+                    event.groupId == scope.conversationId &&
+                    scope.conversationId in configuration.publicGroupHistoryGroupIds
+        }
+        return routeMatches && isAllowed(
+            event,
+            configuration,
+            isAdmin = event.senderId in configuration.adminUserIds,
+        )
+    }
+
     fun evaluate(
         inbound: OneBotInboundEvent,
         configuration: QqPlatformSettings,

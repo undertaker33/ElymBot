@@ -5,6 +5,7 @@ import com.elymbot.core.contract.PlatformDeliveryFailure
 import com.elymbot.core.contract.PlatformDeliveryResult
 import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.PlatformInboundSink
+import com.elymbot.core.contract.PlatformHistoryScopeProvider
 import com.elymbot.core.contract.PlatformMediaReadResult
 import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformPluginHandle
@@ -149,10 +150,19 @@ internal class QqPlatformPluginHandleImpl(
         currentCommandSettingsProvider = { settingsStore.commandSettings.value.settings },
         commandReplySender = ::sendManagementReply,
     )
+    private val backfillBridge = QqOneBotBackfillBridge(
+        historyClient = QqOneBotHistoryClient { action, params ->
+            oneBotServer?.sendAction(action, params) ?: QqOneBotActionResult.NotConnected
+        },
+        inboundAdapter = inboundAdapter,
+        currentSettingsProvider = { settingsStore.settings.value.settings },
+        currentAccountProvider = { mutableState.value.accountId?.takeIf(::isCurrentAccount) },
+    )
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val replayWakeups = Channel<Unit>(Channel.CONFLATED)
     private val qrChallengeLock = Any()
     private val startupStateLock = Any()
+    private val historyBackfillLock = Any()
     private val startupProgress = QqStartupProgressTracker()
     private val closed = AtomicBoolean(false)
     private val mutableState = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.STOPPED))
@@ -174,6 +184,12 @@ internal class QqPlatformPluginHandleImpl(
 
     @Volatile
     private var stashReplayJob: Job? = null
+
+    @Volatile
+    private var historyBackfillJob: Job? = null
+
+    @Volatile
+    private var historyBackfillKey: String? = null
 
     @Volatile
     private var cachedQrContent: String? = null
@@ -604,6 +620,38 @@ internal class QqPlatformPluginHandleImpl(
         }
     }
 
+    private fun scheduleHistoryBackfill(attempt: Long, accountId: String) {
+        val server = oneBotServer?.takeIf { it.isConnected } ?: return
+        if (!isCurrentAccount(accountId)) return
+        val key = "$attempt:${server.connectionRevision}:$accountId"
+        synchronized(historyBackfillLock) {
+            if (historyBackfillKey == key) return
+            historyBackfillJob?.cancel()
+            historyBackfillKey = key
+            historyBackfillJob = runtimeScope.launch {
+                try {
+                    backfillBridge.pullConnectedAccount(
+                        connectedAccountId = accountId,
+                        scopeProvider = runtimeHost as? PlatformHistoryScopeProvider,
+                        inboundSink = activeInboundSink,
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Backfill is best-effort; the live stream remains active and host authorization is rechecked per item.
+                }
+            }
+        }
+    }
+
+    private fun cancelHistoryBackfill() {
+        synchronized(historyBackfillLock) {
+            historyBackfillKey = null
+            historyBackfillJob?.cancel()
+            historyBackfillJob = null
+        }
+    }
+
     private suspend fun monitorRuntime(attempt: Long) {
         while (currentCoroutineContext().isActive && !closed.get() && startupProgress.isCurrent(attempt)) {
             val process = guestProcess
@@ -657,6 +705,9 @@ internal class QqPlatformPluginHandleImpl(
                                 loginChallenge = challenge,
                             )
                         }
+                    }
+                    mutableState.value.accountId?.takeIf(::isCurrentAccount)?.let { accountId ->
+                        scheduleHistoryBackfill(attempt, accountId)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -744,6 +795,7 @@ internal class QqPlatformPluginHandleImpl(
         synchronized(startupStateLock) {
             startupProgress.invalidate()
         }
+        cancelHistoryBackfill()
         try {
             inboundAdapter.clearStashes()
             monitorJob?.cancelAndJoin()
@@ -832,6 +884,7 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     private fun onOneBotConnectionChanged(attempt: Long, connected: Boolean) {
+        if (!connected) cancelHistoryBackfill()
         synchronized(startupStateLock) {
             if (!startupProgress.isCurrent(attempt)) return
             val current = mutableState.value

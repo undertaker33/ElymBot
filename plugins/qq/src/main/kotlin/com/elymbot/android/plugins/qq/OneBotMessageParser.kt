@@ -104,6 +104,42 @@ internal data class OneBotInboundEvent(
     )
 }
 
+/** Exact private route or explicitly public group route granted by the active host. */
+internal data class OneBotHistoryScope(
+    val accountId: String,
+    val conversationKind: OneBotConversationKind,
+    /** Private peer ID or public group ID, depending on [conversationKind]. */
+    val conversationId: String,
+    /** Host-authenticated conversation route preserved verbatim by the adapter. */
+    val canonicalConversationId: String = when (conversationKind) {
+        OneBotConversationKind.PRIVATE -> "private:$conversationId"
+        OneBotConversationKind.GROUP -> "group:$conversationId"
+    },
+    val historyVisibility: PlatformHistoryVisibility,
+    val lastOwnReplyMessageId: String? = null,
+    val lastOwnReplyMessageSequence: Long? = null,
+)
+
+internal enum class OneBotInboundSource {
+    LIVE,
+    BACKFILL,
+}
+
+internal data class OneBotHistoryRecord(
+    val event: OneBotInboundEvent,
+    val messageSequence: Long?,
+    val canonicalConversationId: String,
+    val source: OneBotInboundSource = OneBotInboundSource.BACKFILL,
+)
+
+internal sealed interface OneBotHistoryItemParseResult {
+    data class Message(val record: OneBotHistoryRecord) : OneBotHistoryItemParseResult
+
+    data object Ignored : OneBotHistoryItemParseResult
+
+    data object Invalid : OneBotHistoryItemParseResult
+}
+
 /** Converts OneBot message events into Core-owned message and route types. */
 internal class OneBotMessageParser(
     private val json: Json = Json,
@@ -192,6 +228,145 @@ internal class OneBotMessageParser(
                 text = parsedSegments.text,
                 mediaSources = parsedSegments.mediaSources,
             ),
+        )
+    }
+
+    /** Converts one item returned by a friend/group history action into the same event identity as live input. */
+    fun parseHistoryItem(
+        message: JsonObject,
+        scope: OneBotHistoryScope,
+    ): OneBotHistoryItemParseResult {
+        val postType = message.scalar("post_type")
+        if (postType != null && postType != "message") return OneBotHistoryItemParseResult.Ignored
+        val messageType = message.scalar("message_type")
+        if (messageType != null && messageType !in setOf("private", "group")) {
+            return OneBotHistoryItemParseResult.Ignored
+        }
+        val expectedType = when (scope.conversationKind) {
+            OneBotConversationKind.PRIVATE -> "private"
+            OneBotConversationKind.GROUP -> "group"
+        }
+        if (messageType != null && messageType != expectedType) return OneBotHistoryItemParseResult.Invalid
+        return parseHistoryMessage(message, scope)
+            ?.let(OneBotHistoryItemParseResult::Message)
+            ?: OneBotHistoryItemParseResult.Invalid
+    }
+
+    fun parseHistoryMessage(
+        message: JsonObject,
+        scope: OneBotHistoryScope,
+    ): OneBotHistoryRecord? {
+        if (!QQ_ID_PATTERN.matches(scope.accountId) || !QQ_ID_PATTERN.matches(scope.conversationId)) return null
+        val expectedVisibility = when (scope.conversationKind) {
+            OneBotConversationKind.PRIVATE -> PlatformHistoryVisibility.PRIVATE
+            OneBotConversationKind.GROUP -> PlatformHistoryVisibility.GROUP_PUBLIC
+        }
+        val expectedConversationId = when (scope.conversationKind) {
+            OneBotConversationKind.PRIVATE -> "private:${scope.conversationId}"
+            OneBotConversationKind.GROUP -> "group:${scope.conversationId}"
+        }
+        if (scope.historyVisibility != expectedVisibility ||
+            scope.canonicalConversationId != expectedConversationId
+        ) return null
+
+        if (listOf("self_id", "account_id").any { key ->
+                message.scalar(key)?.let { it != scope.accountId } == true
+            }
+        ) return null
+        val explicitPrivatePeerIds = listOf("peer_id", "peer_uin", "friend_id")
+        if (scope.conversationKind == OneBotConversationKind.PRIVATE &&
+            explicitPrivatePeerIds.any { key ->
+                message.scalar(key)?.let { it != scope.conversationId } == true
+            }
+        ) return null
+        val responseGroupId = message.scalar("group_id")
+        if (scope.conversationKind == OneBotConversationKind.GROUP &&
+            responseGroupId?.let { it != scope.conversationId } == true
+        ) return null
+        if (scope.conversationKind == OneBotConversationKind.PRIVATE && responseGroupId != null) return null
+
+        val messageId = message.scalar("message_id")?.takeIf(String::isNotBlank) ?: return null
+        val sender = message["sender"] as? JsonObject
+        val senderIdFromSender = sender?.scalar("user_id")?.takeIf(String::isNotBlank)
+        val senderIdFromMessage = message.scalar("user_id")?.takeIf(String::isNotBlank)
+        if (senderIdFromSender != null && senderIdFromMessage != null &&
+            senderIdFromSender != senderIdFromMessage
+        ) return null
+        val senderId = senderIdFromSender
+            ?: senderIdFromMessage
+            ?: message.scalar("user_id")?.takeIf(String::isNotBlank)
+            ?: message.scalar("sender_id")?.takeIf(String::isNotBlank)
+            ?: return null
+        if (!QQ_ID_PATTERN.matches(senderId)) return null
+        if (scope.conversationKind == OneBotConversationKind.PRIVATE &&
+            senderId != scope.accountId && senderId != scope.conversationId
+        ) return null
+
+        val groupId = scope.conversationId.takeIf { scope.conversationKind == OneBotConversationKind.GROUP }
+        val peerId = scope.conversationId.takeIf { scope.conversationKind == OneBotConversationKind.PRIVATE }
+        val parsedSegments = parseSegments(
+            message = message["message"],
+            fallbackRawMessage = message.scalar("raw_message").orEmpty(),
+            accountId = scope.accountId,
+            messageId = messageId,
+        )
+        val targetRoute = MessageRoute(
+            channelId = QQ_PLATFORM_ID,
+            conversationId = if (groupId == null) "private:${peerId.orEmpty()}" else "group:$groupId",
+            accountId = scope.accountId,
+            actorId = if (groupId == null) peerId else senderId,
+        )
+        val originRoute = if (groupId == null) {
+            MessageRoute(
+                channelId = QQ_PLATFORM_ID,
+                conversationId = "private:${peerId.orEmpty()}",
+                accountId = scope.accountId,
+                actorId = senderId,
+            )
+        } else {
+            MessageRoute(
+                channelId = QQ_PLATFORM_ID,
+                conversationId = "group:$groupId:member:$senderId",
+                accountId = scope.accountId,
+                actorId = senderId,
+            )
+        }
+        val timestampMillis = message.scalar("time")?.toLongOrNull()?.let { seconds ->
+            seconds.takeIf { it >= 0 }?.times(1_000L)
+        }
+        val messageSequence = (message.scalar("real_seq") ?: message.scalar("message_seq"))
+            ?.toLongOrNull()
+            ?.takeIf { it >= 0 }
+        val reference = parsedSegments.replyMessageId?.let { replyMessageId ->
+            MessageReference(route = targetRoute, messageId = replyMessageId)
+        }
+        return OneBotHistoryRecord(
+            event = OneBotInboundEvent(
+                message = AgentMessage(
+                    messageId = messageId,
+                    createdAtEpochMillis = timestampMillis,
+                    origin = originRoute,
+                    target = targetRoute,
+                    reference = reference,
+                    segments = parsedSegments.segments,
+                ),
+                accountId = scope.accountId,
+                senderId = senderId,
+                senderName = if (groupId == null) {
+                    sender?.displayName("nickname", "card")
+                } else {
+                    sender?.displayName("card", "nickname")
+                },
+                groupId = groupId,
+                groupName = message.displayName("group_name"),
+                conversationKind = scope.conversationKind,
+                mentionsSelf = parsedSegments.mentionedUserIds.contains(scope.accountId),
+                mentionsAll = parsedSegments.mentionedAll,
+                text = parsedSegments.text,
+                mediaSources = parsedSegments.mediaSources,
+            ),
+            messageSequence = messageSequence,
+            canonicalConversationId = scope.canonicalConversationId,
         )
     }
 
