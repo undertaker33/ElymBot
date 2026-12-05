@@ -2,6 +2,7 @@ package com.elymbot.android.ui
 
 import android.net.Uri
 import android.content.Intent
+import com.elymbot.core.contract.AgentExecutionSnapshot
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
 import com.elymbot.core.contract.QqDirectoryFailure
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 
 interface ElymBotUiService {
+    val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>> get() = flowOf(emptyMap())
     val personas: Flow<List<PersonaCard>>
     val personaTags: Flow<List<String>>
     val activePersonaId: Flow<String?>

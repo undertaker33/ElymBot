@@ -93,6 +93,8 @@ import com.elymbot.android.ui.ProbeStatus
 import com.elymbot.android.ui.UiIssue
 import com.elymbot.android.ui.UiServiceException
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentExecutionKey
+import com.elymbot.core.contract.AgentExecutionSnapshot
 import com.elymbot.core.contract.AgentSupplementalContext
 import com.elymbot.core.contract.AgentSupplementalContextMessage
 import com.elymbot.core.contract.AgentFailure
@@ -245,6 +247,9 @@ class ElymBotSessionService internal constructor(
         sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
     ),
 ) : ElymBotUiService {
+    override val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>>
+        get() = agentExecutionSnapshots.asStateFlow()
+
     private val appContext = context.applicationContext
     private val timeAwarenessPreferences = TimeAwarenessPreferences(appContext)
     private val prootGuestLauncher = ProotGuestLauncher(appContext)
@@ -252,6 +257,7 @@ class ElymBotSessionService internal constructor(
     private val modelConfigurationService = ElymBotModelConfigurationService(repository, connectionProvider, modelGateway)
     private val viewedSessionId = MutableStateFlow<String?>(null)
     private val liveExecutions = MutableStateFlow<Map<String, LiveExecutionState>>(emptyMap())
+    private val agentExecutionSnapshots = MutableStateFlow<Map<String, AgentExecutionSnapshot>>(emptyMap())
     private val commandMessages = MutableStateFlow<Map<String, List<CommandMessageGroup>>>(emptyMap())
     private val platformChangeVersion = MutableStateFlow(0L)
     private val activeExecutions = ConcurrentHashMap<String, ActiveExecution>()
@@ -3487,6 +3493,7 @@ class ElymBotSessionService internal constructor(
                 if (!isCurrentAttempt(execution)) return@collect
                 when (event) {
                     is AgentEvent.AssistantFeedback -> persistAssistantFeedback(execution, event.text)
+                    is AgentEvent.Snapshot -> publishExecutionSnapshot(execution, event.value)
                     is AgentEvent.ToolProgress -> publishToolProgress(execution, event.active)
                     is AgentEvent.Finished -> Unit
                 }
@@ -3731,6 +3738,7 @@ class ElymBotSessionService internal constructor(
                 execution.snapshot.close()
             } finally {
                 activeExecutions.remove(execution.sessionId, execution)
+                clearExecutionSnapshot(execution)
                 liveExecutions.update { current ->
                     val state = current[execution.sessionId]
                     if (state?.belongsTo(execution) == true) current - execution.sessionId else current
@@ -4760,8 +4768,26 @@ class ElymBotSessionService internal constructor(
         liveExecutions.update { it + (sessionId to state) }
     }
 
-    private fun AgentEvent.belongsTo(execution: ActiveExecution): Boolean =
-        executionId == execution.executionId && attemptId == execution.attemptId
+    private fun publishExecutionSnapshot(execution: ActiveExecution, snapshot: AgentExecutionSnapshot) {
+        val key = execution.executionKey()
+        if (snapshot.executionKey != key || activeExecutions[execution.sessionId] !== execution) return
+        agentExecutionSnapshots.update { current -> current + (execution.sessionId to snapshot) }
+    }
+
+    private fun clearExecutionSnapshot(execution: ActiveExecution) {
+        val key = execution.executionKey()
+        agentExecutionSnapshots.update { current ->
+            if (current[execution.sessionId]?.executionKey == key) current - execution.sessionId else current
+        }
+    }
+
+    private fun ActiveExecution.executionKey() =
+        AgentExecutionKey(sessionId, executionId, attemptId, turnSequence)
+
+    private fun AgentEvent.belongsTo(execution: ActiveExecution): Boolean = when (this) {
+        is AgentEvent.Snapshot -> value.executionKey == execution.executionKey()
+        else -> executionId == execution.executionId && attemptId == execution.attemptId
+    }
 
     private fun LiveExecutionState.belongsTo(execution: ActiveExecution): Boolean =
         executionId == execution.executionId && attemptId == execution.attemptId

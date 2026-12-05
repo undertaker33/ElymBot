@@ -6,6 +6,8 @@ import com.elymbot.core.context.ContextLimitExceededException
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentFailure
 import com.elymbot.core.contract.AgentFailureKind
+import com.elymbot.core.contract.AgentExecutionPhase
+import com.elymbot.core.contract.AgentExecutionSnapshot
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
 import com.elymbot.core.contract.AgentTerminalStatus
@@ -44,10 +46,12 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.withTimeout
 
 class ReActAgentRuntime(
@@ -67,16 +71,42 @@ class ReActAgentRuntime(
         require(turnTimeoutMillis > 0)
     }
 
-    override fun run(request: AgentRequest): Flow<AgentEvent> = flow {
+    override fun run(request: AgentRequest): Flow<AgentEvent> = channelFlow {
         val ownerJob = currentCoroutineContext()[Job]
+        var modelCallCount = 0
+        var toolCallCount = 0
+        var activeToolCall = false
+        suspend fun emitSnapshot(phase: AgentExecutionPhase, failureKind: AgentFailureKind? = null) {
+            if (phase != AgentExecutionPhase.RUNNING) activeToolCall = false
+            send(
+                AgentEvent.Snapshot(
+                    AgentExecutionSnapshot(
+                        executionKey = request.executionKey,
+                        phase = phase,
+                        modelCallCount = modelCallCount,
+                        toolCallCount = toolCallCount,
+                        activeToolCall = activeToolCall,
+                        failureKind = failureKind,
+                    ),
+                ),
+            )
+        }
+        emitSnapshot(AgentExecutionPhase.RUNNING)
         try {
             val successfullySilent = withTimeout(turnTimeoutMillis) {
-                runTurn(request) { event -> emit(event) }
+                runTurn(request, { event -> send(event) }) { models, tools, active ->
+                    modelCallCount = models
+                    toolCallCount = tools
+                    activeToolCall = active
+                    emitSnapshot(AgentExecutionPhase.RUNNING)
+                }
             }
-            emit(finished(request, AgentTerminalStatus.COMPLETED, successfulSilence = successfullySilent))
+            emitSnapshot(AgentExecutionPhase.COMPLETED)
+            send(finished(request, AgentTerminalStatus.COMPLETED, successfulSilence = successfullySilent))
         } catch (timeout: TimeoutCancellationException) {
             if (ownerJob?.isActive == false) throw timeout
-            emit(
+            emitSnapshot(AgentExecutionPhase.TIMED_OUT, AgentFailureKind.NETWORK)
+            send(
                 finished(
                     request,
                     AgentTerminalStatus.TIMED_OUT,
@@ -84,9 +114,11 @@ class ReActAgentRuntime(
                 ),
             )
         } catch (failure: AgentRunFailure) {
-            emit(finished(request, failure.status, failure.failure))
+            emitSnapshot(phaseFor(failure.status), failure.failure.kind)
+            send(finished(request, failure.status, failure.failure))
         } catch (limit: ContextLimitExceededException) {
-            emit(
+            emitSnapshot(AgentExecutionPhase.FAILED, AgentFailureKind.CONTEXT_LIMIT)
+            send(
                 finished(
                     request,
                     AgentTerminalStatus.CONTEXT_LIMIT,
@@ -96,7 +128,8 @@ class ReActAgentRuntime(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            emit(
+            emitSnapshot(AgentExecutionPhase.FAILED, AgentFailureKind.INTERNAL)
+            send(
                 finished(
                     request,
                     AgentTerminalStatus.FAILED,
@@ -104,11 +137,12 @@ class ReActAgentRuntime(
                 ),
             )
         }
-    }
+    }.buffer(Channel.RENDEZVOUS)
 
     private suspend fun runTurn(
         originalRequest: AgentRequest,
         emitEvent: suspend (AgentEvent) -> Unit,
+        emitSnapshot: suspend (modelCalls: Int, toolCalls: Int, activeToolCall: Boolean) -> Unit,
     ): Boolean {
         val localTimeInstruction = localTimeInstruction(originalRequest)
         val request = prepareVision(originalRequest)
@@ -179,6 +213,7 @@ class ReActAgentRuntime(
                 )
             }
             modelCalls += 1
+            emitSnapshot(modelCalls, toolCalls, false)
             var compiled = try {
                 contextCompiler.compile(
                     request,
@@ -213,6 +248,7 @@ class ReActAgentRuntime(
                 }
                 contextRecoveryUsed = true
                 modelCalls += 1
+                emitSnapshot(modelCalls, toolCalls, false)
                 compiled = try {
                     contextCompiler.compile(
                         request,
@@ -315,6 +351,7 @@ class ReActAgentRuntime(
                             ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Tool execution limit reached.")
                         } else {
                             toolCalls += 1
+                            emitSnapshot(modelCalls, toolCalls, false)
                             registry.execute(
                                 call = call,
                                 context = ToolExecutionContext(
@@ -330,6 +367,7 @@ class ReActAgentRuntime(
                                 ),
                                 onExecutionState = { active ->
                                     emitEvent(AgentEvent.ToolProgress(request.executionId, request.attemptId, active))
+                                    emitSnapshot(modelCalls, toolCalls, active)
                                 },
                             )
                         }
@@ -602,6 +640,15 @@ class ReActAgentRuntime(
         failure: AgentFailure? = null,
         successfulSilence: Boolean = false,
     ) = AgentEvent.Finished(request.executionId, request.attemptId, status, failure, successfulSilence)
+
+    private fun phaseFor(status: AgentTerminalStatus): AgentExecutionPhase = when (status) {
+        AgentTerminalStatus.COMPLETED -> AgentExecutionPhase.COMPLETED
+        AgentTerminalStatus.INTERRUPTED -> AgentExecutionPhase.INTERRUPTED
+        AgentTerminalStatus.TIMED_OUT -> AgentExecutionPhase.TIMED_OUT
+        AgentTerminalStatus.FAILED,
+        AgentTerminalStatus.CONTEXT_LIMIT,
+        AgentTerminalStatus.OUTPUT_LIMIT -> AgentExecutionPhase.FAILED
+    }
 
     private class AgentRunFailure(
         val status: AgentTerminalStatus,

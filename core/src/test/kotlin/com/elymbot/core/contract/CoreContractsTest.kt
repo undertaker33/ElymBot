@@ -60,4 +60,45 @@ class CoreContractsTest {
         assertEquals(first.toolCallId, later.toolCallId)
         assertTrue(result is ReplySubmissionResult.Accepted)
     }
+
+    @Test
+    fun executionControlAndSnapshotRetainStableHostIdentity() {
+        val route = MessageRoute("qq", "private:friend-8", "account-2", "friend-8")
+        val key = AgentExecutionKey(
+            sessionId = "session-3",
+            executionId = "execution-5",
+            attemptId = "attempt-2",
+            turnSequence = 17,
+        )
+        val initiator = AgentTurnInitiator(route, "message-19")
+        val answer = AgentMessage(
+            messageId = "message-20",
+            origin = route,
+            segments = listOf(AgentMessageSegment.Text("Continue")),
+        )
+        val control = AgentControlRequest(
+            executionKey = key,
+            controlId = "message-20",
+            principal = route,
+            action = AgentControlAction.Answer(answer),
+        )
+        val event = AgentEvent.Snapshot(
+            AgentExecutionSnapshot(
+                executionKey = key,
+                phase = AgentExecutionPhase.WAITING_FOR_ANSWER,
+                modelCallCount = 2,
+                toolCallCount = 3,
+            ),
+        )
+
+        assertEquals(route, initiator.route)
+        assertEquals("message-19", initiator.messageId)
+        assertEquals(key, control.executionKey)
+        assertEquals("message-20", control.controlId)
+        assertEquals(key.executionId, event.executionId)
+        assertEquals(key.attemptId, event.attemptId)
+        assertEquals(AgentExecutionPhase.WAITING_FOR_ANSWER, event.value.phase)
+        assertEquals(2, event.value.modelCallCount)
+        assertEquals(3, event.value.toolCallCount)
+    }
 }

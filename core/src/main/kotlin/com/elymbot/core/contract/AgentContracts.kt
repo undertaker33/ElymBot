@@ -40,7 +40,65 @@ data class AgentRequest(
     val localTimeZoneId: String? = null,
     /** Optional host-owned storage for tool outputs that exceed the model's inline result budget. */
     val toolResultStore: ToolResultStore? = null,
+    /** Host-attested identity of the user or trigger that originally started this turn. */
+    val turnInitiator: AgentTurnInitiator? = null,
+) {
+    val executionKey: AgentExecutionKey
+        get() = AgentExecutionKey(sessionId, executionId, attemptId, turnSequence)
+}
+
+/** Stable coordinates used to isolate controls, observations, and continuation state for one run. */
+data class AgentExecutionKey(
+    val sessionId: String,
+    val executionId: String,
+    val attemptId: String,
+    val turnSequence: Long,
 )
+
+/** Host-normalized original actor route and message ID, retained across same-turn continuation. */
+data class AgentTurnInitiator(
+    val route: MessageRoute,
+    val messageId: String? = null,
+)
+
+/** A host-authorized control request bound to one execution and one idempotency key. */
+data class AgentControlRequest(
+    val executionKey: AgentExecutionKey,
+    val controlId: String,
+    val principal: MessageRoute,
+    val action: AgentControlAction,
+) {
+    init {
+        require(controlId.isNotBlank())
+    }
+}
+
+sealed interface AgentControlAction {
+    data object Pause : AgentControlAction
+
+    data object Resume : AgentControlAction
+
+    data object Stop : AgentControlAction
+
+    data class Answer(val message: AgentMessage) : AgentControlAction
+
+    data class Steer(val message: AgentMessage) : AgentControlAction
+}
+
+enum class AgentControlRejection {
+    STALE_EXECUTION,
+    DUPLICATE,
+    REENTRANT,
+    UNAUTHORIZED,
+    INVALID_STATE,
+    STOPPED,
+}
+
+sealed interface AgentControlResult {
+    data object Accepted : AgentControlResult
+
+    data class Rejected(val reason: AgentControlRejection) : AgentControlResult
+}
 
 enum class AgentTerminalStatus {
     COMPLETED,
@@ -75,6 +133,14 @@ sealed interface AgentEvent {
     val executionId: String
     val attemptId: String
 
+    /** Redacted observation of one execution; it does not imply that the run can be resumed. */
+    data class Snapshot(
+        val value: AgentExecutionSnapshot,
+    ) : AgentEvent {
+        override val executionId: String = value.executionKey.executionId
+        override val attemptId: String = value.executionKey.attemptId
+    }
+
     /** Ordinary assistant text intended for the chat transcript, not model history. */
     data class AssistantFeedback(
         override val executionId: String,
@@ -99,6 +165,27 @@ sealed interface AgentEvent {
         val successfulSilence: Boolean = false,
     ) : AgentEvent
 }
+
+enum class AgentExecutionPhase {
+    RUNNING,
+    PAUSED,
+    WAITING_FOR_ANSWER,
+    STOPPING,
+    COMPLETED,
+    INTERRUPTED,
+    FAILED,
+    TIMED_OUT,
+}
+
+/** Safe, read-only run status. It intentionally excludes message, prompt, and tool content. */
+data class AgentExecutionSnapshot(
+    val executionKey: AgentExecutionKey,
+    val phase: AgentExecutionPhase,
+    val modelCallCount: Int = 0,
+    val toolCallCount: Int = 0,
+    val activeToolCall: Boolean = false,
+    val failureKind: AgentFailureKind? = null,
+)
 
 /** Runs one session turn. Returned flow preserves the caller's cancellation. */
 fun interface AgentRuntime {

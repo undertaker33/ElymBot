@@ -5,6 +5,7 @@ import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ConservativeContextTokenCounter
 import com.elymbot.core.context.DefaultModelContextBudgetProvider
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentFailureKind
 import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.AgentRequest
@@ -140,6 +141,12 @@ class ReActAgentRuntimeTest {
         )
         assertTrue(events.none { it is AgentEvent.AssistantFeedback && it.text.startsWith("Started ") })
         assertTrue(events.none { it is AgentEvent.AssistantFeedback })
+        val snapshots = events.filterIsInstance<AgentEvent.Snapshot>().map { it.value }
+        assertEquals(AgentExecutionPhase.RUNNING, snapshots.first().phase)
+        assertTrue(snapshots.any { it.activeToolCall && it.toolCallCount > 0 })
+        assertEquals(AgentExecutionPhase.COMPLETED, snapshots.last().phase)
+        assertEquals(3, snapshots.last().toolCallCount)
+        assertTrue(snapshots.all { it.executionKey.executionId == "execution-1" })
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
         assertFalse((events.last() as AgentEvent.Finished).successfulSilence)
         assertTrue(events.all { it.executionId == "execution-1" && it.attemptId == "attempt-1" })
@@ -1068,11 +1075,73 @@ class ReActAgentRuntimeTest {
         assertTrue(job.isCancelled)
     }
 
+    @Test
+    fun turnTimeoutWhileToolIsActiveEmitsInactiveTerminalSnapshot() = runTest {
+        val gateway = FakeGateway { _, _ ->
+            modelResponse {
+                emit(
+                    ModelResponsePart.Terminal(
+                        ModelFinishReason.TOOL_CALLS,
+                        listOf(ModelToolCall("blocking-id", "blocking", "{}")),
+                    ),
+                )
+            }
+        }
+        val blockingTool = object : ToolSource {
+            override val definition = agentTestTool("blocking")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult = awaitCancellation()
+        }
+
+        val events = runtime(gateway, turnTimeoutMillis = 10, toolTimeoutMillis = 1_000)
+            .run(request(toolSources = listOf(blockingTool)))
+            .toList()
+        val terminalSnapshot = events.filterIsInstance<AgentEvent.Snapshot>().last().value
+
+        assertTrue(events.filterIsInstance<AgentEvent.Snapshot>().any { it.value.activeToolCall })
+        assertEquals(AgentExecutionPhase.TIMED_OUT, terminalSnapshot.phase)
+        assertFalse(terminalSnapshot.activeToolCall)
+        assertEquals(AgentTerminalStatus.TIMED_OUT, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun modelFailureAfterToolCompletionEmitsInactiveTerminalSnapshot() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("lookup-id", "lookup", "{}")),
+                        ),
+                    )
+                }
+            } else {
+                throw IllegalStateException("model unavailable")
+            }
+        }
+
+        val tool = StatusTool("lookup", ToolResultStatus.SUCCESS, mutableListOf())
+        val events = runtime(gateway).run(request(toolSources = listOf(tool))).toList()
+        val terminalSnapshot = events.filterIsInstance<AgentEvent.Snapshot>().last().value
+
+        assertTrue(events.filterIsInstance<AgentEvent.Snapshot>().any { it.value.activeToolCall })
+        assertEquals(AgentExecutionPhase.FAILED, terminalSnapshot.phase)
+        assertFalse(terminalSnapshot.activeToolCall)
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+    }
+
     private fun runtime(
         gateway: FakeGateway,
         maxModelCalls: Int = 8,
         maxToolCalls: Int = 16,
         clock: Clock = Clock.systemUTC(),
+        turnTimeoutMillis: Long = 20_000,
+        toolTimeoutMillis: Long = 10_000,
     ) = ReActAgentRuntime(
         modelGateway = gateway,
         contextCompiler = ContextCompiler(
@@ -1084,7 +1153,8 @@ class ReActAgentRuntimeTest {
         historyReader = EmptyHistoryReader,
         maxModelCalls = maxModelCalls,
         maxToolCalls = maxToolCalls,
-        turnTimeoutMillis = 20_000,
+        toolTimeoutMillis = toolTimeoutMillis,
+        turnTimeoutMillis = turnTimeoutMillis,
         clock = clock,
     )
 
