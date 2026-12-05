@@ -181,31 +181,39 @@ class QqPlatformUiTest {
     }
 
     @Test
-    fun mentionOnlySwitchChangesOnlyItsPolicyField() {
+    fun mentionOnlySwitchSavesOnlyItsPolicyFieldImmediately() {
         val settings = QqPlatformSettings(wakeWords = listOf("wake"))
         val saved = AtomicReference<QqPlatformSettingsSnapshot?>()
         compose.activityRule.scenario.onActivity { activity ->
             activity.setContent {
                 ElymBotTheme(dark = false) {
                     QqPolicyEditor(QqPlatformSettingsSnapshot(3, settings), busy = false, failure = null, dismiss = {}) { revision, draft ->
-                        saved.set(QqPlatformSettingsSnapshot(revision, draft))
+                        val snapshot = QqPlatformSettingsSnapshot(revision + 1, draft)
+                        saved.set(snapshot)
+                        QqPlatformSettingsUiResult.Saved(snapshot)
                     }
                 }
             }
         }
         compose.onNodeWithText(label(R.string.elym_qq_wake)).performClick()
         compose.onNodeWithContentDescription(label(R.string.elym_qq_group_at)).performScrollTo()
-            .assertIsOff().performClick().assertIsOn()
-        compose.onNodeWithText(label(R.string.elym_save)).performScrollTo().performClick()
+            .assertIsOn().performClick().assertIsOff()
+        compose.waitUntil("QQ policy change is saved", timeoutMillis = 5_000) { saved.get() != null }
         compose.runOnIdle {
-            assertEquals(QqPlatformSettingsSnapshot(3, settings.copy(replyOnAtOnlyEnabled = true)), saved.get())
+            assertEquals(QqPlatformSettingsSnapshot(4, settings.copy(replyOnAtOnlyEnabled = false)), saved.get())
         }
     }
 
     @Test
-    fun externalPolicyUpdateKeepsOpenPickerAndDraftUntilRulesReopen() {
+    fun externalPolicyUpdateConflictsAndReloadsLatestSettingsWhenRulesReopen() {
         val initial = QqPlatformSettingsSnapshot(3, QqPlatformSettings())
-        val latest = initial.copy(revision = 4, settings = initial.settings.copy(allowedUserIds = setOf("2000")))
+        val latest = initial.copy(
+            revision = 4,
+            settings = initial.settings.copy(
+                allowedUserIds = setOf("2000"),
+                ignoreSelfMessageEnabled = true,
+            ),
+        )
         val policy = MutableStateFlow(QqPlatformSettingsUiState(available = true, snapshot = initial))
         val request = AtomicReference<QqPlatformSettingsSnapshot>()
         val current = mutableStateOf(true)
@@ -240,21 +248,21 @@ class QqPlatformUiTest {
         }
 
         val ignoreSelf = compose.onNodeWithContentDescription(label(R.string.elym_qq_ignore_self))
-        ignoreSelf.performScrollTo().assertIsOn().performClick().assertIsOff()
+        ignoreSelf.performScrollTo().assertIsOff()
         compose.onNodeWithText(label(R.string.elym_qq_allowed_senders)).performScrollTo().performClick()
         compose.onNodeWithText("Test friend").performScrollTo().performClick()
         compose.runOnIdle { policy.value = policy.value.copy(snapshot = latest) }
+        compose.onNodeWithText("Test friend").assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_done)).performScrollTo().performClick()
-        ignoreSelf.performScrollTo().assertIsOff()
-        compose.onNodeWithText(label(R.string.elym_save)).performScrollTo().performClick()
-        compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).performScrollTo().assertIsDisplayed()
+        ignoreSelf.performScrollTo().assertIsOn()
         assertEquals(
-            initial.copy(settings = initial.settings.copy(ignoreSelfMessageEnabled = false, allowedUserIds = setOf("1000"))),
+            initial.copy(settings = initial.settings.copy(allowedUserIds = setOf("1000"))),
             request.get(),
         )
 
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
-        compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).performScrollTo().assertIsDisplayed()
         compose.runOnIdle {
             entry.intValue += 1
             current.value = true
@@ -340,7 +348,8 @@ class QqPlatformUiTest {
             compose.onNodeWithContentDescription(label(R.string.elym_qq_dir_search_or_add_user)).performTextInput("1000")
             compose.onNodeWithText(label(R.string.elym_qq_dir_add)).performClick()
             compose.onNodeWithText(label(R.string.elym_done)).performScrollTo().performClick()
-            compose.onNodeWithText(label(R.string.elym_save)).performScrollTo().performClick()
+            compose.waitUntil("manual QQ sender is saved", timeoutMillis = 5_000) { request.get() != null }
+            compose.onNodeWithText(label(R.string.elym_back)).performScrollTo().performClick()
             compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).assertIsDisplayed()
             assertEquals(initial.copy(settings = initial.settings.copy(allowedUserIds = setOf("1000"))), request.get())
         } finally {
@@ -353,7 +362,7 @@ class QqPlatformUiTest {
         val identity = ToolInstallationIdentity(QqPluginId, "test-installation")
         val rules = QqPlatformSettingsSnapshot(3, QqPlatformSettings())
         val initial = QqPlatformCommandSettingsSnapshot(7, QqPlatformCommandSettings())
-        val current = QqPlatformCommandSettingsSnapshot(8, QqPlatformCommandSettings(pluginCommandsAdminOnlyEnabled = true))
+        val current = QqPlatformCommandSettingsSnapshot(8, QqPlatformCommandSettings(pluginCommandsAdminOnlyEnabled = false))
         val policy = MutableStateFlow(QqPlatformSettingsUiState(available = true, snapshot = rules))
         val requests = mutableListOf<Pair<ToolInstallationIdentity, QqPlatformCommandSettingsSnapshot>>()
         var stored = current
@@ -394,20 +403,26 @@ class QqPlatformUiTest {
         compose.runOnIdle {
             policy.value = policy.value.copy(commandSettings = QqPlatformCommandSettingsUiState(identity, initial))
         }
-        admins.performScrollTo().assertIsOff()
+        admins.performScrollTo().assertIsOn()
         denied.performScrollTo().assertIsOff().performClick()
         compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_close)).performClick()
-        admins.assertIsOn()
+        admins.performScrollTo().assertIsOff()
         denied.assertIsOff().performClick().assertIsOn()
-        admins.performScrollTo().performClick().assertIsOff()
+        admins.performScrollTo().performClick().assertIsOn()
         denied.assertIsOn()
         compose.runOnIdle {
             assertEquals(
                 listOf(
                     identity to initial.copy(settings = initial.settings.copy(replyWhenPermissionDenied = true)),
                     identity to current.copy(settings = current.settings.copy(replyWhenPermissionDenied = true)),
-                    identity to QqPlatformCommandSettingsSnapshot(9, QqPlatformCommandSettings(replyWhenPermissionDenied = true)),
+                    identity to QqPlatformCommandSettingsSnapshot(
+                        9,
+                        QqPlatformCommandSettings(
+                            pluginCommandsAdminOnlyEnabled = true,
+                            replyWhenPermissionDenied = true,
+                        ),
+                    ),
                 ),
                 requests,
             )
@@ -462,7 +477,12 @@ class QqPlatformUiTest {
                         failure = PlatformUiFailure.InvalidBinding,
                         rejection = QqPlatformSettingsRejection.INVALID_COMMAND_ALIAS,
                         dismiss = {},
-                    ) { _, _ -> }
+                    ) { _, _ ->
+                        QqPlatformSettingsUiResult.Rejected(
+                            PlatformUiFailure.InvalidBinding,
+                            QqPlatformSettingsRejection.INVALID_COMMAND_ALIAS,
+                        )
+                    }
                 }
             }
         }

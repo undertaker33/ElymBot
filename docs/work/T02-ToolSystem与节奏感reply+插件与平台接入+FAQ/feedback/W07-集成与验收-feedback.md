@@ -334,3 +334,27 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk'
 - 用户确认本次走 Stable 发行并授权创建 PR。在 T02 提交 `7125f33` 上将 App 的 Stable 默认版本更新为 `0.2.0`、`versionCode=2`。Windows 本地以仓库 Wrapper 执行 `:app:assembleRelease :app:assembleDebug --offline --console=plain`，两份 APK 均构建成功。
 - `aapt dump badging` 与 `apksigner verify --print-certs` 确认 Release 为 `com.elymbot.android`、`0.2.0 (2)`，Debug 为 `com.elymbot.android.debug`、`0.2.0-debug (2)`，两者均使用各自正式签名。与前次签名候选比较，Debug APK SHA-256 一致，Release 的 ZIP 条目仅 AGP 源码版本元数据不同。
 - Release 装入 MuMu 独立临时用户，经「设置 → 关于」确认显示 `0.2.0 (2)`，随后切回机主并删除临时用户。正式发布制品以合并后的源码为基线。
+
+<a id="t02-stable-publication-2026-12-05"></a>
+
+## 2026-12-05 · Stable 双源发布
+
+- 用户授权合并 PR #2，`main` 合并提交和 GitHub 发行标签 `v0.2.0-stable` 均指向 `f54657c`。公开制品使用 `com.elymbot.android` `0.2.0 (2)` 与 `com.elymbot.android.debug` `0.2.0-debug (2)`，随发 QQ 与定时任务签名插件 `0.1.0`。Gitee 同名正式发行 ID `1408548`。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-stable)
+- 两端四个附件均经匿名完整读取，长度和 SHA-256 与获验收的本地签名制品一致。Stable 两个新插件条目的最小宿主 `versionCode` 均为 2，原 Alpha 频道记录一致。Stable v0.1.0 到本次发行使用手动覆盖安装，迁移证据见 [Stable 同包迁移](#t02-closeout-2026-12-04)。 [Stable 更新日志](../../../../updates/stable/v0.2.0/CHANGELOG.md)
+- GitHub `release-index` 提交 `d8b797a`，Gitee `main` 提交 `0519599`。GitHub Raw CDN 缓存刷新后，两个客户端固定地址均匿名返回 HTTP 200 与同一份 12,937 字节索引，SHA-256 为 `e0fe6d0174adfb362dfce68ac76986714d17c59641b2e631ecdfc9005074fc7e`，均经 App 内正式根公钥验签。用户早先刷新时线上仅提供 Alpha 条目，Stable 发布后已核对目录条目及两端附件。
+
+<a id="t02-final-checklist-2026-12-05"></a>
+
+## 2026-12-05 · 发布后 Checklist 证据对照
+
+| 任务 | 采用的证据 |
+| --- | --- |
+| T02.04 · 宿主、媒体、任务 | W02 的 MuMu 宿主路由/授权、媒体读取与拒绝、任务忙碌排队与去重仪器测试，W04 的五类 OneBot 样本，以及 W07 的真实 QQ 纯图与图文、绑定路由和 Stable 混合投递。 [W02](W02-Android会话与投递-feedback.md) · [W04](W04-QQ平台接入-feedback.md) · [真实 QQ](#t02-live-acceptance-2026-12-04) · [Stable 混合投递](#t02-stable-mixed-2026-12-04) |
+| T02.05、T02.06 · 插件与双源更新 | W03 的真实 DEX 加载和生命周期、签名/ABI 及传输故障反例，W07 的更新检查、公开 Alpha.3 OTA 与异签拒绝、用户确认的 Gitee 备源，以及本轮 Stable 两端公开附件和固定索引。 [W03](W03-插件底座与分发-feedback.md) · [A13 用户反馈](#t02-closeout-2026-12-04) · [Stable 发行](#t02-stable-publication-2026-12-05) |
+| T02.08 · QQ 策略与收发 | W04 合成事件回归及 W07 真机私聊绑定、群聊触发、只读会话、OneBot 重连和停用恢复。QQ 完整准入、限频、已发消息候选和熄屏实际收发按用户决定归 T03。 [W04](W04-QQ平台接入-feedback.md) · [W07](#t02-live-acceptance-2026-12-04) |
+| T02.09 · 任务触发 | W05 JVM 采用合成时钟核对时区、最近一次补跑、过窗、去重及领取条件。W02 用签名插件覆盖宿主忙碌、恢复、停用和再启用，W07 用真实模型核对前台手动触发和逐目标送达。系统后台自然唤醒归 T03。 [W05](W05-主会话定时任务-feedback.md) · [W02](W02-Android会话与投递-feedback.md) · [W07](#t02-stable-mixed-2026-12-04) |
+| T02.10、T02.11 · 页面、任务与引导 | W06 的聊天提示与定向运行、正式任务及更新入口、FAQ 与两档动效证据，结合本轮 Stable 的插件详情、版本下拉、安装和风险提示复验。 [W06 记录](W06-Android页面与引导-feedback.md) |
+
+- **公开 Stable App 市场。** MuMu Android 15 独立用户安装已发布的 Release APK `0.2.0 (2)`。从「插件 → 发现」读到 QQ 和定时任务 `0.1.0`。打开 QQ 详情，验证版本位于名称右侧、下拉条目显示 `v0.1.0 · 62.7 MB`、风险提示的关闭操作返回详情、「我已知晓」进入实际下载并显示字节进度。两份插件均从公开目录下载、验签并在「已安装」显示「已启用」。QQ 容器登录仍采用 W07 的 ARM64 真机证据。
+- **T02.07 用户补验。** 用户确认在正式版 ARM64 真机主动刷新登录二维码、在已登录状态点击「退出登录」均验证通过。与原有魅族冷启动、扫码、停用恢复、重新扫码及 OneBot 重连证据一起关闭 QQ 容器与登录验收。 [冷启动](W04-QQ平台接入-feedback.md) · [真实账号](#t02-live-acceptance-2026-12-04) · [重新扫码](#t02-stable-mixed-2026-12-04)
+- **整包结项。** 用户完成 Stable 发行并要求 T02 收尾，补验确认 QQ 刷新登录二维码与退出登录通过。签名分发、正式版市场、真机交互、合成边界和独立审核证据已逐项对应 Checklist。QQ 的完整权限、限频、候选和熄屏实际收发，QQ 主会话私聊创建任务的工具准入，以及系统后台自然唤醒，沿用 T03 的范围决定。 [W08 审核](W08-独立审核-feedback.md) · [W06 回归](W06-Android页面与引导-feedback.md#t02-androidtest-closeout-2026-12-05)

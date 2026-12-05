@@ -163,3 +163,12 @@
 - QQ 绑定卡调整现有绑定与解绑操作的排列和主次。接入设置的合法编辑串行应用，退出等待待保存变更处理，冲突使用宿主返回的最新快照。沿用原有登录、权限规则与名单选择。
 - FAQ 补充主会话、人格切换、本人 QQ 私聊绑定和检查点的使用说明。投递符号移到对应消息气泡内右下，展开后显示平台及投递状态，保留已有的失败重试入口。
 - Windows 本地执行 `.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --offline --console=plain` 成功，App JVM 48/48。页面在设备上的视觉及操作验收待进行。
+
+<a id="t02-androidtest-closeout-2026-12-05"></a>
+
+## 2026-12-05 · Stable 发布后的仪器测试收尾
+
+- AndroidTest 构建发现旧 QQ 设置夹具仍返回 `Unit`，与即时保存契约不符。更新测试的回调结果、默认值与 revision 冲突、下拉选版、发布者字段及 QQ 下载风险确认。正式 App 源码沿用 `f54657c`。 [QQ 页面测试](../../../../app/src/androidTest/kotlin/com/elymbot/android/QqPlatformUiTest.kt) · [任务与更新测试](../../../../app/src/androidTest/kotlin/com/elymbot/android/TaskAndUpdateLifecycleTest.kt)
+- Windows 执行 `:app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain`，联编通过。MuMu Android 15 / x86_64 隔离用户执行 `adb shell am instrument --user <测试用户> -w -e class <定向方法> com.elymbot.android.debug.test/androidx.test.runner.AndroidJUnitRunner`。首轮 12 项中 10 项通过，覆盖即时保存、停用态编辑、版本兼容切换、立即运行、FAQ、两档动效和媒体规范化。
+- 最终重跑 `externalPolicyUpdateConflictsAndReloadsLatestSettingsWhenRulesReopen`、`commandSwitchesRequireCapabilityAndRetryFromLatestRevision` 和 `pluginDiscoveryOpensTheSelectedPublisherAndTracksTransferProgressThroughRetry`，结果 `OK (3 tests)`。合计 13 项不同的定向用例留下通过记录。本次 Debug APK SHA-256 为 `cd03080422c9ff4d14752cb52db64f1266e3b8b08e85cd3b74e8fefdb5694f4b`，最终 AndroidTest APK SHA-256 为 `05b5a7d1b2755b9d9aba8f7320df2ddccac599dd4ac425646c971b9686546834`。
+- MuMu 已切回原用户，临时用户及其 App、插件和用例数据已删除。ARM64 QQ 群聊、回执及媒体沿用 W07 真机证据。 [W07 真机验证](W07-集成与验收-feedback.md#t02-live-acceptance-2026-12-04)
