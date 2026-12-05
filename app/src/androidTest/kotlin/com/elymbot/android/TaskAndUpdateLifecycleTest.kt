@@ -279,14 +279,12 @@ class TaskAndUpdateLifecycleTest {
         compose.onNode(tab and hasText(label(R.string.elym_plugins))).performClick()
         compose.onNodeWithText(compose.activity.getString(R.string.elym_plugin_version, selected.version)).performClick()
 
-        val publisher = compose.activity.getString(
-            R.string.elym_plugin_meta_line,
-            selected.publisherId,
-            label(R.string.elym_plugin_cat_platform),
-        )
         val installLabel = compose.activity.getString(R.string.elym_plugin_install_version, selected.version)
-        compose.onNodeWithText(publisher).assertIsDisplayed()
+        compose.onNodeWithText(selected.publisherId).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(installLabel).performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithText(label(R.string.elym_plugin_qq_risk_title)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_plugin_qq_risk_message)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_plugin_qq_risk_acknowledge)).performClick()
         compose.waitUntil("selected plugin install starts", timeoutMillis = 5_000) { installCalls.get() == 1 }
 
         val totalBytes = 4L * 1024L * 1024L
@@ -419,12 +417,14 @@ class TaskAndUpdateLifecycleTest {
         compose.onNodeWithText(installV1).performScrollTo().assertIsEnabled()
         compose.onAllNodesWithText(label(R.string.elym_plugin_compatible)).assertCountEquals(2)
 
-        compose.onNodeWithText(chipV2).performScrollTo().performClick()
+        compose.onNodeWithText(chipV1).performScrollTo().performClick()
+        compose.onNodeWithText(chipV2).performClick()
         compose.onNodeWithText(requiresV2Button).performScrollTo().assertIsNotEnabled()
         compose.onAllNodesWithText(label(R.string.elym_plugin_incompatible)).assertCountEquals(2)
         compose.onNodeWithText(requiredV2Text).performScrollTo().assertIsDisplayed()
 
-        compose.onNodeWithText(chipV1).performScrollTo().performClick()
+        compose.onNodeWithText(chipV2).performScrollTo().performClick()
+        compose.onNodeWithText(chipV1).performClick()
         compose.onNodeWithText(installV1).performScrollTo().assertIsEnabled()
         compose.onAllNodesWithText(label(R.string.elym_plugin_compatible)).assertCountEquals(2)
     }
