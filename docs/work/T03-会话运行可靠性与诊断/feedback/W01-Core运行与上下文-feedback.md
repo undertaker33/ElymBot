@@ -22,6 +22,18 @@
 - Runtime 将事件交付改为单协程 `channelFlow`，并用 rendezvous channel 保持顺序及收集者背压；没有创建异步持久化写入或缓冲队列。收集者取消仍向上传播，不伪造 `Finished`。
 - 修复前的定向测试失败保留在上表，证明原始 timeout 路径会触发 Flow exception transparency；同一测试类复验通过后冻结本批待独立复核。
 
+### 2026-12-05 · T03.01 平台来源与可选设置能力
+
+- 新增 `PlatformInboundSource.REAL_TIME/BACKFILL` 和可选 `PlatformInboundSourceAwareSink`。旧 `PlatformInboundSink.accept(envelope)` 继续表示实时输入；`acceptBackfill` 要求非空策略版本、`CONTEXT_ONLY` 且不能使用成员私有历史可见性。宿主仍须在接收每条输入时复核安装、账号、路由和当前策略。
+- 新增可选 `PlatformHistoryScopeProvider`，返回宿主认证账号、当前策略版本、获准路由和该账号最后一次已送达回复的远端消息 ID/序号。该快照是补拉范围提示，不替代逐条准入；媒体来源必须在回调租约结束前由宿主复制。
+- 新增可选 `QqAutoLoginSettingsHandle`，提供独立版本的读取和更新。未实现此能力的旧插件保持现有自动登录行为；旧设置 DTO、旧 handle 抽象方法和方法签名未改。
+- 变更文件：`core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt`、`core/src/main/kotlin/com/elymbot/core/contract/QqPlatformSettingsContracts.kt`、`core/src/test/kotlin/com/elymbot/core/contract/CoreContractsTest.kt`。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| T03.01 平台来源/范围与 QQ auto-login Core API（未完成接线） | `gradlew.bat :core:test --tests com.elymbot.core.contract.CoreContractsTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；Core JVM | 通过。测试覆盖旧一参 sink 调用、实时默认来源、带版本 context-only backfill、无版本/触发态 backfill 拒绝、宿主范围/回复锚点结构及 auto-login 默认开启。 | `core/src/test/kotlin/com/elymbot/core/contract/CoreContractsTest.kt` |
+| 旧平台与 QQ settings ABI 形状 | `javap -classpath core/build/classes/kotlin/main -p -s` 检查既有 `PlatformInboundSink`、`PlatformInboundEnvelope`、`PlatformRuntimeHost`、`QqPlatformSettingsHandle`、`QqPlatformSettingsSnapshot`、`QqPlatformSettings`；同时核对改动只追加新接口/类型。 | 当前 Core 编译类；JVM descriptor | 已有入口 descriptor 保留：一参 `PlatformInboundSink.accept`、原三参 envelope 构造/copy、原 `launchGuest`、原 QQ Handle 方法及原 settings 构造/copy。未用历史插件 AAR 做运行时链接验证。 | `core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt`、`core/src/main/kotlin/com/elymbot/core/contract/QqPlatformSettingsContracts.kt` |
+
 ## 限制与待验
 
 - Checklist 的 A03/A04/A05、A07/A08/A10 尚未完成；控制 DTO 尚未接入同轮运行状态机或宿主持久化。不能据此宣称 AskUser、暂停恢复、Stop 优先或跨进程续跑已可用。

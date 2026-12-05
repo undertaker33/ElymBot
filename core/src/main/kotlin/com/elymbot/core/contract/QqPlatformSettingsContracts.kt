@@ -13,6 +13,35 @@ interface QqPlatformSettingsHandle : PluginHandle {
     ): QqPlatformSettingsUpdateResult
 }
 
+/** Optional QQ login preference; plugins without this capability keep the existing auto-login behavior. */
+interface QqAutoLoginSettingsHandle : PluginHandle {
+    val autoLoginSettings: StateFlow<QqAutoLoginSettingsSnapshot>
+
+    /** Updates the preference only if [expectedRevision] is still current. */
+    suspend fun updateAutoLogin(
+        enabled: Boolean,
+        expectedRevision: Long,
+    ): QqAutoLoginSettingsUpdateResult
+}
+
+data class QqAutoLoginSettingsSnapshot(
+    val revision: Long,
+    /** Missing values in older stores default to true to preserve existing startup behavior. */
+    val enabled: Boolean = true,
+)
+
+sealed interface QqAutoLoginSettingsUpdateResult {
+    data class Saved(val snapshot: QqAutoLoginSettingsSnapshot) : QqAutoLoginSettingsUpdateResult
+
+    data class Conflict(val current: QqAutoLoginSettingsSnapshot) : QqAutoLoginSettingsUpdateResult
+
+    data class Rejected(val reason: QqAutoLoginSettingsRejection) : QqAutoLoginSettingsUpdateResult
+}
+
+enum class QqAutoLoginSettingsRejection {
+    STORE_UNAVAILABLE,
+}
+
 data class QqPlatformSettingsSnapshot(
     val revision: Long,
     val settings: QqPlatformSettings,

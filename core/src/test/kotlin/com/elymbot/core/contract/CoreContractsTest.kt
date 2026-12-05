@@ -1,5 +1,6 @@
 package com.elymbot.core.contract
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -100,5 +101,98 @@ class CoreContractsTest {
         assertEquals(AgentExecutionPhase.WAITING_FOR_ANSWER, event.value.phase)
         assertEquals(2, event.value.modelCallCount)
         assertEquals(3, event.value.toolCallCount)
+    }
+
+    @Test
+    fun legacyPlatformSinkKeepsLiveCallShapeAndBackfillIsExplicit() = runBlocking {
+        val route = MessageRoute("qq", "private:friend-8", "account-2", "friend-8")
+        val message = AgentMessage(
+            messageId = "message-21",
+            origin = route,
+            segments = listOf(AgentMessageSegment.Text("history")),
+        )
+        val envelope = PlatformInboundEnvelope(
+            message = message,
+            processing = PlatformInboundProcessing.TRIGGER_AGENT,
+            historyVisibility = PlatformHistoryVisibility.PRIVATE,
+        )
+        val legacySink: PlatformInboundSink = PlatformInboundSink { PlatformInboundResult.Accepted }
+        assertEquals(PlatformInboundResult.Accepted, legacySink.accept(envelope))
+
+        val calls = mutableListOf<Pair<PlatformInboundSource, String?>>()
+        val sourceAwareSink = object : PlatformInboundSourceAwareSink {
+            override suspend fun accept(
+                message: PlatformInboundEnvelope,
+                source: PlatformInboundSource,
+                policyRevision: String?,
+            ): PlatformInboundResult {
+                calls += source to policyRevision
+                return PlatformInboundResult.Accepted
+            }
+        }
+
+        assertEquals(PlatformInboundResult.Accepted, sourceAwareSink.accept(envelope))
+        assertEquals(
+            listOf(PlatformInboundSource.REAL_TIME to null),
+            calls,
+        )
+
+        val backfillEnvelope = envelope.copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
+        assertEquals(
+            PlatformInboundResult.Accepted,
+            sourceAwareSink.acceptBackfill(backfillEnvelope, "policy-7"),
+        )
+        assertEquals(
+            listOf(
+                PlatformInboundSource.REAL_TIME to null,
+                PlatformInboundSource.BACKFILL to "policy-7",
+            ),
+            calls,
+        )
+
+        var missingRevisionRejected = false
+        try {
+            sourceAwareSink.acceptBackfill(backfillEnvelope, " ")
+        } catch (_: IllegalArgumentException) {
+            missingRevisionRejected = true
+        }
+        assertTrue(missingRevisionRejected)
+
+        var triggerBackfillRejected = false
+        try {
+            sourceAwareSink.acceptBackfill(envelope, "policy-7")
+        } catch (_: IllegalArgumentException) {
+            triggerBackfillRejected = true
+        }
+        assertTrue(triggerBackfillRejected)
+
+        val publicGroupScope = PlatformHistoryScope(
+            route = MessageRoute("qq", "group:group-4", "account-2"),
+            historyVisibility = PlatformHistoryVisibility.GROUP_PUBLIC,
+            lastOwnReplyMessageId = "reply-18",
+            lastOwnReplyMessageSequence = 37,
+        )
+        val scopeSnapshot = PlatformHistoryScopeSnapshot(
+            verifiedAccountId = "account-2",
+            policyRevision = "policy-7",
+            scopes = listOf(publicGroupScope),
+        )
+        assertEquals("account-2", scopeSnapshot.verifiedAccountId)
+        assertEquals("policy-7", scopeSnapshot.policyRevision)
+        assertEquals("reply-18", scopeSnapshot.scopes.single().lastOwnReplyMessageId)
+        assertEquals(37L, scopeSnapshot.scopes.single().lastOwnReplyMessageSequence)
+    }
+
+    @Test
+    fun optionalQqAutoLoginSettingsDefaultsEnabledWithoutChangingLegacySettingsShape() {
+        val legacySettings = QqPlatformSettings(
+            allowedPrivateUserIds = setOf("friend-8"),
+        )
+        val legacySnapshot = QqPlatformSettingsSnapshot(revision = 3, settings = legacySettings)
+        val autoLoginSnapshot = QqAutoLoginSettingsSnapshot(revision = 0)
+
+        assertEquals(legacySettings, legacySnapshot.settings)
+        assertEquals(3L, legacySnapshot.revision)
+        assertTrue(autoLoginSnapshot.enabled)
     }
 }
