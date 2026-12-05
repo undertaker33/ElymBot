@@ -5,6 +5,7 @@ import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolExecutionErrorCode
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import kotlinx.coroutines.async
@@ -218,10 +219,9 @@ class ReplyToolSourceTest {
         })
         val arguments = """{"messages":[{"text":"same text"}]}"""
 
-        assertEquals(
-            ToolResultStatus.REJECTED,
-            correctable.execute(replyCall("rejected", arguments), executionContext(step = 0)) {}.status,
-        )
+        val rejected = correctable.execute(replyCall("rejected", arguments), executionContext(step = 0)) {}
+        assertEquals(ToolResultStatus.REJECTED, rejected.status)
+        assertEquals(ToolExecutionErrorCode.REPLY_INVALID_REQUEST, rejected.executionError!!.code)
         assertEquals(
             ToolResultStatus.SUCCESS,
             correctable.execute(replyCall("corrected", arguments), executionContext(step = 1)) {}.status,
@@ -234,10 +234,9 @@ class ReplyToolSourceTest {
             uncertainAttempts += 1
             ReplySubmissionResult.Failed(com.elymbot.core.contract.ReplyFailureCode.PERSISTENCE)
         })
-        assertEquals(
-            ToolResultStatus.FAILED,
-            uncertain.execute(replyCall("failed", arguments), executionContext(step = 0)) {}.status,
-        )
+        val failed = uncertain.execute(replyCall("failed", arguments), executionContext(step = 0)) {}
+        assertEquals(ToolResultStatus.FAILED, failed.status)
+        assertEquals(ToolExecutionErrorCode.REPLY_OUTCOME_UNKNOWN, failed.executionError!!.code)
         val repeatedUnknown = uncertain.execute(replyCall("failed-again", arguments), executionContext(step = 1)) {}
         assertEquals(ToolResultStatus.FAILED, repeatedUnknown.status)
         assertTrue(repeatedUnknown.content.contains("not submitted again"))

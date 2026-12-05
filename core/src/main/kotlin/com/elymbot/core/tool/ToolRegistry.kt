@@ -9,10 +9,16 @@ import com.elymbot.core.contract.ToolAccessPolicy
 import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolExecutionError
+import com.elymbot.core.contract.ToolExecutionErrorCode
 import com.elymbot.core.contract.ToolExecutionResult
 import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.ToolEffectCertainty
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.contract.ToolRegistrationOwner
+import com.elymbot.core.contract.ToolQueryReceipt
+import com.elymbot.core.contract.ToolRetryDisposition
+import com.elymbot.core.contract.ToolProgress
 import com.elymbot.core.contract.ToolResultMaterialization
 import com.elymbot.core.contract.ToolResultMaterializer
 import com.elymbot.core.contract.ToolResultPersistenceStatus
@@ -44,10 +50,18 @@ class ToolRegistry(
     private val resultMaterializer: ToolResultMaterializer = DefaultToolResultMaterializer(),
 ) {
     private val registrationsByName: Map<String, ToolRegistration>
+    private val toolQuerySource = ToolQueryToolSource()
+    private val pluginToolsRequireQuery: Boolean
 
     init {
         require(executionTimeoutMillis > 0)
-        val allRegistrations = sources.map { ToolRegistration(it) } + registrations
+        val providedRegistrations = sources.map { ToolRegistration(it) } + registrations
+        pluginToolsRequireQuery = providedRegistrations.any { it.owner is ToolRegistrationOwner.Plugin }
+        val allRegistrations = if (pluginToolsRequireQuery) {
+            providedRegistrations + ToolRegistration(toolQuerySource)
+        } else {
+            providedRegistrations
+        }
         val duplicateIds = allRegistrations.groupBy { it.source.definition.id }.filterValues { it.size > 1 }.keys
         require(duplicateIds.isEmpty()) { "Tool source IDs must be unique." }
         val duplicateNames = allRegistrations.groupBy { it.source.definition.name }.filterValues { it.size > 1 }.keys
@@ -55,8 +69,8 @@ class ToolRegistry(
         require(allRegistrations.all { it.source.definition.id.isNotBlank() && it.source.definition.name.isNotBlank() }) {
             "Tool source IDs and names must not be blank."
         }
-        require(allRegistrations.all { registration -> parseSchema(registration.source.definition.parametersJsonSchema) != null }) {
-            "Tool parameter schemas must be JSON objects."
+        require(allRegistrations.all { registration -> isValidSchema(registration.source.definition.parametersJsonSchema) }) {
+            "Tool parameter schemas must be supported JSON objects."
         }
         registrationsByName = allRegistrations.associateBy { it.source.definition.name }
     }
@@ -65,10 +79,19 @@ class ToolRegistry(
     fun definitionsFor(scope: ToolScope): List<ToolDefinition> = definitionsFor(ToolAccessContext(scope))
 
     /** Full request context is required when advertising route- or instance-bound plugin tools. */
-    fun definitionsFor(context: ToolAccessContext): List<ToolDefinition> = registrationsByName.values
+    fun definitionsFor(context: ToolAccessContext): List<ToolDefinition> = definitionsFor(context, emptySet())
+
+    /** Plugin tools are advertised only after the registry issued a matching ToolQuery receipt. */
+    internal fun definitionsFor(
+        context: ToolAccessContext,
+        queryReceipts: Set<ToolQueryReceipt>,
+    ): List<ToolDefinition> = registrationsByName.values
         .filter { registration ->
-            context.scope in registration.source.definition.scopes &&
-                canAdvertise(registration, context.withInstallation(registration.installationIdentity()))
+            val definition = registration.source.definition
+            definition.scopes.isNotEmpty() && context.scope in definition.scopes &&
+                hasMatchingQueryReceipt(registration, context, queryReceipts) &&
+                (registration.source === toolQuerySource ||
+                    canAdvertise(registration, context.withInstallation(registration.installationIdentity())))
         }
         .map { it.source.definition }
 
@@ -95,36 +118,135 @@ class ToolRegistry(
         call: ModelToolCall,
         context: ToolExecutionContext,
         onExecutionState: suspend (Boolean) -> Unit = {},
-    ): ToolResultMaterialization {
-        if (call.callId.isBlank()) return inlineMaterialization(rejected(call.callId, "Missing tool call ID."))
-        val registration = registrationsByName[call.name]
-            ?: return inlineMaterialization(rejected(call.callId, "Unknown tool."))
-        val definition = registration.source.definition
-        if (context.scope !in definition.scopes) {
-            return inlineMaterialization(rejected(call.callId, "Tool is not available in this session."))
-        }
-        val validationError = validateArguments(definition, call.argumentsJson)
-        if (validationError != null) return inlineMaterialization(rejected(call.callId, validationError))
+    ): ToolResultMaterialization = executeObserved(
+        call = call,
+        context = context,
+        queryReceipts = emptySet(),
+        onExecutionState = onExecutionState,
+        onProgress = {},
+    ).materialization
 
-        val registeredContext = context.copy(installationIdentity = registration.installationIdentity())
+    /**
+     * Host-runtime path that preserves query receipts separately from the plugin-facing result ABI.
+     * Receipts are created only by the reserved ToolQuery implementation below.
+     */
+    internal suspend fun executeObserved(
+        call: ModelToolCall,
+        context: ToolExecutionContext,
+        queryReceipts: Set<ToolQueryReceipt>,
+        onExecutionState: suspend (Boolean) -> Unit,
+        onProgress: suspend (ToolProgress) -> Unit,
+    ): ToolRegistryExecution {
+        if (call.name == ToolQueryToolSource.TOOL_NAME && pluginToolsRequireQuery) {
+            return executeToolQuery(call, context, onExecutionState)
+        }
+        return ToolRegistryExecution(
+            materialization = executeMaterializedInternal(
+                call = call,
+                context = context,
+                queryReceipts = queryReceipts,
+                onExecutionState = onExecutionState,
+                onProgress = onProgress,
+            ),
+        )
+    }
+
+    private suspend fun executeMaterializedInternal(
+        call: ModelToolCall,
+        context: ToolExecutionContext,
+        queryReceipts: Set<ToolQueryReceipt>,
+        onExecutionState: suspend (Boolean) -> Unit,
+        onProgress: suspend (ToolProgress) -> Unit,
+    ): ToolResultMaterialization {
+        if (call.callId.isBlank()) {
+            return inlineMaterialization(rejected(
+                call.callId,
+                "Missing tool call ID.",
+                ToolExecutionErrorCode.MISSING_CALL_ID,
+            ))
+        }
+        val registration = registrationsByName[call.name]
+            ?: return inlineMaterialization(rejected(
+                call.callId,
+                "Unknown or uninstalled tool.",
+                ToolExecutionErrorCode.UNKNOWN_TOOL,
+            ))
+        val definition = registration.source.definition
+        if (definition.scopes.isEmpty()) {
+            return inlineMaterialization(rejected(
+                call.callId,
+                "Tool has no declared access capability.",
+                ToolExecutionErrorCode.CAPABILITY_UNDECLARED,
+            ))
+        }
+        if (context.scope !in definition.scopes) {
+            return inlineMaterialization(rejected(
+                call.callId,
+                "Tool is not available in this session.",
+                ToolExecutionErrorCode.SESSION_NOT_AUTHORIZED,
+            ))
+        }
+        if (!hasMatchingQueryReceipt(registration, context, queryReceipts)) {
+            return inlineMaterialization(rejected(
+                call.callId,
+                "ToolQuery is required before using this plugin tool.",
+                ToolExecutionErrorCode.TOOL_QUERY_REQUIRED,
+            ))
+        }
+        val validation = validateArguments(definition, call.argumentsJson)
+        if (validation != null) return inlineMaterialization(rejected(call.callId, validation.message, validation.code))
+
+        val registeredContext = context.withInstallation(registration.installationIdentity())
         val callerJob = currentCoroutineContext()[Job]
         var started = false
+        var progressEvents = 0
         val executionResult = try {
             onExecutionState(true)
             started = true
             withTimeout(executionTimeoutMillis) {
-                when (authorize(registration, registeredContext)) {
-                    ToolAccessDecision.Allowed -> registration.source.execute(call, registeredContext) { _ -> }
-                    is ToolAccessDecision.Rejected -> rejected(call.callId, "Tool access is not available.")
+                when (val decision = authorize(registration, registeredContext)) {
+                    ToolAccessDecision.Allowed -> registration.source.execute(call, registeredContext) { progress ->
+                        if (progressEvents < MAX_PROGRESS_EVENTS_PER_CALL) {
+                            sanitizeProgress(progress.text)?.let { safeText ->
+                                progressEvents += 1
+                                try {
+                                    onProgress(ToolProgress(safeText))
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    // Observation failures must not change the tool's outcome.
+                                }
+                            }
+                        }
+                    }.withFallbackError().withBoundedFailureText()
+                    is ToolAccessDecision.Rejected -> rejected(
+                        call.callId,
+                        denialMessage(decision.reason),
+                        executionErrorCode(decision.reason),
+                    )
                 }
             }
         } catch (timeout: TimeoutCancellationException) {
             if (callerJob?.isActive == false) throw timeout
             ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "Tool execution timed out.")
+                .withExecutionError(
+                    ToolExecutionError(
+                        ToolExecutionErrorCode.EXECUTION_TIMED_OUT,
+                        ToolRetryDisposition.VERIFY_BEFORE_RETRY,
+                        ToolEffectCertainty.UNKNOWN,
+                    ),
+                )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "Tool execution failed.")
+                .withExecutionError(
+                    ToolExecutionError(
+                        ToolExecutionErrorCode.EXECUTION_FAILED,
+                        ToolRetryDisposition.VERIFY_BEFORE_RETRY,
+                        ToolEffectCertainty.UNKNOWN,
+                    ),
+                )
         } finally {
             if (started) {
                 try {
@@ -137,7 +259,7 @@ class ToolRegistry(
         if (isTrustedToolResultReader(registration)) {
             return inlineMaterialization(executionResult)
         }
-        return try {
+        val materialization = try {
             resultMaterializer.materialize(registeredContext, executionResult)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -150,6 +272,295 @@ class ToolRegistry(
                 failureCode = ToolResultStoreErrorCode.STORAGE_UNAVAILABLE,
             )
         }
+        val storedError = when {
+            materialization.persistenceStatus != ToolResultPersistenceStatus.FAILED -> executionResult.executionError
+            executionResult.status == ToolResultStatus.SUCCESS -> ToolExecutionError(
+                ToolExecutionErrorCode.RESULT_STORAGE_FAILED,
+                ToolRetryDisposition.VERIFY_BEFORE_RETRY,
+                ToolEffectCertainty.UNKNOWN,
+            )
+            else -> executionResult.executionError
+        }
+        return if (storedError == null) {
+            materialization
+        } else {
+            materialization.copy(modelResult = materialization.modelResult.withExecutionError(storedError))
+        }
+    }
+
+    private suspend fun executeToolQuery(
+        call: ModelToolCall,
+        context: ToolExecutionContext,
+        onExecutionState: suspend (Boolean) -> Unit,
+    ): ToolRegistryExecution {
+        if (call.callId.isBlank()) {
+            return ToolRegistryExecution(inlineMaterialization(
+                rejected(call.callId, "Missing tool call ID.", ToolExecutionErrorCode.MISSING_CALL_ID),
+            ))
+        }
+        val registration = registrationsByName[ToolQueryToolSource.TOOL_NAME]
+            ?: return ToolRegistryExecution(inlineMaterialization(
+                rejected(call.callId, "ToolQuery is unavailable.", ToolExecutionErrorCode.UNKNOWN_TOOL),
+            ))
+        val validation = validateArguments(registration.source.definition, call.argumentsJson)
+        if (validation != null) {
+            return ToolRegistryExecution(inlineMaterialization(
+                rejected(call.callId, validation.message, validation.code),
+            ))
+        }
+        val arguments = parseObject(call.argumentsJson) ?: JsonObject(emptyMap())
+        val targetName = (arguments["toolName"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val callerJob = currentCoroutineContext()[Job]
+        var started = false
+        return try {
+            onExecutionState(true)
+            started = true
+            withTimeout(executionTimeoutMillis) {
+                val candidates = registrationsByName.values.filter { candidate ->
+                    candidate.owner is ToolRegistrationOwner.Plugin &&
+                        (targetName == null || candidate.source.definition.name == targetName)
+                }
+                val targets = candidates.take(MAX_QUERY_TOOLS)
+                val inspected = targets.map { candidate -> inspectForQuery(candidate, context) }
+                val queryReceipts = inspected.mapNotNull { it.receipt }.toSet()
+                val results = inspected.map { it.item }.toMutableList()
+                if (targetName != null && targets.none { it.source.definition.name == targetName }) {
+                    results += ToolQueryItem(targetName, "unknown_or_uninstalled")
+                }
+                val content = encodeQueryResults(results, truncated = candidates.size > targets.size)
+                ToolRegistryExecution(
+                    materialization = inlineMaterialization(
+                        ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, content),
+                    ),
+                    queryReceipts = queryReceipts,
+                )
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            if (callerJob?.isActive == false) throw timeout
+            ToolRegistryExecution(inlineMaterialization(
+                ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "ToolQuery timed out.")
+                    .withExecutionError(
+                        ToolExecutionError(
+                            ToolExecutionErrorCode.EXECUTION_TIMED_OUT,
+                            ToolRetryDisposition.SAFE_TO_RETRY,
+                            ToolEffectCertainty.NO_EFFECT,
+                        ),
+                    ),
+            ))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ToolRegistryExecution(inlineMaterialization(
+                ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "ToolQuery failed.")
+                    .withExecutionError(
+                        ToolExecutionError(
+                            ToolExecutionErrorCode.EXECUTION_FAILED,
+                            ToolRetryDisposition.SAFE_TO_RETRY,
+                            ToolEffectCertainty.NO_EFFECT,
+                        ),
+                    ),
+            ))
+        } finally {
+            if (started) {
+                try {
+                    onExecutionState(false)
+                } catch (cancelled: CancellationException) {
+                    if (callerJob?.isActive != false) throw cancelled
+                }
+            }
+        }
+    }
+
+    private suspend fun inspectForQuery(
+        registration: ToolRegistration,
+        context: ToolExecutionContext,
+    ): ToolQueryInspection {
+        val definition = registration.source.definition
+        val owner = registration.owner as ToolRegistrationOwner.Plugin
+        val identity = owner.installation
+        val accessContext = context.withInstallation(identity).toAccessContext()
+        val denial = when {
+            definition.scopes.isEmpty() -> ToolAccessDenial.CAPABILITY_UNDECLARED
+            context.scope !in definition.scopes -> ToolAccessDenial.SESSION_NOT_AUTHORIZED
+            else -> when (val decision = authorize(registration, context.withInstallation(identity))) {
+                is ToolAccessDecision.Rejected -> decision.reason
+                ToolAccessDecision.Allowed -> if (canAdvertise(registration, accessContext.withInstallation(identity))) {
+                    null
+                } else {
+                    ToolAccessDenial.ROUTE_NOT_AUTHORIZED
+                }
+            }
+        }
+        if (denial != null) return ToolQueryInspection(
+            item = ToolQueryItem(definition.name, queryStatus(denial)),
+            receipt = null,
+        )
+        val receipt = if (context.sessionId.isNotBlank() && context.executionId.isNotBlank() &&
+            context.attemptId.isNotBlank()
+        ) {
+            ToolQueryReceipt(
+                toolId = definition.id,
+                toolName = definition.name,
+                installationIdentity = identity,
+                sessionId = context.sessionId,
+                executionId = context.executionId,
+                attemptId = context.attemptId,
+                turnSequence = context.turnSequence,
+                scope = context.scope,
+            )
+        } else {
+            null
+        }
+        return ToolQueryInspection(
+            item = ToolQueryItem(definition.name, if (receipt == null) "query_context_incomplete" else "available"),
+            receipt = receipt,
+        )
+    }
+
+    private fun encodeQueryResults(items: List<ToolQueryItem>, truncated: Boolean): String {
+        val encodedItems = items.map { item ->
+            JsonObject(
+                buildMap {
+                    put("toolName", JsonPrimitive(item.toolName))
+                    put("status", JsonPrimitive(item.status))
+                },
+            )
+        }
+        return JsonObject(
+            mapOf(
+                "tools" to JsonArray(encodedItems),
+                "truncated" to JsonPrimitive(truncated),
+            ),
+        ).toString()
+    }
+
+    private fun queryStatus(denial: ToolAccessDenial): String = when (denial) {
+        ToolAccessDenial.CAPABILITY_UNDECLARED -> "capability_undeclared"
+        ToolAccessDenial.TOOL_QUERY_REQUIRED -> "query_required"
+        ToolAccessDenial.TOOL_UNINSTALLED -> "uninstalled"
+        ToolAccessDenial.TOOL_DISABLED -> "disabled"
+        ToolAccessDenial.INSTALLATION_INACTIVE -> "installation_inactive"
+        ToolAccessDenial.INSTALLATION_REPLACED -> "installation_replaced"
+        ToolAccessDenial.INSTALLATION_UNAVAILABLE -> "installation_unavailable"
+        ToolAccessDenial.ROUTE_NOT_AUTHORIZED -> "source_denied"
+        ToolAccessDenial.SESSION_NOT_AUTHORIZED -> "session_denied"
+        ToolAccessDenial.PRECONDITION_MISSING -> "precondition_missing"
+        ToolAccessDenial.HOST_AUTHORITY_REQUIRED -> "host_authority_required"
+    }
+
+    private fun hasMatchingQueryReceipt(
+        registration: ToolRegistration,
+        context: ToolAccessContext,
+        receipts: Set<ToolQueryReceipt>,
+    ): Boolean {
+        val installation = (registration.owner as? ToolRegistrationOwner.Plugin)?.installation ?: return true
+        val definition = registration.source.definition
+        return receipts.any { receipt ->
+            receipt.toolId == definition.id &&
+                receipt.toolName == definition.name &&
+                receipt.installationIdentity == installation &&
+                receipt.sessionId == context.sessionId &&
+                receipt.executionId == context.executionId &&
+                receipt.attemptId == context.attemptId &&
+                receipt.turnSequence == context.turnSequence &&
+                receipt.scope == context.scope
+        }
+    }
+
+    private fun hasMatchingQueryReceipt(
+        registration: ToolRegistration,
+        context: ToolExecutionContext,
+        receipts: Set<ToolQueryReceipt>,
+    ): Boolean = hasMatchingQueryReceipt(registration, context.toAccessContext(), receipts)
+
+    private fun executionErrorCode(denial: ToolAccessDenial): ToolExecutionErrorCode = when (denial) {
+        ToolAccessDenial.HOST_AUTHORITY_REQUIRED -> ToolExecutionErrorCode.HOST_AUTHORITY_REQUIRED
+        ToolAccessDenial.CAPABILITY_UNDECLARED -> ToolExecutionErrorCode.CAPABILITY_UNDECLARED
+        ToolAccessDenial.TOOL_QUERY_REQUIRED -> ToolExecutionErrorCode.TOOL_QUERY_REQUIRED
+        ToolAccessDenial.TOOL_UNINSTALLED -> ToolExecutionErrorCode.TOOL_UNINSTALLED
+        ToolAccessDenial.TOOL_DISABLED -> ToolExecutionErrorCode.TOOL_DISABLED
+        ToolAccessDenial.INSTALLATION_INACTIVE -> ToolExecutionErrorCode.INSTALLATION_INACTIVE
+        ToolAccessDenial.INSTALLATION_REPLACED -> ToolExecutionErrorCode.INSTALLATION_REPLACED
+        ToolAccessDenial.INSTALLATION_UNAVAILABLE -> ToolExecutionErrorCode.INSTALLATION_UNAVAILABLE
+        ToolAccessDenial.ROUTE_NOT_AUTHORIZED -> ToolExecutionErrorCode.ROUTE_NOT_AUTHORIZED
+        ToolAccessDenial.SESSION_NOT_AUTHORIZED -> ToolExecutionErrorCode.SESSION_NOT_AUTHORIZED
+        ToolAccessDenial.PRECONDITION_MISSING -> ToolExecutionErrorCode.PRECONDITION_MISSING
+    }
+
+    private fun denialMessage(denial: ToolAccessDenial): String = when (denial) {
+        ToolAccessDenial.HOST_AUTHORITY_REQUIRED -> "Tool host authority is unavailable."
+        ToolAccessDenial.CAPABILITY_UNDECLARED -> "Tool has no declared access capability."
+        ToolAccessDenial.TOOL_QUERY_REQUIRED -> "ToolQuery is required before using this plugin tool."
+        ToolAccessDenial.TOOL_UNINSTALLED -> "Tool plugin is not installed."
+        ToolAccessDenial.TOOL_DISABLED -> "Tool plugin is disabled."
+        ToolAccessDenial.INSTALLATION_INACTIVE -> "Tool plugin installation is inactive."
+        ToolAccessDenial.INSTALLATION_REPLACED -> "Tool plugin installation changed; query its current state."
+        ToolAccessDenial.INSTALLATION_UNAVAILABLE -> "Tool plugin installation is unavailable."
+        ToolAccessDenial.ROUTE_NOT_AUTHORIZED -> "The current source is not authorized for this tool."
+        ToolAccessDenial.SESSION_NOT_AUTHORIZED -> "Tool is not available in this session."
+        ToolAccessDenial.PRECONDITION_MISSING -> "A required tool precondition is not satisfied."
+    }
+
+    private fun ToolExecutionResult.withFallbackError(): ToolExecutionResult {
+        if (executionError != null || status == ToolResultStatus.SUCCESS) return this
+        val code = if (status == ToolResultStatus.REJECTED) {
+            ToolExecutionErrorCode.SOURCE_REJECTED
+        } else {
+            ToolExecutionErrorCode.EXECUTION_FAILED
+        }
+        return withExecutionError(
+            ToolExecutionError(
+                code = code,
+                retryDisposition = if (status == ToolResultStatus.REJECTED) {
+                    ToolRetryDisposition.DO_NOT_RETRY
+                } else {
+                    ToolRetryDisposition.VERIFY_BEFORE_RETRY
+                },
+                effectCertainty = if (status == ToolResultStatus.REJECTED) {
+                    ToolEffectCertainty.NO_EFFECT
+                } else {
+                    ToolEffectCertainty.UNKNOWN
+                },
+            ),
+        )
+    }
+
+    private fun ToolExecutionResult.withBoundedFailureText(): ToolExecutionResult {
+        if (status == ToolResultStatus.SUCCESS) return this
+        if (content.length > MAX_TOOL_FAILURE_INPUT_CHARACTERS) {
+            return withFailureContent(
+                if (status == ToolResultStatus.REJECTED) "Tool request was rejected; detail omitted."
+                else "Tool execution failed; detail omitted.",
+            )
+        }
+        var safeContent = content
+        for (pattern in SENSITIVE_ERROR_PATTERNS) safeContent = pattern.replace(safeContent, "[redacted]")
+        safeContent = safeContent
+            .replace(Regex("[\\r\\n\\t]+"), " ")
+            .filterNot(Char::isISOControl)
+            .replace(MULTIPLE_WHITESPACE, " ")
+            .trim()
+            .take(MAX_TOOL_FAILURE_CHARACTERS)
+        if (safeContent.isEmpty()) {
+            safeContent = if (status == ToolResultStatus.REJECTED) "Tool request was rejected." else "Tool execution failed."
+        }
+        return withFailureContent(safeContent)
+    }
+
+    private fun ToolExecutionResult.withFailureContent(safeContent: String): ToolExecutionResult {
+        val structured = executionError
+        val updated = copy(content = safeContent)
+        return if (structured == null) updated else updated.withExecutionError(structured)
+    }
+
+    private fun sanitizeProgress(raw: String): String? {
+        if (raw.isBlank() || raw.length > MAX_PROGRESS_INPUT_CHARACTERS) return null
+        if (raw.any { it == '\n' || it == '\r' || it.isISOControl() }) return null
+        if (SENSITIVE_PROGRESS_MARKERS.any { it.containsMatchIn(raw) }) return null
+        val normalized = raw.trim().replace(MULTIPLE_WHITESPACE, " ")
+        if (normalized.isEmpty() || normalized.length > MAX_PROGRESS_TEXT_CHARACTERS) return null
+        if (normalized.any { it !in SAFE_PROGRESS_CHARACTERS }) return null
+        return normalized
     }
 
     private fun inlineMaterialization(result: ToolExecutionResult) =
@@ -159,15 +570,30 @@ class ToolRegistry(
         registration.owner == ToolRegistrationOwner.Host &&
             registration.source.javaClass == ToolResultReadToolSource::class.java
 
-    private fun validateArguments(definition: ToolDefinition, raw: String): String? {
+    private fun validateArguments(definition: ToolDefinition, raw: String): ValidationIssue? {
         val schema = parseSchema(definition.parametersJsonSchema)
-            ?: return "Tool schema is invalid."
+            ?: return ValidationIssue("Tool schema is invalid.", ToolExecutionErrorCode.INVALID_SCHEMA)
+        if (raw.length > MAX_TOOL_ARGUMENT_CHARACTERS) {
+            return ValidationIssue("Tool arguments exceed the size limit.", ToolExecutionErrorCode.INVALID_ARGUMENTS)
+        }
         val arguments = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
-            ?: return "Tool arguments must be a JSON object."
-        return schemaError(arguments, schema, "arguments")
+            ?: return ValidationIssue("Tool arguments must be a JSON object.", ToolExecutionErrorCode.INVALID_ARGUMENTS)
+        return schemaError(arguments, schema, "arguments")?.let {
+            ValidationIssue(it, ToolExecutionErrorCode.INVALID_ARGUMENTS)
+        }
     }
 
-    private fun schemaError(value: JsonElement, schema: JsonObject, path: String): String? {
+    private fun schemaError(value: JsonElement, schema: JsonObject, path: String, depth: Int = 0): String? {
+        if (depth > MAX_SCHEMA_DEPTH) return "$path exceeds the schema nesting limit."
+        if ("const" in schema && schema["const"] != value) return "$path does not match the required value."
+        val oneOf = schema["oneOf"] as? JsonArray
+        if (oneOf != null) {
+            val matches = oneOf.count { branch ->
+                val branchObject = branch as? JsonObject ?: return@count false
+                schemaError(value, branchObject, path, depth + 1) == null
+            }
+            if (matches != 1) return "$path must match exactly one allowed schema."
+        }
         val expectedType = (schema["type"] as? JsonPrimitive)?.contentOrNull
         val typeMatches = when (expectedType) {
             null -> true
@@ -197,10 +623,10 @@ class ToolRegistry(
                 for ((name, propertyValue) in value) {
                     val propertySchema = properties[name] as? JsonObject
                     if (propertySchema != null) {
-                        schemaError(propertyValue, propertySchema, "$path.$name")?.let { return it }
+                        schemaError(propertyValue, propertySchema, "$path.$name", depth + 1)?.let { return it }
                     }
                     if (name !in properties && additional is JsonObject) {
-                        schemaError(propertyValue, additional, "$path.$name")?.let { return it }
+                        schemaError(propertyValue, additional, "$path.$name", depth + 1)?.let { return it }
                     }
                 }
             }
@@ -213,7 +639,7 @@ class ToolRegistry(
                 val itemSchema = schema["items"] as? JsonObject
                 if (itemSchema != null) {
                     value.forEachIndexed { index, item ->
-                        schemaError(item, itemSchema, "$path[$index]")?.let { return it }
+                        schemaError(item, itemSchema, "$path[$index]", depth + 1)?.let { return it }
                     }
                 }
             }
@@ -225,6 +651,13 @@ class ToolRegistry(
                     val maximum = schema["maxLength"]?.asIntOrNull()
                     if (minimum != null && length < minimum) return "$path must contain at least $minimum character(s)."
                     if (maximum != null && length > maximum) return "$path exceeds the character limit."
+                    val pattern = (schema["pattern"] as? JsonPrimitive)?.contentOrNull
+                    if (pattern != null) {
+                        if (length > MAX_PATTERN_INPUT_CHARACTERS) return "$path exceeds the pattern input limit."
+                        if (!runCatching { Regex(pattern).containsMatchIn(value.content) }.getOrDefault(false)) {
+                            return "$path does not match the required pattern."
+                        }
+                    }
                 } else {
                     val numeric = value.doubleOrNull
                     val minimum = schema["minimum"]?.doubleOrNull()
@@ -243,7 +676,74 @@ class ToolRegistry(
     private fun JsonElement.doubleOrNull(): Double? = (this as? JsonPrimitive)?.doubleOrNull
 
     private fun parseSchema(raw: String): JsonObject? =
+        if (raw.length > MAX_SCHEMA_CHARACTERS) null else runCatching {
+            Json.parseToJsonElement(raw) as? JsonObject
+        }.getOrNull()
+
+    private fun parseObject(raw: String): JsonObject? =
         runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+
+    private fun isValidSchema(raw: String): Boolean {
+        val schema = parseSchema(raw) ?: return false
+        return isValidSchema(schema, 0)
+    }
+
+    private fun isValidSchema(schema: JsonObject, depth: Int): Boolean {
+        if (depth > MAX_SCHEMA_DEPTH) return false
+        val type = (schema["type"] as? JsonPrimitive)?.contentOrNull
+        if (type != null && type !in SUPPORTED_SCHEMA_TYPES) return false
+        val pattern = (schema["pattern"] as? JsonPrimitive)?.contentOrNull
+        if ("pattern" in schema && (pattern == null || !isSafePattern(pattern))) return false
+        val properties = schema["properties"] as? JsonObject
+        if ("properties" in schema && properties == null) return false
+        if (properties != null && (properties.size > MAX_SCHEMA_PROPERTIES ||
+                properties.values.any { child -> (child as? JsonObject)?.let { isValidSchema(it, depth + 1) } != true }
+            )
+        ) {
+            return false
+        }
+        val required = schema["required"] as? JsonArray
+        if ("required" in schema && (required == null || required.size > MAX_SCHEMA_PROPERTIES ||
+                required.any { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString) == null }
+            )
+        ) {
+            return false
+        }
+        val items = schema["items"] as? JsonObject
+        if ("items" in schema && (items == null || !isValidSchema(items, depth + 1))) return false
+        val additional = schema["additionalProperties"]
+        if (additional is JsonObject && !isValidSchema(additional, depth + 1)) return false
+        if (additional != null && additional !is JsonObject && additional != JsonPrimitive(true) &&
+            additional != JsonPrimitive(false)
+        ) {
+            return false
+        }
+        val oneOf = schema["oneOf"] as? JsonArray
+        if ("oneOf" in schema && (oneOf == null || oneOf.isEmpty() || oneOf.size > MAX_ONE_OF_OPTIONS ||
+                oneOf.any { (it as? JsonObject)?.let { child -> isValidSchema(child, depth + 1) } != true }
+            )
+        ) {
+            return false
+        }
+        for (key in listOf("minItems", "maxItems", "minLength", "maxLength")) {
+            if (key in schema && schema[key]?.asIntOrNull() == null) return false
+        }
+        for (key in listOf("minimum", "maximum")) {
+            if (key in schema && schema[key]?.doubleOrNull() == null) return false
+        }
+        return true
+    }
+
+    private fun isSafePattern(pattern: String): Boolean {
+        if (pattern.length > MAX_SCHEMA_PATTERN_CHARACTERS ||
+            UNSUPPORTED_REGEX_CONSTRUCTS.containsMatchIn(pattern) ||
+            NESTED_QUANTIFIER_GROUP.containsMatchIn(pattern) ||
+            ALTERNATION_QUANTIFIER_GROUP.containsMatchIn(pattern)
+        ) {
+            return false
+        }
+        return runCatching { Regex(pattern) }.isSuccess
+    }
 
     private fun canAdvertise(registration: ToolRegistration, context: ToolAccessContext): Boolean = try {
         accessPolicy.canAdvertise(registration.source.definition, registration.owner, context)
@@ -271,9 +771,6 @@ class ToolRegistry(
     private fun ToolRegistration.installationIdentity(): ToolInstallationIdentity? =
         (owner as? ToolRegistrationOwner.Plugin)?.installation
 
-    private fun ToolAccessContext.withInstallation(identity: ToolInstallationIdentity?): ToolAccessContext =
-        copy(installationIdentity = identity)
-
     private fun ToolExecutionContext.toAccessContext(): ToolAccessContext = ToolAccessContext(
         scope = scope,
         sessionId = sessionId,
@@ -283,17 +780,79 @@ class ToolRegistry(
         historyUpperBoundExclusive = historyUpperBoundExclusive,
         inputMessage = inputMessage,
         installationIdentity = installationIdentity,
-    )
+    ).withTurnInitiator(turnInitiator)
 
-    private fun rejected(callId: String, reason: String) = ToolExecutionResult(
+    private fun rejected(
+        callId: String,
+        reason: String,
+        code: ToolExecutionErrorCode,
+    ) = ToolExecutionResult(
         callId = callId,
         status = ToolResultStatus.REJECTED,
         content = reason,
+    ).withExecutionError(
+        ToolExecutionError(
+            code = code,
+            retryDisposition = if (code == ToolExecutionErrorCode.INVALID_ARGUMENTS ||
+                code == ToolExecutionErrorCode.INVALID_SCHEMA
+            ) {
+                ToolRetryDisposition.SAFE_TO_RETRY
+            } else {
+                ToolRetryDisposition.DO_NOT_RETRY
+            },
+            effectCertainty = ToolEffectCertainty.NO_EFFECT,
+        ),
     )
 
     companion object {
         const val DEFAULT_TOOL_TIMEOUT_MILLIS = 10_000L
         @Deprecated("Tool outputs are bounded by ToolResultPolicy.")
         const val DEFAULT_MAX_RESULT_CHARACTERS = 16_000
+        private const val MAX_TOOL_ARGUMENT_CHARACTERS = 131_072
+        private const val MAX_SCHEMA_CHARACTERS = 16_384
+        private const val MAX_SCHEMA_DEPTH = 16
+        private const val MAX_SCHEMA_PROPERTIES = 64
+        private const val MAX_ONE_OF_OPTIONS = 8
+        private const val MAX_SCHEMA_PATTERN_CHARACTERS = 128
+        private const val MAX_PATTERN_INPUT_CHARACTERS = 16_384
+        private const val MAX_QUERY_TOOLS = 64
+        private const val MAX_PROGRESS_EVENTS_PER_CALL = 8
+        private const val MAX_PROGRESS_INPUT_CHARACTERS = 512
+        private const val MAX_PROGRESS_TEXT_CHARACTERS = 240
+        private const val MAX_TOOL_FAILURE_INPUT_CHARACTERS = 4_096
+        private const val MAX_TOOL_FAILURE_CHARACTERS = 512
+        private val MULTIPLE_WHITESPACE = Regex("\\s+")
+        private val UNSUPPORTED_REGEX_CONSTRUCTS = Regex("\\(\\?[=!<]|\\\\[1-9]|\\\\k<")
+        private val NESTED_QUANTIFIER_GROUP = Regex("\\([^)]*(?:\\*|\\+|\\{[0-9]+(?:,[0-9]*)?})[^)]*\\)(?:\\*|\\+|\\{)")
+        private val ALTERNATION_QUANTIFIER_GROUP = Regex("\\([^)]*\\|[^)]*\\)(?:\\*|\\+|\\{)")
+        private val SENSITIVE_PROGRESS_MARKERS = listOf(
+            Regex("(?i)(api[_ -]?key|access[_ -]?token|password|secret|bearer)\\s*[:=]"),
+            Regex("(?i)https?://"),
+            Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"),
+        )
+        private val SENSITIVE_ERROR_PATTERNS = listOf(
+            Regex("(?i)(api[_ -]?key|access[_ -]?token|password|secret|bearer)\\s*[:=]\\s*[^\\s,;]+"),
+            Regex("(?i)https?://[^\\s]+"),
+            Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"),
+            Regex("(?i)\\b[A-Z]:\\\\[^\\s,;]+"),
+            Regex("(?<![A-Za-z0-9])/(?:[^\\s/'\"]+/)*[^\\s,'\"]*"),
+        )
+        private val SAFE_PROGRESS_CHARACTERS = (
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,:;!?()-"
+        ).toSet()
+        private val SUPPORTED_SCHEMA_TYPES = setOf(
+            "string", "integer", "number", "boolean", "object", "array", "null",
+        )
     }
 }
+
+internal data class ToolRegistryExecution(
+    val materialization: ToolResultMaterialization,
+    val queryReceipts: Set<ToolQueryReceipt> = emptySet(),
+)
+
+private data class ToolQueryItem(val toolName: String, val status: String)
+
+private data class ToolQueryInspection(val item: ToolQueryItem, val receipt: ToolQueryReceipt?)
+
+private data class ValidationIssue(val message: String, val code: ToolExecutionErrorCode)

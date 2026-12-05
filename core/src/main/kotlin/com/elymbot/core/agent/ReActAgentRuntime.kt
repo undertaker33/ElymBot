@@ -29,9 +29,13 @@ import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ToolAccessContext
+import com.elymbot.core.contract.ToolEffectCertainty
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolExecutionResult
+import com.elymbot.core.contract.ToolExecutionErrorCode
 import com.elymbot.core.contract.ToolRegistration
+import com.elymbot.core.contract.ToolRetryDisposition
+import com.elymbot.core.contract.ToolQueryReceipt
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ModelContentPart.Text
@@ -40,6 +44,7 @@ import com.elymbot.core.tool.ReplyToolSource
 import com.elymbot.core.tool.DefaultToolResultMaterializer
 import com.elymbot.core.tool.ToolResultReadToolSource
 import com.elymbot.core.tool.ToolRegistry
+import com.elymbot.core.tool.ToolQueryToolSource
 import java.time.Clock
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -176,20 +181,16 @@ class ReActAgentRuntime(
                 AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
             )
         }
-        val tools = registry.definitionsFor(
-            ToolAccessContext(
-                scope = request.toolScope,
-                sessionId = request.sessionId,
-                executionId = request.executionId,
-                attemptId = request.attemptId,
-                turnSequence = request.turnSequence,
-                historyUpperBoundExclusive = request.historyUpperBoundExclusive,
-                inputMessage = request.inputMessage,
-            ),
-        ).map { definition ->
-            ModelToolDefinition(definition.name, definition.description, definition.parametersJsonSchema)
-        }
-        if (tools.none { it.name == ReplyToolSource.TOOL_NAME }) throw protocolFailure()
+        val toolAccessContext = ToolAccessContext(
+            scope = request.toolScope,
+            sessionId = request.sessionId,
+            executionId = request.executionId,
+            attemptId = request.attemptId,
+            turnSequence = request.turnSequence,
+            historyUpperBoundExclusive = request.historyUpperBoundExclusive,
+            inputMessage = request.inputMessage,
+        ).withTurnInitiator(request.turnInitiator)
+        var queryReceipts = emptySet<ToolQueryReceipt>()
         val batches = mutableListOf<List<ModelMessage>>()
         var toolBatchSummary: String? = null
         var modelCalls = 0
@@ -212,6 +213,10 @@ class ReActAgentRuntime(
                     AgentFailure(AgentFailureKind.EXECUTION_LIMIT, retryable = false),
                 )
             }
+            val tools = registry.definitionsFor(toolAccessContext, queryReceipts).map { definition ->
+                ModelToolDefinition(definition.name, definition.description, definition.parametersJsonSchema)
+            }
+            if (tools.none { it.name == ReplyToolSource.TOOL_NAME }) throw protocolFailure()
             modelCalls += 1
             emitSnapshot(modelCalls, toolCalls, false)
             var compiled = try {
@@ -342,6 +347,8 @@ class ReActAgentRuntime(
                     var replyExecutionFailed = false
                     var replyAcceptedInBatch = false
                     val currentToolStepOrdinal = toolStepOrdinal++
+                    val receiptsForModelBatch = queryReceipts
+                    var newlyQueriedReceipts = emptySet<ToolQueryReceipt>()
                     for ((toolCallOrdinal, call) in modelAttempt.toolCalls.withIndex()) {
                         val isReplyCall = call.name == ReplyToolSource.TOOL_NAME
                         if (isReplyCall) replyToolAttempted = true
@@ -352,7 +359,7 @@ class ReActAgentRuntime(
                         } else {
                             toolCalls += 1
                             emitSnapshot(modelCalls, toolCalls, false)
-                            registry.execute(
+                            val execution = registry.executeObserved(
                                 call = call,
                                 context = ToolExecutionContext(
                                     sessionId = request.sessionId,
@@ -364,12 +371,20 @@ class ReActAgentRuntime(
                                     inputMessage = request.inputMessage,
                                     toolStepOrdinal = currentToolStepOrdinal,
                                     toolCallOrdinal = toolCallOrdinal,
-                                ),
+                                ).withTurnInitiator(request.turnInitiator),
+                                queryReceipts = receiptsForModelBatch,
                                 onExecutionState = { active ->
                                     emitEvent(AgentEvent.ToolProgress(request.executionId, request.attemptId, active))
                                     emitSnapshot(modelCalls, toolCalls, active)
                                 },
+                                onProgress = {},
                             )
+                            if (call.name == ToolQueryToolSource.TOOL_NAME &&
+                                execution.materialization.modelResult.status == ToolResultStatus.SUCCESS
+                            ) {
+                                newlyQueriedReceipts = newlyQueriedReceipts + execution.queryReceipts
+                            }
+                            execution.materialization.modelResult
                         }
                         val acceptedReplyOnThisCall = isReplyCall && result.status == ToolResultStatus.SUCCESS &&
                             replyToolSource.acceptedBatchCount > acceptedReplyBatchCountBefore
@@ -396,6 +411,7 @@ class ReActAgentRuntime(
                             toolCallId = call.callId,
                         )
                     }
+                    queryReceipts = queryReceipts + newlyQueriedReceipts
                     batches += batchMessages
                     if (replyRejected) unresolvedReplyRejection = true
                     if (replyExecutionFailed) {
@@ -622,11 +638,13 @@ class ReActAgentRuntime(
 
     private fun ToolExecutionResult.canCorrectReply(): Boolean {
         if (status != ToolResultStatus.REJECTED) return false
-        if (content.startsWith("Reply was not accepted:")) return content.contains("INVALID_REQUEST")
-        return content.startsWith("Tool arguments") || content.startsWith("arguments.") ||
-            content.startsWith("arguments must be a JSON object.") ||
-            content == "arguments contains an unsupported field." ||
-            content.startsWith("messages") || content.startsWith("Reply arguments")
+        val error = executionError ?: return false
+        return error.effectCertainty == ToolEffectCertainty.NO_EFFECT &&
+            error.retryDisposition == ToolRetryDisposition.SAFE_TO_RETRY &&
+            error.code in setOf(
+                ToolExecutionErrorCode.INVALID_ARGUMENTS,
+                ToolExecutionErrorCode.REPLY_INVALID_REQUEST,
+            )
     }
 
     private fun protocolFailure() = AgentRunFailure(

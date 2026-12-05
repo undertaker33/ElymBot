@@ -8,8 +8,12 @@ import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolExecutionError
+import com.elymbot.core.contract.ToolExecutionErrorCode
 import com.elymbot.core.contract.ToolExecutionResult
+import com.elymbot.core.contract.ToolEffectCertainty
 import com.elymbot.core.contract.ToolProgress
+import com.elymbot.core.contract.ToolRetryDisposition
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
@@ -55,10 +59,10 @@ class ReplyToolSource(
         onProgress: suspend (ToolProgress) -> Unit,
     ): ToolExecutionResult {
         val parsed = parseMessages(call.argumentsJson)
-        val messages = parsed.messages ?: return ToolExecutionResult(
+        val messages = parsed.messages ?: return rejected(
             call.callId,
-            ToolResultStatus.REJECTED,
             parsed.error ?: "Reply request is invalid.",
+            ToolExecutionErrorCode.INVALID_ARGUMENTS,
         )
         val textSequence = messages.map(ReplyMessage::text)
 
@@ -71,18 +75,14 @@ class ReplyToolSource(
                         "Reply batch contained no deliverable text; no additional messages were submitted.",
                     )
                 } else {
-                    ToolExecutionResult(
-                        call.callId,
-                        ToolResultStatus.REJECTED,
-                        "messages[0].text must not be blank.",
-                    )
+                    rejected(call.callId, "messages[0].text must not be blank.", ToolExecutionErrorCode.INVALID_ARGUMENTS)
                 }
             }
             if (messages.any { it.text.isBlank() }) {
-                return@withLock ToolExecutionResult(
+                return@withLock rejected(
                     call.callId,
-                    ToolResultStatus.REJECTED,
                     "messages contain a blank text item.",
+                    ToolExecutionErrorCode.INVALID_ARGUMENTS,
                 )
             }
             if (textSequence in acceptedTextSequences) {
@@ -93,9 +93,8 @@ class ReplyToolSource(
                 )
             }
             if (textSequence in uncertainTextSequences) {
-                return@withLock ToolExecutionResult(
+                return@withLock failed(
                     call.callId,
-                    ToolResultStatus.FAILED,
                     "Reply text batch had an earlier uncertain submission result; it was not submitted again.",
                 )
             }
@@ -120,7 +119,7 @@ class ReplyToolSource(
                 throw cancelled
             } catch (_: Exception) {
                 uncertainTextSequences += textSequence
-                return@withLock ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "Reply submission failed.")
+                return@withLock failed(call.callId, "Reply submission failed.")
             }
             when (result) {
                 is ReplySubmissionResult.Accepted -> {
@@ -133,19 +132,19 @@ class ReplyToolSource(
                     )
                 }
 
-                is ReplySubmissionResult.Rejected -> ToolExecutionResult(
-                    call.callId,
-                    ToolResultStatus.REJECTED,
-                    "Reply was not accepted: ${result.code.name}.",
+                is ReplySubmissionResult.Rejected -> rejected(
+                    callId = call.callId,
+                    content = "Reply was not accepted: ${result.code.name}.",
+                    code = if (result.code == com.elymbot.core.contract.ReplyRejectionCode.INVALID_REQUEST) {
+                        ToolExecutionErrorCode.REPLY_INVALID_REQUEST
+                    } else {
+                        ToolExecutionErrorCode.REPLY_REJECTED
+                    },
                 )
 
                 is ReplySubmissionResult.Failed -> {
                     uncertainTextSequences += textSequence
-                    ToolExecutionResult(
-                        call.callId,
-                        ToolResultStatus.FAILED,
-                        "Reply submission failed: ${result.code.name}.",
-                    )
+                    failed(call.callId, "Reply submission failed: ${result.code.name}.")
                 }
             }
         }
@@ -193,6 +192,30 @@ class ReplyToolSource(
     }
 
     private fun invalid(message: String) = ParsedMessages(messages = null, error = message)
+
+    private fun rejected(callId: String, content: String, code: ToolExecutionErrorCode) =
+        ToolExecutionResult(callId, ToolResultStatus.REJECTED, content).withExecutionError(
+            ToolExecutionError(
+                code = code,
+                retryDisposition = if (code == ToolExecutionErrorCode.INVALID_ARGUMENTS ||
+                    code == ToolExecutionErrorCode.REPLY_INVALID_REQUEST
+                ) {
+                    ToolRetryDisposition.SAFE_TO_RETRY
+                } else {
+                    ToolRetryDisposition.DO_NOT_RETRY
+                },
+                effectCertainty = ToolEffectCertainty.NO_EFFECT,
+            ),
+        )
+
+    private fun failed(callId: String, content: String) =
+        ToolExecutionResult(callId, ToolResultStatus.FAILED, content).withExecutionError(
+            ToolExecutionError(
+                code = ToolExecutionErrorCode.REPLY_OUTCOME_UNKNOWN,
+                retryDisposition = ToolRetryDisposition.VERIFY_BEFORE_RETRY,
+                effectCertainty = ToolEffectCertainty.UNKNOWN,
+            ),
+        )
 
     private data class ParsedMessages(
         val messages: List<ReplyMessage>?,

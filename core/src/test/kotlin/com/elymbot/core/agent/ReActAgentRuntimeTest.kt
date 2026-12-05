@@ -10,6 +10,7 @@ import com.elymbot.core.contract.AgentFailureKind
 import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentTerminalStatus
+import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.HistoryMessageStatus
 import com.elymbot.core.contract.HistoryReadPage
@@ -55,6 +56,7 @@ import com.elymbot.core.contract.ToolResultStore
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
 import com.elymbot.core.tool.ReplyToolSource
+import com.elymbot.core.tool.ToolQueryToolSource
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -277,30 +279,23 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
-    fun runtimeAdvertisesAndRechecksHostRegisteredPluginWithNormalizedInput() = runTest {
-        val installation = ToolInstallationIdentity("qq-plugin", "instance-8")
+    fun pluginToolsRequireTurnQueryAndReceiptDoesNotAuthorizeAnotherInstallation() = runTest {
+        val alphaInstallation = ToolInstallationIdentity("alpha-plugin", "alpha-instance-1")
+        val betaInstallation = ToolInstallationIdentity("beta-plugin", "beta-instance-1")
         val inputMessage = AgentMessage(
             messageId = "qq-message-18",
             origin = MessageRoute("qq", "private-chat-1", accountId = "bot-1", actorId = "user-2"),
             target = MessageRoute("qq", "private-chat-1", accountId = "bot-1"),
             segments = listOf(com.elymbot.core.contract.AgentMessageSegment.Text("question")),
         )
-        var active = true
-        var executions = 0
-        val advertised = mutableListOf<ToolAccessContext>()
+        val turnInitiator = AgentTurnInitiator(inputMessage.origin, inputMessage.messageId)
         val authorized = mutableListOf<ToolAccessContext>()
-        val source = object : ToolSource {
-            override val definition = agentTestTool("plugin-query")
-
-            override suspend fun execute(
-                call: ModelToolCall,
-                context: ToolExecutionContext,
-                onProgress: suspend (ToolProgress) -> Unit,
-            ): ToolExecutionResult {
-                executions += 1
-                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "unexpected")
-            }
-        }
+        val advertised = mutableListOf<ToolAccessContext>()
+        val alphaOrder = mutableListOf<String>()
+        val alphaContexts = mutableListOf<ToolExecutionContext>()
+        val betaOrder = mutableListOf<String>()
+        val alpha = RecordingTool("plugin-alpha", alphaOrder, contexts = alphaContexts)
+        val beta = RecordingTool("plugin-beta", betaOrder)
         val policy = object : ToolAccessPolicy {
             override fun canAdvertise(
                 definition: ToolDefinition,
@@ -309,9 +304,9 @@ class ReActAgentRuntimeTest {
             ): Boolean {
                 advertised += context
                 if (owner == ToolRegistrationOwner.Host) return true
-                return active && owner == ToolRegistrationOwner.Plugin(installation) &&
-                    context.installationIdentity == installation && context.scope == ToolScope.MAIN_SESSION &&
-                    context.inputMessage == inputMessage
+                val installation = (owner as? ToolRegistrationOwner.Plugin)?.installation ?: return false
+                return context.installationIdentity == installation && context.scope == ToolScope.MAIN_SESSION &&
+                    context.inputMessage == inputMessage && context.turnInitiator == turnInitiator
             }
 
             override suspend fun authorize(
@@ -321,50 +316,309 @@ class ReActAgentRuntimeTest {
             ): ToolAccessDecision {
                 authorized += context
                 if (owner == ToolRegistrationOwner.Host) return ToolAccessDecision.Allowed
+                val installation = (owner as? ToolRegistrationOwner.Plugin)?.installation
+                    ?: return ToolAccessDecision.Rejected(ToolAccessDenial.HOST_AUTHORITY_REQUIRED)
                 return if (
-                    active && owner == ToolRegistrationOwner.Plugin(installation) &&
                     context.installationIdentity == installation && context.scope == ToolScope.MAIN_SESSION &&
-                    context.inputMessage == inputMessage
+                    context.inputMessage == inputMessage && context.turnInitiator == turnInitiator
                 ) {
                     ToolAccessDecision.Allowed
                 } else {
-                    ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_INACTIVE)
+                    ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED)
                 }
             }
         }
-        val gateway = FakeGateway { call, _ ->
-            if (call == 1) modelResponse {
-                active = false
-                emit(ModelResponsePart.Terminal(
-                    ModelFinishReason.TOOL_CALLS,
-                    listOf(ModelToolCall("provider-id", "plugin-query", "{}")),
-                ))
-            } else modelResponse {
-                emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
+        val gateway = FakeGateway { call, modelRequest ->
+            suspend fun response(toolCall: ModelToolCall) = modelResponse {
+                emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(toolCall)))
+            }
+            when (call) {
+                1 -> {
+                    assertTrue(modelRequest.tools.any { it.name == ToolQueryToolSource.TOOL_NAME })
+                    assertFalse(modelRequest.tools.any { it.name == "plugin-alpha" || it.name == "plugin-beta" })
+                    response(ModelToolCall("unqueried-beta", "plugin-beta", "{}"))
+                }
+
+                2 -> {
+                    val previousResults = modelRequest.messages.filter { it.role == ModelRole.TOOL }
+                    assertTrue(previousResults.any { result ->
+                        result.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains("ToolQuery is required") }
+                    })
+                    response(
+                        ModelToolCall(
+                            "query-alpha",
+                            ToolQueryToolSource.TOOL_NAME,
+                            """{"toolName":"plugin-alpha"}""",
+                        ),
+                    )
+                }
+
+                3 -> {
+                    assertTrue(modelRequest.tools.any { it.name == "plugin-alpha" })
+                    assertFalse(modelRequest.tools.any { it.name == "plugin-beta" })
+                    val previousResults = modelRequest.messages.filter { it.role == ModelRole.TOOL }
+                    assertTrue(previousResults.any { result ->
+                        result.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains("available") }
+                    })
+                    response(ModelToolCall("wrong-installation", "plugin-beta", "{}"))
+                }
+
+                4 -> {
+                    assertTrue(modelRequest.tools.any { it.name == "plugin-alpha" })
+                    assertFalse(modelRequest.tools.any { it.name == "plugin-beta" })
+                    response(ModelToolCall("queried-alpha", "plugin-alpha", "{}"))
+                }
+
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
             }
         }
-        val request = request().copy(
+        val input = request().copy(
             toolScope = ToolScope.MAIN_SESSION,
             inputMessage = inputMessage,
+            turnInitiator = turnInitiator,
             toolRegistrations = listOf(
-                ToolRegistration(source, ToolRegistrationOwner.Plugin(installation)),
+                ToolRegistration(alpha, ToolRegistrationOwner.Plugin(alphaInstallation)),
+                ToolRegistration(beta, ToolRegistrationOwner.Plugin(betaInstallation)),
             ),
             toolAccessPolicy = policy,
         )
 
-        val events = runtime(gateway).run(request).toList()
-        val pluginAdvertisement = advertised.single { it.installationIdentity == installation }
-        val pluginAuthorization = authorized.single { it.installationIdentity == installation }
+        val events = runtime(gateway).run(input).toList()
 
-        assertTrue(gateway.requests.first().tools.any { it.name == "plugin-query" })
-        assertTrue(gateway.requests.first().tools.any { it.name == "HistoryRead" })
-        assertEquals(inputMessage, pluginAdvertisement.inputMessage)
-        assertEquals("execution-1", pluginAdvertisement.executionId)
-        assertEquals(installation, pluginAdvertisement.installationIdentity)
-        assertEquals(inputMessage, pluginAuthorization.inputMessage)
-        assertEquals("execution-1", pluginAuthorization.executionId)
-        assertEquals(0, executions)
+        assertEquals(listOf("plugin-alpha"), alphaOrder)
+        assertEquals(listOf(3 to 0), alphaContexts.map { it.toolStepOrdinal to it.toolCallOrdinal })
+        assertEquals(turnInitiator, alphaContexts.single().turnInitiator)
+        assertTrue(authorized.filter { it.installationIdentity != null }.all { it.turnInitiator == turnInitiator })
+        assertTrue(advertised.filter { it.installationIdentity != null }.all { it.turnInitiator == turnInitiator })
+        assertTrue(betaOrder.isEmpty())
+        assertEquals(5, gateway.requests.size)
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun revokedPluginPermissionIsRecheckedAfterSuccessfulToolQuery() = runTest {
+        val installation = ToolInstallationIdentity("qq-plugin", "instance-8")
+        val inputMessage = AgentMessage(
+            messageId = "qq-message-19",
+            origin = MessageRoute("qq", "private-chat-1", accountId = "bot-1", actorId = "user-2"),
+            target = MessageRoute("qq", "private-chat-1", accountId = "bot-1"),
+            segments = listOf(com.elymbot.core.contract.AgentMessageSegment.Text("question")),
+        )
+        val turnInitiator = AgentTurnInitiator(inputMessage.origin, inputMessage.messageId)
+        var active = true
+        var executions = 0
+        val policy = object : ToolAccessPolicy {
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean = owner == ToolRegistrationOwner.Host ||
+                (active && owner == ToolRegistrationOwner.Plugin(installation) &&
+                    context.installationIdentity == installation && context.turnInitiator == turnInitiator)
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision = if (owner == ToolRegistrationOwner.Host) {
+                ToolAccessDecision.Allowed
+            } else if (
+                active && owner == ToolRegistrationOwner.Plugin(installation) &&
+                context.installationIdentity == installation && context.turnInitiator == turnInitiator
+            ) {
+                ToolAccessDecision.Allowed
+            } else {
+                ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_INACTIVE)
+            }
+        }
+        val source = object : ToolSource {
+            override val definition = agentTestTool("plugin-revoked")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                executions += 1
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "executed")
+            }
+        }
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall(
+                                    "query-plugin",
+                                    ToolQueryToolSource.TOOL_NAME,
+                                    """{"toolName":"plugin-revoked"}""",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+
+                2 -> {
+                    assertTrue(modelRequest.tools.any { it.name == "plugin-revoked" })
+                    active = false
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("revoked-call", "plugin-revoked", "{}")),
+                            ),
+                        )
+                    }
+                }
+
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val events = runtime(gateway).run(
+            request().copy(
+                toolScope = ToolScope.MAIN_SESSION,
+                inputMessage = inputMessage,
+                turnInitiator = turnInitiator,
+                toolRegistrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(installation))),
+                toolAccessPolicy = policy,
+            ),
+        ).toList()
+
+        assertEquals(0, executions)
+        assertFalse(gateway.requests[2].tools.any { it.name == "plugin-revoked" })
+        assertTrue(gateway.requests[2].messages.filter { it.role == ModelRole.TOOL }.any { result ->
+            result.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains("inactive") }
+        })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun pluginQueryReceiptDoesNotCarryAcrossAgentTurns() = runTest {
+        val installation = ToolInstallationIdentity("qq-plugin", "instance-9")
+        val inputMessage = AgentMessage(
+            messageId = "qq-message-20",
+            origin = MessageRoute("qq", "private-chat-1", accountId = "bot-1", actorId = "user-2"),
+            target = MessageRoute("qq", "private-chat-1", accountId = "bot-1"),
+            segments = listOf(com.elymbot.core.contract.AgentMessageSegment.Text("question")),
+        )
+        val turnInitiator = AgentTurnInitiator(inputMessage.origin, inputMessage.messageId)
+        var executions = 0
+        val source = object : ToolSource {
+            override val definition = agentTestTool("plugin-turn-bound")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                executions += 1
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "executed")
+            }
+        }
+        val policy = object : ToolAccessPolicy {
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean = owner == ToolRegistrationOwner.Host ||
+                (owner == ToolRegistrationOwner.Plugin(installation) && context.turnInitiator == turnInitiator)
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision = if (
+                owner == ToolRegistrationOwner.Host ||
+                (owner == ToolRegistrationOwner.Plugin(installation) && context.turnInitiator == turnInitiator)
+            ) {
+                ToolAccessDecision.Allowed
+            } else {
+                ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED)
+            }
+        }
+        var turnIndex = 1
+        var callInTurn = 0
+        val gateway = FakeGateway { _, modelRequest ->
+            callInTurn += 1
+            if (turnIndex == 1) {
+                when (callInTurn) {
+                    1 -> modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(
+                                    ModelToolCall(
+                                        "query-turn-one",
+                                        ToolQueryToolSource.TOOL_NAME,
+                                        """{"toolName":"plugin-turn-bound"}""",
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+
+                    2 -> {
+                        assertTrue(modelRequest.tools.any { it.name == "plugin-turn-bound" })
+                        modelResponse {
+                            emit(
+                                ModelResponsePart.Terminal(
+                                    ModelFinishReason.TOOL_CALLS,
+                                    listOf(ModelToolCall("call-turn-one", "plugin-turn-bound", "{}")),
+                                ),
+                            )
+                        }
+                    }
+
+                    else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+                }
+            } else {
+                when (callInTurn) {
+                    1 -> {
+                        assertFalse(modelRequest.tools.any { it.name == "plugin-turn-bound" })
+                        modelResponse {
+                            emit(
+                                ModelResponsePart.Terminal(
+                                    ModelFinishReason.TOOL_CALLS,
+                                    listOf(ModelToolCall("call-turn-two", "plugin-turn-bound", "{}")),
+                                ),
+                            )
+                        }
+                    }
+
+                    else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+                }
+            }
+        }
+        val agentRuntime = runtime(gateway)
+        val baseRequest = request().copy(
+            toolScope = ToolScope.MAIN_SESSION,
+            inputMessage = inputMessage,
+            turnInitiator = turnInitiator,
+            toolRegistrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(installation))),
+            toolAccessPolicy = policy,
+        )
+
+        val firstEvents = agentRuntime.run(baseRequest).toList()
+        turnIndex = 2
+        callInTurn = 0
+        val secondEvents = agentRuntime.run(
+            baseRequest.copy(
+                executionId = "execution-2",
+                attemptId = "attempt-2",
+                turnSequence = 11,
+                historyUpperBoundExclusive = 11,
+            ),
+        ).toList()
+
+        assertEquals(1, executions)
+        assertEquals(AgentTerminalStatus.COMPLETED, (firstEvents.last() as AgentEvent.Finished).status)
+        assertEquals(AgentTerminalStatus.COMPLETED, (secondEvents.last() as AgentEvent.Finished).status)
+        val secondTurnToolResults = gateway.requests.last().messages.filter { it.role == ModelRole.TOOL }
+        assertTrue(secondTurnToolResults.any { result ->
+            result.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains("ToolQuery is required") }
+        })
     }
 
     @Test

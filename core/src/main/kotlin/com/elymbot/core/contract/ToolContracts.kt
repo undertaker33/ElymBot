@@ -47,13 +47,33 @@ data class ToolAccessContext(
     val historyUpperBoundExclusive: Long? = null,
     val inputMessage: AgentMessage? = null,
     val installationIdentity: ToolInstallationIdentity? = null,
-)
+) {
+    /** Host-attested original turn owner; never reconstructed from later model or channel input. */
+    val turnInitiator: AgentTurnInitiator?
+        get() = hostTurnInitiator
+
+    @Volatile
+    private var hostTurnInitiator: AgentTurnInitiator? = null
+
+    internal fun withTurnInitiator(initiator: AgentTurnInitiator?): ToolAccessContext =
+        copy().also { it.hostTurnInitiator = initiator }
+
+    internal fun withInstallation(identity: ToolInstallationIdentity?): ToolAccessContext =
+        copy(installationIdentity = identity).also { it.hostTurnInitiator = hostTurnInitiator }
+}
 
 enum class ToolAccessDenial {
     HOST_AUTHORITY_REQUIRED,
+    CAPABILITY_UNDECLARED,
+    TOOL_QUERY_REQUIRED,
+    TOOL_UNINSTALLED,
+    TOOL_DISABLED,
     INSTALLATION_INACTIVE,
+    INSTALLATION_REPLACED,
+    INSTALLATION_UNAVAILABLE,
     ROUTE_NOT_AUTHORIZED,
     SESSION_NOT_AUTHORIZED,
+    PRECONDITION_MISSING,
 }
 
 sealed interface ToolAccessDecision {
@@ -113,7 +133,22 @@ data class ToolExecutionContext(
     val toolStepOrdinal: Int = 0,
     /** Host-assigned call position within the tool batch. */
     val toolCallOrdinal: Int = 0,
-)
+) {
+    /** Host-only access to the original owner; plugin sources do not need this identity. */
+    internal val turnInitiator: AgentTurnInitiator?
+        get() = hostTurnInitiator
+
+    @Volatile
+    private var hostTurnInitiator: AgentTurnInitiator? = null
+
+    /** Internal host enrichment that preserves the existing public constructor and plugin ABI. */
+    internal fun withTurnInitiator(initiator: AgentTurnInitiator?): ToolExecutionContext =
+        copy().also { it.hostTurnInitiator = initiator }
+
+    /** Registry copy used to stamp the trusted installation while retaining host attestation. */
+    internal fun withInstallation(identity: ToolInstallationIdentity?): ToolExecutionContext =
+        copy(installationIdentity = identity).also { it.hostTurnInitiator = hostTurnInitiator }
+}
 
 enum class ToolResultStatus {
     SUCCESS,
@@ -125,6 +160,70 @@ data class ToolExecutionResult(
     val callId: String,
     val status: ToolResultStatus,
     val content: String,
+) {
+    /** Structured host-side failure metadata; it is not part of the plugin constructor ABI. */
+    internal val executionError: ToolExecutionError?
+        get() = hostExecutionError
+
+    private var hostExecutionError: ToolExecutionError? = null
+
+    internal fun withExecutionError(error: ToolExecutionError): ToolExecutionResult =
+        copy().also { it.hostExecutionError = error }
+}
+
+/** Registry-issued authorization that one named plugin tool was queried in this exact turn. */
+internal data class ToolQueryReceipt(
+    val toolId: String,
+    val toolName: String,
+    val installationIdentity: ToolInstallationIdentity,
+    val sessionId: String,
+    val executionId: String,
+    val attemptId: String,
+    val turnSequence: Long,
+    val scope: ToolScope,
+)
+
+internal enum class ToolExecutionErrorCode {
+    UNKNOWN_TOOL,
+    MISSING_CALL_ID,
+    HOST_AUTHORITY_REQUIRED,
+    CAPABILITY_UNDECLARED,
+    TOOL_QUERY_REQUIRED,
+    TOOL_UNINSTALLED,
+    TOOL_DISABLED,
+    INSTALLATION_INACTIVE,
+    INSTALLATION_REPLACED,
+    INSTALLATION_UNAVAILABLE,
+    ROUTE_NOT_AUTHORIZED,
+    SESSION_NOT_AUTHORIZED,
+    PRECONDITION_MISSING,
+    INVALID_SCHEMA,
+    INVALID_ARGUMENTS,
+    EXECUTION_TIMED_OUT,
+    EXECUTION_FAILED,
+    SOURCE_REJECTED,
+    RESULT_STORAGE_FAILED,
+    REPLY_INVALID_REQUEST,
+    REPLY_REJECTED,
+    REPLY_OUTCOME_UNKNOWN,
+}
+
+internal enum class ToolRetryDisposition {
+    SAFE_TO_RETRY,
+    DO_NOT_RETRY,
+    VERIFY_BEFORE_RETRY,
+}
+
+internal enum class ToolEffectCertainty {
+    NO_EFFECT,
+    APPLIED,
+    UNKNOWN,
+}
+
+internal data class ToolExecutionError(
+    val code: ToolExecutionErrorCode,
+    val retryDisposition: ToolRetryDisposition,
+    val effectCertainty: ToolEffectCertainty,
 )
 
 data class ToolProgress(val text: String)

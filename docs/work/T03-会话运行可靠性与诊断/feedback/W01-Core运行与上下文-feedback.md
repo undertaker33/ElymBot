@@ -34,8 +34,20 @@
 | T03.01 平台来源/范围与 QQ auto-login Core API（未完成接线） | `gradlew.bat :core:test --tests com.elymbot.core.contract.CoreContractsTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；Core JVM | 通过。测试覆盖旧一参 sink 调用、实时默认来源、带版本 context-only backfill、无版本/触发态 backfill 拒绝、宿主范围/回复锚点结构及 auto-login 默认开启。 | `core/src/test/kotlin/com/elymbot/core/contract/CoreContractsTest.kt` |
 | 旧平台与 QQ settings ABI 形状 | `javap -classpath core/build/classes/kotlin/main -p -s` 检查既有 `PlatformInboundSink`、`PlatformInboundEnvelope`、`PlatformRuntimeHost`、`QqPlatformSettingsHandle`、`QqPlatformSettingsSnapshot`、`QqPlatformSettings`；同时核对改动只追加新接口/类型。 | 当前 Core 编译类；JVM descriptor | 已有入口 descriptor 保留：一参 `PlatformInboundSink.accept`、原三参 envelope 构造/copy、原 `launchGuest`、原 QQ Handle 方法及原 settings 构造/copy。未用历史插件 AAR 做运行时链接验证。 | `core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt`、`core/src/main/kotlin/com/elymbot/core/contract/QqPlatformSettingsContracts.kt` |
 
+### 2026-12-05 · T03.02 Runtime ToolQuery 与类型化 Reply 接线
+
+- Runtime 在每个模型步骤前按当前 `ToolQueryReceipt` 集合刷新工具定义；插件工具默认不展示。只有注册表成功执行当前轮 `ToolQuery` 后，才把其真实签发的凭据保留到下一模型步骤；同一个模型批次其余调用不提前消费刚查询的结果。
+- 同轮凭据包含工具、安装身份、会话、execution/attempt、turn 与 scope。Runtime 为定义广告和执行上下文都传递宿主提供的 `turnInitiator`；注册表每次仍按当前安装与权限重新授权。新的 execution 不继承前一轮凭据。
+- 回复纠偏读取结构化错误码、`SAFE_TO_RETRY` 与 `NO_EFFECT`，只对参数无效或 Reply 明确拒绝的无副作用结果纠偏；成功投递继续以 `ReplyToolSource` 的接受事实计数，不改回复成功语义。
+- 变更文件：`core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| T03.02 ReAct ToolQuery 接线与 Reply 回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；Core JVM | 通过，33 tests、0 skipped、0 failures、0 errors。首次编译新增用例时有两处 Kotlin 测试夹具语法错误，修正后同命令通过。测试覆盖未查调用拒绝、成功查询后下一模型步只显示对应安装并执行、receipt 不跨安装/执行轮、查询后权限撤销拒绝、host initiator 传递；同类现有 Reply 参数纠偏及成功投递语义通过。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
+| 本批差异检查 | `git diff --check` | Git 工作树；Windows | 通过，无空白错误。 | `core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
+
 ## 限制与待验
 
 - Checklist 的 A03/A04/A05、A07/A08/A10 尚未完成；控制 DTO 尚未接入同轮运行状态机或宿主持久化。不能据此宣称 AskUser、暂停恢复、Stop 优先或跨进程续跑已可用。
 - App 需由 W02 在穷尽 `AgentEvent` 的分支中接收 `AgentEvent.Snapshot` 并聚合跨会话状态。此批未做 App 构建。
-- 工具准入查询续轮、失败/拒绝闭合结果与安全续跑 checkpoint 待 W03 核对；平台实时/历史来源字段待 W04 核对。未做插件组合、模拟器或真机验证。
+- 插件工具 ToolQuery 成功凭据与执行时权限复核已在 Core ReAct runtime 接通；跨进程续跑 checkpoint、AskUser/暂停恢复仍未接入。脱敏进度文本暂未进入 AgentEvent（本批保留事件构造 ABI 与 active 状态），后续由 W02 消费方案再接。平台 source/scope 与 auto-login 能力只有 Core contract，W02/W04 的宿主、插件持久化和 UI 接线尚待交付。未做 App 构建、插件 AAR 实际链接、模拟器或真机验证。
