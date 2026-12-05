@@ -1,0 +1,133 @@
+package com.elymbot.android.diagnostics
+
+import java.io.File
+import java.io.IOException
+
+internal enum class DiagnosticSeverity {
+    INFO,
+    WARNING,
+    ERROR,
+}
+
+internal enum class DiagnosticComponent {
+    APP,
+    PLATFORM,
+    CONTAINER,
+    NOTIFICATION,
+    STORAGE,
+    EXPORT,
+    CACHE,
+}
+
+/** Event names are intentionally closed so logs cannot accept message text, credentials, or paths. */
+internal enum class DiagnosticEventCode {
+    APP_STARTED,
+    PLATFORM_STARTED,
+    PLATFORM_STOPPED,
+    PLATFORM_START_FAILED,
+    PLATFORM_RECONNECT_FAILED,
+    GUEST_EXITED,
+    GUEST_START_FAILED,
+    FOREGROUND_SERVICE_START_REJECTED,
+    NOTIFICATION_PERMISSION_DENIED,
+    STORAGE_FAILURE,
+    DIAGNOSTIC_EXPORT_CREATED,
+    DIAGNOSTIC_EXPORT_FAILED,
+    CACHE_CLEANUP_COMPLETED,
+    CACHE_CLEANUP_FAILED,
+    PROCESS_CRASH_RECORDED,
+}
+
+internal data class RuntimeDiagnosticRecord(
+    val timestampEpochMillis: Long,
+    val severity: DiagnosticSeverity,
+    val component: DiagnosticComponent,
+    val event: DiagnosticEventCode,
+) {
+    internal fun encode(): String = listOf(
+        VERSION,
+        timestampEpochMillis.toString(),
+        severity.name,
+        component.name,
+        event.name,
+    ).joinToString("|")
+
+    internal companion object {
+        private const val VERSION = "1"
+
+        fun decode(line: String): RuntimeDiagnosticRecord? {
+            val fields = line.split('|')
+            if (fields.size != 5 || fields[0] != VERSION) return null
+            val timestamp = fields[1].toLongOrNull()?.takeIf { it >= 0 } ?: return null
+            val severity = runCatching { DiagnosticSeverity.valueOf(fields[2]) }.getOrNull() ?: return null
+            val component = runCatching { DiagnosticComponent.valueOf(fields[3]) }.getOrNull() ?: return null
+            val event = runCatching { DiagnosticEventCode.valueOf(fields[4]) }.getOrNull() ?: return null
+            return RuntimeDiagnosticRecord(timestamp, severity, component, event)
+        }
+    }
+}
+
+/** A small rotating log whose API accepts only fixed codes and timestamps. */
+internal class RuntimeDiagnosticLogStore(
+    private val directory: File,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val maxFileBytes: Int = DEFAULT_MAX_FILE_BYTES,
+) {
+    private val lock = Any()
+    private val currentFile: File get() = File(directory, CURRENT_FILE_NAME)
+    private val previousFile: File get() = File(directory, PREVIOUS_FILE_NAME)
+
+    init {
+        require(maxFileBytes >= MIN_MAX_FILE_BYTES)
+    }
+
+    fun record(
+        severity: DiagnosticSeverity,
+        component: DiagnosticComponent,
+        event: DiagnosticEventCode,
+    ): RuntimeDiagnosticRecord = synchronized(lock) {
+        val record = RuntimeDiagnosticRecord(clock().coerceAtLeast(0), severity, component, event)
+        val bytes = (record.encode() + "\n").toByteArray(Charsets.UTF_8)
+        require(bytes.size <= maxFileBytes) { "Diagnostic record exceeds the configured limit" }
+        ensureDirectory()
+        if (currentFile.exists() && currentFile.length() + bytes.size > maxFileBytes) rotate()
+        currentFile.appendBytes(bytes)
+        record
+    }
+
+    fun readRecent(limit: Int = MAX_RECORDS): List<RuntimeDiagnosticRecord> = synchronized(lock) {
+        require(limit in 0..MAX_RECORDS)
+        if (limit == 0) return@synchronized emptyList()
+        sequenceOf(previousFile, currentFile)
+            .filter(File::isFile)
+            .flatMap { file ->
+                runCatching { file.readLines(Charsets.UTF_8).asSequence() }.getOrElse { emptySequence() }
+            }
+            .mapNotNull(RuntimeDiagnosticRecord::decode)
+            .toList()
+            .takeLast(limit)
+    }
+
+    private fun ensureDirectory() {
+        if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+            throw IOException("Unable to create the diagnostic log directory")
+        }
+    }
+
+    private fun rotate() {
+        if (previousFile.exists() && !previousFile.delete()) {
+            throw IOException("Unable to rotate the previous diagnostic log")
+        }
+        if (currentFile.exists() && !currentFile.renameTo(previousFile)) {
+            throw IOException("Unable to rotate the diagnostic log")
+        }
+    }
+
+    internal companion object {
+        const val DEFAULT_MAX_FILE_BYTES = 256 * 1024
+        const val MAX_RECORDS = 512
+        private const val MIN_MAX_FILE_BYTES = 128
+        private const val CURRENT_FILE_NAME = "app-runtime.log"
+        private const val PREVIOUS_FILE_NAME = "app-runtime.log.1"
+    }
+}

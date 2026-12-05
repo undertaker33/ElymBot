@@ -1,0 +1,96 @@
+package com.elymbot.android.diagnostics
+
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
+import java.io.FileInputStream
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+internal data class DiagnosticExportHandle internal constructor(
+    val uri: Uri,
+    val manifest: DiagnosticExportManifest,
+    val markdown: String,
+    internal val issueBody: String,
+    private val archiveFile: java.io.File,
+    private val lease: CacheResourceLease,
+) {
+    internal suspend fun release() = lease.release()
+
+    internal fun sourceFile(): java.io.File = archiveFile
+}
+
+/** Builds a local export and exposes it only through the diagnostics FileProvider authority. */
+internal class AndroidDiagnosticExportService(
+    context: Context,
+    private val logStore: RuntimeDiagnosticLogStore,
+    private val cleanupCoordinator: CacheCleanupCoordinator,
+    private val snapshotProvider: suspend () -> DiagnosticSnapshot,
+) {
+    private val appContext = context.applicationContext
+    private val exportDirectory = java.io.File(appContext.cacheDir, EXPORT_DIRECTORY)
+    private val writer = DiagnosticExportWriter(exportDirectory)
+    private val transaction = DiagnosticExportTransaction(cleanupCoordinator)
+    private val authority = "${appContext.packageName}.$FILE_PROVIDER_SUFFIX"
+
+    suspend fun collectLocalSnapshot(): DiagnosticSnapshot = snapshotProvider()
+
+    suspend fun registerCacheOwner() =
+        cleanupCoordinator.registerOwner(DiagnosticExportCacheOwner(exportDirectory))
+
+    suspend fun createExport(symptom: String? = null): DiagnosticExportHandle {
+        var snapshot: DiagnosticSnapshot? = null
+        return transaction.create(
+            write = {
+                val currentSnapshot = snapshotProvider()
+                snapshot = currentSnapshot
+                writer.write(currentSnapshot, logStore.readRecent(), symptom)
+            },
+            publish = { archive, lease ->
+                val currentSnapshot = snapshot ?: throw IllegalStateException("Diagnostic snapshot was not captured")
+                val uri = FileProvider.getUriForFile(appContext, authority, archive.file)
+                DiagnosticExportHandle(
+                    uri = uri,
+                    manifest = archive.manifest,
+                    markdown = archive.markdown,
+                    issueBody = DiagnosticReportBuilder.compactIssueBody(currentSnapshot, symptom),
+                    archiveFile = archive.file,
+                    lease = lease,
+                )
+            },
+            record = { event ->
+                logStore.record(
+                    if (event == DiagnosticEventCode.DIAGNOSTIC_EXPORT_CREATED) DiagnosticSeverity.INFO else DiagnosticSeverity.ERROR,
+                    DiagnosticComponent.EXPORT,
+                    event,
+                )
+            }
+        )
+    }
+
+    fun createShareIntent(handle: DiagnosticExportHandle): Intent = Intent(Intent.ACTION_SEND).apply {
+        type = MIME_TYPE_ZIP
+        putExtra(Intent.EXTRA_STREAM, handle.uri)
+        clipData = ClipData.newRawUri(null, handle.uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+
+    suspend fun saveZipTo(handle: DiagnosticExportHandle, destination: Uri) = withContext(Dispatchers.IO) {
+        val output = appContext.contentResolver.openOutputStream(destination, "w")
+            ?: throw IOException("Unable to open the selected export destination")
+        output.use { target -> FileInputStream(handle.sourceFile()).use { source -> source.copyTo(target) } }
+    }
+
+    fun createIssueUri(issueCreationPage: Uri, title: String, handle: DiagnosticExportHandle): Uri {
+        return Uri.parse(DiagnosticIssueLink.build(issueCreationPage.toString(), title, handle.issueBody))
+    }
+
+    private companion object {
+        const val EXPORT_DIRECTORY = "diagnostics/exports"
+        const val FILE_PROVIDER_SUFFIX = "diagnostics"
+        const val MIME_TYPE_ZIP = "application/zip"
+    }
+}
