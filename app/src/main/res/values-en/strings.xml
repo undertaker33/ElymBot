@@ -406,4 +406,14 @@
     <string name="elym_plugin_qq_risk_title">Risk notice</string>
     <string name="elym_plugin_qq_risk_message">The QQ plugin connects through an unofficial protocol. Using it may trigger account security checks, leading to sign-in restrictions, limited features, or account suspension. Use with caution—an alternate account is recommended.</string>
     <string name="elym_plugin_qq_risk_acknowledge">I understand</string>
+    <string name="elym_chat_weekday_monday">Monday</string>
+    <string name="elym_chat_weekday_tuesday">Tuesday</string>
+    <string name="elym_chat_weekday_wednesday">Wednesday</string>
+    <string name="elym_chat_weekday_thursday">Thursday</string>
+    <string name="elym_chat_weekday_friday">Friday</string>
+    <string name="elym_chat_weekday_saturday">Saturday</string>
+    <string name="elym_chat_weekday_sunday">Sunday</string>
+    <string name="elym_chat_time_weekday">%1$s %2$s</string>
+    <string name="elym_chat_time_month_day">%1$02d-%2$02d %3$s</string>
+    <string name="elym_chat_time_year_month_day">%1$d-%2$02d-%3$02d %4$s</string>
 </resources>

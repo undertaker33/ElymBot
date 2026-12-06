@@ -41,10 +41,19 @@ import kotlinx.coroutines.withContext
 
 private const val ProjectUrl = "https://github.com/undertaker33/ElymBot"
 
-private data class InstalledVersionInfo(
+internal data class InstalledVersionInfo(
     val versionName: String,
     val versionCode: Long,
 )
+
+@Composable
+internal fun rememberInstalledVersionInfo(): InstalledVersionInfo? {
+    val context = LocalContext.current
+    val versionInfo by produceState<InstalledVersionInfo?>(null, context) {
+        value = withContext(Dispatchers.IO) { context.installedVersionInfo() }
+    }
+    return versionInfo
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -55,9 +64,7 @@ internal fun AboutPage(
     onShowUpdate: () -> Unit,
 ) {
     val context = LocalContext.current
-    val versionInfo by produceState<InstalledVersionInfo?>(null, context) {
-        value = withContext(Dispatchers.IO) { context.installedVersionInfo() }
-    }
+    val versionInfo = rememberInstalledVersionInfo()
     val license = stringResource(R.string.elym_about_mit)
 
     Column(Modifier.fillMaxSize()) {
@@ -122,7 +129,11 @@ internal fun AboutPage(
                         HorizontalDivider(color = Line)
                         ListRow(
                             stringResource(R.string.elym_update_view), R.drawable.elym_box, onShowUpdate,
-                            subtitle = candidate.versionName,
+                            subtitle = formatUpdateCandidateVersionLabel(
+                                versionName = candidate.versionName,
+                                versionCode = candidate.versionCode,
+                                releaseChannel = BuildConfig.RELEASE_CHANNEL,
+                            ),
                         )
                     }
                 }
@@ -158,8 +169,21 @@ internal val AppUpdateUiStatus.label: Int get() = when (this) {
     AppUpdateUiStatus.IncompatiblePackage, AppUpdateUiStatus.IncompatibleInstallation -> R.string.elym_update_incompatible
 }
 
+private fun stripLeadingVersionPrefix(versionName: String): String {
+    val trimmed = versionName.trim()
+    return if (
+        trimmed.length >= 2 &&
+        (trimmed[0] == 'v' || trimmed[0] == 'V') &&
+        trimmed[1].isDigit()
+    ) {
+        trimmed.substring(1)
+    } else {
+        trimmed
+    }
+}
+
 internal fun shortDisplayVersion(versionName: String): String =
-    versionName.trim().substringBefore('-').substringBefore('+').trim()
+    stripLeadingVersionPrefix(versionName).substringBefore('-').substringBefore('+').trim()
 
 internal fun formatFullVersionLabel(
     versionName: String,
@@ -167,11 +191,15 @@ internal fun formatFullVersionLabel(
     releaseChannel: String,
     isDebug: Boolean,
 ): String {
-    val trimmed = versionName.trim()
+    val trimmed = stripLeadingVersionPrefix(versionName)
+    if (trimmed.isEmpty()) return ""
+    if (!releaseChannel.equals("alpha", ignoreCase = true)) {
+        return shortDisplayVersion(trimmed)
+    }
     val lower = trimmed.lowercase()
     val full = buildString {
         append(trimmed)
-        if (releaseChannel.equals("alpha", ignoreCase = true) && !lower.contains("-alpha")) {
+        if (!lower.contains("-alpha")) {
             append("-alpha")
         }
         if (isDebug && !lower.contains("-debug")) {
@@ -179,6 +207,53 @@ internal fun formatFullVersionLabel(
         }
     }
     return if (versionCode != null && versionCode > 0L) "$full ($versionCode)" else full
+}
+
+internal fun formatUpdateCandidateVersionLabel(
+    versionName: String,
+    versionCode: Long?,
+    releaseChannel: String,
+): String {
+    val trimmed = stripLeadingVersionPrefix(versionName)
+    if (trimmed.isEmpty()) return ""
+    if (!releaseChannel.equals("alpha", ignoreCase = true)) {
+        return shortDisplayVersion(trimmed)
+    }
+    val lower = trimmed.lowercase()
+    val full = if (!lower.contains("-alpha")) {
+        "$trimmed-alpha"
+    } else {
+        trimmed
+    }
+    return if (versionCode != null && versionCode > 0L) "$full ($versionCode)" else full
+}
+
+internal fun resolveCurrentVersionLabel(
+    installedVersionName: String?,
+    installedVersionCode: Long?,
+    fallbackVersionName: String?,
+    fallbackVersionCode: Long?,
+    releaseChannel: String,
+    isDebug: Boolean,
+): String? {
+    val nameFromUpdate = installedVersionName?.trim()?.takeIf { it.isNotEmpty() }
+    val name: String
+    val code: Long?
+    if (nameFromUpdate != null) {
+        name = nameFromUpdate
+        code = installedVersionCode ?: fallbackVersionCode?.takeIf {
+            fallbackVersionName?.trim() == nameFromUpdate
+        }
+    } else {
+        name = fallbackVersionName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        code = fallbackVersionCode
+    }
+    return formatFullVersionLabel(
+        versionName = name,
+        versionCode = code,
+        releaseChannel = releaseChannel,
+        isDebug = isDebug,
+    ).takeIf { it.isNotEmpty() }
 }
 
 @Composable
@@ -210,7 +285,7 @@ private fun AboutChip(label: String, background: Color, foreground: Color) {
 }
 
 @Suppress("DEPRECATION")
-private fun Context.installedVersionInfo(): InstalledVersionInfo? = try {
+internal fun Context.installedVersionInfo(): InstalledVersionInfo? = try {
     val info = packageManager.getPackageInfo(packageName, 0)
     val name = info.versionName?.takeIf { it.isNotBlank() } ?: return null
     val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()

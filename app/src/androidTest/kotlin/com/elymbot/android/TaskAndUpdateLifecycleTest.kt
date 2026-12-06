@@ -58,6 +58,9 @@ import com.elymbot.android.ui.PluginReleaseReference
 import com.elymbot.android.ui.PluginTrustConfigurationStatus
 import com.elymbot.android.ui.ProbeStatus
 import com.elymbot.android.ui.ScheduledTaskDetail
+import com.elymbot.android.ui.formatFullVersionLabel
+import com.elymbot.android.ui.formatUpdateCandidateVersionLabel
+import com.elymbot.android.ui.installedVersionInfo
 import com.elymbot.core.contract.ScheduledTask
 import com.elymbot.core.contract.ScheduledTaskAction
 import com.elymbot.core.contract.ScheduledTaskActionResult
@@ -247,6 +250,72 @@ class TaskAndUpdateLifecycleTest {
         compose.onNodeWithText(label(R.string.elym_update_permissions_settings)).assertIsEnabled()
         compose.onNodeWithText(label(R.string.elym_update_download_failed)).assertDoesNotExist()
         assertEquals(1, preparations.get())
+    }
+
+    @Test
+    fun updatePromptShowsFormattedCurrentVersionAcrossCheckingUpToDateAndAvailableStates() {
+        val installed = checkNotNull(compose.activity.installedVersionInfo())
+        val expectedCurrent = formatFullVersionLabel(
+            versionName = installed.versionName,
+            versionCode = installed.versionCode,
+            releaseChannel = BuildConfig.RELEASE_CHANNEL,
+            isDebug = BuildConfig.DEBUG,
+        )
+        val expectedCurrentLine = compose.activity.getString(R.string.elym_update_current_version, expectedCurrent)
+        val candidateVersionName = if (BuildConfig.RELEASE_CHANNEL.equals("alpha", ignoreCase = true)) {
+            "0.3.0-alpha.2"
+        } else {
+            "0.3.0-debug"
+        }
+        val candidate = AppUpdateCandidate("offer-next", installed.versionCode + 1L, candidateVersionName)
+        val expectedCandidateLine = compose.activity.getString(
+            R.string.elym_about_version,
+            formatUpdateCandidateVersionLabel(candidate.versionName, candidate.versionCode, BuildConfig.RELEASE_CHANNEL),
+        )
+        val updateState = MutableStateFlow(AppUpdateState(status = AppUpdateUiStatus.Checking))
+
+        compose.activityRule.scenario.onActivity { activity ->
+            val realService = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by realService {
+                override val appUpdate = updateState
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                val update = updateState.collectAsStateWithLifecycle().value
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    AppUpdatePrompt(
+                        model = model,
+                        candidate = update.availableUpdate,
+                        update = update,
+                        manualOpen = true,
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+
+        compose.waitUntil("checking version fallback rendered", timeoutMillis = 5_000) {
+            compose.onAllNodes(hasText(expectedCurrent)).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText(label(R.string.elym_update_checking)).assertIsDisplayed()
+        compose.onNodeWithText(expectedCurrent).assertIsDisplayed()
+
+        updateState.value = AppUpdateState(
+            status = AppUpdateUiStatus.UpToDate,
+            installedVersionCode = installed.versionCode,
+            installedVersionName = installed.versionName,
+        )
+        compose.onNodeWithText(label(R.string.elym_update_current)).assertIsDisplayed()
+        compose.onNodeWithText(expectedCurrentLine).assertIsDisplayed()
+
+        updateState.value = AppUpdateState(
+            status = AppUpdateUiStatus.UpdateAvailable,
+            installedVersionCode = installed.versionCode,
+            installedVersionName = installed.versionName,
+            availableUpdate = candidate,
+        )
+        compose.onNodeWithText(expectedCandidateLine).assertIsDisplayed()
+        compose.onNodeWithText(expectedCurrentLine).assertIsDisplayed()
     }
 
     @Test

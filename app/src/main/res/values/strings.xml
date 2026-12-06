@@ -263,4 +263,14 @@
     <string name="elym_plugin_qq_risk_title">风险提示</string>
     <string name="elym_plugin_qq_risk_message">QQ 插件基于非官方协议接入，使用过程中可能触发账号安全风控，导致限制登录、功能受限或封号。请谨慎使用，建议优先使用备用账号。</string>
     <string name="elym_plugin_qq_risk_acknowledge">我已知晓</string>
+    <string name="elym_chat_weekday_monday">星期一</string>
+    <string name="elym_chat_weekday_tuesday">星期二</string>
+    <string name="elym_chat_weekday_wednesday">星期三</string>
+    <string name="elym_chat_weekday_thursday">星期四</string>
+    <string name="elym_chat_weekday_friday">星期五</string>
+    <string name="elym_chat_weekday_saturday">星期六</string>
+    <string name="elym_chat_weekday_sunday">星期日</string>
+    <string name="elym_chat_time_weekday">%1$s %2$s</string>
+    <string name="elym_chat_time_month_day">%1$d月%2$d日 %3$s</string>
+    <string name="elym_chat_time_year_month_day">%1$d年%2$d月%3$d日 %4$s</string>
 </resources>

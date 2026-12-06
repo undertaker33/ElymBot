@@ -150,3 +150,192 @@
 
 - 本轮真机通过基于合成任务与 `ElymBotUiService` 夹具，验证了标准动效、减少动效下的列表↔详情往返及离开列表后异步创建不覆盖当前路由（此前轮次 3 因共享组合夹具导致的失败已修正并保留原记录）。
 - 完整定时任务插件真实入口流程、预测性返回手势观感及系统全局关闭动画（`animator_duration_scale=0`）真机复验仍待后续集成与实机验收闭合。
+
+## 轮次 5 · 版本展示收口、接口可用性复核与 A11 接入规格（基线 `442d3e0`）
+
+### 实际结果
+
+- **已确认版本展示表面缺口修复（仅使用现有 `About` / `AppUpdatePrompt` 运行时构建数据，未改动构建版本号与 `ElymBotUiService.kt`，无假数据）**：
+  - 按 `BuildConfig.RELEASE_CHANNEL` 频道规则修复 `ElymBotAbout.kt` 中的 `formatFullVersionLabel` 与 `formatUpdateCandidateVersionLabel`：Stable 频道（仓库同时随 Stable 交付 Release 与 Debug APK）在关于页「版本号」行、更新弹窗当前版本与新版本候选中均仅展示主版本（如 `0.2.0` / `0.3.0`，不附带 `-debug` 或 `($versionCode)`）；Alpha 频道保留实际完整 `versionName` 与 `($versionCode)`（如 `0.3.0-alpha.1 (4)`、`0.3.0-alpha.1-debug (4)`、`0.3.0-alpha.2 (5)`）。同时 `shortDisplayVersion` 与相关格式化函数兼容规范化可选前导 `v`/`V`，确保关于页主版本胶囊严格展示 `v<base>`（如 `v0.2.0` / `v0.3.0`）。
+  - 抽取共享运行时包信息读取入口 `InstalledVersionInfo` / `rememberInstalledVersionInfo()` / `Context.installedVersionInfo()` 及纯函数 `resolveCurrentVersionLabel(...)`：修复 `AppUpdatePrompt` 在 `AppUpdateUiStatus.Checking` 阶段两个问题——① 原先直接传原始 `update.installedVersionName` 导致格式与关于页不一致；② `AppHostManagementUiService.checkForAppUpdate()` 进入 `Checking` 时重置 `AppUpdateState()`（`installedVersionName = null`），导致检查期间版本消失。现在 `AppUpdatePrompt` 在 `Checking`、`UpdateAvailable`、`UpToDate` 及异常提示四态均优先使用 `update` 携带的已安装版本并在缺失时回退到同一运行时 `PackageManager` 包信息，与关于页「版本号」行完全一致。
+- **当前签出（`442d3e0`）可用接口核对与范围收敛**：
+  - 逐项核查 `ElymBotUiService.kt` 与 `442d3e0` 新增提交（W01 `9f04dd1`/`a3529ae`/`5df9634`/`6d6c1d8`、W02 `b832c12`、W04 `da47806`/`16eee19`、W05 `711571f`）：上述后端/底座模块均尚未桥接到 `ElymBotUiService.kt`（仅 `executionSnapshots` 暴露了只读运行/终态快照，无暂停/恢复/转向/压缩控制端口）。遵循不在缺失真实接口时编写占位 UI 或修改 `ElymBotUiService.kt` 的约束，本批仅落地上述已无阻塞的版本展示修复与测试。
+  - **A12 状态复核**：`git diff --stat 00bec63..HEAD -- app/src/main/res` 显示 `values/` 与 `values-en/` 无任何变动，含中文英文缺口仍为 191 条（186 `<string>` + 5 `<plurals>`），未满足交付条件，维持本期不新增语言入口。
+  - **A13 回归验证**：`NavigationTransitionTest`（4 项）随本批 `:app:testDebugUnitTest` 回归全通过，`TaskAndUpdateLifecycleTest` 3 项 A13 用例随 `:app:assembleDebugAndroidTest` 正常编译打包。
+
+### 改动文件
+
+- `app/src/main/kotlin/com/elymbot/android/ui/ElymBotAbout.kt`
+- `app/src/main/kotlin/com/elymbot/android/ui/AppUpdatePrompt.kt`
+- `app/src/test/kotlin/com/elymbot/android/ui/PlatformUiLogicTest.kt`
+- `app/src/androidTest/kotlin/com/elymbot/android/AboutSettingsTest.kt`
+- `app/src/androidTest/kotlin/com/elymbot/android/TaskAndUpdateLifecycleTest.kt`
+- `docs/work/T03-会话运行可靠性与诊断/feedback/W06-Android界面与交互-feedback.md`
+
+### A11 聊天时间分组就绪接入规格（待 `ChatMessage.timestampEpochMillis: Long?` 合入本工作树即编码）
+
+- **依赖契约**：`ChatMessage.timestampEpochMillis: Long?`（W02 在主共享仓已有未提交实现，本工作树 `442d3e0` 尚未带入；本批不改动 `ElymBotUiService.kt` 也不伪造时间戳）及后续尾部分页端口（`Conversation.hasOlderMessages: Boolean`、`Conversation.loadingOlderMessages: Boolean`、`ElymBotUiService.loadOlderMessages(sessionId: String)`）。
+- **分组阈值与边界规则**：
+  - 按 `conversation.messages` 顺序扫描；首条带非空 `timestampEpochMillis` 且非 `localReceipt` 的消息开启首组并在其上方显示时间标签。
+  - 相邻可分组消息满足以下任一条件即开启新组并显示标签：① 时间间隔严格大于 5 分钟（`|currentTs - prevTs| > 300_000L` ms，精确 `5m 00s` 不拆分、`5m 01s` 拆分）；② 按设备本地时区 `ZoneId.systemDefault()` 跨越日历日（`currentDate != prevDate`，即使间隔不足 5 分钟如 `23:58` → `00:01` 也新起一组）。
+- **可空与特殊条目行为**：
+  - `timestampEpochMillis == null`（含无权威时间戳的本地回执、占位消息或历史缺省条目）及 `localReceipt == true` 不显示时间标签，**禁止**以当前系统时间兜底，且**不重置** `lastTimestampEpochMillis`，保证跨越本地回执的相邻真实消息仍按真实间隔判定。
+- **日历格式（设备本地时区，24 小时 `HH:mm`，精确到分钟，全部经 `res/values/` 资源化）**：
+  - 当天（`msgDate == nowDate`）：`HH:mm`（如 `14:05`）。
+  - 昨天（`daysBetween == 1`）：`昨天 HH:mm`。
+  - 近期 2–6 天（`daysBetween in 2..6`）：`星期X HH:mm`（如 `星期三 09:42`）。
+  - 同年更早（`msgDate.year == nowDate.year` 且 `daysBetween > 6`，或同年未来日期）：`M月d日 HH:mm`（如 `11月28日 20:15`）。
+  - 跨年（`msgDate.year != nowDate.year`）：`yyyy年M月d日 HH:mm`（如 `2025年12月31日 23:59`）。
+- **分组渲染与分页合并防重**：
+  - 不使用独立可变分隔项；由纯函数对当前完整 `conversation.messages` 计算每条消息的 `timeHeader: String?`，直接在对应 `LazyColumn` 消息项（`key = { it.id }`）内部顶部居中渲染（`11.sp`、`Muted`）。
+  - 向上加载上一页（`loadOlderMessages`）在列表头部合并后自动重算新旧页衔接边界：衔接间隔 `≤ 5` 分钟且同日时原页首标签自动消除，超过阈值或跨日时保留，杜绝重复标签；加载前记录首可见项 `message.id` 与像素偏移并在头部插入后锚定恢复滚动位置。
+- **就绪测试清单**：JVM 单测覆盖 `300_000L` vs `300_001L` 阈值、跨午夜 `< 5` 分钟、5 档日历格式边界、可空/`localReceipt` 穿插、页首合并去重；Compose 仪器测试验证标签仅出现在每组首条上方且分页无重复。
+
+### 仍需宿主补齐的精确 UI 契约清单（未在本签出 `ElymBotUiService.kt` 中出现）
+
+| 能力域 | 现有状态（`442d3e0`） | 仍需在 `ElymBotUiService.kt` / 宿主补齐的精确 API | 归属 |
+| --- | --- | --- | --- |
+| 聊天控制与五态输入胶囊（A01/A04/A05/A07） | `Conversation` 仅含 `generating: Boolean`、`toolProgressActive: Boolean`；`executionSnapshots` 仅发运行/终态快照；缺模型仍在 `send()` 抛异常 | `Conversation`（或独立流）增加运行态枚举 `Idle / Running / Paused / WaitingAsk / Compacting`、`pendingRetryCount: Int`、`canMutateSessionState: Boolean`；新增 `pause(sessionId)`、`resume(sessionId)`、`cancelCompaction(sessionId)`；支持运行/暂停/等待问答态 `send` 转向或作答，以及缺模型先落盘再投影 `Conversation.issue = MainModelMissing` | W01 / W02 |
+| 工具轨迹、`/status`、`/compact`、上下文窗口与工具权限（A06/A07） | `ChatCommand` 仅 5 项（缺 `Status`/`Compact`）；`Configuration → Context` 仅 `timeAwarenessEnabled`；`Tools` 为空 | 脱敏工具轨迹项列表（四态 `Running / Paused / Succeeded / Failed`、步骤摘要、`artifactRefId`）与 `readToolArtifactPreview(sessionId, refId)`；`ChatCommand.Status` / `Compact` 与 `ChatMessage` 结构化状态快照（支持卡片↔纯文字互转）；只读 `ContextBudgetUiState`（有效窗口/预留/触发线/回落目标）；`ToolPoliciesUiState`（内建/插件分组、停用态、四场景上限与当前级别）及 `updateToolScopePolicy(toolId, scope, level)`；定时任务移除 `pendingConfirmations` 确认门禁 | W01 / W02 / W03 |
+| 聊天时间与历史分页（A11） | `ChatMessage` 无时间戳字段；`Conversation` 无尾部分页 | `ChatMessage.timestampEpochMillis: Long?`；`Conversation.hasOlderMessages: Boolean`、`loadingOlderMessages: Boolean` 与 `loadOlderMessages(sessionId)` | W02 |
+| QQ 自动登录开关与退避/熔断态（A08/A10） | `core/`（`QqAutoLoginSettingsHandle`）与 `plugins/qq`（`16eee19`）已落地，但未桥接到 `ElymBotUiService.kt` | `QqPlatformSettingsUiState` 增加 `autoLogin: QqAutoLoginSettingsSnapshot?`（或独立流）与 `updateQqAutoLogin(sessionId, expectedRevision, enabled): QqAutoLoginUiResult`；`PlatformRuntimeState` 后续补齐退避重试计数与熔断停机态 | W02 / W04 |
+| 首次权限引导、通知、后台运行与权限（A08） | `AppGuideState` 仅模型/工具探测；无通知/后台状态或动作端口 | `AppGuideState` 增加权限步骤状态与 `skipPermissionGuide()`；`NotificationSettingsState`（总开关、系统权限）+ `setMessageNotificationsEnabled(enabled)` + 系统渠道设置 Intent；`BackgroundRuntimeState`（前台服务态、唤醒锁、通知/电池优化/厂商后台/子进程限制状态）+ `refreshBackgroundPermissions()`、`setWakeLockEnabled(enabled)` 与对应系统设置 Intent；`MainActivity` → `ElymBotApp` 通知点击目标 `openSessionId` 路由事件 | W05 / W02 |
+| 存储缓存与问题诊断（A09） | `app/.../diagnostics/*` 底层类已提交（`711571f`），未接入 `ElymBotApplication` / `ElymBotUiService` | `storageCache: Flow<StorageCacheUiState>` + `refreshStorageCache()` + `clearCleanableCache()`；`diagnostics: Flow<DiagnosticsUiState>`（状态检查项含 `FixTarget`、模型可用性、智能诊断结果与加载态、导出清单及总字节）+ `recollectDiagnostics()`、`runSmartDiagnostics(symptom)`、`previewDiagnosticFile(name)`、`saveDiagnosticZip(targetUri)`、`createShareDiagnosticZipIntent()`、`buildDiagnosticMarkdownReport()`、`buildPrefilledGitHubIssueIntent(symptom)` | W05 / W02 |
+
+### 验证
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.15`（版本展示收口 + A13 回归 + 仪器测试编译打包） | `$sdkPath = Join-Path $env:LOCALAPPDATA 'Android\Sdk'; $env:ANDROID_HOME = $sdkPath; $env:ANDROID_SDK_ROOT = $sdkPath; .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain`（JVM 自动化单测 + Debug/AndroidTest APK 构建） | Gradle 9.9.1 / Kotlin 2.4.21 / JVM 17.0.17 / Windows 11（仅当前 Shell 注入 SDK 路径） | `BUILD SUCCESSFUL`（38s）；`:app:testDebugUnitTest` 16 组 71 项全部通过（含更新扩展后的 `PlatformUiLogicTest` 12 项与 `NavigationTransitionTest` 4 项，0 失败 0 错误 0 跳过）；成功构建 `app-debug.apk` 与 `app-debug-androidTest.apk`（含更新后的 `AboutSettingsTest` 与新增 `TaskAndUpdateLifecycleTest.updatePromptShowsFormattedCurrentVersionAcrossCheckingUpToDateAndAvailableStates`），本批改动文件 0 警告；`git diff --check` 通过 | `app/src/main/kotlin/com/elymbot/android/ui/ElymBotAbout.kt`、`app/src/main/kotlin/com/elymbot/android/ui/AppUpdatePrompt.kt`、`app/src/test/kotlin/com/elymbot/android/ui/PlatformUiLogicTest.kt`、`app/src/androidTest/kotlin/com/elymbot/android/AboutSettingsTest.kt`、`app/src/androidTest/kotlin/com/elymbot/android/TaskAndUpdateLifecycleTest.kt` |
+| `T03.15`（A12 资源复核） | `git diff --stat 00bec63..HEAD -- app/src/main/res`（静态核对） | Git / Windows 11 | `values/` 与 `values-en/` 无改动，含中文英文缺口维持 191 条，未满足交付条件 | `app/src/main/res/values/`、`app/src/main/res/values-en/` |
+
+### 限制与待验
+
+- 本轮不执行 ADB / 真机操作、Git 变更、版本发布或 `ElymBotUiService.kt` 修改。`AboutSettingsTest` 更新断言与 `TaskAndUpdateLifecycleTest.updatePromptShowsFormattedCurrentVersionAcrossCheckingUpToDateAndAvailableStates` 已完成编译与测试 APK 打包，待总控在独立 Android 临时用户中运行仪器复验（并在 Alpha 与 Stable 候选构建上各核对一次关于页胶囊、版本号行与检查更新弹窗）。
+- 其余 T03.14 / T03.15 表面严格等待上表所列 W01–W05 宿主契约合入本工作树后分批实施，优先批次为：① W02 携 `ChatMessage.timestampEpochMillis` 与 QQ `autoLogin` 桥接落地后立即接入 A11 与 A10；② W05 诊断/通知/后台/缓存宿主服务接线后落地 A08/A09 页面；③ W01/W02/W03 轮次控制、工具权限、上下文预算与轨迹接口就绪后落地剩余聊天与配置页。
+
+## 轮次 6 · 真机首轮实测记录与 A11 前插滚动锚点复审返工（基线 `442d3e0`）
+
+### 首轮真机仪器实测记录（版本展示 + A11 首批未改动产物）
+
+- **测试制品**：`app-debug.apk`（SHA-256 `7976B3242374EDDCE35C1626898F89AE17BD054CA7E4268BA786BFE6A3A414A9`）与 `app-debug-androidTest.apk`（SHA-256 `0E2B8030999ED994A73B9834A577F3646EF1361535F578265F6498AE6C88189C`），`com.elymbot.android.debug`（`0.2.0-debug`，`versionCode = 2`）。
+- **首次运行（环境阻塞失败，保留过程证据）**：在锁屏/休眠状态的设备上执行上述 5 项测试时，5 项均在进入 Compose UI 渲染前因设备息屏/锁屏失败。
+- **同包亮屏解锁复跑（通过）**：在 Android 16 ARM64 真机新建唤醒解锁的独立临时用户中复跑同一对未修改 APK，**5/5 全部通过**（`AboutSettingsTest` 1 项 + `TaskAndUpdateLifecycleTest` 版本更新弹窗 1 项 + `ChatTimestampGroupingTest` 3 项，耗时 `17.304s`）；测后已确认切回原用户并清除临时用户与测试数据。本轮实测不含真实宿主历史分页与真实 QQ 数据。
+
+### 复审问题与 A11 定向返工
+
+- **复审发现**：Terra 核验版本展示与五分钟/日历/可空时间标签规则均通过，但指出 `ElymBotChat.kt` 中依赖 `itemCount` 的 `LaunchedEffect` 在 `follow == true`（例如原可见列表较短或位于底部）遇到更早历史消息前插时，会因 `itemCount` 增长触发 `list.requestScrollToItem(itemCount)` 强行跳到底部，而非保留当前可见锚点。
+- **实际修复（未改五分钟/日历/可空规则、未新增宿主分页 API、未改 `ElymBotUiService.kt` 与版本展示文件）**：
+  - 在 `app/src/main/kotlin/com/elymbot/android/ui/ElymBotChat.kt` 新增 `ChatTimelineUpdate` 与 `classifyChatTimelineUpdate(previousIds, currentIds)`，严格区分初始加载（`Initial`）、真实头部前插（`Prepended(prependedCount, tailAppendedCount)`）与尾部追加/流式更新/回退（`Other`）。
+  - 列表项继续保持 `items(conversation.messages, key = { it.id })` 稳定键；在 `currentMessageIds` 发生真实前插时，于布局前通过 `Snapshot.withoutReadObservation` 捕获当前 `firstVisibleItemIndex` / `firstVisibleItemScrollOffset`，在 `LaunchedEffect` 中以递增 `messageRevision` 消费 `PendingScrollAnchor` 并执行 `list.scrollToItem(anchor.index, anchor.scrollOffset)`（若恢复后 `list.canScrollForward == true` 则同步 `follow = false`），不再把纯前插误送入 `requestScrollToItem(itemCount)`；同时保留尾项增删（`tailItemCount`）、流式文本更新（`last?.text`）、发送回显（`revealedSend`）与底部 `follow` 行为。
+  - 同步收口 `popInIds`：前插的旧历史消息仅计入 `seenMessageIds`，不触发新消息气泡弹出动效，仅尾部新追加消息参与 `popInIds`。
+- **新增定向测试**：
+  - `app/src/test/kotlin/com/elymbot/android/ui/ChatScrollAnchorTest.kt`（4 项 JVM 单测）：验证初始态、纯前插、前插并发尾部追加，以及普通追加/流式更新/回退/空前序分类。
+  - `app/src/androidTest/kotlin/com/elymbot/android/ChatTimestampGroupingTest.kt`（新增 2 项、共 5 项 Compose 仪器测试）：
+    - `prependingLargeOlderBatchFromShortBottomSetRetainsAnchorAndPreservesAppendFollow`：从短列表/底部起点前插 20 条更早多行历史，断言原锚点、尾消息与紧邻旧消息均保持可见、顶部远端旧消息未跳入视野、边界重复时间标签归零且合并组头标签唯一，随后追加新回复并流式改写正文仍正常跟随到底部。
+    - `prependingOlderBatchWhileAnchoredAtTopDoesNotJumpToBottomEvenWhenFollowWasTrue`：构建 24 条多行消息（首尾不可同屏）并定位到首条锚点（保持 `follow == true`），前插 18 条更早历史后断言首条锚点仍可见、底部 `m-24` 与最顶 `p-1` 均未跳入视野，且原首条重复时间标签消除。
+
+### 本次返工改动文件
+
+- `app/src/main/kotlin/com/elymbot/android/ui/ElymBotChat.kt`
+- `app/src/test/kotlin/com/elymbot/android/ui/ChatScrollAnchorTest.kt`
+- `app/src/androidTest/kotlin/com/elymbot/android/ChatTimestampGroupingTest.kt`
+- `docs/work/T03-会话运行可靠性与诊断/feedback/W06-Android界面与交互-feedback.md`
+
+### 验证与最新产物
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.15` + `T03.14`（首轮真机仪器复验：版本展示 2 项 + A11 时间标签 3 项） | Android 16 ARM64 真机独立临时用户安装首轮 Debug 产物执行 5 项测试（先因息屏锁屏全败；同包唤醒解锁新建临时用户复跑通过，测后已清理） | Android 16 ARM64 / `0.2.0-debug` (`2`) | 唤醒解锁后 `OK (5 tests)`，耗时 `17.304s`；无真实分页与真实 QQ 数据。首轮产物 SHA-256：`7976B3242374EDDCE35C1626898F89AE17BD054CA7E4268BA786BFE6A3A414A9` / `0E2B8030999ED994A73B9834A577F3646EF1361535F578265F6498AE6C88189C` | `AboutSettingsTest.kt`、`TaskAndUpdateLifecycleTest.kt`、`ChatTimestampGroupingTest.kt` |
+| `T03.14`（A11 前插锚点返工单测与 APK 重建） | `$sdkPath = Join-Path $env:LOCALAPPDATA 'Android\Sdk'; $env:ANDROID_HOME = $sdkPath; $env:ANDROID_SDK_ROOT = $sdkPath; .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` | Gradle 9.9.1 / Kotlin 2.4.21 / JVM 17.0.17 / Windows 11 | `BUILD SUCCESSFUL`（8s），0 警告；`:app:testDebugUnitTest` 18 组 88 项全通过（含 `ChatScrollAnchorTest` 4 项、`ChatTimeGroupingTest` 13 项、`PlatformUiLogicTest` 12 项、`NavigationTransitionTest` 4 项，0 失败 0 错误 0 跳过）。新产物：`app-debug.apk`（`20578656` bytes，SHA-256 `B81F204F7F479C10A124C30AB6EAEA4C2689B2878701B806D0FD9004EA42947B`）、`app-debug-androidTest.apk`（`2439240` bytes，SHA-256 `536C7825781FF3E67B8BD90A06416BFAC505DD1868656FD1246399BB610AF254`） | `app/src/main/kotlin/com/elymbot/android/ui/ElymBotChat.kt`、`app/src/test/kotlin/com/elymbot/android/ui/ChatScrollAnchorTest.kt`、`app/src/androidTest/kotlin/com/elymbot/android/ChatTimestampGroupingTest.kt` |
+
+### 限制与待验
+
+- 上述最新 `app-debug.apk` / `app-debug-androidTest.apk` 打包的 `ChatTimestampGroupingTest` 整类 5 项用例已完成 Android 16 ARM64 真机独立临时用户复验（详见下方轮次 7）；真实 JSONL 数据、QQ 入口与持续分页加载链路另由 W02 与后续集成验证承担。
+
+## 轮次 7 · Android 16 真机 A11 整类复验回填（仅文档追加）
+
+### 复验结果
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.14`（A11 聊天时间分组、长列表前插锚点与尾追加/流式跟随真机复验） | 总控在 Android 16 ARM64 真机新建独立临时用户，唤醒屏幕并排除 keyguard 后，安装轮次 6 重建的两份 Debug 产物并通过 `androidx.test.runner.AndroidJUnitRunner` 执行 `com.elymbot.android.ChatTimestampGroupingTest` 整类 5 项用例（真机仪器测试，合成 Compose 业务视图与内存 `MutableStateFlow<Conversation>` 代理 `ElymBotUiService`）；测后已恢复原用户并删除临时用户 | Android 16 ARM64 / `0.2.0-debug` (`versionCode = 2`) | `AndroidJUnitRunner` 明确返回 `OK (5 tests)`，耗时 `14.452s`，覆盖既有 3 项时间分组用例及新增 2 项长列表前插/尾追加与流式更新用例（`prependingLargeOlderBatchFromShortBottomSetRetainsAnchorAndPreservesAppendFollow`、`prependingOlderBatchWhileAnchoredAtTopDoesNotJumpToBottomEvenWhenFollowWasTrue`）。说明：本次调用的总控 ADB 包装脚本按选择器数量核对通过计数，因以整类作为单条选择器输入导致包装脚本退出码为 `1`（后续 wrapper 已修正统计逻辑），实测通过结论以 `AndroidJUnitRunner` 原始输出 `OK (5 tests)` 为准（非整轮包装命令退出码 `0`）。实测产物 SHA-256：`app-debug.apk` `B81F204F7F479C10A124C30AB6EAEA4C2689B2878701B806D0FD9004EA42947B`；`app-debug-androidTest.apk` `536C7825781FF3E67B8BD90A06416BFAC505DD1868656FD1246399BB610AF254` | `app/src/androidTest/kotlin/com/elymbot/android/ChatTimestampGroupingTest.kt`、`app/src/main/kotlin/com/elymbot/android/ui/ElymBotChat.kt`、`app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` |
+
+### 范围边界与待验
+
+- 本轮仅追加真机复验文档证据，未改动生产代码、资源、测试或版本展示文件。
+- `ChatTimestampGroupingTest` 使用合成 Compose 业务视图（无真实持久层与网络输入），仅证明 `ChatPage` 的时间分组显示、边界去重、长前插锚点保持及尾追加/流式跟随 UI 行为。
+- 真实 JSONL 会话数据读写、QQ 入口消息流及持续尾部分页加载链路不在本轮合成视图覆盖范围内，另由 W02 与后续集成验证承担。
+- 其余 T03.14 / T03.15 表面（含 A10 QQ 自动登录开关、A08/A09 后台权限与诊断等）仍等待真实宿主契约合入后再行接入。
+
+## 轮次 8 · Terra 复审 BLOCK 返工（前插锚点稳定 ID、多批次竞态与取消/拖动生命周期收口）
+
+### 复审问题与根因
+
+- **Terra 复审 BLOCK（`ElymBotChat.kt:340-355`、`363-374`）**：
+  1. **多批次未消费前插索引覆盖竞态**：旧实现在 `remember(currentMessageIds)` 重组期每次前插均重新读取 `list.firstVisibleItemIndex + update.prependedCount` 并直接覆盖 `pendingAnchor`。若两次连续前插在首轮 `LaunchedEffect` 尚未消费或尚未滚动前各自重组，两次可能读取同一旧列表 `firstVisibleItemIndex`，第二次前插覆盖锚点后仅偏移第二批条数，最终误跳至第一批新插入消息而非原始锚点消息；此外若未消费前插后紧跟尾追加，旧实现将其归为 `Other` 并直接清空 `pendingAnchor`。
+  2. **取消与清空生命周期缺陷**：旧 `LaunchedEffect` 在挂起函数 `list.scrollToItem(...)` 调用之前即将 `pendingAnchor` 置空，若因后续前插、流式文本变化、输入栏高度变化或页面失活导致 effect 取消，锚点将永久丢失并在 `follow == true` 时误跳到底部；同时未显式区分用户主动拖动接管（`DragInteraction` / `MutatePriority.UserInput` 中断）与程序化锚定。
+  3. **既有真机证明边界**：轮次 7 真机 5/5 用例在两次状态更新间均调用了 `waitForIdle()`，无法证明未消费多批次前插与 effect 取消竞态。
+
+### 实际修复（仅限 W06 授权范围）
+
+- **`app/src/main/kotlin/com/elymbot/android/ui/ElymBotChat.kt`**：
+  - 将前插锚点模型重构为稳定身份与像素偏移 `PendingChatScrollAnchor(messageId, scrollOffset, purePrepend)`，并以单一写入状态机 `ChatScrollAnchorState` 集中管理 `previousMessageIds`、`timelineVersion`、`pendingAnchor` 与 `isUserDragging`，配合 `ChatTimelineUpdate.Appended` 精确区分纯前插、前插并发尾追加、纯尾追加与回退/替换。
+  - 将时间线提交移出重组计算体，在 `SideEffect` 中调用 `scrollState.onMessagesCommitted(...)`：仅在当前无未消费锚点且用户未拖动时，通过 `Snapshot.withoutReadObservation` 读取 `LazyListState` 当前可见项稳定 key（匹配 `firstVisibleItemIndex` 并按 `previousIds` 兜底）与 `firstVisibleItemScrollOffset`；后续连续前插若原 `messageId` 仍在最新列表内，严格保留原 `messageId` 与 `scrollOffset`（仅按尾追加更新 `purePrepend`），不再重读 `ListState` 覆盖；纯尾追加仅在存在未消费锚点时将 `purePrepend` 降级为 `false`（不丢失 `!follow` 锚点）；回退/替换则清理失效锚点。
+  - 抽取确定性可测协程入口 `executeChatScrollAction(...)`，`LaunchedEffect` 键改用不可变 `currentMessageIds`：按最新 `currentMessageIds.indexOf(anchor.messageId)` 实时定位目标索引，仅在 `list.scrollToItem(...)` 正常返回后凭 `(anchor, timelineVersion)` 消费锚点；若 effect 因 Compose 重启/失活被取消，`currentCoroutineContext().ensureActive()` 传播取消并保留 `pendingAnchor` 供下轮按最新列表恢复；若 `scrollToItem` 在协程仍活跃时被 `UserInput` 中断或监听到 `list.interactionSource` 的 `DragInteraction.Start`，立即清除 `pendingAnchor` 并在拖动期间抑制捕获与程序化滚动，防止用户拖动后被陈旧锚点回弹。
+  - 完整保留 A11 既有行为（>5 分钟/近期星期/同年与跨年格式、空时间与本地回执不兜底、旧历史前插不触发气泡入场动画、正常尾部追加与流式回复底部跟随），未修改 `ElymBotUiService.kt`、`ChatMessages.kt`、版本展示文件、字符串资源与 W02 后端。
+- **`app/src/test/kotlin/com/elymbot/android/ui/ChatScrollAnchorTest.kt`**：扩展至 **15 项** 确定性 JVM 单测，使用 `ChatScrollAnchorState` 与 `executeChatScrollAction` 确定性 seam 复现并验证：连续多批次未消费前插保持原 `messageId`+`scrollOffset` 并按最新列表定位、`CompletableDeferred` 挂起 `scrollToItem` 期间取消 effect 保留锚点并在下轮完成后清除、`current == false` 期间多批前插与流式滞留恢复、短列表前插保持 `follow == true`、前插紧跟尾追加在 `!follow`/`follow` 下分支、同 ID 流式文本保锚、用户拖动清除与抑制捕获、`UserInput` 中断清锚防回弹、回退清锚、`revealedSend` 优先及陈旧 `timelineVersion` 消费保护。
+- **`app/src/androidTest/kotlin/com/elymbot/android/ChatTimestampGroupingTest.kt`**：在保留既有 5 项基础上新增 **2 项**（全类共 **7 项**）真实 Compose 集成测试：
+  - `consecutivePrependsWithConcurrentTailAppendAndStreamingRetainOriginalAnchor`（多批次连续前插叠加并发尾部新回复及后续流式更新，验证原锚点保持可见、边界重复时间标签消除且未误跳头部或底部）
+  - `userDragIntoPrependedHistoryOwnsViewportAcrossSubsequentStreamingUpdates`（前插锚定后用户触摸下拉进入旧历史区域，随后叠加尾追加与流式更新，验证用户拖动持续接管视口且无回弹或误跳）
+
+### 本次返工改动文件
+
+- `app/src/main/kotlin/com/elymbot/android/ui/ElymBotChat.kt`
+- `app/src/test/kotlin/com/elymbot/android/ui/ChatScrollAnchorTest.kt`
+- `app/src/androidTest/kotlin/com/elymbot/android/ChatTimestampGroupingTest.kt`
+- `docs/work/T03-会话运行可靠性与诊断/feedback/W06-Android界面与交互-feedback.md`
+
+### 验证与最新产物
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.14`（A11 前插锚点多批次竞态/取消/拖动 JVM 单测 + 时间分组回归 + Debug/AndroidTest APK 离线构建） | `$sdkPath = Join-Path $env:LOCALAPPDATA 'Android\Sdk'; $env:ANDROID_HOME = $sdkPath; $env:ANDROID_SDK_ROOT = $sdkPath; .\gradlew.bat :app:testDebugUnitTest --tests "com.elymbot.android.ui.ChatScrollAnchorTest" --tests "com.elymbot.android.ui.ChatTimeGroupingTest" :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` | Gradle 9.9.1 / Kotlin 2.4.21 / JVM 17.0.17 / Windows 11（离线） | `BUILD SUCCESSFUL`，改动文件 0 警告；`ChatScrollAnchorTest` **15/15 通过**（0 失败 0 错误 0 跳过），`ChatTimeGroupingTest` **13/13 通过**（0 失败 0 错误 0 跳过）；成功构建 `app-debug.apk`（`20583145` bytes，SHA-256 `31B515E0795534076860CC03D51E4A759D832E912BD7ADE28C8E39B8E25F146D`）与 `app-debug-androidTest.apk`（`2442624` bytes，SHA-256 `DEE5F40593E7CA44C5F53D91C8B8CB9517D210D7361F49C85249C667ADFEC7F3`）；`git diff --check` 与 UTF-8 检查通过 | `app/src/main/kotlin/com/elymbot/android/ui/ElymBotChat.kt`、`app/src/test/kotlin/com/elymbot/android/ui/ChatScrollAnchorTest.kt`、`app/src/androidTest/kotlin/com/elymbot/android/ChatTimestampGroupingTest.kt`、`app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` |
+
+### 供总控执行的定向真机仪器测试方法（`com.elymbot.android.ChatTimestampGroupingTest`）
+
+- 安装上述 `app-debug.apk`（`20583145` bytes，SHA-256 `31B515E0795534076860CC03D51E4A759D832E912BD7ADE28C8E39B8E25F146D`）与 `app-debug-androidTest.apk`（`2442624` bytes，SHA-256 `DEE5F40593E7CA44C5F53D91C8B8CB9517D210D7361F49C85249C667ADFEC7F3`），在独立 Android 临时用户中运行 `com.elymbot.android.ChatTimestampGroupingTest`（全类 7 项；其中后 2 项为本次新增）：
+  1. `chatPageRendersSingleHeaderPerTimeGroupAcrossFiveMinuteBoundaryNullAndReceipts`
+  2. `chatPageFormatsRecentEarlierSameYearAndCrossYearHeaders`
+  3. `prependingOlderBatchRecomputesHeadersAndRemovesDuplicateBoundaryLabel`
+  4. `prependingLargeOlderBatchFromShortBottomSetRetainsAnchorAndPreservesAppendFollow`
+  5. `prependingOlderBatchWhileAnchoredAtTopDoesNotJumpToBottomEvenWhenFollowWasTrue`
+  6. `consecutivePrependsWithConcurrentTailAppendAndStreamingRetainOriginalAnchor`（新增）
+  7. `userDragIntoPrependedHistoryOwnsViewportAcrossSubsequentStreamingUpdates`（新增）
+
+### 限制与待验
+
+- **证据边界说明**：多批次未消费连续前插与 `scrollToItem` 挂起取消竞态由 JVM 确定性 seam 单测（`ChatScrollAnchorTest` 15 项）严格复现并验证；`ChatTimestampGroupingTest` 中新增的 2 项 Compose 集成用例验证真实 `ChatPage` 在多批次前插叠加并发尾追加/流式更新与用户触摸拖动接管下的端到端渲染与视口稳定性，不声称由 Android UI 帧调度在仪器测试中复现了静态竞态窗口。
+- **真机验证状态（已于轮次 9 完成）**：轮次 8 本身未执行 ADB / 设备操作；上述最新两份 Debug APK 及 `ChatTimestampGroupingTest` 整类 7 项已由总控在 Android 16 ARM64 真机独立临时用户中复跑验收通过（详见下方轮次 9；已通过的版本展示与 A13 项未改动，无需重复）。
+- **待宿主集成**：W02 真实 `loadOlder` 历史分页加载入口、真实 JSONL 数据流与 QQ 渠道数据流不在本轮合成视图覆盖范围内，待宿主契约与后端合入后在完整链路复验。
+
+## 轮次 9 · Android 16 真机 A11 整类 7 项复验回填（仅文档追加与同步）
+
+### 哈希预检与修正说明
+
+- 总控首次执行哈希预检时，因轮次 8 文档两处将 `app-debug-androidTest.apk` 的完整 SHA-256 末尾截断漏抄了最后的 `3`，预检拒绝安装。
+- 经二次核对完整 SHA-256 散列、文件大小与构建输出确认一致后执行实际安装，并同步修正轮次 8 两处摘录为完整散列：
+  - `app-debug.apk`：`20583145` bytes，完整 SHA-256 `31B515E0795534076860CC03D51E4A759D832E912BD7ADE28C8E39B8E25F146D`
+  - `app-debug-androidTest.apk`：`2442624` bytes，完整 SHA-256 `DEE5F40593E7CA44C5F53D91C8B8CB9517D210D7361F49C85249C667ADFEC7F3`
+
+### 复验结果
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.14`（A11 聊天时间分组、前插锚点、并发尾追加/流式与用户拖动接管真机整类复验） | 总控在 Android 16 ARM64 真机新建唤醒屏幕且无 keyguard 的独立临时用户，经二次确认完整散列、文件大小与构建输出一致后安装两份 Debug 产物，实际以 `androidx.test.runner.AndroidJUnitRunner` 运行 `com.elymbot.android.ChatTimestampGroupingTest` 整类 7 项用例（真机仪器测试，合成 Compose 业务视图与内存状态流）；测后已恢复原用户并删除临时用户、确认清理完成 | Android 16 ARM64 / `0.2.0-debug` (`versionCode = 2`) | `AndroidJUnitRunner` 返回 `OK (7 tests)`，耗时 `16.327s`，包装退出码 `0`；完整覆盖轮次 8 新增 2 项（连续前插与并发尾追加/流式 `consecutivePrependsWithConcurrentTailAppendAndStreamingRetainOriginalAnchor`、用户拖动接管 `userDragIntoPrependedHistoryOwnsViewportAcrossSubsequentStreamingUpdates`）及既有 5 项。实测产物：`app-debug.apk`（`20583145` bytes，SHA-256 `31B515E0795534076860CC03D51E4A759D832E912BD7ADE28C8E39B8E25F146D`）；`app-debug-androidTest.apk`（`2442624` bytes，SHA-256 `DEE5F40593E7CA44C5F53D91C8B8CB9517D210D7361F49C85249C667ADFEC7F3`） | `app/src/androidTest/kotlin/com/elymbot/android/ChatTimestampGroupingTest.kt`、`app/src/main/kotlin/com/elymbot/android/ui/ElymBotChat.kt`、`app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` |
+
+### 范围边界与待验
+
+- 本轮仅完成反馈文档回填（追加轮次 9 实测、修正轮次 8 两处截断 SHA-256 并同步轮次 8 待真机验证标记），未改动代码、资源、测试与构建配置；本批返工反馈至此冻结。
+- 静态竞争（未消费多批次前插与 `scrollToItem` 挂起取消竞态）的确定性复现由 JVM 回归（`ChatScrollAnchorTest` 15 项）证明；本轮真机合成 Compose 仪器测试属于正常时序路径下的端到端渲染与交互验证。
+- 真实后台 JSONL 读入与真实历史分页加载链路尚待 W02 落地及后续集成验证；其余 T03.14 / T03.15 表面仍待对应宿主契约合入后分批接入。

@@ -190,12 +190,82 @@ class PlatformUiLogicTest {
         assertEquals("0.2.0", shortDisplayVersion("0.2.0"))
         assertEquals("0.2.0", shortDisplayVersion("0.2.0-alpha.2"))
         assertEquals("0.2.0", shortDisplayVersion("0.2.0-alpha.2-debug"))
+        assertEquals("0.3.0", shortDisplayVersion("v0.3.0-alpha.1"))
 
-        assertEquals("0.2.0 (3)", formatFullVersionLabel("0.2.0", 3L, "stable", isDebug = false))
-        assertEquals("0.2.0-debug (3)", formatFullVersionLabel("0.2.0", 3L, "stable", isDebug = true))
+        assertEquals("0.2.0", formatFullVersionLabel("0.2.0", 3L, "stable", isDebug = false))
+        assertEquals("0.3.0", formatFullVersionLabel("0.3.0+meta", 4L, "stable", isDebug = false))
+        assertEquals("0.2.0", formatFullVersionLabel("0.2.0", 3L, "stable", isDebug = true))
+        assertEquals("0.2.0", formatFullVersionLabel("0.2.0-debug", 2L, "stable", isDebug = true))
         assertEquals("0.2.0-alpha.2 (3)", formatFullVersionLabel("0.2.0-alpha.2", 3L, "alpha", isDebug = false))
+        assertEquals("0.3.0-alpha.1 (4)", formatFullVersionLabel("v0.3.0-alpha.1", 4L, "alpha", isDebug = false))
+        assertEquals("0.3.0-alpha (4)", formatFullVersionLabel("0.3.0", 4L, "alpha", isDebug = false))
         assertEquals("0.2.0-alpha.2-debug (3)", formatFullVersionLabel("0.2.0-alpha.2-debug", 3L, "alpha", isDebug = true))
         assertEquals("0.2.0-alpha-debug (3)", formatFullVersionLabel("0.2.0", 3L, "alpha", isDebug = true))
+        assertEquals("0.3.0-alpha.1", formatFullVersionLabel("0.3.0-alpha.1", null, "alpha", isDebug = false))
+        assertEquals("0.3.0-alpha.1", formatFullVersionLabel("0.3.0-alpha.1", 0L, "alpha", isDebug = false))
+
+        assertEquals("0.3.0", formatUpdateCandidateVersionLabel("0.3.0", 4L, "stable"))
+        assertEquals("0.3.0", formatUpdateCandidateVersionLabel("v0.3.0+build", 4L, "stable"))
+        assertEquals("0.3.0", formatUpdateCandidateVersionLabel("0.3.0-debug", 4L, "stable"))
+        assertEquals("0.3.0-alpha.2 (5)", formatUpdateCandidateVersionLabel("0.3.0-alpha.2", 5L, "alpha"))
+        assertEquals("0.3.0-alpha.2 (5)", formatUpdateCandidateVersionLabel("v0.3.0-alpha.2", 5L, "alpha"))
+        assertEquals("0.3.0-alpha (5)", formatUpdateCandidateVersionLabel("0.3.0", 5L, "alpha"))
+
+        assertEquals(
+            "0.3.0-alpha.1 (4)",
+            resolveCurrentVersionLabel(
+                installedVersionName = null,
+                installedVersionCode = null,
+                fallbackVersionName = "0.3.0-alpha.1",
+                fallbackVersionCode = 4L,
+                releaseChannel = "alpha",
+                isDebug = false,
+            ),
+        )
+        assertEquals(
+            "0.3.0",
+            resolveCurrentVersionLabel(
+                installedVersionName = null,
+                installedVersionCode = null,
+                fallbackVersionName = "0.3.0",
+                fallbackVersionCode = 4L,
+                releaseChannel = "stable",
+                isDebug = false,
+            ),
+        )
+        assertEquals(
+            "0.2.0",
+            resolveCurrentVersionLabel(
+                installedVersionName = null,
+                installedVersionCode = null,
+                fallbackVersionName = "0.2.0-debug",
+                fallbackVersionCode = 2L,
+                releaseChannel = "stable",
+                isDebug = true,
+            ),
+        )
+        assertEquals(
+            "0.3.0-alpha.2 (5)",
+            resolveCurrentVersionLabel(
+                installedVersionName = "0.3.0-alpha.2",
+                installedVersionCode = 5L,
+                fallbackVersionName = "0.3.0-alpha.1",
+                fallbackVersionCode = 4L,
+                releaseChannel = "alpha",
+                isDebug = false,
+            ),
+        )
+        assertEquals(
+            "0.3.0-alpha.2",
+            resolveCurrentVersionLabel(
+                installedVersionName = "0.3.0-alpha.2",
+                installedVersionCode = null,
+                fallbackVersionName = "0.3.0-alpha.1",
+                fallbackVersionCode = 4L,
+                releaseChannel = "alpha",
+                isDebug = false,
+            ),
+        )
     }
 
     @Test

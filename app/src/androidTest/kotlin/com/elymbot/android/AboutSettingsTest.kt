@@ -1,5 +1,6 @@
 package com.elymbot.android
 
+import android.os.Build
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
@@ -13,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.elymbot.android.ui.formatFullVersionLabel
 import com.elymbot.android.ui.shortDisplayVersion
 import org.junit.Rule
 import org.junit.Test
@@ -27,7 +29,13 @@ class AboutSettingsTest {
     @Suppress("DEPRECATION")
     fun searchableAboutShowsInstalledVersionAndBothBackActionsReturnToSettings() {
         val activity = compose.activity
-        val version = activity.packageManager.getPackageInfo(activity.packageName, 0).versionName
+        val packageInfo = activity.packageManager.getPackageInfo(activity.packageName, 0)
+        val version = checkNotNull(packageInfo.versionName)
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            packageInfo.longVersionCode
+        } else {
+            packageInfo.versionCode.toLong()
+        }
         val settings = hasText(activity.getString(R.string.elym_settings))
         val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
         val about = hasText(activity.getString(R.string.elym_about))
@@ -41,10 +49,17 @@ class AboutSettingsTest {
         aboutEntry.assertIsDisplayed().performClick()
         compose.onNode(about and heading).assertIsDisplayed()
         compose.onNodeWithText(activity.getString(R.string.app_name)).assertIsDisplayed()
-        val versionLabel = activity.getString(R.string.elym_about_version, shortDisplayVersion(checkNotNull(version)))
+        val versionLabel = activity.getString(R.string.elym_about_version, shortDisplayVersion(version))
+        val fullVersionLabel = formatFullVersionLabel(
+            versionName = version,
+            versionCode = versionCode,
+            releaseChannel = BuildConfig.RELEASE_CHANNEL,
+            isDebug = BuildConfig.DEBUG,
+        )
         compose.waitUntil(5_000) { compose.onAllNodes(hasText(versionLabel)).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText(versionLabel).assertIsDisplayed()
         compose.onNodeWithText(activity.getString(R.string.elym_about_version_number)).assertIsDisplayed()
+        compose.onNodeWithText(fullVersionLabel).assertIsDisplayed()
         compose.onNodeWithText(activity.getString(R.string.elym_about_mit)).assertIsDisplayed()
 
         compose.onNodeWithContentDescription(activity.getString(R.string.elym_back)).performClick()
