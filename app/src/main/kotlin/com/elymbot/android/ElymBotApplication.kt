@@ -43,7 +43,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 class ElymBotApplication : Application() {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val pluginRuntimeManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     @Volatile private var foregroundController: PlatformForegroundRuntimeController? = null
 
     override fun onCreate() {
@@ -104,6 +103,7 @@ class ElymBotApplication : Application() {
         }
     }
 
+    private val pluginRuntimeManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         PluginRuntimeManager(applicationContext)
     }
     private val pluginDistributionConfigurationLoad by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
