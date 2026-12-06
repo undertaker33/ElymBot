@@ -22,6 +22,7 @@ androidx-work = "2.9.1"
 zxing = "3.5.3"
 commons-compress = "1.28.0"
 xz = "1.10"
+re2j = "1.8"
 
 [libraries]
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
@@ -51,6 +52,7 @@ junit = { module = "junit:junit", version.ref = "junit" }
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 commons-compress = { module = "org.apache.commons:commons-compress", version.ref = "commons-compress" }
 xz = { module = "org.tukaani:xz", version.ref = "xz" }
+re2j = { module = "com.google.re2j:re2j", version.ref = "re2j" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
