@@ -1,0 +1,7 @@
+<resources>
+    <string name="elym_platform_foreground_channel_name">Platform background service</string>
+    <string name="elym_platform_foreground_channel_description">Keeps active platform connections running.</string>
+    <string name="elym_platform_foreground_title">Platform is running</string>
+    <string name="elym_platform_foreground_body">ElymBot is maintaining an active platform in the background.</string>
+    <string name="elym_platform_foreground_subtype">Maintaining user-started platform connections in the background.</string>
+</resources>

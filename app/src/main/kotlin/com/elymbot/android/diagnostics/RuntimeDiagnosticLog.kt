@@ -2,6 +2,9 @@ package com.elymbot.android.diagnostics
 
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 internal enum class DiagnosticSeverity {
     INFO,
@@ -72,7 +75,9 @@ internal class RuntimeDiagnosticLogStore(
     private val directory: File,
     private val clock: () -> Long = System::currentTimeMillis,
     private val maxFileBytes: Int = DEFAULT_MAX_FILE_BYTES,
-) {
+) : CacheCleanupOwner {
+    override val cleanupOwnerId: String = OWNER_ID
+
     private val lock = Any()
     private val currentFile: File get() = File(directory, CURRENT_FILE_NAME)
     private val previousFile: File get() = File(directory, PREVIOUS_FILE_NAME)
@@ -108,6 +113,27 @@ internal class RuntimeDiagnosticLogStore(
             .takeLast(limit)
     }
 
+    override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult =
+        withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                val files = listOf(currentFile, previousFile).filter(File::isFile)
+                if (READ_RESOURCE_ID in protectedResourceIds) {
+                    return@synchronized CacheCleanupResult(protectedItems = files.size)
+                }
+
+                var removedItems = 0
+                var reclaimedBytes = 0L
+                files.forEach { file ->
+                    val size = file.length()
+                    if (file.delete()) {
+                        removedItems += 1
+                        reclaimedBytes += size
+                    }
+                }
+                CacheCleanupResult(removedItems, reclaimedBytes)
+            }
+        }
+
     private fun ensureDirectory() {
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
             throw IOException("Unable to create the diagnostic log directory")
@@ -124,10 +150,22 @@ internal class RuntimeDiagnosticLogStore(
     }
 
     internal companion object {
+        const val OWNER_ID = "runtime_events"
+        const val READ_RESOURCE_ID = "runtime_events_read"
         const val DEFAULT_MAX_FILE_BYTES = 256 * 1024
         const val MAX_RECORDS = 512
         private const val MIN_MAX_FILE_BYTES = 128
         private const val CURRENT_FILE_NAME = "app-runtime.log"
         private const val PREVIOUS_FILE_NAME = "app-runtime.log.1"
+    }
+}
+
+/** Shares one append lock and rotation boundary between runtime producers and export. */
+internal object RuntimeDiagnosticLogStores {
+    private val stores = ConcurrentHashMap<String, RuntimeDiagnosticLogStore>()
+
+    fun forCacheDirectory(cacheDirectory: File): RuntimeDiagnosticLogStore {
+        val directory = File(cacheDirectory, "diagnostics/events").absoluteFile
+        return stores.computeIfAbsent(directory.path) { RuntimeDiagnosticLogStore(directory) }
     }
 }

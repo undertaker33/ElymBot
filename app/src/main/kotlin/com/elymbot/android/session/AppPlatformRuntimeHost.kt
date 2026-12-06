@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
 /** Runtime capability bound to one active installation and its loader-resolved private directory. */
@@ -84,7 +85,7 @@ private class AppPlatformGuestProcess(
     override val isAlive: Boolean
         get() = delegate.isAlive
 
-    override suspend fun awaitExit(timeoutMillis: Long): Int? = withContext(Dispatchers.IO) {
+    override suspend fun awaitExit(timeoutMillis: Long): Int? = runInterruptible(Dispatchers.IO) {
         delegate.awaitExit(timeoutMillis)
     }
 

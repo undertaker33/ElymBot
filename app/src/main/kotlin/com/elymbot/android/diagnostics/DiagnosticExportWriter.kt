@@ -40,6 +40,7 @@ internal class DiagnosticExportWriter(
         snapshot: DiagnosticSnapshot,
         recentEvents: List<RuntimeDiagnosticRecord>,
         symptom: String? = null,
+        containerLog: String = "",
     ): DiagnosticExportArchive {
         val markdown = DiagnosticReportBuilder.markdown(snapshot, recentEvents, symptom)
         val logText = recentEvents.takeLast(RuntimeDiagnosticLogStore.MAX_RECORDS)
@@ -48,6 +49,14 @@ internal class DiagnosticExportWriter(
             REPORT_ENTRY_NAME to markdown.toByteArray(Charsets.UTF_8),
             LOG_ENTRY_NAME to logText.toByteArray(Charsets.UTF_8),
         )
+        val safeContainerLog = containerLog.take(MAX_CONTAINER_LOG_CHARACTERS)
+            .lineSequence()
+            .take(MAX_CONTAINER_LOG_LINES)
+            .joinToString("\n") { line -> DiagnosticTextRedactor.redact(line, MAX_CONTAINER_LOG_LINE_CHARACTERS) }
+            .take(MAX_CONTAINER_LOG_CHARACTERS)
+        if (safeContainerLog.isNotBlank()) {
+            entries[CONTAINER_LOG_ENTRY_NAME] = safeContainerLog.toByteArray(Charsets.UTF_8)
+        }
         val uncompressedBytes = entries.values.sumOf { it.size.toLong() }
         if (uncompressedBytes > maxArchiveBytes) throw IOException("Diagnostic export exceeds its size limit")
         ensureDirectory()
@@ -88,6 +97,10 @@ internal class DiagnosticExportWriter(
         const val ARCHIVE_PREFIX = "diagnostic-"
         const val REPORT_ENTRY_NAME = "diagnostics.md"
         const val LOG_ENTRY_NAME = "runtime.log"
+        const val CONTAINER_LOG_ENTRY_NAME = "container.log"
+        private const val MAX_CONTAINER_LOG_CHARACTERS = 128 * 1024
+        private const val MAX_CONTAINER_LOG_LINES = 4_096
+        private const val MAX_CONTAINER_LOG_LINE_CHARACTERS = 1_000
         const val WRITE_RESOURCE_ID = "diagnostic-export-write"
     }
 }

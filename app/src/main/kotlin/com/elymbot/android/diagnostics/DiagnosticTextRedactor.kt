@@ -30,7 +30,7 @@ internal object DiagnosticTextRedactor {
     private val windowsPath = Regex("(?i)\\b[a-z]:\\\\(?:[^\\s\\\\]+\\\\)*[^\\s,;，；]*")
     private val forwardSlashWindowsPath = Regex("(?i)\\b[a-z]:(?:/[^\\s,;，；]*)+")
     private val privateDevicePath = Regex(
-        "(?<![\\w])/(?:data/user(?:_de)?|data/data|data/misc|storage/emulated|sdcard|mnt/user|Android/data|home|Users)/[^\\s,;，；]*",
+        "(?<![\\w])/(?:data/(?:user(?:_de)?|data|misc|app)|storage/emulated|sdcard|mnt/user|Android/data|home|Users)/[^\\s,;，；]*",
         RegexOption.IGNORE_CASE,
     )
     private val url = Regex("(?i)\\b(?:https?|wss?)://[^\\s?#]+(?:\\?[^\\s#]*)?(?:#[^\\s]*)?")
@@ -39,6 +39,8 @@ internal object DiagnosticTextRedactor {
         require(maxCharacters >= 0)
         var result = input.take(MAX_INPUT_CHARACTERS)
             .replace(controlCharacters, " ")
+            // Mask the whole URL before its host/path can be partially rewritten as IPs or paths.
+            .replace(url, "[REDACTED URL]")
             .replace(labelledAddress, "[REDACTED ADDRESS]")
             .replace(streetAddress, "[REDACTED ADDRESS]")
             .replace(jsonCredentials, "[REDACTED CREDENTIAL]")
@@ -53,7 +55,6 @@ internal object DiagnosticTextRedactor {
             .replace(windowsPath, "[REDACTED PATH]")
             .replace(forwardSlashWindowsPath, "[REDACTED PATH]")
             .replace(privateDevicePath, "[REDACTED PATH]")
-            .replace(url, "[REDACTED URL]")
         if (result.length > maxCharacters) result = result.take(maxCharacters)
         return result.trim()
     }

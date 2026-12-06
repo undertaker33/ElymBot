@@ -33,6 +33,8 @@ class DiagnosticPipelineTest {
                 "地址：北京市朝阳区望京路 88 号",
                 "path C:\\Users\\PrivateName\\app\\logs",
                 "private /data/user/0/com.example.app/files/secret.json",
+                "install /data/app/~~private-install/com.example.private-abc/base.apk",
+                "endpoint http://203.0.113.17:8080/v1/private/path",
             ).joinToString("\n"),
         )
 
@@ -47,6 +49,11 @@ class DiagnosticPipelineTest {
             "北京市朝阳区望京路",
             "C:\\Users\\PrivateName",
             "/data/user/0/com.example.app",
+            "private-install",
+            "com.example.private-abc",
+            "203.0.113.17",
+            "8080",
+            "/v1/private/path",
         ).forEach { marker -> assertFalse("redaction missed $marker", redacted.contains(marker)) }
         assertTrue(redacted.contains("[REDACTED CREDENTIAL]"))
         assertTrue(redacted.contains("[REDACTED ADDRESS]"))
@@ -107,6 +114,32 @@ class DiagnosticPipelineTest {
     }
 
     @Test
+    fun runtimeLogCacheOwnerProtectsAnExportReadAndRemovesBothRotatedFiles() = runBlocking {
+        val root = temporaryFolder.newFolder("runtime-log-cleanup")
+        val store = RuntimeDiagnosticLogStore(root, maxFileBytes = 160)
+        repeat(8) {
+            store.record(DiagnosticSeverity.WARNING, DiagnosticComponent.APP, DiagnosticEventCode.APP_STARTED)
+        }
+        val coordinator = CacheCleanupCoordinator()
+        coordinator.registerOwner(store)
+        val readLease = coordinator.acquireLease(store.cleanupOwnerId, RuntimeDiagnosticLogStore.READ_RESOURCE_ID)
+
+        val whileReading = coordinator.cleanAll().single().result
+
+        assertEquals(0, whileReading?.removedItems)
+        assertEquals(2, whileReading?.protectedItems)
+        assertTrue(File(root, "app-runtime.log").isFile)
+        assertTrue(File(root, "app-runtime.log.1").isFile)
+
+        readLease.release()
+        val afterRead = coordinator.cleanAll().single().result
+        assertEquals(2, afterRead?.removedItems)
+        assertTrue((afterRead?.reclaimedBytes ?: 0) > 0)
+        assertFalse(File(root, "app-runtime.log").exists())
+        assertFalse(File(root, "app-runtime.log.1").exists())
+    }
+
+    @Test
     fun reportAndZipContainOnlyTypedLocalFactsAndRedactedUserSymptom() {
         val root = temporaryFolder.newFolder("exports")
         val snapshot = sampleSnapshot()
@@ -117,22 +150,53 @@ class DiagnosticPipelineTest {
             snapshot = snapshot,
             recentEvents = events,
             symptom = "address: 123 Oak Street\napi_key=report-secret-marker\nerror after restart",
+            containerLog = "api_key=container-secret-marker\naddress: 123 Oak Street",
         )
 
         assertTrue(archive.file.isFile)
         assertTrue(archive.manifest.archiveSizeBytes <= DiagnosticExportWriter.MAX_ARCHIVE_BYTES)
-        assertEquals(setOf("diagnostics.md", "runtime.log"), archive.manifest.files.map { it.name }.toSet())
+        assertEquals(
+            setOf("diagnostics.md", "runtime.log", "container.log"),
+            archive.manifest.files.map { it.name }.toSet(),
+        )
         assertFalse(archive.markdown.contains("Oak Street"))
         assertFalse(archive.markdown.contains("report-secret-marker"))
 
         ZipFile(archive.file).use { zip ->
             val report = zip.getInputStream(zip.getEntry("diagnostics.md")).bufferedReader().use { it.readText() }
             val log = zip.getInputStream(zip.getEntry("runtime.log")).bufferedReader().use { it.readText() }
+            val containerLog = zip.getInputStream(zip.getEntry("container.log")).bufferedReader().use { it.readText() }
             assertTrue(report.contains("等待回答 1"))
             assertFalse(report.contains("report-secret-marker"))
             assertFalse(log.contains("report-secret-marker"))
             assertFalse(log.contains("Oak Street"))
+            assertFalse(containerLog.contains("container-secret-marker"))
+            assertFalse(containerLog.contains("Oak Street"))
         }
+    }
+
+    @Test
+    fun containerOutputIsRedactedBoundedAndProtectedWhileProducerIsActive() = runBlocking {
+        val directory = temporaryFolder.newFolder("container-log-cache")
+        val store = BoundedRedactedContainerLogStore(directory, maxFileBytes = 256)
+        val producer = store.acquireProducer()
+
+        repeat(20) { index ->
+            store.appendLine("api_key=container-secret-marker-$index address: 123 Oak Street")
+        }
+
+        val files = directory.listFiles().orEmpty().filter(File::isFile)
+        assertTrue(files.isNotEmpty())
+        assertTrue(files.all { it.length() <= 256 })
+        val log = store.readRecent()
+        assertFalse(log.contains("container-secret-marker"))
+        assertFalse(log.contains("Oak Street"))
+        assertTrue(store.clean(emptySet()).protectedItems > 0)
+
+        producer.close()
+        val cleaned = store.clean(emptySet())
+        assertTrue(cleaned.removedItems > 0)
+        assertEquals("", store.readRecent())
     }
 
     @Test

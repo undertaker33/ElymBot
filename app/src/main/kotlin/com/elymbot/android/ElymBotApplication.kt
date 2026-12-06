@@ -1,9 +1,18 @@
 package com.elymbot.android
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.RoomHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
+import com.elymbot.android.diagnostics.DiagnosticComponent
+import com.elymbot.android.diagnostics.DiagnosticEventCode
+import com.elymbot.android.diagnostics.DiagnosticSeverity
+import com.elymbot.android.diagnostics.RuntimeDiagnosticLogStores
+import com.elymbot.android.runtime.background.ForegroundRuntimeRequirement
+import com.elymbot.android.runtime.background.PlatformForegroundRuntimeController
+import com.elymbot.android.runtime.background.foregroundRuntimeRequirement
 import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.OfficialAppUpdateService
 import com.elymbot.android.runtime.pluginpackage.OfficialPluginDistributionConfiguration
@@ -26,9 +35,75 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 class ElymBotApplication : Application() {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pluginRuntimeManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    @Volatile private var foregroundController: PlatformForegroundRuntimeController? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val controller = PlatformForegroundRuntimeController(
+            context = applicationContext,
+            diagnosticLog = RuntimeDiagnosticLogStores.forCacheDirectory(cacheDir),
+            scope = applicationScope,
+        )
+        foregroundController = controller
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+
+            override fun onActivityResumed(activity: Activity) {
+                controller.retryLatest()
+            }
+        })
+        applicationScope.launch {
+            uiService.mainSession
+                .map { it?.id }
+                .distinctUntilChanged()
+                .flatMapLatest { sessionId ->
+                    if (sessionId == null) {
+                        flowOf(ForegroundRuntimeRequirement.UNKNOWN)
+                    } else {
+                        uiService.platformConnections(sessionId)
+                            .map { it.foregroundRuntimeRequirement() }
+                    }
+                }
+                .distinctUntilChanged()
+                .collect { requirement ->
+                    controller.update(requirement)
+                }
+        }
+    }
+
+    internal fun onForegroundRuntimeServiceChanged() {
+        foregroundController?.serviceStateChanged()
+    }
+
+    internal fun recordNotificationDiagnostic(
+        severity: DiagnosticSeverity,
+        event: DiagnosticEventCode,
+    ) {
+        applicationScope.launch {
+            runCatching {
+                RuntimeDiagnosticLogStores.forCacheDirectory(cacheDir).record(
+                    severity,
+                    DiagnosticComponent.NOTIFICATION,
+                    event,
+                )
+            }
+        }
+    }
+
         PluginRuntimeManager(applicationContext)
     }
     private val pluginDistributionConfigurationLoad by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {

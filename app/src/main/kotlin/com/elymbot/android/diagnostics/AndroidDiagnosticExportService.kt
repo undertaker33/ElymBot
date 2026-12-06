@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.elymbot.android.runtime.container.ProotTemporaryDirectoryCacheOwner
 import java.io.FileInputStream
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -26,7 +27,7 @@ internal data class DiagnosticExportHandle internal constructor(
 /** Builds a local export and exposes it only through the diagnostics FileProvider authority. */
 internal class AndroidDiagnosticExportService(
     context: Context,
-    private val logStore: RuntimeDiagnosticLogStore,
+    private val logStore: RuntimeDiagnosticLogStore = RuntimeDiagnosticLogStores.forCacheDirectory(context.applicationContext.cacheDir),
     private val cleanupCoordinator: CacheCleanupCoordinator,
     private val snapshotProvider: suspend () -> DiagnosticSnapshot,
 ) {
@@ -34,12 +35,17 @@ internal class AndroidDiagnosticExportService(
     private val exportDirectory = java.io.File(appContext.cacheDir, EXPORT_DIRECTORY)
     private val writer = DiagnosticExportWriter(exportDirectory)
     private val transaction = DiagnosticExportTransaction(cleanupCoordinator)
+    private val containerLogStore = ContainerRuntimeLogStores.forCacheDirectory(appContext.cacheDir)
     private val authority = "${appContext.packageName}.$FILE_PROVIDER_SUFFIX"
 
     suspend fun collectLocalSnapshot(): DiagnosticSnapshot = snapshotProvider()
 
-    suspend fun registerCacheOwner() =
+    suspend fun registerCacheOwner() {
+        cleanupCoordinator.registerOwner(logStore)
         cleanupCoordinator.registerOwner(DiagnosticExportCacheOwner(exportDirectory))
+        cleanupCoordinator.registerOwner(containerLogStore)
+        cleanupCoordinator.registerOwner(ProotTemporaryDirectoryCacheOwner(appContext.cacheDir))
+    }
 
     suspend fun createExport(symptom: String? = null): DiagnosticExportHandle {
         var snapshot: DiagnosticSnapshot? = null
@@ -47,7 +53,19 @@ internal class AndroidDiagnosticExportService(
             write = {
                 val currentSnapshot = snapshotProvider()
                 snapshot = currentSnapshot
-                writer.write(currentSnapshot, logStore.readRecent(), symptom)
+                val containerLog = cleanupCoordinator.withLease(
+                    containerLogStore.cleanupOwnerId,
+                    BoundedRedactedContainerLogStore.READ_RESOURCE_ID,
+                ) {
+                    containerLogStore.readRecent()
+                }
+                val recentEvents = cleanupCoordinator.withLease(
+                    logStore.cleanupOwnerId,
+                    RuntimeDiagnosticLogStore.READ_RESOURCE_ID,
+                ) {
+                    logStore.readRecent()
+                }
+                writer.write(currentSnapshot, recentEvents, symptom, containerLog)
             },
             publish = { archive, lease ->
                 val currentSnapshot = snapshot ?: throw IllegalStateException("Diagnostic snapshot was not captured")
