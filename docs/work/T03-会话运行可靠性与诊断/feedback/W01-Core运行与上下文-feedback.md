@@ -113,3 +113,16 @@
 - Checklist 的 A03/A04/A05、A07/A08/A10 尚未完成。Core 同进程状态机和 JVM fake 已通过；W02 尚未把 `AgentRuntimeControl` 接入会话服务、持久 AskUser delivery lookup、入站 actor 授权与会话队列。跨进程暂停/问答续跑及 continuation checkpoint 仍未实现。
 - App 需由 W02 在穷尽 `AgentEvent` 的分支中接收 `AgentEvent.Snapshot` 并聚合跨会话状态。此批未做 App 构建。
 - 插件工具 ToolQuery 成功凭据与执行时权限复核已在 Core ReAct runtime 接通；脱敏工具进度未加入 `AgentEvent`，本批保留旧构造/消费 ABI。平台 source/scope 与 auto-login 能力只有 Core contract，W02/W04 的宿主、插件持久化和 UI 接线尚待交付。本阶段在隔离 worktree 做了 Core JVM 验证；没有对本批 Runtime 接线做 App 构建、插件 AAR 实际链接、模拟器或真机验证。
+
+### 2026-12-06 · T03.03 Context 检视与显式压缩入口
+
+- 新增窄宿主输入 `ContextOperationRequest`，包含会话、历史上界、可空实际模型引用、可选人格/当前输入和授权补充上下文；无模型时宿主可直接得到受控 `UNAVAILABLE`，无需构造 `AgentRequest`、执行身份或 ReplySubmitter。现有 AgentRequest 编译路径映射到同一 ContextOperationRequest 投影助手，旧 `compile`/超限恢复入口与调用方式保留。
+- `inspectContext` 只读取历史投影和有效摘要，并用本地 `ContextTokenCounter` 估算所给输入、工具定义和有效窗口；返回输入上限、压缩触发线、回落目标、估算来源、历史/未答/受保护轮次数量及摘要覆盖范围，不返回正文或凭据，不请求模型、不提交摘要。模型、预算、上下文或本地估算不可用时返回 `UNAVAILABLE`。
+- `compactHistory` 仅在显式调用时运行一次无工具独立摘要请求。未答、截断、稀疏边界前保护轮次和近期轮次沿用现有候选选择；只在同一估算投影严格下降后进行历史/摘要重读、确认候选前提未变化并检查协程取消，再委托 `HistorySummaryStore.commit` 做覆盖/重叠校验。手动路径中历史、候选、输入/输出摘要各计数阶段的异常或负值均归 `Unavailable(TOKEN_ESTIMATE_UNAVAILABLE)`，但不改变原 `compile` 的自动压缩失败/兜底行为。正常无候选/无下降/快照变化/Store 拒绝返回 `NoChange`；模型请求失败、持久读取/提交异常返回独立 `Failed`；模型或预算不可用返回 `Unavailable`。原始 HistoryRead 记录不被改写；取消照常传播。
+- API：`inspectContext(ContextOperationRequest, toolDefinitions = emptyList())`；`compactHistory(ContextOperationRequest)`。结果 DTO 为 `ContextInspectionResult` 和 sealed `ContextCompactionResult`（`Compacted` / `NoChange` / `Unavailable` / `Failed`）。估算仅标为 `LOCAL_ESTIMATE`，不声称 provider exact；inspection 不做网络可用性探测。`compactHistory` 每次最多提交一个安全候选，宿主需继续负责 idle/所有者门禁、后台 Job、命令路由与 UI。
+- 本批文件：`core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt`、`core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt`、本 Feedback。`ContextBudget.kt` 未改动，已有默认窗口/预留/触发/目标与小窗口行为继续复用。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| A07 上下文检视与显式压缩 Core JVM 定向回归 | `gradlew.bat :core:test --tests com.elymbot.core.context.ContextCompilerTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，33/33：0 失败、0 错误、0 跳过。覆盖检视只读/本地估算/摘要覆盖和未答保护、无模型/计数不可用、压缩严格下降且保留原始记录、无安全前缀/无下降、摘要请求失败、Store 读写失败/正常拒绝、候选前重读发现快照变化及调用者取消。另验证非空历史计数失败在模型调用前返回 Unavailable，摘要后估算异常或负值不提交。首次测试编译暴露 fake gateway 回调未声明为 suspend 的夹具问题，修正夹具；后续定向复跑通过。 | `core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt` |
+| 本批差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt` | 隔离 Windows Core JVM worktree | 通过，无空白错误。只改以上 Core 源码/测试与 W01 Feedback；未改 ContextBudget、App、ReAct、命令枚举、其他 Worker 路径或主工作树。未运行 App/AAR/APK、ADB、模拟器或真机检查。 | 本节所列 Core 文件 |

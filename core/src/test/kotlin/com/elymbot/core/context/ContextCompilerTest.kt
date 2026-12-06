@@ -30,6 +30,8 @@ import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.SummaryCommitResult
 import com.elymbot.core.contract.ToolScope
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -55,6 +57,322 @@ class ContextCompilerTest {
         assertEquals(50_000, smaller.compressionTriggerTokens)
         assertEquals(23_076, smaller.effectiveCompactionTargetTokens)
         assertTrue(smaller.effectiveCompactionTargetTokens < smaller.inputLimitTokens)
+    }
+
+    @Test
+    fun inspectContextIsReadOnlyAndReportsItsLocalEstimateAndProtectedSummaryFacts() = kotlinx.coroutines.runBlocking {
+        val reader = FakeHistoryReader(
+            listOf(
+                HistoryRecord("u-1", 1, 0, HistoryRole.USER, "answered question", HistoryMessageStatus.COMPLETE),
+                HistoryRecord("a-1", 1, 1, HistoryRole.ASSISTANT, "answer", HistoryMessageStatus.COMPLETE),
+                HistoryRecord("u-2", 2, 0, HistoryRole.USER, "unanswered fact", HistoryMessageStatus.COMPLETE),
+                HistoryRecord("u-3", 3, 0, HistoryRole.USER, "recent question", HistoryMessageStatus.COMPLETE),
+                HistoryRecord("a-3", 3, 1, HistoryRole.ASSISTANT, "recent answer", HistoryMessageStatus.COMPLETE),
+            ),
+        )
+        val summaries = FakeSummaryStore(
+            listOf(HistorySummary("summary-1", "session-1", 1, 1, "Stored fact")),
+        )
+        val gateway = FakeGateway { error("inspection must not call the model") }
+        val budget = ContextBudget(
+            contextWindowTokens = 10_000,
+            outputReserveTokens = 1_000,
+            recentCompleteTurnsToKeep = 1,
+        )
+        val compiler = ContextCompiler(
+            reader,
+            summaries,
+            gateway,
+            DefaultModelContextBudgetProvider(budget),
+            CharacterTokenCounter(),
+        )
+
+        val result = compiler.inspectContext(operationRequest(), emptyList())
+
+        assertEquals(ContextInspectionAvailability.AVAILABLE, result.availability)
+        assertEquals(ContextEstimateSource.LOCAL_ESTIMATE, result.estimateSource)
+        assertTrue(result.estimatedInputTokens!! > 0)
+        assertEquals(budget.inputLimitTokens, result.effectiveInputWindowTokens)
+        assertEquals(budget.compressionTriggerTokens, result.compressionTriggerTokens)
+        assertEquals(3, result.historyTurnCount)
+        assertEquals(1, result.unansweredTurnCount)
+        assertEquals(2, result.protectedTurnCount)
+        assertEquals(listOf(ContextSummaryCoverage(1, 1)), result.summaryCoverage)
+        assertEquals("session-1", reader.requests.single().sessionId)
+        assertEquals(100, reader.requests.single().upperBoundExclusive)
+        assertTrue(summaries.candidates.isEmpty())
+        assertEquals(0, gateway.calls)
+    }
+
+    @Test
+    fun inspectContextWithoutModelIsUnavailableWithoutHistoryOrModelAccess() = kotlinx.coroutines.runBlocking {
+        val reader = FakeHistoryReader(completeTurns(2))
+        val summaries = FakeSummaryStore()
+        val gateway = FakeGateway { error("inspection must not call the model") }
+        val compiler = ContextCompiler(reader, summaries, gateway)
+
+        val result = compiler.inspectContext(operationRequest(model = null))
+
+        assertEquals(ContextInspectionAvailability.UNAVAILABLE, result.availability)
+        assertEquals(ContextInspectionUnavailableReason.MODEL_UNAVAILABLE, result.unavailableReason)
+        assertEquals(0, reader.requests.size)
+        assertEquals(0, gateway.calls)
+        assertTrue(summaries.candidates.isEmpty())
+    }
+
+    @Test
+    fun inspectContextReturnsUnavailableWhenLocalTokenCountingFails() = kotlinx.coroutines.runBlocking {
+        val gateway = FakeGateway { error("inspection must not call the model") }
+        val compiler = ContextCompiler(
+            FakeHistoryReader(completeTurns(1)),
+            FakeSummaryStore(),
+            gateway,
+            tokenCounter = ContextTokenCounter { _, _ -> error("token count unavailable") },
+        )
+
+        val result = compiler.inspectContext(operationRequest())
+
+        assertEquals(ContextInspectionAvailability.UNAVAILABLE, result.availability)
+        assertEquals(ContextInspectionUnavailableReason.CONTEXT_UNAVAILABLE, result.unavailableReason)
+        assertEquals(0, gateway.calls)
+    }
+
+    @Test
+    fun compactHistoryCommitsOnlyAStrictlySmallerSummaryAndKeepsRawRecords() = kotlinx.coroutines.runBlocking {
+        val records = completeTurns(4)
+        val reader = FakeHistoryReader(records)
+        val summaries = FakeSummaryStore()
+        val gateway = FakeGateway { ModelResponse("Earlier turns established the prior facts.", ModelFinishReason.STOP) }
+        val budget = ContextBudget(
+            contextWindowTokens = 10_000,
+            outputReserveTokens = 1_000,
+            recentCompleteTurnsToKeep = 1,
+        )
+        val compiler = ContextCompiler(
+            reader,
+            summaries,
+            gateway,
+            DefaultModelContextBudgetProvider(budget),
+            CharacterTokenCounter(),
+        )
+
+        val result = compiler.compactHistory(operationRequest())
+
+        assertTrue(result is ContextCompactionResult.Compacted)
+        val compacted = result as ContextCompactionResult.Compacted
+        assertTrue(compacted.estimatedInputTokens < compacted.previousEstimatedInputTokens)
+        assertEquals(1, compacted.summariesCommitted)
+        assertEquals(1, summaries.entries.size)
+        assertEquals(records, reader.records)
+        assertEquals(1, gateway.calls)
+        assertTrue(gateway.requests.single().tools.isEmpty())
+        assertTrue(summaries.candidates.single().toTurnInclusive < 4)
+    }
+
+    @Test
+    fun compactHistoryDoesNotCommitWhenItsCandidateDoesNotReduceTheProjection() = kotlinx.coroutines.runBlocking {
+        val summaries = FakeSummaryStore()
+        val compiler = ContextCompiler(
+            FakeHistoryReader(completeTurns(2)),
+            summaries,
+            FakeGateway { ModelResponse("x".repeat(3_000), ModelFinishReason.STOP) },
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+        )
+
+        val result = compiler.compactHistory(operationRequest())
+
+        assertEquals(
+            ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.NO_STRICT_REDUCTION),
+            result,
+        )
+        assertTrue(summaries.entries.isEmpty())
+        assertTrue(summaries.candidates.isEmpty())
+    }
+
+    @Test
+    fun compactHistoryRechecksProjectionBeforeCommit() = kotlinx.coroutines.runBlocking {
+        val reader = FakeHistoryReader(completeTurns(4))
+        val summaries = FakeSummaryStore()
+        reader.beforeRead = { readCount ->
+            if (readCount == 2) reader.records = completeTurns(5)
+        }
+        val compiler = ContextCompiler(
+            reader,
+            summaries,
+            FakeGateway { ModelResponse("Earlier facts summarized.", ModelFinishReason.STOP) },
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            CharacterTokenCounter(),
+        )
+
+        val result = compiler.compactHistory(operationRequest())
+
+        assertEquals(
+            ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.SNAPSHOT_CHANGED),
+            result,
+        )
+        assertTrue(summaries.entries.isEmpty())
+        assertTrue(summaries.candidates.isEmpty())
+    }
+
+    @Test
+    fun compactHistoryReportsHistoryAndSummaryCounterFailuresAsUnavailable() = kotlinx.coroutines.runBlocking {
+        val historyGateway = FakeGateway { error("history count failure must stop before the model") }
+        val historyFailure = ContextCompiler(
+            FakeHistoryReader(completeTurns(3)),
+            FakeSummaryStore(),
+            historyGateway,
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            ContextTokenCounter { _, _ -> error("history token count unavailable") },
+        ).compactHistory(operationRequest())
+        assertEquals(
+            ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE),
+            historyFailure,
+        )
+        assertEquals(0, historyGateway.calls)
+
+        var failAfterSummary = false
+        val throwingCounter = ContextTokenCounter { messages, tools ->
+            if (failAfterSummary) error("summary output count unavailable")
+            CharacterTokenCounter().estimate(messages, tools)
+        }
+        val throwingGateway = FakeGateway {
+            failAfterSummary = true
+            ModelResponse("Short facts.", ModelFinishReason.STOP)
+        }
+        val throwingStore = FakeSummaryStore()
+        val throwingResult = ContextCompiler(
+            FakeHistoryReader(completeTurns(3)),
+            throwingStore,
+            throwingGateway,
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            throwingCounter,
+        ).compactHistory(operationRequest())
+        assertEquals(
+            ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE),
+            throwingResult,
+        )
+        assertEquals(1, throwingGateway.calls)
+        assertTrue(throwingStore.entries.isEmpty())
+
+        var negativeAfterSummary = false
+        val negativeCounter = ContextTokenCounter { messages, tools ->
+            if (negativeAfterSummary) -1 else CharacterTokenCounter().estimate(messages, tools)
+        }
+        val negativeGateway = FakeGateway {
+            negativeAfterSummary = true
+            ModelResponse("Short facts.", ModelFinishReason.STOP)
+        }
+        val negativeStore = FakeSummaryStore()
+        val negativeResult = ContextCompiler(
+            FakeHistoryReader(completeTurns(3)),
+            negativeStore,
+            negativeGateway,
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            negativeCounter,
+        ).compactHistory(operationRequest())
+        assertEquals(
+            ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE),
+            negativeResult,
+        )
+        assertEquals(1, negativeGateway.calls)
+        assertTrue(negativeStore.entries.isEmpty())
+    }
+
+    @Test
+    fun compactHistoryDistinguishesNoSafePrefixFromSummaryAndStoreFailures() = kotlinx.coroutines.runBlocking {
+        val noPrefixStore = FakeSummaryStore()
+        val noPrefixGateway = FakeGateway { error("no prefix means no summary request") }
+        val noPrefixCompiler = ContextCompiler(
+            FakeHistoryReader(completeTurns(1)),
+            noPrefixStore,
+            noPrefixGateway,
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+        )
+        val noPrefix = noPrefixCompiler.compactHistory(operationRequest())
+        assertEquals(
+            ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.NO_SAFE_PREFIX),
+            noPrefix,
+        )
+        assertEquals(0, noPrefixGateway.calls)
+
+        val summaryFailure = ContextCompiler(
+            FakeHistoryReader(completeTurns(3)),
+            FakeSummaryStore(),
+            FakeGateway { error("summary model unavailable") },
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            CharacterTokenCounter(),
+        ).compactHistory(operationRequest())
+        assertEquals(
+            ContextCompactionResult.Failed(ContextCompactionFailureReason.SUMMARY_REQUEST_FAILED),
+            summaryFailure,
+        )
+
+        val failedStore = FakeSummaryStore().apply {
+            commitHandler = { throw IllegalStateException("storage unavailable") }
+        }
+        val storeFailure = ContextCompiler(
+            FakeHistoryReader(completeTurns(3)),
+            failedStore,
+            FakeGateway { ModelResponse("Short facts.", ModelFinishReason.STOP) },
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            CharacterTokenCounter(),
+        ).compactHistory(operationRequest())
+        assertEquals(
+            ContextCompactionResult.Failed(ContextCompactionFailureReason.SUMMARY_STORE_FAILED),
+            storeFailure,
+        )
+
+        val rejectedStore = FakeSummaryStore().apply {
+            commitHandler = { SummaryCommitResult.RejectedStaleCoverage }
+        }
+        val rejectedCommit = ContextCompiler(
+            FakeHistoryReader(completeTurns(3)),
+            rejectedStore,
+            FakeGateway { ModelResponse("Short facts.", ModelFinishReason.STOP) },
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            CharacterTokenCounter(),
+        ).compactHistory(operationRequest())
+        assertEquals(
+            ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.STORE_REJECTED),
+            rejectedCommit,
+        )
+
+        val unreadableStore = FakeSummaryStore().apply {
+            readHandler = { _, _ -> error("summary read failed") }
+        }
+        val readFailure = ContextCompiler(
+            FakeHistoryReader(completeTurns(3)),
+            unreadableStore,
+            FakeGateway { error("must stop before the summary request") },
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            CharacterTokenCounter(),
+        ).compactHistory(operationRequest())
+        assertEquals(
+            ContextCompactionResult.Failed(ContextCompactionFailureReason.SUMMARY_STORE_READ_FAILED),
+            readFailure,
+        )
+    }
+
+    @Test
+    fun compactHistoryDoesNotCommitAfterCallerCancellation() = kotlinx.coroutines.runBlocking {
+        val store = FakeSummaryStore()
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val compiler = ContextCompiler(
+            FakeHistoryReader(completeTurns(3)),
+            store,
+            FakeGateway {
+                started.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            },
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            CharacterTokenCounter(),
+        )
+        val job = launch { compiler.compactHistory(operationRequest()) }
+        started.await()
+        job.cancelAndJoin()
+
+        assertTrue(store.entries.isEmpty())
+        assertTrue(store.candidates.isEmpty())
     }
 
     @Test
@@ -862,6 +1180,16 @@ class ContextCompilerTest {
         replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },
     )
 
+    private fun operationRequest(
+        upperBound: Long = 100,
+        model: ModelReference? = ModelReference("service-1", "model-1"),
+    ) = ContextOperationRequest(
+        sessionId = "session-1",
+        historyUpperBoundExclusive = upperBound,
+        model = model,
+        persona = PersonaPrompt("persona-1", "Persona", "Respond helpfully."),
+    )
+
     private fun completeTurns(count: Int): List<HistoryRecord> = (1..count).flatMap { turn ->
         listOf(
             HistoryRecord("u-$turn", turn.toLong(), 0, HistoryRole.USER, "U-$turn " + "a".repeat(180), HistoryMessageStatus.COMPLETE),
@@ -871,9 +1199,11 @@ class ContextCompilerTest {
 
     private class FakeHistoryReader(var records: List<HistoryRecord>) : HistoryReader {
         val requests = mutableListOf<HistoryReadRequest>()
+        var beforeRead: ((Int) -> Unit)? = null
 
         override suspend fun read(request: HistoryReadRequest): HistoryReadPage {
             requests += request
+            beforeRead?.invoke(requests.size)
             val filtered = records
                 .filter { it.turnSequence < request.upperBoundExclusive }
                 .sortedWith(compareBy(HistoryRecord::turnSequence, HistoryRecord::messageIndex))
@@ -921,12 +1251,16 @@ class ContextCompilerTest {
     private class FakeSummaryStore(initial: List<HistorySummary> = emptyList()) : HistorySummaryStore {
         val entries = initial.toMutableList()
         val candidates = mutableListOf<HistorySummaryCandidate>()
+        var readHandler: (suspend (String, Long) -> List<HistorySummary>)? = null
+        var commitHandler: ((HistorySummaryCandidate) -> SummaryCommitResult)? = null
 
-        override suspend fun read(sessionId: String, upperBoundExclusive: Long): List<HistorySummary> = entries
-            .filter { it.sessionId == sessionId && it.toTurnInclusive < upperBoundExclusive }
+        override suspend fun read(sessionId: String, upperBoundExclusive: Long): List<HistorySummary> =
+            readHandler?.invoke(sessionId, upperBoundExclusive) ?: entries
+                .filter { it.sessionId == sessionId && it.toTurnInclusive < upperBoundExclusive }
 
         override suspend fun commit(candidate: HistorySummaryCandidate): SummaryCommitResult {
             candidates += candidate
+            commitHandler?.let { return it(candidate) }
             entries.removeAll { it.id in candidate.replacesSummaryIds }
             val summary = HistorySummary(
                 "summary-${entries.size + 1}",
@@ -941,9 +1275,10 @@ class ContextCompilerTest {
     }
 
     private class FakeGateway(
-        private val response: (ModelRequest) -> ModelResponse,
+        private val response: suspend (ModelRequest) -> ModelResponse,
     ) : ModelGateway {
         var calls = 0
+        val requests = mutableListOf<ModelRequest>()
 
         override suspend fun listModels(serviceId: String): List<String> = emptyList()
 
@@ -951,6 +1286,7 @@ class ContextCompilerTest {
 
         override suspend fun complete(request: ModelRequest): ModelResponse {
             calls += 1
+            requests += request
             return response(request)
         }
     }

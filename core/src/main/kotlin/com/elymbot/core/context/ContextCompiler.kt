@@ -1,6 +1,7 @@
 package com.elymbot.core.context
 
 import com.elymbot.core.contract.AgentRequest
+import com.elymbot.core.contract.AgentSupplementalContext
 import com.elymbot.core.contract.HistoryDirection
 import com.elymbot.core.contract.HistoryMessageStatus
 import com.elymbot.core.contract.HistoryReadRequest
@@ -13,13 +14,103 @@ import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelGateway
 import com.elymbot.core.contract.ModelContentPart.Text
 import com.elymbot.core.contract.ModelMessage
+import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelToolDefinition
 import com.elymbot.core.contract.HistoryReader
+import com.elymbot.core.contract.PersonaPrompt
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
+
+/** Minimal host input for read-only context inspection and explicit history compaction. */
+data class ContextOperationRequest(
+    val sessionId: String,
+    val historyUpperBoundExclusive: Long,
+    /** Null when the host has no currently selected model. */
+    val model: ModelReference?,
+    /** Null when the host cannot provide the active persona context. */
+    val persona: PersonaPrompt? = null,
+    /** Null when inspecting or compacting an idle session. */
+    val currentInput: ModelMessage? = null,
+    val supplementalContext: List<AgentSupplementalContext> = emptyList(),
+)
+
+enum class ContextInspectionAvailability {
+    AVAILABLE,
+    UNAVAILABLE,
+}
+
+enum class ContextEstimateSource {
+    LOCAL_ESTIMATE,
+}
+
+enum class ContextInspectionUnavailableReason {
+    MODEL_UNAVAILABLE,
+    BUDGET_UNAVAILABLE,
+    CONTEXT_UNAVAILABLE,
+}
+
+data class ContextSummaryCoverage(
+    val fromTurnInclusive: Long,
+    val toTurnInclusive: Long,
+)
+
+/** No history text or model/provider credentials are included in this diagnostic projection. */
+data class ContextInspectionResult(
+    val availability: ContextInspectionAvailability,
+    val estimatedInputTokens: Int? = null,
+    val estimateSource: ContextEstimateSource? = null,
+    val effectiveInputWindowTokens: Int? = null,
+    val compressionTriggerTokens: Int? = null,
+    val compactionTargetTokens: Int? = null,
+    val compressionRecommended: Boolean? = null,
+    val historyTurnCount: Int? = null,
+    val unansweredTurnCount: Int? = null,
+    val protectedTurnCount: Int? = null,
+    val summaryCoverage: List<ContextSummaryCoverage> = emptyList(),
+    val unavailableReason: ContextInspectionUnavailableReason? = null,
+)
+
+enum class ContextCompactionNoChangeReason {
+    NO_SAFE_PREFIX,
+    NO_STRICT_REDUCTION,
+    SNAPSHOT_CHANGED,
+    STORE_REJECTED,
+}
+
+enum class ContextCompactionUnavailableReason {
+    MODEL_UNAVAILABLE,
+    BUDGET_UNAVAILABLE,
+    TOKEN_ESTIMATE_UNAVAILABLE,
+    CONTEXT_UNAVAILABLE,
+}
+
+enum class ContextCompactionFailureReason {
+    CONTEXT_READ_FAILED,
+    SUMMARY_STORE_READ_FAILED,
+    SUMMARY_REQUEST_FAILED,
+    SUMMARY_STORE_FAILED,
+}
+
+sealed interface ContextCompactionResult {
+    data class Compacted(
+        val fromTurnInclusive: Long,
+        val toTurnInclusive: Long,
+        val previousEstimatedInputTokens: Int,
+        val estimatedInputTokens: Int,
+        val summariesCommitted: Int = 1,
+    ) : ContextCompactionResult
+
+    data class NoChange(val reason: ContextCompactionNoChangeReason) : ContextCompactionResult
+
+    data class Unavailable(val reason: ContextCompactionUnavailableReason) : ContextCompactionResult
+
+    data class Failed(val reason: ContextCompactionFailureReason) : ContextCompactionResult
+}
 
 data class CompiledContext(
     val messages: List<ModelMessage>,
@@ -82,6 +173,211 @@ class ContextCompiler(
         hardLimitRecovery = true,
     )
 
+    /** Reads the current context projection without contacting a model or writing summaries. */
+    suspend fun inspectContext(
+        request: ContextOperationRequest,
+        // Current advertised tool schemas, when the host has them for this scope.
+        toolDefinitions: List<ModelToolDefinition> = emptyList(),
+    ): ContextInspectionResult {
+        val model = request.model ?: return ContextInspectionResult(
+            availability = ContextInspectionAvailability.UNAVAILABLE,
+            unavailableReason = ContextInspectionUnavailableReason.MODEL_UNAVAILABLE,
+        )
+        if (request.persona == null) return ContextInspectionResult(
+            availability = ContextInspectionAvailability.UNAVAILABLE,
+            unavailableReason = ContextInspectionUnavailableReason.CONTEXT_UNAVAILABLE,
+        )
+        val budget = try {
+            budgetProvider.budgetFor(model)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextInspectionResult(
+                availability = ContextInspectionAvailability.UNAVAILABLE,
+                unavailableReason = ContextInspectionUnavailableReason.BUDGET_UNAVAILABLE,
+            )
+        }
+        val snapshot = try {
+            readContextSnapshot(request, budget, validateTokenEstimates = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: TokenEstimateUnavailableException) {
+            return ContextInspectionResult(
+                availability = ContextInspectionAvailability.UNAVAILABLE,
+                unavailableReason = ContextInspectionUnavailableReason.CONTEXT_UNAVAILABLE,
+            )
+        } catch (_: Exception) {
+            return ContextInspectionResult(
+                availability = ContextInspectionAvailability.UNAVAILABLE,
+                unavailableReason = ContextInspectionUnavailableReason.CONTEXT_UNAVAILABLE,
+            )
+        }
+        val estimated = try {
+            estimate(request, snapshot.summaries, snapshot.turns, emptyList(), toolDefinitions)
+                .also { require(it >= 0) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextInspectionResult(
+                availability = ContextInspectionAvailability.UNAVAILABLE,
+                unavailableReason = ContextInspectionUnavailableReason.CONTEXT_UNAVAILABLE,
+            )
+        }
+        val unansweredCount = snapshot.historyProjection.turns.count(HistoryTurn::hasUnansweredUserInput)
+        return ContextInspectionResult(
+            availability = ContextInspectionAvailability.AVAILABLE,
+            estimatedInputTokens = estimated,
+            estimateSource = ContextEstimateSource.LOCAL_ESTIMATE,
+            effectiveInputWindowTokens = budget.inputLimitTokens,
+            compressionTriggerTokens = budget.compressionTriggerTokens,
+            compactionTargetTokens = budget.effectiveCompactionTargetTokens,
+            compressionRecommended = estimated > budget.compressionTriggerTokens,
+            historyTurnCount = snapshot.historyProjection.turns.size,
+            unansweredTurnCount = unansweredCount,
+            protectedTurnCount = snapshot.protectedSequences.size,
+            summaryCoverage = snapshot.summaries.map { summary ->
+                ContextSummaryCoverage(summary.fromTurnInclusive, summary.toTurnInclusive)
+            },
+        )
+    }
+
+    /** Explicitly commits at most one safe summary candidate; automatic fallback never writes history. */
+    suspend fun compactHistory(request: ContextOperationRequest): ContextCompactionResult {
+        val model = request.model
+            ?: return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.MODEL_UNAVAILABLE)
+        if (request.persona == null) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.CONTEXT_UNAVAILABLE)
+        }
+        val budget = try {
+            budgetProvider.budgetFor(model)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.BUDGET_UNAVAILABLE)
+        }
+        if (minOf(budget.maxSummaryOutputTokens, budget.outputReserveTokens) <= 0) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.BUDGET_UNAVAILABLE)
+        }
+        val historyProjection = try {
+            readHistoryProjection(request, budget, validateTokenEstimates = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: TokenEstimateUnavailableException) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE)
+        } catch (_: Exception) {
+            return ContextCompactionResult.Failed(ContextCompactionFailureReason.CONTEXT_READ_FAILED)
+        }
+        val snapshot = try {
+            readContextSnapshot(request, budget, historyProjection)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextCompactionResult.Failed(ContextCompactionFailureReason.SUMMARY_STORE_READ_FAILED)
+        }
+        val estimated = try {
+            estimate(request, snapshot.summaries, snapshot.turns, emptyList(), emptyList())
+                .also { require(it >= 0) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE)
+        }
+        val selection = try {
+            selectCompressionPrefix(snapshot.summaries, snapshot.turns, snapshot.protectedSequences, budget, validateTokenEstimates = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE)
+        } ?: return ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.NO_SAFE_PREFIX)
+
+        val summaryText = when (val creation = try {
+            createSummary(request, selection, budget, validateTokenEstimates = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE)
+        }) {
+            is SummaryCreationResult.Created -> creation.text
+            SummaryCreationResult.EstimateUnavailable -> {
+                return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE)
+            }
+            SummaryCreationResult.Failed -> return ContextCompactionResult.Failed(ContextCompactionFailureReason.SUMMARY_REQUEST_FAILED)
+        }
+
+        val candidate = HistorySummaryCandidate(
+            sessionId = request.sessionId,
+            fromTurnInclusive = selection.fromTurn,
+            toTurnInclusive = selection.toTurn,
+            text = summaryText,
+            replacesSummaryIds = selection.summaries.mapTo(linkedSetOf()) { it.id },
+        )
+        val proposedSummaries = snapshot.summaries
+            .filterNot { it.id in candidate.replacesSummaryIds }
+            .toMutableList()
+            .apply {
+                add(
+                    HistorySummary(
+                        id = "candidate",
+                        sessionId = request.sessionId,
+                        fromTurnInclusive = candidate.fromTurnInclusive,
+                        toTurnInclusive = candidate.toTurnInclusive,
+                        text = candidate.text,
+                    ),
+                )
+            }
+        val proposedTurns = snapshot.turns.filterNot { it.sequence in selection.turnSequences }
+        val proposedEstimate = try {
+            estimate(request, proposedSummaries, proposedTurns, emptyList(), emptyList())
+                .also { require(it >= 0) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE)
+        }
+        if (proposedEstimate >= estimated) {
+            return ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.NO_STRICT_REDUCTION)
+        }
+
+        val latestHistoryProjection = try {
+            readHistoryProjection(request, budget, validateTokenEstimates = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: TokenEstimateUnavailableException) {
+            return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE)
+        } catch (_: Exception) {
+            return ContextCompactionResult.Failed(ContextCompactionFailureReason.CONTEXT_READ_FAILED)
+        }
+        val latestSnapshot = try {
+            readContextSnapshot(request, budget, latestHistoryProjection)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextCompactionResult.Failed(ContextCompactionFailureReason.SUMMARY_STORE_READ_FAILED)
+        }
+        if (latestSnapshot != snapshot) {
+            return ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.SNAPSHOT_CHANGED)
+        }
+        currentCoroutineContext().ensureActive()
+
+        val commitResult = try {
+            summaryStore.commit(candidate)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ContextCompactionResult.Failed(ContextCompactionFailureReason.SUMMARY_STORE_FAILED)
+        }
+        return when (commitResult) {
+            is com.elymbot.core.contract.SummaryCommitResult.Committed -> ContextCompactionResult.Compacted(
+                fromTurnInclusive = candidate.fromTurnInclusive,
+                toTurnInclusive = candidate.toTurnInclusive,
+                previousEstimatedInputTokens = estimated,
+                estimatedInputTokens = proposedEstimate,
+            )
+
+            else -> ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.STORE_REJECTED)
+        }
+    }
+
     private suspend fun compileInternal(
         request: AgentRequest,
         toolDefinitions: List<ModelToolDefinition>,
@@ -91,15 +387,16 @@ class ContextCompiler(
         hostInstruction: String?,
         hardLimitRecovery: Boolean,
     ): CompiledContext {
+        val contextRequest = request.toContextOperationRequest()
         val budget = budgetProvider.budgetFor(request.primaryModel.reference)
-        val historyProjection = readHistoryProjection(request, budget)
+        val historyProjection = readHistoryProjection(contextRequest, budget)
         val history = historyProjection.turns
         val unansweredSequences = history
             .filter(HistoryTurn::hasUnansweredUserInput)
             .mapTo(hashSetOf()) { it.sequence }
         val recentSequences = history.takeLast(budget.recentCompleteTurnsToKeep).mapTo(hashSetOf()) { it.sequence }
         val protectedSequences = historyProjection.protectedSequences + unansweredSequences + recentSequences
-        val summaries = readSummaries(request, protectedSequences)
+        val summaries = readSummaries(contextRequest, protectedSequences)
         var keptTurns = history
             .filterNot { turn -> !turn.hasUnansweredUserInput && summaries.any { it.covers(turn.sequence) } }
             .toMutableList()
@@ -110,7 +407,7 @@ class ContextCompiler(
         }
         var droppedToolBatches = 0
 
-        var estimated = estimate(request, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
+        var estimated = estimate(contextRequest, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
         val compressionRequested = forceCompaction || hardLimitRecovery || estimated > budget.compressionTriggerTokens
         val initiallyOverBudget = estimated > budget.inputLimitTokens
         var attempts = 0
@@ -121,10 +418,13 @@ class ContextCompiler(
             val selection = selectCompressionPrefix(keptSummaries, keptTurns, protectedSequences, budget)
                 ?: break
             attempts += 1
-            val summaryText = createSummary(request, selection, budget)
-                ?: break
+            val summaryText = when (val creation = createSummary(contextRequest, selection, budget)) {
+                is SummaryCreationResult.Created -> creation.text
+                SummaryCreationResult.Failed,
+                SummaryCreationResult.EstimateUnavailable -> break
+            }
             val candidate = HistorySummaryCandidate(
-                sessionId = request.sessionId,
+                sessionId = contextRequest.sessionId,
                 fromTurnInclusive = selection.fromTurn,
                 toTurnInclusive = selection.toTurn,
                 text = summaryText,
@@ -137,7 +437,7 @@ class ContextCompiler(
                     add(
                         HistorySummary(
                             id = "candidate",
-                            sessionId = request.sessionId,
+                            sessionId = contextRequest.sessionId,
                             fromTurnInclusive = candidate.fromTurnInclusive,
                             toTurnInclusive = candidate.toTurnInclusive,
                             text = candidate.text,
@@ -146,7 +446,7 @@ class ContextCompiler(
                 }
             val proposedTurns = keptTurns.filterNot { it.sequence in selection.turnSequences }
             val proposedEstimate = estimate(
-                request,
+                contextRequest,
                 proposedSummaries,
                 proposedTurns,
                 keptBatches,
@@ -158,11 +458,11 @@ class ContextCompiler(
 
             when (summaryStore.commit(candidate)) {
                 is com.elymbot.core.contract.SummaryCommitResult.Committed -> {
-                    keptSummaries = readSummaries(request, protectedSequences).toMutableList()
+                    keptSummaries = readSummaries(contextRequest, protectedSequences).toMutableList()
                     keptTurns = history
                         .filterNot { turn -> !turn.hasUnansweredUserInput && keptSummaries.any { it.covers(turn.sequence) } }
                         .toMutableList()
-                    estimated = estimate(request, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
+                    estimated = estimate(contextRequest, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
                 }
 
                 else -> break
@@ -187,18 +487,18 @@ class ContextCompiler(
                     is FallbackItem.Summary -> keptSummaries.remove(item.summary)
                     is FallbackItem.Turn -> keptTurns.remove(item.turn)
                 }
-                estimated = estimate(request, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
+                estimated = estimate(contextRequest, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
             }
         }
         if ((hardLimitRecovery || (compressionRequested && estimated > target)) && keptBatches.size > 1) {
             val selection = selectToolBatchPrefix(keptToolBatchSummary, keptBatches, budget)
             if (selection != null && attempts < maxCompactionsPerCompilation) {
                 attempts += 1
-                val summaryText = createToolBatchSummary(request, keptToolBatchSummary, selection, budget)
+                val summaryText = createToolBatchSummary(contextRequest, keptToolBatchSummary, selection, budget)
                 if (summaryText != null) {
                     val proposedBatches = keptBatches.drop(selection.size)
                     val proposedEstimate = estimate(
-                        request,
+                        contextRequest,
                         keptSummaries,
                         keptTurns,
                         proposedBatches,
@@ -221,28 +521,28 @@ class ContextCompiler(
         ) {
             keptBatches.removeAt(0)
             droppedToolBatches += 1
-            estimated = estimate(request, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
+            estimated = estimate(contextRequest, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
         }
         if (fallbackLimit != null) {
             while (estimated > fallbackLimit) {
                 val removableIndex = keptTurns.indexOfFirst { !it.hasUnansweredUserInput }
                 if (removableIndex < 0) break
                 keptTurns.removeAt(removableIndex)
-                estimated = estimate(request, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
+                estimated = estimate(contextRequest, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
             }
             while (estimated > fallbackLimit && keptSummaries.isNotEmpty()) {
                 keptSummaries.removeAt(0)
-                estimated = estimate(request, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
+                estimated = estimate(contextRequest, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
             }
             if (estimated > fallbackLimit && keptToolBatchSummary != null) {
                 keptToolBatchSummary = null
-                estimated = estimate(request, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
+                estimated = estimate(contextRequest, keptSummaries, keptTurns, keptBatches, toolDefinitions, keptToolBatchSummary, hostInstruction)
             }
         }
 
         if (estimated > budget.inputLimitTokens) throw ContextLimitExceededException()
         return CompiledContext(
-            messages = composeMessages(request, keptSummaries, keptTurns, keptBatches, keptToolBatchSummary, hostInstruction),
+            messages = composeMessages(contextRequest, keptSummaries, keptTurns, keptBatches, keptToolBatchSummary, hostInstruction),
             toolDefinitions = toolDefinitions,
             estimatedInputTokens = estimated,
             droppedToolBatchCount = droppedToolBatches,
@@ -251,8 +551,9 @@ class ContextCompiler(
     }
 
     private suspend fun readHistoryProjection(
-        request: AgentRequest,
+        request: ContextOperationRequest,
         budget: ContextBudget,
+        validateTokenEstimates: Boolean = false,
     ): HistoryProjection {
         val found = linkedMapOf<String, HistoryRecord>()
         var cursor: com.elymbot.core.contract.HistoryCursor? = null
@@ -281,7 +582,7 @@ class ContextCompiler(
                     continue
                 }
                 if (record.messageId in found) continue
-                val cost = tokenCounter.estimate(listOf(record.toModelMessage()), emptyList())
+                val cost = estimateTokens(listOf(record.toModelMessage()), emptyList(), validateTokenEstimates)
                 val remaining = budget.maxHistoryTokensToRead - tokens
                 if (cost > remaining) {
                     incompleteSequences += record.turnSequence
@@ -321,8 +622,46 @@ class ContextCompiler(
         return HistoryProjection(turns, incompleteSequences)
     }
 
+    private suspend fun readContextSnapshot(
+        request: ContextOperationRequest,
+        budget: ContextBudget,
+        validateTokenEstimates: Boolean = false,
+    ): ContextSnapshot = readContextSnapshot(
+        request,
+        budget,
+        readHistoryProjection(request, budget, validateTokenEstimates),
+    )
+
+    private suspend fun readContextSnapshot(
+        request: ContextOperationRequest,
+        budget: ContextBudget,
+        historyProjection: HistoryProjection,
+    ): ContextSnapshot {
+        val unansweredSequences = historyProjection.turns
+            .filter(HistoryTurn::hasUnansweredUserInput)
+            .mapTo(hashSetOf()) { it.sequence }
+        val recentSequences = historyProjection.turns
+            .takeLast(budget.recentCompleteTurnsToKeep)
+            .mapTo(hashSetOf()) { it.sequence }
+        val protectedSequences = historyProjection.protectedSequences + unansweredSequences + recentSequences
+        val summaries = readSummaries(request, protectedSequences)
+        val turns = historyProjection.turns.filterNot { turn ->
+            !turn.hasUnansweredUserInput && summaries.any { it.covers(turn.sequence) }
+        }
+        return ContextSnapshot(historyProjection, protectedSequences, summaries, turns)
+    }
+
+    private fun AgentRequest.toContextOperationRequest(): ContextOperationRequest = ContextOperationRequest(
+        sessionId = sessionId,
+        historyUpperBoundExclusive = historyUpperBoundExclusive,
+        model = primaryModel.reference,
+        persona = persona,
+        currentInput = currentInput,
+        supplementalContext = supplementalContext,
+    )
+
     private suspend fun readSummaries(
-        request: AgentRequest,
+        request: ContextOperationRequest,
         protectedSequences: Set<Long>,
     ): List<HistorySummary> = summaryStore
         .read(request.sessionId, request.historyUpperBoundExclusive)
@@ -343,7 +682,7 @@ class ContextCompiler(
         }
 
     private fun estimate(
-        request: AgentRequest,
+        request: ContextOperationRequest,
         summaries: List<HistorySummary>,
         turns: List<HistoryTurn>,
         batches: List<List<ModelMessage>>,
@@ -352,8 +691,25 @@ class ContextCompiler(
         hostInstruction: String? = null,
     ): Int = tokenCounter.estimate(composeMessages(request, summaries, turns, batches, toolBatchSummary, hostInstruction), tools)
 
+    private fun estimateTokens(
+        messages: List<ModelMessage>,
+        tools: List<ModelToolDefinition>,
+        validateEstimate: Boolean,
+    ): Int {
+        val tokens = try {
+            tokenCounter.estimate(messages, tools)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (validateEstimate) throw TokenEstimateUnavailableException()
+            throw error
+        }
+        if (validateEstimate && tokens < 0) throw TokenEstimateUnavailableException()
+        return tokens
+    }
+
     private fun composeMessages(
-        request: AgentRequest,
+        request: ContextOperationRequest,
         summaries: List<HistorySummary>,
         turns: List<HistoryTurn>,
         batches: List<List<ModelMessage>>,
@@ -362,7 +718,7 @@ class ContextCompiler(
     ): List<ModelMessage> {
         val systemContent = buildList {
             add(HOST_RULES)
-            add("Active persona: ${request.persona.name}\n${request.persona.prompt}")
+            request.persona?.let { add("Active persona: ${it.name}\n${it.prompt}") }
             summaries.forEach { summary ->
                 add("Historical summary for turns ${summary.fromTurnInclusive}..${summary.toTurnInclusive}:\n${summary.text}")
             }
@@ -397,7 +753,7 @@ class ContextCompiler(
                 }
             }
             turns.forEach { turn -> turn.toModelMessages().forEach { add(it) } }
-            add(request.currentInput)
+            request.currentInput?.let(::add)
             toolBatchSummary?.takeIf(String::isNotBlank)?.let {
                 add(ModelMessage(ModelRole.ASSISTANT, listOf(com.elymbot.core.contract.ModelContentPart.Text(
                     "Earlier tool interactions in this turn were summarized as follows:\n$it",
@@ -435,7 +791,7 @@ class ContextCompiler(
     }
 
     private suspend fun createToolBatchSummary(
-        request: AgentRequest,
+        request: ContextOperationRequest,
         existingSummary: String?,
         batches: List<List<ModelMessage>>,
         budget: ContextBudget,
@@ -453,7 +809,7 @@ class ContextCompiler(
         )
         if (tokenCounter.estimate(summaryMessages, emptyList()) > budget.inputLimitTokens) return null
         val summaryRequest = ModelRequest(
-            model = request.primaryModel.reference,
+            model = requireNotNull(request.model),
             messages = summaryMessages,
             maxOutputTokens = outputLimit,
         )
@@ -536,6 +892,7 @@ class ContextCompiler(
         turns: List<HistoryTurn>,
         protectedSequences: Set<Long>,
         budget: ContextBudget,
+        validateTokenEstimates: Boolean = false,
     ): CompressionSelection? {
         val recent = turns.takeLast(budget.recentCompleteTurnsToKeep).mapTo(hashSetOf()) { it.sequence }
         val firstBarrier = (protectedSequences + recent).minOrNull()
@@ -549,9 +906,9 @@ class ContextCompiler(
                 .forEach { add(CompressionItem.Turn(it)) }
         }.sortedBy { it.fromTurn }
         if (items.isEmpty()) return null
-        val instructionCost = tokenCounter.estimate(listOf(systemMessage(COMPRESSION_SUMMARY_INSTRUCTIONS)), emptyList())
+        val instructionCost = estimateTokens(listOf(systemMessage(COMPRESSION_SUMMARY_INSTRUCTIONS)), emptyList(), validateTokenEstimates)
         val emptyUserMessage = ModelMessage(ModelRole.USER, listOf(Text("")))
-        val emptyUserCost = tokenCounter.estimate(listOf(emptyUserMessage), emptyList())
+        val emptyUserCost = estimateTokens(listOf(emptyUserMessage), emptyList(), validateTokenEstimates)
         val sourceLimit = minOf(
             MAX_COMPRESSION_SUMMARY_INPUT_TOKENS,
             budget.inputLimitTokens - instructionCost - emptyUserCost,
@@ -568,7 +925,7 @@ class ContextCompiler(
             )
             val material = compressionSummaryMaterial(candidate)
             val materialMessage = ModelMessage(ModelRole.USER, listOf(Text(material)))
-            val materialMessageCost = tokenCounter.estimate(listOf(materialMessage), emptyList())
+            val materialMessageCost = estimateTokens(listOf(materialMessage), emptyList(), validateTokenEstimates)
             val sourceTokens = (materialMessageCost - emptyUserCost).coerceAtLeast(0)
             if (sourceTokens > sourceLimit || instructionCost + materialMessageCost > budget.inputLimitTokens) {
                 break
@@ -585,14 +942,15 @@ class ContextCompiler(
     }
 
     private suspend fun createSummary(
-        request: AgentRequest,
+        request: ContextOperationRequest,
         selection: CompressionSelection,
         budget: ContextBudget,
-    ): String? {
+        validateTokenEstimates: Boolean = false,
+    ): SummaryCreationResult {
         val material = compressionSummaryMaterial(selection)
-        if (material.isBlank()) return null
+        if (material.isBlank()) return SummaryCreationResult.Failed
         val outputLimit = minOf(budget.maxSummaryOutputTokens, budget.outputReserveTokens)
-        if (outputLimit <= 0) return null
+        if (outputLimit <= 0) return SummaryCreationResult.Failed
 
         val summaryMessages = listOf(
             systemMessage(COMPRESSION_SUMMARY_INSTRUCTIONS),
@@ -601,28 +959,39 @@ class ContextCompiler(
                 content = listOf(com.elymbot.core.contract.ModelContentPart.Text(material)),
             ),
         )
-        if (tokenCounter.estimate(summaryMessages, emptyList()) > budget.inputLimitTokens) return null
+        if (estimateTokens(summaryMessages, emptyList(), validateTokenEstimates) > budget.inputLimitTokens) return SummaryCreationResult.Failed
         val summaryRequest = ModelRequest(
-            model = request.primaryModel.reference,
+            model = requireNotNull(request.model),
             messages = summaryMessages,
             maxOutputTokens = outputLimit,
         )
         val callerJob = currentCoroutineContext()[Job]
-        return try {
-            val response = withTimeout(summaryTimeoutMillis) {
+        val response = try {
+            withTimeout(summaryTimeoutMillis) {
                 modelGateway.complete(summaryRequest)
             }
-            response.text.trim().takeIf {
-                response.finishReason == ModelFinishReason.STOP && response.toolCalls.isEmpty() && it.isNotEmpty() &&
-                    tokenCounter.estimate(listOf(systemMessage(it)), emptyList()) <= outputLimit
-            }
         } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
-            if (callerJob?.isActive == false) throw timeout
-            null
+            if (callerJob?.isActive == false) throw timeout else return SummaryCreationResult.Failed
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            null
+            return SummaryCreationResult.Failed
+        }
+        val summary = response.text.trim()
+        if (response.finishReason != ModelFinishReason.STOP || response.toolCalls.isNotEmpty() || summary.isEmpty()) {
+            return SummaryCreationResult.Failed
+        }
+        val outputEstimate = try {
+            estimateTokens(listOf(systemMessage(summary)), emptyList(), validateTokenEstimates)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return SummaryCreationResult.EstimateUnavailable
+        }
+        return if (outputEstimate <= outputLimit) {
+            SummaryCreationResult.Created(summary)
+        } else {
+            SummaryCreationResult.Failed
         }
     }
 
@@ -711,6 +1080,13 @@ class ContextCompiler(
         val protectedSequences: Set<Long>,
     )
 
+    private data class ContextSnapshot(
+        val historyProjection: HistoryProjection,
+        val protectedSequences: Set<Long>,
+        val summaries: List<HistorySummary>,
+        val turns: List<HistoryTurn>,
+    )
+
     private data class CompressionSelection(
         val summaries: List<HistorySummary>,
         val turns: List<HistoryTurn>,
@@ -719,6 +1095,16 @@ class ContextCompiler(
     ) {
         val turnSequences: Set<Long> = turns.mapTo(hashSetOf()) { it.sequence }
     }
+
+    private sealed interface SummaryCreationResult {
+        data class Created(val text: String) : SummaryCreationResult
+
+        data object Failed : SummaryCreationResult
+
+        data object EstimateUnavailable : SummaryCreationResult
+    }
+
+    private class TokenEstimateUnavailableException : IllegalStateException()
 
     private sealed interface FallbackItem {
         val fromTurn: Long
