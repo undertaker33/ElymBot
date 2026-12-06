@@ -23,6 +23,26 @@ internal enum class ForegroundRuntimeRequirement {
     NOT_REQUIRED,
 }
 
+internal enum class ForegroundServiceObservation {
+    UNKNOWN,
+    STARTING,
+    RUNNING,
+    STOPPING,
+    STOPPED,
+}
+
+internal enum class ForegroundWakeLockObservation {
+    UNKNOWN,
+    HELD,
+    NOT_HELD,
+}
+
+internal data class ForegroundRuntimeObservation(
+    val requirement: ForegroundRuntimeRequirement,
+    val service: ForegroundServiceObservation,
+    val wakeLock: ForegroundWakeLockObservation,
+)
+
 private val foregroundActivePhases = setOf(
     PlatformRuntimePhase.PREPARING,
     PlatformRuntimePhase.STARTING,
@@ -47,6 +67,9 @@ internal class PlatformForegroundRuntimeState {
     private var requirement = ForegroundRuntimeRequirement.UNKNOWN
     private var pendingStartRequestId: Long? = null
     private var activeServiceInstanceId: Long? = null
+    private var currentServiceInstanceId: Long? = null
+    private var observedService = ForegroundServiceObservation.UNKNOWN
+    private var observedWakeLock = ForegroundWakeLockObservation.NOT_HELD
     private var startRetryBlocked = false
     private var nextStartRequestId = 1L
     private var nextServiceInstanceId = 1L
@@ -66,10 +89,47 @@ internal class PlatformForegroundRuntimeState {
     fun current(): ForegroundRuntimeRequirement = requirement
 
     @Synchronized
+    fun observation(): ForegroundRuntimeObservation {
+        val service = when {
+            observedService != ForegroundServiceObservation.UNKNOWN -> observedService
+            pendingStartRequestId != null -> ForegroundServiceObservation.STARTING
+            requirement == ForegroundRuntimeRequirement.UNKNOWN -> ForegroundServiceObservation.UNKNOWN
+            else -> ForegroundServiceObservation.STOPPED
+        }
+        return ForegroundRuntimeObservation(requirement, service, observedWakeLock)
+    }
+
+    @Synchronized
     fun shouldRunService(): Boolean = requirement == ForegroundRuntimeRequirement.REQUIRED
 
     @Synchronized
-    fun allocateServiceInstanceId(): Long = nextServiceInstanceId++
+    fun allocateServiceInstanceId(): Long {
+        val instanceId = nextServiceInstanceId++
+        currentServiceInstanceId = instanceId
+        observedService = ForegroundServiceObservation.STARTING
+        observedWakeLock = ForegroundWakeLockObservation.UNKNOWN
+        return instanceId
+    }
+
+    @Synchronized
+    fun serviceWakeLockChanged(serviceInstanceId: Long, isHeld: Boolean?) {
+        if (currentServiceInstanceId != serviceInstanceId) return
+        observedWakeLock = when (isHeld) {
+            true -> ForegroundWakeLockObservation.HELD
+            false -> ForegroundWakeLockObservation.NOT_HELD
+            null -> ForegroundWakeLockObservation.UNKNOWN
+        }
+    }
+
+    @Synchronized
+    fun serviceIsActive(serviceInstanceId: Long): Boolean = activeServiceInstanceId == serviceInstanceId
+
+    @Synchronized
+    fun serviceStopping(serviceInstanceId: Long) {
+        if (currentServiceInstanceId == serviceInstanceId) {
+            observedService = ForegroundServiceObservation.STOPPING
+        }
+    }
 
     @Synchronized
     fun beginStartRequest(): Long? {
@@ -119,6 +179,9 @@ internal class PlatformForegroundRuntimeState {
         if (pendingStartRequestId == requestId) pendingStartRequestId = null
         if (requirement == ForegroundRuntimeRequirement.NOT_REQUIRED) {
             val stopped = stopStaleService()
+            if (currentServiceInstanceId == serviceInstanceId) {
+                observedService = if (stopped) ForegroundServiceObservation.STOPPING else ForegroundServiceObservation.RUNNING
+            }
             if (stopped && activeServiceInstanceId == serviceInstanceId) {
                 activeServiceInstanceId = null
             }
@@ -128,6 +191,9 @@ internal class PlatformForegroundRuntimeState {
         return try {
             keepService()
             activeServiceInstanceId = serviceInstanceId
+            if (currentServiceInstanceId == serviceInstanceId) {
+                observedService = ForegroundServiceObservation.RUNNING
+            }
             startRetryBlocked = false
             true
         } catch (failure: Throwable) {
@@ -144,11 +210,17 @@ internal class PlatformForegroundRuntimeState {
         }
         val activeInstanceId = activeServiceInstanceId ?: return false
         this.activeServiceInstanceId = null
+        if (currentServiceInstanceId == activeInstanceId) {
+            observedService = ForegroundServiceObservation.STOPPING
+        }
         return try {
             stopService()
             true
         } catch (failure: Throwable) {
             if (this.activeServiceInstanceId == null) this.activeServiceInstanceId = activeInstanceId
+            if (currentServiceInstanceId == activeInstanceId) {
+                observedService = ForegroundServiceObservation.RUNNING
+            }
             throw failure
         }
     }
@@ -156,6 +228,16 @@ internal class PlatformForegroundRuntimeState {
     @Synchronized
     fun serviceDestroyed(serviceInstanceId: Long) {
         if (activeServiceInstanceId == serviceInstanceId) activeServiceInstanceId = null
+        if (currentServiceInstanceId == serviceInstanceId) {
+            currentServiceInstanceId = null
+            observedService = if (pendingStartRequestId != null) {
+                ForegroundServiceObservation.STARTING
+            } else if (requirement == ForegroundRuntimeRequirement.UNKNOWN) {
+                ForegroundServiceObservation.UNKNOWN
+            } else {
+                ForegroundServiceObservation.STOPPED
+            }
+        }
     }
 
     @Synchronized

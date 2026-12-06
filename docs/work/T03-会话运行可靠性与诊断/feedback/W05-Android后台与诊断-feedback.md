@@ -195,3 +195,35 @@ Core 编译阻塞解除后，单进程运行 `gradlew.bat :app:assembleDebug :ap
 | Checklist 项 | 方法或命令 | 验证级别 | 实际结果 | 仓库相对证据 |
 | --- | --- | --- | --- | --- |
 | `T03.13 / A09` | `gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.diagnostics.DiagnosticPipelineTest` | 隔离检出的 JVM 定向测试；App 与单测 Kotlin 编译 | Redactor 修订后通过，30/30，0 failures/errors/skipped，`BUILD SUCCESSFUL`（33 秒）；新跨阈值模型输入回归通过。 | `app/src/main/kotlin/com/elymbot/android/diagnostics/DiagnosticTextRedactor.kt`；`app/src/test/kotlin/com/elymbot/android/diagnostics/DiagnosticPipelineTest.kt`；隔离 XML 测试报告 |
+
+## 2026-12-06 Android 后台权限与设置宿主
+
+### 改动
+
+- 新增 `AndroidBackgroundSettingsHost`，给同模块页面提供 `refresh()`、`resolveAction(BackgroundSettingsAction)` 和 `setWakeLockEnabled(Boolean)`。快照包括通知运行时权限、应用通知开关、既有静默前台服务渠道、电池优化豁免、系统后台限制、运行要求、前台服务和唤醒锁观测、持久化唤醒锁偏好。系统读取失败保留为 `UNKNOWN`；本平台没有可用公开 API 的厂商自启动和 guest 子进程限制报告为 `UNAVAILABLE`。
+- 设置动作返回运行时权限请求、经 `resolveActivity` 确认可启动的系统设置 Intent、无需操作或明确不可用结果。频道已存在时直达 `platform_foreground`；频道尚未创建时回退应用通知设置。电池动作只打开系统电池优化列表，不自动请求豁免或修改设置；通用应用详情页单独提供。通知权限拒绝不作为启动前台服务的门禁。
+- 新增 app 私有 SharedPreferences 唤醒锁偏好，默认启用以维持既有运行行为。服务仅在平台服务实例处于活动态且偏好启用时持有部分唤醒锁；偏好更改即时作用于正在运行的服务，停机仍释放锁。若平台对 `isHeld` 的读取失败，观测保留 `UNKNOWN`，不伪报已释放。
+- 新增纯 JVM 状态与 Intent 规划测试，并扩展 `PlatformForegroundServiceLifecycleTest`，通过真实 Service 启停和合成运行态检查偏好写入、运行中开关锁及停机释放。
+- 未改 Manifest、Application、MainActivity、界面或资源。Manifest 已有 `POST_NOTIFICATIONS`、`WAKE_LOCK` 权限，通知渠道复用现有静默渠道。页面与首次引导尚未接入。
+
+### W06 接口
+
+- `AndroidBackgroundSettingsHost(context).refresh()` 返回 `AndroidBackgroundSettingsSnapshot`，用于页面刷新权限和系统状态；`foregroundRuntimeRequirement` 与 `foregroundService` 分开表示平台当前是否需要宿主以及服务生命周期观测。
+- `resolveAction(...)` 返回 `RequestRuntimePermission`、`OpenSystemSettings`、`NotNeeded` 或 `Unavailable`。页面自行使用 Activity Result API 请求权限、启动返回的 Intent，并在回到页面时调用 `refresh()`；首次权限步骤可跳过。不要把 `UNAVAILABLE` 显示成系统已拒绝。
+- `setWakeLockEnabled(enabled)` 是唯一唤醒锁设置写入口，返回持久化结果；随后刷新快照。该偏好只控制本应用平台前台服务的唤醒锁，不改变平台运行状态。
+
+### 验证
+
+| Checklist 项 | 方法或命令 | 验证级别 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.12 / A08` | `gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.runtime.background.PlatformForegroundRuntimeTest --tests com.elymbot.android.runtime.background.AndroidBackgroundSettingsHostTest` | 隔离检出 JVM 定向测试；App 与单测 Kotlin 编译 | `BUILD SUCCESSFUL`，16/16 通过；分别 10/10 与 6/6。覆盖 API 门槛、未知状态、真实设置 Intent 规划、运行态/锁状态、默认开关语义。 | `app/src/test/kotlin/com/elymbot/android/runtime/background/PlatformForegroundRuntimeTest.kt`；`app/src/test/kotlin/com/elymbot/android/runtime/background/AndroidBackgroundSettingsHostTest.kt` |
+| `T03.12 / A08` | `gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest --offline --no-daemon --console=plain` | 隔离检出 App 与 AndroidTest APK 构建 | `BUILD SUCCESSFUL`；新增生命周期仪器测试 Kotlin 编译通过。唯一新增方法随后在 Android 16 ARM64 真机通过，见下文。 | `app/src/androidTest/kotlin/com/elymbot/android/runtime/background/PlatformForegroundServiceLifecycleTest.kt` |
+
+本批唯一新增设备方法：`com.elymbot.android.runtime.background.PlatformForegroundServiceLifecycleTest#persistedWakeLockPreferenceChangesTheActiveServiceLockAndStopReleasesIt`。厂商自启动、guest 子进程限制、首次引导、系统返回后的页面刷新与通知点击路由仍待宿主/UI 接线和设备验收。
+
+### Android 16 ARM64 唤醒锁仪器复验
+
+- 总控使用本节所列成对 Debug APK 在隔离临时 Android 用户运行上述唯一新增方法：`OK (1 test)`，2.783 秒，wrapper exit code 0；验证结束后已恢复原用户并删除临时测试用户。
+- 设备候选身份：App `com.elymbot.android.debug`，versionCode `2`、versionName `0.2.0-debug`，17,633,964 bytes，SHA-256 `AF6E2F758E20B31A633F3AEF03CC7DFA59455742743C554324AD6BCCD61F50F2`；AndroidTest `com.elymbot.android.debug.test`，2,032,979 bytes，SHA-256 `73B60C584D0DE46479B2B406B463F0A6A2E65F400727C86D7A37BE3B1D56CA1F`。
+- 该用例观察真实 `PlatformForegroundService` 前台实例，持久化开关关闭时服务仍成功晋升且不持锁，打开后实际持有锁，再关闭时释放；服务停止清理也通过。状态输入为合成平台要求，不使用 QQ、账户或真实消息。
+- 该设备结果只证明唤醒锁偏好和服务行为，不证明通知/电池/OEM 页面已从 UI 接线，也不证明首次权限引导、系统 Intent 返回刷新、通知提醒路由、QQ/PRoot、网络恢复或锁屏后台链路。诊断与设置页面尚未接线。

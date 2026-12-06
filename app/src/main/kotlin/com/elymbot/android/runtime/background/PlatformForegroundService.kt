@@ -8,7 +8,9 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -24,10 +26,20 @@ internal class PlatformForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var permissionWarningRecorded = false
     private var serviceInstanceId: Long? = null
+    @Volatile private var serviceDestroyed = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var wakeLockPreferences: PlatformWakeLockPreferenceStore
+    private var closeWakeLockPreferenceListener: AutoCloseable? = null
 
     override fun onCreate() {
         super.onCreate()
         serviceInstanceId = platformForegroundRuntimeState.allocateServiceInstanceId()
+        wakeLockPreferences = SharedPreferencesPlatformWakeLockPreferenceStore(this)
+        closeWakeLockPreferenceListener = wakeLockPreferences.addListener { enabled ->
+            mainHandler.post {
+                if (!serviceDestroyed) applyWakeLockPreference(enabled)
+            }
+        }
         createNotificationChannel()
     }
 
@@ -51,7 +63,7 @@ internal class PlatformForegroundService : Service() {
                             requestId = requestId,
                             keepService = {
                                 recordNotificationPermissionIfNeeded()
-                                acquireWakeLock()
+                                if (wakeLockPreferences.isEnabled()) acquireWakeLock() else releaseWakeLock()
                             },
                             stopStaleService = {
                                 releaseWakeLock()
@@ -76,12 +88,16 @@ internal class PlatformForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
+        closeWakeLockPreferenceListener?.close()
+        closeWakeLockPreferenceListener = null
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         serviceInstanceId?.let { instanceId ->
             platformForegroundRuntimeState.serviceDestroyed(instanceId)
             notifyRuntimeStateChanged()
         }
+        serviceInstanceId = null
         super.onDestroy()
     }
 
@@ -153,14 +169,35 @@ internal class PlatformForegroundService : Service() {
             if (!lock.isHeld) lock.acquire()
         } catch (_: SecurityException) {
             releaseWakeLock()
+        } finally {
+            serviceInstanceId?.let { instanceId ->
+                val isHeld = runCatching { wakeLock?.isHeld ?: false }.getOrNull()
+                platformForegroundRuntimeState.serviceWakeLockChanged(instanceId, isHeld)
+            }
         }
     }
 
     private fun releaseWakeLock() {
-        wakeLock?.let { lock ->
-            if (lock.isHeld) runCatching { lock.release() }
+        val lock = wakeLock
+        if (lock != null) {
+            runCatching {
+                if (lock.isHeld) lock.release()
+            }
         }
-        wakeLock = null
+        val isHeld = runCatching { lock?.isHeld ?: false }.getOrNull()
+        if (isHeld == false) wakeLock = null
+        serviceInstanceId?.let { instanceId ->
+            platformForegroundRuntimeState.serviceWakeLockChanged(instanceId, isHeld)
+        }
+    }
+
+    private fun applyWakeLockPreference(enabled: Boolean) {
+        val instanceId = serviceInstanceId ?: return
+        if (shouldHoldForegroundWakeLock(platformForegroundRuntimeState.serviceIsActive(instanceId), enabled)) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
     }
 
     private fun recordNotificationPermissionIfNeeded() {
@@ -183,15 +220,18 @@ internal class PlatformForegroundService : Service() {
     private fun stopStaleStart(startId: Int) {
         releaseWakeLock()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        serviceInstanceId?.let(platformForegroundRuntimeState::serviceStopping)
         stopSelfResult(startId)
     }
 
     companion object {
         internal const val ACTION_START = "com.elymbot.android.action.START_PLATFORM_FOREGROUND"
         internal const val EXTRA_START_REQUEST_ID = "com.elymbot.android.extra.PLATFORM_FOREGROUND_REQUEST_ID"
-        private const val NOTIFICATION_CHANNEL_ID = "platform_foreground"
+        private const val NOTIFICATION_CHANNEL_ID = PLATFORM_FOREGROUND_NOTIFICATION_CHANNEL_ID
         private const val NOTIFICATION_ID = 103
         private const val NOTIFICATION_REQUEST_CODE = 103
         private const val INVALID_START_REQUEST_ID = -1L
     }
 }
+
+internal const val PLATFORM_FOREGROUND_NOTIFICATION_CHANNEL_ID = "platform_foreground"

@@ -119,6 +119,59 @@ class PlatformForegroundServiceLifecycleTest {
         }
     }
 
+    @Test
+    fun persistedWakeLockPreferenceChangesTheActiveServiceLockAndStopReleasesIt() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val context = targetContext()
+            val state = platformForegroundRuntimeState
+            val preferences = SharedPreferencesPlatformWakeLockPreferenceStore(context)
+            val originalWakeLockPreference = preferences.isEnabled()
+            val baseline = awaitProjectedRequirement(context)
+            assumeFalse("A real platform runtime is already active", baseline == ForegroundRuntimeRequirement.REQUIRED)
+            assumeFalse("A foreground runtime service is already running", isServiceRunning(context))
+
+            var requestId: Long? = null
+            try {
+                assertTrue("the private wake-lock preference should persist its disabled value", runBlocking {
+                    preferences.setEnabled(false)
+                })
+                assertFalse(SharedPreferencesPlatformWakeLockPreferenceStore(context).isEnabled())
+
+                state.publish(ForegroundRuntimeRequirement.REQUIRED)
+                requestId = state.beginStartRequest()
+                assertNotNull("synthetic REQUIRED state should issue a request", requestId)
+                startService(context, requestId ?: throw AssertionError("missing request"))
+                assertTrue(
+                    "the service should promote even with the app wake-lock preference disabled",
+                    awaitCondition { isServiceRunning(context, requireForeground = true) },
+                )
+                assertTrue(
+                    "a disabled preference should leave the running service without the partial wake lock",
+                    awaitCondition { state.observation().wakeLock == ForegroundWakeLockObservation.NOT_HELD },
+                )
+
+                assertTrue("the private wake-lock preference should persist its enabled value", runBlocking {
+                    preferences.setEnabled(true)
+                })
+                assertTrue(
+                    "enabling the preference should acquire the active service lock",
+                    awaitCondition { state.observation().wakeLock == ForegroundWakeLockObservation.HELD },
+                )
+
+                assertTrue("the private wake-lock preference should persist its disabled value", runBlocking {
+                    preferences.setEnabled(false)
+                })
+                assertTrue(
+                    "disabling the preference should release the active service lock",
+                    awaitCondition { state.observation().wakeLock == ForegroundWakeLockObservation.NOT_HELD },
+                )
+            } finally {
+                cleanup(context, state, baseline, listOfNotNull(requestId))
+                runBlocking { preferences.setEnabled(originalWakeLockPreference) }
+            }
+        }
+    }
+
     private fun awaitProjectedRequirement(context: Context): ForegroundRuntimeRequirement {
         val application = context.applicationContext as ElymBotApplication
         val session = runBlocking {

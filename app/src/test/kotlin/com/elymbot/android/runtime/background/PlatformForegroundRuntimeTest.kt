@@ -209,6 +209,59 @@ class PlatformForegroundRuntimeTest {
     }
 
     @Test
+    fun runtimeObservationTracksForegroundPromotionWakeLockAndStop() {
+        val runtimeState = PlatformForegroundRuntimeState()
+
+        assertEquals(ForegroundServiceObservation.UNKNOWN, runtimeState.observation().service)
+        assertEquals(ForegroundWakeLockObservation.NOT_HELD, runtimeState.observation().wakeLock)
+
+        runtimeState.publish(ForegroundRuntimeRequirement.REQUIRED)
+        val requestId = runtimeState.beginStartRequest() ?: throw AssertionError("start request was not issued")
+        assertEquals(ForegroundServiceObservation.STARTING, runtimeState.observation().service)
+
+        val instanceId = runtimeState.allocateServiceInstanceId()
+        assertTrue(
+            runtimeState.servicePromoted(
+                serviceInstanceId = instanceId,
+                requestId = requestId,
+                keepService = { runtimeState.serviceWakeLockChanged(instanceId, isHeld = true) },
+                stopStaleService = { throw AssertionError("required request should keep the service") },
+            ),
+        )
+        assertEquals(ForegroundServiceObservation.RUNNING, runtimeState.observation().service)
+        assertEquals(ForegroundWakeLockObservation.HELD, runtimeState.observation().wakeLock)
+
+        runtimeState.publish(ForegroundRuntimeRequirement.NOT_REQUIRED)
+        assertTrue(runtimeState.stopServiceIfNotRequired { })
+        assertEquals(ForegroundServiceObservation.STOPPING, runtimeState.observation().service)
+        runtimeState.serviceWakeLockChanged(instanceId, isHeld = false)
+        runtimeState.serviceDestroyed(instanceId)
+        assertEquals(ForegroundServiceObservation.STOPPED, runtimeState.observation().service)
+        assertEquals(ForegroundWakeLockObservation.NOT_HELD, runtimeState.observation().wakeLock)
+    }
+
+    @Test
+    fun wakeLockObservationCanRemainUnknownWhenPlatformReadFails() {
+        val runtimeState = PlatformForegroundRuntimeState()
+        val instanceId = runtimeState.allocateServiceInstanceId()
+
+        runtimeState.serviceWakeLockChanged(instanceId, isHeld = null)
+
+        assertEquals(ForegroundWakeLockObservation.UNKNOWN, runtimeState.observation().wakeLock)
+        runtimeState.serviceDestroyed(instanceId)
+        assertEquals(ForegroundWakeLockObservation.UNKNOWN, runtimeState.observation().wakeLock)
+    }
+
+    @Test
+    fun wakeLockPreferenceDefaultsToCurrentBehaviorAndOnlyAcquiresForActiveService() {
+        assertTrue(DEFAULT_PLATFORM_WAKE_LOCK_ENABLED)
+        assertTrue(shouldHoldForegroundWakeLock(serviceIsActive = true, preferenceEnabled = true))
+        assertFalse(shouldHoldForegroundWakeLock(serviceIsActive = true, preferenceEnabled = false))
+        assertFalse(shouldHoldForegroundWakeLock(serviceIsActive = false, preferenceEnabled = true))
+        assertFalse(shouldHoldForegroundWakeLock(serviceIsActive = false, preferenceEnabled = false))
+    }
+
+    @Test
     fun anUnpromotedRequestExpiresWithoutStoppingAndCanRetryAfterActivityResume() {
         val runtimeState = PlatformForegroundRuntimeState()
         runtimeState.publish(ForegroundRuntimeRequirement.REQUIRED)
