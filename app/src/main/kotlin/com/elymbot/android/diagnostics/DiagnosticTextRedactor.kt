@@ -3,14 +3,14 @@ package com.elymbot.android.diagnostics
 /** Best-effort masking for the user's explicitly supplied symptom before model or report use. */
 internal object DiagnosticTextRedactor {
     const val DEFAULT_MAX_CHARACTERS = 2_000
-    private const val MAX_INPUT_CHARACTERS = 8_192
+    internal const val MAX_INPUT_CHARACTERS = 8_192
 
     private val controlCharacters = Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]")
     private val jsonCredentials = Regex(
         "(?i)[\"'](?:api[_-]?key|token|secret|password|passwd|authorization|cookie|access[_-]?key|refresh[_-]?token|private[_-]?key)[\"']\\s*:\\s*\"(?:\\\\.|[^\"\\\\])*\"",
     )
     private val credentials = Regex(
-        "(?i)[\"']?(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|access[_-]?key|refresh[_-]?token|private[_-]?key|client[_-]?secret|令牌|密码|密钥)[\"']?\\s*[:：=]\\s*[^\\r\\n]{1,256}",
+        "(?i)[\"']?(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|access[_-]?key|refresh[_-]?token|private[_-]?key|client[_-]?secret|令牌|密码|密钥)[\"']?\\s*[:：=]\\s*[^\\r\\n]{1,$MAX_INPUT_CHARACTERS}",
     )
     private val bearerToken = Regex("(?i)\\bbearer\\s+[a-z0-9._~+/=-]{8,}")
     private val basicCredential = Regex("(?i)\\bbasic\\s+[a-z0-9+/]{8,}={0,2}")
@@ -37,7 +37,7 @@ internal object DiagnosticTextRedactor {
 
     fun redact(input: String, maxCharacters: Int = DEFAULT_MAX_CHARACTERS): String {
         require(maxCharacters >= 0)
-        var result = input.take(MAX_INPUT_CHARACTERS)
+        var result = boundedInputForRedaction(input)
             .replace(controlCharacters, " ")
             // Mask the whole URL before its host/path can be partially rewritten as IPs or paths.
             .replace(url, "[REDACTED URL]")
@@ -58,4 +58,15 @@ internal object DiagnosticTextRedactor {
         if (result.length > maxCharacters) result = result.take(maxCharacters)
         return result.trim()
     }
+
+    private fun boundedInputForRedaction(input: String): String {
+        if (input.length < MAX_INPUT_CHARACTERS) return input
+
+        val cappedInput = input.take(MAX_INPUT_CHARACTERS)
+        val completeLineEnd = maxOf(cappedInput.lastIndexOf('\n'), cappedInput.lastIndexOf('\r'))
+        val completeLines = if (completeLineEnd >= 0) cappedInput.substring(0, completeLineEnd + 1) else ""
+        return completeLines + TRUNCATION_MARKER
+    }
+
+    private const val TRUNCATION_MARKER = "[TRUNCATED]"
 }

@@ -14,6 +14,11 @@ internal enum class DiagnosticCheckState {
     UNKNOWN,
 }
 
+internal enum class DiagnosticReleaseChannel {
+    STABLE,
+    ALPHA,
+}
+
 internal data class DiagnosticCheckResult(
     val id: DiagnosticCheckId,
     val state: DiagnosticCheckState,
@@ -61,6 +66,7 @@ internal data class DiagnosticSnapshot(
     val generatedAtEpochMillis: Long,
     val appVersionName: String,
     val appVersionCode: Long,
+    val releaseChannel: DiagnosticReleaseChannel,
     val androidApiLevel: Int,
     val checks: List<DiagnosticCheckResult>,
     val sessions: SessionDiagnosticSummary,
@@ -77,6 +83,23 @@ internal object DiagnosticReportBuilder {
     private val versionNamePattern = Regex("[A-Za-z0-9.+_-]{1,64}")
     const val MAX_ISSUE_BODY_CHARACTERS = 3_000
     private const val MAX_ISSUE_SYMPTOM_CHARACTERS = 600
+    const val MAX_SMART_DIAGNOSIS_SYMPTOM_CHARACTERS = 600
+    const val MAX_SMART_DIAGNOSIS_INPUT_CHARACTERS = 4_000
+    const val MAX_SMART_DIAGNOSIS_CONCLUSION_CHARACTERS = 600
+
+    fun appVersionSummary(snapshot: DiagnosticSnapshot): String {
+        val safeVersion = snapshot.appVersionName.takeIf(versionNamePattern::matches) ?: "未知"
+        return when (snapshot.releaseChannel) {
+            DiagnosticReleaseChannel.ALPHA -> "$safeVersion (${snapshot.appVersionCode})"
+            DiagnosticReleaseChannel.STABLE -> safeVersion.substringBefore('-').substringBefore('+')
+        }
+    }
+
+    fun smartDiagnosisSystemPrompt(): String = """
+        你是 ElymBot 的简短排障助手。只根据紧随其后的本次本地状态与用户自愿填写的现象回答；不得假设未提供的日志、会话、账号、设置或网络事实。
+        精简排障知识：状态为未知代表本次没有可用证据；连接中/重试中表示等待平台运行状态更新；暂停或等待回答需要用户在对应会话继续；可回收缓存与受保护缓存必须区分，不能建议清理受保护项；通知权限和静默前台服务是不同状态。
+        如果知识库没有明确覆盖该现象，或本次状态不足以确定原因，只回答“目前无法判断”；不要补充通用建议、推测原因或编造处理办法。只有知识库明确包含对应步骤时，才复述其中步骤。不要索要密码、令牌、二维码、聊天正文或模型凭据，不建议自动重发外部操作，不声称已修复。用简短中文回答。
+    """.trimIndent()
 
     fun markdown(
         snapshot: DiagnosticSnapshot,
@@ -86,8 +109,7 @@ internal object DiagnosticReportBuilder {
         appendLine("# ElymBot 诊断报告")
         appendLine()
         appendLine("## 运行环境")
-        appendLine("- App 版本：${snapshot.appVersionName.takeIf(versionNamePattern::matches) ?: "未知"}")
-        appendLine("- 构建编号：${snapshot.appVersionCode}")
+        appendLine("- App 版本：${appVersionSummary(snapshot)}")
         appendLine("- Android API：${snapshot.androidApiLevel}")
         appendLine("- 采集时间：${snapshot.generatedAtEpochMillis}")
         appendLine()
@@ -128,16 +150,36 @@ internal object DiagnosticReportBuilder {
         appendLine("脱敏范围：报告不包含会话正文、模型提示、工具参数/结果、凭据或登录二维码。")
     }
 
-    /** Call only from the explicit smart-diagnosis action; this method never invokes a model. */
-    fun smartDiagnosisInput(snapshot: DiagnosticSnapshot, symptom: String): String = buildString {
-        appendLine("请根据本地状态给出简短排障建议。只使用本次快照和用户填写的现象；信息不足时说明无法判断。")
-        appendLine()
-        append(markdown(snapshot, emptyList(), symptom))
-    }
+    /** Produces the bounded dynamic user message; this function never invokes a model. */
+    fun smartDiagnosisInput(snapshot: DiagnosticSnapshot, symptom: String?): String = buildString {
+        appendLine("本次本地状态快照：")
+        appendLine("App 版本：${appVersionSummary(snapshot)}")
+        appendLine("Android API：${snapshot.androidApiLevel}")
+        appendLine("状态检查：")
+        if (snapshot.checks.isEmpty()) {
+            appendLine("- 暂无状态结果")
+        } else {
+            snapshot.checks.sortedBy { it.id.name }.forEach { check ->
+                appendLine("- ${check.id.name}: ${check.state.name}")
+            }
+        }
+        appendLine("会话：idle=${snapshot.sessions.idleCount}, running=${snapshot.sessions.runningCount}, paused=${snapshot.sessions.pausedCount}, waiting=${snapshot.sessions.waitingForAnswerCount}, failed=${snapshot.sessions.failedCount}, queued=${snapshot.sessions.queuedInputCount}")
+        appendLine("平台：connected=${snapshot.platforms.connectedCount}, connecting=${snapshot.platforms.connectingCount}, retrying=${snapshot.platforms.retryingCount}, stopped=${snapshot.platforms.stoppedCount}, failed=${snapshot.platforms.failedCount}")
+        appendLine("缓存：reclaimable=${snapshot.cache.reclaimableBytes} bytes, protected=${snapshot.cache.protectedBytes} bytes, recent crashes=${snapshot.cache.recentCrashCount}")
+        if (!symptom.isNullOrBlank()) {
+            appendLine("用户自愿提供的现象：")
+            appendLine(
+                DiagnosticTextRedactor.redact(
+                    symptom,
+                    MAX_SMART_DIAGNOSIS_SYMPTOM_CHARACTERS,
+                ),
+            )
+        }
+    }.take(MAX_SMART_DIAGNOSIS_INPUT_CHARACTERS)
 
     fun compactIssueBody(snapshot: DiagnosticSnapshot, symptom: String?): String = buildString {
         appendLine("### Environment")
-        appendLine("App ${snapshot.appVersionName.takeIf(versionNamePattern::matches) ?: "unknown"} (${snapshot.appVersionCode}), Android API ${snapshot.androidApiLevel}")
+        appendLine("App ${appVersionSummary(snapshot)}, Android API ${snapshot.androidApiLevel}")
         appendLine()
         appendLine("### Local status")
         snapshot.checks.sortedBy { it.id.name }.forEach { check ->

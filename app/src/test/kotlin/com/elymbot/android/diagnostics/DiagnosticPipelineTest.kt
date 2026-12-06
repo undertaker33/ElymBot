@@ -1,12 +1,23 @@
 package com.elymbot.android.diagnostics
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipFile
+import com.elymbot.core.contract.CapabilityStatus
+import com.elymbot.core.contract.ModelCapabilityReport
+import com.elymbot.core.contract.ModelFinishReason
+import com.elymbot.core.contract.ModelGateway
+import com.elymbot.core.contract.ModelReference
+import com.elymbot.core.contract.ModelRequest
+import com.elymbot.core.contract.ModelRequestException
+import com.elymbot.core.contract.ModelResponse
+import com.elymbot.core.contract.ModelRole
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -90,6 +101,237 @@ class DiagnosticPipelineTest {
     fun redactorBoundsInputAndOutput() {
         assertEquals("abcde", DiagnosticTextRedactor.redact("abcdefghij", maxCharacters = 5))
         assertTrue(DiagnosticTextRedactor.redact("x".repeat(20_000)).length <= DiagnosticTextRedactor.DEFAULT_MAX_CHARACTERS)
+    }
+
+    @Test
+    fun longSymptomCredentialIsRedactedBeforeTheOutputBoundIsApplied() {
+        val marker = "long-secret-marker-"
+        val symptom = "x".repeat(1_960) + " api_key=" + marker.repeat(60)
+
+        val redacted = DiagnosticTextRedactor.redact(symptom, maxCharacters = 2_000)
+
+        assertFalse(redacted.contains(marker))
+        assertTrue(redacted.contains("[REDACTED CREDENTIAL]"))
+    }
+
+    @Test
+    fun smartModelInputDropsAnIncompleteSensitiveLineAtTheRawRedactionLimit() = runBlocking {
+        val credentialLine = "token=" + "prefix-secret-marker-".repeat(375)
+        val completePrefix = "$credentialLine\n"
+        val partialCredential = "sk-ab" + "boundary-secret-marker-".repeat(10)
+        val paddingLength = DiagnosticTextRedactor.MAX_INPUT_CHARACTERS - completePrefix.length - 5
+        val symptom = completePrefix + "x".repeat(paddingLength) + partialCredential
+        val gateway = FakeDiagnosticModelGateway()
+        val service = diagnosticService(FakeDiagnosticExportOperations(sampleSnapshot()), gateway)
+
+        service.runSmartDiagnostics(symptom)
+
+        val userMessage = gateway.requests.single().messages.single { it.role == ModelRole.USER }
+            .content.filterIsInstance<com.elymbot.core.contract.ModelContentPart.Text>().single().value
+        assertFalse(userMessage.contains("boundary-secret-marker"))
+        assertFalse(userMessage.contains("sk-ab"))
+        assertTrue(userMessage.contains("[TRUNCATED]"))
+    }
+
+    @Test
+    fun stableVersionSummaryHidesBuildCodeWhileAlphaKeepsIt() {
+        val alpha = sampleSnapshot()
+        val stable = alpha.copy(
+            appVersionName = "0.3.0-debug",
+            appVersionCode = 92,
+            releaseChannel = DiagnosticReleaseChannel.STABLE,
+        )
+
+        assertEquals("0.2.0-alpha.2 (3)", DiagnosticReportBuilder.appVersionSummary(alpha))
+        assertEquals("0.3.0", DiagnosticReportBuilder.appVersionSummary(stable))
+        assertFalse(DiagnosticReportBuilder.markdown(stable, emptyList()).contains("92"))
+        assertTrue(DiagnosticReportBuilder.smartDiagnosisInput(alpha, null).contains("0.2.0-alpha.2 (3)"))
+        assertFalse(DiagnosticReportBuilder.smartDiagnosisInput(stable, null).contains("92"))
+        assertTrue(DiagnosticReportBuilder.compactIssueBody(alpha, null).contains("0.2.0-alpha.2 (3)"))
+    }
+
+    @Test
+    fun localRefreshAndExportDoNotCallTheModel() = runBlocking {
+        val exports = FakeDiagnosticExportOperations(sampleSnapshot())
+        val gateway = FakeDiagnosticModelGateway()
+        val service = diagnosticService(exports, gateway)
+
+        val refreshed = service.refreshLocalSnapshot()
+        service.registerCacheOwner()
+        runCatching { service.createExport("user-symptom") }
+
+        assertEquals(sampleSnapshot(), refreshed)
+        assertEquals(1, exports.snapshotReads)
+        assertEquals(1, exports.cacheRegistrations)
+        assertEquals(1, exports.exportAttempts)
+        assertEquals("user-symptom", exports.lastExportSymptom)
+        assertTrue(gateway.requests.isEmpty())
+        assertEquals(refreshed, service.state.value.snapshot)
+    }
+
+    @Test
+    fun smartDiagnosisUsesOneRedactedToolFreeTextRequestAndBoundsConclusion() = runBlocking {
+        val exports = FakeDiagnosticExportOperations(sampleSnapshot())
+        val gateway = FakeDiagnosticModelGateway().apply {
+            response = ModelResponse(
+                text = "先检查 endpoint: https://private.example/path api_key=completion-secret-marker\n" + "更多说明 ".repeat(200),
+                finishReason = ModelFinishReason.STOP,
+            )
+        }
+        val reference = ModelReference("service-id", "text-model")
+        val service = diagnosticService(exports, gateway, reference)
+
+        assertTrue(service.hasConfiguredTextModel())
+        val result = service.runSmartDiagnostics(
+            "address: 123 Oak Street\napi_key=symptom-secret-marker\n" + "startup detail ".repeat(100),
+        )
+        val request = gateway.requests.single()
+        val userMessage = request.messages.single { it.role == ModelRole.USER }
+            .content.filterIsInstance<com.elymbot.core.contract.ModelContentPart.Text>().single().value
+        val conclusion = result.conclusion ?: throw AssertionError("successful diagnosis must return a conclusion")
+
+        assertEquals(SmartDiagnosticPhase.COMPLETED, result.phase)
+        assertEquals(reference, request.model)
+        assertTrue(request.tools.isEmpty())
+        assertEquals(1, gateway.requests.size)
+        assertEquals(0, gateway.probeCalls)
+        assertEquals(0, gateway.modelListCalls)
+        assertTrue(request.messages.any { it.role == ModelRole.SYSTEM && it.content.isNotEmpty() })
+        assertEquals(512, request.maxOutputTokens)
+        assertFalse(userMessage.contains("Oak Street"))
+        assertFalse(userMessage.contains("symptom-secret-marker"))
+        assertTrue(userMessage.length <= DiagnosticReportBuilder.MAX_SMART_DIAGNOSIS_INPUT_CHARACTERS)
+        assertFalse(conclusion.contains("private.example"))
+        assertFalse(conclusion.contains("completion-secret-marker"))
+        assertTrue(conclusion.length <= DiagnosticReportBuilder.MAX_SMART_DIAGNOSIS_CONCLUSION_CHARACTERS)
+        assertEquals(result, service.state.value.smartDiagnosis)
+    }
+
+    @Test
+    fun smartDiagnosisKnowledgeBaseDoesNotAddGenericAdviceForUnknownIssues() {
+        val prompt = DiagnosticReportBuilder.smartDiagnosisSystemPrompt()
+
+        assertTrue(prompt.contains("目前无法判断"))
+        assertTrue(prompt.contains("不要补充通用建议"))
+    }
+
+    @Test
+    fun missingTextModelReturnsUnavailableWithoutCallingGateway() = runBlocking {
+        val exports = FakeDiagnosticExportOperations(sampleSnapshot())
+        val gateway = FakeDiagnosticModelGateway()
+        val service = diagnosticService(exports, gateway, reference = null)
+
+        assertFalse(service.hasConfiguredTextModel())
+        val result = service.runSmartDiagnostics("observed symptom")
+
+        assertEquals(SmartDiagnosticPhase.UNAVAILABLE, result.phase)
+        assertEquals(1, exports.snapshotReads)
+        assertTrue(gateway.requests.isEmpty())
+        assertEquals(null, result.failureCode)
+    }
+
+    @Test
+    fun blankModelReferenceIsUnavailableForBothAvailabilityAndExplicitRun() = runBlocking {
+        val exports = FakeDiagnosticExportOperations(sampleSnapshot())
+        val gateway = FakeDiagnosticModelGateway()
+        val service = diagnosticService(
+            exports,
+            gateway,
+            reference = ModelReference("  ", "\t"),
+        )
+
+        assertFalse(service.hasConfiguredTextModel())
+        val result = service.runSmartDiagnostics("observed symptom")
+
+        assertEquals(SmartDiagnosticPhase.UNAVAILABLE, result.phase)
+        assertEquals(null, result.failureCode)
+        assertTrue(gateway.requests.isEmpty())
+    }
+
+    @Test
+    fun apiRejectedAuthenticationAndConfigurationErrorsUseSafeFailureCategories() = runBlocking {
+        val cases = listOf(
+            ModelRequestException.ApiRejected("provider_error", "secret-bearing detail", 401) to SmartDiagnosticFailureCode.AUTHENTICATION,
+            ModelRequestException.ApiRejected("provider_error", "secret-bearing detail", 403) to SmartDiagnosticFailureCode.AUTHENTICATION,
+            ModelRequestException.ApiRejected("invalid_api_key", "secret-bearing detail") to SmartDiagnosticFailureCode.AUTHENTICATION,
+            ModelRequestException.ApiRejected("permission_denied", "secret-bearing detail") to SmartDiagnosticFailureCode.AUTHENTICATION,
+            ModelRequestException.ApiRejected("permission_error", "secret-bearing detail") to SmartDiagnosticFailureCode.AUTHENTICATION,
+            ModelRequestException.ApiRejected("service_not_configured", "secret-bearing detail") to SmartDiagnosticFailureCode.MODEL_CONFIGURATION,
+        )
+
+        cases.forEach { (failure, expectedCode) ->
+            val gateway = FakeDiagnosticModelGateway().apply {
+                completeBlock = { throw failure }
+            }
+            val result = diagnosticService(FakeDiagnosticExportOperations(sampleSnapshot()), gateway)
+                .runSmartDiagnostics("symptom")
+
+            assertEquals(SmartDiagnosticPhase.FAILED, result.phase)
+            assertEquals(expectedCode, result.failureCode)
+            assertEquals(null, result.conclusion)
+            assertEquals(1, gateway.requests.size)
+        }
+    }
+
+    @Test
+    fun repeatedSmartDiagnosisWhileRunningDoesNotMakeAnotherRequest() = runBlocking {
+        val exports = FakeDiagnosticExportOperations(sampleSnapshot())
+        val gateway = FakeDiagnosticModelGateway()
+        val requestStarted = CompletableDeferred<Unit>()
+        val releaseResponse = CompletableDeferred<ModelResponse>()
+        gateway.completeBlock = {
+            requestStarted.complete(Unit)
+            releaseResponse.await()
+        }
+        val service = diagnosticService(exports, gateway)
+        val first = async { service.runSmartDiagnostics("first symptom") }
+
+        requestStarted.await()
+        val second = service.runSmartDiagnostics("second symptom")
+        assertEquals(SmartDiagnosticPhase.RUNNING, second.phase)
+        assertEquals(1, gateway.requests.size)
+
+        releaseResponse.complete(ModelResponse("Short result", ModelFinishReason.STOP))
+        assertEquals(SmartDiagnosticPhase.COMPLETED, first.await().phase)
+        assertEquals(1, gateway.requests.size)
+    }
+
+    @Test
+    fun smartDiagnosisFailureExposesOnlySafeFailureCategory() = runBlocking {
+        val exports = FakeDiagnosticExportOperations(sampleSnapshot())
+        val gateway = FakeDiagnosticModelGateway().apply {
+            completeBlock = { throw ModelRequestException.Network("credential-marker-do-not-copy") }
+        }
+        val service = diagnosticService(exports, gateway)
+
+        val result = service.runSmartDiagnostics("symptom")
+
+        assertEquals(SmartDiagnosticPhase.FAILED, result.phase)
+        assertEquals(SmartDiagnosticFailureCode.NETWORK, result.failureCode)
+        assertEquals(null, result.conclusion)
+        assertEquals(SmartDiagnosticFailureCode.NETWORK, service.state.value.smartDiagnosis.failureCode)
+        assertEquals(1, gateway.requests.size)
+    }
+
+    @Test
+    fun callerCancellationStopsTheRequestAndRecordsCancelledState() = runBlocking {
+        val exports = FakeDiagnosticExportOperations(sampleSnapshot())
+        val gateway = FakeDiagnosticModelGateway()
+        val requestStarted = CompletableDeferred<Unit>()
+        val neverComplete = CompletableDeferred<ModelResponse>()
+        gateway.completeBlock = {
+            requestStarted.complete(Unit)
+            neverComplete.await()
+        }
+        val service = diagnosticService(exports, gateway)
+        val job = launch { service.runSmartDiagnostics("symptom") }
+
+        requestStarted.await()
+        job.cancelAndJoin()
+
+        assertEquals(SmartDiagnosticPhase.CANCELLED, service.state.value.smartDiagnosis.phase)
+        assertEquals(null, service.state.value.smartDiagnosis.failureCode)
+        assertEquals(1, gateway.requests.size)
     }
 
     @Test
@@ -288,6 +530,55 @@ class DiagnosticPipelineTest {
     }
 
     @Test
+    fun saveDoesNotOpenSafDestinationWhenTheExportSourceIsMissing() = runBlocking {
+        val directory = temporaryFolder.newFolder("missing-export-source")
+        val coordinator = CacheCleanupCoordinator().apply {
+            registerOwner(DiagnosticExportCacheOwner(directory))
+        }
+        var destinationWasOpened = false
+
+        val result = runCatching {
+            copyDiagnosticArchiveTo(
+                coordinator,
+                File(directory, "diagnostic-00000000-0000-0000-0000-000000000001.zip"),
+            ) {
+                destinationWasOpened = true
+                ByteArrayOutputStream()
+            }
+        }
+
+        assertTrue(result.isFailure)
+        assertFalse(destinationWasOpened)
+        assertTrue(directory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun savePinsAndOpensExportBeforeDestinationWhileTheHandleIsReleased() = runBlocking {
+        val directory = temporaryFolder.newFolder("leased-export-read")
+        val archive = File(directory, "diagnostic-00000000-0000-0000-0000-000000000001.zip")
+            .apply { writeBytes("completed diagnostic ZIP".toByteArray()) }
+        val coordinator = CacheCleanupCoordinator().apply {
+            registerOwner(DiagnosticExportCacheOwner(directory))
+        }
+        val handleLease = coordinator.acquireLease(DiagnosticExportCacheOwner.OWNER_ID, archive.name)
+        val destination = ByteArrayOutputStream()
+        var cleanupDuringRead: CacheCleanupResult? = null
+
+        val copiedBytes = copyDiagnosticArchiveTo(coordinator, archive) {
+            handleLease.release()
+            cleanupDuringRead = coordinator.cleanAll().single().result
+            destination
+        }
+
+        assertEquals(archive.length(), copiedBytes)
+        assertEquals("completed diagnostic ZIP", destination.toString(Charsets.UTF_8.name()))
+        assertEquals(1, cleanupDuringRead?.protectedItems)
+        assertTrue(archive.exists())
+        assertEquals(1, coordinator.cleanAll().single().result?.removedItems)
+        assertFalse(archive.exists())
+    }
+
+    @Test
     fun cancellingDuringArchiveWriteDeletesPublishedArchiveWithoutFailureEvent() = runBlocking {
         val directory = temporaryFolder.newFolder("cancel-writing")
         val owner = DiagnosticExportCacheOwner(directory)
@@ -457,12 +748,87 @@ class DiagnosticPipelineTest {
         generatedAtEpochMillis = 100,
         appVersionName = "0.2.0-alpha.2",
         appVersionCode = 3,
+        releaseChannel = DiagnosticReleaseChannel.ALPHA,
         androidApiLevel = 35,
         checks = listOf(DiagnosticCheckResult(DiagnosticCheckId.SESSION_RUNTIME, DiagnosticCheckState.OK)),
         sessions = SessionDiagnosticSummary(0, 1, 0, 1, 0, 2),
         platforms = PlatformDiagnosticSummary(0, 0, 1, 0, 0),
         cache = CacheDiagnosticSummary(0, 0, 0, null),
     )
+
+    private fun diagnosticService(
+        exports: DiagnosticExportOperations,
+        gateway: FakeDiagnosticModelGateway,
+        reference: ModelReference? = ModelReference("service-id", "text-model"),
+    ) = AndroidDiagnosticService(
+        exports = exports,
+        textModelProvider = DiagnosticTextModelProvider { reference },
+        modelGateway = gateway,
+    )
+
+    private class FakeDiagnosticExportOperations(
+        private val snapshot: DiagnosticSnapshot,
+    ) : DiagnosticExportOperations {
+        var snapshotReads = 0
+        var cacheRegistrations = 0
+        var exportAttempts = 0
+        var lastExportSymptom: String? = null
+
+        override suspend fun registerCacheOwner() {
+            cacheRegistrations += 1
+        }
+
+        override suspend fun collectLocalSnapshot(): DiagnosticSnapshot {
+            snapshotReads += 1
+            return snapshot
+        }
+
+        override suspend fun createExport(symptom: String?): DiagnosticExportHandle {
+            exportAttempts += 1
+            lastExportSymptom = symptom
+            throw IllegalStateException("synthetic export boundary")
+        }
+
+        override fun createShareIntent(handle: DiagnosticExportHandle): android.content.Intent =
+            throw UnsupportedOperationException("share is not used by this JVM fixture")
+
+        override suspend fun saveZipTo(handle: DiagnosticExportHandle, destination: android.net.Uri) =
+            throw UnsupportedOperationException("save is not used by this JVM fixture")
+
+        override fun createIssueUri(
+            issueCreationPage: android.net.Uri,
+            title: String,
+            handle: DiagnosticExportHandle,
+        ): android.net.Uri = throw UnsupportedOperationException("issue link is not used by this JVM fixture")
+    }
+
+    private class FakeDiagnosticModelGateway : ModelGateway {
+        val requests = mutableListOf<ModelRequest>()
+        var probeCalls = 0
+        var modelListCalls = 0
+        var response = ModelResponse("目前无法从本次状态判断。", ModelFinishReason.STOP)
+        var completeBlock: suspend (ModelRequest) -> ModelResponse = { response }
+
+        override suspend fun listModels(serviceId: String): List<String> {
+            modelListCalls += 1
+            return emptyList()
+        }
+
+        override suspend fun probe(model: ModelReference): ModelCapabilityReport {
+            probeCalls += 1
+            return ModelCapabilityReport(
+                model = model,
+                availability = CapabilityStatus.UNKNOWN,
+                vision = CapabilityStatus.UNKNOWN,
+                structuredToolCalls = CapabilityStatus.UNKNOWN,
+            )
+        }
+
+        override suspend fun complete(request: ModelRequest): ModelResponse {
+            requests += request
+            return completeBlock(request)
+        }
+    }
 
     private class MutableCacheOwner(
         override val cleanupOwnerId: String,

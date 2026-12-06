@@ -139,3 +139,59 @@ Core 编译阻塞解除后，单进程运行 `gradlew.bat :app:assembleDebug :ap
 - 验收结束后已切回原用户并删除临时测试用户。
 
 该真机结果只覆盖这两个 Android 前台服务生命周期路径，不代表真实 QQ/PRoot 运行、容器退出清理、网络恢复、消息送达通知、通知权限/唤醒相关设置或锁屏持续运行已验证。此前人工持锁导致的首轮 `ForegroundServiceDidNotStartInTimeException` 及夹具根因仍保留在上文；修订夹具复跑通过，不将首轮测试自身死锁归因为生产启动缺陷。
+
+## 2026-12-06 独立智能诊断服务基础
+
+### 改动
+
+- 新增 `AndroidDiagnosticService` 与窄接口 `DiagnosticTextModelProvider`、`DiagnosticExportOperations`。`refreshLocalSnapshot()`、`hasConfiguredTextModel()` 和导出操作只读本地状态/配置或委托本地导出；不会调用模型。只有显式调用 `runSmartDiagnostics()` 才读取一次新快照并调用一次 `ModelGateway.complete`，请求固定为系统排障提示和限长动态输入，`tools` 为空，输出限 240 tokens。
+- 智能诊断输入由聚合状态和用户自愿填写的现象构成，不读取日志、消息、Agent 历史或工具数据。现象先脱敏并限制 600 字符，合并输入最多 4,000 字符；输出脱敏并限制 600 字符。缺少模型返回 `UNAVAILABLE`，异常映射为固定失败类别，取消发布 `CANCELLED` 后继续向调用方传播；并发重复操作不会再发起第二个请求。
+- 暴露 `StateFlow<AndroidDiagnosticServiceState>`，其中含最近的只读 `DiagnosticSnapshot` 和智能诊断阶段/短结论/安全失败类别，供 W06 绑定。`DiagnosticReportBuilder.appVersionSummary()` 按频道处理版本：Alpha 包含 versionCode，Stable 仅主版本。补充了静态排障知识提示，信息不足时要求模型说明无法判断。
+- `AndroidDiagnosticExportService` 实现导出操作接口，继续委托既有本地导出、分享、保存、Issue 和缓存注册实现；没有新增模型调用路径。没有修改 `Application`、W02 会话/Repository、界面或资源。
+
+### 接线契约与未接入项
+
+- App 装配时创建 `AndroidDiagnosticExportService` 并注入真实只读 `snapshotProvider`；该提供者需从实际权限、平台、会话和缓存状态聚合 `DiagnosticSnapshot`，不得使用示例状态。W02 当前的只读诊断投影可作为会话数据来源；缺少的检查项由各自实际持有者提供，无法读取时标为 `UNKNOWN`。
+- 注入 `DiagnosticTextModelProvider`，从当前已配置的文本模型选择返回 `ModelReference?`；这是配置读取，不做额外网络探测。再注入现有 `ModelGateway`。页面只需收集 `state`，调用 `refreshLocalSnapshot()`、`hasConfiguredTextModel()`、`runSmartDiagnostics(symptom)` 和导出动作；运行期间重复点击会返回当前阶段。
+- 真实快照聚合与 Application 装配尚未完成；本批不接 W02/W06。没有真实模型请求、Android 导出分享/SAF 操作或设备验收，不能据此声明 A09 整项闭合。
+
+### 验证
+
+| Checklist 项 | 方法或命令 | 验证级别 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.13 / A09` | `gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.diagnostics.DiagnosticPipelineTest` | JVM 定向测试；App 与单测 Kotlin 编译 | `BUILD SUCCESSFUL`；诊断流水线 23/23 通过。XML 报告列出模型调用隔离、请求脱敏与边界、无模型、异常、取消、重复调用，以及既有脱敏、导出和缓存租约测试。 | `app/src/test/kotlin/com/elymbot/android/diagnostics/DiagnosticPipelineTest.kt`；`app/build/test-results/testDebugUnitTest/TEST-com.elymbot.android.diagnostics.DiagnosticPipelineTest.xml` |
+
+本次由 Windows PowerShell 使用仓库 Gradle Wrapper（Gradle 9.9.1）执行；Android SDK 环境变量仅在当前进程临时设置。验证使用合成快照、模型配置与 Fake `ModelGateway`，不访问账号或网络。App 编译和目标 JVM 测试通过；没有构建 APK、运行 Android instrumentation 或执行 ADB。此前并行 W02 首轮 App 编译曾因其数据层未定义的状态常量失败；W02 修正后本次完整目标命令通过，未修改 W02 文件。
+
+## 2026-12-06 智能诊断分类与 ZIP 保存并发返工
+
+### 修复
+
+- 智能诊断现在对 `ApiRejected` 的 HTTP 401/403、`authentication_error`、`invalid_api_key`、`permission_denied`、`permission_error`、`unauthorized`、`forbidden` 稳定返回 `AUTHENTICATION`；`service_not_configured` 返回 `MODEL_CONFIGURATION`。错误详情不进入面向页面的状态。可用性检查与显式运行共用非空校验，空白 service/model ID 返回不可用且不调用 Gateway。
+- SAF ZIP 保存新增源文件读租约：先通过诊断导出缓存 owner 对文件名获取租约，再打开并核实 ZIP 源，之后才创建目标 URI 输出流。另一个调用同时释放导出句柄或清理缓存时，正在进行的读取仍受保护；源句柄已过期时在触碰用户选定目标前失败。
+- 未被精简排障知识明确覆盖的问题只回答无法判断，不给通用建议。单次请求 token 上限调为 512；对用户显示的结论字符上限不变。症状凭据规则在有限输入（8,192 字符）内完整消费带标签值，再应用输出长度限制，避免超长值超过原 256 字符匹配范围后残留。
+- `DiagnosticExportHandle.release()` 文档注明：分享 URI 可能在 Intent 返回后仍被其他应用异步读取，调用方须保留句柄租约到接收方完成读取，不能在发送分享 Intent 后立即释放。
+
+### 回归用例
+
+新增/扩展 `DiagnosticPipelineTest`：`longSymptomCredentialIsRedactedBeforeTheOutputBoundIsApplied`、`blankModelReferenceIsUnavailableForBothAvailabilityAndExplicitRun`、`apiRejectedAuthenticationAndConfigurationErrorsUseSafeFailureCategories`、`smartDiagnosisKnowledgeBaseDoesNotAddGenericAdviceForUnknownIssues`、`saveDoesNotOpenSafDestinationWhenTheExportSourceIsMissing`、`savePinsAndOpensExportBeforeDestinationWhileTheHandleIsReleased`。成功模型请求同时断言 token 额度为 512。
+
+| Checklist 项 | 方法或命令 | 验证级别 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.13 / A09` | `gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.diagnostics.DiagnosticPipelineTest` | 隔离检出的 JVM 定向测试；App 与单测 Kotlin 编译 | 首轮隔离集成候选在 App 编译阶段失败；按总控指示只移动了 `pluginRuntimeManager` lazy 声明后复验通过，29/29，0 failures/errors，`BUILD SUCCESSFUL`。 | `app/src/test/kotlin/com/elymbot/android/diagnostics/DiagnosticPipelineTest.kt`；集成问题见下文 |
+
+### 隔离构建首次失败与定向复验
+
+- 首轮在诊断隔离检出执行目标命令时，`compileDebugKotlin` 于测试前失败。该组合候选的 `ElymBotApplication.kt` 把 `pluginRuntimeManager` 的 `by lazy` 声明留在 FGS 成员前，Kotlin 将后续成员解析为 local declarations，因而出现注解/修饰符目标错误及 `PlatformForegroundService` 找不到 Application 回调。该错误来自隔离集成时遗漏一行位置调整，不是本轮诊断文件错误。
+- 经总控授权，仅在隔离检出把该 lazy 声明移动到 `PluginRuntimeManager(applicationContext)` 表达式之前；声明表达式与其他 App 源码均保持原样。`git diff --unified=1 -- app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt` 显示只删除和新增该声明行。根目录只修正文末空行并记录结果，没有改写 Application。
+- 复验命令：`gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.diagnostics.DiagnosticPipelineTest`。Android SDK 环境仅为当前 PowerShell 进程临时设置，未写 `local.properties`。
+- 结果：`BUILD SUCCESSFUL`（1 分 1 秒）；App 与单测 Kotlin 编译通过，`TEST-com.elymbot.android.diagnostics.DiagnosticPipelineTest.xml` 为 29 项、0 failures、0 errors、0 skipped。六个新增回归全部列入 XML 并通过。此为隔离 JVM 验证，不含 Android 设备或真实模型/SAF Provider 操作。
+
+### 2026-12-06 原始输入截断边界脱敏返工
+
+- 当输入达到 8,192 字符原始处理上限时，现在只保留该上限内以 CR/LF 结束的完整行，再附加固定 `[TRUNCATED]` 标记；原始上限末尾的未完成行整体丢弃。因此跨上限的 Bearer、前缀令牌、邮箱或凭据字段不会把未匹配的片段送入模型或报告，短于上限的普通症状仍完整保留。保留行中的凭据值仍在输出长度截断前按完整有限输入脱敏。
+- 新增 `smartModelInputDropsAnIncompleteSensitiveLineAtTheRawRedactionLimit`，构造可压缩的长凭据行和恰在原始阈值跨界的 `sk-` 合成令牌，经过真实 `runSmartDiagnostics` 请求组装检查实际用户消息不含令牌片段并含截断标记。
+
+| Checklist 项 | 方法或命令 | 验证级别 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.13 / A09` | `gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.diagnostics.DiagnosticPipelineTest` | 隔离检出的 JVM 定向测试；App 与单测 Kotlin 编译 | Redactor 修订后通过，30/30，0 failures/errors/skipped，`BUILD SUCCESSFUL`（33 秒）；新跨阈值模型输入回归通过。 | `app/src/main/kotlin/com/elymbot/android/diagnostics/DiagnosticTextRedactor.kt`；`app/src/test/kotlin/com/elymbot/android/diagnostics/DiagnosticPipelineTest.kt`；隔离 XML 测试报告 |

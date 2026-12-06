@@ -8,6 +8,7 @@ import androidx.core.content.FileProvider
 import com.elymbot.android.runtime.container.ProotTemporaryDirectoryCacheOwner
 import java.io.FileInputStream
 import java.io.IOException
+import java.io.OutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -19,6 +20,7 @@ internal data class DiagnosticExportHandle internal constructor(
     private val archiveFile: java.io.File,
     private val lease: CacheResourceLease,
 ) {
+    /** Keep this lease until asynchronous URI recipients have finished reading the archive. */
     internal suspend fun release() = lease.release()
 
     internal fun sourceFile(): java.io.File = archiveFile
@@ -30,7 +32,7 @@ internal class AndroidDiagnosticExportService(
     private val logStore: RuntimeDiagnosticLogStore = RuntimeDiagnosticLogStores.forCacheDirectory(context.applicationContext.cacheDir),
     private val cleanupCoordinator: CacheCleanupCoordinator,
     private val snapshotProvider: suspend () -> DiagnosticSnapshot,
-) {
+) : DiagnosticExportOperations {
     private val appContext = context.applicationContext
     private val exportDirectory = java.io.File(appContext.cacheDir, EXPORT_DIRECTORY)
     private val writer = DiagnosticExportWriter(exportDirectory)
@@ -38,16 +40,16 @@ internal class AndroidDiagnosticExportService(
     private val containerLogStore = ContainerRuntimeLogStores.forCacheDirectory(appContext.cacheDir)
     private val authority = "${appContext.packageName}.$FILE_PROVIDER_SUFFIX"
 
-    suspend fun collectLocalSnapshot(): DiagnosticSnapshot = snapshotProvider()
+    override suspend fun collectLocalSnapshot(): DiagnosticSnapshot = snapshotProvider()
 
-    suspend fun registerCacheOwner() {
+    override suspend fun registerCacheOwner() {
         cleanupCoordinator.registerOwner(logStore)
         cleanupCoordinator.registerOwner(DiagnosticExportCacheOwner(exportDirectory))
         cleanupCoordinator.registerOwner(containerLogStore)
         cleanupCoordinator.registerOwner(ProotTemporaryDirectoryCacheOwner(appContext.cacheDir))
     }
 
-    suspend fun createExport(symptom: String? = null): DiagnosticExportHandle {
+    override suspend fun createExport(symptom: String?): DiagnosticExportHandle {
         var snapshot: DiagnosticSnapshot? = null
         return transaction.create(
             write = {
@@ -89,20 +91,19 @@ internal class AndroidDiagnosticExportService(
         )
     }
 
-    fun createShareIntent(handle: DiagnosticExportHandle): Intent = Intent(Intent.ACTION_SEND).apply {
+    override fun createShareIntent(handle: DiagnosticExportHandle): Intent = Intent(Intent.ACTION_SEND).apply {
         type = MIME_TYPE_ZIP
         putExtra(Intent.EXTRA_STREAM, handle.uri)
         clipData = ClipData.newRawUri(null, handle.uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
-    suspend fun saveZipTo(handle: DiagnosticExportHandle, destination: Uri) = withContext(Dispatchers.IO) {
-        val output = appContext.contentResolver.openOutputStream(destination, "w")
-            ?: throw IOException("Unable to open the selected export destination")
-        output.use { target -> FileInputStream(handle.sourceFile()).use { source -> source.copyTo(target) } }
-    }
+    override suspend fun saveZipTo(handle: DiagnosticExportHandle, destination: Uri): Long =
+        copyDiagnosticArchiveTo(cleanupCoordinator, handle.sourceFile()) {
+            appContext.contentResolver.openOutputStream(destination, "w")
+        }
 
-    fun createIssueUri(issueCreationPage: Uri, title: String, handle: DiagnosticExportHandle): Uri {
+    override fun createIssueUri(issueCreationPage: Uri, title: String, handle: DiagnosticExportHandle): Uri {
         return Uri.parse(DiagnosticIssueLink.build(issueCreationPage.toString(), title, handle.issueBody))
     }
 
@@ -110,5 +111,20 @@ internal class AndroidDiagnosticExportService(
         const val EXPORT_DIRECTORY = "diagnostics/exports"
         const val FILE_PROVIDER_SUFFIX = "diagnostics"
         const val MIME_TYPE_ZIP = "application/zip"
+    }
+}
+
+/** Pins and opens the source before asking a SAF provider to create or truncate the destination. */
+internal suspend fun copyDiagnosticArchiveTo(
+    cleanupCoordinator: CacheCleanupCoordinator,
+    archiveFile: java.io.File,
+    openDestination: suspend () -> OutputStream?,
+): Long = withContext(Dispatchers.IO) {
+    cleanupCoordinator.withLease(DiagnosticExportCacheOwner.OWNER_ID, archiveFile.name) {
+        FileInputStream(archiveFile).use { source ->
+            val output = openDestination()
+                ?: throw IOException("Unable to open the selected export destination")
+            output.use { target -> source.copyTo(target) }
+        }
     }
 }
