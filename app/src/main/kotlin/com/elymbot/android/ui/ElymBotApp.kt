@@ -71,7 +71,7 @@ internal class ElymBotViewModel(val service: ElymBotUiService) : ViewModel() {
     }
 }
 
-private enum class Page(val title: Int, val icon: Int) {
+internal enum class Page(val title: Int, val icon: Int) {
     Gallery(R.string.elym_persona, R.drawable.elym_person),
     Models(R.string.elym_config, R.drawable.elym_sliders),
     Platform(R.string.elym_platform, R.drawable.elym_platform),
@@ -84,18 +84,31 @@ private enum class Page(val title: Int, val icon: Int) {
     Faq(R.string.elym_faq, R.drawable.elym_info),
     AppSetup(R.string.elym_guide_title, R.drawable.elym_sliders),
     ScheduledTasks(R.string.elym_scheduled_tasks, R.drawable.elym_clock),
+    ScheduledTaskDetail(R.string.elym_task_detail, R.drawable.elym_clock),
     Chat(R.string.elym_chat, R.drawable.elym_chat),
     Sessions(R.string.elym_sessions, R.drawable.elym_chat),
 }
 
-private enum class NavTransitionKind {
+internal enum class NavTransitionKind {
     Tab,
     Forward,
     Container,
     Back,
 }
 
-private data class Destination(
+internal fun resolveNavTransitionKind(
+    current: Destination,
+    next: Destination,
+    returning: Boolean = false,
+    container: Boolean = false,
+): NavTransitionKind = when {
+    returning -> NavTransitionKind.Back
+    container -> NavTransitionKind.Container
+    next.depth == 0 -> if (current.depth > 0) NavTransitionKind.Back else NavTransitionKind.Tab
+    else -> NavTransitionKind.Forward
+}
+
+internal data class Destination(
     val page: Page = Page.Gallery,
     val mainId: String? = null,
     val ownerId: String? = null,
@@ -103,6 +116,7 @@ private data class Destination(
     val title: String = "",
     val pluginId: String? = null,
     val pluginPublisherId: String? = null,
+    val taskId: String? = null,
     val transition: NavTransitionKind = NavTransitionKind.Tab,
     val backPages: List<Page> = emptyList(),
     val rulesEntry: Int = 0,
@@ -114,11 +128,13 @@ private data class Destination(
                 Page.Chat -> if (sessionId == null) 1 else sessionsDepth + 1
                 Page.Sessions -> sessionsDepth
                 Page.About, Page.Faq -> 1
-                Page.PluginDetail -> 1 + backPages.size
+                Page.Models, Page.Plugins -> if (backPages.isEmpty()) 0 else 1 + backPages.size
+                Page.PluginDetail -> if (backPages.isEmpty()) 1 else 2 + backPages.size
                 Page.Qq -> 1 + backPages.size
                 Page.QqRules -> 2 + backPages.size
                 Page.AppSetup -> 1 + backPages.size
-                Page.ScheduledTasks -> 2
+                Page.ScheduledTasks -> 2 + backPages.size
+                Page.ScheduledTaskDetail -> 3 + backPages.size
                 else -> 0
             }
         }
@@ -126,12 +142,14 @@ private data class Destination(
     val key: String get() = "${page.name}:$mainId:$ownerId:$sessionId" +
         (if (pluginId != null) ":$pluginId" else "") +
         (if (pluginPublisherId != null) ":$pluginPublisherId" else "") +
+        (if (taskId != null) ":$taskId" else "") +
         (if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")) +
         (if (page == Page.QqRules) ":$rulesEntry" else "")
 
     fun back(): Destination = when (page) {
         Page.QqRules -> copy(page = Page.Qq)
         Page.PluginDetail -> Destination(Page.Plugins, backPages = backPages)
+        Page.ScheduledTaskDetail -> copy(page = Page.ScheduledTasks, taskId = null)
         else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
             Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
             Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
@@ -145,7 +163,11 @@ private data class Destination(
     companion object {
         val Saver = listSaver<Destination, String>(
             save = { destination ->
-                val pluginId = if (destination.page == Page.PluginDetail) listOf(destination.pluginId.orEmpty()) else emptyList()
+                val itemId = when (destination.page) {
+                    Page.PluginDetail -> listOf(destination.pluginId.orEmpty())
+                    Page.ScheduledTaskDetail -> listOf(destination.taskId.orEmpty())
+                    else -> emptyList()
+                }
                 // An empty entry separates publisher metadata from the saved back stack.
                 val publisher = destination.pluginPublisherId?.let { listOf("", it) }.orEmpty()
                 listOf(
@@ -154,7 +176,7 @@ private data class Destination(
                     destination.ownerId.orEmpty(),
                     destination.sessionId.orEmpty(),
                     destination.title,
-                ) + pluginId + destination.backPages.map(Page::name) + publisher
+                ) + itemId + destination.backPages.map(Page::name) + publisher
             },
             restore = { saved ->
                 val page = saved[0]
@@ -164,8 +186,11 @@ private data class Destination(
                 val title = saved[4]
                 val restoredPage = Page.valueOf(page)
                 val isPluginDetail = restoredPage == Page.PluginDetail
+                val isTaskDetail = restoredPage == Page.ScheduledTaskDetail
+                val hasItemId = isPluginDetail || isTaskDetail
                 val pluginId = saved.getOrNull(5)?.takeIf { isPluginDetail && it.isNotEmpty() }
-                val savedTail = saved.drop(if (isPluginDetail) 6 else 5)
+                val taskId = saved.getOrNull(5)?.takeIf { isTaskDetail && it.isNotEmpty() }
+                val savedTail = saved.drop(if (hasItemId) 6 else 5)
                 val backPages = savedTail.takeWhile { it.isNotEmpty() }
                 val pluginPublisherId = savedTail.getOrNull(backPages.size + 1)?.takeIf { isPluginDetail && it.isNotEmpty() }
                 // Earlier versions opened configuration over the current chat.
@@ -178,6 +203,7 @@ private data class Destination(
                     title = title,
                     pluginId = pluginId,
                     pluginPublisherId = pluginPublisherId,
+                    taskId = taskId,
                     backPages = backPages.map(Page::valueOf),
                 )
             },
@@ -241,19 +267,19 @@ internal fun ElymBotApp(
     var personaForm by remember { mutableStateOf<PersonaCard?>(null) }
     var deletePersona by remember { mutableStateOf<PersonaCard?>(null) }
     val active = personas.firstOrNull { it.id == main?.personaId }
-    val reducedMotion = motionMode == MotionMode.REDUCED || !ValueAnimator.areAnimatorsEnabled()
+    var systemAnimatorsEnabled by remember { mutableStateOf(ValueAnimator.areAnimatorsEnabled()) }
+    LifecycleStartEffect(Unit) {
+        systemAnimatorsEnabled = ValueAnimator.areAnimatorsEnabled()
+        onStopOrDispose {}
+    }
+    val reducedMotion = motionMode == MotionMode.REDUCED || !systemAnimatorsEnabled
 
     val backProgress = remember { Animatable(0f) }
     var backFromRight by remember { mutableStateOf(false) }
 
     fun navigate(next: Destination, returning: Boolean = false, container: Boolean = false) {
         if (destination.key != next.key) focusManager.clearFocus(force = true)
-        val kind = when {
-            returning || destination.depth > next.depth -> NavTransitionKind.Back
-            container -> NavTransitionKind.Container
-            next.depth == 0 -> NavTransitionKind.Tab
-            else -> NavTransitionKind.Forward
-        }
+        val kind = resolveNavTransitionKind(destination, next, returning = returning, container = container)
         destination = next.copy(transition = kind)
     }
     val back = { navigate(destination.back(), returning = true) }
@@ -596,7 +622,33 @@ internal fun ElymBotApp(
                                 policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
                             )
                             Page.ScheduledTasks -> screen.mainId?.let { id ->
-                                ScheduledTasksPage(model, id, active?.name.orEmpty(), current, id == mainId && tasksAvailable, backFromScreen)
+                                stateHolder.SaveableStateProvider(screen.key) {
+                                    ScheduledTasksPage(
+                                        model = model,
+                                        sessionId = id,
+                                        owner = active?.name.orEmpty(),
+                                        current = current,
+                                        available = id == mainId && tasksAvailable,
+                                        back = backFromScreen,
+                                        onOpenTask = { taskId ->
+                                            if (destination.key == screen.key) {
+                                                navigate(screen.copy(page = Page.ScheduledTaskDetail, taskId = taskId))
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                            Page.ScheduledTaskDetail -> screen.mainId?.let { id ->
+                                screen.taskId?.let { taskId ->
+                                    ScheduledTaskDetailPage(
+                                        model = model,
+                                        sessionId = id,
+                                        taskId = taskId,
+                                        current = current,
+                                        available = id == mainId && tasksAvailable,
+                                        back = backFromScreen,
+                                    )
+                                }
                             }
                             Page.Sessions -> if (persona != null) SessionsPage(
                                 model, persona, backFromScreen, current, managePersona = screen.mainId == null,
@@ -638,9 +690,16 @@ internal fun ElymBotApp(
                 mutableStateOf(
                     destination.page.takeIf { destination.depth == 0 } ?: when (destination.page) {
                         Page.About, Page.Faq -> Page.Settings
+                        Page.Models -> if (destination.backPages.isEmpty()) Page.Models else Page.Settings
+                        Page.Plugins -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
                         Page.PluginDetail -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
                         Page.Qq, Page.QqRules -> if (destination.backPages.isEmpty()) Page.Platform else Page.Settings
                         Page.AppSetup -> destination.backPages.lastOrNull()?.let { Page.Settings } ?: Page.Gallery
+                        Page.ScheduledTasks, Page.ScheduledTaskDetail -> when (destination.backPages.firstOrNull()) {
+                            Page.Faq -> Page.Settings
+                            Page.Plugins -> Page.Plugins
+                            else -> Page.Gallery
+                        }
                         else -> Page.Gallery
                     },
                 )

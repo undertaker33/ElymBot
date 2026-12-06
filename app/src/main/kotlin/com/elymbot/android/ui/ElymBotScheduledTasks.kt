@@ -1,6 +1,5 @@
 package com.elymbot.android.ui
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -33,7 +32,6 @@ private enum class TaskFilter(val label: Int) {
     All(R.string.elym_all), Enabled(R.string.elym_task_enabled), Paused(R.string.elym_task_paused),
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ScheduledTasksPage(
     model: ElymBotViewModel,
@@ -42,38 +40,33 @@ internal fun ScheduledTasksPage(
     current: Boolean,
     available: Boolean,
     back: () -> Unit,
+    onOpenTask: (String) -> Unit,
 ) {
     val service = model.service
+    val latestOpenTask by rememberUpdatedState(onOpenTask)
     var refresh by remember(sessionId) { mutableIntStateOf(0) }
-    var selectedId by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
     var filter by rememberSaveable(sessionId) { mutableStateOf(TaskFilter.All) }
     var creating by rememberSaveable(sessionId) { mutableStateOf(false) }
-    var editing by remember(sessionId) { mutableStateOf<ScheduledTask?>(null) }
-    var deleting by remember(sessionId) { mutableStateOf<ScheduledTask?>(null) }
     var issue by remember(sessionId) { mutableStateOf<ScheduledTaskRejection?>(null) }
     var busy by remember(sessionId) { mutableStateOf(false) }
-    val outcome by key(sessionId, selectedId, refresh, current, available) {
+    val outcome by key(sessionId, refresh, available) {
         val updates = remember {
-            if (current && available) service.scheduledTaskUiState(sessionId, selectedId)
+            if (available) service.scheduledTaskUiState(sessionId, null)
             else flowOf<ScheduledTaskUiStateResult?>(null)
         }
         updates.collectAsStateWithLifecycle(initialValue = null)
     }
     val taskState = (outcome as? ScheduledTaskUiStateResult.Visible)?.state
     val snapshot = taskState?.snapshot
-    val selected = snapshot?.tasks?.firstOrNull { it.id == selectedId }
-    val listBack = { if (selectedId == null) back() else selectedId = null }
-    BackHandler(current && selectedId != null, onBack = listBack)
 
     fun applyResult(result: ScheduledTaskActionResult) {
         when (result) {
             is ScheduledTaskActionResult.Saved -> {
-                selectedId = result.task.id
                 creating = false
-                editing = null
+                latestOpenTask(result.task.id)
             }
-            is ScheduledTaskActionResult.Deleted -> if (selectedId == result.taskId) selectedId = null
-            is ScheduledTaskActionResult.RunQueued -> Unit
+            is ScheduledTaskActionResult.Deleted,
+            is ScheduledTaskActionResult.RunQueued,
             is ScheduledTaskActionResult.ConfirmationRequired -> Unit
             is ScheduledTaskActionResult.Rejected -> {
                 if (result.reason != ScheduledTaskRejection.CONFIRMATION_DECLINED) issue = result.reason
@@ -99,76 +92,63 @@ internal fun ScheduledTasksPage(
             Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), listBack)
+            RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), back)
             Text(
-                stringResource(if (selectedId == null) R.string.elym_scheduled_tasks else R.string.elym_task_detail),
+                stringResource(R.string.elym_scheduled_tasks),
                 Modifier.weight(1f).semantics { heading() }, color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold,
             )
-            if (snapshot != null && selectedId == null) {
+            if (snapshot != null) {
                 RoundAction(R.drawable.elym_plus, stringResource(R.string.elym_task_new), { creating = true }, primary = true)
             }
         }
-        key(selectedId) {
-            Column(
-                Modifier.fillMaxWidth().weight(1f).then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp).padding(bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                when {
-                    !available -> EmptyMessage(stringResource(R.string.elym_task_unavailable), R.drawable.elym_clock)
-                    outcome == null -> LinearProgressIndicator(Modifier.fillMaxWidth().semanticsLabel(stringResource(R.string.elym_task_loading)))
-                    snapshot == null -> {
-                        val failure = (outcome as ScheduledTaskUiStateResult.Rejected).reason
-                        EmptyMessage(stringResource(failure.label), R.drawable.elym_clock) {
-                            Action(stringResource(R.string.elym_retry), { refresh += 1 })
+        Column(
+            Modifier.fillMaxWidth().weight(1f).then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp).padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            when {
+                !available -> EmptyMessage(stringResource(R.string.elym_task_unavailable), R.drawable.elym_clock)
+                outcome == null -> LinearProgressIndicator(Modifier.fillMaxWidth().semanticsLabel(stringResource(R.string.elym_task_loading)))
+                snapshot == null -> {
+                    val failure = (outcome as ScheduledTaskUiStateResult.Rejected).reason
+                    EmptyMessage(stringResource(failure.label), R.drawable.elym_clock) {
+                        Action(stringResource(R.string.elym_retry), { refresh += 1 })
+                    }
+                }
+                else -> {
+                    if (owner.isNotBlank()) Text(owner, color = Muted, fontSize = 14.sp)
+                    if (!taskState.firstTaskCreated && !taskState.guideSkipped) {
+                        ScheduledTaskGuide(
+                            onCreate = { creating = true },
+                            onSkip = {
+                                model.perform {
+                                    val result = service.skipScheduledTaskGuide(sessionId)
+                                    if (result is ScheduledTaskUiStateResult.Rejected) issue = result.reason
+                                }
+                            },
+                        )
+                    }
+                    TagStrip(rememberScrollState()) {
+                        TaskFilter.entries.forEach { choice ->
+                            TagChip(stringResource(choice.label), choice == filter) { filter = choice }
                         }
                     }
-                    selectedId != null && selected == null -> EmptyMessage(stringResource(R.string.elym_task_not_found), R.drawable.elym_clock)
-                    selected != null -> ScheduledTaskDetail(
-                        selected, snapshot.runs, busy,
-                        onRun = { request(ScheduledTaskAction.RunNow(selected.id, selected.revision)) },
-                        onToggle = {
-                            request(if (selected.enabled) ScheduledTaskAction.Pause(selected.id, selected.revision)
-                                else ScheduledTaskAction.Resume(selected.id, selected.revision))
-                        },
-                        onEdit = { editing = selected },
-                        onDelete = { deleting = selected },
-                    )
-                    else -> {
-                        if (owner.isNotBlank()) Text(owner, color = Muted, fontSize = 14.sp)
-                        if (!taskState.firstTaskCreated && !taskState.guideSkipped) {
-                            ScheduledTaskGuide(
-                                onCreate = { creating = true },
-                                onSkip = {
-                                    model.perform {
-                                        val result = service.skipScheduledTaskGuide(sessionId)
-                                        if (result is ScheduledTaskUiStateResult.Rejected) issue = result.reason
-                                    }
-                                },
+                    val tasks = snapshot.tasks.filter {
+                        filter == TaskFilter.All || it.enabled == (filter == TaskFilter.Enabled)
+                    }
+                    if (tasks.isEmpty()) EmptyMessage(stringResource(R.string.elym_task_empty), R.drawable.elym_clock) {
+                        if (filter == TaskFilter.All) Action(stringResource(R.string.elym_task_new), { creating = true }, primary = true)
+                    } else Group {
+                        tasks.forEachIndexed { index, task ->
+                            if (index > 0) HorizontalDivider(color = Line)
+                            val next = task.nextRunAt
+                            ListRow(
+                                task.title, R.drawable.elym_clock, { if (current) onOpenTask(task.id) },
+                                subtitle = if (next == null) repeatLabel(task.repeatRule) else stringResource(
+                                    R.string.elym_task_next_at, taskTime(next, task.timeZoneId),
+                                ),
+                                badge = stringResource(task.statusLabel),
                             )
-                        }
-                        TagStrip(rememberScrollState()) {
-                            TaskFilter.entries.forEach { choice ->
-                                TagChip(stringResource(choice.label), choice == filter) { filter = choice }
-                            }
-                        }
-                        val tasks = snapshot.tasks.filter {
-                            filter == TaskFilter.All || it.enabled == (filter == TaskFilter.Enabled)
-                        }
-                        if (tasks.isEmpty()) EmptyMessage(stringResource(R.string.elym_task_empty), R.drawable.elym_clock) {
-                            if (filter == TaskFilter.All) Action(stringResource(R.string.elym_task_new), { creating = true }, primary = true)
-                        } else Group {
-                            tasks.forEachIndexed { index, task ->
-                                if (index > 0) HorizontalDivider(color = Line)
-                                val next = task.nextRunAt
-                                ListRow(
-                                    task.title, R.drawable.elym_clock, { selectedId = task.id },
-                                    subtitle = if (next == null) repeatLabel(task.repeatRule) else stringResource(
-                                        R.string.elym_task_next_at, taskTime(next, task.timeZoneId),
-                                    ),
-                                    badge = stringResource(task.statusLabel),
-                                )
-                            }
                         }
                     }
                 }
@@ -176,11 +156,115 @@ internal fun ScheduledTasksPage(
         }
     }
 
-    if (current && available && (creating || editing != null)) {
-        val original = editing
-        ScheduledTaskEditor(original, busy, dismiss = { creating = false; editing = null }) { draft ->
-            request(if (original == null) ScheduledTaskAction.Create(draft)
-                else ScheduledTaskAction.Update(original.id, original.revision, draft))
+    if (current && available && creating) {
+        ScheduledTaskEditor(null, busy, dismiss = { creating = false }) { draft ->
+            request(ScheduledTaskAction.Create(draft))
+        }
+    }
+    issue?.takeIf { current }?.let { rejection ->
+        ElymDialog(
+            onDismissRequest = { issue = null },
+            message = stringResource(rejection.label),
+            confirmLabel = stringResource(R.string.elym_close),
+            onConfirm = { issue = null },
+        )
+    }
+}
+
+@Composable
+internal fun ScheduledTaskDetailPage(
+    model: ElymBotViewModel,
+    sessionId: String,
+    taskId: String,
+    current: Boolean,
+    available: Boolean,
+    back: () -> Unit,
+) {
+    val service = model.service
+    val latestBack by rememberUpdatedState(back)
+    var refresh by remember(sessionId, taskId) { mutableIntStateOf(0) }
+    var editing by remember(sessionId, taskId) { mutableStateOf<ScheduledTask?>(null) }
+    var deleting by remember(sessionId, taskId) { mutableStateOf<ScheduledTask?>(null) }
+    var issue by remember(sessionId, taskId) { mutableStateOf<ScheduledTaskRejection?>(null) }
+    var busy by remember(sessionId, taskId) { mutableStateOf(false) }
+    val outcome by key(sessionId, taskId, refresh, available) {
+        val updates = remember {
+            if (available) service.scheduledTaskUiState(sessionId, taskId)
+            else flowOf<ScheduledTaskUiStateResult?>(null)
+        }
+        updates.collectAsStateWithLifecycle(initialValue = null)
+    }
+    val snapshot = (outcome as? ScheduledTaskUiStateResult.Visible)?.state?.snapshot
+    val selected = snapshot?.tasks?.firstOrNull { it.id == taskId }
+
+    fun applyResult(result: ScheduledTaskActionResult) {
+        when (result) {
+            is ScheduledTaskActionResult.Saved -> editing = null
+            is ScheduledTaskActionResult.Deleted -> if (result.taskId == taskId) latestBack()
+            is ScheduledTaskActionResult.RunQueued,
+            is ScheduledTaskActionResult.ConfirmationRequired -> Unit
+            is ScheduledTaskActionResult.Rejected -> {
+                if (result.reason != ScheduledTaskRejection.CONFIRMATION_DECLINED) issue = result.reason
+            }
+        }
+    }
+
+    fun request(action: ScheduledTaskAction) {
+        if (!current || !available || busy) return
+        busy = true
+        issue = null
+        model.perform {
+            try {
+                applyResult(service.requestScheduledTaskAction(sessionId, UUID.randomUUID().toString(), action))
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), back)
+            Text(
+                stringResource(R.string.elym_task_detail),
+                Modifier.weight(1f).semantics { heading() }, color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+            )
+        }
+        Column(
+            Modifier.fillMaxWidth().weight(1f).then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp).padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            when {
+                !available -> EmptyMessage(stringResource(R.string.elym_task_unavailable), R.drawable.elym_clock)
+                outcome == null -> LinearProgressIndicator(Modifier.fillMaxWidth().semanticsLabel(stringResource(R.string.elym_task_loading)))
+                snapshot == null -> {
+                    val failure = (outcome as ScheduledTaskUiStateResult.Rejected).reason
+                    EmptyMessage(stringResource(failure.label), R.drawable.elym_clock) {
+                        Action(stringResource(R.string.elym_retry), { refresh += 1 })
+                    }
+                }
+                selected == null -> EmptyMessage(stringResource(R.string.elym_task_not_found), R.drawable.elym_clock)
+                else -> ScheduledTaskDetail(
+                    selected, snapshot.runs, busy,
+                    onRun = { request(ScheduledTaskAction.RunNow(selected.id, selected.revision)) },
+                    onToggle = {
+                        request(if (selected.enabled) ScheduledTaskAction.Pause(selected.id, selected.revision)
+                            else ScheduledTaskAction.Resume(selected.id, selected.revision))
+                    },
+                    onEdit = { editing = selected },
+                    onDelete = { deleting = selected },
+                )
+            }
+        }
+    }
+
+    editing?.takeIf { current && available }?.let { original ->
+        ScheduledTaskEditor(original, busy, dismiss = { editing = null }) { draft ->
+            request(ScheduledTaskAction.Update(original.id, original.revision, draft))
         }
     }
     deleting?.takeIf { current && available }?.let { task ->

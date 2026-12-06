@@ -5,6 +5,7 @@ import androidx.activity.compose.setContent
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -13,12 +14,16 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.swipe
@@ -26,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.android.data.AppearanceMode
 import com.elymbot.android.data.MotionMode
+import com.elymbot.android.ui.AppGuideState
+import com.elymbot.android.ui.AppGuideStatus
 import com.elymbot.android.ui.AppUpdateCandidate
 import com.elymbot.android.ui.AppUpdateInstallFailure
 import com.elymbot.android.ui.AppUpdateInstallResult
@@ -35,10 +42,13 @@ import com.elymbot.android.ui.AppUpdateState
 import com.elymbot.android.ui.AppUpdateUiStatus
 import com.elymbot.android.ui.ArtifactTransferPhase
 import com.elymbot.android.ui.ArtifactTransferProgress
+import com.elymbot.android.ui.Conversation
+import com.elymbot.android.ui.ConversationSummary
 import com.elymbot.android.ui.ElymBotApp
 import com.elymbot.android.ui.ElymBotTheme
 import com.elymbot.android.ui.ElymBotUiService
 import com.elymbot.android.ui.ElymBotViewModel
+import com.elymbot.android.ui.PersonaCard
 import com.elymbot.android.ui.PluginDistributionStatus
 import com.elymbot.android.ui.PluginManagementActionResult
 import com.elymbot.android.ui.PluginManagementFailure
@@ -46,11 +56,17 @@ import com.elymbot.android.ui.PluginManagementState
 import com.elymbot.android.ui.PluginReleaseOption
 import com.elymbot.android.ui.PluginReleaseReference
 import com.elymbot.android.ui.PluginTrustConfigurationStatus
+import com.elymbot.android.ui.ProbeStatus
 import com.elymbot.android.ui.ScheduledTaskDetail
 import com.elymbot.core.contract.ScheduledTask
+import com.elymbot.core.contract.ScheduledTaskAction
+import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskCreationSource
 import com.elymbot.core.contract.ScheduledTaskEndCondition
 import com.elymbot.core.contract.ScheduledTaskRepeatRule
+import com.elymbot.core.contract.ScheduledTaskSnapshot
+import com.elymbot.core.contract.ScheduledTaskUiState
+import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import java.time.Instant
 import java.time.LocalDateTime
 import java.util.concurrent.atomic.AtomicBoolean
@@ -427,6 +443,184 @@ class TaskAndUpdateLifecycleTest {
         compose.onNodeWithText(chipV1).performClick()
         compose.onNodeWithText(installV1).performScrollTo().assertIsEnabled()
         compose.onAllNodesWithText(label(R.string.elym_plugin_compatible)).assertCountEquals(2)
+    }
+
+    @Test
+    fun scheduledTasksListAndDetailNavigateInStandardMotion() {
+        assertScheduledTasksListAndDetailNavigation(MotionMode.STANDARD)
+    }
+
+    @Test
+    fun scheduledTasksListAndDetailNavigateInReducedMotion() {
+        assertScheduledTasksListAndDetailNavigation(MotionMode.REDUCED)
+    }
+
+    private fun assertScheduledTasksListAndDetailNavigation(mode: MotionMode) {
+        val phase = mode.name
+        val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+        val persona = PersonaCard(id = "p-main", name = "Test Persona")
+        val mainSummary = ConversationSummary(id = "main-session", personaId = persona.id, title = persona.name)
+        val task = ScheduledTask(
+            id = "task-a13", revision = 1, title = "Morning Briefing", prompt = "Summarize updates",
+            startLocalDateTime = LocalDateTime.parse("2030-01-01T08:00"), timeZoneId = "UTC",
+            repeatRule = ScheduledTaskRepeatRule.Daily, endCondition = ScheduledTaskEndCondition.Never,
+            enabled = true, nextRunAt = Instant.parse("2030-01-01T08:00:00Z"),
+            creationSource = ScheduledTaskCreationSource.APP,
+            createdAt = Instant.EPOCH, updatedAt = Instant.EPOCH,
+        )
+        val uiState = ScheduledTaskUiStateResult.Visible(
+            ScheduledTaskUiState(
+                snapshot = ScheduledTaskSnapshot(tasks = listOf(task), runs = emptyList(), capturedAt = Instant.EPOCH),
+                pendingConfirmations = emptyList(),
+                firstTaskCreated = true,
+                guideSkipped = true,
+                dataRevision = 1L,
+            ),
+        )
+        compose.activityRule.scenario.onActivity { activity ->
+            val realService = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by realService {
+                override val appUpdate = flowOf(AppUpdateState())
+                override val appGuide = flowOf(AppGuideState(AppGuideStatus.Skipped, ProbeStatus.Unknown))
+                override val personas = flowOf(listOf(persona))
+                override val mainSession = flowOf(mainSummary)
+                override fun conversation(sessionId: String) = flowOf(Conversation())
+                override fun scheduledTasksAvailable(sessionId: String) = flowOf(sessionId == mainSummary.id)
+                override fun scheduledTaskUiState(sessionId: String, taskId: String?) = flowOf(uiState)
+            }
+            activity.viewModelStore.clear()
+            activity.setContent {
+                key(service, mode) {
+                    ElymBotApp(
+                        service, AppearanceMode.LIGHT, darkTheme = false, motionMode = mode,
+                        onAppearanceModeChange = {},
+                    )
+                }
+            }
+        }
+
+        val personaCard = hasText(persona.name) and hasClickAction()
+        compose.waitUntil("[$phase] gallery persona card rendered", timeoutMillis = 5_000) {
+            compose.onAllNodes(personaCard).fetchSemanticsNodes().size == 1
+        }
+        compose.onNode(hasText(label(R.string.elym_persona)) and heading).assertIsDisplayed()
+        compose.onNode(personaCard).performClick()
+
+        val chatMenu = compose.onNodeWithContentDescription(label(R.string.elym_chat_menu))
+        compose.waitUntil("[$phase] chat menu visible", timeoutMillis = 5_000) {
+            compose.onAllNodes(hasContentDescription(label(R.string.elym_chat_menu))).fetchSemanticsNodes().isNotEmpty()
+        }
+        chatMenu.assertIsDisplayed().assertIsEnabled().performClick()
+        compose.onNodeWithText(label(R.string.elym_scheduled_tasks)).assertIsDisplayed().performClick()
+        compose.onNode(hasText(label(R.string.elym_scheduled_tasks)) and heading).assertIsDisplayed()
+
+        compose.onNode(hasText(task.title) and hasClickAction()).assertIsDisplayed().performClick()
+        compose.onNode(hasText(label(R.string.elym_task_detail)) and heading).assertIsDisplayed()
+        compose.onNodeWithText(task.prompt).assertIsDisplayed()
+
+        compose.onNodeWithContentDescription(label(R.string.elym_back)).assertIsDisplayed().performClick()
+        compose.onNode(hasText(label(R.string.elym_scheduled_tasks)) and heading).assertIsDisplayed()
+        compose.onNode(hasText(label(R.string.elym_task_detail)) and heading).assertDoesNotExist()
+        compose.onNode(hasText(task.title) and hasClickAction()).assertIsDisplayed()
+    }
+
+    @Test
+    fun lateScheduledTaskCreateAfterLeavingListDoesNotOverrideCurrentDestination() {
+        val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+        val persona = PersonaCard(id = "p-main", name = "Test Persona")
+        val mainSummary = ConversationSummary(id = "main-session", personaId = persona.id, title = persona.name)
+        val createdTask = ScheduledTask(
+            id = "task-late-create", revision = 1, title = "Late Created Task", prompt = "Run later",
+            startLocalDateTime = LocalDateTime.parse("2030-01-01T09:00"), timeZoneId = "UTC",
+            repeatRule = ScheduledTaskRepeatRule.Once, endCondition = ScheduledTaskEndCondition.Never,
+            enabled = true, nextRunAt = Instant.parse("2030-01-01T09:00:00Z"),
+            creationSource = ScheduledTaskCreationSource.APP,
+            createdAt = Instant.EPOCH, updatedAt = Instant.EPOCH,
+        )
+        val tasksAvailableFlow = MutableStateFlow(true)
+        val uiStateFlow = MutableStateFlow<ScheduledTaskUiStateResult>(
+            ScheduledTaskUiStateResult.Visible(
+                ScheduledTaskUiState(
+                    snapshot = ScheduledTaskSnapshot(tasks = emptyList(), runs = emptyList(), capturedAt = Instant.EPOCH),
+                    pendingConfirmations = emptyList(),
+                    firstTaskCreated = true,
+                    guideSkipped = true,
+                    dataRevision = 1L,
+                ),
+            ),
+        )
+        val createStarted = AtomicBoolean()
+        val createFinished = AtomicBoolean()
+        val createResult = CompletableDeferred<ScheduledTaskActionResult>()
+
+        compose.activityRule.scenario.onActivity { activity ->
+            val realService = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by realService {
+                override val appUpdate = flowOf(AppUpdateState())
+                override val appGuide = flowOf(AppGuideState(AppGuideStatus.Skipped, ProbeStatus.Unknown))
+                override val personas = flowOf(listOf(persona))
+                override val mainSession = flowOf(mainSummary)
+                override fun conversation(sessionId: String) = flowOf(Conversation())
+                override fun scheduledTasksAvailable(sessionId: String) = tasksAvailableFlow
+                override fun scheduledTaskUiState(sessionId: String, taskId: String?) = uiStateFlow
+                override suspend fun requestScheduledTaskAction(
+                    sessionId: String,
+                    requestId: String,
+                    action: ScheduledTaskAction,
+                ): ScheduledTaskActionResult {
+                    createStarted.set(true)
+                    return createResult.await().also { createFinished.set(true) }
+                }
+            }
+            activity.viewModelStore.clear()
+            activity.setContent {
+                key(service) {
+                    ElymBotApp(
+                        service, AppearanceMode.LIGHT, darkTheme = false, motionMode = MotionMode.REDUCED,
+                        onAppearanceModeChange = {},
+                    )
+                }
+            }
+        }
+
+        val personaCard = hasText(persona.name) and hasClickAction()
+        compose.waitUntil("[lateCreate] gallery persona card rendered", timeoutMillis = 5_000) {
+            compose.onAllNodes(personaCard).fetchSemanticsNodes().size == 1
+        }
+        compose.onNode(personaCard).performClick()
+        compose.onNodeWithContentDescription(label(R.string.elym_chat_menu)).assertIsDisplayed().assertIsEnabled().performClick()
+        compose.onNodeWithText(label(R.string.elym_scheduled_tasks)).performClick()
+        compose.onNode(hasText(label(R.string.elym_scheduled_tasks)) and heading).assertIsDisplayed()
+
+        compose.onNodeWithContentDescription(label(R.string.elym_task_new)).performClick()
+        compose.onNode(hasContentDescription(label(R.string.elym_task_name)) and hasSetTextAction())
+            .performTextInput(createdTask.title)
+        compose.onNode(hasContentDescription(label(R.string.elym_prompt)) and hasSetTextAction())
+            .performTextInput(createdTask.prompt)
+        compose.onNodeWithText(label(R.string.elym_save)).performScrollTo().performClick()
+        compose.waitUntil("create request starts", timeoutMillis = 5_000) { createStarted.get() }
+
+        // Simulate leaving the scheduled tasks list while the async create request is still in flight.
+        tasksAvailableFlow.value = false
+        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        compose.onNodeWithContentDescription(label(R.string.elym_chat_menu)).assertIsDisplayed()
+
+        tasksAvailableFlow.value = true
+        uiStateFlow.value = ScheduledTaskUiStateResult.Visible(
+            ScheduledTaskUiState(
+                snapshot = ScheduledTaskSnapshot(tasks = listOf(createdTask), runs = emptyList(), capturedAt = Instant.EPOCH),
+                pendingConfirmations = emptyList(),
+                firstTaskCreated = true,
+                guideSkipped = true,
+                dataRevision = 2L,
+            ),
+        )
+        createResult.complete(ScheduledTaskActionResult.Saved(createdTask))
+        compose.waitUntil("create request finishes", timeoutMillis = 5_000) { createFinished.get() }
+        compose.waitForIdle()
+
+        compose.onNodeWithContentDescription(label(R.string.elym_chat_menu)).assertIsDisplayed()
+        compose.onNode(hasText(label(R.string.elym_task_detail)) and heading).assertDoesNotExist()
     }
 
     private fun label(resource: Int) = compose.activity.getString(resource)
