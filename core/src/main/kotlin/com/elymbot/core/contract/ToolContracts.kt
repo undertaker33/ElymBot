@@ -167,8 +167,28 @@ data class ToolExecutionResult(
 
     private var hostExecutionError: ToolExecutionError? = null
 
+    /** Trusted runtime metadata; it is never serialized into model-visible result content. */
+    internal val askUserSubmission: AskUserSubmissionMetadata?
+        get() = hostAskUserSubmission
+
+    private var hostAskUserSubmission: AskUserSubmissionMetadata? = null
+
     internal fun withExecutionError(error: ToolExecutionError): ToolExecutionResult =
-        copy().also { it.hostExecutionError = error }
+        copyWithHostMetadata().also { it.hostExecutionError = error }
+
+    internal fun withAskUserSubmission(metadata: AskUserSubmissionMetadata): ToolExecutionResult =
+        copyWithHostMetadata().also { it.hostAskUserSubmission = metadata }
+
+    internal fun withoutAskUserSubmission(): ToolExecutionResult = if (hostAskUserSubmission == null) {
+        this
+    } else {
+        copyWithHostMetadata().also { it.hostAskUserSubmission = null }
+    }
+
+    private fun copyWithHostMetadata(): ToolExecutionResult = copy().also {
+        it.hostExecutionError = hostExecutionError
+        it.hostAskUserSubmission = hostAskUserSubmission
+    }
 }
 
 /** Registry-issued authorization that one named plugin tool was queried in this exact turn. */
@@ -182,6 +202,16 @@ internal data class ToolQueryReceipt(
     val turnSequence: Long,
     val scope: ToolScope,
 )
+
+/** Exact durable AskUser submission identity carried only from the built-in source to Runtime. */
+internal data class AskUserSubmissionMetadata(
+    val executionKey: AgentExecutionKey,
+    val submissionMessageId: String,
+) {
+    init {
+        require(submissionMessageId.isNotBlank())
+    }
+}
 
 internal enum class ToolExecutionErrorCode {
     UNKNOWN_TOOL,
@@ -203,6 +233,7 @@ internal enum class ToolExecutionErrorCode {
     EXECUTION_FAILED,
     SOURCE_REJECTED,
     RESULT_STORAGE_FAILED,
+    ASK_USER_SUBMISSION_ID_INVALID,
     REPLY_INVALID_REQUEST,
     REPLY_REJECTED,
     REPLY_OUTCOME_UNKNOWN,

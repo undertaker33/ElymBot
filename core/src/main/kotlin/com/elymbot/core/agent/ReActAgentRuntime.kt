@@ -4,13 +4,22 @@ import com.elymbot.core.context.CompiledContext
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ContextLimitExceededException
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentControlRejection
+import com.elymbot.core.contract.AgentControlRequest
+import com.elymbot.core.contract.AgentControlResult
 import com.elymbot.core.contract.AgentFailure
 import com.elymbot.core.contract.AgentFailureKind
+import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentExecutionSnapshot
+import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
+import com.elymbot.core.contract.AgentRuntimeControl
 import com.elymbot.core.contract.AgentTerminalStatus
+import com.elymbot.core.contract.AskUserReplyDeliveryLookup
+import com.elymbot.core.contract.AskUserSubmissionMetadata
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.HistoryReader
 import com.elymbot.core.contract.ModelContentPart
@@ -41,6 +50,7 @@ import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ModelContentPart.Text
 import com.elymbot.core.tool.HistoryReadToolSource
 import com.elymbot.core.tool.ReplyToolSource
+import com.elymbot.core.tool.AskUserQuestionToolSource
 import com.elymbot.core.tool.DefaultToolResultMaterializer
 import com.elymbot.core.tool.ToolResultReadToolSource
 import com.elymbot.core.tool.ToolRegistry
@@ -49,16 +59,28 @@ import java.time.Clock
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
+/**
+ * Runs ordered tool turns. [turnTimeoutMillis] bounds active model calls; user pause and AskUser
+ * waits are not timed as active work.
+ */
 class ReActAgentRuntime(
     private val modelGateway: ModelGateway,
     private val contextCompiler: ContextCompiler,
@@ -68,7 +90,9 @@ class ReActAgentRuntime(
     private val toolTimeoutMillis: Long = ToolRegistry.DEFAULT_TOOL_TIMEOUT_MILLIS,
     private val turnTimeoutMillis: Long = DEFAULT_TURN_TIMEOUT_MILLIS,
     private val clock: Clock = Clock.systemUTC(),
-) : AgentRuntime {
+) : AgentRuntime, AgentRuntimeControl {
+    private val activeControls = ConcurrentHashMap<AgentExecutionKey, AgentControlCoordinator>()
+
     init {
         require(maxModelCalls > 0)
         require(maxToolCalls >= 0)
@@ -77,10 +101,31 @@ class ReActAgentRuntime(
     }
 
     override fun run(request: AgentRequest): Flow<AgentEvent> = channelFlow {
+        val coordinator = AgentControlCoordinator(request.executionKey)
+        if (activeControls.putIfAbsent(request.executionKey, coordinator) != null) {
+            send(
+                AgentEvent.Snapshot(
+                    AgentExecutionSnapshot(
+                        executionKey = request.executionKey,
+                        phase = AgentExecutionPhase.FAILED,
+                        failureKind = AgentFailureKind.INTERNAL,
+                    ),
+                ),
+            )
+            send(
+                finished(
+                    request,
+                    AgentTerminalStatus.FAILED,
+                    AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+                ),
+            )
+            return@channelFlow
+        }
         val ownerJob = currentCoroutineContext()[Job]
         var modelCallCount = 0
         var toolCallCount = 0
         var activeToolCall = false
+        var terminalPhase: AgentExecutionPhase? = null
         suspend fun emitSnapshot(phase: AgentExecutionPhase, failureKind: AgentFailureKind? = null) {
             if (phase != AgentExecutionPhase.RUNNING) activeToolCall = false
             send(
@@ -96,61 +141,104 @@ class ReActAgentRuntime(
                 ),
             )
         }
-        emitSnapshot(AgentExecutionPhase.RUNNING)
+        suspend fun retireControl(phase: AgentExecutionPhase): AgentExecutionPhase {
+            val settledPhase = withContext(NonCancellable) {
+                val effectivePhase = coordinator.finish(phase)
+                activeControls.remove(request.executionKey, coordinator)
+                effectivePhase
+            }
+            terminalPhase = settledPhase
+            return settledPhase
+        }
+        suspend fun finishRun(
+            status: AgentTerminalStatus,
+            failure: AgentFailure? = null,
+            successfulSilence: Boolean = false,
+        ) {
+            val settledPhase = retireControl(phaseFor(status))
+            val settledStatus = if (settledPhase == AgentExecutionPhase.INTERRUPTED) {
+                AgentTerminalStatus.INTERRUPTED
+            } else {
+                status
+            }
+            val settledFailure = failure.takeUnless { settledStatus == AgentTerminalStatus.INTERRUPTED }
+            emitSnapshot(settledPhase, settledFailure?.kind)
+            send(
+                finished(
+                    request,
+                    settledStatus,
+                    settledFailure,
+                    successfulSilence = successfulSilence && settledStatus == AgentTerminalStatus.COMPLETED,
+                ),
+            )
+        }
         try {
-            val successfullySilent = withTimeout(turnTimeoutMillis) {
-                runTurn(request, { event -> send(event) }) { models, tools, active ->
+            emitSnapshot(AgentExecutionPhase.RUNNING)
+            val successfullySilent = runTurn(
+                originalRequest = request,
+                coordinator = coordinator,
+                emitEvent = { event -> send(event) },
+                emitProgressSnapshot = { models, tools, active ->
                     modelCallCount = models
                     toolCallCount = tools
                     activeToolCall = active
                     emitSnapshot(AgentExecutionPhase.RUNNING)
-                }
-            }
-            emitSnapshot(AgentExecutionPhase.COMPLETED)
-            send(finished(request, AgentTerminalStatus.COMPLETED, successfulSilence = successfullySilent))
+                },
+                emitPhaseSnapshot = { phase -> emitSnapshot(phase) },
+            )
+            finishRun(AgentTerminalStatus.COMPLETED, successfulSilence = successfullySilent)
         } catch (timeout: TimeoutCancellationException) {
             if (ownerJob?.isActive == false) throw timeout
-            emitSnapshot(AgentExecutionPhase.TIMED_OUT, AgentFailureKind.NETWORK)
-            send(
-                finished(
-                    request,
-                    AgentTerminalStatus.TIMED_OUT,
-                    AgentFailure(AgentFailureKind.NETWORK, retryable = true),
-                ),
+            finishRun(
+                AgentTerminalStatus.TIMED_OUT,
+                AgentFailure(AgentFailureKind.NETWORK, retryable = true),
             )
+        } catch (_: AgentRunStopped) {
+            finishRun(AgentTerminalStatus.INTERRUPTED)
         } catch (failure: AgentRunFailure) {
-            emitSnapshot(phaseFor(failure.status), failure.failure.kind)
-            send(finished(request, failure.status, failure.failure))
+            finishRun(failure.status, failure.failure)
         } catch (limit: ContextLimitExceededException) {
-            emitSnapshot(AgentExecutionPhase.FAILED, AgentFailureKind.CONTEXT_LIMIT)
-            send(
-                finished(
-                    request,
-                    AgentTerminalStatus.CONTEXT_LIMIT,
-                    AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
-                ),
+            finishRun(
+                AgentTerminalStatus.CONTEXT_LIMIT,
+                AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            emitSnapshot(AgentExecutionPhase.FAILED, AgentFailureKind.INTERNAL)
-            send(
-                finished(
-                    request,
-                    AgentTerminalStatus.FAILED,
-                    AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
-                ),
+            finishRun(
+                AgentTerminalStatus.FAILED,
+                AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
             )
+        } finally {
+            withContext(NonCancellable) {
+                coordinator.finish(terminalPhase ?: AgentExecutionPhase.INTERRUPTED)
+                activeControls.remove(request.executionKey, coordinator)
+            }
         }
     }.buffer(Channel.RENDEZVOUS)
 
+    override suspend fun control(request: AgentControlRequest): AgentControlResult =
+        activeControls[request.executionKey]?.submit(request)
+            ?: AgentControlResult.Rejected(AgentControlRejection.STALE_EXECUTION)
+
+    override suspend fun notifyAskUserReplyDelivered(
+        executionKey: AgentExecutionKey,
+        submissionMessageId: String,
+    ): AgentControlResult = activeControls[executionKey]?.notifyAskUserReplyDelivered(
+        reportedExecutionKey = executionKey,
+        submissionMessageId = submissionMessageId,
+    ) ?: AgentControlResult.Rejected(AgentControlRejection.STALE_EXECUTION)
+
     private suspend fun runTurn(
         originalRequest: AgentRequest,
+        coordinator: AgentControlCoordinator,
         emitEvent: suspend (AgentEvent) -> Unit,
-        emitSnapshot: suspend (modelCalls: Int, toolCalls: Int, activeToolCall: Boolean) -> Unit,
+        emitProgressSnapshot: suspend (modelCalls: Int, toolCalls: Int, activeToolCall: Boolean) -> Unit,
+        emitPhaseSnapshot: suspend (phase: AgentExecutionPhase) -> Unit,
     ): Boolean {
         val localTimeInstruction = localTimeInstruction(originalRequest)
-        val request = prepareVision(originalRequest)
+        val request = prepareVision(originalRequest, coordinator, emitPhaseSnapshot)
+        val askUserDeliveryLookup = request.replySubmitter as? AskUserReplyDeliveryLookup
         // UNKNOWN means there is no capability evidence, not that the provider refused tools.
         if (request.primaryModel.capabilities.structuredToolCalls == CapabilityStatus.UNSUPPORTED) {
             throw AgentRunFailure(
@@ -165,6 +253,9 @@ class ReActAgentRuntime(
             add(ToolRegistration(HistoryReadToolSource(historyReader)))
             request.toolResultStore?.let { store ->
                 add(ToolRegistration(ToolResultReadToolSource(store)))
+            }
+            if (askUserDeliveryLookup != null) {
+                add(ToolRegistration(AskUserQuestionToolSource(request.replySubmitter)))
             }
         }
         val registry = try {
@@ -205,7 +296,86 @@ class ReActAgentRuntime(
         var acceptedReplyTailSafeToClose = false
         var contextRecoveryUsed = false
 
+        suspend fun applyControlsAtSafeBoundary(): AgentMessage? {
+            while (true) {
+                when (val directive = coordinator.nextAtSafeBoundary()) {
+                    AgentControlDirective.Continue -> return null
+                    AgentControlDirective.Pause -> emitPhaseSnapshot(AgentExecutionPhase.PAUSED)
+                    AgentControlDirective.Resume -> emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                    AgentControlDirective.AskUserDelivered -> emitPhaseSnapshot(AgentExecutionPhase.WAITING_FOR_ANSWER)
+                    AgentControlDirective.Stop -> {
+                        emitPhaseSnapshot(AgentExecutionPhase.STOPPING)
+                        throw AgentRunStopped()
+                    }
+                    AgentControlDirective.Terminated -> throw AgentRunStopped()
+                    is AgentControlDirective.Answer -> {
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                        return directive.message
+                    }
+                    is AgentControlDirective.Steer -> {
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                        return directive.message
+                    }
+                }
+            }
+        }
+
+        fun appendControlMessage(message: AgentMessage) {
+            val content = message.segments.mapNotNull { segment ->
+                when (segment) {
+                    is AgentMessageSegment.Text -> Text(segment.value)
+                    is AgentMessageSegment.Image -> Text("[An image attachment accompanied this same-turn message.] ")
+                    is AgentMessageSegment.Audio -> Text("[An audio attachment accompanied this same-turn message.] ")
+                    is AgentMessageSegment.Video -> Text("[A video attachment accompanied this same-turn message.] ")
+                    is AgentMessageSegment.File -> Text("[A file attachment accompanied this same-turn message.] ")
+                }
+            }
+            batches += listOf(ModelMessage(role = ModelRole.USER, content = content))
+        }
+
+        fun appendClosedToolCalls(
+            destination: MutableList<ModelMessage>,
+            calls: List<ModelToolCall>,
+            startIndex: Int,
+            reason: String,
+        ) {
+            for (index in startIndex until calls.size) {
+                val call = calls[index]
+                destination += ModelMessage(
+                    role = ModelRole.TOOL,
+                    content = listOf(Text(reason)),
+                    toolCallId = call.callId,
+                )
+            }
+        }
+
+        fun closeUnstartedModelCalls(modelAttempt: ModelResponse, reason: String) {
+            val calls = modelAttempt.toolCalls
+            if (modelAttempt.finishReason != ModelFinishReason.TOOL_CALLS || calls.isEmpty() ||
+                calls.any { it.callId.isBlank() } || calls.map { it.callId }.toSet().size != calls.size
+            ) {
+                return
+            }
+            toolStepOrdinal += 1
+            val closedBatch = mutableListOf(
+                ModelMessage(
+                    role = ModelRole.ASSISTANT,
+                    content = modelAttempt.text.takeIf(String::isNotEmpty)?.let { listOf(Text(it)) }.orEmpty(),
+                    toolCallId = null,
+                    toolCalls = calls,
+                    reasoningContent = modelAttempt.reasoningContent,
+                ),
+            )
+            appendClosedToolCalls(closedBatch, calls, 0, reason)
+            batches.add(closedBatch)
+        }
+
         while (true) {
+            val pendingControlMessage = applyControlsAtSafeBoundary()
+            if (pendingControlMessage != null) {
+                appendControlMessage(pendingControlMessage)
+                continue
+            }
             if (modelCalls >= maxModelCalls) {
                 if (acceptedReplies > 0 && !unresolvedReplyRejection && acceptedReplyTailSafeToClose) return false
                 throw AgentRunFailure(
@@ -218,7 +388,7 @@ class ReActAgentRuntime(
             }
             if (tools.none { it.name == ReplyToolSource.TOOL_NAME }) throw protocolFailure()
             modelCalls += 1
-            emitSnapshot(modelCalls, toolCalls, false)
+            emitProgressSnapshot(modelCalls, toolCalls, false)
             var compiled = try {
                 contextCompiler.compile(
                     request,
@@ -243,8 +413,36 @@ class ReActAgentRuntime(
             }
 
             val modelAttempt = try {
-                requestModel(request, compiled)
+                val initialAttempt = requestModelOrControl(request, compiled, coordinator)
+                if (initialAttempt == null) {
+                    val controlMessage = applyControlsAtSafeBoundary()
+                    if (controlMessage != null) appendControlMessage(controlMessage)
+                    continue
+                }
+                val initialControl = try {
+                    applyControlsAtSafeBoundary()
+                } catch (stopped: AgentRunStopped) {
+                    closeUnstartedModelCalls(
+                        initialAttempt,
+                        "Tool call was closed without execution because the turn was stopped.",
+                    )
+                    throw stopped
+                }
+                if (initialControl != null) {
+                    closeUnstartedModelCalls(
+                        initialAttempt,
+                        "Tool call was closed without execution because the turn was steered.",
+                    )
+                    appendControlMessage(initialControl)
+                    continue
+                }
+                initialAttempt
             } catch (contextLimit: ModelRequestException.ContextLimit) {
+                val preRecoveryControl = applyControlsAtSafeBoundary()
+                if (preRecoveryControl != null) {
+                    appendControlMessage(preRecoveryControl)
+                    continue
+                }
                 if (contextRecoveryUsed || modelCalls >= maxModelCalls) {
                     throw AgentRunFailure(
                         AgentTerminalStatus.CONTEXT_LIMIT,
@@ -253,7 +451,7 @@ class ReActAgentRuntime(
                 }
                 contextRecoveryUsed = true
                 modelCalls += 1
-                emitSnapshot(modelCalls, toolCalls, false)
+                emitProgressSnapshot(modelCalls, toolCalls, false)
                 compiled = try {
                     contextCompiler.recoverAfterContextLimit(
                         request,
@@ -276,8 +474,13 @@ class ReActAgentRuntime(
                 if (compiled.droppedToolBatchCount > 0) {
                     repeat(compiled.droppedToolBatchCount.coerceAtMost(batches.size)) { batches.removeAt(0) }
                 }
-                try {
-                    requestModel(request, compiled)
+                val postRecoveryControl = applyControlsAtSafeBoundary()
+                if (postRecoveryControl != null) {
+                    appendControlMessage(postRecoveryControl)
+                    continue
+                }
+                val recoveredAttempt = try {
+                    requestModelOrControl(request, compiled, coordinator)
                 } catch (retryFailure: ModelRequestException.ContextLimit) {
                     throw AgentRunFailure(
                         AgentTerminalStatus.CONTEXT_LIMIT,
@@ -286,6 +489,29 @@ class ReActAgentRuntime(
                 } catch (retryFailure: ModelRequestException) {
                     throw retryFailure.toAgentRunFailure()
                 }
+                if (recoveredAttempt == null) {
+                    val controlMessage = applyControlsAtSafeBoundary()
+                    if (controlMessage != null) appendControlMessage(controlMessage)
+                    continue
+                }
+                val recoveredControl = try {
+                    applyControlsAtSafeBoundary()
+                } catch (stopped: AgentRunStopped) {
+                    closeUnstartedModelCalls(
+                        recoveredAttempt,
+                        "Tool call was closed without execution because the turn was stopped.",
+                    )
+                    throw stopped
+                }
+                if (recoveredControl != null) {
+                    closeUnstartedModelCalls(
+                        recoveredAttempt,
+                        "Tool call was closed without execution because the turn was steered.",
+                    )
+                    appendControlMessage(recoveredControl)
+                    continue
+                }
+                recoveredAttempt
             } catch (failure: ModelRequestException) {
                 throw failure.toAgentRunFailure()
             }
@@ -348,7 +574,32 @@ class ReActAgentRuntime(
                     val currentToolStepOrdinal = toolStepOrdinal++
                     val receiptsForModelBatch = queryReceipts
                     var newlyQueriedReceipts = emptySet<ToolQueryReceipt>()
+                    var steeringAfterBatch: AgentMessage? = null
+                    var stopAfterBatch = false
+                    var askUserSubmission: AskUserSubmissionMetadata? = null
                     for ((toolCallOrdinal, call) in modelAttempt.toolCalls.withIndex()) {
+                        val controlMessage = try {
+                            applyControlsAtSafeBoundary()
+                        } catch (stopped: AgentRunStopped) {
+                            appendClosedToolCalls(
+                                batchMessages,
+                                modelAttempt.toolCalls,
+                                toolCallOrdinal,
+                                "Tool call was closed without execution because the turn was stopped.",
+                            )
+                            stopAfterBatch = true
+                            break
+                        }
+                        if (controlMessage != null) {
+                            appendClosedToolCalls(
+                                batchMessages,
+                                modelAttempt.toolCalls,
+                                toolCallOrdinal,
+                                "Tool call was closed without execution because the turn was steered.",
+                            )
+                            steeringAfterBatch = controlMessage
+                            break
+                        }
                         val isReplyCall = call.name == ReplyToolSource.TOOL_NAME
                         if (isReplyCall) replyToolAttempted = true
                         val acceptedReplyBatchCountBefore = if (isReplyCall) replyToolSource.acceptedBatchCount else 0
@@ -357,7 +608,7 @@ class ReActAgentRuntime(
                             ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Tool execution limit reached.")
                         } else {
                             toolCalls += 1
-                            emitSnapshot(modelCalls, toolCalls, false)
+                            emitProgressSnapshot(modelCalls, toolCalls, false)
                             val execution = registry.executeObserved(
                                 call = call,
                                 context = ToolExecutionContext(
@@ -374,7 +625,7 @@ class ReActAgentRuntime(
                                 queryReceipts = receiptsForModelBatch,
                                 onExecutionState = { active ->
                                     emitEvent(AgentEvent.ToolProgress(request.executionId, request.attemptId, active))
-                                    emitSnapshot(modelCalls, toolCalls, active)
+                                    emitProgressSnapshot(modelCalls, toolCalls, active)
                                 },
                                 onProgress = {},
                             )
@@ -382,6 +633,15 @@ class ReActAgentRuntime(
                                 execution.materialization.modelResult.status == ToolResultStatus.SUCCESS
                             ) {
                                 newlyQueriedReceipts = newlyQueriedReceipts + execution.queryReceipts
+                            }
+                            if (execution.askUserSubmission != null) {
+                                if (execution.askUserSubmission.executionKey != request.executionKey ||
+                                    execution.materialization.modelResult.status != ToolResultStatus.SUCCESS
+                                ) {
+                                    throw protocolFailure()
+                                }
+                                askUserSubmission = execution.askUserSubmission
+                                    coordinator.expectAskUserReplyDelivery(askUserSubmission.submissionMessageId)
                             }
                             execution.materialization.modelResult
                         }
@@ -409,9 +669,19 @@ class ReActAgentRuntime(
                             content = listOf(Text(result.content)),
                             toolCallId = call.callId,
                         )
+                        if (askUserSubmission != null) {
+                            appendClosedToolCalls(
+                                batchMessages,
+                                modelAttempt.toolCalls,
+                                toolCallOrdinal + 1,
+                                "Tool call was closed without execution while the run waits for the user's answer.",
+                            )
+                            break
+                        }
                     }
                     queryReceipts = queryReceipts + newlyQueriedReceipts
                     batches += batchMessages
+                    if (stopAfterBatch) throw AgentRunStopped()
                     if (replyRejected) unresolvedReplyRejection = true
                     if (replyExecutionFailed) {
                         throw AgentRunFailure(
@@ -425,17 +695,50 @@ class ReActAgentRuntime(
                             AgentFailure(AgentFailureKind.TOOL_LIMIT, retryable = false),
                         )
                     }
+                    if (replyAcceptedInBatch) {
+                        unresolvedReplyRejection = false
+                        replyCorrectionInstruction = null
+                    }
+                    if (askUserSubmission != null) {
+                        val metadata = askUserSubmission
+                        val delivered = try {
+                            checkNotNull(askUserDeliveryLookup).isReplyDelivered(
+                                metadata.executionKey,
+                                metadata.submissionMessageId,
+                            )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            throw AgentRunFailure(
+                                AgentTerminalStatus.FAILED,
+                                AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+                            )
+                        }
+                        if (delivered) {
+                            coordinator.notifyAskUserReplyDelivered(
+                                metadata.executionKey,
+                                metadata.submissionMessageId,
+                            )
+                        }
+                        val answerOrSteering = applyControlsAtSafeBoundary()
+                        if (answerOrSteering != null) {
+                            appendControlMessage(answerOrSteering)
+                        }
+                    }
                     if (replyRejected) {
                         if (replyCorrectionAllowed && !repairableReplyCorrectionUsed && modelCalls < maxModelCalls) {
                             repairableReplyCorrectionUsed = true
                             replyCorrectionInstruction = REJECTED_REPLY_CORRECTION
+                            if (steeringAfterBatch != null) {
+                                appendControlMessage(steeringAfterBatch)
+                            }
                             continue
                         }
                         throw protocolFailure()
                     }
-                    if (replyAcceptedInBatch) {
-                        unresolvedReplyRejection = false
-                        replyCorrectionInstruction = null
+                    if (steeringAfterBatch != null) {
+                        appendControlMessage(steeringAfterBatch)
+                        continue
                     }
                 }
             }
@@ -460,6 +763,50 @@ class ReActAgentRuntime(
             throw failure
         } catch (_: Exception) {
             throw ModelRequestException.Protocol("The model response could not be completed.")
+        }
+    }
+
+    private suspend fun requestModelOrControl(
+        request: AgentRequest,
+        compiled: CompiledContext,
+        coordinator: AgentControlCoordinator,
+    ): ModelResponse? = requestActiveStepOrControl(coordinator) {
+        requestModel(request, compiled)
+    }
+
+    private suspend fun <T> requestActiveStepOrControl(
+        coordinator: AgentControlCoordinator,
+        request: suspend () -> T,
+    ): T? = withTimeout(turnTimeoutMillis) {
+        supervisorScope {
+            val activeStep = async { request() }
+            val completion = Channel<ActiveStepRaceResult<T>>(capacity = 1)
+            val activeStepWaiter = launch {
+                try {
+                    completion.send(ActiveStepRaceResult.Response(activeStep.await()))
+                } catch (failure: Throwable) {
+                    if (isActive) completion.send(ActiveStepRaceResult.Failure(failure)) else throw failure
+                }
+            }
+            val controlWaiter = launch {
+                coordinator.awaitSignal()
+                completion.send(ActiveStepRaceResult.Control)
+            }
+            try {
+                when (val result = completion.receive()) {
+                    is ActiveStepRaceResult.Response -> result.response
+                    is ActiveStepRaceResult.Failure -> throw result.failure
+                    ActiveStepRaceResult.Control -> {
+                        activeStep.cancelAndJoin()
+                        null
+                    }
+                }
+            } finally {
+                activeStep.cancelAndJoin()
+                activeStepWaiter.cancelAndJoin()
+                controlWaiter.cancelAndJoin()
+                completion.close()
+            }
         }
     }
 
@@ -525,12 +872,16 @@ class ReActAgentRuntime(
         return "Current local date and time: $localTime"
     }
 
-    private suspend fun prepareVision(original: AgentRequest): AgentRequest {
-        val userTextParts = original.currentInput.content.filterIsInstance<Text>()
-        val images = original.currentInput.content.filterIsInstance<ModelContentPart.Image>()
-        if (images.isEmpty()) return original
-        when (original.primaryModel.capabilities.vision) {
-            CapabilityStatus.SUPPORTED -> return original
+    private suspend fun prepareVision(
+        original: AgentRequest,
+        coordinator: AgentControlCoordinator,
+        emitPhaseSnapshot: suspend (AgentExecutionPhase) -> Unit,
+    ): AgentRequest {
+        var request = original
+        val images = request.currentInput.content.filterIsInstance<ModelContentPart.Image>()
+        if (images.isEmpty()) return request
+        when (request.primaryModel.capabilities.vision) {
+            CapabilityStatus.SUPPORTED -> return request
             CapabilityStatus.UNKNOWN -> throw AgentRunFailure(
                 AgentTerminalStatus.FAILED,
                 AgentFailure(AgentFailureKind.VISION_CAPABILITY_UNKNOWN, retryable = false),
@@ -538,7 +889,7 @@ class ReActAgentRuntime(
 
             CapabilityStatus.UNSUPPORTED -> Unit
         }
-        val vision = original.visionModel ?: throw AgentRunFailure(
+        val vision = request.visionModel ?: throw AgentRunFailure(
             AgentTerminalStatus.FAILED,
             AgentFailure(AgentFailureKind.VISION_MODEL_MISSING, retryable = false),
         )
@@ -555,12 +906,52 @@ class ReActAgentRuntime(
 
             CapabilityStatus.SUPPORTED -> Unit
         }
-        val description = requestVisionDescription(vision, images)
-        val content = buildList<ModelContentPart> {
-            addAll(userTextParts)
-            add(Text("Image description:\n$description"))
+        while (true) {
+            val description = requestActiveStepOrControl(coordinator) {
+                requestVisionDescription(vision, images)
+            }
+            if (description != null) {
+                val content = buildList<ModelContentPart> {
+                    addAll(request.currentInput.content.filterIsInstance<Text>())
+                    add(Text("Image description:\n$description"))
+                }
+                return request.copy(currentInput = request.currentInput.copy(content = content))
+            }
+
+            while (true) {
+                when (val directive = coordinator.nextAtSafeBoundary()) {
+                    AgentControlDirective.Continue -> break
+                    AgentControlDirective.Pause -> emitPhaseSnapshot(AgentExecutionPhase.PAUSED)
+                    AgentControlDirective.Resume -> emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                    AgentControlDirective.AskUserDelivered -> emitPhaseSnapshot(AgentExecutionPhase.WAITING_FOR_ANSWER)
+                    AgentControlDirective.Stop,
+                    AgentControlDirective.Terminated -> throw AgentRunStopped()
+
+                    is AgentControlDirective.Answer -> {
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                        request = appendControlToInput(request, directive.message)
+                    }
+
+                    is AgentControlDirective.Steer -> {
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                        request = appendControlToInput(request, directive.message)
+                    }
+                }
+            }
         }
-        return original.copy(currentInput = original.currentInput.copy(content = content))
+    }
+
+    private fun appendControlToInput(request: AgentRequest, message: AgentMessage): AgentRequest {
+        val content = message.segments.mapNotNull { segment ->
+            when (segment) {
+                is AgentMessageSegment.Text -> Text(segment.value)
+                is AgentMessageSegment.Image -> Text("[An image attachment accompanied this same-turn message.] ")
+                is AgentMessageSegment.Audio -> Text("[An audio attachment accompanied this same-turn message.] ")
+                is AgentMessageSegment.Video -> Text("[A video attachment accompanied this same-turn message.] ")
+                is AgentMessageSegment.File -> Text("[A file attachment accompanied this same-turn message.] ")
+            }
+        }
+        return request.copy(currentInput = request.currentInput.copy(content = request.currentInput.content + content))
     }
 
     private suspend fun requestVisionDescription(
@@ -671,6 +1062,16 @@ class ReActAgentRuntime(
         val status: AgentTerminalStatus,
         val failure: AgentFailure,
     ) : RuntimeException()
+
+    private class AgentRunStopped : RuntimeException()
+
+    private sealed interface ActiveStepRaceResult<out T> {
+        data class Response<T>(val response: T) : ActiveStepRaceResult<T>
+
+        data class Failure(val failure: Throwable) : ActiveStepRaceResult<Nothing>
+
+        data object Control : ActiveStepRaceResult<Nothing>
+    }
 
     companion object {
         const val DEFAULT_MAX_MODEL_CALLS = 8

@@ -5,10 +5,17 @@ import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ConservativeContextTokenCounter
 import com.elymbot.core.context.DefaultModelContextBudgetProvider
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentControlAction
+import com.elymbot.core.contract.AgentControlRejection
+import com.elymbot.core.contract.AgentControlRequest
+import com.elymbot.core.contract.AgentControlResult
+import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentFailureKind
 import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.AgentRequest
+import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.CapabilityStatus
@@ -36,6 +43,7 @@ import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PersonaPrompt
 import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ReplySubmissionResult
+import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.SummaryCommitResult
 import com.elymbot.core.contract.ToolAccessContext
@@ -61,10 +69,14 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -72,6 +84,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class ReActAgentRuntimeTest {
     @Test
     fun advertisesToolResultReadOnlyWhenTheHostProvidesAStore() = runTest {
@@ -645,6 +658,81 @@ class ReActAgentRuntimeTest {
             gateway.requests[2].messages.filter { it.role == ModelRole.TOOL },
         )
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun stopDuringContextLimitCompactionPreventsTheModelRetry() = runTest {
+        val summaryStarted = CompletableDeferred<Unit>()
+        val releaseSummary = CompletableDeferred<Unit>()
+        val normalRequests = mutableListOf<ModelRequest>()
+        val summaryRequests = mutableListOf<ModelRequest>()
+        val gateway = FakeGateway { _, modelRequest ->
+            if (modelRequest.maxOutputTokens != null) {
+                summaryRequests += modelRequest
+                summaryStarted.complete(Unit)
+                releaseSummary.await()
+                ModelResponse("Earlier tool results are summarized.", ModelFinishReason.STOP)
+            } else {
+                normalRequests += modelRequest
+                when (normalRequests.size) {
+                    1 -> modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("id-alpha", "alpha", "{}")),
+                            ),
+                        )
+                    }
+
+                    2 -> modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("id-beta", "beta", "{}")),
+                            ),
+                        )
+                    }
+
+                    3 -> modelResponse { throw ModelRequestException.ContextLimit("server context limit") }
+                    else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+                }
+            }
+        }
+        val contextCompiler = ContextCompiler(
+            historyReader = EmptyHistoryReader,
+            summaryStore = EmptySummaryStore,
+            modelGateway = gateway,
+            budgetProvider = DefaultModelContextBudgetProvider(ContextBudget()),
+        )
+        val runtime = ReActAgentRuntime(
+            modelGateway = gateway,
+            contextCompiler = contextCompiler,
+            historyReader = EmptyHistoryReader,
+            turnTimeoutMillis = 20_000,
+        )
+        val executionRequest = request(
+            toolSources = listOf(
+                RecordingTool("alpha", mutableListOf(), "result:alpha " + "x".repeat(2_000)),
+                RecordingTool("beta", mutableListOf()),
+            ),
+            replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },
+        )
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertTrue(summaryStarted.isCompleted)
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "stop-context-recovery", AgentControlAction.Stop)),
+        )
+        releaseSummary.complete(Unit)
+        runCurrent()
+        job.join()
+
+        assertEquals(1, summaryRequests.size)
+        assertEquals(3, normalRequests.size)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
     }
 
     @Test
@@ -1330,15 +1418,180 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
-    fun turnTimeoutWhileToolIsActiveEmitsInactiveTerminalSnapshot() = runTest {
+    fun stopCancelsActiveModelRequestAndFinishesOnlyThatExecution() = runTest {
+        val modelStarted = CompletableDeferred<Unit>()
+        var modelCancelled = false
+        val gateway = FakeGateway { _, _ ->
+            modelStarted.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                modelCancelled = true
+            }
+        }
+        val runtime = runtime(gateway)
+        val executionRequest = request()
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertTrue(modelStarted.isCompleted)
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "stop-model", AgentControlAction.Stop)),
+        )
+        runCurrent()
+        job.join()
+
+        assertTrue(modelCancelled)
+        assertFalse(job.isCancelled)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun acceptedStopWinsAConcurrentPrimaryModelFailure() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        var stopResult: AgentControlResult? = null
+        val executionRequest = request()
+        val gateway = FakeGateway { _, _ ->
+            stopResult = runtime.control(
+                controlRequest(executionRequest.executionKey, "stop-before-model-failure", AgentControlAction.Stop),
+            )
+            throw IllegalStateException("model failed after Stop was accepted")
+        }
+        runtime = runtime(gateway)
+
+        val events = runtime.run(executionRequest).toList()
+
+        assertEquals(AgentControlResult.Accepted, stopResult)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(AgentExecutionPhase.INTERRUPTED, events.filterIsInstance<AgentEvent.Snapshot>().last().value.phase)
+    }
+
+    @Test
+    fun acceptedStopDuringFallbackReplySubmitPreservesSubmissionAndWinsCompletion() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        var stopResult: AgentControlResult? = null
+        var fallbackSubmission: ReplySubmission? = null
+        val executionKey = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        val executionRequest = request(
+            replySubmitter = { submission ->
+                fallbackSubmission = submission
+                stopResult = runtime.control(
+                    controlRequest(executionKey, "stop-during-fallback-reply", AgentControlAction.Stop),
+                )
+                ReplySubmissionResult.Accepted(listOf("fallback-message"))
+            },
+        )
+        val gateway = FakeGateway { call, _ ->
+            if (call <= 2) ModelResponse("Plain text fallback.", ModelFinishReason.STOP)
+            else modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+        }
+        runtime = runtime(gateway)
+
+        val events = runtime.run(executionRequest).toList()
+
+        assertEquals(AgentControlResult.Accepted, stopResult)
+        assertEquals("host-reply-fallback", fallbackSubmission?.context?.toolCallId)
+        assertEquals("Plain text fallback.", fallbackSubmission?.messages?.single()?.text)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun acceptedStopDuringFailedFinalReplyToolWinsFailureSettlement() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        var stopResult: AgentControlResult? = null
+        val executionKey = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        val executionRequest = request(
+            replySubmitter = { _ ->
+                stopResult = runtime.control(
+                    controlRequest(executionKey, "stop-during-reply-failure", AgentControlAction.Stop),
+                )
+                ReplySubmissionResult.Failed(com.elymbot.core.contract.ReplyFailureCode.INTERNAL)
+            },
+        )
         val gateway = FakeGateway { _, _ ->
             modelResponse {
+                emit(
+                    ModelResponsePart.Terminal(
+                        ModelFinishReason.TOOL_CALLS,
+                        listOf(
+                            ModelToolCall(
+                                "failed-reply-call",
+                                "reply",
+                                """{"messages":[{"text":"This submission fails."}]}""",
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+        runtime = runtime(gateway)
+
+        val events = runtime.run(executionRequest).toList()
+
+        assertEquals(AgentControlResult.Accepted, stopResult)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(1, gateway.requests.size)
+    }
+
+    @Test
+    fun acceptedStopAtTheToolCallLimitClosesTheUnstartedRemainder() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        var stopResult: AgentControlResult? = null
+        val executionKey = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        val order = mutableListOf<String>()
+        val stoppingTool = object : ToolSource {
+            override val definition = agentTestTool("stop-at-limit")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                order += call.callId
+                stopResult = runtime.control(
+                    controlRequest(executionKey, "stop-at-tool-limit", AgentControlAction.Stop),
+                )
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "completed before Stop")
+            }
+        }
+        val gateway = FakeGateway { _, _ ->
+            modelResponse {
+                emit(
+                    ModelResponsePart.Terminal(
+                        ModelFinishReason.TOOL_CALLS,
+                        listOf(
+                            ModelToolCall("started-call", "stop-at-limit", "{}"),
+                            ModelToolCall("unstarted-call-a", "stop-at-limit", "{}"),
+                            ModelToolCall("unstarted-call-b", "stop-at-limit", "{}"),
+                        ),
+                    ),
+                )
+            }
+        }
+        runtime = runtime(gateway, maxToolCalls = 1)
+
+        val events = runtime.run(request(toolSources = listOf(stoppingTool))).toList()
+
+        assertEquals(AgentControlResult.Accepted, stopResult)
+        assertEquals(listOf("started-call"), order)
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun toolTimeoutWhileActiveLeavesProtocolPairAndInactiveTerminalSnapshot() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) modelResponse {
                 emit(
                     ModelResponsePart.Terminal(
                         ModelFinishReason.TOOL_CALLS,
                         listOf(ModelToolCall("blocking-id", "blocking", "{}")),
                     ),
                 )
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.OUTPUT_LIMIT)) }
             }
         }
         val blockingTool = object : ToolSource {
@@ -1351,15 +1604,153 @@ class ReActAgentRuntimeTest {
             ): ToolExecutionResult = awaitCancellation()
         }
 
-        val events = runtime(gateway, turnTimeoutMillis = 10, toolTimeoutMillis = 1_000)
+        val events = runtime(gateway, turnTimeoutMillis = 1_000, toolTimeoutMillis = 10)
             .run(request(toolSources = listOf(blockingTool)))
             .toList()
         val terminalSnapshot = events.filterIsInstance<AgentEvent.Snapshot>().last().value
 
         assertTrue(events.filterIsInstance<AgentEvent.Snapshot>().any { it.value.activeToolCall })
+        assertEquals(AgentExecutionPhase.FAILED, terminalSnapshot.phase)
+        assertFalse(terminalSnapshot.activeToolCall)
+        assertTrue(gateway.requests[1].messages.any { message ->
+            message.role == ModelRole.TOOL && message.toolCallId == "blocking-id" &&
+                message.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains("timed out") }
+        })
+        assertEquals(AgentTerminalStatus.OUTPUT_LIMIT, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun activeModelRequestTimeoutStillTerminatesTheRun() = runTest {
+        val gateway = FakeGateway { _, _ -> modelResponse { awaitCancellation() } }
+        val events = runtime(gateway, turnTimeoutMillis = 10).run(request()).toList()
+        val terminalSnapshot = events.filterIsInstance<AgentEvent.Snapshot>().last().value
+
         assertEquals(AgentExecutionPhase.TIMED_OUT, terminalSnapshot.phase)
         assertFalse(terminalSnapshot.activeToolCall)
         assertEquals(AgentTerminalStatus.TIMED_OUT, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun activeVisionRequestTimeoutIsBoundedAndCancelsTheRequest() = runTest {
+        var visionCancelled = false
+        val gateway = FakeGateway { _, modelRequest ->
+            if (modelRequest.model.modelId == "vision-model") {
+                try {
+                    awaitCancellation()
+                } finally {
+                    visionCancelled = true
+                }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+
+        val events = runtime(gateway, turnTimeoutMillis = 10).run(visionRequest()).toList()
+
+        assertTrue(visionCancelled)
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.TIMED_OUT, (events.last() as AgentEvent.Finished).status)
+        assertEquals(
+            AgentExecutionPhase.TIMED_OUT,
+            events.filterIsInstance<AgentEvent.Snapshot>().last().value.phase,
+        )
+    }
+
+    @Test
+    fun steerWhilePausedCancelsVisionStepAndResumesWithRunningSnapshot() = runTest {
+        val firstVisionStarted = CompletableDeferred<Unit>()
+        var visionCancelled = false
+        var visionCalls = 0
+        val gateway = FakeGateway { _, modelRequest ->
+            if (modelRequest.model.modelId == "vision-model") {
+                visionCalls += 1
+                if (visionCalls == 1) {
+                    firstVisionStarted.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        visionCancelled = true
+                    }
+                } else {
+                    ModelResponse("A small red object.", ModelFinishReason.STOP)
+                }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val runtime = runtime(gateway, turnTimeoutMillis = 10_000)
+        val executionRequest = visionRequest()
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertTrue(firstVisionStarted.isCompleted)
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "pause-vision", AgentControlAction.Pause)),
+        )
+        runCurrent()
+        assertTrue(visionCancelled)
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    executionRequest.executionKey,
+                    "steer-paused-vision",
+                    AgentControlAction.Steer(controlMessage("Continue after checking the image.")),
+                ),
+            ),
+        )
+        job.join()
+
+        val phases = events.filterIsInstance<AgentEvent.Snapshot>().map { it.value.phase }
+        val pausedIndex = phases.indexOf(AgentExecutionPhase.PAUSED)
+        assertTrue(pausedIndex >= 0)
+        assertEquals(AgentExecutionPhase.RUNNING, phases[pausedIndex + 1])
+        assertEquals(2, visionCalls)
+        assertEquals(3, gateway.requests.size)
+        assertTrue(gateway.requests.last().messages.any { message ->
+            message.role == ModelRole.USER && message.content.filterIsInstance<ModelContentPart.Text>()
+                .joinToString("\n") { it.value }
+                .let { it.contains("Image description:\nA small red object.") &&
+                    it.contains("Continue after checking the image.") }
+        })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun stopCancelsActiveVisionRequestAndFinishesInterrupted() = runTest {
+        val visionStarted = CompletableDeferred<Unit>()
+        var visionCancelled = false
+        val gateway = FakeGateway { _, modelRequest ->
+            if (modelRequest.model.modelId == "vision-model") {
+                visionStarted.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    visionCancelled = true
+                }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val runtime = runtime(gateway)
+        val executionRequest = visionRequest()
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertTrue(visionStarted.isCompleted)
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "stop-vision", AgentControlAction.Stop)),
+        )
+        runCurrent()
+        job.join()
+
+        assertTrue(visionCancelled)
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
     }
 
     @Test
@@ -1389,6 +1780,755 @@ class ReActAgentRuntimeTest {
         assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
     }
 
+    @Test
+    fun askUserQuestionIsNotAdvertisedWithoutTheDurableDeliveryCapability() = runTest {
+        val gateway = FakeGateway { _, modelRequest ->
+            assertFalse(modelRequest.tools.any { it.name == "AskUserQuestion" })
+            modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+        }
+
+        val events = runtime(gateway).run(request()).toList()
+
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun askUserDoesNotEnterWaitingUntilExactDeliveryCallbackAndThenContinuesSameTurn() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> askUserResponse()
+                2 -> replyResponse()
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val submitter = AskUserTestSubmitter(delivered = false)
+        val runtime = runtime(gateway)
+        val executionRequest = request(replySubmitter = submitter)
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+
+        assertTrue(job.isActive)
+        assertEquals(1, submitter.lookupCalls)
+        assertEquals(1, submitter.submissions.size)
+        assertFalse(events.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+        assertEquals(
+            AgentControlResult.Rejected(AgentControlRejection.STALE_EXECUTION),
+            runtime.notifyAskUserReplyDelivered(
+                executionRequest.executionKey.copy(attemptId = "other-attempt"),
+                submitter.messageId(executionRequest.executionId),
+            ),
+        )
+
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.notifyAskUserReplyDelivered(
+                executionRequest.executionKey,
+                submitter.messageId(executionRequest.executionId),
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            1,
+            events.filterIsInstance<AgentEvent.Snapshot>().count {
+                it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+            },
+        )
+
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    executionRequest.executionKey,
+                    "answer-1",
+                    AgentControlAction.Answer(controlMessage("Use option two.")),
+                ),
+            ),
+        )
+        job.join()
+
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+        assertTrue(gateway.requests.last().messages.any { message ->
+            message.role == ModelRole.USER && message.content.filterIsInstance<ModelContentPart.Text>()
+                .any { it.value.contains("Use option two.") }
+        })
+    }
+
+    @Test
+    fun steerIsRejectedUntilAskUserDeliveryAndPauseResumeDoNotChangeTheFactGate() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> askUserResponse()
+                2 -> replyResponse()
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val submitter = AskUserTestSubmitter(delivered = false)
+        val runtime = runtime(gateway)
+        val executionRequest = request(replySubmitter = submitter)
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertEquals(
+            AgentControlResult.Rejected(AgentControlRejection.REENTRANT),
+            runtime.control(
+                controlRequest(executionRequest.executionKey, "steer-running", AgentControlAction.Steer(controlMessage("steer"))),
+            ),
+        )
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "pause-while-pending", AgentControlAction.Pause)),
+        )
+        runCurrent()
+        assertTrue(events.filterIsInstance<AgentEvent.Snapshot>().any { it.value.phase == AgentExecutionPhase.PAUSED })
+        assertEquals(
+            AgentControlResult.Rejected(AgentControlRejection.REENTRANT),
+            runtime.control(
+                controlRequest(executionRequest.executionKey, "steer-paused", AgentControlAction.Steer(controlMessage("steer"))),
+            ),
+        )
+
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.notifyAskUserReplyDelivered(
+                executionRequest.executionKey,
+                submitter.messageId(executionRequest.executionId),
+            ),
+        )
+        runCurrent()
+        assertFalse(events.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "resume-pending", AgentControlAction.Resume)),
+        )
+        runCurrent()
+        assertEquals(
+            1,
+            events.filterIsInstance<AgentEvent.Snapshot>().count {
+                it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+            },
+        )
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(executionRequest.executionKey, "answer-after-resume", AgentControlAction.Answer(controlMessage("Answer."))),
+            ),
+        )
+        job.join()
+
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun stopWinsExactAskUserBackfillAndCallbackRace() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        var deliveryCallback: AgentControlResult? = null
+        var stopResult: AgentControlResult? = null
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> askUserResponse()
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val executionRequest = request(
+            replySubmitter = AskUserTestSubmitter(
+                delivered = true,
+                onLookup = { key, messageId ->
+                    deliveryCallback = runtime.notifyAskUserReplyDelivered(key, messageId)
+                    stopResult = runtime.control(controlRequest(key, "stop-during-delivery-backfill", AgentControlAction.Stop))
+                },
+            ),
+        )
+        runtime = runtime(gateway)
+        val events = runtime.run(executionRequest).toList()
+
+        assertEquals(AgentControlResult.Accepted, deliveryCallback)
+        assertEquals(AgentControlResult.Accepted, stopResult)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+        assertFalse(events.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+    }
+
+    @Test
+    fun correctableReplyRejectionDoesNotSkipAskUserDeliveryWaitOrToolPairing() = runTest {
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall("rejected-reply", "reply", "{}"),
+                                ModelToolCall(
+                                    "ask-user-call",
+                                    "AskUserQuestion",
+                                    """{"question":"Which option should I use?"}""",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+
+                2 -> {
+                    val correctionBatch = modelRequest.messages
+                        .filter { it.role == ModelRole.ASSISTANT && it.toolCalls.isNotEmpty() }
+                        .last()
+                    assertEquals(listOf("rejected-reply", "ask-user-call"), correctionBatch.toolCalls.map { it.callId })
+                    val pairedResults = modelRequest.messages.filter { it.role == ModelRole.TOOL }
+                        .associateBy { it.toolCallId }
+                    assertEquals(setOf("rejected-reply", "ask-user-call"), pairedResults.keys)
+                    assertTrue(modelRequest.messages.filter { it.role == ModelRole.USER }
+                        .flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                        .any { it.value.contains("Use the second option.") })
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(
+                                    ModelToolCall(
+                                        "corrected-reply",
+                                        "reply",
+                                        """{"messages":[{"text":"Corrected answer."}]}""",
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                }
+
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val submitter = AskUserTestSubmitter(delivered = false)
+        val runtime = runtime(gateway)
+        val executionRequest = request(replySubmitter = submitter)
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertEquals(1, submitter.lookupCalls)
+        assertEquals(1, gateway.requests.size)
+        assertFalse(events.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.notifyAskUserReplyDelivered(
+                executionRequest.executionKey,
+                submitter.messageId(executionRequest.executionId),
+            ),
+        )
+        runCurrent()
+        assertEquals(
+            1,
+            events.filterIsInstance<AgentEvent.Snapshot>().count {
+                it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+            },
+        )
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    executionRequest.executionKey,
+                    "answer-correctable-reply",
+                    AgentControlAction.Answer(controlMessage("Use the second option.")),
+                ),
+            ),
+        )
+        job.join()
+
+        assertEquals(3, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun acceptedReplyClearsPriorCorrectionBeforeApplyingSteering() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        val executionKey = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        var steerResult: AgentControlResult? = null
+        val submitter = ReplySubmitter { submission ->
+            if (submission.context.toolCallId == "accepted-reply") {
+                steerResult = runtime.control(
+                    controlRequest(
+                        executionKey,
+                        "steer-after-accepted-reply",
+                        AgentControlAction.Steer(controlMessage("Use the delivered result.")),
+                    ),
+                )
+            }
+            ReplySubmissionResult.Accepted(listOf("reply-${submission.context.toolCallId}"))
+        }
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("rejected-first", "reply", "{}")),
+                        ),
+                    )
+                }
+
+                2 -> {
+                    assertTrue(modelRequest.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                        .any { it.value.contains("Review the `reply` tool results") })
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(
+                                    ModelToolCall(
+                                        "accepted-reply",
+                                        "reply",
+                                        """{"messages":[{"text":"Delivered result."}]}""",
+                                    ),
+                                    ModelToolCall("unstarted-after-reply", "not-registered", "{}"),
+                                ),
+                            ),
+                        )
+                    }
+                }
+
+                else -> {
+                    val pairedCalls = modelRequest.messages.last {
+                        it.role == ModelRole.ASSISTANT && it.toolCalls.any { call -> call.callId == "accepted-reply" }
+                    }
+                    assertEquals(listOf("accepted-reply", "unstarted-after-reply"), pairedCalls.toolCalls.map { it.callId })
+                    val pairedResults = modelRequest.messages.filter { it.role == ModelRole.TOOL }
+                        .associateBy { it.toolCallId }
+                    assertTrue(pairedResults.keys.containsAll(setOf("accepted-reply", "unstarted-after-reply")))
+                    assertTrue(pairedResults.getValue("unstarted-after-reply").content
+                        .filterIsInstance<ModelContentPart.Text>().any { it.value.contains("steered") })
+                    assertTrue(modelRequest.messages.filter { it.role == ModelRole.USER }
+                        .flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                        .any { it.value.contains("Use the delivered result.") })
+                    modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+                }
+            }
+        }
+        runtime = runtime(gateway)
+        val events = runtime.run(request(replySubmitter = submitter)).toList()
+
+        assertEquals(AgentControlResult.Accepted, steerResult)
+        assertEquals(3, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun steeringDoesNotMaskNonRetryableReplyRejection() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        val executionKey = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        var steerResult: AgentControlResult? = null
+        var submissionCount = 0
+        val submitter = ReplySubmitter {
+            submissionCount += 1
+            steerResult = runtime.control(
+                controlRequest(
+                    executionKey,
+                    "steer-after-stale-reply-rejection",
+                    AgentControlAction.Steer(controlMessage("Do not hide the stale result.")),
+                ),
+            )
+            ReplySubmissionResult.Rejected(com.elymbot.core.contract.ReplyRejectionCode.STALE_ATTEMPT)
+        }
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall(
+                                    "stale-reply",
+                                    "reply",
+                                    """{"messages":[{"text":"Stale submission."}]}""",
+                                ),
+                                ModelToolCall("unstarted-after-rejection", "not-registered", "{}"),
+                            ),
+                        ),
+                    )
+                }
+            } else {
+                replyResponse()
+            }
+        }
+        runtime = runtime(gateway)
+
+        val events = runtime.run(request(replySubmitter = submitter)).toList()
+
+        assertEquals(AgentControlResult.Accepted, steerResult)
+        assertEquals(1, submissionCount)
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(AgentFailureKind.PROTOCOL, events.filterIsInstance<AgentEvent.Snapshot>().last().value.failureKind)
+    }
+
+    @Test
+    fun earlyDurableAskUserFactIsBackfilledOnceAndDuplicateCallbackIsRejected() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> askUserResponse()
+                2 -> replyResponse()
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val runtime = runtime(gateway)
+        var earlyCallbackResult: AgentControlResult? = null
+        val submitter = AskUserTestSubmitter(
+            delivered = true,
+            onSubmitted = { key, messageId ->
+                earlyCallbackResult = runtime.notifyAskUserReplyDelivered(key, messageId)
+            },
+        )
+        val executionRequest = request(replySubmitter = submitter)
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+
+        assertEquals(
+            AgentControlResult.Rejected(AgentControlRejection.STALE_EXECUTION),
+            earlyCallbackResult,
+        )
+        assertEquals(1, submitter.lookupCalls)
+        assertEquals(
+            1,
+            events.filterIsInstance<AgentEvent.Snapshot>().count {
+                it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+            },
+        )
+        assertEquals(
+            AgentControlResult.Rejected(AgentControlRejection.DUPLICATE),
+            runtime.notifyAskUserReplyDelivered(
+                executionRequest.executionKey,
+                submitter.messageId(executionRequest.executionId),
+            ),
+        )
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    executionRequest.executionKey,
+                    "answer-early-1",
+                    AgentControlAction.Answer(controlMessage("Free text answer.")),
+                ),
+            ),
+        )
+        job.join()
+
+        assertEquals(1, events.filterIsInstance<AgentEvent.Snapshot>().count {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun cancellationWhileWaitingForAskUserPropagatesAndRetiresOnlyThatExecution() = runTest {
+        val gateway = FakeGateway { _, _ -> askUserResponse() }
+        val submitter = AskUserTestSubmitter(delivered = false)
+        val runtime = runtime(gateway, turnTimeoutMillis = 10)
+        val executionRequest = request(replySubmitter = submitter)
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertTrue(job.isActive)
+        advanceTimeBy(100)
+        runCurrent()
+        assertTrue(job.isActive)
+        assertFalse(events.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+        job.cancelAndJoin()
+
+        assertTrue(job.isCancelled)
+        assertFalse(events.any { it is AgentEvent.Finished })
+        assertEquals(
+            AgentControlResult.Rejected(AgentControlRejection.STALE_EXECUTION),
+            runtime.control(
+                controlRequest(executionRequest.executionKey, "late-stop", AgentControlAction.Stop),
+            ),
+        )
+    }
+
+    @Test
+    fun pauseWaitsForActiveToolBoundaryAndResumeContinuesSameToolBatch() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val order = mutableListOf<String>()
+        val blocking = object : ToolSource {
+            override val definition = agentTestTool("blocking-pause")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                order += call.name
+                started.complete(Unit)
+                release.await()
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "finished blocking tool")
+            }
+        }
+        val pending = RecordingTool("pending-after-pause", order)
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall("blocking-id", "blocking-pause", "{}"),
+                                ModelToolCall("pending-id", "pending-after-pause", "{}"),
+                            ),
+                        ),
+                    )
+                }
+                2 -> replyResponse()
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val runtime = runtime(gateway)
+        val executionRequest = request(toolSources = listOf(blocking, pending))
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertTrue(started.isCompleted)
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "pause-1", AgentControlAction.Pause)),
+        )
+        runCurrent()
+        assertFalse(events.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.PAUSED
+        })
+
+        release.complete(Unit)
+        runCurrent()
+        assertTrue(events.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.PAUSED
+        })
+        assertEquals(listOf("blocking-pause"), order)
+
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "resume-1", AgentControlAction.Resume)),
+        )
+        job.join()
+
+        assertEquals(listOf("blocking-pause", "pending-after-pause"), order)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun steeringClosesUnstartedCallsAndAppliesToTheSameTurn() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val order = mutableListOf<String>()
+        val blocking = object : ToolSource {
+            override val definition = agentTestTool("blocking-steer")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                order += call.name
+                started.complete(Unit)
+                release.await()
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "first action completed")
+            }
+        }
+        val pending = RecordingTool("pending-after-steer", order)
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall("blocking-id", "blocking-steer", "{}"),
+                                ModelToolCall("pending-id", "pending-after-steer", "{}"),
+                            ),
+                        ),
+                    )
+                }
+                2 -> {
+                    val originalCalls = modelRequest.messages.single { message ->
+                        message.role == ModelRole.ASSISTANT && message.toolCalls.any { it.callId == "blocking-id" }
+                    }.toolCalls.map { it.callId }
+                    assertEquals(listOf("blocking-id", "pending-id"), originalCalls)
+                    val pairedResults = modelRequest.messages.filter { it.role == ModelRole.TOOL }
+                        .associateBy { it.toolCallId }
+                    assertEquals(setOf("blocking-id", "pending-id"), pairedResults.keys)
+                    assertTrue(pairedResults.getValue("pending-id").content.filterIsInstance<ModelContentPart.Text>()
+                        .any { it.value.contains("steered") })
+                    assertTrue(modelRequest.messages.filter { it.role == ModelRole.USER }
+                        .flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                        .any { it.value.contains("Use the new direction") })
+                    replyResponse()
+                }
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val runtime = runtime(gateway)
+        val executionRequest = request(toolSources = listOf(blocking, pending))
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertTrue(started.isCompleted)
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    executionRequest.executionKey,
+                    "steer-1",
+                    AgentControlAction.Steer(controlMessage("Use the new direction.")),
+                ),
+            ),
+        )
+        release.complete(Unit)
+        job.join()
+
+        assertEquals(listOf("blocking-steer"), order)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun stopOverridesQueuedSteerAtToolBoundaryAndClosesRemainingCalls() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val order = mutableListOf<String>()
+        val blocking = object : ToolSource {
+            override val definition = agentTestTool("blocking-stop")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                order += call.name
+                started.complete(Unit)
+                release.await()
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "first action completed")
+            }
+        }
+        val pending = RecordingTool("pending-after-stop", order)
+        val gateway = FakeGateway { _, _ ->
+            modelResponse {
+                emit(
+                    ModelResponsePart.Terminal(
+                        ModelFinishReason.TOOL_CALLS,
+                        listOf(
+                            ModelToolCall("blocking-id", "blocking-stop", "{}"),
+                            ModelToolCall("pending-id", "pending-after-stop", "{}"),
+                        ),
+                    ),
+                )
+            }
+        }
+        val runtime = runtime(gateway)
+        val executionRequest = request(toolSources = listOf(blocking, pending))
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runtime.run(executionRequest).collect(events::add) }
+
+        runCurrent()
+        assertTrue(started.isCompleted)
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    executionRequest.executionKey,
+                    "steer-before-stop",
+                    AgentControlAction.Steer(controlMessage("This turn is superseded.")),
+                ),
+            ),
+        )
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(executionRequest.executionKey, "stop-now", AgentControlAction.Stop)),
+        )
+        release.complete(Unit)
+        job.join()
+
+        assertEquals(listOf("blocking-stop"), order)
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentExecutionPhase.INTERRUPTED, events.filterIsInstance<AgentEvent.Snapshot>().last().value.phase)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun controlRoutingIsIsolatedAcrossConcurrentExecutions() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1, 2 -> askUserResponse()
+                3 -> replyResponse()
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val runtime = runtime(gateway)
+        val firstSubmitter = AskUserTestSubmitter(delivered = true)
+        val secondSubmitter = AskUserTestSubmitter(delivered = true)
+        val firstRequest = request(
+            sessionId = "session-1",
+            executionId = "execution-1",
+            attemptId = "attempt-1",
+            turnSequence = 10,
+            replySubmitter = firstSubmitter,
+        )
+        val secondRequest = request(
+            sessionId = "session-2",
+            executionId = "execution-2",
+            attemptId = "attempt-2",
+            turnSequence = 11,
+            replySubmitter = secondSubmitter,
+        )
+        val firstEvents = mutableListOf<AgentEvent>()
+        val secondEvents = mutableListOf<AgentEvent>()
+        val firstJob = launch { runtime.run(firstRequest).collect(firstEvents::add) }
+        val secondJob = launch { runtime.run(secondRequest).collect(secondEvents::add) }
+
+        runCurrent()
+        assertTrue(firstEvents.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+        assertTrue(secondEvents.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    firstRequest.executionKey,
+                    "first-answer",
+                    AgentControlAction.Answer(controlMessage("First session answer.")),
+                ),
+            ),
+        )
+        runCurrent()
+        assertTrue(firstEvents.any { it is AgentEvent.Finished })
+        assertFalse(secondEvents.any { it is AgentEvent.Finished })
+        assertTrue(secondJob.isActive)
+
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(controlRequest(secondRequest.executionKey, "stop-second", AgentControlAction.Stop)),
+        )
+        firstJob.join()
+        secondJob.join()
+        assertEquals(AgentTerminalStatus.COMPLETED, (firstEvents.last() as AgentEvent.Finished).status)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (secondEvents.last() as AgentEvent.Finished).status)
+    }
+
     private fun runtime(
         gateway: FakeGateway,
         maxModelCalls: Int = 8,
@@ -1412,19 +2552,112 @@ class ReActAgentRuntimeTest {
         clock = clock,
     )
 
-    private fun request(toolSources: List<ToolSource> = emptyList()) = AgentRequest(
-        sessionId = "session-1",
-        executionId = "execution-1",
-        attemptId = "attempt-1",
-        turnSequence = 10,
-        historyUpperBoundExclusive = 10,
+    private fun request(
+        toolSources: List<ToolSource> = emptyList(),
+        sessionId: String = "session-1",
+        executionId: String = "execution-1",
+        attemptId: String = "attempt-1",
+        turnSequence: Long = 10,
+        replySubmitter: ReplySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },
+    ) = AgentRequest(
+        sessionId = sessionId,
+        executionId = executionId,
+        attemptId = attemptId,
+        turnSequence = turnSequence,
+        historyUpperBoundExclusive = turnSequence,
         persona = PersonaPrompt("persona-1", "Persona", "Be helpful."),
         primaryModel = selection("model-1", CapabilityStatus.SUPPORTED),
         currentInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("Question?"))),
         toolScope = ToolScope.PERSONA_SESSION,
         toolSources = toolSources,
-        replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },
+        replySubmitter = replySubmitter,
     )
+
+    private fun visionRequest() = request().copy(
+        primaryModel = selection("primary-model", CapabilityStatus.UNSUPPORTED),
+        visionModel = selection("vision-model", CapabilityStatus.SUPPORTED),
+        currentInput = ModelMessage(
+            ModelRole.USER,
+            listOf(
+                ModelContentPart.Text("What is in this image?"),
+                ModelContentPart.Image(byteArrayOf(7), "image/jpeg"),
+            ),
+        ),
+    )
+
+    private fun askUserResponse() = ModelResponse(
+        text = "",
+        finishReason = ModelFinishReason.TOOL_CALLS,
+        toolCalls = listOf(
+            ModelToolCall("ask-user-call", "AskUserQuestion", """{"question":"Which option should I use?"}"""),
+        ),
+    )
+
+    private fun replyResponse() = ModelResponse(
+        text = "",
+        finishReason = ModelFinishReason.TOOL_CALLS,
+        toolCalls = listOf(
+            ModelToolCall("reply-after-control", "reply", """{"messages":[{"text":"Thanks, continuing."}]}"""),
+        ),
+    )
+
+    private fun controlMessage(text: String) = AgentMessage(
+        origin = MessageRoute("app", "main"),
+        segments = listOf(AgentMessageSegment.Text(text)),
+    )
+
+    private fun controlRequest(
+        executionKey: AgentExecutionKey,
+        id: String,
+        action: AgentControlAction,
+    ) = AgentControlRequest(
+        executionKey = executionKey,
+        controlId = id,
+        principal = MessageRoute("app", "main"),
+        action = action,
+    )
+
+    private class AskUserTestSubmitter(
+        var delivered: Boolean,
+        private val onSubmitted: (suspend (AgentExecutionKey, String) -> Unit)? = null,
+        private val onLookup: (suspend (AgentExecutionKey, String) -> Unit)? = null,
+    ) : ReplySubmitter, AskUserReplyDeliveryLookup {
+        val submissions = mutableListOf<ReplySubmission>()
+        var lookupCalls = 0
+            private set
+
+        override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult {
+            submissions += submission
+            val id = messageId(submission.context.executionId)
+            onSubmitted?.invoke(
+                AgentExecutionKey(
+                    sessionId = submission.context.sessionId,
+                    executionId = submission.context.executionId,
+                    attemptId = submission.context.attemptId,
+                    turnSequence = submission.context.turnSequence,
+                ),
+                id,
+            )
+            return ReplySubmissionResult.Accepted(listOf(id))
+        }
+
+        override suspend fun isReplyDelivered(
+            executionKey: AgentExecutionKey,
+            submissionMessageId: String,
+        ): Boolean {
+            lookupCalls += 1
+            onLookup?.invoke(executionKey, submissionMessageId)
+            if (!delivered || submissionMessageId != messageId(executionKey.executionId)) return false
+            return submissions.any { submission ->
+                submission.context.sessionId == executionKey.sessionId &&
+                    submission.context.executionId == executionKey.executionId &&
+                    submission.context.attemptId == executionKey.attemptId &&
+                    submission.context.turnSequence == executionKey.turnSequence
+            }
+        }
+
+        fun messageId(executionId: String) = "ask-submission-$executionId"
+    }
 
     private fun selection(modelId: String, vision: CapabilityStatus) = ModelSelection(
         ModelReference("service-1", modelId),

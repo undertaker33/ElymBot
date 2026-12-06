@@ -57,8 +57,59 @@
 | T03.03 ContextBudget、投影与超限恢复 | 首轮 `gradlew.bat :core:test --tests com.elymbot.core.context.ContextCompilerTest --offline --no-daemon --console=plain`；最终 `gradlew.bat :core:test --tests com.elymbot.core.context.ContextCompilerTest --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；Core JVM | 首轮夹具出现 2 个失败；复审后首次合并回归 57 项中 1 项失败，因服务端报 ContextLimit 时本地估算低于 96,000，未尝试工具批次摘要。改为实际拒绝路径也尝试一次压缩后，最终 57/57 通过：ContextCompilerTest 24/24、ReActAgentRuntimeTest 33/33，失败 0、错误 0、跳过 0。用例覆盖 96,000–208,000 保留、稀疏 answered–unanswered–answered 边界、小窗摘要输入输出预算、超限一次恢复、工具批次闭合及终态行为。 | `core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
 | 本阶段差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/context/ContextBudget.kt core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 当前 Windows 工作树 | 通过；检查范围仅为本阶段文件。 | 上述 5 个文件 |
 
+### 2026-12-05 · T03.02 同轮控制协调器与 AskUser 送达门槛
+
+- 保留旧 `AgentRuntime.run(request)` 抽象；新增可选 `AgentRuntimeControl` 控制端口与内部单写者协调器。控制请求绑定完整 `AgentExecutionKey`，宿主先认证与授权；`Accepted` 仅表示已排队，实际阶段由同一运行者在安全边界推进。Stop 优先于排队动作；暂停、继续、回答和转向不跨执行。
+- AskUser 问题的 submission ID 必须先登记为当前唯一待确认项。只有宿主报告 `historyVisibilityGate=true` 且 durable delivery `DELIVERED` 后，匹配执行键与 submission ID 的通知才接受；接受通知不直接变更阶段，运行者在安全边界切到 `WAITING_FOR_ANSWER`。错误执行键、错误或迟到消息 ID、重复回执与停止后的回执均不会打开等待状态。当前只交付独立协调器与端口契约，尚未接入 ReActRuntime 或 W02 宿主回执。
+- 变更文件：`core/src/main/kotlin/com/elymbot/core/contract/AgentRuntimeControl.kt`、`core/src/main/kotlin/com/elymbot/core/agent/AgentControlCoordinator.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt`、本 Feedback。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| 控制队列与 AskUser 精确送达 JVM 回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.AgentControlCoordinatorTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；Core JVM | 通过，7 tests、0 failures、0 errors、0 skipped。覆盖执行键隔离、重复/重入拒绝、暂停仅于安全边界生效及恢复、Steer 同轮、未进入等待时拒绝 Answer、精确 delivery 后再转 WAITING_FOR_ANSWER、错误/迟到/重复回执拒绝，以及停止优先。 | `core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt` |
+| 控制协调器差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/contract/AgentRuntimeControl.kt core/src/main/kotlin/com/elymbot/core/agent/AgentControlCoordinator.kt core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | Git 工作树；Windows | 通过，无空白错误。 | 上述 4 个文件 |
+
+### 2026-12-06 · T03.02 ReAct 同轮控制与 AskUser 投递接线
+
+- `ReActAgentRuntime` 实现可选 `AgentRuntimeControl`，按完整 `AgentExecutionKey` 注册活动单写者。终态快照前先退休控制入口；外部 Flow 取消时清理控制映射并继续传播取消。不同会话共享 Runtime 时互不消费对方控制。
+- 在模型请求和工具之间的安全边界消费 Pause、Resume、Stop、Steering 与 Answer。模型请求与控制信号竞争；已接受的控制可取消当前模型请求。普通工具执行中收到控制时等待该调用结束。Stop 覆盖排队 Steering；Steering 将尚未执行的旧工具调用按原 call ID 闭合为配对结果，再把控制消息加入同一轮。暂停后可在同批工具边界恢复。
+- 仅当当前 `ReplySubmitter` 同时实现可选 `AskUserReplyDeliveryLookup` 时注册/广告 `AskUserQuestion`。Runtime 只读取 Registry 的可信 `AskUserSubmissionMetadata`，先登记精确 submission ID，再按完整执行键查询 durable delivery。只有 `DELIVERED && historyVisibilityGate` 的精确查询或后续宿主通知能进入 `WAITING_FOR_ANSWER`；submission Accepted 不代表送达。早到回调可能在 metadata 登记前被拒绝，登记后 exact lookup 会回补；查询为 false 时保持 RUNNING 并等待通知。W02 的 Room lookup/服务通知和 actor 授权尚未接线。
+- `turnTimeoutMillis` 限制活动模型请求；用户暂停或 AskUser 等待不计入活动时间，工具继续由 `toolTimeoutMillis` 限制。工具超时的失败结果仍保留原 tool call ID 配对。
+- 变更文件：`core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/main/kotlin/com/elymbot/core/agent/AgentControlCoordinator.kt`、`core/src/main/kotlin/com/elymbot/core/contract/AgentRuntimeControl.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt`、本 Feedback。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| Core 同轮控制与 AskUser Runtime 集成 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --tests com.elymbot.core.agent.AgentControlCoordinatorTest --tests com.elymbot.core.tool.AskUserQuestionToolSourceTest --tests com.elymbot.core.tool.ToolRegistryTest --tests com.elymbot.core.tool.ReplyToolSourceTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Core JVM worktree | 最终通过 79/79：ReActAgentRuntimeTest 43、AgentControlCoordinatorTest 7、AskUserQuestionToolSourceTest 5、ToolRegistryTest 13、ReplyToolSourceTest 11；0 失败、0 错误、0 跳过。覆盖精确 durable gate、未送达等待不进入 WAITING、早到通知回补一次、取消、Pause/Resume safe boundary、Steering 闭合未执行调用、Stop 优先、并行 execution 隔离、Reply/ToolQuery 与上下文超限恢复。首次集成运行发现旧夹具依赖整轮 timeout；按 active-step 语义调整为模型 active timeout、AskUser 挂起不计时及 tool timeout 配对后复验通过。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt`、`core/src/test/kotlin/com/elymbot/core/tool/AskUserQuestionToolSourceTest.kt`、`core/src/test/kotlin/com/elymbot/core/tool/ToolRegistryTest.kt`、`core/src/test/kotlin/com/elymbot/core/tool/ReplyToolSourceTest.kt` |
+| Core 生产源码编译 | `gradlew.bat :core:compileKotlin --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Core JVM worktree | BUILD SUCCESSFUL。只见既有 OpenAI gateway Kotlin 命名/冗余分支警告。 | `core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/main/kotlin/com/elymbot/core/agent/AgentControlCoordinator.kt`、`core/src/main/kotlin/com/elymbot/core/contract/AgentRuntimeControl.kt` |
+| 本阶段差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt core/src/main/kotlin/com/elymbot/core/agent/AgentControlCoordinator.kt core/src/main/kotlin/com/elymbot/core/contract/AgentRuntimeControl.kt core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 隔离工作树；Windows | 通过，无空白错误。 | 上述 W01 文件 |
+
+### 2026-12-06 · Hydrogen 返审修复：控制竞态与视觉活动步骤
+
+- AskUser 精确投递待确认期间，新的 Steer 在 `RUNNING` 或已暂停状态都返回受控 `REENTRANT`，不会被接受后又回到该问题的送达等待。暂停/恢复仍然有效；精确回执只会在宿主 durable 查询或送达通知确认后使单写者进入 `WAITING_FOR_ANSWER`。Stop 可以覆盖回执与排队动作的并发；控制 ID 账本满 128 项时仍接受 Stop。
+- 工具批次出现可纠偏 Reply 拒绝且 AskUser 已成功提交时，先登记 AskUser exact ID、查询/等待送达并消费答案，再进入 Reply 纠偏。助手工具批次与 Reply、AskUser 结果都先按原 call ID 配对。精确 lookup、通知和 Stop 并发时 Stop 优先，未产生 `WAITING_FOR_ANSWER`。
+- Stop 与所有终态在 Coordinator 锁内线性化：若 Stop 在结算前已接受，最终事件为 `INTERRUPTED`，不会被正常完成、主模型失败或上下文错误覆盖。工具执行过程中接受 Stop 时，已开始操作保留其实际结果，未开始的调用逐一闭合后停止。上下文超限恢复正在生成摘要时收到 Stop，会在恢复完成后的安全边界停止且不重试主模型；回复回退提交已启动时保留提交结果，再以 `INTERRUPTED` 结算。
+- 视觉转述请求复用 Core 活动步骤的单次超时、取消竞争与控制唤醒。Pause/Stop 会取消正在进行的视觉请求；Resume 会重启未产生外部副作用的视觉请求后继续主模型。
+- 完整 W01 文件清单仍为：`core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/main/kotlin/com/elymbot/core/agent/AgentControlCoordinator.kt`、`core/src/main/kotlin/com/elymbot/core/contract/AgentRuntimeControl.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt`、本 Feedback。本次返审未改主工作树或 W02/W03/W04/W05/W06 所有者路径；隔离树中既有 W03 文件变更均保留。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| Hydrogen 返审定向回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --tests com.elymbot.core.agent.AgentControlCoordinatorTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，64/64：ReActAgentRuntimeTest 54、AgentControlCoordinatorTest 10；0 失败、0 错误、0 跳过。覆盖 AskUser pending 时 Steer 拒绝、Pause/Resume 与精确回执、同批次 Reply 纠偏和 AskUser 配对、送达/Stop 竞态、Stop 与终态结算/模型失败/最终 Reply 失败/回退提交/ContextLimit 压缩/工具上限、视觉活动请求 timeout/Pause retry/Stop cancel、AskUser 挂起不计活动超时、活动模型单步超时及工具超时结果配对。首次运行发现测试 helper 的 trailing lambda 绑定到新增 lookup callback，改为显式 `onSubmitted` 后复验通过。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt` |
+| Core 编译与测试夹具编译 | `gradlew.bat :core:compileTestKotlin --offline --no-daemon --console=plain`；最终定向测试亦执行生产/测试编译 | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | 编译通过。首次夹具编译发现重复 `ReplySubmitter` import，删除重复项后编译与最终测试均通过。所有命令 `--offline`；未执行 App、AAR、ADB、模拟器或真机验证。 | 本节所列 W01 Core 源码和测试 |
+| 返审批次差异检查 | `git diff --check` 对已跟踪 W01 文件；PowerShell 对完整六文件 allowlist 逐行检查尾随空格 | 隔离工作树；Windows | 通过。Feedback UTF-8 文本未发现替换字符。W01 允许变更范围为以上六个文件；构建输出位于忽略的本地 `build/` 目录。 | 上述 W01 文件 |
+
+### 2026-12-06 · Hydrogen 复审窄项：Reply 批次结算与视觉恢复快照
+
+- 保留 Stop 在批次结算首位；随后先处理当批 Reply 实际失败、工具调用上限、真实 Reply 接受及 AskUser 精确送达。只有这些事实结算后才消费 Steering。已接受 Reply 会清除先前可纠偏拒绝状态和纠偏指令；当前仍存在可纠偏拒绝时，在处理 Steering 前保留一次纠偏机会，并将 Steering 一并附入下一次同轮请求。不可重试的拒绝、Reply 执行失败和工具上限不会被 Steering 覆盖。
+- AskUser submission 仍须按准确 execution key + submission ID 查/等 durable `DELIVERED && historyVisibilityGate`；同批次等待发生在 Steering 结算前，未以 submission Accepted 替代真实送达事实。
+- 视觉请求在暂停状态被 Steering/Answer 恢复时，先发 `RUNNING` 快照，再把控制消息并入输入并重试视觉步骤。现有 Pause/Resume 及 Stop 行为继续通过同一活动步骤入口处理。
+- 本轮新增两个 ReAct 回归：先发生可纠偏 Reply 拒绝、下一批真实 Reply 接受后在后续工具前收到 Steering，最终允许正常结束且保留工具 call ID 配对；真实 `STALE_ATTEMPT` 拒绝加 Steering 仍以协议失败收口，不会再调用模型掩盖拒绝。已有暂停视觉夹具现在断言 PAUSED 后紧接 RUNNING 快照以及转向文本仍进入主模型输入。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| Hydrogen 窄项 ReAct/Coordinator 定向回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --tests com.elymbot.core.agent.AgentControlCoordinatorTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，66/66：ReActAgentRuntimeTest 56、AgentControlCoordinatorTest 10；0 失败、0 错误、0 跳过。首次运行出现两处测试断言夹具误判（历史批次累计消息、分开的文本段），调整为按 call ID 定位批次并合并文本段后复验通过。未重跑 W03 专属测试类。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt` |
+| 本轮工作区范围 | `git diff --check` 与既有六文件 allowlist 对照 | 隔离工作树；Windows | 未改变 W01 六文件 allowlist；未改主工作树或 W02/W03/W04/W05/W06 所有者路径。命令离线运行，未执行 App/AAR/APK 构建、ADB、模拟器或真机验证。 | 六个 W01 文件 |
+
 ## 限制与待验
 
-- Checklist 的 A03/A04/A05、A07/A08/A10 尚未完成；控制 DTO 尚未接入同轮运行状态机或宿主持久化。不能据此宣称 AskUser、暂停恢复、Stop 优先或跨进程续跑已可用。
+- Checklist 的 A03/A04/A05、A07/A08/A10 尚未完成。Core 同进程状态机和 JVM fake 已通过；W02 尚未把 `AgentRuntimeControl` 接入会话服务、持久 AskUser delivery lookup、入站 actor 授权与会话队列。跨进程暂停/问答续跑及 continuation checkpoint 仍未实现。
 - App 需由 W02 在穷尽 `AgentEvent` 的分支中接收 `AgentEvent.Snapshot` 并聚合跨会话状态。此批未做 App 构建。
-- 插件工具 ToolQuery 成功凭据与执行时权限复核已在 Core ReAct runtime 接通；跨进程续跑 checkpoint、AskUser/暂停恢复仍未接入。脱敏进度文本暂未进入 AgentEvent（本批保留事件构造 ABI 与 active 状态），后续由 W02 消费方案再接。平台 source/scope 与 auto-login 能力只有 Core contract，W02/W04 的宿主、插件持久化和 UI 接线尚待交付。未做 App 构建、插件 AAR 实际链接、模拟器或真机验证。
+- 插件工具 ToolQuery 成功凭据与执行时权限复核已在 Core ReAct runtime 接通；脱敏工具进度未加入 `AgentEvent`，本批保留旧构造/消费 ABI。平台 source/scope 与 auto-login 能力只有 Core contract，W02/W04 的宿主、插件持久化和 UI 接线尚待交付。本阶段在隔离 worktree 做了 Core JVM 验证；没有对本批 Runtime 接线做 App 构建、插件 AAR 实际链接、模拟器或真机验证。

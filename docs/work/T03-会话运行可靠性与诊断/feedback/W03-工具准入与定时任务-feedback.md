@@ -21,6 +21,23 @@
 
 ## 限制与待验
 
-- 本反馈只冻结 Core ToolQuery/registry 首批，不代表 T03.07 或 W03 完成。W01 仍需接入每次模型请求的定义广告、receipt 累积、结构化 Reply 纠偏和实际进度事件；该真实 ReAct 链路尚未验证。
+- 本反馈只冻结 Core ToolQuery/registry 首批，不代表 T03.07 或 W03 完成。当前 ReAct 已按每次模型请求广告定义、累积成功查询 receipt，并按结构化错误码纠偏 Reply；其 Core 合成链路由 W01 验证。`onProgress` 仍未接到文本进度事件。
 - App `AppToolAccessPolicy` 尚未接入当前安装状态、host-attested owner scope 和实时策略，因此当前 Core 测试只验证策略端口和合成策略。未验证 Android 构建、插件组合、模拟器或真机。
 - T03.08 的只读文件根、结果文件缓存及 W05 清理贡献者接口，以及 T03.09 的定时任务免确认、状态回执和宿主接入尚未实施；等待后续 W03 复派。
+
+### 2026-12-06 · T03.02 AskUserQuestion Core 工具端口
+
+- 新增内部 `AskUserQuestionToolSource`，接受一个问题和可选的 0–3 个建议，按当前 `ToolExecutionContext` 构造一条普通 `ReplySubmission`，复用传入的宿主 `ReplySubmitter`、路由授权和幂等坐标。问题和选项合并为一条 reply；source 不直接等待、不另发消息、不改变既有送达门禁。
+- 只有 `ReplySubmissionResult.Accepted` 返回唯一、非空 `submissionMessageId` 时，source 才附加 `AskUserSubmissionMetadata(executionKey, submissionMessageId)`。ID 只放在内部 Core metadata，不进入工具结果文本。无 ID、多 ID 或空 ID 返回带不确定副作用的失败；Rejected 与 Failed 沿用 Reply 的拒绝/未知结果区分，不产生等待 metadata。
+- Registry 仅从 owner 为 Host 且 source 类型精确为 `AskUserQuestionToolSource` 的成功结果提取该 metadata，并放进 `ToolRegistryExecution.askUserSubmission`。提取先于 materializer，随后从模型可见结果中清除 body metadata，因此 `copy()` 不丢失可信 ID、模型结果也看不到 ID；普通 Reply 或插件即使附带相同内部字段也不会被 Registry 信任。
+- 本批变更文件：`core/src/main/kotlin/com/elymbot/core/contract/ToolContracts.kt`、`core/src/main/kotlin/com/elymbot/core/tool/AskUserQuestionToolSource.kt`、`core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt`、`core/src/test/kotlin/com/elymbot/core/tool/AskUserQuestionToolSourceTest.kt`。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| T03.02 AskUserQuestion Core port（未接 Runtime 等待） | `gradlew.bat :core:test --tests com.elymbot.core.tool.AskUserQuestionToolSourceTest --tests com.elymbot.core.tool.ToolRegistryTest --tests com.elymbot.core.tool.ReplyToolSourceTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；Core JVM | 最终复跑通过。合成测试覆盖无选项与三选项格式、超 3 项时不提交、Rejected/Failed/抛出异常/无唯一 ID 时不产生等待 metadata、稳定执行键与 submission ID、materializer copy 后保留可信 wrapper metadata 且不向 materializer/model 公开、旧 Reply 与插件伪造 metadata 均不被接受。首轮编译发现新文件导入不存在的 JSON 扩展，修正后最终运行通过。 | `core/src/test/kotlin/com/elymbot/core/tool/AskUserQuestionToolSourceTest.kt`、`core/src/test/kotlin/com/elymbot/core/tool/ToolRegistryTest.kt`、`core/src/test/kotlin/com/elymbot/core/tool/ReplyToolSourceTest.kt` |
+
+### AskUser 等待接线
+
+- W01 Runtime 尚未注册该 source 或消费 `ToolRegistryExecution.askUserSubmission`；该 Core port 不能单独实现等待。下一批由 W01 在单写者运行状态处理登记与等待，仅 W02 精确 `(executionKey, submissionMessageId)` 的持久投递事实 `DELIVERED && historyVisibilityGate` 可触发等待。
+- W02 已确认会对真实 AskUser prompt 精确 ID 发通知，并将于后续批次提供登记后查询/回补 durable gate 的宿主接线。Accepted/排队状态不等于送达，也不会在本批触发暂停。
+- App 实际路由、数据持久层及真实送达未在本批验证；未运行 Android 构建、仪器测试、模拟器或真机。

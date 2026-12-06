@@ -2,6 +2,7 @@ package com.elymbot.core.tool
 
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.BuiltInOnlyToolAccessPolicy
+import com.elymbot.core.contract.AskUserSubmissionMetadata
 import com.elymbot.core.contract.ToolAccessContext
 import com.elymbot.core.contract.ToolAccessDecision
 import com.elymbot.core.contract.ToolAccessDenial
@@ -140,14 +141,18 @@ class ToolRegistry(
         if (call.name == ToolQueryToolSource.TOOL_NAME && pluginToolsRequireQuery) {
             return executeToolQuery(call, context, onExecutionState)
         }
+        var askUserSubmission: AskUserSubmissionMetadata? = null
+        val materialization = executeMaterializedInternal(
+            call = call,
+            context = context,
+            queryReceipts = queryReceipts,
+            onExecutionState = onExecutionState,
+            onProgress = onProgress,
+            onTrustedAskUserSubmission = { askUserSubmission = it },
+        )
         return ToolRegistryExecution(
-            materialization = executeMaterializedInternal(
-                call = call,
-                context = context,
-                queryReceipts = queryReceipts,
-                onExecutionState = onExecutionState,
-                onProgress = onProgress,
-            ),
+            materialization = materialization,
+            askUserSubmission = askUserSubmission,
         )
     }
 
@@ -157,6 +162,7 @@ class ToolRegistry(
         queryReceipts: Set<ToolQueryReceipt>,
         onExecutionState: suspend (Boolean) -> Unit,
         onProgress: suspend (ToolProgress) -> Unit,
+        onTrustedAskUserSubmission: (AskUserSubmissionMetadata) -> Unit,
     ): ToolResultMaterialization {
         if (call.callId.isBlank()) {
             return inlineMaterialization(rejected(
@@ -256,16 +262,20 @@ class ToolRegistry(
                 }
             }
         }
+        if (isTrustedAskUserQuestion(registration) && executionResult.status == ToolResultStatus.SUCCESS) {
+            executionResult.askUserSubmission?.let(onTrustedAskUserSubmission)
+        }
+        val resultForMaterializer = executionResult.withoutAskUserSubmission()
         if (isTrustedToolResultReader(registration)) {
-            return inlineMaterialization(executionResult)
+            return inlineMaterialization(resultForMaterializer)
         }
         val materialization = try {
-            resultMaterializer.materialize(registeredContext, executionResult)
+            resultMaterializer.materialize(registeredContext, resultForMaterializer)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             ToolResultMaterialization(
-                modelResult = executionResult.copy(
+                modelResult = resultForMaterializer.copy(
                     content = "The tool result could not be stored. The action may have taken effect; check its state before repeating it.",
                 ),
                 persistenceStatus = ToolResultPersistenceStatus.FAILED,
@@ -570,6 +580,10 @@ class ToolRegistry(
         registration.owner == ToolRegistrationOwner.Host &&
             registration.source.javaClass == ToolResultReadToolSource::class.java
 
+    private fun isTrustedAskUserQuestion(registration: ToolRegistration): Boolean =
+        registration.owner == ToolRegistrationOwner.Host &&
+            registration.source.javaClass == AskUserQuestionToolSource::class.java
+
     private fun validateArguments(definition: ToolDefinition, raw: String): ValidationIssue? {
         val schema = parseSchema(definition.parametersJsonSchema)
             ?: return ValidationIssue("Tool schema is invalid.", ToolExecutionErrorCode.INVALID_SCHEMA)
@@ -849,6 +863,7 @@ class ToolRegistry(
 internal data class ToolRegistryExecution(
     val materialization: ToolResultMaterialization,
     val queryReceipts: Set<ToolQueryReceipt> = emptySet(),
+    val askUserSubmission: AskUserSubmissionMetadata? = null,
 )
 
 private data class ToolQueryItem(val toolName: String, val status: String)
