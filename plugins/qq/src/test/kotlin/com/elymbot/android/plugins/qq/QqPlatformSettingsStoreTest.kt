@@ -7,6 +7,8 @@ import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
+import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
+import com.elymbot.core.contract.QqAutoLoginSettingsUpdateResult
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
@@ -31,6 +33,7 @@ class QqPlatformSettingsStoreTest {
             val store = QqPlatformSettingsStore(directory)
             assertEquals(7, store.settings.value.revision)
             assertEquals(0, store.commandSettings.value.revision)
+            assertEquals(QqAutoLoginSettingsSnapshot(0, enabled = true), store.autoLoginSettings.value)
             assertEquals(true, store.commandSettings.value.settings.pluginCommandsAdminOnlyEnabled)
             assertEquals(true, store.commandSettings.value.settings.replyWhenPermissionDenied)
 
@@ -43,6 +46,7 @@ class QqPlatformSettingsStoreTest {
             val afterMainUpdate = QqPlatformSettingsStore(directory)
             assertEquals(false, afterMainUpdate.settings.value.settings.whitelistEnabled)
             assertEquals(0, afterMainUpdate.commandSettings.value.revision)
+            assertEquals(QqAutoLoginSettingsSnapshot(0, enabled = true), afterMainUpdate.autoLoginSettings.value)
             assertEquals(true, afterMainUpdate.commandSettings.value.settings.pluginCommandsAdminOnlyEnabled)
             assertEquals(true, afterMainUpdate.commandSettings.value.settings.replyWhenPermissionDenied)
 
@@ -55,9 +59,53 @@ class QqPlatformSettingsStoreTest {
             val reloaded = QqPlatformSettingsStore(directory)
             assertEquals(8, reloaded.settings.value.revision)
             assertEquals(1, reloaded.commandSettings.value.revision)
+            assertEquals(QqAutoLoginSettingsSnapshot(0, enabled = true), reloaded.autoLoginSettings.value)
             assertEquals(false, reloaded.settings.value.settings.whitelistEnabled)
             assertEquals(true, reloaded.commandSettings.value.settings.pluginCommandsAdminOnlyEnabled)
             assertEquals(false, reloaded.commandSettings.value.settings.replyWhenPermissionDenied)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun autoLoginUsesIndependentRevisionAndPersistsWithoutChangingOtherSettings() = runBlocking {
+        val directory = Files.createTempDirectory("qq-auto-login-settings-test").toFile()
+        try {
+            val store = QqPlatformSettingsStore(directory)
+            val saved = store.updateAutoLogin(enabled = false, expectedRevision = 0)
+
+            assertEquals(
+                QqAutoLoginSettingsUpdateResult.Saved(QqAutoLoginSettingsSnapshot(1, enabled = false)),
+                saved,
+            )
+            assertEquals(0, store.settings.value.revision)
+            assertEquals(0, store.commandSettings.value.revision)
+            assertTrue(
+                store.updateSettings(
+                    expectedRevision = 0,
+                    settings = store.settings.value.settings.copy(whitelistEnabled = false),
+                ) is QqPlatformSettingsUpdateResult.Saved,
+            )
+            assertTrue(
+                store.updateCommandSettings(
+                    expectedRevision = 0,
+                    settings = QqPlatformCommandSettings(pluginCommandsAdminOnlyEnabled = false),
+                ) is QqPlatformCommandSettingsUpdateResult.Saved,
+            )
+
+            val reloaded = QqPlatformSettingsStore(directory)
+            assertEquals(QqAutoLoginSettingsSnapshot(1, enabled = false), reloaded.autoLoginSettings.value)
+            assertEquals(1, reloaded.settings.value.revision)
+            assertEquals(1, reloaded.commandSettings.value.revision)
+            assertEquals(
+                QqAutoLoginSettingsUpdateResult.Conflict(QqAutoLoginSettingsSnapshot(1, enabled = false)),
+                reloaded.updateAutoLogin(enabled = true, expectedRevision = 0),
+            )
+            assertEquals(
+                QqAutoLoginSettingsUpdateResult.Saved(QqAutoLoginSettingsSnapshot(2, enabled = true)),
+                reloaded.updateAutoLogin(enabled = true, expectedRevision = 1),
+            )
         } finally {
             directory.deleteRecursively()
         }
@@ -102,6 +150,7 @@ class QqPlatformSettingsStoreTest {
                 Charsets.UTF_8,
             )
             val explicit = QqPlatformSettingsStore(directory)
+            assertEquals(QqAutoLoginSettingsSnapshot(0, enabled = true), explicit.autoLoginSettings.value)
             assertEquals(true, explicit.settings.value.settings.ignoreSelfMessageEnabled)
             assertEquals(false, explicit.settings.value.settings.adminGroupBypassWhitelistEnabled)
             assertEquals(false, explicit.settings.value.settings.adminPrivateBypassWhitelistEnabled)
@@ -227,6 +276,8 @@ class QqPlatformSettingsStoreTest {
             assertEquals(1, json.getValue("revision").jsonPrimitive.int)
             assertEquals(false, settingsJson.getValue("ignoreAtAllEventEnabled").jsonPrimitive.boolean)
             assertEquals(true, settingsJson.getValue("replyOnAtOnlyEnabled").jsonPrimitive.boolean)
+            assertEquals(0, json.getValue("autoLoginRevision").jsonPrimitive.int)
+            assertEquals(true, json.getValue("autoLoginEnabled").jsonPrimitive.boolean)
             assertEquals(saved.snapshot, QqPlatformSettingsStore(directory).settings.value)
         } finally {
             directory.deleteRecursively()

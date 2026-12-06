@@ -25,6 +25,9 @@ import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
+import com.elymbot.core.contract.QqAutoLoginSettingsHandle
+import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
+import com.elymbot.core.contract.QqAutoLoginSettingsUpdateResult
 import com.elymbot.core.contract.QqInboundCandidateObservationSink
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformCommandSettingsHandle
@@ -131,7 +134,8 @@ internal class QqPlatformPluginHandleImpl(
     private val runtimeAssetPreparationOverride: (suspend () -> Unit)? = null,
     private val oneBotServerStartOverride: (() -> Unit)? = null,
     private val loginApiOverride: QqNapCatLoginApi? = null,
-) : PlatformPluginHandle, QqPlatformSettingsHandle, QqPlatformCommandSettingsHandle {
+    private val oneBotPortOverride: Int? = null,
+) : PlatformPluginHandle, QqPlatformSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle {
     private val dataDirectory = context.dataDirectory.canonicalFile
     private val assets = QqRuntimeAssets(dataDirectory, resourceLoader)
     private val settingsStore = QqPlatformSettingsStore(dataDirectory)
@@ -171,6 +175,11 @@ internal class QqPlatformPluginHandleImpl(
     private var runtimeHost: PlatformRuntimeHost? = null
 
     @Volatile
+    private var manualLoginWaitGeneration: Long? = null
+
+    private var nextManualLoginWaitGeneration = 0L
+
+    @Volatile
     private var activeInboundSink: PlatformInboundSink? = null
 
     @Volatile
@@ -202,6 +211,7 @@ internal class QqPlatformPluginHandleImpl(
     override val state: StateFlow<PlatformRuntimeState> = mutableState.asStateFlow()
     override val settings: StateFlow<QqPlatformSettingsSnapshot> = settingsStore.settings
     override val commandSettings: StateFlow<QqPlatformCommandSettingsSnapshot> = settingsStore.commandSettings
+    override val autoLoginSettings: StateFlow<QqAutoLoginSettingsSnapshot> = settingsStore.autoLoginSettings
 
     override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) {
         operationMutex.withLock {
@@ -209,36 +219,39 @@ internal class QqPlatformPluginHandleImpl(
             this.runtimeHost = runtimeHost
             this.activeInboundSink = inboundSink
             if (guestProcess?.isAlive == true) return@withLock
-            try {
-                startGuestLocked(runtimeHost)
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { stopGuestLocked() }
-                throw cancelled
-            } catch (failure: Exception) {
-                cleanupAfterFailure()
-                synchronized(startupStateLock) {
-                    if (!closed.get()) {
-                        mutableState.value = PlatformRuntimeState(
-                            phase = PlatformRuntimePhase.FAILED,
-                            failure = PlatformRuntimeFailure(
-                                reason = if (failure is QqRuntimePreparationException) {
-                                    PlatformRuntimeFailureReason.ASSET_PREPARATION
-                                } else {
-                                    PlatformRuntimeFailureReason.STARTUP
-                                },
-                                retryable = true,
-                            ),
-                        )
-                    }
-                }
-                throw failure
+            if (!settingsStore.autoLoginSettings.value.enabled) {
+                manualLoginWaitGeneration = ++nextManualLoginWaitGeneration
+                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN)
+                return@withLock
             }
+            manualLoginWaitGeneration = null
+            startGuestWithFailureHandlingLocked(runtimeHost)
         }
     }
 
     override suspend fun refreshLogin() {
-        check(guestProcess?.isAlive == true) { "QQ runtime is not running" }
-        val attempt = startupProgress.currentAttempt() ?: return
+        val requestedManualLoginWaitGeneration = manualLoginWaitGeneration
+        var startedForManualLogin = false
+        var activeAttempt: Long? = null
+        operationMutex.withLock {
+            check(!closed.get()) { "QQ plugin installation is closed" }
+            if (guestProcess?.isAlive != true) {
+                if (requestedManualLoginWaitGeneration == null ||
+                    requestedManualLoginWaitGeneration != manualLoginWaitGeneration ||
+                    mutableState.value.phase != PlatformRuntimePhase.WAITING_FOR_LOGIN
+                ) {
+                    throw IllegalStateException("QQ runtime is not waiting for manual login")
+                }
+                val host = runtimeHost ?: throw IllegalStateException("QQ runtime host is unavailable")
+                manualLoginWaitGeneration = null
+                startGuestWithFailureHandlingLocked(host)
+                startedForManualLogin = true
+            } else {
+                activeAttempt = startupProgress.currentAttempt()
+            }
+        }
+        if (startedForManualLogin) return
+        val attempt = activeAttempt ?: return
         clearQrChallengeCache()
         inboundAdapter.clearStashes()
         synchronized(startupStateLock) {
@@ -469,6 +482,17 @@ internal class QqPlatformPluginHandleImpl(
         return result
     }
 
+    override suspend fun updateAutoLogin(
+        enabled: Boolean,
+        expectedRevision: Long,
+    ): QqAutoLoginSettingsUpdateResult = if (closed.get()) {
+        QqAutoLoginSettingsUpdateResult.Rejected(
+            com.elymbot.core.contract.QqAutoLoginSettingsRejection.STORE_UNAVAILABLE,
+        )
+    } else {
+        settingsStore.updateAutoLogin(enabled, expectedRevision)
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         inboundAdapter.clearStashes()
@@ -476,6 +500,7 @@ internal class QqPlatformPluginHandleImpl(
             startupProgress.invalidate()
             mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPING)
         }
+        manualLoginWaitGeneration = null
         oneBotServer?.close()
         val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         cleanupScope.launch {
@@ -514,6 +539,7 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     private suspend fun startGuestLocked(host: PlatformRuntimeHost) {
+        manualLoginWaitGeneration = null
         val attempt = synchronized(startupStateLock) {
             check(!closed.get()) { "QQ plugin installation is closed" }
             val currentAttempt = startupProgress.begin()
@@ -558,11 +584,20 @@ internal class QqPlatformPluginHandleImpl(
     private fun ensureOneBotServer(attempt: Long) {
         if (oneBotServer?.isConnected == true || oneBotServer != null) return
         if (activeInboundSink == null) throw IllegalStateException("QQ inbound sink is unavailable")
-        val server = QqOneBotReverseWebSocketServer(
-            onEvent = ::acceptOneBotPayload,
-            onConnectionChanged = { connected -> onOneBotConnectionChanged(attempt, connected) },
-            token = assets.oneBotToken(),
-        )
+        val server = if (oneBotPortOverride == null) {
+            QqOneBotReverseWebSocketServer(
+                onEvent = ::acceptOneBotPayload,
+                onConnectionChanged = { connected -> onOneBotConnectionChanged(attempt, connected) },
+                token = assets.oneBotToken(),
+            )
+        } else {
+            QqOneBotReverseWebSocketServer(
+                onEvent = ::acceptOneBotPayload,
+                onConnectionChanged = { connected -> onOneBotConnectionChanged(attempt, connected) },
+                token = assets.oneBotToken(),
+                port = oneBotPortOverride,
+            )
+        }
         server.start(runtimeScope)
         oneBotServer = server
     }
@@ -792,6 +827,7 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     private suspend fun stopGuestLocked() {
+        manualLoginWaitGeneration = null
         synchronized(startupStateLock) {
             startupProgress.invalidate()
         }
@@ -846,6 +882,33 @@ internal class QqPlatformPluginHandleImpl(
             stashReplayJob?.cancel()
             stashReplayJob = null
             guestProcess = null
+        }
+    }
+
+    private suspend fun startGuestWithFailureHandlingLocked(host: PlatformRuntimeHost) {
+        try {
+            startGuestLocked(host)
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { stopGuestLocked() }
+            throw cancelled
+        } catch (failure: Exception) {
+            withContext(NonCancellable) { cleanupAfterFailure() }
+            synchronized(startupStateLock) {
+                if (!closed.get()) {
+                    mutableState.value = PlatformRuntimeState(
+                        phase = PlatformRuntimePhase.FAILED,
+                        failure = PlatformRuntimeFailure(
+                            reason = if (failure is QqRuntimePreparationException) {
+                                PlatformRuntimeFailureReason.ASSET_PREPARATION
+                            } else {
+                                PlatformRuntimeFailureReason.STARTUP
+                            },
+                            retryable = true,
+                        ),
+                    )
+                }
+            }
+            throw failure
         }
     }
 
