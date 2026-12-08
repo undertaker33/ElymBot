@@ -55,11 +55,23 @@
 - 曾到达 `CONNECTED` 的运行若被踢出或登录过期进入 `WAITING_FOR_LOGIN`/`STARTING`，在 guest 仍活跃且不是无 guest 的自动登录关闭等待时恢复 2 秒 status/QR 轮询；每次轮询都执行登录态与 OneBot 身份复核。新增挂起 `get_login_info` 时送达不健康心跳、已连接后掉回 QR 并轮询到新二维码、logout 确认期间挂起账号核验三项合成回归。
 - **2026-12-06，QR 中间态复审窄修复。** 在当前启动 attempt 中记录已观察到的 `WAITING_FOR_LOGIN`/`STARTING` 登录 episode；monitor 随后即使看到 `CONNECTING`（NapCat 报告 `isLogin=true/coreReady=false`，或 QR/status 检查短暂失败）仍清除本地 `reachedConnected` 并继续 2 秒轮询。只有核验恢复到 `CONNECTED` 才清除此标记；新启动、显式停止、guest 退出也清除。手动 QR 刷新提交状态后唤醒 monitor，避免稳定连接原本的事件等待延迟下一次检查。既有 QR 用例现覆盖 QR1→QR2→登录已发生但 core 未就绪→core 与 OneBot 身份就绪的完整顺序，并确认恢复稳定后停止 REST 轮询；不发送额外 heartbeat。
 - **2026-12-06，Hydrogen 窄复审返工。** 登录 episode 使用单调绝对 2 秒下次轮询期限；旧 WebSocket 的早到 heartbeat wake 只触发重读事件状态，不重置期限。状态请求完成且 episode 仍有效后才重排期限；退出 episode 或恢复 CONNECTED 时清除期限，稳定连接和普通断连仍走事件路径。活跃 guest 上的显式 `refreshLogin()` 在 `startupStateLock` 内递增观察 revision、建立当前 episode、取消旧账号 backfill 并进入 `CONNECTING`/清空账号，然后才调用 refresh API；同一 observation snapshot 约束随后状态回读，旧 RPC 无法覆盖刷新后的状态。成功或失败的外部刷新会在 finally 对仍有效的 attempt 唤醒 monitor；stop/logout 使 attempt 失效后不会由旧刷新唤醒或提交。无 guest 的自动登录关闭等待分支不变。既有 QR 用例现用首次 RefreshQRcode 合成异常验证失败路径，并以每 300 ms 在线 heartbeat 压测 QR2→`coreReady=false`→`coreReady=true`；连接稳定后 heartbeat 继续而 REST 轮询停止。monitor 类 4/4 通过。
-- 有界重试/退避/熔断和手动重试仍待后续 W04 批次。当前 Core/App 尚无网络恢复可选事件接口，切网恢复待 W01/W05 提供宿主信号后接入；建议由 per-start host 暴露仅在网络从不可用转为可用时发出的可选 Flow，QQ 消费后执行一次状态及账号复核，不修改既有 `PlatformRuntimeHost` ABI。稳定连接无轮询、状态退化和恢复均为合成验证，仍需总控在固定 NapCat 版本及真机验证。
+- 当前 Core/App 尚无网络恢复可选事件接口，切网恢复待 W01/W05 提供宿主信号后接入；建议由 per-start host 暴露仅在网络从不可用转为可用时发出的可选 Flow，QQ 消费后执行一次状态及账号复核，不修改既有 `PlatformRuntimeHost` ABI。稳定连接无轮询、状态退化和恢复均为合成验证，仍需总控在固定 NapCat 版本及真机验证。
+
+## Guest 退出后的有界恢复
+
+- **2026-12-07，T03.10 guest 退出恢复批次完成。** 仅当当前启动代次的 PRoot guest 实际退出、自动登录仍开启且当前 host/sink 仍有效时，QQ 才启动一个可取消的恢复作业。等待恢复期间维持 `CONNECTING` 和可重试 connection failure，清空已失效账号投影以保留 App 的活动服务阶段；不会伪造 `CONNECTED`，也不在恢复等待期间启动 guest。
+- 最多自动重启 3 次，退避分别为 1 秒、3 秒和 8 秒；guest 再次退出或启动本身失败都会消耗同一预算。超过上限进入可手动重试的 `FAILED` 熔断状态。恢复 guest 连续 `CONNECTED` 60 秒后清零连续失败数。guest 启动复用正常入口及保存的 NapCat 本地会话，不强制刷新二维码。
+- 自动登录关闭时不安排自动重启。用户手动启动仍走现有自动登录关闭路径并等待明确登录刷新；手动 `start()` 从熔断 `FAILED` 重置预算。显式 `stop()`、`logout()`、关闭及新操作代次会取消旧恢复作业并阻止其启动 guest。恢复前再次检查当前代次、自动登录偏好和当前 host/sink。
+- 本批独占改动：`plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqPluginEntrypoint.kt`、`plugins/qq/src/test/kotlin/com/elymbot/android/plugins/qq/QqPlatformPluginHandleRetryTest.kt` 与本 Feedback。未改 Core/App/W01/W02/W05/W06 文件、公共 ABI 或运行资产，不需要更新资产摘要。
+- 合成回归覆盖进程退出后的 1/3/8 秒重启与上限熔断、手动重试重置、恢复启动失败时 progress 清理及熔断、显式停止取消待恢复，以及自动登录关闭时不恢复且可手动启动。验证命令：`$sdkPath = Join-Path $env:LOCALAPPDATA 'Android\Sdk'; $env:ANDROID_HOME = $sdkPath; .\gradlew.bat :plugins:qq:testDebugUnitTest --offline --no-daemon --console=plain --tests '*QqPlatformPluginHandleRetryTest'`。首跑因测试文件缺少 `kotlinx.coroutines.flow.first` 导入而在测试编译失败；补齐后 BUILD SUCCESSFUL，7/7 通过，0 失败、错误或跳过。运行环境为 Windows JVM 单元测试及临时 Android SDK 环境变量；未写入 `local.properties`。
+- **2026-12-08，Hydrogen 复审两项恢复竞态返工。** 恢复启动捕获本次 startup attempt；若 Stop/Logout 在资产或 guest launch 挂起期间取消恢复作业，取消处理在 `NonCancellable` 中重新取得 operation lock，仅当同一 attempt 仍 current 时关闭 OneBot listener、停止迟到返回的 guest、清 progress 并归并状态。attempt 已被新操作替换时不清理新代资源。
+- 退出处理现在在同一 `operationMutex` 临界区内完成 guest 资源清理并启动 lazy recovery job。自动登录关闭或 Logout 不再可能插入“CONNECTING 已发布但 recovery job 尚未登记”的空窗。无活 guest 的 Logout 总是使 NapCat API credential 失效；若状态仍为 PREPARING/STARTING/CONNECTING/CONNECTED 则收敛为可重试 FAILED 并清除残余 listener/progress，STOPPED 与已有 WAITING_FOR_LOGIN 保持可用。
+- 新增合成回归：恢复 guest launch 被 Stop 取消时检查已绑定 loopback OneBot listener 释放、迟到 guest 被停止和启动 progress 清空；使用调度门闩证明自动登录关闭要等 recovery job 登记后才拿锁并转入 WAITING_FOR_LOGIN；guest exit 后无活 guest 的 Logout 取消待恢复、收敛到 FAILED，并在后续启动时重新认证 API credential。最终定向类 10/10 通过，0 失败、错误或跳过。测试编译首跑发现 helper trailing lambda 参数顺序与缺失 `yield` 导入，修正后复跑通过；生产 Kotlin 编译通过。
+- 本批未执行真实 QQ、设备、账号或网络操作。现有状态投影只有通用 `CONNECTING`/`FAILED`，没有恢复次数、下一次退避或熔断提示；若后续用户体验需要区分恢复阶段，可由 W06/W01 另行评估一个可选的恢复状态投影能力，本批不改共享契约或界面。切网恢复仍待宿主提供可选网络事件信号后接入。
 
 ## 限制与待验
 
 - Core 的可选 scope/source contract 已落地；当前 App 树尚未提供 `PlatformHistoryScopeProvider` 或 source-aware sink。运行时因此会跳过补拉，等待 W02 T03.06 host 接线与 `HISTORY -> REAL_TIME` inbox promotion；其间不得将 QQ 侧视为 A03 闭环。
 - 上游调用只请求最多 50 条最近记录，因此下界早于该窗口时不能保证补齐全部离线消息；跨端本人消息与下界仍需固定版本受控探针确认。
-- 自动登录、心跳状态、断连与 guest exit 目前均为合成测试，不替代 SDK 真机的会话保存、二维码过期、显式退出与停止优先、切网恢复和进程退出验收；有界退避/熔断等待后续 W04 批次。
+- 自动登录、心跳状态、断连与 guest exit 及本批退避/熔断目前均为合成测试，不替代 SDK 真机的会话保存、二维码过期、显式退出与停止优先、切网恢复和进程退出验收。
 - 未执行真实 QQ、设备、账号、外部 OneBot 网络、Android 仪器或真机操作。固定 NapCat v4.18.42 真实回包结构和 remote message ID/sequence 对应仍由总控受控探针验证。

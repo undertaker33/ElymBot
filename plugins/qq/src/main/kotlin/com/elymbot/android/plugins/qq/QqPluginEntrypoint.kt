@@ -39,6 +39,7 @@ import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -51,6 +52,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
@@ -145,6 +147,23 @@ private data class QqLoginObservationSnapshot(
     val observationRevision: Long,
 )
 
+private data class QqAutomaticRecoveryRequest(
+    val generation: Long,
+    val failureCount: Int,
+)
+
+private sealed interface QqAutomaticRecoveryStartResult {
+    data class Started(val attempt: Long) : QqAutomaticRecoveryStartResult
+    data class Retry(val failureCount: Int) : QqAutomaticRecoveryStartResult
+    data object Stop : QqAutomaticRecoveryStartResult
+}
+
+private data class QqAutomaticRecoveryFailureDecision(
+    val shouldRetry: Boolean,
+    val resultingState: PlatformRuntimeState,
+    val failureCount: Int,
+)
+
 /** Public no-argument entrypoint declared by the signed QQ plugin package. */
 class QqPluginEntrypoint : PluginEntrypoint {
     override fun prepare(context: PluginHostContext): PluginHandle = QqPlatformPluginHandleImpl(context)
@@ -158,6 +177,8 @@ internal class QqPlatformPluginHandleImpl(
     private val oneBotServerStartOverride: (() -> Unit)? = null,
     private val loginApiOverride: QqNapCatLoginApi? = null,
     private val oneBotPortOverride: Int? = null,
+    private val recoveryDelayOverride: (suspend (Long) -> Unit)? = null,
+    private val beforeRecoveryScheduleOverride: (suspend () -> Unit)? = null,
 ) : PlatformPluginHandle, QqPlatformSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle {
     private val dataDirectory = context.dataDirectory.canonicalFile
     private val assets = QqRuntimeAssets(dataDirectory, resourceLoader)
@@ -196,6 +217,9 @@ internal class QqPlatformPluginHandleImpl(
     private val mutableState = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.STOPPED))
     private var loginObservationRevision = 0L
     private var loginPollingEpisodeAttempt: Long? = null
+    private var automaticRecoveryGeneration = 0L
+    private var consecutiveGuestFailureCount = 0
+    private var automaticRecoverySuppressed = false
 
     @Volatile
     private var runtimeHost: PlatformRuntimeHost? = null
@@ -222,6 +246,9 @@ internal class QqPlatformPluginHandleImpl(
 
     @Volatile
     private var monitorJob: Job? = null
+
+    @Volatile
+    private var automaticRecoveryJob: Job? = null
 
     @Volatile
     private var stashReplayJob: Job? = null
@@ -251,6 +278,15 @@ internal class QqPlatformPluginHandleImpl(
             this.runtimeHost = runtimeHost
             this.activeInboundSink = inboundSink
             if (guestProcess?.isAlive == true) return@withLock
+            if (automaticRecoveryJob?.isActive == true) {
+                if (mutableState.value.phase != PlatformRuntimePhase.FAILED) return@withLock
+                invalidateAutomaticRecovery(suppress = false)
+            }
+            synchronized(startupStateLock) {
+                automaticRecoveryGeneration += 1
+                consecutiveGuestFailureCount = 0
+                automaticRecoverySuppressed = false
+            }
             if (!settingsStore.autoLoginSettings.value.enabled) {
                 manualLoginWaitGeneration = ++nextManualLoginWaitGeneration
                 mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN)
@@ -276,6 +312,11 @@ internal class QqPlatformPluginHandleImpl(
                 }
                 val host = runtimeHost ?: throw IllegalStateException("QQ runtime host is unavailable")
                 manualLoginWaitGeneration = null
+                synchronized(startupStateLock) {
+                    automaticRecoveryGeneration += 1
+                    consecutiveGuestFailureCount = 0
+                    automaticRecoverySuppressed = false
+                }
                 startGuestWithFailureHandlingLocked(host)
                 startedForManualLogin = true
             } else {
@@ -324,6 +365,8 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     override suspend fun stop() {
+        check(!closed.get()) { "QQ plugin installation is closed" }
+        invalidateAutomaticRecovery(suppress = true)
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
             stopGuestLocked()
@@ -331,11 +374,17 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     override suspend fun reconnect() {
+        check(!closed.get()) { "QQ plugin installation is closed" }
+        invalidateAutomaticRecovery(suppress = true)
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
             val host = runtimeHost ?: throw IllegalStateException("QQ runtime has not been started")
             try {
                 stopGuestLocked()
+                synchronized(startupStateLock) {
+                    consecutiveGuestFailureCount = 0
+                    automaticRecoverySuppressed = false
+                }
                 startGuestLocked(host)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) { stopGuestLocked() }
@@ -363,17 +412,37 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     override suspend fun logout() {
+        check(!closed.get()) { "QQ plugin installation is closed" }
+        invalidateAutomaticRecovery(suppress = true)
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
             inboundAdapter.clearStashes()
-            val host = runtimeHost ?: return@withLock
-            if (guestProcess?.isAlive != true) return@withLock
+            if (guestProcess?.isAlive != true) {
+                finishLogoutWithoutLiveGuest()
+                return@withLock
+            }
+
+            val host = runtimeHost
+            if (host == null) {
+                loginApi.invalidateCredential()
+                stopGuestLocked(
+                    PlatformRuntimeState(
+                        phase = PlatformRuntimePhase.FAILED,
+                        failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
+                    ),
+                )
+                return@withLock
+            }
 
             stopGuestLocked()
             loginApi.invalidateCredential()
             delay(LOGOUT_RESTART_DELAY_MILLIS)
             try {
                 startGuestLocked(host)
+                synchronized(startupStateLock) {
+                    consecutiveGuestFailureCount = 0
+                    automaticRecoverySuppressed = false
+                }
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) { stopGuestLocked() }
                 throw cancelled
@@ -545,16 +614,44 @@ internal class QqPlatformPluginHandleImpl(
     override suspend fun updateAutoLogin(
         enabled: Boolean,
         expectedRevision: Long,
-    ): QqAutoLoginSettingsUpdateResult = if (closed.get()) {
-        QqAutoLoginSettingsUpdateResult.Rejected(
-            com.elymbot.core.contract.QqAutoLoginSettingsRejection.STORE_UNAVAILABLE,
-        )
-    } else {
-        settingsStore.updateAutoLogin(enabled, expectedRevision)
+    ): QqAutoLoginSettingsUpdateResult {
+        if (closed.get()) {
+            return QqAutoLoginSettingsUpdateResult.Rejected(
+                com.elymbot.core.contract.QqAutoLoginSettingsRejection.STORE_UNAVAILABLE,
+            )
+        }
+        return operationMutex.withLock {
+            if (closed.get()) {
+                return@withLock QqAutoLoginSettingsUpdateResult.Rejected(
+                    com.elymbot.core.contract.QqAutoLoginSettingsRejection.STORE_UNAVAILABLE,
+                )
+            }
+            val result = settingsStore.updateAutoLogin(enabled, expectedRevision)
+            if (!enabled && result is QqAutoLoginSettingsUpdateResult.Saved) {
+                val pendingJob = synchronized(startupStateLock) {
+                    if (guestProcess?.isAlive == true || automaticRecoveryJob?.isActive != true ||
+                        mutableState.value.phase != PlatformRuntimePhase.CONNECTING
+                    ) {
+                        null
+                    } else {
+                        automaticRecoveryGeneration += 1
+                        automaticRecoverySuppressed = true
+                        val previous = automaticRecoveryJob
+                        automaticRecoveryJob = null
+                        manualLoginWaitGeneration = ++nextManualLoginWaitGeneration
+                        mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN)
+                        previous
+                    }
+                }
+                pendingJob?.cancel()
+            }
+            result
+        }
     }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        invalidateAutomaticRecovery(suppress = true)
         inboundAdapter.clearStashes()
         synchronized(startupStateLock) {
             startupProgress.invalidate()
@@ -599,7 +696,10 @@ internal class QqPlatformPluginHandleImpl(
         guestProcess = process
     }
 
-    private suspend fun startGuestLocked(host: PlatformRuntimeHost) {
+    private suspend fun startGuestLocked(
+        host: PlatformRuntimeHost,
+        onAttemptStarted: ((Long) -> Unit)? = null,
+    ) {
         manualLoginWaitGeneration = null
         val attempt = synchronized(startupStateLock) {
             check(!closed.get()) { "QQ plugin installation is closed" }
@@ -611,6 +711,7 @@ internal class QqPlatformPluginHandleImpl(
             )
             currentAttempt
         }
+        onAttemptStarted?.invoke(attempt)
         oneBotServer?.close()
         oneBotServer = null
         oneBotTransportHealth = null
@@ -963,18 +1064,37 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     private suspend fun handleGuestProcessExit(exit: QqGuestExitObservation) {
+        var recoveryRequest: QqAutomaticRecoveryRequest? = null
+        var previousRecoveryJob: Job? = null
         operationMutex.withLock {
             if (guestProcess !== exit.process || !startupProgress.isCurrent(exit.attempt)) return@withLock
             synchronized(startupStateLock) {
                 if (!startupProgress.isCurrent(exit.attempt)) return@withLock
+                previousRecoveryJob = automaticRecoveryJob
+                automaticRecoveryJob = null
+                automaticRecoveryGeneration += 1
                 startupProgress.invalidate(exit.attempt)
                 loginPollingEpisodeAttempt = null
                 inboundAdapter.clearStashes()
-                mutableState.value = PlatformRuntimeState(
-                    phase = PlatformRuntimePhase.FAILED,
-                    failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.STARTUP, retryable = true),
-                )
+                val wasActive = mutableState.value.phase != PlatformRuntimePhase.STOPPED &&
+                    mutableState.value.phase != PlatformRuntimePhase.STOPPING
+                if (wasActive && isAutomaticRecoveryAllowedLocked()) {
+                    consecutiveGuestFailureCount += 1
+                    if (consecutiveGuestFailureCount <= MAX_AUTOMATIC_RECOVERY_FAILURES) {
+                        recoveryRequest = QqAutomaticRecoveryRequest(
+                            generation = automaticRecoveryGeneration,
+                            failureCount = consecutiveGuestFailureCount,
+                        )
+                        mutableState.value = recoveryPendingState()
+                    } else {
+                        automaticRecoverySuppressed = true
+                        mutableState.value = recoveryFailedState()
+                    }
+                } else if (!closed.get() && mutableState.value.phase != PlatformRuntimePhase.STOPPING) {
+                    mutableState.value = recoveryFailedState()
+                }
             }
+            previousRecoveryJob?.cancel()
             cancelHistoryBackfill()
             stashReplayJob?.cancelAndJoin()
             stashReplayJob = null
@@ -983,7 +1103,242 @@ internal class QqPlatformPluginHandleImpl(
             oneBotTransportHealth = null
             pendingGuestExit = null
             guestProcess = null
+            if (recoveryRequest != null) {
+                beforeRecoveryScheduleOverride?.invoke()
+                scheduleAutomaticRecovery(checkNotNull(recoveryRequest))
+            }
         }
+    }
+
+    private fun recoveryPendingState() = PlatformRuntimeState(
+        phase = PlatformRuntimePhase.CONNECTING,
+        failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
+    )
+
+    private fun recoveryFailedState() = PlatformRuntimeState(
+        phase = PlatformRuntimePhase.FAILED,
+        failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.STARTUP, retryable = true),
+    )
+
+    private fun isAutomaticRecoveryAllowedLocked(): Boolean =
+        !closed.get() && !automaticRecoverySuppressed && manualLoginWaitGeneration == null &&
+            settingsStore.autoLoginSettings.value.enabled && runtimeHost != null && activeInboundSink != null
+
+    private fun invalidateAutomaticRecovery(suppress: Boolean): Boolean {
+        var previous: Job? = null
+        val wasActive = synchronized(startupStateLock) {
+            automaticRecoveryGeneration += 1
+            if (suppress) automaticRecoverySuppressed = true
+            previous = automaticRecoveryJob
+            automaticRecoveryJob = null
+            previous?.isActive == true
+        }
+        previous?.cancel()
+        return wasActive
+    }
+
+    private fun scheduleAutomaticRecovery(request: QqAutomaticRecoveryRequest) {
+        val job = runtimeScope.launch(start = CoroutineStart.LAZY) {
+            runAutomaticRecovery(request)
+        }
+        val shouldStart = synchronized(startupStateLock) {
+            if (request.generation != automaticRecoveryGeneration || !isAutomaticRecoveryAllowedLocked()) {
+                false
+            } else {
+                automaticRecoveryJob?.cancel()
+                automaticRecoveryJob = job
+                true
+            }
+        }
+        if (shouldStart) job.start() else job.cancel()
+    }
+
+    private suspend fun runAutomaticRecovery(request: QqAutomaticRecoveryRequest) {
+        var failureCount = request.failureCount
+        var recoveryAttempt: Long? = null
+        var recoveryStartupInProgress = false
+        try {
+            while (true) {
+                waitForAutomaticRecovery(recoveryDelayMillis(failureCount))
+                val result = operationMutex.withLock {
+                    val canContinue = synchronized(startupStateLock) {
+                        request.generation == automaticRecoveryGeneration && isAutomaticRecoveryAllowedLocked()
+                    }
+                    if (!canContinue) {
+                        transitionAfterRecoveryDisabled(request.generation)
+                        return@withLock QqAutomaticRecoveryStartResult.Stop
+                    }
+                    val host = runtimeHost
+                        ?: return@withLock QqAutomaticRecoveryStartResult.Stop
+                    try {
+                        recoveryStartupInProgress = true
+                        startGuestLocked(host) { attempt -> recoveryAttempt = attempt }
+                        recoveryStartupInProgress = false
+                        QqAutomaticRecoveryStartResult.Started(
+                            recoveryAttempt ?: return@withLock QqAutomaticRecoveryStartResult.Stop,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        val retry = synchronized(startupStateLock) {
+                            if (request.generation != automaticRecoveryGeneration) {
+                                return@synchronized null
+                            }
+                            consecutiveGuestFailureCount += 1
+                            val continueAutomatically = consecutiveGuestFailureCount <=
+                                MAX_AUTOMATIC_RECOVERY_FAILURES && isAutomaticRecoveryAllowedLocked()
+                            if (!continueAutomatically && consecutiveGuestFailureCount >
+                                MAX_AUTOMATIC_RECOVERY_FAILURES
+                            ) {
+                                automaticRecoverySuppressed = true
+                            }
+                            if (!continueAutomatically) automaticRecoveryJob = null
+                            val resultState = if (continueAutomatically) {
+                                recoveryPendingState()
+                            } else {
+                                recoveryFailedState().copy(
+                                    failure = PlatformRuntimeFailure(
+                                        if (failure is QqRuntimePreparationException) {
+                                            PlatformRuntimeFailureReason.ASSET_PREPARATION
+                                        } else {
+                                            PlatformRuntimeFailureReason.STARTUP
+                                        },
+                                        retryable = true,
+                                    ),
+                                )
+                            }
+                            QqAutomaticRecoveryFailureDecision(
+                                shouldRetry = continueAutomatically,
+                                resultingState = resultState,
+                                failureCount = consecutiveGuestFailureCount,
+                            )
+                        }
+                        if (retry == null) {
+                            QqAutomaticRecoveryStartResult.Stop
+                        } else {
+                            withContext(NonCancellable) {
+                                runCatching { stopGuestLocked(retry.resultingState) }
+                            }
+                            if (retry.shouldRetry) {
+                                QqAutomaticRecoveryStartResult.Retry(retry.failureCount)
+                            } else {
+                                QqAutomaticRecoveryStartResult.Stop
+                            }
+                        }
+                    }
+                }
+                when (result) {
+                    is QqAutomaticRecoveryStartResult.Started -> {
+                        awaitStableAutomaticRecovery(request.generation, result.attempt)
+                        return
+                    }
+                    is QqAutomaticRecoveryStartResult.Retry -> failureCount = result.failureCount
+                    QqAutomaticRecoveryStartResult.Stop -> return
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            val interruptedAttempt = recoveryAttempt
+            if (recoveryStartupInProgress && interruptedAttempt != null) {
+                withContext(NonCancellable) {
+                    operationMutex.withLock {
+                        if (startupProgress.isCurrent(interruptedAttempt)) {
+                            runCatching { stopGuestLocked() }
+                        }
+                    }
+                }
+            }
+            throw cancelled
+        } finally {
+            val currentJob = currentCoroutineContext()[Job]
+            synchronized(startupStateLock) {
+                if (request.generation == automaticRecoveryGeneration && automaticRecoveryJob === currentJob) {
+                    automaticRecoveryJob = null
+                }
+            }
+        }
+    }
+
+    private suspend fun finishLogoutWithoutLiveGuest() {
+        loginApi.invalidateCredential()
+        val currentState = mutableState.value
+        val resultingState = when (currentState.phase) {
+            PlatformRuntimePhase.STOPPED,
+            PlatformRuntimePhase.STOPPING,
+            PlatformRuntimePhase.WAITING_FOR_LOGIN,
+            -> currentState
+            else -> PlatformRuntimeState(
+                phase = PlatformRuntimePhase.FAILED,
+                failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
+            )
+        }
+        if (startupProgress.currentAttempt() != null || oneBotServer != null || guestProcess != null) {
+            stopGuestLocked(resultingState)
+        } else {
+            synchronized(startupStateLock) {
+                if (!closed.get()) mutableState.value = resultingState
+            }
+        }
+    }
+
+    private suspend fun waitForAutomaticRecovery(delayMillis: Long) {
+        val delayOverride = recoveryDelayOverride
+        if (delayOverride == null) delay(delayMillis) else delayOverride(delayMillis)
+    }
+
+    private suspend fun transitionAfterRecoveryDisabled(generation: Long) {
+        synchronized(startupStateLock) {
+            if (generation != automaticRecoveryGeneration || closed.get() || guestProcess?.isAlive == true) return
+            if (!settingsStore.autoLoginSettings.value.enabled && !automaticRecoverySuppressed) {
+                manualLoginWaitGeneration = ++nextManualLoginWaitGeneration
+                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN)
+            } else if (mutableState.value.phase != PlatformRuntimePhase.STOPPING) {
+                mutableState.value = recoveryFailedState()
+            }
+        }
+    }
+
+    private suspend fun awaitStableAutomaticRecovery(generation: Long, attempt: Long) {
+        while (true) {
+            if (!isRecoveryGenerationCurrent(generation) || startupProgress.currentAttempt() != attempt) return
+            if (mutableState.value.phase != PlatformRuntimePhase.CONNECTED) {
+                val next = mutableState.first { state ->
+                    startupProgress.currentAttempt() != attempt ||
+                        state.phase == PlatformRuntimePhase.CONNECTED ||
+                        state.phase == PlatformRuntimePhase.FAILED ||
+                        state.phase == PlatformRuntimePhase.STOPPED ||
+                        state.phase == PlatformRuntimePhase.STOPPING
+                }
+                if (startupProgress.currentAttempt() != attempt || next.phase == PlatformRuntimePhase.FAILED ||
+                    next.phase == PlatformRuntimePhase.STOPPED || next.phase == PlatformRuntimePhase.STOPPING
+                ) return
+                continue
+            }
+            val disconnected = withTimeoutOrNull(STABLE_CONNECTED_RECOVERY_RESET_MILLIS) {
+                mutableState.first { state ->
+                    startupProgress.currentAttempt() != attempt || state.phase != PlatformRuntimePhase.CONNECTED
+                }
+            }
+            if (disconnected == null) {
+                synchronized(startupStateLock) {
+                    if (generation == automaticRecoveryGeneration && startupProgress.isCurrent(attempt) &&
+                        mutableState.value.phase == PlatformRuntimePhase.CONNECTED
+                    ) {
+                        consecutiveGuestFailureCount = 0
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    private fun isRecoveryGenerationCurrent(generation: Long): Boolean = synchronized(startupStateLock) {
+        generation == automaticRecoveryGeneration && !automaticRecoverySuppressed && !closed.get()
+    }
+
+    private fun recoveryDelayMillis(failureCount: Int): Long = when (failureCount) {
+        1 -> FIRST_AUTOMATIC_RECOVERY_DELAY_MILLIS
+        2 -> SECOND_AUTOMATIC_RECOVERY_DELAY_MILLIS
+        else -> THIRD_AUTOMATIC_RECOVERY_DELAY_MILLIS
     }
 
     private fun currentOneBotTransportHealth(attempt: Long): QqOneBotTransportHealth? =
@@ -1137,7 +1492,9 @@ internal class QqPlatformPluginHandleImpl(
             oneBotServer === observation.server &&
             observation.server?.connectionRevision == observation.connectionRevision
 
-    private suspend fun stopGuestLocked() {
+    private suspend fun stopGuestLocked(
+        resultingState: PlatformRuntimeState = PlatformRuntimeState(PlatformRuntimePhase.STOPPED),
+    ) {
         manualLoginWaitGeneration = null
         synchronized(startupStateLock) {
             startupProgress.invalidate()
@@ -1161,7 +1518,7 @@ internal class QqPlatformPluginHandleImpl(
         } finally {
             clearQrChallengeCache()
             synchronized(startupStateLock) {
-                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+                mutableState.value = resultingState
             }
         }
     }
@@ -1420,6 +1777,11 @@ internal class QqPlatformPluginHandleImpl(
         const val LOGIN_POLL_INTERVAL_MILLIS = 2_000L
         const val GUEST_EXIT_AWAIT_TIMEOUT_MILLIS = 60_000L
         const val GUEST_EXIT_REARM_DELAY_MILLIS = 1_000L
+        const val MAX_AUTOMATIC_RECOVERY_FAILURES = 3
+        const val FIRST_AUTOMATIC_RECOVERY_DELAY_MILLIS = 1_000L
+        const val SECOND_AUTOMATIC_RECOVERY_DELAY_MILLIS = 3_000L
+        const val THIRD_AUTOMATIC_RECOVERY_DELAY_MILLIS = 8_000L
+        const val STABLE_CONNECTED_RECOVERY_RESET_MILLIS = 60_000L
         const val DEFAULT_HEARTBEAT_INTERVAL_MILLIS = 30_000L
         const val MIN_HEARTBEAT_INTERVAL_MILLIS = 1_000L
         const val MAX_HEARTBEAT_INTERVAL_MILLIS = 300_000L

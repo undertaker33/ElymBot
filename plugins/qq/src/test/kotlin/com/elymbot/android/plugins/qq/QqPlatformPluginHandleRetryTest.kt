@@ -6,26 +6,36 @@ import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSink
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import com.elymbot.core.contract.PluginHostContext
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformCommandSettingsUpdateResult
 import com.elymbot.core.contract.QqPlatformRateLimitSettings
 import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
+import com.elymbot.core.contract.QqAutoLoginSettingsUpdateResult
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
 import java.io.IOException
+import java.net.BindException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -33,6 +43,343 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QqPlatformPluginHandleRetryTest {
+    @Test
+    fun guestExitUsesBoundedBackoffAndManualStartResetsBreaker() = runBlocking {
+        val directory = Files.createTempDirectory("qq-bounded-recovery").toFile()
+        val host = ExitRuntimeHost()
+        val delayCalls = CopyOnWriteArrayList<Long>()
+        val delayReleases = Channel<Unit>(Channel.UNLIMITED)
+        val handle = newRecoveryHandle(directory) { delayMillis ->
+            delayCalls += delayMillis
+            delayReleases.receive()
+        }
+        val sink = PlatformInboundSink { PlatformInboundResult.Accepted }
+
+        try {
+            handle.start(host, sink)
+            awaitProcessCount(host, 1)
+
+            for (completedRestarts in 0..MAX_AUTOMATIC_RESTARTS) {
+                host.processes.last().exit(100 + completedRestarts)
+                if (completedRestarts == MAX_AUTOMATIC_RESTARTS) {
+                    withTimeout(TEST_TIMEOUT_MILLIS) {
+                        handle.state.first { it.phase == PlatformRuntimePhase.FAILED }
+                    }
+                    break
+                }
+
+                withTimeout(TEST_TIMEOUT_MILLIS) {
+                    while (delayCalls.size <= completedRestarts) delay(5)
+                }
+                assertEquals(EXPECTED_RECOVERY_DELAYS_MILLIS[completedRestarts], delayCalls[completedRestarts])
+                assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
+                assertNull(handle.state.value.accountId)
+                assertEquals(completedRestarts + 1, host.processes.size)
+
+                delayReleases.send(Unit)
+                awaitProcessCount(host, completedRestarts + 2)
+                assertTrue(handle.state.value.phase != PlatformRuntimePhase.CONNECTED)
+            }
+
+            assertEquals(EXPECTED_RECOVERY_DELAYS_MILLIS.toList(), delayCalls.toList())
+            assertEquals(4, host.processes.size)
+            assertEquals(PlatformRuntimePhase.FAILED, handle.state.value.phase)
+
+            handle.start(host, sink)
+            awaitProcessCount(host, 5)
+            assertTrue(handle.state.value.phase != PlatformRuntimePhase.CONNECTED)
+            handle.stop()
+            assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+            assertEquals(1, host.processes.last().stopCalls.get())
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedRecoveryLaunchesCleanProgressAndOpenCircuitAtBound() = runBlocking {
+        val directory = Files.createTempDirectory("qq-recovery-launch-failure").toFile()
+        val host = ExitRuntimeHost()
+        val delayCalls = CopyOnWriteArrayList<Long>()
+        val delayReleases = Channel<Unit>(Channel.UNLIMITED)
+        val handle = newRecoveryHandle(directory) { delayMillis ->
+            delayCalls += delayMillis
+            delayReleases.receive()
+        }
+
+        try {
+            handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted })
+            awaitProcessCount(host, 1)
+            host.failingLaunchesRemaining = MAX_AUTOMATIC_RESTARTS
+            host.processes.single().exit(137)
+
+            for (index in EXPECTED_RECOVERY_DELAYS_MILLIS.indices) {
+                withTimeout(TEST_TIMEOUT_MILLIS) {
+                    while (delayCalls.size <= index) delay(5)
+                }
+                assertEquals(EXPECTED_RECOVERY_DELAYS_MILLIS[index], delayCalls[index])
+                assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
+                assertNull(handle.state.value.accountId)
+
+                delayReleases.send(Unit)
+                if (index == EXPECTED_RECOVERY_DELAYS_MILLIS.lastIndex) {
+                    withTimeout(TEST_TIMEOUT_MILLIS) {
+                        handle.state.first { it.phase == PlatformRuntimePhase.FAILED }
+                    }
+                } else {
+                    withTimeout(TEST_TIMEOUT_MILLIS) {
+                        while (delayCalls.size <= index + 1) delay(5)
+                    }
+                    assertNull(handle.state.value.progressPercent)
+                    assertNull(handle.state.value.startupStage)
+                }
+            }
+
+            assertEquals(MAX_AUTOMATIC_RESTARTS + 1, host.launchCalls.get())
+            assertEquals(1, host.processes.size)
+            assertEquals(PlatformRuntimePhase.FAILED, handle.state.value.phase)
+            assertEquals(PlatformRuntimeFailureReason.STARTUP, handle.state.value.failure?.reason)
+            assertNull(handle.state.value.progressPercent)
+            assertNull(handle.state.value.startupStage)
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun explicitStopCancelsPendingGuestRecovery() = runBlocking {
+        val directory = Files.createTempDirectory("qq-recovery-stop").toFile()
+        val host = ExitRuntimeHost()
+        val delayEntered = CompletableDeferred<Unit>()
+        val delayCancelled = CompletableDeferred<Unit>()
+        val releaseDelay = CompletableDeferred<Unit>()
+        val handle = newRecoveryHandle(directory) {
+            delayEntered.complete(Unit)
+            try {
+                releaseDelay.await()
+            } finally {
+                delayCancelled.complete(Unit)
+            }
+        }
+
+        try {
+            handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted })
+            awaitProcessCount(host, 1)
+            host.processes.single().exit(137)
+            withTimeout(TEST_TIMEOUT_MILLIS) { delayEntered.await() }
+
+            handle.stop()
+            withTimeout(TEST_TIMEOUT_MILLIS) { delayCancelled.await() }
+            delay(25)
+
+            assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+            assertEquals(1, host.processes.size)
+        } finally {
+            releaseDelay.complete(Unit)
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recoveryLaunchCancelledByStopClosesListenerAndClearsProgress() = runBlocking {
+        val directory = Files.createTempDirectory("qq-recovery-launch-cancel").toFile()
+        val port = freeLoopbackPort()
+        val host = ExitRuntimeHost()
+        val delayEntered = CompletableDeferred<Unit>()
+        val releaseDelay = CompletableDeferred<Unit>()
+        val launchEntered = CompletableDeferred<Unit>()
+        val releaseLaunch = CompletableDeferred<Unit>()
+        val handle = newRecoveryHandle(
+            directory = directory,
+            recoveryDelay = {
+                delayEntered.complete(Unit)
+                releaseDelay.await()
+            },
+            oneBotPortOverride = port,
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            oneBotServerStartOverride = null,
+        )
+        lateinit var stopJob: Job
+
+        try {
+            handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted })
+            awaitProcessCount(host, 1)
+            host.pauseNextLaunch = {
+                launchEntered.complete(Unit)
+                withContext(NonCancellable) { releaseLaunch.await() }
+            }
+            host.processes.single().exit(137)
+            withTimeout(TEST_TIMEOUT_MILLIS) { delayEntered.await() }
+            releaseDelay.complete(Unit)
+            withTimeout(TEST_TIMEOUT_MILLIS) { launchEntered.await() }
+
+            assertEquals(PlatformRuntimePhase.STARTING, handle.state.value.phase)
+            assertTrue(handle.state.value.progressPercent != null)
+            assertPortBound(port)
+
+            stopJob = launch { handle.stop() }
+            yield()
+            releaseLaunch.complete(Unit)
+            withTimeout(TEST_TIMEOUT_MILLIS) { stopJob.join() }
+
+            assertTrue(stopJob.isCompleted)
+            assertEquals(2, host.launchCalls.get())
+            assertEquals(2, host.processes.size)
+            assertEquals(1, host.processes.last().stopCalls.get())
+            assertFalse(host.processes.last().isAlive)
+            assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+            assertNull(handle.state.value.progressPercent)
+            assertNull(handle.state.value.startupStage)
+            assertPortAvailable(port)
+        } finally {
+            releaseDelay.complete(Unit)
+            releaseLaunch.complete(Unit)
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun disablingAutoLoginWaitsForRecoveryPublicationAndClearsPendingPhase() = runBlocking {
+        val directory = Files.createTempDirectory("qq-recovery-publication-lock").toFile()
+        val host = ExitRuntimeHost()
+        val publicationEntered = CompletableDeferred<Unit>()
+        val releasePublication = CompletableDeferred<Unit>()
+        val handle = newRecoveryHandle(
+            directory = directory,
+            recoveryDelay = { CompletableDeferred<Unit>().await() },
+            beforeRecoverySchedule = {
+                publicationEntered.complete(Unit)
+                releasePublication.await()
+            },
+        )
+        var updateResult: QqAutoLoginSettingsUpdateResult? = null
+
+        try {
+            handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted })
+            awaitProcessCount(host, 1)
+            host.processes.single().exit(137)
+            withTimeout(TEST_TIMEOUT_MILLIS) { publicationEntered.await() }
+            assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
+
+            val updateEntered = CompletableDeferred<Unit>()
+            val updateJob = launch {
+                updateEntered.complete(Unit)
+                val snapshot = handle.autoLoginSettings.value
+                updateResult = handle.updateAutoLogin(enabled = false, expectedRevision = snapshot.revision)
+            }
+            withTimeout(TEST_TIMEOUT_MILLIS) { updateEntered.await() }
+            yield()
+            assertFalse(updateJob.isCompleted)
+
+            releasePublication.complete(Unit)
+            withTimeout(TEST_TIMEOUT_MILLIS) { updateJob.join() }
+
+            assertTrue(updateResult is QqAutoLoginSettingsUpdateResult.Saved)
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            assertEquals(1, host.processes.size)
+        } finally {
+            releasePublication.complete(Unit)
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun logoutDuringPendingRecoveryInvalidatesCredentialAndLeavesRetryableState() = runBlocking {
+        val directory = Files.createTempDirectory("qq-recovery-pending-logout").toFile()
+        val host = ExitRuntimeHost()
+        val authCalls = java.util.concurrent.atomic.AtomicInteger()
+        val delayEntered = CompletableDeferred<Unit>()
+        val delayCancelled = CompletableDeferred<Unit>()
+        val handle = newRecoveryHandle(
+            directory = directory,
+            loginApi = loggedOutApi(directory, authCalls),
+            recoveryDelay = {
+                delayEntered.complete(Unit)
+                try {
+                    CompletableDeferred<Unit>().await()
+                } finally {
+                    delayCancelled.complete(Unit)
+                }
+            },
+        )
+        val sink = PlatformInboundSink { PlatformInboundResult.Accepted }
+
+        try {
+            handle.start(host, sink)
+            awaitProcessCount(host, 1)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                while (authCalls.get() < 1) delay(5)
+            }
+            host.processes.single().exit(137)
+            withTimeout(TEST_TIMEOUT_MILLIS) { delayEntered.await() }
+
+            handle.logout()
+            withTimeout(TEST_TIMEOUT_MILLIS) { delayCancelled.await() }
+
+            assertEquals(PlatformRuntimePhase.FAILED, handle.state.value.phase)
+            assertEquals(PlatformRuntimeFailureReason.CONNECTION, handle.state.value.failure?.reason)
+            assertNull(handle.state.value.progressPercent)
+            assertNull(handle.state.value.startupStage)
+
+            handle.start(host, sink)
+            awaitProcessCount(host, 2)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                while (authCalls.get() < 2) delay(5)
+            }
+            assertEquals(2, authCalls.get())
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun disabledAutoLoginDoesNotScheduleGuestRecoveryAndManualStartStillWorks() = runBlocking {
+        val directory = Files.createTempDirectory("qq-recovery-auto-login-disabled").toFile()
+        val host = ExitRuntimeHost()
+        val delayCalls = CopyOnWriteArrayList<Long>()
+        val handle = newRecoveryHandle(directory) { delayMillis -> delayCalls += delayMillis }
+
+        try {
+            handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted })
+            awaitProcessCount(host, 1)
+            val autoLogin = handle.autoLoginSettings.value
+            assertTrue(handle.updateAutoLogin(enabled = false, expectedRevision = autoLogin.revision) is
+                QqAutoLoginSettingsUpdateResult.Saved
+            )
+            host.processes.single().exit(137)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.FAILED }
+            }
+            delay(25)
+            assertTrue(delayCalls.isEmpty())
+            assertEquals(1, host.processes.size)
+
+            handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted })
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            assertEquals(1, host.processes.size)
+
+            handle.refreshLogin()
+            awaitProcessCount(host, 2)
+            assertTrue(host.processes.last().isAlive)
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun reconnectCancellationStopsGuestReturnedFromSuspendedLaunch() = runBlocking {
         val directory = Files.createTempDirectory("qq-reconnect-cancel").toFile()
@@ -167,6 +514,80 @@ class QqPlatformPluginHandleRetryTest {
         loginApiOverride = loginApi,
     )
 
+    private fun newRecoveryHandle(
+        directory: File,
+        oneBotPortOverride: Int? = null,
+        runtimeAssetPreparationOverride: suspend () -> Unit = {},
+        beforeRecoverySchedule: (suspend () -> Unit)? = null,
+        oneBotServerStartOverride: (() -> Unit)? = {},
+        loginApi: QqNapCatLoginApi = loggedOutApi(directory),
+        recoveryDelay: suspend (Long) -> Unit,
+    ) = QqPlatformPluginHandleImpl(
+        context = PluginHostContext(
+            installationIdentity = ToolInstallationIdentity("qq", "synthetic-recovery-instance"),
+            dataDirectory = directory,
+        ),
+        runtimeAssetPreparationOverride = runtimeAssetPreparationOverride,
+        oneBotServerStartOverride = oneBotServerStartOverride,
+        loginApiOverride = loginApi,
+        oneBotPortOverride = oneBotPortOverride,
+        recoveryDelayOverride = recoveryDelay,
+        beforeRecoveryScheduleOverride = beforeRecoverySchedule,
+    )
+
+    private fun loggedOutApi(
+        directory: File,
+        authCalls: java.util.concurrent.atomic.AtomicInteger? = null,
+    ) = QqNapCatLoginApi(
+        secretFile = File(directory, "secrets.env").apply {
+            writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n", Charsets.UTF_8)
+        },
+        connectionFactory = { url ->
+            if (url.path == "/api/auth/login") authCalls?.incrementAndGet()
+            val body = when (url.path) {
+                "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                "/api/QQLogin/CheckLoginStatus" ->
+                    """{"code":0,"data":{"isLogin":false,"coreReady":false,"qrcodeurl":"synthetic-qr"}}"""
+                else -> "{}"
+            }
+            QqNapCatFixedResponseConnection(url, body)
+        },
+    )
+
+    private suspend fun awaitProcessCount(host: ExitRuntimeHost, count: Int) {
+        withTimeout(TEST_TIMEOUT_MILLIS) {
+            while (host.processes.size < count) delay(5)
+        }
+    }
+
+    private fun writeOneBotToken(directory: File) {
+        File(directory, "runtime/rootfs/ubuntu/root/.elymbot/runtime/config/runtime-secrets.env").apply {
+            checkNotNull(parentFile).mkdirs()
+            writeText("ONEBOT_WS_TOKEN=${"a".repeat(32)}\n", Charsets.UTF_8)
+        }
+    }
+
+    private fun freeLoopbackPort(): Int = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use {
+        it.localPort
+    }
+
+    private fun assertPortAvailable(port: Int) {
+        ServerSocket().use { socket ->
+            socket.reuseAddress = false
+            socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
+        }
+    }
+
+    private fun assertPortBound(port: Int) {
+        val bindFailure = runCatching {
+            ServerSocket().use { socket ->
+                socket.reuseAddress = false
+                socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
+            }
+        }.exceptionOrNull()
+        assertTrue("Expected loopback listener on $port", bindFailure is BindException)
+    }
+
     private fun loggedInApi(directory: File) = QqNapCatLoginApi(
         secretFile = File(directory, "secrets.env").apply {
             writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n", Charsets.UTF_8)
@@ -199,6 +620,54 @@ class QqPlatformPluginHandleRetryTest {
         }
     }
 
+    private class ExitRuntimeHost : PlatformRuntimeHost {
+        val processes = CopyOnWriteArrayList<ExitGuestProcess>()
+        @Volatile
+        var pauseNextLaunch: (suspend () -> Unit)? = null
+
+        @Volatile
+        var failingLaunchesRemaining = 0
+        val launchCalls = java.util.concurrent.atomic.AtomicInteger()
+
+        override suspend fun launchGuest(rootfsRelativePath: String, guestEntry: String): PlatformGuestProcess {
+            launchCalls.incrementAndGet()
+            if (failingLaunchesRemaining > 0) {
+                failingLaunchesRemaining -= 1
+                throw IOException("synthetic guest launch failure")
+            }
+            val process = ExitGuestProcess().also(processes::add)
+            pauseNextLaunch?.let { pause ->
+                pauseNextLaunch = null
+                pause()
+            }
+            return process
+        }
+    }
+
+    private class ExitGuestProcess : PlatformGuestProcess {
+        private val exitCode = CompletableDeferred<Int>()
+
+        @Volatile
+        override var isAlive: Boolean = true
+            private set
+
+        val stopCalls = java.util.concurrent.atomic.AtomicInteger()
+
+        fun exit(code: Int) {
+            isAlive = false
+            exitCode.complete(code)
+        }
+
+        override suspend fun awaitExit(timeoutMillis: Long): Int? =
+            withTimeoutOrNull(timeoutMillis) { exitCode.await() }
+
+        override suspend fun stop() {
+            stopCalls.incrementAndGet()
+            isAlive = false
+            exitCode.complete(-1)
+        }
+    }
+
     private class TestGuestProcess : PlatformGuestProcess {
         @Volatile
         override var isAlive: Boolean = true
@@ -222,5 +691,7 @@ class QqPlatformPluginHandleRetryTest {
     private companion object {
         const val STASH_WINDOW_MILLIS = 750L
         const val TEST_TIMEOUT_MILLIS = 5_000L
+        const val MAX_AUTOMATIC_RESTARTS = 3
+        val EXPECTED_RECOVERY_DELAYS_MILLIS = longArrayOf(1_000L, 3_000L, 8_000L)
     }
 }
