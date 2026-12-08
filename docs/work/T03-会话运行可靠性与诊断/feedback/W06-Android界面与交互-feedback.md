@@ -339,3 +339,50 @@
 - 本轮仅完成反馈文档回填（追加轮次 9 实测、修正轮次 8 两处截断 SHA-256 并同步轮次 8 待真机验证标记），未改动代码、资源、测试与构建配置；本批返工反馈至此冻结。
 - 静态竞争（未消费多批次前插与 `scrollToItem` 挂起取消竞态）的确定性复现由 JVM 回归（`ChatScrollAnchorTest` 15 项）证明；本轮真机合成 Compose 仪器测试属于正常时序路径下的端到端渲染与交互验证。
 - 真实后台 JSONL 读入与真实历史分页加载链路尚待 W02 落地及后续集成验证；其余 T03.14 / T03.15 表面仍待对应宿主契约合入后分批接入。
+
+## 轮次 10 · A10 QQ 自动登录开关接入（隔离工作树，基于冻结 W02 契约）
+
+### 实际结果
+
+- **A10 一级 QQ 配置页「接入规则」开关接入（`ElymBotPlatforms.kt`）**：
+  - 在 `QqPlatformPage` 读取 `availablePolicy?.autoLoginSettings`（`QqPlatformAutoLoginSettingsUiState?`，仅当 `policyState.available && connection?.enabled == true && sessionId != null` 时生效），仅在 `autoLoginSettings != null` 时于「接入规则」卡片底部、现有两条命令策略开关之后渲染 `PolicySwitch(label = R.string.elym_qq_auto_login, checked = autoLoginPolicy.snapshot.enabled, enabled = current && active && !working)`，沿用现有 `HorizontalDivider(color = Line)` 与 `Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp))` 间距，不添加说明小字、帮助气泡或二级导航。
+  - 无 `autoLoginSettings` 能力（如旧版 QQ 插件或授权失效/停用）时隐藏开关；无 `commandSettings` 但具备 `autoLoginSettings` 时仍可在「接入规则」卡片内正常呈现且无多余分隔线。
+  - 开关选中态完全由宿主持久快照 `autoLoginPolicy.snapshot.enabled` 驱动，不做本地乐观翻转；交互通过 `updateAutoLoginPolicy` 走 `QqPlatformPage` 既有 `act { ... }` 串行防重（`working`）、`current && active && sessionId != null` 守卫与 `ElymDialog` 拒绝原因反馈，提交 `updateQqAutoLoginSettings(sessionId, policy.installationIdentity, policy.snapshot.revision, enabled)`；会话切换、安装实例变更或修订冲突后随宿主状态流实时刷新。
+- **最小双语资源（`values/strings.xml`、`values-en/strings.xml`）**：
+  - 分别补充 `<string name="elym_qq_auto_login">自动登录</string>` 与 `<string name="elym_qq_auto_login">Auto sign-in</string>`；未改动其他资源文件或 A12 既有结论。
+- **Compose 交互仪器测试（`QqPlatformUiTest.kt`）**：
+  - 新增 `autoLoginSwitchRequiresCapabilityFollowsPersistentSnapshotAndTracksRevisionAndInstallation`：基于假宿主覆盖旧插件无 capability 隐藏、具备 capability 后在命令策略开关下方呈现、陈旧 revision 冲突弹窗反馈且保持宿主持久快照、按最新 revision 重试保存、安装身份切换（含无 `commandSettings` 场景）后按新安装身份与新 revision 提交，以及授权/可用性失效后隐藏，并精确断言每次调用的 `(sessionId, expectedInstallation, expectedRevision, enabled)`。
+  - 新增 `autoLoginSwitchDeduplicatesInFlightSubmitAndKeepsHostSnapshotOnRejection`：使用挂起的 `CompletableDeferred` 验证提交在途时开关保持持久快照值且禁用防重、拒绝返回 `SettingsUnavailable` 时弹出既有错误反馈并恢复可用态。
+- **范围遵守**：保留工作树预置的冻结 `ElymBotUiService.kt`，未修改宿主服务、插件、Gradle 配置或非授权文件，未执行 Git 写操作、ADB 或 QQ 登录。
+
+### 改动文件
+
+- `app/src/main/kotlin/com/elymbot/android/ui/ElymBotPlatforms.kt`
+- `app/src/main/res/values/strings.xml`
+- `app/src/main/res/values-en/strings.xml`
+- `app/src/androidTest/kotlin/com/elymbot/android/QqPlatformUiTest.kt`
+- `docs/work/T03-会话运行可靠性与诊断/feedback/W06-Android界面与交互-feedback.md`
+
+### 验证
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.15`（A10 QQ 自动登录开关与假宿主交互测试编译） | `$sdkPath = Join-Path $env:LOCALAPPDATA 'Android\Sdk'; if (-not $env:ANDROID_HOME -and (Test-Path $sdkPath)) { $env:ANDROID_HOME = $sdkPath; $env:ANDROID_SDK_ROOT = $sdkPath }; .\gradlew.bat :app:compileDebugKotlin :app:compileDebugAndroidTestKotlin --offline --console=plain`（离线源集编译检查） | Gradle 9.9.1 / Windows 11 | `BUILD SUCCESSFUL`（2m 22s，35 tasks executed）；`ElymBotPlatforms.kt` 与 `QqPlatformUiTest.kt` 0 错误 0 警告；`git diff --check` 无空白格式问题 | `app/src/main/kotlin/com/elymbot/android/ui/ElymBotPlatforms.kt`、`app/src/main/res/values/strings.xml`、`app/src/main/res/values-en/strings.xml`、`app/src/androidTest/kotlin/com/elymbot/android/QqPlatformUiTest.kt` |
+
+### 限制与待验
+
+- 轮次 10 当次仅完成最小源集离线编译验证（未执行 ADB 仪器运行）；上述 `com.elymbot.android.QqPlatformUiTest` 新增 2 项真机 Compose + 假宿主仪器测试已于下方轮次 11 在独立 Android 临时用户中完成实测通过，仍未连接真实宿主桥接实现与真实 QQ 插件登录态持久化。
+- 真实 QQ 登录、跨进程/跨重启持久化及登录态失效回退扫码仍待 W07 集成验证，当前不构成 A10 整项验收通过。
+
+## 轮次 11 · A10 真机追加证据（仅文档追加）
+
+### 复验结果
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.15`（A10 真机 Compose + 假宿主构建与定向仪器复验） | 基于 `c9ea270` + 当前冻结 W06 A10 五文件组合，执行 Gradle `:app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 构建，随后在 Android 16 ARM64 真机通过独立临时 Android 用户安装两份 Debug APK，定向执行 `com.elymbot.android.QqPlatformUiTest#autoLoginSwitchRequiresCapabilityFollowsPersistentSnapshotAndTracksRevisionAndInstallation` 与 `#autoLoginSwitchDeduplicatesInFlightSubmitAndKeepsHostSnapshotOnRejection`；测后已恢复原用户并删除临时用户 | Android 16 ARM64 / Gradle 离线构建 | 构建 `BUILD SUCCESSFUL`；两项定向仪器测试返回 `OK (2 tests)`，耗时 `6.736s`。实测产物：`app-debug.apk`（`19105977` bytes，SHA-256 `52FD97224CD684731312C6AFF304BF5244C3063659AD3D6F5C9488A61F07396E`）；`app-debug-androidTest.apk`（`2699105` bytes，SHA-256 `A4B28CACC0E0FAD2981683DDDC0167F04386D25A44910336C6842BB069542A69`） | `app/src/androidTest/kotlin/com/elymbot/android/QqPlatformUiTest.kt`、`app/src/main/kotlin/com/elymbot/android/ui/ElymBotPlatforms.kt`、`app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` |
+
+### 范围边界与待验
+
+- 本轮仅追加 A10 真机复验文档证据并同步轮次 10 限制口径，保留轮次 10 编译记录，未改动代码、资源、测试或构建配置；文档至此冻结。
+- 上述实测属于真机 Compose + 假宿主交互验证，仅证明 UI 能力门禁、持久快照驱动、防重与冲突/拒绝反馈链路，不代表 A10 整项验收通过；真实 QQ 登录与跨进程持久化仍待 W07 集成验证。

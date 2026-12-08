@@ -595,6 +595,7 @@ internal fun QqPlatformPage(
     val availablePolicy = policyState?.takeIf { it.available && connection?.enabled == true && sessionId != null }
     val policy = availablePolicy?.snapshot
     val commandPolicy = availablePolicy?.commandSettings
+    val autoLoginPolicy = availablePolicy?.autoLoginSettings
     fun act(request: suspend ElymBotUiService.(String) -> PlatformUiActionResult) {
         if (!current || sessionId == null || working || !active) return
         working = true
@@ -610,6 +611,9 @@ internal fun QqPlatformPage(
     }
     fun updateCommandPolicy(policy: QqPlatformCommandSettingsUiState, settings: QqPlatformCommandSettings) {
         act { id -> updateQqPlatformCommandSettings(id, policy.installationIdentity, policy.snapshot.revision, settings) }
+    }
+    fun updateAutoLoginPolicy(policy: QqPlatformAutoLoginSettingsUiState, enabled: Boolean) {
+        act { id -> updateQqAutoLoginSettings(id, policy.installationIdentity, policy.snapshot.revision, enabled) }
     }
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -690,38 +694,54 @@ internal fun QqPlatformPage(
                     }
                 }
             }
-            if (policy != null) Section(stringResource(R.string.elym_qq_rules)) {
-                ListRow(stringResource(R.string.elym_qq_edit_rules), R.drawable.elym_sliders, {
-                    if (!current) return@ListRow
-                    if (onEditRules != null) {
-                        onEditRules()
-                    } else {
-                        settingsFailure = null
-                        settingsRejection = null
-                        editingSettings = policy
-                    }
-                })
-                if (commandPolicy != null) {
-                    HorizontalDivider(color = Line)
-                    val settings = commandPolicy.snapshot.settings
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
-                        PolicySwitch(
-                            R.string.elym_qq_plugin_commands_admin_only,
-                            settings.pluginCommandsAdminOnlyEnabled,
-                            enabled = current && !working,
-                        ) { checked ->
-                            updateCommandPolicy(commandPolicy, settings.copy(pluginCommandsAdminOnlyEnabled = checked))
+            if (policy != null || commandPolicy != null || autoLoginPolicy != null) Section(stringResource(R.string.elym_qq_rules)) {
+                if (policy != null) {
+                    ListRow(stringResource(R.string.elym_qq_edit_rules), R.drawable.elym_sliders, {
+                        if (!current) return@ListRow
+                        if (onEditRules != null) {
+                            onEditRules()
+                        } else {
+                            settingsFailure = null
+                            settingsRejection = null
+                            editingSettings = policy
                         }
-                        HorizontalDivider(color = Line)
-                        PolicySwitch(
-                            label = R.string.elym_qq_reply_permission_denied,
-                            checked = settings.replyWhenPermissionDenied,
-                            enabled = current && !working,
-                            helpAction = {
-                                helpTopic = QqHelpTopic(R.string.elym_qq_reply_permission_denied, R.string.elym_help_cmd_deny, false)
-                            },
-                        ) { checked ->
-                            updateCommandPolicy(commandPolicy, settings.copy(replyWhenPermissionDenied = checked))
+                    })
+                }
+                if (commandPolicy != null || autoLoginPolicy != null) {
+                    if (policy != null) HorizontalDivider(color = Line)
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                        if (commandPolicy != null) {
+                            val settings = commandPolicy.snapshot.settings
+                            PolicySwitch(
+                                R.string.elym_qq_plugin_commands_admin_only,
+                                settings.pluginCommandsAdminOnlyEnabled,
+                                enabled = current && !working,
+                            ) { checked ->
+                                updateCommandPolicy(commandPolicy, settings.copy(pluginCommandsAdminOnlyEnabled = checked))
+                            }
+                            HorizontalDivider(color = Line)
+                            PolicySwitch(
+                                label = R.string.elym_qq_reply_permission_denied,
+                                checked = settings.replyWhenPermissionDenied,
+                                enabled = current && !working,
+                                helpAction = {
+                                    helpTopic = QqHelpTopic(R.string.elym_qq_reply_permission_denied, R.string.elym_help_cmd_deny, false)
+                                },
+                            ) { checked ->
+                                updateCommandPolicy(commandPolicy, settings.copy(replyWhenPermissionDenied = checked))
+                            }
+                        }
+                        if (commandPolicy != null && autoLoginPolicy != null) {
+                            HorizontalDivider(color = Line)
+                        }
+                        if (autoLoginPolicy != null) {
+                            PolicySwitch(
+                                label = R.string.elym_qq_auto_login,
+                                checked = autoLoginPolicy.snapshot.enabled,
+                                enabled = current && active && !working,
+                            ) { checked ->
+                                updateAutoLoginPolicy(autoLoginPolicy, checked)
+                            }
                         }
                     }
                 }
