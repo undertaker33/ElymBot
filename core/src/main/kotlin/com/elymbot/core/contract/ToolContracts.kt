@@ -52,6 +52,10 @@ data class ToolAccessContext(
     val turnInitiator: AgentTurnInitiator?
         get() = hostTurnInitiator
 
+    /** Narrow App policy projection; does not expose the initiator route or actor identity. */
+    val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
+        get() = hostTurnInitiator?.scheduledTaskManagementOrigin
+
     @Volatile
     private var hostTurnInitiator: AgentTurnInitiator? = null
 

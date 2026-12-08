@@ -143,6 +143,22 @@ class CoreContractsTest {
                 .scheduledTaskManagementOrigin,
         )
         assertNull(enriched.copy().scheduledTaskManagementOrigin)
+
+        val plainAccess = ToolAccessContext(ToolScope.MAIN_SESSION, sessionId = "main")
+            .withTurnInitiator(plain)
+        assertNull(plainAccess.scheduledTaskManagementOrigin)
+        val authorizedAccess = ToolAccessContext(ToolScope.MAIN_SESSION, sessionId = "main")
+            .withTurnInitiator(authorized)
+        assertEquals(
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE,
+            authorizedAccess.scheduledTaskManagementOrigin,
+        )
+        assertNull(authorizedAccess.copy().scheduledTaskManagementOrigin)
+        assertEquals(
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE,
+            authorizedAccess.withInstallation(ToolInstallationIdentity("scheduled-tasks", "instance-1"))
+                .scheduledTaskManagementOrigin,
+        )
     }
 
     @Test
