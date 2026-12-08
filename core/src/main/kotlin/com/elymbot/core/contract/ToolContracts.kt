@@ -138,6 +138,10 @@ data class ToolExecutionContext(
     internal val turnInitiator: AgentTurnInitiator?
         get() = hostTurnInitiator
 
+    /** Host-attested scheduled-task authority, without exposing the original route or actor ID. */
+    val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
+        get() = hostTurnInitiator?.scheduledTaskManagementOrigin
+
     @Volatile
     private var hostTurnInitiator: AgentTurnInitiator? = null
 

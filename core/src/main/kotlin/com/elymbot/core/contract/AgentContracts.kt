@@ -59,7 +59,23 @@ data class AgentExecutionKey(
 data class AgentTurnInitiator(
     val route: MessageRoute,
     val messageId: String? = null,
-)
+) {
+    /**
+     * Host-only, narrow authority for direct scheduled-task management. The nullable slot is
+     * deliberately outside the constructor and data-class components to preserve the existing JVM
+     * constructor and copy ABI. A plain construction or generated copy has no authority.
+     */
+    internal val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
+        get() = hostScheduledTaskManagementOrigin
+
+    @Volatile
+    private var hostScheduledTaskManagementOrigin: ScheduledTaskManagementOrigin? = null
+
+    /** Call only after the host has authenticated the original turn and main-session binding. */
+    fun withHostScheduledTaskManagementOrigin(
+        origin: ScheduledTaskManagementOrigin?,
+    ): AgentTurnInitiator = copy().also { it.hostScheduledTaskManagementOrigin = origin }
+}
 
 /** A host-authorized control request bound to one execution and one idempotency key. */
 data class AgentControlRequest(

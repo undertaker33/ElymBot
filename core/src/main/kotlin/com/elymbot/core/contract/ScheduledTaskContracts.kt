@@ -107,7 +107,14 @@ data class ScheduledTaskAccessContext(
 enum class ScheduledTaskAccessOrigin {
     APP_UI_MAIN,
     APP_AGENT_MAIN,
+    BOUND_OWNER_QQ_PRIVATE,
     OTHER,
+}
+
+/** Host-attested original-turn authority for direct scheduled-task management. */
+enum class ScheduledTaskManagementOrigin {
+    APP_MAIN,
+    BOUND_OWNER_QQ_PRIVATE,
 }
 
 data class ScheduledTaskDraft(

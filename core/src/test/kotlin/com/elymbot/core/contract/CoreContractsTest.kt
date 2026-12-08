@@ -3,6 +3,7 @@ package com.elymbot.core.contract
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -101,6 +102,47 @@ class CoreContractsTest {
         assertEquals(AgentExecutionPhase.WAITING_FOR_ANSWER, event.value.phase)
         assertEquals(2, event.value.modelCallCount)
         assertEquals(3, event.value.toolCallCount)
+    }
+
+    @Test
+    fun scheduledTaskOriginIsHostStampedProjectedWithoutRouteAndFailsClosedOnCopies() {
+        val route = MessageRoute("qq", "private:friend-8", "account-2", "friend-8")
+        val plain = AgentTurnInitiator(route, "message-19")
+        assertNull(plain.scheduledTaskManagementOrigin)
+
+        val authorized = plain.withHostScheduledTaskManagementOrigin(
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE,
+        )
+        assertEquals(ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE, authorized.scheduledTaskManagementOrigin)
+        assertNull(plain.scheduledTaskManagementOrigin)
+        assertNull(authorized.copy().scheduledTaskManagementOrigin)
+        assertEquals(
+            ScheduledTaskManagementOrigin.APP_MAIN,
+            plain.withHostScheduledTaskManagementOrigin(ScheduledTaskManagementOrigin.APP_MAIN)
+                .scheduledTaskManagementOrigin,
+        )
+        assertEquals(
+            2,
+            AgentTurnInitiator::class.java.getConstructor(MessageRoute::class.java, String::class.java).parameterCount,
+        )
+
+        val baseContext = ToolExecutionContext(
+            sessionId = "main",
+            turnSequence = 1,
+            attemptId = "attempt-1",
+            historyUpperBoundExclusive = 2,
+            scope = ToolScope.MAIN_SESSION,
+            executionId = "execution-1",
+        )
+        assertNull(baseContext.scheduledTaskManagementOrigin)
+        val enriched = baseContext.withTurnInitiator(authorized)
+        assertEquals(ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE, enriched.scheduledTaskManagementOrigin)
+        assertEquals(
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE,
+            enriched.withInstallation(ToolInstallationIdentity("scheduled-tasks", "instance-1"))
+                .scheduledTaskManagementOrigin,
+        )
+        assertNull(enriched.copy().scheduledTaskManagementOrigin)
     }
 
     @Test
