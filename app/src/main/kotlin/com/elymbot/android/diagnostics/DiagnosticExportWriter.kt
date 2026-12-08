@@ -107,6 +107,7 @@ internal class DiagnosticExportWriter(
 
 internal class DiagnosticExportCacheOwner(
     private val exportDirectory: File,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
 ) : CacheCleanupOwner {
     override val cleanupOwnerId: String = OWNER_ID
 
@@ -115,22 +116,51 @@ internal class DiagnosticExportCacheOwner(
             val count = exportDirectory.listFiles()?.count(::isOwnedExport) ?: 0
             return CacheCleanupResult(protectedItems = count)
         }
+        val files = exportDirectory.listFiles().orEmpty()
         var removedItems = 0
         var reclaimedBytes = 0L
         var protectedItems = 0
-        exportDirectory.listFiles()?.forEach { file ->
+
+        fun remove(file: File) {
+            val size = file.length()
+            if (file.delete()) {
+                removedItems += 1
+                reclaimedBytes += size
+            }
+        }
+
+        val now = nowMillis()
+        val sharedResourceIds = mutableSetOf<String>()
+        files.forEach { file ->
+            if (file.name.startsWith(".share-") && file.name.endsWith(".lease")) {
+                val resourceId = DiagnosticExportShareLeaseFiles.archiveResourceIdFromMarker(file.name)
+                val expiresAt = readShareLeaseExpiry(file)
+                if (resourceId != null && expiresAt != null && expiresAt > now && File(exportDirectory, resourceId).isFile) {
+                    sharedResourceIds += resourceId
+                } else {
+                    remove(file)
+                }
+            } else if (file.name.startsWith(DiagnosticExportShareLeaseFiles.TEMP_PREFIX)) {
+                val resourceId = DiagnosticExportShareLeaseFiles.archiveResourceIdFromTemporary(file.name)
+                if (resourceId == null || resourceId !in protectedResourceIds) remove(file)
+            }
+        }
+
+        files.forEach { file ->
             if (!file.isFile || !isOwnedExport(file)) return@forEach
-            if (file.name in protectedResourceIds) {
+            if (file.name in protectedResourceIds || file.name in sharedResourceIds) {
                 protectedItems += 1
             } else {
-                val size = file.length()
-                if (file.delete()) {
-                    removedItems += 1
-                    reclaimedBytes += size
-                }
+                remove(file)
             }
         }
         return CacheCleanupResult(removedItems, reclaimedBytes, protectedItems)
+    }
+
+    private fun readShareLeaseExpiry(file: File): Long? {
+        if (file.length() !in 1L..DiagnosticExportShareLeaseFiles.MAX_MARKER_BYTES) return null
+        return runCatching { file.readText(Charsets.US_ASCII).trim().toLongOrNull() }.getOrNull()
+            ?.takeIf { it >= 0 }
     }
 
     private fun isOwnedExport(file: File): Boolean =
