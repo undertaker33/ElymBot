@@ -622,23 +622,25 @@ class ToolRegistryTest {
         assertEquals(ToolExecutionErrorCode.INVALID_ARGUMENTS, rejected.executionError!!.code)
         assertEquals(2, executions)
 
-        try {
-            ToolRegistry(listOf(object : ToolSource {
-                override val definition = source.definition.copy(
-                    id = "unsafe-pattern",
-                    name = "unsafe_pattern",
-                    parametersJsonSchema = """{"type":"object","properties":{"value":{"type":"string","pattern":"^(a+)+$"}}}""",
-                )
+        listOf("^(a+)+$", "^([a-z]{2,4})+$").forEachIndexed { index, pattern ->
+            try {
+                ToolRegistry(listOf(object : ToolSource {
+                    override val definition = source.definition.copy(
+                        id = "unsafe-pattern-$index",
+                        name = "unsafe_pattern_$index",
+                        parametersJsonSchema = """{"type":"object","properties":{"value":{"type":"string","pattern":"$pattern"}}}""",
+                    )
 
-                override suspend fun execute(
-                    call: ModelToolCall,
-                    context: ToolExecutionContext,
-                    onProgress: suspend (ToolProgress) -> Unit,
-                ) = ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "unexpected")
-            }))
-            throw AssertionError("Nested-quantifier patterns must be rejected at registration.")
-        } catch (_: IllegalArgumentException) {
-            // Schema regex is bounded before model-controlled values can reach it.
+                    override suspend fun execute(
+                        call: ModelToolCall,
+                        context: ToolExecutionContext,
+                        onProgress: suspend (ToolProgress) -> Unit,
+                    ) = ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "unexpected")
+                }))
+                throw AssertionError("Nested-quantifier patterns must be rejected at registration: $pattern")
+            } catch (_: IllegalArgumentException) {
+                // Schema regex is bounded before model-controlled values can reach it.
+            }
         }
     }
 

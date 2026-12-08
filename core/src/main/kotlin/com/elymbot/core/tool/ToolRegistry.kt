@@ -837,7 +837,7 @@ class ToolRegistry(
         private const val MAX_TOOL_FAILURE_CHARACTERS = 512
         private val MULTIPLE_WHITESPACE = Regex("\\s+")
         private val UNSUPPORTED_REGEX_CONSTRUCTS = Regex("\\(\\?[=!<]|\\\\[1-9]|\\\\k<")
-        private val NESTED_QUANTIFIER_GROUP = Regex("\\([^)]*(?:\\*|\\+|\\{[0-9]+(?:,[0-9]*)?})[^)]*\\)(?:\\*|\\+|\\{)")
+        private val NESTED_QUANTIFIER_GROUP = Regex("\\([^)]*(?:\\*|\\+|\\{[0-9]+(?:,[0-9]*)?\\})[^)]*\\)(?:\\*|\\+|\\{)")
         private val ALTERNATION_QUANTIFIER_GROUP = Regex("\\([^)]*\\|[^)]*\\)(?:\\*|\\+|\\{)")
         private val SENSITIVE_PROGRESS_MARKERS = listOf(
             Regex("(?i)(api[_ -]?key|access[_ -]?token|password|secret|bearer)\\s*[:=]"),
