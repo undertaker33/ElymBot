@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="platform_message_notification_channel_name">Messages and updates</string>
+    <string name="platform_message_notification_channel_description">New activity from conversations and scheduled tasks.</string>
+    <string name="platform_message_notification_title">ElymBot</string>
+    <plurals name="platform_message_notification_count">
+        <item quantity="one">%d new update</item>
+        <item quantity="other">%d new updates</item>
+    </plurals>
+</resources>

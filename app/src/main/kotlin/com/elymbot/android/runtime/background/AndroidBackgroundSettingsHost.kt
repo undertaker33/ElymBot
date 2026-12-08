@@ -30,6 +30,8 @@ internal data class AndroidBackgroundSettingsSnapshot(
     val notificationPermission: BackgroundSystemStatus,
     val appNotifications: BackgroundSystemStatus,
     val foregroundServiceChannel: BackgroundSystemStatus,
+    val messageNotificationChannel: BackgroundSystemStatus,
+    val messageNotificationsEnabled: Boolean?,
     val batteryOptimization: BackgroundSystemStatus,
     val appBackgroundRestriction: BackgroundSystemStatus,
     val vendorAutoStart: BackgroundSystemStatus,
@@ -44,6 +46,7 @@ internal enum class BackgroundSettingsAction {
     REQUEST_NOTIFICATION_PERMISSION,
     OPEN_APP_NOTIFICATIONS,
     OPEN_FOREGROUND_SERVICE_CHANNEL,
+    OPEN_MESSAGE_NOTIFICATION_CHANNEL,
     OPEN_BATTERY_OPTIMIZATION_LIST,
     OPEN_APP_DETAILS,
     OPEN_VENDOR_AUTO_START,
@@ -93,6 +96,8 @@ internal class AndroidBackgroundSettingsHost(
     private val wakeLockPreferences: PlatformWakeLockPreferenceStore =
         SharedPreferencesPlatformWakeLockPreferenceStore(context),
     private val apiLevel: Int = Build.VERSION.SDK_INT,
+    private val messageNotificationPreferences: PlatformMessageNotificationPreferenceStore =
+        SharedPreferencesPlatformMessageNotificationPreferenceStore(context),
 ) {
     private val appContext = context.applicationContext
 
@@ -113,6 +118,17 @@ internal class AndroidBackgroundSettingsHost(
                 val manager = appContext.getSystemService(NotificationManager::class.java)
                     ?: return@runCatching null
                 val channel = manager.getNotificationChannel(PLATFORM_FOREGROUND_NOTIFICATION_CHANNEL_ID)
+                    ?: return@runCatching false to null
+                true to (channel.importance != NotificationManager.IMPORTANCE_NONE)
+            }.getOrNull()
+        } else {
+            null
+        }
+        val messageChannelState = if (apiLevel >= Build.VERSION_CODES.O) {
+            runCatching {
+                val manager = appContext.getSystemService(NotificationManager::class.java)
+                    ?: return@runCatching null
+                val channel = manager.getNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
                     ?: return@runCatching false to null
                 true to (channel.importance != NotificationManager.IMPORTANCE_NONE)
             }.getOrNull()
@@ -141,6 +157,9 @@ internal class AndroidBackgroundSettingsHost(
             appNotificationsEnabled = appNotificationsEnabled,
             foregroundServiceChannelExists = foregroundChannelState?.first,
             foregroundServiceChannelEnabled = foregroundChannelState?.second,
+            messageNotificationChannelExists = messageChannelState?.first,
+            messageNotificationChannelEnabled = messageChannelState?.second,
+            messageNotificationsEnabled = runCatching { messageNotificationPreferences.areEnabled() }.getOrNull(),
             batteryOptimizationIgnored = batteryOptimizationIgnored,
             appBackgroundRestricted = appBackgroundRestricted,
             runtimeObservation = runtimeState.observation(),
@@ -150,12 +169,19 @@ internal class AndroidBackgroundSettingsHost(
 
     suspend fun setWakeLockEnabled(enabled: Boolean): Boolean = wakeLockPreferences.setEnabled(enabled)
 
+    suspend fun setMessageNotificationsEnabled(enabled: Boolean): Boolean =
+        messageNotificationPreferences.setEnabled(enabled)
+
     fun resolveAction(action: BackgroundSettingsAction): BackgroundSettingsActionResult {
+        if (action == BackgroundSettingsAction.OPEN_MESSAGE_NOTIFICATION_CHANNEL && apiLevel >= Build.VERSION_CODES.O) {
+            ensurePlatformMessageNotificationChannel(appContext)
+        }
         val plan = planBackgroundSettingsAction(
             action = action,
             apiLevel = apiLevel,
             packageName = appContext.packageName,
             foregroundServiceChannelExists = foregroundServiceChannelExists(),
+            messageNotificationChannelExists = messageNotificationChannelExists(),
             notificationPermissionGranted = notificationPermissionGranted(),
         )
         return when (plan) {
@@ -197,6 +223,15 @@ internal class AndroidBackgroundSettingsHost(
     } else {
         null
     }
+
+    private fun messageNotificationChannelExists(): Boolean? = if (apiLevel >= Build.VERSION_CODES.O) {
+        runCatching {
+            val manager = appContext.getSystemService(NotificationManager::class.java) ?: return@runCatching null
+            manager.getNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID) != null
+        }.getOrNull()
+    } else {
+        null
+    }
 }
 
 internal fun projectBackgroundSettings(
@@ -205,6 +240,9 @@ internal fun projectBackgroundSettings(
     appNotificationsEnabled: Boolean?,
     foregroundServiceChannelExists: Boolean?,
     foregroundServiceChannelEnabled: Boolean?,
+    messageNotificationChannelExists: Boolean? = null,
+    messageNotificationChannelEnabled: Boolean? = null,
+    messageNotificationsEnabled: Boolean? = null,
     batteryOptimizationIgnored: Boolean?,
     appBackgroundRestricted: Boolean?,
     runtimeObservation: ForegroundRuntimeObservation,
@@ -224,6 +262,16 @@ internal fun projectBackgroundSettings(
         foregroundServiceChannelExists == true && foregroundServiceChannelEnabled == false -> BackgroundSystemStatus.DISABLED
         else -> BackgroundSystemStatus.UNKNOWN
     },
+    messageNotificationChannel = when {
+        apiLevel < Build.VERSION_CODES.O -> BackgroundSystemStatus.NOT_REQUIRED
+        messageNotificationChannelExists == false -> BackgroundSystemStatus.NOT_CREATED
+        messageNotificationChannelExists == true && messageNotificationChannelEnabled == true ->
+            BackgroundSystemStatus.ENABLED
+        messageNotificationChannelExists == true && messageNotificationChannelEnabled == false ->
+            BackgroundSystemStatus.DISABLED
+        else -> BackgroundSystemStatus.UNKNOWN
+    },
+    messageNotificationsEnabled = messageNotificationsEnabled,
     batteryOptimization = when {
         apiLevel < Build.VERSION_CODES.M -> BackgroundSystemStatus.NOT_REQUIRED
         batteryOptimizationIgnored == true -> BackgroundSystemStatus.BATTERY_EXEMPT
@@ -250,6 +298,7 @@ internal fun planBackgroundSettingsAction(
     packageName: String,
     foregroundServiceChannelExists: Boolean?,
     notificationPermissionGranted: Boolean?,
+    messageNotificationChannelExists: Boolean? = null,
 ): BackgroundSettingsActionPlan = when (action) {
     BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION -> when {
         apiLevel < 33 -> BackgroundSettingsActionPlan.NotNeeded
@@ -274,6 +323,20 @@ internal fun planBackgroundSettingsAction(
             extras = mapOf(
                 Settings.EXTRA_APP_PACKAGE to packageName,
                 Settings.EXTRA_CHANNEL_ID to PLATFORM_FOREGROUND_NOTIFICATION_CHANNEL_ID,
+            ),
+        )
+        else -> appNotificationsIntentSpec(packageName, usedFallback = true)
+    }
+    BackgroundSettingsAction.OPEN_MESSAGE_NOTIFICATION_CHANNEL -> when {
+        apiLevel < 26 -> BackgroundSettingsActionPlan.Unavailable(BackgroundSettingsUnavailableReason.API_NOT_SUPPORTED)
+        messageNotificationChannelExists == null -> BackgroundSettingsActionPlan.Unavailable(
+            BackgroundSettingsUnavailableReason.CHANNEL_STATE_UNKNOWN,
+        )
+        messageNotificationChannelExists -> BackgroundSettingsActionPlan.IntentSpec(
+            action = Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS,
+            extras = mapOf(
+                Settings.EXTRA_APP_PACKAGE to packageName,
+                Settings.EXTRA_CHANNEL_ID to PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID,
             ),
         )
         else -> appNotificationsIntentSpec(packageName, usedFallback = true)

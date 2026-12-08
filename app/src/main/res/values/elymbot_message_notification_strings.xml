@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="platform_message_notification_channel_name">会话通知</string>
+    <string name="platform_message_notification_channel_description">会话和定时任务的新动态。</string>
+    <string name="platform_message_notification_title">ElymBot</string>
+    <plurals name="platform_message_notification_count">
+        <item quantity="one">%d 条新动态</item>
+        <item quantity="other">%d 条新动态</item>
+    </plurals>
+</resources>

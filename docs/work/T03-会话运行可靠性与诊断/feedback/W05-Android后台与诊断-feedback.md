@@ -227,3 +227,53 @@ Core 编译阻塞解除后，单进程运行 `gradlew.bat :app:assembleDebug :ap
 - 设备候选身份：App `com.elymbot.android.debug`，versionCode `2`、versionName `0.2.0-debug`，17,633,964 bytes，SHA-256 `AF6E2F758E20B31A633F3AEF03CC7DFA59455742743C554324AD6BCCD61F50F2`；AndroidTest `com.elymbot.android.debug.test`，2,032,979 bytes，SHA-256 `73B60C584D0DE46479B2B406B463F0A6A2E65F400727C86D7A37BE3B1D56CA1F`。
 - 该用例观察真实 `PlatformForegroundService` 前台实例，持久化开关关闭时服务仍成功晋升且不持锁，打开后实际持有锁，再关闭时释放；服务停止清理也通过。状态输入为合成平台要求，不使用 QQ、账户或真实消息。
 - 该设备结果只证明唤醒锁偏好和服务行为，不证明通知/电池/OEM 页面已从 UI 接线，也不证明首次权限引导、系统 Intent 返回刷新、通知提醒路由、QQ/PRoot、网络恢复或锁屏后台链路。诊断与设置页面尚未接线。
+
+## 2026-12-08 会话新消息通知宿主
+
+### 实现
+
+- 新增 `PlatformMessageNotificationHost`，接收 `PlatformMessageNotificationEvent` 的稳定 event ID、session ID、来源和提交/送达状态；类型不含消息正文、发送者、模型结果或凭据。仅允许 `LIVE_INBOUND + COMMITTED`、`REPLY_DELIVERY + DELIVERED`、`SCHEDULED_RESULT + DELIVERED`。`CONTEXT_ONLY`、未知来源/状态及未送达事件在入队前拒绝。
+- 每个 session ID 独立合并，700ms 安静窗口内更新并去抖；持续输入最多延迟 2.5 秒。批次和总 pending 事件数有界，稳定 event ID 在通知发布或明确抑制后写入最多 512 条的本地近期记录；读取已处理记录失败时关闭发送。偏好关闭会取消已显示的消息通知和待发送批次。
+- 显示前实时检查 app 开关、Android 13+ `POST_NOTIFICATIONS`、系统应用通知、独立消息渠道及 `PowerManager.isInteractive()`。权限/应用/渠道关闭或系统屏幕交互时抑制；屏幕状态无法读取时也不发送。`updateForegroundVisibility()` 提供实际前台会话；目标 session 当前可见时取消其已有提醒并抑制新提醒。
+- 新增单独 `platform_messages` 通知渠道，首次创建为 `IMPORTANCE_DEFAULT` 并使用 Android 系统默认通知音；Android 渠道设置继续由用户控制。前台保活仍复用既有静默 `platform_foreground` 渠道。通知标题和内容使用通用本地化文本及合并数量，不带消息正文或会话名。
+- 增加 `message_notifications_enabled` 私有偏好，默认启用。扩展唯一 `AndroidBackgroundSettingsHost` 控制面，快照报告开关与独立渠道状态，`setMessageNotificationsEnabled()` 更改 app 开关，`OPEN_MESSAGE_NOTIFICATION_CHANNEL` 打开现有系统渠道设置；渠道不存在时先建立它，无法解析系统 Activity 时按既有 unavailable 结果返回。
+- 通知点击使用显式 `MainActivity` Intent、`FLAG_IMMUTABLE`、稳定 session ID extra 与唯一 data URI。新增 `decodePlatformMessageNotificationDestination(action, extra, dataUri)` 对冷启动与 `onNewIntent` 共用，要求固定 action 且 extra 与 URI 中的 ID 相同。
+- 新用户可见渠道名、描述、通知标题及数量分别存放在 `values/elymbot_message_notification_strings.xml` 与 `values-en/elymbot_message_notification_strings.xml`；没有改现有主字符串资源、Manifest、Application、MainActivity 或 W02 文件。
+
+### 最小接线合同
+
+- App 宿主需要为进程持有一个 `PlatformMessageNotificationHost`，在真实状态变化时调用 `submit(event)`；销毁宿主时调用 `close()`。不要把聊天正文放进事件对象。
+- W02 只在 inbound 持久化成功时构造 `(eventId = inboxId, sessionId, LIVE_INBOUND, COMMITTED)`；只在 reply delivery 事实确认为已送达时构造 `(deliveryId, sessionId, REPLY_DELIVERY, DELIVERED)`；定时结果仅以稳定结果 ID 和已送达状态提交。历史 `CONTEXT_ONLY` 补拉、未知回执和未送达目标不发事件。
+- Activity owner 在 resumed/离开时调用 `updateForegroundVisibility(PlatformNotificationForegroundVisibility(isAppVisible, visibleSessionId))`，只能基于真实当前路由状态。冷启动读 Activity 初始 Intent；热启动在 `onNewIntent` 解码同一 action/extra/data 合同后再打开目标 session。Activity 与 W02 接线未在本批修改。
+- W06 从 `AndroidBackgroundSettingsHost.refresh()` 读取 app 通知开关与 `messageNotificationChannel`，用 `setMessageNotificationsEnabled()` 写 app 开关；用 `OPEN_MESSAGE_NOTIFICATION_CHANNEL` 进入系统音效/渠道设置，权限请求仍使用既有 `REQUEST_NOTIFICATION_PERMISSION`。从系统设置返回时由页面刷新。
+
+### 定向验证
+
+| Checklist 项 | 方法或命令 | 验证级别 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.12 / A08` | `gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.runtime.background.PlatformForegroundRuntimeTest --tests com.elymbot.android.runtime.background.AndroidBackgroundSettingsHostTest --tests com.elymbot.android.runtime.background.PlatformMessageNotificationTest` | 隔离检出定向 JVM 测试；App、单测 Kotlin 和新增资源编译 | `BUILD SUCCESSFUL`；33/33 通过：runtime 10、settings host 6、notification contract 7。覆盖来源/提交门禁、每会话合并与有界延迟、权限/偏好/渠道/屏幕/可见会话抑制、通知目标解码、渠道设置 Intent 与既有后台状态。 | `app/src/test/kotlin/com/elymbot/android/runtime/background/PlatformForegroundRuntimeTest.kt`；`app/src/test/kotlin/com/elymbot/android/runtime/background/AndroidBackgroundSettingsHostTest.kt`；`app/src/test/kotlin/com/elymbot/android/runtime/background/PlatformMessageNotificationTest.kt` |
+| `T03.12 / A08` | `gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.runtime.background.PlatformMessageNotificationTest` | 隔离检出最终 event key 回归；App 与单测 Kotlin 编译 | 后续将去重键限定为 `origin + sessionId + eventId` 后，单类 `BUILD SUCCESSFUL`，7/7 通过。 | `app/src/test/kotlin/com/elymbot/android/runtime/background/PlatformMessageNotificationTest.kt` |
+
+本批未组装 APK、未运行 Android 仪器或 ADB，也未接入真实 W02 事件流、Application 宿主生命周期、Activity 冷/热导航或页面。现有 JVM 结果证明纯 Kotlin 策略、合并与路由解析；未证明 Android 系统实际弹出通知、用户配置音效、系统权限弹窗或 real session 导航。必须完成真实 W02 事实源和 Activity 可见会话接线后，再做设备端通知与导航验证。
+
+## 2026-12-08 通知点击 Activity 收件与一次性路由状态
+
+### 实现
+
+- `MainActivity` 在冷启动 `onCreate` 和热启动 `onNewIntent` 共用通知解析入口，继续调用既有 `decodePlatformMessageNotificationDestination(action, sessionIdExtra, dataUri)`；解析只接受 action、extra 与稳定 data URI 三者一致的 session ID。
+- 接收通知 Intent 后，Activity 清除其保存 Intent 中的通知 action、data 和 extra，避免配置重建时重复提交旧点击。当前 Manifest 没有 `launchMode`；现有通知 PendingIntent 已设置 `CLEAR_TOP | SINGLE_TOP`，无需修改 Manifest。
+- 新增 `PlatformNotificationRouteState`，由 Activity 暴露 `platformNotificationRouteState`。状态最多保存一条 typed `PlatformNotificationRouteRequest`：同一待处理目标重复送达不重复导航，新目标替换旧目标；消费者必须以匹配的 request ID 完成一次性消费，迟到的旧消费不能清除新目标。消费时还须传入已核实的 persona owner ID；空白、控制字符或超长 owner 会丢弃该请求。
+- 成功消费返回 `PlatformNotificationSessionRoute(sessionId, ownerId)`，对应现有 UI 的 per-persona 会话目标。通知来源仍未启用，Activity 收件只表示点击路线入口已解析并暂存。
+
+### 导航接线边界
+
+- 当前 `ElymBotApp` 没有 route state 或初始目标参数，且内部 `Destination` 由 Compose 保存和控制；本批按隔离范围未修改该文件，因此还没有把 route state 接入 `navigate(...)`，也没有声称已完成会话页面跳转。
+- 现有 `ElymBotUiService` 提供按 persona 查询的 `sessions(personaId)`，其 `ConversationSummary` 含 `personaId`；没有按 session ID 查询 owner 的解析端口。Compose owner 最小接线是让 `ElymBotApp` 接收 `PlatformNotificationRouteState`，对 pending request 调用 W02 提供的 `suspend fun resolveSessionOwner(sessionId): String?`（或等价且可确认查询完成的已有会话事实源），成功后调用 `consume(requestId, ownerId)` 并用 `Destination(Page.Chat, ownerId = ownerId, sessionId = sessionId)` 导航；确认会话不存在时以空 owner 消费并丢弃。不得仅凭 Intent 内容跳转。
+
+### 定向验证
+
+| Checklist 项 | 方法或命令 | 验证级别 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.12 / A08` | `gradlew.bat :app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.runtime.background.PlatformNotificationRouteStateTest --tests com.elymbot.android.runtime.background.PlatformMessageNotificationTest` | 隔离检出 JVM 定向测试；App 与单测 Kotlin 编译 | `BUILD SUCCESSFUL`；新 route state 4/4，通知解析与策略 7/7，无失败或错误。覆盖重复待处理目标、较新目标替换、过期 request ID、单次消费、无效 owner 丢弃及现有 action/extra/data 校验。 | `app/src/test/kotlin/com/elymbot/android/runtime/background/PlatformNotificationRouteStateTest.kt`；`app/src/test/kotlin/com/elymbot/android/runtime/background/PlatformMessageNotificationTest.kt` |
+
+本批未组装 APK、未运行 Android 仪器或 ADB。定向 JVM 与 Kotlin 编译证明 Activity 和 typed route state 可编译、纯状态消费合同成立；实际系统 `onNewIntent` 生命周期、Compose 消费、真实 session owner 复核和点击后的页面跳转仍待下一批接线验证。
