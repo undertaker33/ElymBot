@@ -6,10 +6,18 @@ import android.os.Bundle
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
+import com.elymbot.android.data.ToolResultFileStore
+import com.elymbot.android.diagnostics.AndroidDiagnosticExportService
+import com.elymbot.android.diagnostics.AndroidDiagnosticService
+import com.elymbot.android.diagnostics.AndroidDiagnosticSnapshotProvider
+import com.elymbot.android.diagnostics.CacheCleanupCoordinator
 import com.elymbot.android.diagnostics.DiagnosticComponent
 import com.elymbot.android.diagnostics.DiagnosticEventCode
 import com.elymbot.android.diagnostics.DiagnosticSeverity
+import com.elymbot.android.diagnostics.DiagnosticTextModelProvider
 import com.elymbot.android.diagnostics.RuntimeDiagnosticLogStores
+import com.elymbot.android.diagnostics.selectedDiagnosticTextModel
+import com.elymbot.android.runtime.background.AndroidBackgroundSettingsHost
 import com.elymbot.android.runtime.background.ForegroundRuntimeRequirement
 import com.elymbot.android.runtime.background.PlatformForegroundRuntimeController
 import com.elymbot.android.runtime.background.foregroundRuntimeRequirement
@@ -38,6 +46,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -140,7 +149,7 @@ class ElymBotApplication : Application() {
         )
     }
 
-    val uiService: ElymBotUiService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val appGraph: AppGraph by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val historyStore = JsonlSessionHistoryStore(File(applicationContext.filesDir, SESSION_HISTORY_DIRECTORY))
         val repository = ElymBotDataRepository(
             context = applicationContext,
@@ -153,13 +162,17 @@ class ElymBotApplication : Application() {
         val modelGateway = OpenAiCompatibleModelGateway(connectionProvider)
         val contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway)
         val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyStore)
+        val cleanupCoordinator = CacheCleanupCoordinator()
+        val toolResultFileStore = ToolResultFileStore(
+            rootDirectory = applicationContext.filesDir,
+            sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
+        )
         val scheduledTaskHost = ScheduledTaskHost(
             repository = repository,
             pluginRuntimeManager = pluginRuntimeManager,
             systemScheduler = ScheduledTaskSystemScheduler(applicationContext),
         )
-
-        ElymBotSessionService(
+        val sessionService = ElymBotSessionService(
             context = applicationContext,
             repository = repository,
             historyStore = historyStore,
@@ -179,8 +192,47 @@ class ElymBotApplication : Application() {
                 pluginRuntimeManager.activeRegistrations() + ToolRegistration(appHostManagementUiService.catalogTool)
             },
             toolAccessPolicy = AppToolAccessPolicy(pluginRuntimeManager),
+            toolResultFileStore = toolResultFileStore,
+        )
+        val backgroundSettingsHost = AndroidBackgroundSettingsHost(applicationContext)
+        val diagnosticLogStore = RuntimeDiagnosticLogStores.forCacheDirectory(applicationContext.cacheDir)
+        val snapshotProvider = AndroidDiagnosticSnapshotProvider(
+            repository = repository,
+            sessionService = sessionService,
+            backgroundSettingsHost = backgroundSettingsHost,
+            cleanupCoordinator = cleanupCoordinator,
+            logStore = diagnosticLogStore,
+        )
+        val exportService = AndroidDiagnosticExportService(
+            context = applicationContext,
+            logStore = diagnosticLogStore,
+            cleanupCoordinator = cleanupCoordinator,
+            snapshotProvider = snapshotProvider::collect,
+            toolResultFileStore = toolResultFileStore,
+        )
+        val diagnosticService = AndroidDiagnosticService(
+            exports = exportService,
+            textModelProvider = DiagnosticTextModelProvider {
+                selectedDiagnosticTextModel(sessionService.models.first())
+            },
+            modelGateway = modelGateway,
+        )
+
+        AppGraph(
+            sessionService = sessionService,
+            diagnosticService = diagnosticService,
+            backgroundSettingsHost = backgroundSettingsHost,
+            cleanupCoordinator = cleanupCoordinator,
         )
     }
+
+    val uiService: ElymBotUiService get() = appGraph.sessionService
+
+    /** W06 FAQ diagnostics route. Local read/export methods never call the model. */
+    internal val diagnosticService: AndroidDiagnosticService get() = appGraph.diagnosticService
+
+    /** Resolves the real system settings target attached to a diagnostic repair action. */
+    internal val backgroundSettingsHost: AndroidBackgroundSettingsHost get() = appGraph.backgroundSettingsHost
 
     internal suspend fun processScheduledTaskWake(): Boolean =
         (uiService as? ElymBotSessionService)?.processScheduledTaskWake() ?: false
@@ -188,4 +240,11 @@ class ElymBotApplication : Application() {
     private companion object {
         const val SESSION_HISTORY_DIRECTORY = "session-history"
     }
+
+    private data class AppGraph(
+        val sessionService: ElymBotSessionService,
+        val diagnosticService: AndroidDiagnosticService,
+        val backgroundSettingsHost: AndroidBackgroundSettingsHost,
+        val cleanupCoordinator: CacheCleanupCoordinator,
+    )
 }

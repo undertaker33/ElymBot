@@ -752,7 +752,14 @@ class DiagnosticPipelineTest {
         androidApiLevel = 35,
         checks = listOf(DiagnosticCheckResult(DiagnosticCheckId.SESSION_RUNTIME, DiagnosticCheckState.OK)),
         sessions = SessionDiagnosticSummary(0, 1, 0, 1, 0, 2),
-        platforms = PlatformDiagnosticSummary(0, 0, 1, 0, 0),
+        platforms = PlatformDiagnosticSummary(
+            stoppedCount = 0,
+            connectingCount = 0,
+            stoppingCount = 0,
+            connectedCount = 1,
+            retryingCount = 0,
+            failedCount = 0,
+        ),
         cache = CacheDiagnosticSummary(0, 0, 0, null),
     )
 

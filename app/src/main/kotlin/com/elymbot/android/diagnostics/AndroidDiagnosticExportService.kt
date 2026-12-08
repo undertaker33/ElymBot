@@ -5,11 +5,15 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.elymbot.android.data.ToolResultFileStore
 import com.elymbot.android.runtime.container.ProotTemporaryDirectoryCacheOwner
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.OutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal data class DiagnosticExportHandle internal constructor(
@@ -32,6 +36,7 @@ internal class AndroidDiagnosticExportService(
     private val logStore: RuntimeDiagnosticLogStore = RuntimeDiagnosticLogStores.forCacheDirectory(context.applicationContext.cacheDir),
     private val cleanupCoordinator: CacheCleanupCoordinator,
     private val snapshotProvider: suspend () -> DiagnosticSnapshot,
+    private val toolResultFileStore: ToolResultFileStore? = null,
 ) : DiagnosticExportOperations {
     private val appContext = context.applicationContext
     private val exportDirectory = java.io.File(appContext.cacheDir, EXPORT_DIRECTORY)
@@ -39,14 +44,21 @@ internal class AndroidDiagnosticExportService(
     private val transaction = DiagnosticExportTransaction(cleanupCoordinator)
     private val containerLogStore = ContainerRuntimeLogStores.forCacheDirectory(appContext.cacheDir)
     private val authority = "${appContext.packageName}.$FILE_PROVIDER_SUFFIX"
+    private val cacheRegistrationMutex = Mutex()
+    private var cacheOwnersRegistered = false
 
     override suspend fun collectLocalSnapshot(): DiagnosticSnapshot = snapshotProvider()
 
-    override suspend fun registerCacheOwner() {
-        cleanupCoordinator.registerOwner(logStore)
-        cleanupCoordinator.registerOwner(DiagnosticExportCacheOwner(exportDirectory))
-        cleanupCoordinator.registerOwner(containerLogStore)
-        cleanupCoordinator.registerOwner(ProotTemporaryDirectoryCacheOwner(appContext.cacheDir))
+    override suspend fun registerCacheOwner() = cacheRegistrationMutex.withLock {
+        if (cacheOwnersRegistered) return@withLock
+        withContext(NonCancellable) {
+            toolResultFileStore?.registerCacheOwner(cleanupCoordinator)
+            cleanupCoordinator.registerOwner(logStore)
+            cleanupCoordinator.registerOwner(DiagnosticExportCacheOwner(exportDirectory))
+            cleanupCoordinator.registerOwner(containerLogStore)
+            cleanupCoordinator.registerOwner(ProotTemporaryDirectoryCacheOwner(appContext.cacheDir))
+            cacheOwnersRegistered = true
+        }
     }
 
     override suspend fun createExport(symptom: String?): DiagnosticExportHandle {

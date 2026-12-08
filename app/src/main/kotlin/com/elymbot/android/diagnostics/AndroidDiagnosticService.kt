@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Narrow App-owned source for the currently selected, configured text model. */
 internal fun interface DiagnosticTextModelProvider {
@@ -80,13 +81,17 @@ internal class AndroidDiagnosticService(
 ) {
     private val mutableState = MutableStateFlow(AndroidDiagnosticServiceState())
     private val smartRunMutex = Mutex()
+    private val cacheRegistrationMutex = Mutex()
+    @Volatile private var cacheOwnersRegistered = false
 
     val state: StateFlow<AndroidDiagnosticServiceState> = mutableState.asStateFlow()
 
-    suspend fun registerCacheOwner() = exports.registerCacheOwner()
+    /** Registers the real export/log/container owners once before diagnostics read or export them. */
+    suspend fun registerCacheOwner() = ensureCacheOwnersRegistered()
 
     /** Reads a local snapshot only. */
     suspend fun refreshLocalSnapshot(): DiagnosticSnapshot {
+        ensureCacheOwnersRegistered()
         val snapshot = exports.collectLocalSnapshot()
         mutableState.update { current -> current.copy(snapshot = snapshot) }
         return snapshot
@@ -112,6 +117,7 @@ internal class AndroidDiagnosticService(
 
             var stage = SmartDiagnosticStage.LOCAL_SNAPSHOT
             try {
+                ensureCacheOwnersRegistered()
                 val snapshot = exports.collectLocalSnapshot()
                 mutableState.update { current -> current.copy(snapshot = snapshot) }
 
@@ -169,7 +175,10 @@ internal class AndroidDiagnosticService(
     }
 
     /** Local export and sharing operations never invoke the model gateway. */
-    suspend fun createExport(symptom: String? = null): DiagnosticExportHandle = exports.createExport(symptom)
+    suspend fun createExport(symptom: String? = null): DiagnosticExportHandle {
+        ensureCacheOwnersRegistered()
+        return exports.createExport(symptom)
+    }
 
     fun createShareIntent(handle: DiagnosticExportHandle): Intent = exports.createShareIntent(handle)
 
@@ -183,6 +192,16 @@ internal class AndroidDiagnosticService(
     private fun publish(value: SmartDiagnosticState): SmartDiagnosticState {
         mutableState.update { current -> current.copy(smartDiagnosis = value) }
         return value
+    }
+
+    private suspend fun ensureCacheOwnersRegistered() {
+        if (cacheOwnersRegistered) return
+        cacheRegistrationMutex.withLock {
+            if (!cacheOwnersRegistered) {
+                exports.registerCacheOwner()
+                cacheOwnersRegistered = true
+            }
+        }
     }
 
     private fun Exception.toSmartDiagnosticFailureCode(): SmartDiagnosticFailureCode = when (this) {

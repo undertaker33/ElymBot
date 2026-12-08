@@ -1,8 +1,14 @@
 package com.elymbot.android.diagnostics
 
+import com.elymbot.android.runtime.background.BackgroundSettingsAction
+
 internal enum class DiagnosticCheckId {
     NOTIFICATION_PERMISSION,
+    FOREGROUND_SERVICE_CHANNEL,
     BATTERY_OPTIMIZATION,
+    APP_BACKGROUND_RESTRICTION,
+    VENDOR_AUTO_START,
+    GUEST_PROCESS_LIMIT,
     PLATFORM_RUNTIME,
     SESSION_RUNTIME,
     CACHE_HEALTH,
@@ -17,46 +23,53 @@ internal enum class DiagnosticCheckState {
 internal enum class DiagnosticReleaseChannel {
     STABLE,
     ALPHA,
+    UNKNOWN,
+}
+
+internal sealed interface DiagnosticRepairTarget {
+    data class BackgroundSettings(val action: BackgroundSettingsAction) : DiagnosticRepairTarget
+
+    data object OpenPlatforms : DiagnosticRepairTarget
+
+    data class OpenSession(val sessionId: String) : DiagnosticRepairTarget
 }
 
 internal data class DiagnosticCheckResult(
     val id: DiagnosticCheckId,
     val state: DiagnosticCheckState,
+    val repairTarget: DiagnosticRepairTarget? = null,
 )
 
 internal data class SessionDiagnosticSummary(
-    val idleCount: Int,
-    val runningCount: Int,
-    val pausedCount: Int,
-    val waitingForAnswerCount: Int,
-    val failedCount: Int,
-    val queuedInputCount: Int,
-) {
-    init {
-        require(listOf(idleCount, runningCount, pausedCount, waitingForAnswerCount, failedCount, queuedInputCount).all { it >= 0 })
-    }
-}
+    /** Null means the backing status service cannot aggregate all sessions for this field. */
+    val idleCount: Int?,
+    val runningCount: Int?,
+    val pausedCount: Int?,
+    val waitingForAnswerCount: Int?,
+    val failedCount: Int?,
+    val queuedInputCount: Int?,
+)
 
 internal data class PlatformDiagnosticSummary(
-    val stoppedCount: Int,
-    val connectingCount: Int,
-    val connectedCount: Int,
-    val retryingCount: Int,
-    val failedCount: Int,
-) {
-    init {
-        require(listOf(stoppedCount, connectingCount, connectedCount, retryingCount, failedCount).all { it >= 0 })
-    }
-}
+    val stoppedCount: Int?,
+    val connectingCount: Int?,
+    val stoppingCount: Int?,
+    val connectedCount: Int?,
+    /** The platform contract has no RETRYING phase; a retryable failure is not a retry in progress. */
+    val retryingCount: Int?,
+    val failedCount: Int?,
+)
 
 internal data class CacheDiagnosticSummary(
-    val reclaimableBytes: Long,
-    val protectedBytes: Long,
-    val recentCrashCount: Int,
+    val reclaimableBytes: Long?,
+    val protectedBytes: Long?,
+    val recentCrashCount: Int?,
     val lastCleanupEpochMillis: Long?,
 ) {
     init {
-        require(reclaimableBytes >= 0 && protectedBytes >= 0 && recentCrashCount >= 0)
+        require(reclaimableBytes == null || reclaimableBytes >= 0)
+        require(protectedBytes == null || protectedBytes >= 0)
+        require(recentCrashCount == null || recentCrashCount >= 0)
         require(lastCleanupEpochMillis == null || lastCleanupEpochMillis >= 0)
     }
 }
@@ -76,6 +89,22 @@ internal data class DiagnosticSnapshot(
     init {
         require(generatedAtEpochMillis >= 0 && appVersionCode >= 0 && androidApiLevel >= 0)
         require(checks.map(DiagnosticCheckResult::id).distinct().size == checks.size)
+        require(
+            listOf(
+                sessions.idleCount,
+                sessions.runningCount,
+                sessions.pausedCount,
+                sessions.waitingForAnswerCount,
+                sessions.failedCount,
+                sessions.queuedInputCount,
+                platforms.stoppedCount,
+                platforms.connectingCount,
+                platforms.stoppingCount,
+                platforms.connectedCount,
+                platforms.retryingCount,
+                platforms.failedCount,
+            ).all { it == null || it >= 0 },
+        )
     }
 }
 
@@ -92,6 +121,7 @@ internal object DiagnosticReportBuilder {
         return when (snapshot.releaseChannel) {
             DiagnosticReleaseChannel.ALPHA -> "$safeVersion (${snapshot.appVersionCode})"
             DiagnosticReleaseChannel.STABLE -> safeVersion.substringBefore('-').substringBefore('+')
+            DiagnosticReleaseChannel.UNKNOWN -> safeVersion
         }
     }
 
@@ -123,15 +153,15 @@ internal object DiagnosticReportBuilder {
         }
         appendLine()
         appendLine("## 会话状态")
-        appendLine("- 空闲 ${snapshot.sessions.idleCount}，运行中 ${snapshot.sessions.runningCount}，暂停 ${snapshot.sessions.pausedCount}，等待回答 ${snapshot.sessions.waitingForAnswerCount}，失败 ${snapshot.sessions.failedCount}")
-        appendLine("- 排队输入 ${snapshot.sessions.queuedInputCount}")
+        appendLine("- 空闲 ${snapshot.sessions.idleCount.reportValue()}，运行中 ${snapshot.sessions.runningCount.reportValue()}，暂停 ${snapshot.sessions.pausedCount.reportValue()}，等待回答 ${snapshot.sessions.waitingForAnswerCount.reportValue()}，失败 ${snapshot.sessions.failedCount.reportValue()}")
+        appendLine("- 排队输入 ${snapshot.sessions.queuedInputCount.reportValue()}")
         appendLine()
         appendLine("## 平台状态")
-        appendLine("- 已连接 ${snapshot.platforms.connectedCount}，连接中 ${snapshot.platforms.connectingCount}，重试中 ${snapshot.platforms.retryingCount}，已停止 ${snapshot.platforms.stoppedCount}，失败 ${snapshot.platforms.failedCount}")
+        appendLine("- 已连接 ${snapshot.platforms.connectedCount.reportValue()}，连接中 ${snapshot.platforms.connectingCount.reportValue()}，停止中 ${snapshot.platforms.stoppingCount.reportValue()}，重试中 ${snapshot.platforms.retryingCount.reportValue()}，已停止 ${snapshot.platforms.stoppedCount.reportValue()}，失败 ${snapshot.platforms.failedCount.reportValue()}")
         appendLine()
         appendLine("## 缓存状态")
-        appendLine("- 可回收 ${snapshot.cache.reclaimableBytes} bytes，受保护 ${snapshot.cache.protectedBytes} bytes，近期崩溃记录 ${snapshot.cache.recentCrashCount}")
-        snapshot.cache.lastCleanupEpochMillis?.let { appendLine("- 上次清理 ${it}") }
+        appendLine("- 可回收 ${snapshot.cache.reclaimableBytes.reportValue()} bytes，受保护 ${snapshot.cache.protectedBytes.reportValue()} bytes，近期崩溃记录 ${snapshot.cache.recentCrashCount.reportValue()}")
+        appendLine("- 上次清理 ${snapshot.cache.lastCleanupEpochMillis.reportValue()}")
         if (!symptom.isNullOrBlank()) {
             appendLine()
             appendLine("## 用户提供的现象")
@@ -163,9 +193,9 @@ internal object DiagnosticReportBuilder {
                 appendLine("- ${check.id.name}: ${check.state.name}")
             }
         }
-        appendLine("会话：idle=${snapshot.sessions.idleCount}, running=${snapshot.sessions.runningCount}, paused=${snapshot.sessions.pausedCount}, waiting=${snapshot.sessions.waitingForAnswerCount}, failed=${snapshot.sessions.failedCount}, queued=${snapshot.sessions.queuedInputCount}")
-        appendLine("平台：connected=${snapshot.platforms.connectedCount}, connecting=${snapshot.platforms.connectingCount}, retrying=${snapshot.platforms.retryingCount}, stopped=${snapshot.platforms.stoppedCount}, failed=${snapshot.platforms.failedCount}")
-        appendLine("缓存：reclaimable=${snapshot.cache.reclaimableBytes} bytes, protected=${snapshot.cache.protectedBytes} bytes, recent crashes=${snapshot.cache.recentCrashCount}")
+        appendLine("会话：idle=${snapshot.sessions.idleCount.modelValue()}, running=${snapshot.sessions.runningCount.modelValue()}, paused=${snapshot.sessions.pausedCount.modelValue()}, waiting=${snapshot.sessions.waitingForAnswerCount.modelValue()}, failed=${snapshot.sessions.failedCount.modelValue()}, queued=${snapshot.sessions.queuedInputCount.modelValue()}")
+        appendLine("平台：connected=${snapshot.platforms.connectedCount.modelValue()}, connecting=${snapshot.platforms.connectingCount.modelValue()}, stopping=${snapshot.platforms.stoppingCount.modelValue()}, retrying=${snapshot.platforms.retryingCount.modelValue()}, stopped=${snapshot.platforms.stoppedCount.modelValue()}, failed=${snapshot.platforms.failedCount.modelValue()}")
+        appendLine("缓存：reclaimable=${snapshot.cache.reclaimableBytes.modelValue()} bytes, protected=${snapshot.cache.protectedBytes.modelValue()} bytes, recent crashes=${snapshot.cache.recentCrashCount.modelValue()}")
         if (!symptom.isNullOrBlank()) {
             appendLine("用户自愿提供的现象：")
             appendLine(
@@ -185,9 +215,9 @@ internal object DiagnosticReportBuilder {
         snapshot.checks.sortedBy { it.id.name }.forEach { check ->
             appendLine("- ${check.id.name}: ${check.state.name}")
         }
-        appendLine("- Sessions: idle=${snapshot.sessions.idleCount}, running=${snapshot.sessions.runningCount}, paused=${snapshot.sessions.pausedCount}, waiting=${snapshot.sessions.waitingForAnswerCount}, failed=${snapshot.sessions.failedCount}, queued=${snapshot.sessions.queuedInputCount}")
-        appendLine("- Platforms: connected=${snapshot.platforms.connectedCount}, connecting=${snapshot.platforms.connectingCount}, retrying=${snapshot.platforms.retryingCount}, stopped=${snapshot.platforms.stoppedCount}, failed=${snapshot.platforms.failedCount}")
-        appendLine("- Cache: reclaimable=${snapshot.cache.reclaimableBytes} bytes, protected=${snapshot.cache.protectedBytes} bytes, recent crashes=${snapshot.cache.recentCrashCount}")
+        appendLine("- Sessions: idle=${snapshot.sessions.idleCount.modelValue()}, running=${snapshot.sessions.runningCount.modelValue()}, paused=${snapshot.sessions.pausedCount.modelValue()}, waiting=${snapshot.sessions.waitingForAnswerCount.modelValue()}, failed=${snapshot.sessions.failedCount.modelValue()}, queued=${snapshot.sessions.queuedInputCount.modelValue()}")
+        appendLine("- Platforms: connected=${snapshot.platforms.connectedCount.modelValue()}, connecting=${snapshot.platforms.connectingCount.modelValue()}, stopping=${snapshot.platforms.stoppingCount.modelValue()}, retrying=${snapshot.platforms.retryingCount.modelValue()}, stopped=${snapshot.platforms.stoppedCount.modelValue()}, failed=${snapshot.platforms.failedCount.modelValue()}")
+        appendLine("- Cache: reclaimable=${snapshot.cache.reclaimableBytes.modelValue()} bytes, protected=${snapshot.cache.protectedBytes.modelValue()} bytes, recent crashes=${snapshot.cache.recentCrashCount.modelValue()}")
         if (!symptom.isNullOrBlank()) {
             appendLine()
             appendLine("### User reported symptom")
@@ -197,7 +227,11 @@ internal object DiagnosticReportBuilder {
 
     private fun DiagnosticCheckId.reportLabel(): String = when (this) {
         DiagnosticCheckId.NOTIFICATION_PERMISSION -> "通知权限"
+        DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL -> "前台服务通知渠道"
         DiagnosticCheckId.BATTERY_OPTIMIZATION -> "电池优化"
+        DiagnosticCheckId.APP_BACKGROUND_RESTRICTION -> "后台运行限制"
+        DiagnosticCheckId.VENDOR_AUTO_START -> "厂商自启动"
+        DiagnosticCheckId.GUEST_PROCESS_LIMIT -> "子进程限制"
         DiagnosticCheckId.PLATFORM_RUNTIME -> "平台运行"
         DiagnosticCheckId.SESSION_RUNTIME -> "会话运行"
         DiagnosticCheckId.CACHE_HEALTH -> "运行缓存"
@@ -208,4 +242,8 @@ internal object DiagnosticReportBuilder {
         DiagnosticCheckState.NEEDS_ATTENTION -> "需要处理"
         DiagnosticCheckState.UNKNOWN -> "未知"
     }
+
+    private fun Any?.reportValue(): String = this?.toString() ?: "未知"
+
+    private fun Any?.modelValue(): String = this?.toString() ?: "UNKNOWN"
 }
