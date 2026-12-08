@@ -55,11 +55,17 @@ import com.elymbot.core.tool.DefaultToolResultMaterializer
 import com.elymbot.core.tool.ToolResultReadToolSource
 import com.elymbot.core.tool.ToolRegistry
 import com.elymbot.core.tool.ToolQueryToolSource
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Clock
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -76,6 +82,7 @@ import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
 /**
  * Runs ordered tool turns. [turnTimeoutMillis] bounds active model calls; user pause and AskUser
@@ -295,9 +302,120 @@ class ReActAgentRuntime(
         var unresolvedReplyRejection = false
         var acceptedReplyTailSafeToClose = false
         var contextRecoveryUsed = false
+        val closeoutReserved = maxModelCalls >= 2 && maxToolCalls >= 2
+        val normalModelCallLimit = if (closeoutReserved) maxModelCalls - 1 else maxModelCalls
+        val normalToolCallLimit = if (closeoutReserved) maxToolCalls - 1 else maxToolCalls
+        var closeoutUsed = false
+        var toolCloseoutFailureKind: AgentFailureKind? = null
+        var consecutiveToolFailures = 0
+        var repeatedBatchCount = 0
+        var failureCorrectionIssued = false
+        var stagnationCorrectionIssued = false
+        var toolLoopCorrectionInstruction: String? = null
+        val recentBatchFingerprints = mutableListOf<String>()
+        val unknownEffectCallFingerprints = mutableSetOf<String>()
+
+        fun refreshToolLoopCorrection() {
+            toolLoopCorrectionInstruction = listOfNotNull(
+                TOOL_FAILURE_CORRECTION.takeIf { failureCorrectionIssued },
+                TOOL_STAGNATION_CORRECTION.takeIf { stagnationCorrectionIssued },
+            ).joinToString("\n").ifEmpty { null }
+        }
+
+        fun resetToolLoopState(clearFingerprints: Boolean) {
+            consecutiveToolFailures = 0
+            repeatedBatchCount = 0
+            failureCorrectionIssued = false
+            stagnationCorrectionIssued = false
+            toolCloseoutFailureKind = null
+            if (clearFingerprints) recentBatchFingerprints.clear()
+            refreshToolLoopCorrection()
+        }
+
+        fun currentHostInstruction(closeoutOnly: Boolean = false): String = listOfNotNull(
+            localTimeInstruction,
+            toolLoopCorrectionInstruction,
+            replyCorrectionInstruction,
+            FINAL_REPLY_ONLY_CLOSEOUT.takeIf { closeoutOnly },
+        ).joinToString("\n")
+
+        fun loopFailure(kind: AgentFailureKind): AgentRunFailure = AgentRunFailure(
+            AgentTerminalStatus.FAILED,
+            AgentFailure(kind, retryable = false),
+        )
+
+        fun recordToolResultFailure(call: ModelToolCall, result: ToolExecutionResult): Boolean {
+            if (call.name == ReplyToolSource.TOOL_NAME) return false
+            if (result.status == ToolResultStatus.SUCCESS) {
+                consecutiveToolFailures = 0
+                failureCorrectionIssued = false
+                if (toolCloseoutFailureKind == AgentFailureKind.EXECUTION_LIMIT) {
+                    toolCloseoutFailureKind = null
+                }
+                refreshToolLoopCorrection()
+                return false
+            }
+            consecutiveToolFailures += 1
+            if (consecutiveToolFailures >= TOOL_FUSE_STOP_THRESHOLD) {
+                toolCloseoutFailureKind = AgentFailureKind.EXECUTION_LIMIT
+                return true
+            }
+            if (consecutiveToolFailures >= TOOL_FUSE_CORRECTION_THRESHOLD && !failureCorrectionIssued) {
+                failureCorrectionIssued = true
+                refreshToolLoopCorrection()
+                return true
+            }
+            return false
+        }
+
+        fun recordCompletedBatch(calls: List<ModelToolCall>, results: List<ToolExecutionResult>) {
+            if (calls.isEmpty() || calls.size != results.size) return
+            val progressPairs = calls.zip(results).filter { (call, _) -> call.name != ReplyToolSource.TOOL_NAME }
+            if (progressPairs.isEmpty()) return
+            val fingerprint = batchFingerprint(
+                progressPairs.map { it.first },
+                progressPairs.map { it.second },
+            )
+            val isShortCycleRepeat = fingerprint == recentBatchFingerprints.lastOrNull() ||
+                fingerprint == recentBatchFingerprints.getOrNull(recentBatchFingerprints.lastIndex - 1)
+            if (isShortCycleRepeat) {
+                repeatedBatchCount += 1
+                if (repeatedBatchCount >= TOOL_FUSE_STOP_THRESHOLD) {
+                    toolCloseoutFailureKind = AgentFailureKind.EXECUTION_LIMIT
+                } else if (repeatedBatchCount >= TOOL_FUSE_CORRECTION_THRESHOLD && !stagnationCorrectionIssued) {
+                    stagnationCorrectionIssued = true
+                    refreshToolLoopCorrection()
+                }
+            } else {
+                repeatedBatchCount = 0
+                if (progressPairs.any { it.second.status == ToolResultStatus.SUCCESS }) {
+                    stagnationCorrectionIssued = false
+                    refreshToolLoopCorrection()
+                }
+            }
+            recentBatchFingerprints += fingerprint
+            if (recentBatchFingerprints.size > SHORT_CYCLE_WINDOW_SIZE) {
+                recentBatchFingerprints.removeAt(0)
+            }
+        }
+
+        fun appendRejectedToolCalls(
+            destination: MutableList<ModelMessage>,
+            calls: List<ModelToolCall>,
+            reason: String,
+        ) {
+            calls.forEach { call ->
+                destination += ModelMessage(
+                    role = ModelRole.TOOL,
+                    content = listOf(Text(reason)),
+                    toolCallId = call.callId,
+                )
+            }
+        }
 
         suspend fun applyControlsAtSafeBoundary(): AgentMessage? {
             while (true) {
+                yield()
                 when (val directive = coordinator.nextAtSafeBoundary()) {
                     AgentControlDirective.Continue -> return null
                     AgentControlDirective.Pause -> emitPhaseSnapshot(AgentExecutionPhase.PAUSED)
@@ -309,10 +427,12 @@ class ReActAgentRuntime(
                     }
                     AgentControlDirective.Terminated -> throw AgentRunStopped()
                     is AgentControlDirective.Answer -> {
+                        resetToolLoopState(clearFingerprints = true)
                         emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
                         return directive.message
                     }
                     is AgentControlDirective.Steer -> {
+                        resetToolLoopState(clearFingerprints = true)
                         emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
                         return directive.message
                     }
@@ -376,15 +496,37 @@ class ReActAgentRuntime(
                 appendControlMessage(pendingControlMessage)
                 continue
             }
-            if (modelCalls >= maxModelCalls) {
-                if (acceptedReplies > 0 && !unresolvedReplyRejection && acceptedReplyTailSafeToClose) return false
-                throw AgentRunFailure(
-                    AgentTerminalStatus.FAILED,
-                    AgentFailure(AgentFailureKind.EXECUTION_LIMIT, retryable = false),
-                )
+            var closeoutOnly = false
+            var closeoutForContextRecovery = false
+            val closeoutRequiredByModelBudget = closeoutReserved && modelCalls >= normalModelCallLimit
+            val closeoutRequiredByToolBudget = closeoutReserved && toolCalls >= normalToolCallLimit
+            val closeoutRequiredByBudget = closeoutRequiredByModelBudget || closeoutRequiredByToolBudget
+            val closeoutBudgetFailureKind = when {
+                closeoutRequiredByModelBudget -> AgentFailureKind.EXECUTION_LIMIT
+                closeoutRequiredByToolBudget -> AgentFailureKind.TOOL_LIMIT
+                else -> null
             }
-            val tools = registry.definitionsFor(toolAccessContext, queryReceipts).map { definition ->
+            if ((toolCloseoutFailureKind != null || closeoutRequiredByBudget || modelCalls >= maxModelCalls) &&
+                acceptedReplies > 0 && !unresolvedReplyRejection && acceptedReplyTailSafeToClose
+            ) {
+                return false
+            }
+            if (toolCloseoutFailureKind != null || closeoutRequiredByBudget) {
+                val failureKind = toolCloseoutFailureKind ?: closeoutBudgetFailureKind ?: AgentFailureKind.EXECUTION_LIMIT
+                if (!closeoutReserved || closeoutUsed || modelCalls >= maxModelCalls || toolCalls >= maxToolCalls) {
+                    throw loopFailure(failureKind)
+                }
+                closeoutOnly = true
+            } else if (modelCalls >= maxModelCalls) {
+                throw loopFailure(AgentFailureKind.EXECUTION_LIMIT)
+            }
+            val availableTools = registry.definitionsFor(toolAccessContext, queryReceipts).map { definition ->
                 ModelToolDefinition(definition.name, definition.description, definition.parametersJsonSchema)
+            }
+            val tools = if (closeoutOnly) {
+                availableTools.filter { it.name == ReplyToolSource.TOOL_NAME }
+            } else {
+                availableTools
             }
             if (tools.none { it.name == ReplyToolSource.TOOL_NAME }) throw protocolFailure()
             modelCalls += 1
@@ -395,7 +537,7 @@ class ReActAgentRuntime(
                     tools,
                     batches,
                     toolBatchSummary = toolBatchSummary,
-                    hostInstruction = listOfNotNull(localTimeInstruction, replyCorrectionInstruction).joinToString("\n"),
+                    hostInstruction = currentHostInstruction(closeoutOnly),
                 )
             } catch (limit: ContextLimitExceededException) {
                 throw limit
@@ -443,22 +585,33 @@ class ReActAgentRuntime(
                     appendControlMessage(preRecoveryControl)
                     continue
                 }
-                if (contextRecoveryUsed || modelCalls >= maxModelCalls) {
+                val recoveryUsesCloseout = closeoutReserved && !closeoutOnly &&
+                    modelCalls >= normalModelCallLimit
+                if (contextRecoveryUsed || closeoutUsed || modelCalls >= maxModelCalls || toolCalls >= maxToolCalls) {
                     throw AgentRunFailure(
                         AgentTerminalStatus.CONTEXT_LIMIT,
                         AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
                     )
                 }
                 contextRecoveryUsed = true
+                if (recoveryUsesCloseout) {
+                    closeoutOnly = true
+                    closeoutForContextRecovery = true
+                }
                 modelCalls += 1
                 emitProgressSnapshot(modelCalls, toolCalls, false)
+                val recoveryTools = if (closeoutOnly) {
+                    tools.filter { it.name == ReplyToolSource.TOOL_NAME }
+                } else {
+                    tools
+                }
                 compiled = try {
                     contextCompiler.recoverAfterContextLimit(
                         request,
-                        tools,
+                        recoveryTools,
                         activeToolBatches = batches,
                         toolBatchSummary = toolBatchSummary,
-                        hostInstruction = listOfNotNull(localTimeInstruction, replyCorrectionInstruction).joinToString("\n"),
+                        hostInstruction = currentHostInstruction(closeoutOnly),
                     )
                 } catch (limit: ContextLimitExceededException) {
                     throw limit
@@ -519,7 +672,27 @@ class ReActAgentRuntime(
                 ModelFinishReason.STOP -> {
                     if (modelAttempt.toolCalls.isNotEmpty()) throw protocolFailure()
                     if (modelAttempt.text.isNotBlank()) {
-                        if (acceptedReplies > 0 && !unresolvedReplyRejection) return false
+                        if (acceptedReplies > 0 && !unresolvedReplyRejection) {
+                            val finalControl = applyControlsAtSafeBoundary()
+                            if (finalControl != null) {
+                                appendControlMessage(finalControl)
+                                continue
+                            }
+                            if (acceptedReplyTailSafeToClose) return false
+                            if (closeoutOnly) closeoutUsed = true
+                            submitUnsentPlainText(request, modelAttempt.text, toolStepOrdinal)
+                            return false
+                        }
+                        if (closeoutOnly && !unresolvedReplyRejection) {
+                            val lastControl = applyControlsAtSafeBoundary()
+                            if (lastControl != null) {
+                                appendControlMessage(lastControl)
+                                continue
+                            }
+                            closeoutUsed = true
+                            submitUnsentPlainText(request, modelAttempt.text, toolStepOrdinal)
+                            return false
+                        }
                         if (acceptedReplies == 0 && !unresolvedReplyRejection &&
                             !missingReplyCorrectionUsed && modelCalls < maxModelCalls
                         ) {
@@ -535,6 +708,11 @@ class ReActAgentRuntime(
                     }
                     if (modelAttempt.text.isBlank() && unresolvedReplyRejection) throw protocolFailure()
                     if (modelAttempt.text.isBlank() && acceptedReplies == 0) {
+                        if (closeoutOnly && !closeoutForContextRecovery) {
+                            throw loopFailure(
+                                toolCloseoutFailureKind ?: closeoutBudgetFailureKind ?: AgentFailureKind.EXECUTION_LIMIT,
+                            )
+                        }
                         if (replyToolAttempted || missingReplyCorrectionUsed || repairableReplyCorrectionUsed) {
                             throw protocolFailure()
                         }
@@ -558,6 +736,28 @@ class ReActAgentRuntime(
                     ) {
                         throw protocolFailure()
                     }
+                    if (closeoutOnly && (modelAttempt.toolCalls.size != 1 ||
+                            modelAttempt.toolCalls.single().name != ReplyToolSource.TOOL_NAME)
+                    ) {
+                        val rejectedBatch = mutableListOf(
+                            ModelMessage(
+                                role = ModelRole.ASSISTANT,
+                                content = modelAttempt.text.takeIf(String::isNotEmpty)?.let { listOf(Text(it)) }.orEmpty(),
+                                toolCallId = null,
+                                toolCalls = modelAttempt.toolCalls,
+                                reasoningContent = modelAttempt.reasoningContent,
+                            ),
+                        )
+                        appendRejectedToolCalls(
+                            rejectedBatch,
+                            modelAttempt.toolCalls,
+                            "The final model step may only submit one reply; no other tool was executed.",
+                        )
+                        batches += rejectedBatch
+                        throw loopFailure(
+                            toolCloseoutFailureKind ?: closeoutBudgetFailureKind ?: AgentFailureKind.EXECUTION_LIMIT,
+                        )
+                    }
                     val assistantMessage = ModelMessage(
                         role = ModelRole.ASSISTANT,
                         content = modelAttempt.text.takeIf(String::isNotEmpty)?.let { listOf(Text(it)) }.orEmpty(),
@@ -577,6 +777,9 @@ class ReActAgentRuntime(
                     var steeringAfterBatch: AgentMessage? = null
                     var stopAfterBatch = false
                     var askUserSubmission: AskUserSubmissionMetadata? = null
+                    var batchCompleteForStagnation = true
+                    val executedBatchCalls = mutableListOf<ModelToolCall>()
+                    val executedBatchResults = mutableListOf<ToolExecutionResult>()
                     for ((toolCallOrdinal, call) in modelAttempt.toolCalls.withIndex()) {
                         val controlMessage = try {
                             applyControlsAtSafeBoundary()
@@ -588,6 +791,7 @@ class ReActAgentRuntime(
                                 "Tool call was closed without execution because the turn was stopped.",
                             )
                             stopAfterBatch = true
+                            batchCompleteForStagnation = false
                             break
                         }
                         if (controlMessage != null) {
@@ -598,17 +802,70 @@ class ReActAgentRuntime(
                                 "Tool call was closed without execution because the turn was steered.",
                             )
                             steeringAfterBatch = controlMessage
+                            batchCompleteForStagnation = false
                             break
                         }
                         val isReplyCall = call.name == ReplyToolSource.TOOL_NAME
-                        if (isReplyCall) replyToolAttempted = true
                         val acceptedReplyBatchCountBefore = if (isReplyCall) replyToolSource.acceptedBatchCount else 0
-                        val result = if (toolCalls >= maxToolCalls) {
-                            exceededToolLimit = true
-                            ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Tool execution limit reached.")
+                        val closeoutReplyCall = closeoutOnly && isReplyCall
+                        val hardToolLimitReached = toolCalls >= maxToolCalls
+                        val normalToolLimitReached = closeoutReserved && !closeoutOnly && !isReplyCall &&
+                            toolCalls >= normalToolCallLimit
+                        if (hardToolLimitReached || normalToolLimitReached) {
+                            if (hardToolLimitReached) exceededToolLimit = true
+                            val reason = if (hardToolLimitReached) {
+                                "Tool execution limit reached; this call was not started."
+                            } else {
+                                "The remaining tool calls were closed at the normal tool budget; only the reserved reply may continue."
+                            }
+                            appendClosedToolCalls(batchMessages, modelAttempt.toolCalls, toolCallOrdinal, reason)
+                            batchCompleteForStagnation = false
+                            break
+                        }
+                        if (closeoutReplyCall) {
+                            // Publish the safe-point snapshot without charging the final tool slot yet.
+                            emitProgressSnapshot(modelCalls, toolCalls, false)
+                            val finalControl = try {
+                                applyControlsAtSafeBoundary()
+                            } catch (stopped: AgentRunStopped) {
+                                appendClosedToolCalls(
+                                    batchMessages,
+                                    modelAttempt.toolCalls,
+                                    toolCallOrdinal,
+                                    "Tool call was closed without execution because the turn was stopped.",
+                                )
+                                stopAfterBatch = true
+                                batchCompleteForStagnation = false
+                                break
+                            }
+                            if (finalControl != null) {
+                                appendClosedToolCalls(
+                                    batchMessages,
+                                    modelAttempt.toolCalls,
+                                    toolCallOrdinal,
+                                    "Tool call was closed without execution because the turn was steered.",
+                                )
+                                steeringAfterBatch = finalControl
+                                batchCompleteForStagnation = false
+                                break
+                            }
                         } else {
                             toolCalls += 1
                             emitProgressSnapshot(modelCalls, toolCalls, false)
+                        }
+                        if (isReplyCall) replyToolAttempted = true
+                        if (closeoutReplyCall) {
+                            toolCalls += 1
+                            closeoutUsed = true
+                        }
+                        val callFingerprint = operationFingerprint(call)
+                        val result = if (callFingerprint in unknownEffectCallFingerprints) {
+                            ToolExecutionResult(
+                                call.callId,
+                                ToolResultStatus.REJECTED,
+                                "This operation was not repeated because its previous outcome is unknown or may have been applied; verify the current state first.",
+                            )
+                        } else {
                             val execution = registry.executeObserved(
                                 call = call,
                                 context = ToolExecutionContext(
@@ -629,6 +886,13 @@ class ReActAgentRuntime(
                                 },
                                 onProgress = {},
                             )
+                            if (execution.materialization.modelResult.executionError?.effectCertainty in setOf(
+                                    ToolEffectCertainty.UNKNOWN,
+                                    ToolEffectCertainty.APPLIED,
+                                )
+                            ) {
+                                unknownEffectCallFingerprints += callFingerprint
+                            }
                             if (call.name == ToolQueryToolSource.TOOL_NAME &&
                                 execution.materialization.modelResult.status == ToolResultStatus.SUCCESS
                             ) {
@@ -644,6 +908,20 @@ class ReActAgentRuntime(
                                     coordinator.expectAskUserReplyDelivery(askUserSubmission.submissionMessageId)
                             }
                             execution.materialization.modelResult
+                        }
+                        executedBatchCalls += call
+                        executedBatchResults += result
+                        var stopBatchAfterThisCall = false
+                        var closeRemainingCallsReason: String? = null
+                        if (!isReplyCall && recordToolResultFailure(call, result)) {
+                            val stopAtThreshold = toolCloseoutFailureKind != null
+                            closeRemainingCallsReason = if (stopAtThreshold) {
+                                "Remaining calls were closed after the repeated tool-failure stop threshold."
+                            } else {
+                                "Remaining calls were closed so the model can correct repeated tool failures first."
+                            }
+                            batchCompleteForStagnation = false
+                            stopBatchAfterThisCall = true
                         }
                         val acceptedReplyOnThisCall = isReplyCall && result.status == ToolResultStatus.SUCCESS &&
                             replyToolSource.acceptedBatchCount > acceptedReplyBatchCountBefore
@@ -676,11 +954,24 @@ class ReActAgentRuntime(
                                 toolCallOrdinal + 1,
                                 "Tool call was closed without execution while the run waits for the user's answer.",
                             )
+                            batchCompleteForStagnation = false
+                            break
+                        }
+                        if (stopBatchAfterThisCall) {
+                            appendClosedToolCalls(
+                                batchMessages,
+                                modelAttempt.toolCalls,
+                                toolCallOrdinal + 1,
+                                checkNotNull(closeRemainingCallsReason),
+                            )
                             break
                         }
                     }
                     queryReceipts = queryReceipts + newlyQueriedReceipts
                     batches += batchMessages
+                    if (batchCompleteForStagnation && steeringAfterBatch == null && !stopAfterBatch) {
+                        recordCompletedBatch(executedBatchCalls, executedBatchResults)
+                    }
                     if (stopAfterBatch) throw AgentRunStopped()
                     if (replyRejected) unresolvedReplyRejection = true
                     if (replyExecutionFailed) {
@@ -1037,6 +1328,52 @@ class ReActAgentRuntime(
             )
     }
 
+    private fun operationFingerprint(call: ModelToolCall): String = fingerprintFields(
+        listOf(call.name, canonicalArguments(call.argumentsJson)),
+    )
+
+    private fun batchFingerprint(
+        calls: List<ModelToolCall>,
+        results: List<ToolExecutionResult>,
+    ): String {
+        val fields = mutableListOf(calls.size.toString())
+        calls.zip(results).forEach { (call, result) ->
+            fields += call.name
+            fields += canonicalArguments(call.argumentsJson)
+            fields += result.status.name
+            fields += result.content.take(MAX_STAGNATION_RESULT_CHARACTERS)
+            fields += result.content.length.toString()
+        }
+        return fingerprintFields(fields)
+    }
+
+    private fun canonicalArguments(raw: String): String {
+        val parsed = runCatching { Json.parseToJsonElement(raw) }.getOrNull() ?: return raw
+        return parsed.canonicalized().toString()
+    }
+
+    private fun JsonElement.canonicalized(): JsonElement = when (this) {
+        is JsonObject -> JsonObject(
+            entries.sortedBy { it.key }.associate { (key, value) -> key to value.canonicalized() },
+        )
+        is JsonArray -> JsonArray(map { it.canonicalized() })
+        else -> this
+    }
+
+    private fun fingerprintFields(fields: List<String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fields.forEach { field ->
+            val bytes = field.toByteArray(StandardCharsets.UTF_8)
+            digest.update(bytes.size.toString().toByteArray(StandardCharsets.UTF_8))
+            digest.update(0)
+            digest.update(bytes)
+            digest.update(0)
+        }
+        return digest.digest().joinToString(separator = "") { byte ->
+            byte.toUByte().toString(16).padStart(2, '0')
+        }
+    }
+
     private fun protocolFailure() = AgentRunFailure(
         AgentTerminalStatus.FAILED,
         AgentFailure(AgentFailureKind.PROTOCOL, retryable = false),
@@ -1080,6 +1417,10 @@ class ReActAgentRuntime(
         private const val FALLBACK_REPLY_TOOL_CALL_ID = "host-reply-fallback"
         private const val MAX_VISION_DESCRIPTION_TOKENS = 1_024
         private const val MAX_VISION_DESCRIPTION_CHARACTERS = 12_000
+        private const val TOOL_FUSE_CORRECTION_THRESHOLD = 3
+        private const val TOOL_FUSE_STOP_THRESHOLD = 5
+        private const val SHORT_CYCLE_WINDOW_SIZE = 2
+        private const val MAX_STAGNATION_RESULT_CHARACTERS = 16_384
         private const val UNSENT_REPLY_CORRECTION =
             "The previous model turn returned ordinary assistant text instead of using the `reply` tool. " +
                 "That text was withheld and was not delivered. Use the original user request and the user's language " +
@@ -1089,5 +1430,16 @@ class ReActAgentRuntime(
                 "are already queued for delivery; do not submit them again. Rejected results were not accepted. Correct " +
                 "their arguments and submit only content that remains undelivered, using the `reply` tool. Do not emit " +
                 "ordinary assistant text."
+        private const val TOOL_FAILURE_CORRECTION =
+            "Several tool calls have failed in a row. Do not repeat an operation whose outcome is unknown or may already " +
+                "have been applied. Verify its current state first, and retry only when a result explicitly says that no " +
+                "effect occurred and retry is safe. If safe progress is unavailable, explain the outcome with `reply`."
+        private const val TOOL_STAGNATION_CORRECTION =
+            "Recent tool calls repeat a short cycle without new results. Stop repeating that cycle; use a different safe " +
+                "way to verify state or explain the outcome with `reply`. Do not repeat an operation whose outcome is unknown " +
+                "or may already have been applied."
+        private const val FINAL_REPLY_ONLY_CLOSEOUT =
+            "This is the single reserved final response step. Use only the advertised `reply` tool once, or return ordinary " +
+                "text for the host's normal reply fallback. Do not request or repeat any other operation."
     }
 }

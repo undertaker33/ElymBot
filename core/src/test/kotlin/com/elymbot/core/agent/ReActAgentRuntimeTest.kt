@@ -52,12 +52,16 @@ import com.elymbot.core.contract.ToolAccessDenial
 import com.elymbot.core.contract.ToolAccessPolicy
 import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolExecutionError
+import com.elymbot.core.contract.ToolExecutionErrorCode
 import com.elymbot.core.contract.ToolExecutionResult
+import com.elymbot.core.contract.ToolEffectCertainty
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolProgress
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolResultStatus
+import com.elymbot.core.contract.ToolRetryDisposition
 import com.elymbot.core.contract.ToolResultPage
 import com.elymbot.core.contract.ToolResultReference
 import com.elymbot.core.contract.ToolResultStore
@@ -858,6 +862,897 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
+    fun repeatedUnknownToolFailuresCorrectThenFuseToOneReplyOnlyCloseout() = runTest {
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                4 -> assertTrue(
+                    modelRequest.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                        .any { it.value.contains("Several tool calls have failed in a row") },
+                )
+                6 -> assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+            }
+            if (call == 6) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall(
+                                    "final-reply",
+                                    "reply",
+                                    """{"messages":[{"text":"The operation could not be confirmed."}]}""",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            } else {
+                val repeatedCall = ModelToolCall(
+                    "failure-$call",
+                    "uncertain-operation",
+                    if (call % 2 == 0) "{ }" else "{   }",
+                )
+                val calls = if (call == 5) {
+                    listOf(repeatedCall, ModelToolCall("unstarted-after-fuse", "uncertain-operation", "{}"))
+                } else {
+                    listOf(repeatedCall)
+                }
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, calls)) }
+            }
+        }
+        val executions = mutableListOf<String>()
+        val uncertainOperation = object : ToolSource {
+            override val definition = agentTestTool("uncertain-operation")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                executions += call.callId
+                return ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "The external result is unknown.")
+            }
+        }
+        val input = request(
+            toolSources = listOf(uncertainOperation),
+            replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("final-delivery")) },
+        )
+
+        val events = runtime(gateway).run(input).toList()
+        val finished = events.last() as AgentEvent.Finished
+        val pairedToolIds = gateway.requests.last().messages
+            .filter { it.role == ModelRole.TOOL }
+            .mapNotNull { it.toolCallId }
+            .toSet()
+
+        assertEquals(listOf("failure-1"), executions)
+        assertTrue(pairedToolIds.containsAll((1..5).map { "failure-$it" } + "unstarted-after-fuse"))
+        assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+        assertEquals(6, gateway.requests.size)
+    }
+
+    @Test
+    fun successBeforeFailureInOneBatchDoesNotEraseTheTrailingFailureStreak() = runTest {
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall("progress-first", "progress", "{}"),
+                                ModelToolCall("failure-last", "failure", "{}"),
+                            ),
+                        ),
+                    )
+                }
+                2, 3 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("failure-$call", "failure", "{}")),
+                        ),
+                    )
+                }
+                else -> {
+                    assertTrue(modelRequest.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                        .any { it.value.contains("Several tool calls have failed in a row") })
+                    modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+                }
+            }
+        }
+        val order = mutableListOf<String>()
+        val sources = listOf(
+            RecordingTool("progress", order, result = "new value"),
+            StatusTool("failure", ToolResultStatus.FAILED, order),
+        )
+
+        val events = runtime(gateway).run(request(toolSources = sources)).toList()
+
+        assertEquals(listOf("progress", "failure"), order)
+        assertEquals(4, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun alternatingSuccessfulToolResultsFuseAfterThreeCorrectionsAndFiveRepeats() = runTest {
+        val gateway = FakeGateway { call, modelRequest ->
+            if (call == 6) {
+                assertTrue(modelRequest.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                    .any { it.value.contains("repeat a short cycle") })
+                assertTrue(modelRequest.tools.any { it.name == "alternating" })
+            }
+            if (call == 8) assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+            if (call == 8) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall(
+                                    "cycle-reply",
+                                    "reply",
+                                    """{"messages":[{"text":"The state was checked."}]}""",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            } else {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("cycle-$call", "alternating", "{}")),
+                        ),
+                    )
+                }
+            }
+        }
+        var resultIndex = 0
+        val tool = object : ToolSource {
+            override val definition = agentTestTool("alternating")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                val result = if (resultIndex++ % 2 == 0) "state-A" else "state-B"
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, result)
+            }
+        }
+        val input = request(
+            toolSources = listOf(tool),
+            replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("cycle-delivery")) },
+        )
+
+        val events = runtime(gateway).run(input).toList()
+
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(8, gateway.requests.size)
+        assertEquals(7, resultIndex)
+        (1..7).forEach { index ->
+            assertTrue(
+                gateway.requests[index].messages.filter { it.role == ModelRole.TOOL }
+                    .any { it.toolCallId == "cycle-$index" },
+            )
+        }
+    }
+
+    @Test
+    fun successfulNewToolResultResetsFailureCount() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            val toolCall = when (call) {
+                1 -> ModelToolCall("fail-a-1", "fail-a", "{}")
+                2 -> ModelToolCall("fail-b-2", "fail-b", "{}")
+                3 -> ModelToolCall("progress-3", "progress", "{}")
+                4 -> ModelToolCall("fail-a-4", "fail-a", "{}")
+                5 -> ModelToolCall("fail-b-5", "fail-b", "{}")
+                else -> null
+            }
+            if (toolCall == null) {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(toolCall))) }
+            }
+        }
+        val failedNames = setOf("fail-a", "fail-b")
+        val sources = (failedNames + "progress").map { name ->
+            object : ToolSource {
+                override val definition = agentTestTool(name)
+
+                override suspend fun execute(
+                    call: ModelToolCall,
+                    context: ToolExecutionContext,
+                    onProgress: suspend (ToolProgress) -> Unit,
+                ): ToolExecutionResult = if (name == "progress") {
+                    ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "new state confirmed")
+                } else {
+                    ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "operation outcome unknown")
+                }
+            }
+        }
+
+        val events = runtime(gateway).run(request(toolSources = sources)).toList()
+
+        assertEquals(6, gateway.requests.size)
+        assertTrue(gateway.requests.none { request ->
+            request.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                .any { it.value.contains("Several tool calls have failed in a row") }
+        })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun unknownAndAppliedEffectsAreNotRetriedForEquivalentJsonArguments() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            val requested = when (call) {
+                1 -> ModelToolCall("unknown-first", "unknown-effect", """{"a":1,"b":2}""")
+                2 -> ModelToolCall("unknown-repeat", "unknown-effect", """{ "b":2, "a":1 }""")
+                3 -> ModelToolCall("applied-first", "applied-effect", """{"a":1,"b":2}""")
+                4 -> ModelToolCall("applied-repeat", "applied-effect", """{ "b":2, "a":1 }""")
+                else -> null
+            }
+            if (requested == null) {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(requested))) }
+            }
+        }
+        val executions = mutableListOf<String>()
+        val sources = listOf(
+            "unknown-effect" to ToolEffectCertainty.UNKNOWN,
+            "applied-effect" to ToolEffectCertainty.APPLIED,
+        ).map { (name, certainty) ->
+            object : ToolSource {
+                override val definition = ToolDefinition(
+                    id = "test.$name",
+                    name = name,
+                    description = "Test operation",
+                    parametersJsonSchema = """{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}""",
+                    scopes = setOf(ToolScope.PERSONA_SESSION, ToolScope.MAIN_SESSION),
+                )
+
+                override suspend fun execute(
+                    call: ModelToolCall,
+                    context: ToolExecutionContext,
+                    onProgress: suspend (ToolProgress) -> Unit,
+                ): ToolExecutionResult {
+                    executions += call.name
+                    return ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "operation result unavailable")
+                        .withExecutionError(
+                            ToolExecutionError(
+                                code = ToolExecutionErrorCode.EXECUTION_FAILED,
+                                retryDisposition = ToolRetryDisposition.VERIFY_BEFORE_RETRY,
+                                effectCertainty = certainty,
+                            ),
+                        )
+                }
+            }
+        }
+
+        val events = runtime(gateway).run(request(toolSources = sources)).toList()
+        val pairedToolIds = gateway.requests.last().messages.filter { it.role == ModelRole.TOOL }
+            .mapNotNull { it.toolCallId }.toSet()
+
+        assertEquals(listOf("unknown-effect", "applied-effect"), executions)
+        assertTrue(pairedToolIds.containsAll(listOf("unknown-first", "unknown-repeat", "applied-first", "applied-repeat")))
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun acceptedSteeringResetsToolFailureAndShortCycleState() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        val key = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        var steerResult: AgentControlResult? = null
+        val gateway = FakeGateway { call, modelRequest ->
+            if (call == 3) {
+                assertTrue(modelRequest.messages.filter { it.role == ModelRole.USER }
+                    .flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                    .any { it.value.contains("Continue after the first errors.") })
+            }
+            if (call == 5) {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            } else {
+                val toolName = if (call % 2 == 1) "fail-a" else "fail-b"
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("steer-failure-$call", toolName, "{}")),
+                        ),
+                    )
+                }
+            }
+        }
+        val sources = listOf("fail-a", "fail-b").map { name ->
+            object : ToolSource {
+                override val definition = agentTestTool(name)
+
+                override suspend fun execute(
+                    call: ModelToolCall,
+                    context: ToolExecutionContext,
+                    onProgress: suspend (ToolProgress) -> Unit,
+                ): ToolExecutionResult {
+                    if (call.callId == "steer-failure-2") {
+                        steerResult = runtime.control(
+                            controlRequest(
+                                key,
+                                "steer-after-two-failures",
+                                AgentControlAction.Steer(controlMessage("Continue after the first errors.")),
+                            ),
+                        )
+                    }
+                    return ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "operation outcome unknown")
+                }
+            }
+        }
+        runtime = runtime(gateway)
+
+        val events = runtime.run(request(toolSources = sources)).toList()
+
+        assertEquals(AgentControlResult.Accepted, steerResult)
+        assertTrue(gateway.requests.none { request ->
+            request.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                .any { it.value.contains("Several tool calls have failed in a row") }
+        })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun steeringCancelsUnfinishedFailureCloseoutAndPreservesTheReservedFinalReply() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        val key = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        var steerResult: AgentControlResult? = null
+        val submissions = mutableListOf<String>()
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("prior-reply", "reply", """{"messages":[{"text":"Initial response."}]}""")),
+                        ),
+                    )
+                }
+                in 2..6 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("failure-$call", "failure-$call", "{}")),
+                        ),
+                    )
+                }
+                7 -> {
+                    assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                    steerResult = runtime.control(
+                        controlRequest(
+                            key,
+                            "steer-during-pending-closeout",
+                            AgentControlAction.Steer(controlMessage("Check the state once more.")),
+                        ),
+                    )
+                    awaitCancellation()
+                }
+                else -> {
+                    assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                    assertTrue(modelRequest.messages.filter { it.role == ModelRole.USER }
+                        .flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                        .any { it.value.contains("Check the state once more.") })
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("final-reply", "reply", """{"messages":[{"text":"Final note."}]}""")),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        val failingSources = (2..6).map { index ->
+            object : ToolSource {
+                override val definition = agentTestTool("failure-$index")
+
+                override suspend fun execute(
+                    call: ModelToolCall,
+                    context: ToolExecutionContext,
+                    onProgress: suspend (ToolProgress) -> Unit,
+                ): ToolExecutionResult = ToolExecutionResult(
+                    call.callId,
+                    ToolResultStatus.FAILED,
+                    "The operation outcome is unknown.",
+                )
+            }
+        }
+        val submitter = ReplySubmitter { submission ->
+            submissions += submission.messages.joinToString("|") { it.text }
+            ReplySubmissionResult.Accepted(listOf("delivered-${submission.context.toolCallId}"))
+        }
+        runtime = runtime(gateway)
+
+        val events = runtime.run(request(toolSources = failingSources, replySubmitter = submitter)).toList()
+
+        assertEquals(AgentControlResult.Accepted, steerResult)
+        assertEquals(8, gateway.requests.size)
+        assertEquals(listOf("Initial response.", "Final note."), submissions)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun pauseThenSteerAfterCloseoutModelResponseDoesNotConsumeUnsentReply() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        val key = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        val closeoutResponseReturned = CompletableDeferred<Unit>()
+        var pauseResult: AgentControlResult? = null
+        val submissions = mutableListOf<String>()
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("prior-reply", "reply", """{"messages":[{"text":"Initial response."}]}""")),
+                        ),
+                    )
+                }
+                in 2..6 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("failure-$call", "failure-$call", "{}")),
+                        ),
+                    )
+                }
+                7 -> {
+                    assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                    closeoutResponseReturned.complete(Unit)
+                    replyResponse().also { }
+                }
+                else -> {
+                    assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("final-reply", "reply", """{"messages":[{"text":"Final after steering."}]}""")),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        val failingSources = (2..6).map { index ->
+            object : ToolSource {
+                override val definition = agentTestTool("failure-$index")
+
+                override suspend fun execute(
+                    call: ModelToolCall,
+                    context: ToolExecutionContext,
+                    onProgress: suspend (ToolProgress) -> Unit,
+                ): ToolExecutionResult = ToolExecutionResult(
+                    call.callId,
+                    ToolResultStatus.FAILED,
+                    "The operation outcome is unknown.",
+                )
+            }
+        }
+        val submitter = ReplySubmitter { submission ->
+            submissions += submission.messages.joinToString("|") { it.text }
+            ReplySubmissionResult.Accepted(listOf("delivered-${submission.context.toolCallId}"))
+        }
+        runtime = runtime(gateway)
+        val events = mutableListOf<AgentEvent>()
+        val runJob = launch { runtime.run(request(toolSources = failingSources, replySubmitter = submitter)).collect(events::add) }
+        val pauseJob = launch {
+            closeoutResponseReturned.await()
+            pauseResult = runtime.control(
+                controlRequest(key, "pause-after-closeout-response", AgentControlAction.Pause),
+            )
+        }
+
+        runCurrent()
+        assertTrue(closeoutResponseReturned.isCompleted)
+        assertEquals(AgentControlResult.Accepted, pauseResult)
+        assertTrue(events.filterIsInstance<AgentEvent.Snapshot>().any { it.value.phase == AgentExecutionPhase.PAUSED })
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    key,
+                    "steer-after-closeout-pause",
+                    AgentControlAction.Steer(controlMessage("Check once more before replying.")),
+                ),
+            ),
+        )
+        runJob.join()
+        pauseJob.join()
+
+        assertEquals(listOf("Initial response.", "Final after steering."), submissions)
+        assertEquals(8, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun pauseThenSteerAtFinalReplyProgressSnapshotPreservesLastToolSlot() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        val key = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        val closeoutResponseReturned = CompletableDeferred<Unit>()
+        var pauseResult: AgentControlResult? = null
+        var steerResult: AgentControlResult? = null
+        var controlQueued = false
+        val submissions = mutableListOf<String>()
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("prior-reply", "reply", """{"messages":[{"text":"Initial response."}]}""")),
+                        ),
+                    )
+                }
+                in 2..6 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("failure-$call", "failure-$call", "{}")),
+                        ),
+                    )
+                }
+                7 -> {
+                    assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                    closeoutResponseReturned.complete(Unit)
+                    replyResponse()
+                }
+                else -> {
+                    assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                    val closedCall = modelRequest.messages.last { message ->
+                        message.role == ModelRole.ASSISTANT && message.toolCalls.any { it.callId == "reply-after-control" }
+                    }
+                    assertEquals(1, closedCall.toolCalls.size)
+                    assertTrue(modelRequest.messages.filter { it.role == ModelRole.TOOL }
+                        .any { result -> result.toolCallId == "reply-after-control" &&
+                            result.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains("steered") }
+                        })
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("final-reply", "reply", """{"messages":[{"text":"Final after steering."}]}""")),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        val failingSources = (2..6).map { index ->
+            object : ToolSource {
+                override val definition = agentTestTool("failure-$index")
+
+                override suspend fun execute(
+                    call: ModelToolCall,
+                    context: ToolExecutionContext,
+                    onProgress: suspend (ToolProgress) -> Unit,
+                ): ToolExecutionResult = ToolExecutionResult(
+                    call.callId,
+                    ToolResultStatus.FAILED,
+                    "The operation outcome is unknown.",
+                )
+            }
+        }
+        val submitter = ReplySubmitter { submission ->
+            submissions += submission.messages.joinToString("|") { it.text }
+            ReplySubmissionResult.Accepted(listOf("delivered-${submission.context.toolCallId}"))
+        }
+        runtime = runtime(gateway, maxToolCalls = 7)
+        val events = mutableListOf<AgentEvent>()
+        val runJob = launch {
+            runtime.run(request(toolSources = failingSources, replySubmitter = submitter)).collect { event ->
+                events += event
+                if (!controlQueued && event is AgentEvent.Snapshot &&
+                    event.value.modelCallCount == 7 && event.value.toolCallCount == 6 &&
+                    !event.value.activeToolCall && closeoutResponseReturned.isCompleted
+                ) {
+                    controlQueued = true
+                    pauseResult = runtime.control(
+                        controlRequest(key, "pause-on-final-reply-boundary", AgentControlAction.Pause),
+                    )
+                } else if (controlQueued && pauseResult == AgentControlResult.Accepted &&
+                    event is AgentEvent.Snapshot && event.value.phase == AgentExecutionPhase.PAUSED
+                ) {
+                    steerResult = runtime.control(
+                        controlRequest(
+                            key,
+                            "steer-on-final-reply-boundary",
+                            AgentControlAction.Steer(controlMessage("Check once more before replying.")),
+                        ),
+                    )
+                }
+            }
+        }
+
+        runJob.join()
+
+        assertTrue(controlQueued)
+        assertEquals(AgentControlResult.Accepted, pauseResult)
+        assertEquals(AgentControlResult.Accepted, steerResult)
+        assertEquals(8, gateway.requests.size)
+        assertEquals(listOf("Initial response.", "Final after steering."), submissions)
+        assertEquals(7, events.filterIsInstance<AgentEvent.Snapshot>().maxOf { it.value.toolCallCount })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun contextRecoveryCloseoutChecksPauseAndSteerAfterModelResponseWithoutExceedingBudget() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        val key = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        val closeoutResponseReturned = CompletableDeferred<Unit>()
+        var pauseResult: AgentControlResult? = null
+        var replySubmissions = 0
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("before-limit", "alpha", "{}")),
+                        ),
+                    )
+                }
+                2 -> modelResponse { throw ModelRequestException.ContextLimit("too large") }
+                else -> {
+                    assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                    closeoutResponseReturned.complete(Unit)
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("unsent-recovery-reply", "reply", """{"messages":[{"text":"Not sent."}]}""")),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        val submitter = ReplySubmitter {
+            replySubmissions += 1
+            ReplySubmissionResult.Accepted(listOf("unexpected-delivery"))
+        }
+        runtime = runtime(gateway, maxModelCalls = 3)
+        val events = mutableListOf<AgentEvent>()
+        val runJob = launch {
+            runtime.run(request(toolSources = listOf(RecordingTool("alpha", mutableListOf())), replySubmitter = submitter))
+                .collect(events::add)
+        }
+        val pauseJob = launch {
+            closeoutResponseReturned.await()
+            pauseResult = runtime.control(
+                controlRequest(key, "pause-recovery-closeout", AgentControlAction.Pause),
+            )
+        }
+
+        runCurrent()
+        assertTrue(closeoutResponseReturned.isCompleted)
+        assertEquals(AgentControlResult.Accepted, pauseResult)
+        assertTrue(events.filterIsInstance<AgentEvent.Snapshot>().any { it.value.phase == AgentExecutionPhase.PAUSED })
+        assertEquals(
+            AgentControlResult.Accepted,
+            runtime.control(
+                controlRequest(
+                    key,
+                    "steer-recovery-closeout",
+                    AgentControlAction.Steer(controlMessage("Do not send the stale recovery answer.")),
+                ),
+            ),
+        )
+        runJob.join()
+        pauseJob.join()
+
+        val finished = events.last() as AgentEvent.Finished
+        assertEquals(3, gateway.requests.size)
+        assertEquals(0, replySubmissions)
+        assertEquals(AgentTerminalStatus.FAILED, finished.status)
+        assertEquals(AgentFailureKind.EXECUTION_LIMIT, finished.failure?.kind)
+    }
+
+    @Test
+    fun plainTextCloseoutAfterEarlierReplyIsSubmittedAsFinalExplanation() = runTest {
+        val submissions = mutableListOf<String>()
+        val gateway = FakeGateway { call, modelRequest ->
+            if (call == 1) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("prior-reply", "reply", """{"messages":[{"text":"Initial response."}]}""")),
+                        ),
+                    )
+                }
+            } else if (call in 2..6) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("failure-$call", "failure-$call", "{}")),
+                        ),
+                    )
+                }
+            } else {
+                assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                modelResponse {
+                    emit(ModelResponsePart.Text("The tool outcome could not be confirmed."))
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
+                }
+            }
+        }
+        val failingSources = (2..6).map { index ->
+            object : ToolSource {
+                override val definition = agentTestTool("failure-$index")
+
+                override suspend fun execute(
+                    call: ModelToolCall,
+                    context: ToolExecutionContext,
+                    onProgress: suspend (ToolProgress) -> Unit,
+                ): ToolExecutionResult = ToolExecutionResult(
+                    call.callId,
+                    ToolResultStatus.FAILED,
+                    "The operation outcome is unknown.",
+                )
+            }
+        }
+        val submitter = ReplySubmitter { submission ->
+            submissions += submission.messages.joinToString("|") { it.text }
+            ReplySubmissionResult.Accepted(listOf("delivered-${submission.context.toolCallId}"))
+        }
+
+        val events = runtime(gateway).run(request(toolSources = failingSources, replySubmitter = submitter)).toList()
+
+        assertEquals(listOf("Initial response.", "The tool outcome could not be confirmed."), submissions)
+        assertEquals(7, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun nonCloseoutStopTextAfterEarlierReplyExplainsTrailingFailure() = runTest {
+        val submissions = mutableListOf<String>()
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> replyResponse()
+                2 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("failed-after-reply", "failed-after-reply", "{}")),
+                        ),
+                    )
+                }
+                else -> modelResponse {
+                    emit(ModelResponsePart.Text("The operation outcome is still unknown."))
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.STOP))
+                }
+            }
+        }
+        val failingTool = object : ToolSource {
+            override val definition = agentTestTool("failed-after-reply")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult = ToolExecutionResult(
+                call.callId,
+                ToolResultStatus.FAILED,
+                "The operation outcome is unknown.",
+            )
+        }
+        val submitter = ReplySubmitter { submission ->
+            submissions += submission.messages.joinToString("|") { it.text }
+            ReplySubmissionResult.Accepted(listOf("delivered-${submission.context.toolCallId}"))
+        }
+
+        val events = runtime(gateway).run(request(toolSources = listOf(failingTool), replySubmitter = submitter)).toList()
+
+        assertEquals(listOf("Thanks, continuing.", "The operation outcome is still unknown."), submissions)
+        assertEquals(3, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun invalidToolInBudgetTriggeredCloseoutPreservesToolLimitFailure() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            val name = if (call == 1) "ordinary" else "not-reply"
+            modelResponse {
+                emit(
+                    ModelResponsePart.Terminal(
+                        ModelFinishReason.TOOL_CALLS,
+                        listOf(ModelToolCall("tool-$call", name, "{}")),
+                    ),
+                )
+            }
+        }
+        val order = mutableListOf<String>()
+
+        val events = runtime(gateway, maxModelCalls = 3, maxToolCalls = 2)
+            .run(request(toolSources = listOf(RecordingTool("ordinary", order))))
+            .toList()
+
+        val finished = events.last() as AgentEvent.Finished
+        assertEquals(listOf("ordinary"), order)
+        assertEquals(2, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.FAILED, finished.status)
+        assertEquals(AgentFailureKind.TOOL_LIMIT, finished.failure?.kind)
+    }
+
+    @Test
+    fun acceptedStopAtRepeatedFailureFusePreventsReservedCloseout() = runTest {
+        lateinit var runtime: ReActAgentRuntime
+        val key = AgentExecutionKey("session-1", "execution-1", "attempt-1", 10)
+        var stopResult: AgentControlResult? = null
+        val executions = mutableListOf<String>()
+        val names = (1..5).map { "failing-$it" }
+        val sources = names.map { name ->
+            object : ToolSource {
+                override val definition = agentTestTool(name)
+
+                override suspend fun execute(
+                    call: ModelToolCall,
+                    context: ToolExecutionContext,
+                    onProgress: suspend (ToolProgress) -> Unit,
+                ): ToolExecutionResult {
+                    executions += call.callId
+                    if (name == "failing-5") {
+                        stopResult = runtime.control(
+                            controlRequest(key, "stop-on-fuse", AgentControlAction.Stop),
+                        )
+                    }
+                    return ToolExecutionResult(call.callId, ToolResultStatus.FAILED, "operation outcome unknown")
+                }
+            }
+        }
+        val gateway = FakeGateway { call, _ ->
+            val toolCall = ModelToolCall("failure-$call", names[call - 1], "{}")
+            val calls = if (call == 5) {
+                listOf(toolCall, ModelToolCall("never-started", "failing-1", "{}"))
+            } else {
+                listOf(toolCall)
+            }
+            modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, calls)) }
+        }
+        runtime = runtime(gateway)
+
+        val events = runtime.run(request(toolSources = sources)).toList()
+
+        assertEquals(AgentControlResult.Accepted, stopResult)
+        assertEquals((1..5).map { "failure-$it" }, executions)
+        assertEquals(5, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun singleModelAndToolBudgetStillAllowsOneNormalOperation() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) {
+                modelResponse {
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("normal-step", "normal", "{}"))))
+                }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val order = mutableListOf<String>()
+
+        val events = runtime(gateway, maxModelCalls = 2, maxToolCalls = 1)
+            .run(request(toolSources = listOf(RecordingTool("normal", order))))
+            .toList()
+
+        assertEquals(listOf("normal"), order)
+        assertEquals(2, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
     fun toolLimitStopsBeforeExecutingExcessCalls() = runTest {
         val gateway = FakeGateway { _, _ ->
             modelResponse {
@@ -1220,7 +2115,7 @@ class ReActAgentRuntimeTest {
             replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("queued")) },
         )
 
-        val events = runtime(gateway, maxModelCalls = 2).run(input).toList()
+        val events = runtime(gateway, maxModelCalls = 3).run(input).toList()
         val finished = events.last() as AgentEvent.Finished
 
         assertEquals(listOf("list"), order)
@@ -1230,14 +2125,17 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
-    fun laterReadOnlySuccessCannotHideFailureOrSideEffectAfterAcceptedReply() = runTest {
+    fun replyOnlyCloseoutSettlesAnUnfinishedCallAfterAnAcceptedReply() = runTest {
         suspend fun finishAfterUnsettledCall(name: String, status: ToolResultStatus): Pair<AgentEvent.Finished, List<String>> {
             val order = mutableListOf<String>()
-            val gateway = FakeGateway { call, _ ->
+            val gateway = FakeGateway { call, modelRequest ->
                 val requested = when (call) {
                     1 -> ModelToolCall("reply-id", "reply", """{"messages":[{"text":"queued"}]}""")
                     2 -> ModelToolCall("middle-id", name, "{}")
-                    else -> ModelToolCall("list-id", "list", "{}")
+                    else -> {
+                        assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                        ModelToolCall("closeout-id", "reply", """{"messages":[{"text":"Checked."}]}""")
+                    }
                 }
                 modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(requested))) }
             }
@@ -1253,12 +2151,10 @@ class ReActAgentRuntimeTest {
         val (failedToolFinish, failedToolOrder) = finishAfterUnsettledCall("failed", ToolResultStatus.FAILED)
         val (sideEffectFinish, sideEffectOrder) = finishAfterUnsettledCall("write", ToolResultStatus.SUCCESS)
 
-        assertEquals(listOf("failed", "list"), failedToolOrder)
-        assertEquals(listOf("write", "list"), sideEffectOrder)
-        assertEquals(AgentTerminalStatus.FAILED, failedToolFinish.status)
-        assertEquals(AgentFailureKind.EXECUTION_LIMIT, failedToolFinish.failure?.kind)
-        assertEquals(AgentTerminalStatus.FAILED, sideEffectFinish.status)
-        assertEquals(AgentFailureKind.EXECUTION_LIMIT, sideEffectFinish.failure?.kind)
+        assertEquals(listOf("failed"), failedToolOrder)
+        assertEquals(listOf("write"), sideEffectOrder)
+        assertEquals(AgentTerminalStatus.COMPLETED, failedToolFinish.status)
+        assertEquals(AgentTerminalStatus.COMPLETED, sideEffectFinish.status)
     }
 
     @Test

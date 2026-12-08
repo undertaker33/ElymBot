@@ -126,3 +126,53 @@
 | --- | --- | --- | --- | --- |
 | A07 上下文检视与显式压缩 Core JVM 定向回归 | `gradlew.bat :core:test --tests com.elymbot.core.context.ContextCompilerTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，33/33：0 失败、0 错误、0 跳过。覆盖检视只读/本地估算/摘要覆盖和未答保护、无模型/计数不可用、压缩严格下降且保留原始记录、无安全前缀/无下降、摘要请求失败、Store 读写失败/正常拒绝、候选前重读发现快照变化及调用者取消。另验证非空历史计数失败在模型调用前返回 Unavailable，摘要后估算异常或负值不提交。首次测试编译暴露 fake gateway 回调未声明为 suspend 的夹具问题，修正夹具；后续定向复跑通过。 | `core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt` |
 | 本批差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt core/src/test/kotlin/com/elymbot/core/context/ContextCompilerTest.kt` | 隔离 Windows Core JVM worktree | 通过，无空白错误。只改以上 Core 源码/测试与 W01 Feedback；未改 ContextBudget、App、ReAct、命令枚举、其他 Worker 路径或主工作树。未运行 App/AAR/APK、ADB、模拟器或真机检查。 | 本节所列 Core 文件 |
+
+### 2026-12-07 · T03.02 工具失败熔断与受限收尾
+
+- 非 Reply 工具连续失败到 3 次时，Runtime 在安全边界发一次结构化纠偏指令，并为同批尚未开始的调用生成原 ID 配对结果；到 5 次停止继续调用并进入唯一收尾。有效的新成功结果、同轮 Steering 或 Answer 会重置失败/停滞计数；Pause/Resume 不重置。AskUser 的 exact delivery gate 与已提交请求语义保持原样。
+- 短周期检测保留最近两步的模型工具调用指纹，比较工具名、规范化参数、结果状态与有界结果文本；周期 1 或 2 的重复批次在第 3 次重复后纠偏、第 5 次重复后熔断。成功但重复的输出不会被误认为新进展；不同的新成功结果重置计数，同时保留短窗口种子用于后续 ABAB 比较。指纹仅为执行期间的 SHA-256 摘要，不写日志或持久层。
+- 对结构化 `UNKNOWN` 或 `APPLIED` 结果，Runtime 在当前执行轮内按工具名和规范化 JSON 参数阻止相同操作再次执行，避免模型重复提交可能已经生效的外部操作；不同的核实操作仍可继续。`SAFE_TO_RETRY && NO_EFFECT` 结果保留模型按纠偏指令作出的受控判断，Runtime 不自动重放任何工具调用。
+- 当模型或工具预算触发收尾，且配置的模型/工具上限均至少为 2，最多保留一次模型请求与一次工具调用，仅广告和接受一个 `reply` 调用；其他收尾工具调用全部配对并拒绝。模型返回普通文本时沿用宿主 Reply fallback。默认总上限 8 次模型请求/16 次工具调用不变；上限不足以预留时仍允许至少一个普通操作步，并在硬上限处返回 `EXECUTION_LIMIT` 或 `TOOL_LIMIT`。Stop 在收尾前继续优先。
+- 新增 7 个 ReAct 回归，覆盖未知/已生效副作用的等价 JSON 参数重试阻止、3/5 失败阈值及 ABAB 成功结果循环、有效进展和 Steering 复位、Stop 覆盖熔断收尾、未开始 tool call ID 配对、唯一 Reply 收尾，以及小预算仍可执行普通工作步。
+- 本批变更文件：`core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、本 Feedback。未改 W03 工具注册/契约、App、其他 Worker 路径或主工作树。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| A07 Core Runtime 工具熔断与收尾定向回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，63/63：0 失败、0 错误、0 跳过。定向任务完成生产与测试 Kotlin 编译。首次生产编译发现成员扩展函数不能用函数引用，改为 lambda 后编译通过；首次回归中一个新用例错误要求最终请求继续携带已被上下文投影移出的旧结果，另两项旧测试仍假设预算内会继续调用普通工具；改为按相邻请求核对 ID 配对并验证末端只开放 Reply 后复跑通过。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
+| 本批差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 隔离 Windows Core JVM worktree | 通过，无空白错误。未执行 App/AAR/APK 构建、ADB、模拟器或真机验证。 | 本节所列 3 个文件 |
+
+### 2026-12-08 · Hydrogen 返审：熔断顺序与收尾边界
+
+- 连续失败现在只按工具调用顺序记账：成功调用立即清掉此前失败 streak；后续失败继续累加。批次级停滞识别只维护短周期种子和停滞状态，不再因该批早先的成功结果清除后续发生的失败。新成功结果可以清停滞状态，最近两步指纹仍保留以识别后续 ABAB。
+- 收尾模型请求在通过响应后的控制检查、并开始 Reply/最终文本提交后才标记为已使用。模型响应返回本身不代表送达；Steering 取消尚未开始提交的提前收尾后，控制会清除失败熔断，剩余硬预算仍可用于后续工作并保留至多一次 Reply 收尾。已接受的 Reply 不会重新提交，所有调用继续受原 maxModelCalls/maxToolCalls 限制。
+- 收尾只允许的 Reply 约束被违反时，终态沿用收尾触发原因；工具预算触发仍报 `TOOL_LIMIT`，失败/停滞熔断报 `EXECUTION_LIMIT`。已有 Reply 后若新工具失败/副作用导致进入收尾，模型给出的非空纯文本仍通过同一 `ReplySubmitter` fallback 发送最终说明；此前已成功的 Reply 不被重发。
+- 新增 4 个真实 ReAct 回归覆盖同批“成功后失败”顺序、Steering 取消未产出响应的早期收尾且后续只提交新的最终 Reply、预算触发收尾时错误工具维持 `TOOL_LIMIT`，以及已有 Reply 后纯文本收尾送达。既有 UNKNOWN/APPLIED 回归加强为 JSON 对象键顺序和空白变化等价的参数。
+- 本次仍仅修改 `core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` 与本 Feedback；没有修改主工作树或其他 Owner 路径。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| A07 Hydrogen 熔断返审定向回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，67/67：0 失败、0 错误、0 跳过；生产与测试 Kotlin 编译通过。初次新回归将 UNKNOWN 操作因等价参数被正确阻止后的拒绝误算为 source 执行次数，调整为断言原 call ID 已回配且 source 没有重执行后通过。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
+| 返审差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 隔离 Windows Core JVM worktree | 通过，无空白错误。未执行 App/AAR/APK 构建、ADB、模拟器或真机验证。 | 本节所列 3 个文件 |
+
+### 2026-12-08 · Hydrogen 二次返审：收尾安全点和最终说明
+
+- `closeoutUsed` 不再在初始模型请求或上下文恢复请求返回时设置。执行者在每个安全边界先让出协程调度，再消费控制；Reply-only 收尾在预执行控制检查通过后才标记已开始，纯文本收尾在提交前控制检查通过后才标记并调用 Reply fallback。Steering/Pause→Steer 可以阻止尚未开始的收尾 Reply，失败触发器被复位后仍能使用硬预算内剩余的唯一收尾机会；模型和工具计数不回退、不突破上限。若收尾请求来自 ContextLimit 恢复，同样等待响应后的控制边界再执行，不提前消费标记；硬预算耗尽时不会额外发模型请求。
+- `STOP` 文本结果先处理同轮控制，再判断是否可安全结束。若先前 Reply 仍处于安全尾部，则不重发其内容；若后续工具失败或副作用已使尾部不安全，则将非空最终文本通过原有 fallback 提交，即使这次模型响应不是 `closeoutOnly`。
+- 新增 3 个实际 ReAct 回归：收尾模型已完成 Reply 响应后，Pause 再 Steering 阻止原 Reply 提交并使用剩余的一次 Reply 收尾；上下文超限恢复的收尾响应遵从 Pause/Steer 安全点且不突破模型硬预算；普通（非 closeoutOnly）STOP 文本在早先 Reply 后发生工具失败时被作为最终说明提交。已有收尾 Reply/纯文本安全检查及失败后最终说明路径均通过。
+- 本批仍仅修改 Runtime、对应测试和本 Feedback 三个原授权文件；没有改主树或其他 owner 路径。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| A07 Hydrogen 二次返审 ReAct 定向回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，70/70：0 失败、0 错误、0 跳过；生产与测试 Kotlin 编译通过。覆盖初始与 ContextLimit 恢复收尾在模型返回后执行 Pause/Steer 检查、预算内唯一 Reply 收尾、先前已接受 Reply 的去重，以及普通模式下故障后的最终纯文本提交。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
+| 二次返审差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 隔离 Windows Core JVM worktree | 通过，无空白错误。未执行 App/AAR/APK 构建、ADB、模拟器或真机验证。 | 本节所列 3 个文件 |
+
+### 2026-12-09 · Hydrogen 三次返审：最后 Reply 工具额度
+
+- Reply-only 收尾的控制检查现在位于最后工具额度与 `closeoutUsed` 记账之前。控制快照只报告已开始的工具调用数；只有进度快照返回且 Stop/Pause/Steer 安全检查通过后才增加工具计数、消耗收尾机会并进入 Reply 执行。进度快照发送期间遇到 Pause→Steer 时，未启动 Reply 仍按原 call ID 配对，最后一个工具额度保持可用；模型/工具硬上限仍按真实已开始请求/调用计数。
+- 新增确定性 ReAct 回归把 `maxToolCalls=7` 配置为 6 个先前调用加 1 个收尾 Reply，并在第 7 个模型响应后的最后 Reply 进度快照处注入 Pause→Steer。验证未提交的 Reply 被配对为未开始、没有虚扣最后额度或重复先前已接受 Reply，随后唯一 Reply 收尾成功，累计工具调用不超过 7。
+- 本批仍仅修改原授权 Runtime、ReAct 测试和 W01 Feedback 三文件；没有修改主树、其他 owner 路径或 Git 状态。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| A07 Hydrogen 最后工具额度边界回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，71/71：0 失败、0 错误、0 跳过；生产与测试 Kotlin 编译通过。覆盖最后 Reply 进度快照期间的 Pause→Steer、未开始调用配对及保留额度后唯一收尾。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
+| 三次返审差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 隔离 Windows Core JVM worktree | 通过，无空白错误。未执行 App/AAR/APK 构建、ADB、模拟器或真机验证。 | 本节所列 3 个文件 |
