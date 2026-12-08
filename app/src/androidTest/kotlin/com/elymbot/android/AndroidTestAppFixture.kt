@@ -61,7 +61,10 @@ internal class AndroidTestAppFixture {
                     ),
                 )
                 database.withTransaction {
-                    val main = previousMain
+                    val main = conversationDao.getMain()
+                    if (previousMain == null && main?.personaId != personaId) {
+                        previousMain = main
+                    }
                     if (main != null) {
                         conversationDao.update(main.copy(personaId = personaId))
                     } else {

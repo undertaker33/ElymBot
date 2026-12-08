@@ -2,19 +2,29 @@ package com.elymbot.android.data
 
 import android.content.Context
 import androidx.room.withTransaction
+import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-class ElymBotDataRepository(
+class ElymBotDataRepository internal constructor(
     context: Context,
     val database: ElymBotDatabase = ElymBotDatabase.open(context.applicationContext),
     val assets: PrivateAssetStore = PrivateAssetStore(context.applicationContext),
     val credentials: CredentialVault = CredentialVault(database.credentialDao()),
     private val now: () -> Long = System::currentTimeMillis,
     private val beforeInitialize: suspend () -> Unit = {},
+    internal val historyStore: JsonlSessionHistoryStore = JsonlSessionHistoryStore(
+        File(context.applicationContext.cacheDir, "session-history-${UUID.randomUUID()}"),
+    ),
+    private val afterHistoryProjectionPersisted: suspend () -> Unit = {},
+    private val afterHistoryProjectionReserved: suspend () -> Unit = {},
 ) {
     private val initializationMutex = Mutex()
+    private val historyProjectionLocks = ConcurrentHashMap<String, Mutex>()
     @Volatile private var initialized = false
 
     suspend fun initialize() {
@@ -22,6 +32,13 @@ class ElymBotDataRepository(
         initializationMutex.withLock {
             if (initialized) return
             beforeInitialize()
+            reconcileCheckpointProjection()
+            val sessionsWithPendingRestore = database.conversationDao().getAllDedicated()
+                .plusNotNull(database.conversationDao().getMain())
+                .filter { it.historyRestoreCheckpointId != null }
+            for (session in sessionsWithPendingRestore) {
+                completePendingCheckpointRestore(session.id, requireNotNull(session.historyRestoreCheckpointId))
+            }
             database.withTransaction {
                 database.replyDeliveryDao().recoverSendingAsUnknown(now())
                 val personas = database.personaDao()
@@ -46,9 +63,7 @@ class ElymBotDataRepository(
                         lastActivityAt = timestamp,
                     )
                     conversations.insert(main)
-                    database.checkpointDao().insert(
-                        CheckpointEntity(checkpointId, sessionId, 1, 0, 1, timestamp),
-                    )
+                    ensureInitialCheckpoint(main)
                 } else if (main != null) {
                     if (activePersona != null && personas.get(main.personaId) == null) {
                         conversations.setActivePersona(activePersona.id)
@@ -81,65 +96,520 @@ class ElymBotDataRepository(
                             retryable = true,
                         ),
                     )
-                    val messages = database.messageDao()
-                    val hasAssistant = messages.forTurn(turn.sessionId, turn.sequence)
-                        .any { it.message.role == MESSAGE_ROLE_ASSISTANT && it.message.category == MESSAGE_CATEGORY_HISTORY }
-                    if (!hasAssistant) {
-                        messages.insert(
-                            MessageEntity(
-                                id = UUID.randomUUID().toString(),
-                                sessionId = turn.sessionId,
-                                turnSequence = turn.sequence,
-                                messageIndex = messages.nextIndex(turn.sessionId, turn.sequence),
-                                role = MESSAGE_ROLE_ASSISTANT,
-                                text = "",
-                                category = MESSAGE_CATEGORY_HISTORY,
-                                status = TURN_STATUS_INTERRUPTED,
-                                author = null,
-                            ),
-                        )
-                    }
                 }
 
                 dedicated.plusNotNull(conversations.getMain()).forEach { session ->
                     val latest = turns.latest(session.id)
-                    if (latest != null && session.nextTurnSequence <= latest.sequence) {
-                        conversations.update(session.copy(nextTurnSequence = latest.sequence + 1))
+                    val historySequence = historyStore.highestTurnSequence(session.id)
+                    val nextSequence = maxOf(latest?.sequence ?: 0L, historySequence ?: 0L) + 1
+                    val current = conversations.get(session.id) ?: return@forEach
+                    if (current.nextTurnSequence < nextSequence) {
+                        conversations.update(current.copy(nextTurnSequence = nextSequence))
                     }
                 }
             }
+            reconcileCheckpointProjection()
+            reconcileRetiredReplyHistory()
+            reconcileHistoryProjectionOutbox()
+            reconcileDeliveredHistoryMessages()
+            reconcileHistoryTurnStates()
             cleanupUnreferencedAssets()
             initialized = true
         }
     }
 
+    internal suspend fun ensureSessionHistoryReady(sessionId: String): Set<String> {
+        initialize()
+        reconcileCheckpointProjection(sessionId)
+        val removedPaths = completePendingCheckpointRestore(sessionId)
+        reconcileHistoryProjectionOutbox(sessionId)
+        reconcileDeliveredHistoryMessages(sessionId)
+        reconcileHistoryTurnStates(sessionId)
+        return removedPaths
+    }
+
+    internal suspend fun completeCheckpointRestoreIntent(sessionId: String, checkpointId: String): Set<String> =
+        withContext(NonCancellable) {
+            val current = database.conversationDao().get(sessionId)
+                ?.takeIf { it.historyRestoreCheckpointId == checkpointId } ?: return@withContext emptySet()
+            val (_, removed) = historyStore.restoreCheckpoint(sessionId, checkpointId)
+            database.withTransaction {
+                val latest = database.conversationDao().get(current.id) ?: return@withTransaction
+                if (latest.historyRestoreCheckpointId == checkpointId) {
+                    database.conversationDao().update(latest.copy(historyRestoreCheckpointId = null))
+                }
+            }
+            removed.flatMap { message -> message.attachments.map(SessionHistoryAttachment::privatePath) }.toSet()
+        }
+
+    private suspend fun completePendingCheckpointRestore(sessionId: String): Set<String> {
+        val checkpointId = database.conversationDao().get(sessionId)?.historyRestoreCheckpointId
+            ?: return emptySet()
+        return completePendingCheckpointRestore(sessionId, checkpointId)
+    }
+
+    private suspend fun completePendingCheckpointRestore(sessionId: String, checkpointId: String): Set<String> =
+        completeCheckpointRestoreIntent(sessionId, checkpointId)
+
+    internal suspend fun reconcileHistoryProjectionOutbox(sessionId: String? = null) {
+        val sessionIds = if (sessionId != null) {
+            listOf(sessionId)
+        } else {
+            database.conversationDao().getAllDedicated().map(ConversationEntity::id) +
+                listOfNotNull(database.conversationDao().getMain()?.id)
+        }
+        for (currentSessionId in sessionIds.distinct().sorted()) {
+            withHistoryProjectionLock(currentSessionId) {
+                reconcileHistoryProjectionOutboxLocked(currentSessionId)
+            }
+        }
+    }
+
+    private suspend fun reconcileHistoryProjectionOutboxLocked(sessionId: String) {
+        val retiredOutbox = database.messageDao().retiredHistoryProjectionOutbox()
+            .filter { it.message.sessionId == sessionId }
+        for (item in retiredOutbox) {
+            database.withTransaction {
+                val current = database.messageDao().get(item.message.id)
+                val turn = database.turnDao().get(item.message.sessionId, item.message.turnSequence)
+                if (current != null && turn?.status == TURN_STATUS_RETIRED) {
+                    database.messageDao().completeHistoryProjectionOutbox(current.id)
+                    database.attachmentDao().deleteForMessage(current.id)
+                }
+            }
+        }
+
+        val outbox = database.messageDao().pendingHistoryProjectionOutbox()
+            .filter { it.message.sessionId == sessionId }
+        for (item in outbox) {
+            val message = item.message
+            val turn = database.turnDao().get(message.sessionId, message.turnSequence) ?: continue
+            if (turn.status == TURN_STATUS_RETIRED) continue
+            val createdAt = projectedInputTime(message, turn)
+            val projectionLeases = item.attachments.map { attachment ->
+                assets.retainReferenceLease(attachment.privatePath)
+            }
+            try {
+                val projection = SessionHistoryMessage(
+                    id = message.id,
+                    sessionId = message.sessionId,
+                    turnSequence = message.turnSequence,
+                    messageIndex = message.messageIndex,
+                    role = message.role,
+                    text = message.text,
+                    category = when {
+                        message.scheduledTaskId != null -> MESSAGE_CATEGORY_SCHEDULED_TASK
+                        message.category == MESSAGE_CATEGORY_PROJECTION_OUTBOX -> MESSAGE_CATEGORY_FEEDBACK
+                        else -> MESSAGE_CATEGORY_HISTORY
+                    },
+                    createdAtEpochMillis = createdAt,
+                    status = message.status,
+                    author = message.author,
+                    scheduledTaskId = message.scheduledTaskId,
+                    attachments = item.attachments.map { attachment ->
+                        SessionHistoryAttachment(
+                            id = attachment.id,
+                            privatePath = attachment.privatePath,
+                            mediaType = attachment.mediaType,
+                            byteSize = attachment.byteSize,
+                        )
+                    },
+                )
+                val existing = historyStore.message(message.sessionId, message.id)
+                if (existing != null) {
+                    check(existing.copy(createdAtEpochMillis = projection.createdAtEpochMillis) == projection) {
+                        "Room and JSONL disagree about a projected message payload."
+                    }
+                }
+                withContext(NonCancellable) {
+                    if (existing == null) {
+                        historyStore.appendMessage(projection)
+                    }
+                    afterHistoryProjectionPersisted()
+                    database.withTransaction {
+                        val current = database.messageDao().get(message.id)
+                        val currentTurn = database.turnDao().get(message.sessionId, message.turnSequence)
+                        if (current != null && currentTurn?.status != TURN_STATUS_RETIRED &&
+                            current.category in setOf(MESSAGE_CATEGORY_OUTBOX, MESSAGE_CATEGORY_PROJECTION_OUTBOX)
+                        ) {
+                            database.messageDao().completeHistoryProjectionOutbox(message.id)
+                            database.attachmentDao().deleteForMessage(message.id)
+                        }
+                    }
+                }
+            } finally {
+                projectionLeases.forEach(AssetReferenceLease::close)
+            }
+        }
+    }
+
+    internal suspend fun appendHistoryMessage(message: SessionHistoryMessage): SessionHistoryMessage {
+        initialize()
+        return withHistoryProjectionLock(message.sessionId) {
+            appendHistoryMessageLocked(message)
+        }
+    }
+
+    private suspend fun appendHistoryMessageLocked(message: SessionHistoryMessage): SessionHistoryMessage {
+        val existingHistory = historyStore.message(message.sessionId, message.id)
+        if (existingHistory != null) {
+            ensurePositionAnchor(existingHistory)
+            val stable = message.copy(
+                messageIndex = existingHistory.messageIndex,
+                createdAtEpochMillis = existingHistory.createdAtEpochMillis,
+            )
+            historyStore.appendMessage(stable)
+            return stable
+        }
+
+        val projectionLeases = message.attachments.map { attachment ->
+            assets.retainReferenceLease(attachment.privatePath)
+        }
+        try {
+            val projection = database.withTransaction {
+                val current = database.messageDao().get(message.id)
+                if (current != null) {
+                    require(current.sessionId == message.sessionId && current.turnSequence == message.turnSequence) {
+                        "History message identity belongs to a different Room position."
+                    }
+                    check(current.category in setOf(MESSAGE_CATEGORY_OUTBOX, MESSAGE_CATEGORY_PROJECTION_OUTBOX) &&
+                        current.role == message.role && current.text == message.text && current.status == message.status &&
+                        current.author == message.author && current.scheduledTaskId == message.scheduledTaskId
+                    ) { "Room and JSONL disagree about a projected message payload." }
+                    current
+                } else {
+                    val turn = database.turnDao().get(message.sessionId, message.turnSequence)
+                        ?: error("History message turn is unavailable.")
+                    check(turn.status != TURN_STATUS_RETIRED) { "Cannot append history to a retired turn." }
+                    val row = MessageEntity(
+                        id = message.id,
+                        sessionId = message.sessionId,
+                        turnSequence = message.turnSequence,
+                        messageIndex = database.messageDao().nextIndex(message.sessionId, message.turnSequence),
+                        role = message.role,
+                        text = message.text,
+                        category = MESSAGE_CATEGORY_PROJECTION_OUTBOX,
+                        status = message.status,
+                        author = message.author,
+                        scheduledTaskId = message.scheduledTaskId,
+                    )
+                    database.messageDao().insert(row)
+                    if (message.attachments.isNotEmpty()) {
+                        database.attachmentDao().insertAll(
+                            message.attachments.map { attachment ->
+                                AttachmentEntity(
+                                    id = attachment.id,
+                                    messageId = row.id,
+                                    privatePath = attachment.privatePath,
+                                    mediaType = attachment.mediaType,
+                                    byteSize = attachment.byteSize,
+                                )
+                            },
+                        )
+                    }
+                    row
+                }
+            }
+            val stable = message.copy(messageIndex = projection.messageIndex)
+            withContext(NonCancellable) {
+                afterHistoryProjectionReserved()
+                historyStore.appendMessage(stable)
+                afterHistoryProjectionPersisted()
+                database.withTransaction {
+                    val current = database.messageDao().get(message.id)
+                    val turn = database.turnDao().get(message.sessionId, message.turnSequence)
+                    if (current?.category == MESSAGE_CATEGORY_PROJECTION_OUTBOX && turn?.status != TURN_STATUS_RETIRED) {
+                        database.messageDao().completeHistoryProjectionOutbox(message.id)
+                        database.attachmentDao().deleteForMessage(message.id)
+                    }
+                }
+            }
+            return stable
+        } finally {
+            projectionLeases.forEach(AssetReferenceLease::close)
+        }
+    }
+
+    internal suspend fun projectDeliveredHistoryMessage(sessionId: String, messageId: String): Boolean {
+        return withHistoryProjectionLock(sessionId) {
+            projectDeliveredHistoryMessageLocked(sessionId, messageId)
+        }
+    }
+
+    private suspend fun projectDeliveredHistoryMessageLocked(sessionId: String, messageId: String): Boolean {
+        val delivered = database.replyDeliveryDao()
+            .deliveredHistoryVisibilityMessage(sessionId, messageId) ?: return false
+        val projected = SessionHistoryMessage(
+            id = delivered.messageId,
+            sessionId = delivered.sessionId,
+            turnSequence = delivered.turnSequence,
+            messageIndex = delivered.messageIndex,
+            role = MESSAGE_ROLE_ASSISTANT,
+            text = delivered.text,
+            category = MESSAGE_CATEGORY_HISTORY,
+            createdAtEpochMillis = delivered.acceptedAtEpochMillis,
+            status = TURN_STATUS_COMPLETED,
+            author = delivered.author,
+            historyVisible = true,
+            displayedAtEpochMillis = delivered.deliveredAtEpochMillis,
+        )
+        val current = historyStore.message(sessionId, messageId)
+        withContext(NonCancellable) {
+            if (current == null) {
+                historyStore.appendMessage(projected)
+            } else {
+                val displayedAt = current.displayedAtEpochMillis?.let { minOf(it, delivered.deliveredAtEpochMillis) }
+                    ?: delivered.deliveredAtEpochMillis
+                if (!current.historyVisible || current.status != TURN_STATUS_COMPLETED ||
+                    current.displayedAtEpochMillis != displayedAt
+                ) {
+                    historyStore.updateMessage(
+                        current.copy(
+                            historyVisible = true,
+                            status = TURN_STATUS_COMPLETED,
+                            displayedAtEpochMillis = displayedAt,
+                        ),
+                    )
+                }
+            }
+            database.withTransaction {
+                database.messageDao().markReplyHistoryProjected(messageId)
+            }
+        }
+        return true
+    }
+
+    internal suspend fun reconcileDeliveredHistoryMessages(sessionId: String? = null) {
+        val sessionIds = if (sessionId != null) {
+            listOf(sessionId)
+        } else {
+            database.conversationDao().getAllDedicated().map(ConversationEntity::id) +
+                listOfNotNull(database.conversationDao().getMain()?.id)
+        }
+        for (currentSessionId in sessionIds.distinct().sorted()) {
+            withHistoryProjectionLock(currentSessionId) {
+                val messages = database.replyDeliveryDao()
+                    .deliveredHistoryVisibilityMessagesForSession(currentSessionId)
+                for (message in messages) {
+                    projectDeliveredHistoryMessageLocked(message.sessionId, message.messageId)
+                }
+            }
+        }
+    }
+
+    private suspend fun projectedInputTime(message: MessageEntity, turn: TurnEntity): Long {
+        val platformSources = database.platformRouteDao().triggeredTurnSources(message.sessionId, message.turnSequence)
+        val platformSource = platformSources.firstOrNull { source ->
+            message.id == stableHistoryMessageId("platform-inbound:${source.inboxId}")
+        }
+        if (platformSource != null) return platformSource.receivedAtEpochMillis
+
+        val scheduled = database.scheduledTaskRunInboxDao().getForTurn(message.sessionId, message.turnSequence)
+        if (scheduled != null && message.id == stableHistoryMessageId("scheduled:${scheduled.runId}")) {
+            return scheduled.triggeredAtEpochMillis
+        }
+        return turn.startedAt
+    }
+
+    private suspend fun ensurePositionAnchor(message: SessionHistoryMessage) {
+        database.withTransaction {
+            val current = database.messageDao().get(message.id)
+            if (current != null) {
+                require(current.sessionId == message.sessionId && current.turnSequence == message.turnSequence &&
+                    current.messageIndex == message.messageIndex
+                ) { "Room and JSONL disagree about a history message position." }
+                return@withTransaction
+            }
+            val collision = database.messageDao().atPosition(
+                message.sessionId,
+                message.turnSequence,
+                message.messageIndex,
+            )
+            check(collision == null) { "Room and JSONL contain different messages at one history position." }
+            val turn = database.turnDao().get(message.sessionId, message.turnSequence)
+                ?: error("History message turn is unavailable.")
+            if (turn.status == TURN_STATUS_RETIRED) return@withTransaction
+            database.messageDao().insert(
+                MessageEntity(
+                    id = message.id,
+                    sessionId = message.sessionId,
+                    turnSequence = message.turnSequence,
+                    messageIndex = message.messageIndex,
+                    role = "ANCHOR",
+                    text = "",
+                    category = MESSAGE_CATEGORY_POSITION_ANCHOR,
+                    status = null,
+                    author = null,
+                ),
+            )
+        }
+    }
+
+    private fun stableHistoryMessageId(value: String): String =
+        UUID.nameUUIDFromBytes("elymbot-history:$value".toByteArray(Charsets.UTF_8)).toString()
+
+    internal suspend fun reconcileRetiredReplyHistory(sessionId: String? = null) {
+        val sessions = if (sessionId != null) {
+            listOf(sessionId)
+        } else {
+            database.conversationDao().getAllDedicated().map(ConversationEntity::id) +
+                listOfNotNull(database.conversationDao().getMain()?.id)
+        }
+        for (currentSessionId in sessions) {
+            for (retired in database.retiredReplyDao().executionsForSession(currentSessionId)) {
+                val current = database.turnDao().get(retired.sessionId, retired.turnSequence) ?: continue
+                if (current.status == TURN_STATUS_RETIRED ||
+                    (current.executionId == retired.executionId && current.attemptId == retired.attemptId)
+                ) continue
+                val staleReplies = historyStore.messages(currentSessionId)
+                    .filter { it.turnSequence == retired.turnSequence && it.role == MESSAGE_ROLE_ASSISTANT }
+                    .filter { it.createdAtEpochMillis < current.startedAt }
+                    .filterNot { database.replyDeliveryDao().hasDeliveredTranscriptReply(it.id) }
+                    .map(SessionHistoryMessage::id)
+                    .toSet()
+                historyStore.removeMessages(currentSessionId, staleReplies)
+            }
+        }
+    }
+
+    internal suspend fun reconcileCheckpointProjection(sessionId: String? = null) {
+        val sessions = database.conversationDao().getAllDedicated()
+            .plusNotNull(database.conversationDao().getMain())
+            .filter { sessionId == null || it.id == sessionId }
+        for (session in sessions) {
+            val roomPoints = database.checkpointDao().getForSession(session.id)
+            val historyPoints = historyStore.checkpoints(session.id)
+            if (roomPoints.isEmpty() && historyPoints.isNotEmpty()) {
+                database.withTransaction {
+                    if (database.checkpointDao().getForSession(session.id).isEmpty()) {
+                        historyPoints.forEach { point ->
+                            database.checkpointDao().insert(
+                                CheckpointEntity(
+                                    id = point.id,
+                                    sessionId = point.sessionId,
+                                    displayNumber = point.displayNumber,
+                                    boundaryTurnSequence = point.boundaryTurnSequence,
+                                    creationOrder = point.creationOrder,
+                                    createdAt = point.createdAtEpochMillis,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            val currentPoints = database.checkpointDao().getForSession(session.id)
+            currentPoints.forEach { point ->
+                historyStore.appendCheckpoint(
+                    SessionHistoryCheckpoint(
+                        id = point.id,
+                        sessionId = point.sessionId,
+                        displayNumber = point.displayNumber,
+                        boundaryTurnSequence = point.boundaryTurnSequence,
+                        creationOrder = point.creationOrder,
+                        createdAtEpochMillis = point.createdAt,
+                    ),
+                )
+            }
+        }
+    }
+
+    private suspend fun reconcileHistoryTurnStates(sessionId: String? = null) {
+        database.turnDao().getAll().asSequence()
+            .filter { sessionId == null || it.sessionId == sessionId }
+            .forEach { turn ->
+                historyStore.appendTurnState(
+                    sessionId = turn.sessionId,
+                    turnSequence = turn.sequence,
+                    status = turn.status,
+                    successfulSilence = turn.successfulSilence,
+                )
+            }
+    }
+
     suspend fun cleanupUnreferencedAssets() {
-        val attachmentPaths = database.attachmentDao().referencedPaths()
+        val assetSnapshot = assets.beginCleanupSnapshot()
+        val historyPaths = try {
+            historyStore.allAttachmentPaths()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return
+        }
+        val roomAttachmentPaths = database.attachmentDao().referencedPaths()
         val inboundMediaPaths = database.platformRouteDao().referencedInboundMediaPaths()
         val coverPaths = database.personaDao().getAll().mapNotNull { it.coverPath }
-        assets.removeUnreferenced((attachmentPaths + inboundMediaPaths + coverPaths).toSet())
+        assets.removeUnreferenced(
+            referencedPaths = (roomAttachmentPaths + inboundMediaPaths + coverPaths + historyPaths).toSet(),
+            expectedGeneration = assetSnapshot,
+        )
     }
 
     suspend fun cleanupUnreferencedAssets(candidates: Collection<String>) {
         val candidatePaths = candidates.toSet()
         if (candidatePaths.isEmpty()) return
-        val attachmentPaths = database.attachmentDao().referencedPaths()
+        val assetSnapshot = assets.beginCleanupSnapshot()
+        val historyPaths = try {
+            historyStore.allAttachmentPaths()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return
+        }
+        val roomAttachmentPaths = database.attachmentDao().referencedPaths()
         val inboundMediaPaths = database.platformRouteDao().referencedInboundMediaPaths()
         val coverPaths = database.personaDao().getAll().mapNotNull { it.coverPath }
-        (candidatePaths - (attachmentPaths + inboundMediaPaths + coverPaths).toSet()).forEach { path ->
-            assets.delete(path)
-        }
+        assets.removeUnreferenced(
+            referencedPaths = (roomAttachmentPaths + inboundMediaPaths + coverPaths + historyPaths).toSet(),
+            candidatePaths = candidatePaths,
+            expectedGeneration = assetSnapshot,
+        )
     }
 
     private suspend fun ensureInitialCheckpoint(session: ConversationEntity) {
-        val checkpoints = database.checkpointDao().getForSession(session.id)
-        if (checkpoints.isEmpty()) {
-            val id = emptyCheckpointId(session.id)
-            val timestamp = now()
-            database.checkpointDao().insert(CheckpointEntity(id, session.id, 1, 0, 1, timestamp))
-            database.conversationDao().update(session.copy(currentCheckpointId = id))
-        } else if (checkpoints.none { it.id == session.currentCheckpointId }) {
-            database.conversationDao().update(session.copy(currentCheckpointId = checkpoints.first().id))
+        val roomPoints = database.checkpointDao().getForSession(session.id)
+        val historyPoints = if (roomPoints.isEmpty()) historyStore.checkpoints(session.id) else emptyList()
+        if (roomPoints.isEmpty() && historyPoints.isNotEmpty()) {
+            historyPoints.forEach { point ->
+                database.checkpointDao().insert(
+                    CheckpointEntity(
+                        id = point.id,
+                        sessionId = point.sessionId,
+                        displayNumber = point.displayNumber,
+                        boundaryTurnSequence = point.boundaryTurnSequence,
+                        creationOrder = point.creationOrder,
+                        createdAt = point.createdAtEpochMillis,
+                    ),
+                )
+            }
+        }
+        val points = database.checkpointDao().getForSession(session.id)
+        if (points.isEmpty()) {
+            val id = session.currentCheckpointId.ifBlank { emptyCheckpointId(session.id) }
+            database.checkpointDao().insert(
+                CheckpointEntity(
+                    id = id,
+                    sessionId = session.id,
+                    displayNumber = 1,
+                    boundaryTurnSequence = 0,
+                    creationOrder = 1,
+                    createdAt = session.createdAt,
+                ),
+            )
+            if (session.currentCheckpointId != id) {
+                database.conversationDao().update(session.copy(currentCheckpointId = id))
+            }
+        } else if (points.none { it.id == session.currentCheckpointId }) {
+            database.conversationDao().update(session.copy(currentCheckpointId = points.first().id))
+        }
+    }
+
+    private suspend fun <T> withHistoryProjectionLock(sessionId: String, action: suspend () -> T): T {
+        val lock = historyProjectionLocks.computeIfAbsent(sessionId) { Mutex() }
+        lock.lock()
+        try {
+            return action()
+        } finally {
+            lock.unlock()
         }
     }
 
@@ -158,9 +628,16 @@ class ElymBotDataRepository(
         const val MAIN_KEY = "main"
         const val SESSION_KIND_MAIN = "MAIN"
         const val SESSION_KIND_DEDICATED = "DEDICATED"
+        const val TURN_STATUS_COMPLETED = "COMPLETED"
         const val TURN_STATUS_INTERRUPTED = "INTERRUPTED"
+        const val TURN_STATUS_RETIRED = "RETIRED"
+        const val MESSAGE_ROLE_USER = "USER"
         const val MESSAGE_ROLE_ASSISTANT = "ASSISTANT"
+        const val MESSAGE_CATEGORY_OUTBOX = "OUTBOX"
+        const val MESSAGE_CATEGORY_PROJECTION_OUTBOX = "PROJECTION_OUTBOX"
+        const val MESSAGE_CATEGORY_FEEDBACK = "FEEDBACK"
         const val MESSAGE_CATEGORY_HISTORY = "HISTORY"
+        const val MESSAGE_CATEGORY_SCHEDULED_TASK = "SCHEDULED_TASK"
     }
 }
 

@@ -193,6 +193,12 @@ data class PlatformInboundTurnTime(
     val inboxId: String,
 )
 
+data class PlatformInboundTurnSource(
+    val inboxId: String,
+    val messageId: String,
+    val receivedAtEpochMillis: Long,
+)
+
 internal object PlatformCommandReceiptStatus {
     const val PENDING = "COMMAND_REPLY_PENDING"
     const val SENDING = "COMMAND_REPLY_SENDING"
@@ -203,6 +209,35 @@ internal object PlatformCommandReceiptStatus {
 
 @Dao
 interface PlatformRouteDao {
+    @Query(
+        """
+        SELECT inbox.receivedAtEpochMillis
+        FROM platform_turn_routes route
+        INNER JOIN platform_inbound_inbox inbox
+            ON inbox.sessionId = route.sessionId AND inbox.turnSequence = route.turnSequence
+            AND inbox.pluginId = route.pluginId AND inbox.installationInstanceId = route.installationInstanceId
+            AND inbox.channelId = route.channelId AND inbox.accountId = route.accountId
+            AND inbox.conversationId = route.conversationId AND inbox.actorId = route.actorId
+        WHERE route.sessionId = :sessionId AND route.turnSequence = :turnSequence
+            AND inbox.status = 'RUNNING'
+        ORDER BY inbox.receivedAtEpochMillis, inbox.id
+        LIMIT 1
+        """,
+    )
+    suspend fun runningTriggeredTurnReceivedAt(sessionId: String, turnSequence: Long): Long?
+
+    @Query(
+        """
+        SELECT id AS inboxId, messageId, receivedAtEpochMillis
+        FROM platform_inbound_inbox
+        WHERE sessionId = :sessionId AND turnSequence = :turnSequence
+            AND processing = 'TRIGGER_AGENT'
+        ORDER BY CASE WHEN status = 'RUNNING' THEN 1 ELSE 0 END DESC,
+            updatedAtEpochMillis DESC, receivedAtEpochMillis DESC, id DESC
+        """,
+    )
+    suspend fun triggeredTurnSources(sessionId: String, turnSequence: Long): List<PlatformInboundTurnSource>
+
     @Query(
         "SELECT * FROM platform_conversation_bindings " +
             "WHERE pluginId = :pluginId AND channelId = :channelId " +

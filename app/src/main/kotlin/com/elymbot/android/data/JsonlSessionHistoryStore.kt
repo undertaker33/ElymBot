@@ -28,6 +28,10 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -52,6 +56,7 @@ internal class JsonlSessionHistoryStore(
     private val json = Json
     private val locks = sessionLocks
     private val stateCache = ConcurrentHashMap<String, SessionState>()
+    private val sessionRevisions = ConcurrentHashMap<String, MutableStateFlow<Long>>()
 
     init {
         require(root != root.root) { "Session history root must not be a filesystem root." }
@@ -70,6 +75,7 @@ internal class JsonlSessionHistoryStore(
         state.messagesById[message.id] = message
         state.messagesByPosition[message.position] = message
         refreshStateMetadata(path, state)
+        signalChanged(message.sessionId)
         true
     }
 
@@ -84,6 +90,7 @@ internal class JsonlSessionHistoryStore(
         state.messagesById[message.id] = message
         state.messagesByPosition[message.position] = message
         refreshStateMetadata(path, state)
+        signalChanged(message.sessionId)
         true
     }
 
@@ -113,6 +120,7 @@ internal class JsonlSessionHistoryStore(
         )
         state.turnStates[turnSequence] = value
         refreshStateMetadata(path, state)
+        signalChanged(sessionId)
         true
     }
 
@@ -149,6 +157,7 @@ internal class JsonlSessionHistoryStore(
             )
             state.checkpoints[checkpoint.id] = checkpoint
             refreshStateMetadata(path, state)
+            signalChanged(checkpoint.sessionId)
             true
         }
 
@@ -162,6 +171,55 @@ internal class JsonlSessionHistoryStore(
         readState(path, sessionId).messagesByPosition.values.toList()
     }
 
+    suspend fun message(sessionId: String, messageId: String): SessionHistoryMessage? = withSession(sessionId) { path ->
+        readState(path, sessionId).messagesById[messageId]
+    }
+
+    suspend fun nextMessageIndex(sessionId: String, turnSequence: Long): Int = withSession(sessionId) { path ->
+        (readState(path, sessionId).messagesByPosition.values
+            .asSequence()
+            .filter { it.turnSequence == turnSequence }
+            .maxOfOrNull(SessionHistoryMessage::messageIndex) ?: -1) + 1
+    }
+
+    suspend fun highestTurnSequence(sessionId: String): Long? = withSession(sessionId) { path ->
+        readState(path, sessionId).messagesByPosition.values.maxOfOrNull(SessionHistoryMessage::turnSequence)
+    }
+
+    fun observeMessages(sessionId: String): Flow<List<SessionHistoryMessage>> =
+        revisionFor(sessionId).map { messages(sessionId) }.distinctUntilChanged()
+
+    fun observeCheckpoints(sessionId: String): Flow<List<SessionHistoryCheckpoint>> =
+        revisionFor(sessionId).map { checkpoints(sessionId) }.distinctUntilChanged()
+
+    /** Reads every valid session log before returning attachment references for cleanup. */
+    suspend fun allAttachmentPaths(): Set<String> {
+        val files = withContext(Dispatchers.IO) {
+            ensureRoot()
+            Files.newDirectoryStream(root).use { entries -> entries.toList() }
+        }
+        val result = linkedSetOf<String>()
+        for (path in files) {
+            if (!path.fileName.toString().endsWith(".jsonl")) continue
+            result += withPath(path) {
+                if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return@withPath emptySet()
+                if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                    throw IOException("Session history log is not a regular private file.")
+                }
+                repairTail(path)
+                val sessionId = firstSessionId(path) ?: return@withPath emptySet()
+                if (sessionPath(sessionId).fileName != path.fileName) {
+                    throw IOException("Session history file name does not match its session ID.")
+                }
+                readState(path, sessionId).messagesByPosition.values
+                    .flatMap(SessionHistoryMessage::attachments)
+                    .map(SessionHistoryAttachment::privatePath)
+                    .toSet()
+            }
+        }
+        return result
+    }
+
     /** Removes all post-boundary transcript, summary, turn-state and checkpoint records atomically. */
     suspend fun truncateAfter(sessionId: String, boundaryTurnInclusive: Long): List<SessionHistoryMessage> =
         withSession(sessionId) { path ->
@@ -171,7 +229,55 @@ internal class JsonlSessionHistoryStore(
             val retained = events.filter { it.turnSequence == null || it.turnSequence <= boundaryTurnInclusive }
             replaceEvents(path, retained)
             stateCache.remove(path.toString())
+            signalChanged(sessionId)
             discarded
+        }
+
+    suspend fun deleteSession(sessionId: String): Set<String> = withSession(sessionId) { path ->
+        val state = readState(path, sessionId)
+        val paths = state.messagesByPosition.values
+            .flatMap(SessionHistoryMessage::attachments)
+            .map(SessionHistoryAttachment::privatePath)
+            .toSet()
+        Files.deleteIfExists(path)
+        stateCache.remove(path.toString())
+        signalChanged(sessionId)
+        paths
+    }
+
+    suspend fun removeMessages(sessionId: String, messageIds: Set<String>): List<SessionHistoryMessage> =
+        withSession(sessionId) { path ->
+            if (messageIds.isEmpty()) return@withSession emptyList()
+            val events = readEvents(path, sessionId)
+            val state = readState(path, sessionId)
+            val removed = messageIds.mapNotNull(state.messagesById::get)
+            if (removed.isEmpty()) return@withSession emptyList()
+            replaceEvents(path, events.filter { it.message?.id !in messageIds })
+            stateCache.remove(path.toString())
+            signalChanged(sessionId)
+            removed
+        }
+
+    suspend fun restoreCheckpoint(sessionId: String, checkpointId: String): Pair<SessionHistoryCheckpoint, List<SessionHistoryMessage>> =
+        withSession(sessionId) { path ->
+            val state = readState(path, sessionId)
+            val selected = state.checkpoints[checkpointId]
+                ?: throw IllegalArgumentException("Checkpoint is not retained in session history.")
+            val discarded = state.messagesByPosition.values
+                .filter { it.turnSequence > selected.boundaryTurnSequence }
+            val events = readEvents(path, sessionId)
+            val retained = events.filter { event ->
+                if (event.type == EVENT_CHECKPOINT) {
+                    val checkpoint = event.checkpoint ?: return@filter false
+                    checkpoint.creationOrder <= selected.creationOrder
+                } else {
+                    event.turnSequence == null || event.turnSequence <= selected.boundaryTurnSequence
+                }
+            }
+            replaceEvents(path, retained)
+            stateCache.remove(path.toString())
+            signalChanged(sessionId)
+            selected to discarded
         }
 
     override suspend fun read(request: HistoryReadRequest): HistoryReadPage = withSession(request.sessionId) { path ->
@@ -318,16 +424,47 @@ internal class JsonlSessionHistoryStore(
             replacementIds.forEach(state.summaries::remove)
             state.summaries[summary.id] = summary
             refreshStateMetadata(path, state)
+            signalChanged(candidate.sessionId)
             SummaryCommitResult.Committed(summary)
         }
+
+    private fun revisionFor(sessionId: String): MutableStateFlow<Long> =
+        sessionRevisions.computeIfAbsent(sessionId) { MutableStateFlow(0L) }
+
+    private fun signalChanged(sessionId: String) {
+        revisionFor(sessionId).value += 1L
+    }
+
+    private fun firstSessionId(path: java.nio.file.Path): String? {
+        if (Files.size(path) == 0L) return null
+        RandomAccessFile(path.toFile(), "r").use { file ->
+            val firstLine = file.readLine() ?: return null
+            val bytes = firstLine.toByteArray(StandardCharsets.ISO_8859_1)
+            val text = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+            val value = json.parseToJsonElement(text) as? JsonObject
+                ?: throw IOException("Session history contains a non-object record.")
+            val sessionId = value.string("sessionId")
+            if (sessionId.isBlank()) throw IOException("Session history contains an empty session ID.")
+            return sessionId
+        }
+    }
 
     private suspend fun <T> withSession(sessionId: String, operation: suspend (java.nio.file.Path) -> T): T {
         require(sessionId.isNotBlank())
         val path = sessionPath(sessionId)
+        return withPath(path) { operation(path) }
+    }
+
+    private suspend fun <T> withPath(path: java.nio.file.Path, operation: suspend () -> T): T {
+        require(path.parent == root)
         return locks.computeIfAbsent(path.toString()) { Mutex() }.withLock {
             withContext(Dispatchers.IO) {
                 ensureRoot()
-                operation(path)
+                operation()
             }
         }
     }
@@ -600,6 +737,7 @@ internal class JsonlSessionHistoryStore(
         put("category", category)
         put("text", text)
         put("createdAtEpochMillis", createdAtEpochMillis)
+        displayedAtEpochMillis?.let { put("displayedAtEpochMillis", it) }
         status?.let { put("status", it) }
         author?.let { put("author", it) }
         scheduledTaskId?.let { put("scheduledTaskId", it) }
@@ -627,6 +765,7 @@ internal class JsonlSessionHistoryStore(
         category = string("category"),
         text = string("text"),
         createdAtEpochMillis = long("createdAtEpochMillis"),
+        displayedAtEpochMillis = optionalLong("displayedAtEpochMillis"),
         status = optionalString("status"),
         author = optionalString("author"),
         scheduledTaskId = optionalString("scheduledTaskId"),
@@ -741,6 +880,7 @@ internal data class SessionHistoryMessage(
     val scheduledTaskId: String? = null,
     val historyVisible: Boolean = true,
     val attachments: List<SessionHistoryAttachment> = emptyList(),
+    val displayedAtEpochMillis: Long? = null,
 ) {
     val position: SessionHistoryPosition
         get() = SessionHistoryPosition(turnSequence, messageIndex)

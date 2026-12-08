@@ -17,6 +17,7 @@ import com.elymbot.android.data.PlatformInboundSegmentEntity
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.PlatformTurnRouteEntity
+import com.elymbot.android.data.TurnEntity
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.CommandParseResult
@@ -54,6 +55,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -230,16 +232,20 @@ class PlatformHostSafetyTest {
                 PlatformMediaReadResult.Copied("application/octet-stream", imageBytes.size.toLong())
             }
             assertTrue(stored is PlatformAssetImportResult.Stored)
-            val relativePath = (stored as PlatformAssetImportResult.Stored).asset.relativePath
+            val storedAsset = (stored as PlatformAssetImportResult.Stored).asset
+            val relativePath = storedAsset.relativePath
             assertTrue(assets.file(relativePath).readBytes().contentEquals(imageBytes))
             assertEquals("image/png", detectPlatformImageMimeType(assets.file(relativePath)))
+            storedAsset.referenceLease?.close()
 
             val forgedImage = assets.importPlatformMedia(maxBytes = 4) { output ->
                 output.write(byteArrayOf(5, 6, 7, 8))
                 PlatformMediaReadResult.Copied("image/png", 4)
             }
             assertTrue(forgedImage is PlatformAssetImportResult.Stored)
-            val forgedPath = (forgedImage as PlatformAssetImportResult.Stored).asset.relativePath
+            val forgedAsset = (forgedImage as PlatformAssetImportResult.Stored).asset
+            val forgedPath = forgedAsset.relativePath
+            forgedAsset.referenceLease?.close()
             assertNull(detectPlatformImageMimeType(assets.file(forgedPath)))
             assets.delete(forgedPath)
 
@@ -255,6 +261,137 @@ class PlatformHostSafetyTest {
             assertEquals(1, root.walkTopDown().count { it.isFile })
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cleanupCannotDeleteAnAssetAcrossTheCopyToRoomReferenceWindow() = runBlocking {
+        val root = File(context.cacheDir, "platform-media-cleanup-race-${System.nanoTime()}")
+        val assets = PrivateAssetStore(context, root = root)
+        val cleanupSnapshotBeforeImport = assets.beginCleanupSnapshot()
+        val copyStarted = CompletableDeferred<Unit>()
+        val finishCopy = CompletableDeferred<Unit>()
+        val bytes = byteArrayOf(1, 3, 5, 7)
+
+        try {
+            val importing = async(Dispatchers.IO) {
+                assets.importPlatformMedia(maxBytes = bytes.size.toLong()) { output ->
+                    output.write(bytes)
+                    copyStarted.complete(Unit)
+                    finishCopy.await()
+                    PlatformMediaReadResult.Copied("image/png", bytes.size.toLong())
+                }
+            }
+            copyStarted.await()
+            assets.removeUnreferenced(emptySet(), expectedGeneration = cleanupSnapshotBeforeImport)
+            assertEquals(1, root.walkTopDown().count { it.isFile })
+
+            finishCopy.complete(Unit)
+            val stored = importing.await() as PlatformAssetImportResult.Stored
+            val asset = stored.asset
+            val assetFile = assets.file(asset.relativePath)
+            assertTrue(assetFile.exists())
+
+            val referencedSnapshot = assets.beginCleanupSnapshot()
+            assets.removeUnreferenced(setOf(asset.relativePath), expectedGeneration = referencedSnapshot)
+            assertTrue(assetFile.exists())
+
+            asset.referenceLease?.close()
+            val stillReferencedSnapshot = assets.beginCleanupSnapshot()
+            assets.removeUnreferenced(setOf(asset.relativePath), expectedGeneration = stillReferencedSnapshot)
+            assertTrue(assetFile.exists())
+
+            val unreferencedSnapshot = assets.beginCleanupSnapshot()
+            assets.removeUnreferenced(emptySet(), expectedGeneration = unreferencedSnapshot)
+            assertFalse(assetFile.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runningPlatformTurnUsesInboxReceivedTimeAndIgnoresOlderSameSequenceRows() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val persona = PersonaEntity(
+                id = "timestamp-persona",
+                name = "Timestamp persona",
+                description = "",
+                tagsValue = "",
+                prompt = "",
+                favorite = false,
+                coverPath = null,
+                atlasTile = 0,
+                coverX = 0f,
+                coverY = 0f,
+                avatarX = 0f,
+                avatarY = 0f,
+                sortOrder = 0,
+            )
+            database.personaDao().insert(persona)
+            database.conversationDao().insert(
+                ConversationEntity(
+                    id = "timestamp-session",
+                    kind = "DEDICATED",
+                    personaId = persona.id,
+                    title = null,
+                    mainKey = null,
+                    currentCheckpointId = "timestamp-checkpoint",
+                    nextTurnSequence = 2,
+                    unread = false,
+                    createdAt = 1,
+                    lastActivityAt = 1,
+                ),
+            )
+            database.turnDao().insert(
+                TurnEntity(
+                    sessionId = "timestamp-session",
+                    sequence = 1,
+                    executionId = "timestamp-execution",
+                    attemptId = "timestamp-attempt",
+                    status = "RUNNING",
+                    startedAt = 500,
+                    finishedAt = null,
+                    personaId = persona.id,
+                    personaName = persona.name,
+                    personaPrompt = persona.prompt,
+                    primaryServiceId = null,
+                    primaryModelId = null,
+                    visionServiceId = null,
+                    visionModelId = null,
+                    failureKind = null,
+                    retryable = false,
+                ),
+            )
+            val oldInbox = timestampInbox(id = "old-inbox", status = "COMPLETED", receivedAt = 100)
+            val runningInbox = timestampInbox(id = "running-inbox", status = "RUNNING", receivedAt = 250)
+            database.platformRouteDao().insertInbound(oldInbox)
+            database.platformRouteDao().insertInbound(runningInbox)
+            database.platformRouteDao().insertTurnRoute(
+                PlatformTurnRouteEntity(
+                    sessionId = "timestamp-session",
+                    turnSequence = 1,
+                    pluginId = "qq",
+                    installationInstanceId = "timestamp-installation",
+                    channelId = "qq",
+                    accountId = "timestamp-account",
+                    conversationId = "private:timestamp-user",
+                    actorId = "timestamp-user",
+                    targetChannelId = "qq",
+                    targetConversationId = "private:timestamp-user",
+                    targetAccountId = "timestamp-account",
+                    targetActorId = "timestamp-user",
+                    referenceMessageId = null,
+                ),
+            )
+
+            assertEquals(250L, database.platformRouteDao().runningTriggeredTurnReceivedAt("timestamp-session", 1))
+            database.platformRouteDao().updateInboundStatus(runningInbox.id, "COMPLETED", 600)
+            assertEquals(null, database.platformRouteDao().runningTriggeredTurnReceivedAt("timestamp-session", 1))
+        } finally {
+            database.close()
         }
     }
 
@@ -329,6 +466,7 @@ class PlatformHostSafetyTest {
             val permitted = reader.copyImage(permittedHandle, reference, maxBytes = 1024) { authorized }
             assertTrue(permitted is PlatformInboundImageResult.Stored)
             assertEquals("image/png", (permitted as PlatformInboundImageResult.Stored).mediaType)
+            permitted.asset.referenceLease?.close()
             assets.delete(permitted.asset.relativePath)
             assertEquals(0, root.walkTopDown().count { it.isFile })
         } finally {
@@ -541,6 +679,32 @@ class PlatformHostSafetyTest {
             targetAccountId = requireNotNull(target.accountId),
             targetActorId = target.actorId.orEmpty(),
             referenceMessageId = "remote-message",
+        )
+
+    private fun timestampInbox(id: String, status: String, receivedAt: Long) =
+        PlatformInboundInboxEntity(
+            id = id,
+            pluginId = "qq",
+            installationInstanceId = "timestamp-installation",
+            channelId = "qq",
+            accountId = "timestamp-account",
+            conversationId = "private:timestamp-user",
+            actorId = "timestamp-user",
+            messageId = id,
+            sessionId = "timestamp-session",
+            processing = "TRIGGER_AGENT",
+            historyVisibility = "PRIVATE",
+            policyRevision = 1,
+            status = status,
+            text = "timestamp input",
+            targetChannelId = "qq",
+            targetConversationId = "private:timestamp-user",
+            targetAccountId = "timestamp-account",
+            targetActorId = "timestamp-user",
+            referenceMessageId = null,
+            turnSequence = 1,
+            receivedAtEpochMillis = receivedAt,
+            updatedAtEpochMillis = receivedAt,
         )
 
     private class PersistThenCancelSettingsHandle(

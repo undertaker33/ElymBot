@@ -4,18 +4,17 @@ import android.content.Context
 import android.net.Uri
 import androidx.room.withTransaction
 import com.elymbot.android.R
-import com.elymbot.android.data.AttachmentEntity
 import com.elymbot.android.data.AppGuidePreferences
-import com.elymbot.android.data.CheckpointEntity
+import com.elymbot.android.data.AttachmentEntity
+import com.elymbot.android.data.AssetReferenceLease
 import com.elymbot.android.data.CommandNameEntity
+import com.elymbot.android.data.CheckpointEntity
 import com.elymbot.android.data.ConversationEntity
 import com.elymbot.android.data.ConversationSummaryRow
 import com.elymbot.android.data.CredentialEntity
 import com.elymbot.android.data.CredentialVault
 import com.elymbot.android.data.ElymBotDataRepository
-import com.elymbot.android.data.HistorySummaryEntity
-import com.elymbot.android.data.MessageEntity
-import com.elymbot.android.data.MessageWithAttachments
+import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.TimeAwarenessPreferences
 import com.elymbot.android.data.ToolResultFileStore
 import com.elymbot.android.data.PendingAppTranscriptDelivery
@@ -38,11 +37,16 @@ import com.elymbot.android.data.RetiredReplyExecutionEntity
 import com.elymbot.android.data.RetiredReplyReceiptEntity
 import com.elymbot.android.data.RetirableReplyDelivery
 import com.elymbot.android.data.ScheduledTaskRunInboxEntity
+import com.elymbot.android.data.ScheduledTaskRunInboxDao
 import com.elymbot.android.data.ModelProbeEntity
 import com.elymbot.android.data.ModelServiceEntity
+import com.elymbot.android.data.MessageEntity
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PersonaTagEntity
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
+import com.elymbot.android.data.SessionHistoryCheckpoint
+import com.elymbot.android.data.SessionHistoryAttachment
+import com.elymbot.android.data.SessionHistoryMessage
 import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
@@ -246,6 +250,9 @@ class ElymBotSessionService internal constructor(
         rootDirectory = context.applicationContext.filesDir,
         sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
     ),
+    private val historyStore: JsonlSessionHistoryStore = repository.historyStore,
+    private val afterCheckpointRestoreIntentCommitted: suspend () -> Unit = {},
+    private val afterAppTranscriptStateCommitted: suspend () -> Unit = {},
 ) : ElymBotUiService {
     override val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>>
         get() = agentExecutionSnapshots.asStateFlow()
@@ -261,6 +268,7 @@ class ElymBotSessionService internal constructor(
     private val commandMessages = MutableStateFlow<Map<String, List<CommandMessageGroup>>>(emptyMap())
     private val platformChangeVersion = MutableStateFlow(0L)
     private val activeExecutions = ConcurrentHashMap<String, ActiveExecution>()
+    private val inboundAssetLeases = ConcurrentHashMap<String, AssetReferenceLease>()
     private val sessionLocks = ConcurrentHashMap<String, Mutex>()
     private val platformRouteLocks = ConcurrentHashMap<String, Mutex>()
     private val platformOperationLocks = ConcurrentHashMap<String, Mutex>()
@@ -349,8 +357,11 @@ class ElymBotSessionService internal constructor(
     override val mainSession: Flow<ConversationSummary?> = combine(
         readyFlow { repository.database.conversationDao().observeMainSummary() },
         readyFlow { repository.database.personaDao().observeAll() },
-    ) { row, personaRows ->
-        row?.toMainSummary(personaRows.firstOrNull { it.id == row.personaId }?.name.orEmpty())
+        historyStore.observeMessages(MAIN_SESSION_ID),
+    ) { row, personaRows, history ->
+        row?.toMainSummary(personaRows.firstOrNull { it.id == row.personaId }?.name.orEmpty())?.copy(
+            preview = history.previewText() ?: row.preview,
+        )
     }
 
     override val models: Flow<ModelConfiguration> = modelConfigurationService.models
@@ -439,12 +450,23 @@ class ElymBotSessionService internal constructor(
 
     override fun sessions(personaId: String): Flow<List<ConversationSummary>> = readyFlow {
         repository.database.conversationDao().observeDedicatedSummaries(personaId)
-    }.map { rows ->
-        rows.map { it.toSummary(appContext.getString(R.string.elym_new_chat_title)) }
+    }.flatMapLatest { rows ->
+        if (rows.isEmpty()) {
+            flowOf(emptyList())
+        } else {
+            rows.forEach { row -> ensureSessionHistoryReady(row.id) }
+            combine(rows.map { row -> historyStore.observeMessages(row.id) }) { histories ->
+                rows.mapIndexed { index, row ->
+                    row.toSummary(appContext.getString(R.string.elym_new_chat_title)).copy(
+                        preview = histories[index].previewText() ?: row.preview,
+                    )
+                }
+            }
+        }
     }
 
     override fun conversation(sessionId: String): Flow<Conversation> = flow {
-        repository.initialize()
+        ensureSessionHistoryReady(sessionId)
         val deliveryState = combine(
             repository.database.replyDeliveryDao().observeForSession(sessionId),
             repository.database.retiredReplyDao().observeReceiptsForSession(sessionId),
@@ -457,7 +479,7 @@ class ElymBotSessionService internal constructor(
             PlatformConversationState(binding, contextMessages, triggerTimes)
         }
         val transcriptSource = combine(
-            repository.database.messageDao().observeForSession(sessionId),
+            historyStore.observeMessages(sessionId),
             repository.database.turnDao().observeForSession(sessionId),
             deliveryState,
             liveExecutions,
@@ -474,7 +496,11 @@ class ElymBotSessionService internal constructor(
             val latestTurn = turns.lastOrNull()
             val active = live[sessionId]
             val deliveriesByMessage = delivery.deliveries.groupBy { it.delivery.messageId }
-            val displayed = mergeCommandMessages(messages, commands[sessionId].orEmpty()).map { message ->
+            val visibleMessages = messages.filter { message ->
+                (message.category != MESSAGE_CATEGORY_SCHEDULED_TASK || message.role != MESSAGE_ROLE_USER) &&
+                    message.isVisibleInTranscript(deliveriesByMessage[message.id].orEmpty())
+            }
+            val displayed = mergeCommandMessages(visibleMessages, commands[sessionId].orEmpty()).map { message ->
                 message.copy(
                     deliveryTargets = deliveriesByMessage[message.id].orEmpty().map { it.delivery.toChatDeliveryTarget() },
                 )
@@ -498,6 +524,7 @@ class ElymBotSessionService internal constructor(
                             text = item.text,
                             assistant = false,
                             author = item.actorId,
+                            timestampEpochMillis = item.receivedAtEpochMillis,
                         ),
                         occurredAtEpochMillis = item.receivedAtEpochMillis,
                         eventPriority = EXTERNAL_TIMELINE_GROUP_PRIORITY,
@@ -542,21 +569,23 @@ class ElymBotSessionService internal constructor(
     }.flowOn(Dispatchers.IO)
 
     override fun checkpoints(sessionId: String): Flow<List<ChatCheckpoint>> = flow {
-        repository.initialize()
+        ensureSessionHistoryReady(sessionId)
         emitAll(
             combine(
-                repository.database.checkpointDao().observeForSession(sessionId),
                 repository.database.conversationDao().observeCurrentCheckpointId(sessionId),
-                repository.database.messageDao().observeHistoryMessageCountsByTurn(sessionId),
-            ) { checkpoints, currentCheckpointId, historyMessageCounts ->
+                historyStore.observeCheckpoints(sessionId),
+                historyStore.observeMessages(sessionId),
+            ) { currentCheckpointId, checkpoints, messages ->
                 checkpoints.map { checkpoint ->
                     ChatCheckpoint(
                         id = checkpoint.id,
                         displayNumber = checkpoint.displayNumber,
                         current = checkpoint.id == currentCheckpointId,
-                        retainedMessageCount = historyMessageCounts.asSequence()
-                            .takeWhile { it.turnSequence <= checkpoint.boundaryTurnSequence }
-                            .sumOf { it.messageCount },
+                        retainedMessageCount = messages.count { message ->
+                            message.category == MESSAGE_CATEGORY_HISTORY && message.historyVisible &&
+                                message.role in setOf(MESSAGE_ROLE_USER, MESSAGE_ROLE_ASSISTANT) &&
+                                message.turnSequence <= checkpoint.boundaryTurnSequence
+                        },
                     )
                 }
             },
@@ -586,6 +615,7 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun setViewedConversation(sessionId: String?) {
         repository.initialize()
+        if (sessionId != null) ensureSessionHistoryReady(sessionId)
         viewedSessionId.value = sessionId
         if (sessionId != null && repository.database.conversationDao().get(sessionId) != null) {
             repository.database.conversationDao().setUnread(sessionId, false)
@@ -614,9 +644,17 @@ class ElymBotSessionService internal constructor(
                 ),
             )
             repository.database.checkpointDao().insert(
-                CheckpointEntity(checkpointId, id, 1, 0, 1, timestamp),
+                CheckpointEntity(
+                    id = checkpointId,
+                    sessionId = id,
+                    displayNumber = 1,
+                    boundaryTurnSequence = 0,
+                    creationOrder = 1,
+                    createdAt = timestamp,
+                ),
             )
         }
+        historyStore.appendCheckpoint(SessionHistoryCheckpoint(checkpointId, id, 1, 0, 1, timestamp))
         return id
     }
 
@@ -641,13 +679,17 @@ class ElymBotSessionService internal constructor(
         val catalogTagNames = tagsValue.split(TAG_SEPARATOR).filter(String::isNotEmpty).distinct()
         val id = persona.id.ifBlank { UUID.randomUUID().toString() }
         var importedPath: String? = null
+        var importedLease: AssetReferenceLease? = null
         val importedCoverPath = when (val uri = persona.cover) {
             null -> null
             else -> {
                 val existingPath = repository.assets.relativePath(uri)
                 if (existingPath != null) existingPath
                 else if (uri.scheme == "content") {
-                    repository.assets.import(uri).also { importedPath = it.relativePath }.relativePath
+                    repository.assets.import(uri).also {
+                        importedPath = it.relativePath
+                        importedLease = it.referenceLease
+                    }.relativePath
                 } else {
                     fail(UiIssue.InvalidInput)
                 }
@@ -655,6 +697,7 @@ class ElymBotSessionService internal constructor(
         }
         var previousCoverPath: String? = null
         var savedCoverPath: String? = null
+        var initialCheckpoint: SessionHistoryCheckpoint? = null
         try {
             sessionLock(MAIN_SESSION_ID).withLock {
                 repository.database.withTransaction {
@@ -717,18 +760,29 @@ class ElymBotSessionService internal constructor(
                                 lastActivityAt = timestamp,
                             ),
                         )
+                        val checkpoint = SessionHistoryCheckpoint(checkpointId, MAIN_SESSION_ID, 1, 0, 1, timestamp)
                         repository.database.checkpointDao().insert(
-                            CheckpointEntity(checkpointId, MAIN_SESSION_ID, 1, 0, 1, timestamp),
+                            CheckpointEntity(
+                                id = checkpoint.id,
+                                sessionId = checkpoint.sessionId,
+                                displayNumber = checkpoint.displayNumber,
+                                boundaryTurnSequence = checkpoint.boundaryTurnSequence,
+                                creationOrder = checkpoint.creationOrder,
+                                createdAt = checkpoint.createdAtEpochMillis,
+                            ),
                         )
+                        initialCheckpoint = checkpoint
                     } else if (main != null && activePersonaId != null && main.personaId != activePersonaId) {
                         conversations.setActivePersona(activePersonaId)
                     }
                 }
             }
+            initialCheckpoint?.let { historyStore.appendCheckpoint(it) }
         } catch (failure: Throwable) {
             importedPath?.let { candidate ->
                 try {
                     withContext(NonCancellable) {
+                        importedLease?.close()
                         repository.cleanupUnreferencedAssets(listOf(candidate))
                     }
                 } catch (cleanupFailure: Throwable) {
@@ -737,6 +791,7 @@ class ElymBotSessionService internal constructor(
             }
             throw failure
         }
+        importedLease?.close()
         val replacedCoverPath = previousCoverPath?.takeIf { it != savedCoverPath }
         repository.cleanupUnreferencedAssets(listOfNotNull(replacedCoverPath))
         return id
@@ -781,12 +836,13 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun deletePersona(personaId: String) {
         repository.initialize()
+        var deletedDraftIds = emptyList<String>()
         val oldCover = toolResultFileStore.withDeletedSessions {
             repository.database.withTransaction {
                 val persona = repository.database.personaDao().get(personaId) ?: fail(UiIssue.InvalidInput)
                 if (repository.database.personaDao().count() <= 1) fail(UiIssue.InvalidInput)
                 val drafts = repository.database.conversationDao().emptyDraftIds(personaId)
-                drafts.forEach { repository.database.checkpointDao().deleteForSession(it) }
+                deletedDraftIds = drafts
                 if (drafts.isNotEmpty()) repository.database.conversationDao().delete(drafts)
                 if (repository.database.conversationDao().dedicatedCount(personaId) > 0) fail(UiIssue.OwnedSessions)
                 val main = repository.database.conversationDao().getMain() ?: fail(UiIssue.Failed)
@@ -799,7 +855,17 @@ class ElymBotSessionService internal constructor(
                 persona.coverPath to drafts
             }
         }
-        repository.cleanupUnreferencedAssets(listOfNotNull(oldCover))
+        val removedHistoryPaths = mutableListOf<String>()
+        for (sessionId in deletedDraftIds) {
+            try {
+                removedHistoryPaths += historyStore.deleteSession(sessionId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A failed history read keeps its assets protected by the cleanup scan.
+            }
+        }
+        repository.cleanupUnreferencedAssets(listOfNotNull(oldCover) + removedHistoryPaths)
     }
 
     override suspend fun renameSession(sessionId: String, title: String) {
@@ -829,17 +895,25 @@ class ElymBotSessionService internal constructor(
                 if (current.any { it.kind != SESSION_KIND_DEDICATED || it.personaId != personaId }) fail(UiIssue.InvalidInput)
                 if (ids.any { repository.database.platformRouteDao().getForSession(it) != null }) fail(UiIssue.ReadOnlyConversation)
                 if (current.any { repository.database.turnDao().isRunning(it.id) }) fail(UiIssue.Busy)
-                val removedPaths = repository.database.attachmentDao().pathsForSessions(ids)
-                ids.forEach { repository.database.checkpointDao().deleteForSession(it) }
                 repository.database.conversationDao().delete(ids)
                 repository.database.retiredReplyDao().deleteExecutionsForSessions(ids)
                 repository.database.retiredReplyDao().deleteReceiptsForSessions(ids)
-                removedPaths to ids
+                emptyList<String>() to ids
+            }
+        }
+        val historyAssetPaths = mutableListOf<String>()
+        for (id in ids) {
+            try {
+                historyAssetPaths += historyStore.deleteSession(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A failed history read keeps its assets protected by the cleanup scan.
             }
         }
         if (viewedSessionId.value in sessionIds) viewedSessionId.value = null
         commandMessages.update { current -> current - sessionIds }
-        repository.cleanupUnreferencedAssets(removedAssetPaths)
+        repository.cleanupUnreferencedAssets(removedAssetPaths + historyAssetPaths)
     }
 
     override suspend fun send(sessionId: String, text: String, image: Uri?) {
@@ -922,6 +996,8 @@ class ElymBotSessionService internal constructor(
         repository.initialize()
         requireWritableConversation(sessionId)
         sessionLock(sessionId).withLock {
+            repository.reconcileHistoryProjectionOutbox(sessionId)
+            repository.reconcileDeliveredHistoryMessages(sessionId)
             val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
             if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
             val previous = repository.database.turnDao().latest(sessionId) ?: fail(UiIssue.InvalidInput)
@@ -932,8 +1008,16 @@ class ElymBotSessionService internal constructor(
             val snapshot = runSnapshot(session, previous)
             val executionId = UUID.randomUUID().toString()
             val attemptId = UUID.randomUUID().toString()
+            val userMessage = historyStore.messages(sessionId).firstOrNull {
+                it.turnSequence == previous.sequence && it.role == MESSAGE_ROLE_USER &&
+                    it.category == MESSAGE_CATEGORY_HISTORY
+            } ?: run {
+                snapshot.close()
+                fail(UiIssue.InvalidInput)
+            }
+            var persistedTurn: TurnEntity? = null
             val updated = try {
-                repository.database.withTransaction {
+                val result = repository.database.withTransaction {
                     val turn = repository.database.turnDao().get(sessionId, previous.sequence) ?: fail(UiIssue.InvalidInput)
                     val latest = repository.database.turnDao().latest(sessionId)
                     if (latest?.sequence != turn.sequence || !turn.retryable || turn.status == TURN_STATUS_RUNNING) {
@@ -943,17 +1027,25 @@ class ElymBotSessionService internal constructor(
                     if (deliveries.hasVisibleOrPossibleEffectInTurn(sessionId, turn.sequence)) {
                         fail(UiIssue.InvalidInput)
                     }
-                    val userMessage = repository.database.messageDao().userMessage(sessionId, turn.sequence)
-                        ?: fail(UiIssue.InvalidInput)
                     val now = System.currentTimeMillis()
                     deliveries.cancelPendingForTurn(sessionId, turn.sequence, now)
                     deliveries.markSendingUnknownForTurn(sessionId, turn.sequence, now)
-                    repository.database.messageDao().deleteNonReplyAssistantMessages(sessionId, turn.sequence)
+                    repository.database.retiredReplyDao().retireExecutions(
+                        listOf(
+                            RetiredReplyExecutionEntity(
+                                sessionId = turn.sessionId,
+                                executionId = turn.executionId,
+                                attemptId = turn.attemptId,
+                                turnSequence = turn.sequence,
+                                retiredAtEpochMillis = now,
+                            ),
+                        ),
+                    )
                     val retryTurn = turn.copy(
                         executionId = executionId,
                         attemptId = attemptId,
                         status = TURN_STATUS_RUNNING,
-                        startedAt = System.currentTimeMillis(),
+                        startedAt = maxOf(now + 1L, turn.startedAt + 1L),
                         finishedAt = null,
                         failureKind = null,
                         retryable = false,
@@ -962,7 +1054,12 @@ class ElymBotSessionService internal constructor(
                     repository.database.turnDao().update(retryTurn)
                     Pair(retryTurn, userMessage.id)
                 }
+                persistedTurn = result.first
+                repository.reconcileRetiredReplyHistory(sessionId)
+                historyStore.appendTurnState(sessionId, result.first.sequence, TURN_STATUS_RUNNING)
+                result
             } catch (failure: Throwable) {
+                persistedTurn?.let { markUnlaunchedTurnInterrupted(it) }
                 snapshot.close()
                 throw failure
             }
@@ -2042,6 +2139,7 @@ class ElymBotSessionService internal constructor(
     private suspend fun drainScheduledTaskRuns() {
         awaitScheduledServiceReady()
         val host = scheduledTaskHost ?: return
+        ensureSessionHistoryReady(MAIN_SESSION_ID)
         sessionLock(MAIN_SESSION_ID).withLock {
             val session = repository.database.conversationDao().getMain() ?: return
             if (repository.database.turnDao().isRunning(session.id)) return
@@ -2049,6 +2147,8 @@ class ElymBotSessionService internal constructor(
             val pending = dao.queued() + dao.claimPending().filter { it.status == SCHEDULED_RUN_STATUS_CLAIMED }
             for (item in pending.distinctBy(ScheduledTaskRunInboxEntity::runId)) {
                 if (repository.database.turnDao().isRunning(session.id)) return
+                repository.reconcileHistoryProjectionOutbox(session.id)
+                repository.reconcileDeliveredHistoryMessages(session.id)
                 val request = item.toRunRequest()
                 val snapshot = try {
                     runSnapshot(session)
@@ -2107,7 +2207,7 @@ class ElymBotSessionService internal constructor(
                         val sequence = current.nextTurnSequence
                         val executionId = UUID.randomUUID().toString()
                         val attemptId = UUID.randomUUID().toString()
-                        val userMessageId = UUID.randomUUID().toString()
+                        val userMessageId = stableHistoryMessageId("scheduled:${item.runId}")
                         val now = System.currentTimeMillis()
                         val turn = TurnEntity(
                             sessionId = current.id,
@@ -2133,12 +2233,13 @@ class ElymBotSessionService internal constructor(
                                 id = userMessageId,
                                 sessionId = current.id,
                                 turnSequence = sequence,
-                                messageIndex = 0,
+                                messageIndex = repository.database.messageDao().nextIndex(current.id, sequence),
                                 role = MESSAGE_ROLE_USER,
                                 text = request.prompt,
-                                category = MESSAGE_CATEGORY_HISTORY,
+                                category = MESSAGE_CATEGORY_OUTBOX,
                                 status = null,
                                 author = null,
+                                scheduledTaskId = request.taskId,
                             ),
                         )
                         repository.database.conversationDao().update(
@@ -2165,6 +2266,20 @@ class ElymBotSessionService internal constructor(
                     snapshot.close()
                     return
                 }
+                try {
+                    repository.reconcileHistoryProjectionOutbox(prepared.turn.sessionId)
+                    check(historyStore.message(prepared.turn.sessionId, prepared.userMessageId) != null) {
+                        "Scheduled task input could not be projected into session history."
+                    }
+                } catch (cancelled: CancellationException) {
+                    settleUnlaunchedScheduledRun(request, prepared.turn, host, dao)
+                    snapshot.close()
+                    throw cancelled
+                } catch (_: Exception) {
+                    settleUnlaunchedScheduledRun(request, prepared.turn, host, dao)
+                    snapshot.close()
+                    return
+                }
                 launchExecution(
                     session = session,
                     turn = prepared.turn,
@@ -2175,6 +2290,41 @@ class ElymBotSessionService internal constructor(
                     scheduledRun = request,
                 )
                 return
+            }
+        }
+    }
+
+    private suspend fun settleUnlaunchedScheduledRun(
+        request: ScheduledTaskRunRequest,
+        turn: TurnEntity,
+        host: ScheduledTaskHost,
+        dao: ScheduledTaskRunInboxDao,
+    ) {
+        withContext(NonCancellable) {
+            markUnlaunchedTurnInterrupted(turn)
+            val now = System.currentTimeMillis()
+            runCatching {
+                repository.database.withTransaction {
+                    dao.finish(
+                        runId = request.runId,
+                        status = SCHEDULED_RUN_STATUS_FAILED,
+                        failureKind = ScheduledTaskRunFailureKind.UNKNOWN.name,
+                        receiptPending = true,
+                        now = now,
+                    )
+                }
+            }
+            try {
+                if (host.settleRunReceipt(
+                        request,
+                        ScheduledTaskRunStatus.FAILED,
+                        ScheduledTaskRunFailureKind.UNKNOWN,
+                    )
+                ) {
+                    dao.acknowledgeReceipt(request.runId, System.currentTimeMillis())
+                }
+            } catch (_: Exception) {
+                // The durable receipt remains pending for the next reconciliation pass.
             }
         }
     }
@@ -2415,6 +2565,7 @@ class ElymBotSessionService internal constructor(
 
                     val stagedSegments = mutableListOf<PlatformInboundSegmentEntity>()
                     val stagedAssetPaths = mutableListOf<String>()
+                    val stagedAssetLeases = linkedMapOf<String, AssetReferenceLease>()
                     val mediaReader = PlatformInboundMediaReader(repository.assets)
                     var copiedImageBytes = 0L
                     try {
@@ -2463,6 +2614,9 @@ class ElymBotSessionService internal constructor(
                                             )
                                             is PlatformInboundImageResult.Stored -> {
                                                 stagedAssetPaths += imported.asset.relativePath
+                                                imported.asset.referenceLease?.let { lease ->
+                                                    stagedAssetLeases[imported.asset.relativePath] = lease
+                                                }
                                                 copiedImageBytes += imported.asset.byteSize
                                                 PlatformInboundSegmentEntity(
                                                     inboxId = messageId,
@@ -2510,10 +2664,19 @@ class ElymBotSessionService internal constructor(
                                 PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
                             )
                         }
-                        persistPlatformInbound(identity, envelope, text, revision, stagedSegments)
+                        val persisted = persistPlatformInbound(identity, envelope, text, revision, stagedSegments)
+                        if (persisted.result == PlatformInboundResult.Accepted && persisted.inboxId != null) {
+                            stagedAssetLeases.forEach { (path, lease) -> inboundAssetLeases[path] = lease }
+                            stagedAssetLeases.clear()
+                            stagedAssetPaths.clear()
+                        }
+                        persisted
                     } finally {
                         withContext(NonCancellable) {
-                            repository.cleanupUnreferencedAssets(stagedAssetPaths)
+                            stagedAssetLeases.values.forEach(AssetReferenceLease::close)
+                            if (stagedAssetLeases.isNotEmpty() || stagedAssetPaths.isNotEmpty()) {
+                                repository.cleanupUnreferencedAssets(stagedAssetPaths)
+                            }
                         }
                     }
                 }
@@ -2664,7 +2827,7 @@ class ElymBotSessionService internal constructor(
         val accountId = origin.accountId.orEmpty()
         val actorId = origin.actorId.orEmpty()
         val now = System.currentTimeMillis()
-        return try {
+        val result = try {
             repository.database.withTransaction {
                 val routes = repository.database.platformRouteDao()
                 val messageId = requireNotNull(envelope.message.messageId)
@@ -2799,13 +2962,17 @@ class ElymBotSessionService internal constructor(
                     unread = viewedSessionId.value != sessionId,
                     lastActivityAt = now,
                 )
-                InboundAcceptResult(PlatformInboundResult.Accepted, sessionId)
+                InboundAcceptResult(PlatformInboundResult.Accepted, sessionId, inbox.id)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             InboundAcceptResult(PlatformInboundResult.Rejected(PlatformInboundRejection.PERSISTENCE))
         }
+        if (result.result == PlatformInboundResult.Accepted && result.sessionId != null) {
+            runCatching { repository.reconcileCheckpointProjection(result.sessionId) }
+        }
+        return result
     }
 
     private suspend fun createExternalPlatformSession(personaId: String, title: String, now: Long): String {
@@ -2825,7 +2992,16 @@ class ElymBotSessionService internal constructor(
                 lastActivityAt = now,
             ),
         )
-        repository.database.checkpointDao().insert(CheckpointEntity(checkpointId, id, 1, 0, 1, now))
+        repository.database.checkpointDao().insert(
+            CheckpointEntity(
+                id = checkpointId,
+                sessionId = id,
+                displayNumber = 1,
+                boundaryTurnSequence = 0,
+                creationOrder = 1,
+                createdAt = now,
+            ),
+        )
         return id
     }
 
@@ -2838,6 +3014,7 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun drainPlatformInboundQueue(sessionId: String) {
         val manager = pluginRuntimeManager ?: return
+        ensureSessionHistoryReady(sessionId)
         sessionLock(sessionId).withLock {
             if (repository.database.turnDao().isRunning(sessionId)) return
             val routes = repository.database.platformRouteDao()
@@ -2897,9 +3074,13 @@ class ElymBotSessionService internal constructor(
                         it.privatePath != null && it.byteSize != null && it.mediaType != null
                 }
                 if (item.text.isBlank() && readyImages.isEmpty()) {
-                    routes.clearInboundMediaPaths(item.id)
-                    routes.updateInboundStatus(item.id, INBOUND_STATUS_UNSUPPORTED_MEDIA, System.currentTimeMillis())
-                    repository.cleanupUnreferencedAssets(inboundSegments.mapNotNull { it.privatePath })
+                    val candidatePaths = inboundSegments.mapNotNull { it.privatePath }
+                    repository.database.withTransaction {
+                        routes.clearInboundMediaPaths(item.id)
+                        routes.updateInboundStatus(item.id, INBOUND_STATUS_UNSUPPORTED_MEDIA, System.currentTimeMillis())
+                    }
+                    releaseInboundAssetLeases(candidatePaths)
+                    repository.cleanupUnreferencedAssets(candidatePaths)
                     continue
                 }
                 val pureText = inboundSegments.isNotEmpty() && inboundSegments.all {
@@ -2913,15 +3094,17 @@ class ElymBotSessionService internal constructor(
                     retireQueuedPlatformInbound(item)
                     continue
                 }
+                repository.reconcileHistoryProjectionOutbox(sessionId)
+                repository.reconcileDeliveredHistoryMessages(sessionId)
                 val snapshot = try {
                     runSnapshot(session)
                 } catch (_: Exception) {
                     return
                 }
-                try {
+                val prepared = try {
                     val executionId = UUID.randomUUID().toString()
                     val attemptId = UUID.randomUUID().toString()
-                    val prepared = repository.database.withTransaction {
+                    repository.database.withTransaction {
                         val current = repository.database.conversationDao().get(sessionId) ?: return@withTransaction null
                         if (repository.database.turnDao().isRunning(sessionId)) return@withTransaction null
                         val currentInbox = routes.queuedForSession(sessionId).firstOrNull { it.id == item.id }
@@ -2930,6 +3113,12 @@ class ElymBotSessionService internal constructor(
                             ?: return@withTransaction null
                         val sequence = current.nextTurnSequence
                         val startedAt = System.currentTimeMillis()
+                        val queuedMedia = routes.inboundSegments(currentInbox.id)
+                        val images = queuedMedia.filter {
+                            it.kind == INBOUND_SEGMENT_IMAGE && it.projectionStatus == INBOUND_SEGMENT_IMAGE_READY &&
+                                it.privatePath != null && it.byteSize != null && it.mediaType != null
+                        }
+                        val userMessageId = stableHistoryMessageId("platform-inbound:${currentInbox.id}")
                         val turn = TurnEntity(
                             sessionId = current.id,
                             sequence = sequence,
@@ -2949,29 +3138,24 @@ class ElymBotSessionService internal constructor(
                             retryable = false,
                         )
                         repository.database.turnDao().insert(turn)
-                        val userMessageId = UUID.randomUUID().toString()
+                        val messageIndex = repository.database.messageDao().nextIndex(current.id, sequence)
                         repository.database.messageDao().insert(
                             MessageEntity(
                                 id = userMessageId,
                                 sessionId = current.id,
                                 turnSequence = sequence,
-                                messageIndex = 0,
+                                messageIndex = messageIndex,
                                 role = MESSAGE_ROLE_USER,
                                 text = currentInbox.text,
-                                category = MESSAGE_CATEGORY_HISTORY,
+                                category = MESSAGE_CATEGORY_OUTBOX,
                                 status = null,
                                 author = currentInbox.actorId,
                             ),
                         )
-                        val queuedMedia = routes.inboundSegments(currentInbox.id)
-                        val images = queuedMedia.filter {
-                            it.kind == INBOUND_SEGMENT_IMAGE && it.projectionStatus == INBOUND_SEGMENT_IMAGE_READY &&
-                                it.privatePath != null && it.byteSize != null && it.mediaType != null
-                        }
                         images.forEach { image ->
                             repository.database.attachmentDao().insert(
                                 AttachmentEntity(
-                                    id = UUID.randomUUID().toString(),
+                                    id = "${currentInbox.id}:${image.segmentIndex}",
                                     messageId = userMessageId,
                                     privatePath = requireNotNull(image.privatePath),
                                     mediaType = requireNotNull(image.mediaType),
@@ -3006,22 +3190,14 @@ class ElymBotSessionService internal constructor(
                                 lastActivityAt = startedAt,
                             ),
                         )
-                        StartTurn(turn, userMessageId, PersonaPrompt(persona.id, persona.name, persona.prompt), current.kind)
+                        StartTurn(
+                            turn,
+                            userMessageId,
+                            PersonaPrompt(persona.id, persona.name, persona.prompt),
+                            current.kind,
+                            images.mapNotNull { it.privatePath }.distinct(),
+                        )
                     }
-                    if (prepared == null) {
-                        snapshot.close()
-                        return
-                    }
-                    launchExecution(
-                        session = session,
-                        turn = prepared.turn,
-                        userMessageId = prepared.userMessageId,
-                        snapshot = snapshot,
-                        persona = prepared.persona,
-                        sessionKind = prepared.kind,
-                        platformInboxId = item.id,
-                    )
-                    return
                 } catch (cancelled: CancellationException) {
                     snapshot.close()
                     throw cancelled
@@ -3029,6 +3205,37 @@ class ElymBotSessionService internal constructor(
                     snapshot.close()
                     return
                 }
+                if (prepared == null) {
+                    snapshot.close()
+                    return
+                }
+                try {
+                    repository.reconcileHistoryProjectionOutbox(sessionId)
+                    val projected = historyStore.message(sessionId, prepared.userMessageId)
+                    check(projected != null &&
+                        projected.attachments.map(SessionHistoryAttachment::privatePath).toSet() ==
+                            prepared.transferredAssetPaths.toSet()
+                    ) { "Platform input could not be projected into session history." }
+                } catch (cancelled: CancellationException) {
+                    failUnlaunchedPlatformTurn(item.id, prepared.turn)
+                    snapshot.close()
+                    throw cancelled
+                } catch (_: Exception) {
+                    failUnlaunchedPlatformTurn(item.id, prepared.turn)
+                    snapshot.close()
+                    return
+                }
+                releaseInboundAssetLeases(prepared.transferredAssetPaths)
+                launchExecution(
+                    session = session,
+                    turn = prepared.turn,
+                    userMessageId = prepared.userMessageId,
+                    snapshot = snapshot,
+                    persona = prepared.persona,
+                    sessionKind = prepared.kind,
+                    platformInboxId = item.id,
+                )
+                return
             }
         }
     }
@@ -3114,6 +3321,8 @@ class ElymBotSessionService internal constructor(
         }
         outcome?.let { committed ->
             if (committed.clearCommandMessages) commandMessages.update { it - sessionId }
+            committed.restoreCheckpointId?.let { completeCheckpointRestore(sessionId, it) }
+            committed.checkpointToProject?.let { historyStore.appendCheckpoint(it) }
             if (committed.removedAssetPaths.isNotEmpty()) {
                 repository.cleanupUnreferencedAssets(committed.removedAssetPaths)
             }
@@ -3139,7 +3348,27 @@ class ElymBotSessionService internal constructor(
             routes.clearInboundMediaPaths(item.id)
             routes.updateInboundStatus(item.id, INBOUND_STATUS_STALE, System.currentTimeMillis())
         }
+        releaseInboundAssetLeases(candidatePaths)
         repository.cleanupUnreferencedAssets(candidatePaths)
+    }
+
+    private fun releaseInboundAssetLeases(paths: Collection<String>) {
+        paths.toSet().forEach { path -> inboundAssetLeases.remove(path)?.close() }
+    }
+
+    private suspend fun failUnlaunchedPlatformTurn(inboxId: String, turn: TurnEntity) {
+        withContext(NonCancellable) {
+            markUnlaunchedTurnInterrupted(turn)
+            runCatching {
+                repository.database.withTransaction {
+                    repository.database.platformRouteDao().updateInboundStatus(
+                        inboxId,
+                        INBOUND_STATUS_FAILED,
+                        System.currentTimeMillis(),
+                    )
+                }
+            }
+        }
     }
 
     private fun inboundPolicyAllows(
@@ -3228,12 +3457,21 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun startTurn(sessionId: String, text: String, image: Uri?) {
         sessionLock(sessionId).withLock {
+            repository.reconcileHistoryProjectionOutbox(sessionId)
+            repository.reconcileDeliveredHistoryMessages(sessionId)
             val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
             if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
             val snapshot = runSnapshot(session)
             var importedPath: String? = null
+            var importedLease: AssetReferenceLease? = null
+            var persistedTurn: TurnEntity? = null
             try {
-                val asset = image?.let { repository.assets.import(it).also { copied -> importedPath = copied.relativePath } }
+                val asset = image?.let {
+                    repository.assets.import(it).also { copied ->
+                        importedPath = copied.relativePath
+                        importedLease = copied.referenceLease
+                    }
+                }
                 val executionId = UUID.randomUUID().toString()
                 val attemptId = UUID.randomUUID().toString()
                 val prepared = repository.database.withTransaction {
@@ -3264,27 +3502,28 @@ class ElymBotSessionService internal constructor(
                         retryable = false,
                     )
                     repository.database.turnDao().insert(turn)
+                    val messageIndex = repository.database.messageDao().nextIndex(current.id, sequence)
                     repository.database.messageDao().insert(
                         MessageEntity(
                             id = userMessageId,
                             sessionId = current.id,
                             turnSequence = sequence,
-                            messageIndex = 0,
+                            messageIndex = messageIndex,
                             role = MESSAGE_ROLE_USER,
                             text = text,
-                            category = MESSAGE_CATEGORY_HISTORY,
+                            category = MESSAGE_CATEGORY_OUTBOX,
                             status = null,
                             author = null,
                         ),
                     )
-                    if (asset != null) {
+                    asset?.let { stored ->
                         repository.database.attachmentDao().insert(
                             AttachmentEntity(
                                 id = UUID.randomUUID().toString(),
                                 messageId = userMessageId,
-                                privatePath = asset.relativePath,
-                                mediaType = asset.mediaType,
-                                byteSize = asset.byteSize,
+                                privatePath = stored.relativePath,
+                                mediaType = stored.mediaType,
+                                byteSize = stored.byteSize,
                             ),
                         )
                     }
@@ -3302,10 +3541,24 @@ class ElymBotSessionService internal constructor(
                     )
                     StartTurn(turn, userMessageId, PersonaPrompt(persona.id, persona.name, persona.prompt), current.kind)
                 }
+                persistedTurn = prepared.turn
+                repository.reconcileHistoryProjectionOutbox(sessionId)
+                check(historyStore.message(sessionId, prepared.userMessageId) != null) {
+                    "Turn input could not be projected into session history."
+                }
+                importedLease?.close()
+                importedLease = null
                 importedPath = null
                 launchExecution(session, prepared.turn, prepared.userMessageId, snapshot, prepared.persona, prepared.kind)
             } catch (failure: Throwable) {
-                repository.assets.delete(importedPath)
+                val savedTurn = persistedTurn
+                importedLease?.close()
+                if (savedTurn == null) {
+                    repository.assets.delete(importedPath)
+                } else {
+                    markUnlaunchedTurnInterrupted(savedTurn)
+                    repository.cleanupUnreferencedAssets(listOfNotNull(importedPath))
+                }
                 snapshot.close()
                 throw failure
             }
@@ -3393,8 +3646,13 @@ class ElymBotSessionService internal constructor(
         var successfulSilence = false
         var uiIssue: UiIssue? = null
         try {
-            val user = repository.database.messageDao().forTurn(execution.sessionId, execution.turnSequence)
-                .firstOrNull { it.message.id == execution.userMessageId }
+            repository.reconcileHistoryProjectionOutbox(execution.sessionId)
+            execution.platformInboxId?.let { inboxId ->
+                repository.database.withTransaction {
+                    repository.database.platformRouteDao().clearInboundMediaPaths(inboxId)
+                }
+            }
+            val user = historyStore.message(execution.sessionId, execution.userMessageId)
                 ?: throw IllegalStateException("Turn input is unavailable")
             if (user.attachments.any { !it.mediaType.startsWith("image/") }) {
                 throw IllegalArgumentException("Unsupported attachment type")
@@ -3405,12 +3663,12 @@ class ElymBotSessionService internal constructor(
                 resolveVisionModels(execution)
             }
             val content = buildList {
-                if (user.message.text.isNotEmpty()) add(ModelContentPart.Text(user.message.text))
+                if (user.text.isNotEmpty()) add(ModelContentPart.Text(user.text))
                 user.attachments.forEach { attachment ->
                     val bytes = repository.assets.file(attachment.privatePath).readBytes()
                     add(ModelContentPart.Image(bytes, attachment.mediaType))
                 }
-                if (isEmpty()) add(ModelContentPart.Text(user.message.text))
+                if (isEmpty()) add(ModelContentPart.Text(user.text))
             }
             val platformRoute = repository.database.platformRouteDao().getTurnRoute(
                 execution.sessionId,
@@ -3447,7 +3705,7 @@ class ElymBotSessionService internal constructor(
                 toolRegistrations = requestToolRegistrations,
                 toolAccessPolicy = toolAccessPolicy,
                 inputMessage = AgentMessage(
-                    messageId = user.message.id,
+                    messageId = user.id,
                     origin = platformRoute?.let { it.toOriginRoute() } ?: MessageRoute(
                         channelId = if (execution.scheduledRun == null) APP_CHANNEL_ID else SCHEDULED_TASK_CHANNEL_ID,
                         conversationId = if (execution.scheduledRun == null) execution.sessionId else execution.scheduledRun.runId,
@@ -3458,7 +3716,7 @@ class ElymBotSessionService internal constructor(
                     segments = normalizedPlatformSegments.takeIf { it.isNotEmpty() }
                         ?.mapNotNull { platformSegmentToAgentMessageSegment(it) }
                         ?: buildList {
-                            if (user.message.text.isNotEmpty()) add(AgentMessageSegment.Text(user.message.text))
+                            if (user.text.isNotEmpty()) add(AgentMessageSegment.Text(user.text))
                             user.attachments.forEach { attachment ->
                                 add(
                                     AgentMessageSegment.Image(
@@ -3612,25 +3870,28 @@ class ElymBotSessionService internal constructor(
         }
     }
 
+    private suspend fun appendSessionHistoryMessage(message: SessionHistoryMessage): SessionHistoryMessage {
+        return repository.appendHistoryMessage(message)
+    }
+
+    private fun stableHistoryMessageId(value: String): String =
+        UUID.nameUUIDFromBytes("elymbot-history:$value".toByteArray(Charsets.UTF_8)).toString()
+
     private suspend fun persistAssistantFeedback(execution: ActiveExecution, text: String) {
         if (!isCurrentAttempt(execution)) return
-        repository.database.withTransaction {
-            if (!isCurrentAttempt(execution)) return@withTransaction
-            val index = repository.database.messageDao().nextIndex(execution.sessionId, execution.turnSequence)
-            repository.database.messageDao().insert(
-                MessageEntity(
-                    id = UUID.randomUUID().toString(),
-                    sessionId = execution.sessionId,
-                    turnSequence = execution.turnSequence,
-                    messageIndex = index,
-                    role = MESSAGE_ROLE_ASSISTANT,
-                    text = text,
-                    category = MESSAGE_CATEGORY_FEEDBACK,
-                    status = null,
-                    author = execution.persona.name,
-                ),
-            )
-        }
+        appendSessionHistoryMessage(
+            SessionHistoryMessage(
+                id = UUID.randomUUID().toString(),
+                sessionId = execution.sessionId,
+                turnSequence = execution.turnSequence,
+                messageIndex = 0,
+                role = MESSAGE_ROLE_ASSISTANT,
+                text = text,
+                category = MESSAGE_CATEGORY_FEEDBACK,
+                createdAtEpochMillis = System.currentTimeMillis(),
+                author = execution.persona.name,
+            ),
+        )
     }
 
     private suspend fun finishTurn(
@@ -3686,6 +3947,14 @@ class ElymBotSessionService internal constructor(
                 lastActivityAt = System.currentTimeMillis(),
             )
             true
+        }
+        if (finished) {
+            historyStore.appendTurnState(
+                sessionId = execution.sessionId,
+                turnSequence = execution.turnSequence,
+                status = status,
+                successfulSilence = successfulSilence,
+            )
         }
         if (finished && issue != null && activeExecutions[execution.sessionId] === execution) {
             publishLive(
@@ -3761,18 +4030,13 @@ class ElymBotSessionService internal constructor(
     }
 
     private suspend fun recoverInterruptedTurnLocked(execution: ActiveExecution) {
-        repository.database.withTransaction {
+        val changed = repository.database.withTransaction {
             val turn = repository.database.turnDao().get(execution.sessionId, execution.turnSequence)
-                ?: return@withTransaction
+                ?: return@withTransaction false
             if (turn.executionId != execution.executionId || turn.attemptId != execution.attemptId ||
                 turn.status != TURN_STATUS_RUNNING
             ) {
-                return@withTransaction
-            }
-            val messageDao = repository.database.messageDao()
-            val assistant = messageDao.assistantHistoryMessage(execution.sessionId, execution.turnSequence)
-            if (assistant != null && !repository.database.replyDeliveryDao().isCanonicalReply(assistant.id)) {
-                messageDao.update(assistant.copy(status = TURN_STATUS_INTERRUPTED))
+                return@withTransaction false
             }
             repository.database.turnDao().update(
                 turn.copy(
@@ -3787,6 +4051,63 @@ class ElymBotSessionService internal constructor(
                 unread = viewedSessionId.value != execution.sessionId,
                 lastActivityAt = System.currentTimeMillis(),
             )
+            true
+        }
+        if (changed) {
+            val assistant = historyStore.messages(execution.sessionId).firstOrNull {
+                it.turnSequence == execution.turnSequence && it.role == MESSAGE_ROLE_ASSISTANT &&
+                    it.category == MESSAGE_CATEGORY_HISTORY
+            }
+            if (assistant != null && !repository.database.replyDeliveryDao().isCanonicalReply(assistant.id)) {
+                historyStore.updateMessage(assistant.copy(status = TURN_STATUS_INTERRUPTED))
+            }
+            historyStore.appendTurnState(execution.sessionId, execution.turnSequence, TURN_STATUS_INTERRUPTED)
+        }
+    }
+
+    private suspend fun markUnlaunchedTurnInterrupted(turn: TurnEntity) {
+        withContext(NonCancellable) {
+            val retiredAt = System.currentTimeMillis()
+            val changed = repository.database.withTransaction {
+                val current = repository.database.turnDao().get(turn.sessionId, turn.sequence)
+                    ?: return@withTransaction false
+                if (current.executionId != turn.executionId || current.attemptId != turn.attemptId ||
+                    current.status != TURN_STATUS_RUNNING
+                ) {
+                    return@withTransaction false
+                }
+                repository.database.replyDeliveryDao().cancelPendingForAttempt(
+                    sessionId = turn.sessionId,
+                    executionId = turn.executionId,
+                    attemptId = turn.attemptId,
+                    now = retiredAt,
+                )
+                repository.database.replyDeliveryDao().markSendingUnknownForAttempt(
+                    sessionId = turn.sessionId,
+                    executionId = turn.executionId,
+                    attemptId = turn.attemptId,
+                    now = retiredAt,
+                )
+                repository.database.turnDao().update(
+                    current.copy(
+                        status = TURN_STATUS_INTERRUPTED,
+                        finishedAt = retiredAt,
+                        failureKind = AgentFailureKind.INTERNAL.name,
+                        retryable = true,
+                    ),
+                )
+                repository.database.conversationDao().setCompletionState(
+                    id = turn.sessionId,
+                    unread = viewedSessionId.value != turn.sessionId,
+                    lastActivityAt = retiredAt,
+                )
+                true
+            }
+            if (changed) {
+                runCatching {
+                    historyStore.appendTurnState(turn.sessionId, turn.sequence, TURN_STATUS_INTERRUPTED)
+                }
+            }
         }
     }
 
@@ -3797,22 +4118,31 @@ class ElymBotSessionService internal constructor(
     }
 
     private suspend fun releaseDueAppTranscript(item: PendingAppTranscriptDelivery) {
-        repository.database.withTransaction {
-            val deliveries = repository.database.replyDeliveryDao()
-            val currentHead = deliveries.pendingAppTranscriptSnapshot()
-                .firstOrNull { it.sessionId == item.sessionId }
-                ?: return@withTransaction
-            if (currentHead.delivery.id != item.delivery.id) return@withTransaction
+        sessionLock(item.sessionId).withLock {
+            withContext(NonCancellable) {
+                val released = repository.database.withTransaction {
+                    val deliveries = repository.database.replyDeliveryDao()
+                    val currentHead = deliveries.pendingAppTranscriptSnapshot()
+                        .firstOrNull { it.sessionId == item.sessionId }
+                        ?: return@withTransaction false
+                    if (currentHead.delivery.id != item.delivery.id) return@withTransaction false
 
-            val releasedAt = System.currentTimeMillis()
-            if (item.delivery.availableAtEpochMillis > releasedAt) return@withTransaction
-            if (deliveries.releaseDueAppTranscript(item.delivery.id, releasedAt) != 1) return@withTransaction
+                    val now = System.currentTimeMillis()
+                    if (item.delivery.availableAtEpochMillis > now) return@withTransaction false
+                    if (deliveries.releaseDueAppTranscript(item.delivery.id, now) != 1) return@withTransaction false
 
-            repository.database.conversationDao().setCompletionState(
-                id = item.sessionId,
-                unread = viewedSessionId.value != item.sessionId,
-                lastActivityAt = releasedAt,
-            )
+                    repository.database.conversationDao().setCompletionState(
+                        id = item.sessionId,
+                        unread = viewedSessionId.value != item.sessionId,
+                        lastActivityAt = now,
+                    )
+                    true
+                }
+                if (released && item.delivery.historyVisibilityGate) {
+                    afterAppTranscriptStateCommitted()
+                    repository.projectDeliveredHistoryMessage(item.sessionId, item.delivery.messageId)
+                }
+            }
         }
     }
 
@@ -4109,6 +4439,7 @@ class ElymBotSessionService internal constructor(
                 PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.INTERNAL)
             }
             withContext(NonCancellable) {
+                val resolvedAt = System.currentTimeMillis()
                 val (status, remoteId, failureCode) = when (result) {
                     is PlatformDeliveryResult.Delivered -> Triple(ReplyDeliveryStatus.DELIVERED, result.remoteMessageId, null)
                     is PlatformDeliveryResult.Failed -> Triple(
@@ -4122,13 +4453,22 @@ class ElymBotSessionService internal constructor(
                         result.reason.name,
                     )
                 }
-                repository.database.replyDeliveryDao().resolveAttempt(
+                suspend fun resolveDelivery() = repository.database.replyDeliveryDao().resolveAttempt(
                     item.delivery.id,
                     status.name,
                     remoteId,
                     failureCode,
-                    System.currentTimeMillis(),
+                    resolvedAt,
                 )
+                if (status == ReplyDeliveryStatus.DELIVERED && item.delivery.historyVisibilityGate) {
+                    sessionLock(item.sessionId).withLock {
+                        if (resolveDelivery() == 1) {
+                            repository.projectDeliveredHistoryMessage(item.sessionId, item.delivery.messageId)
+                        }
+                    }
+                } else {
+                    resolveDelivery()
+                }
             }
             outcome = PlatformDispatchOutcome.PROCESSED
             true
@@ -4421,7 +4761,7 @@ class ElymBotSessionService internal constructor(
                     val restored = restoreCheckpointStateInTransaction(sessionId, number)
                     CommandExecutionOutcome(
                         commandText.checkpointRestored(restored.checkpoint.displayNumber),
-                        removedAssetPaths = restored.removedAssetPaths,
+                        restoreCheckpointId = restored.checkpoint.id,
                         clearCommandMessages = true,
                     )
                 }
@@ -4429,12 +4769,12 @@ class ElymBotSessionService internal constructor(
             CommandAction.Reset -> {
                 val current = repository.database.conversationDao().get(sessionId)
                     ?: fail(UiIssue.InvalidInput)
-                val checkpoint = repository.database.checkpointDao().getForSession(sessionId)
+                val checkpoint = historyStore.checkpoints(sessionId)
                     .firstOrNull { it.id == current.currentCheckpointId } ?: fail(UiIssue.InvalidInput)
                 val restored = restoreCheckpointStateInTransaction(sessionId, checkpoint.displayNumber)
                 CommandExecutionOutcome(
                     commandText.checkpointRestored(restored.checkpoint.displayNumber),
-                    removedAssetPaths = restored.removedAssetPaths,
+                    restoreCheckpointId = restored.checkpoint.id,
                     clearCommandMessages = true,
                 )
             }
@@ -4443,7 +4783,10 @@ class ElymBotSessionService internal constructor(
                 if (checkpoint == null) {
                     CommandExecutionOutcome(commandText.noMarkBoundary())
                 } else {
-                    CommandExecutionOutcome(commandText.checkpointMarked(checkpoint.displayNumber))
+                    CommandExecutionOutcome(
+                        receipt = commandText.checkpointMarked(checkpoint.displayNumber),
+                        checkpointToProject = checkpoint,
+                    )
                 }
             }
         }
@@ -4451,31 +4794,43 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun checkpointList(sessionId: String): String {
         val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
-        val checkpoints = repository.database.checkpointDao().getForSession(sessionId)
+        val checkpoints = historyStore.checkpoints(sessionId)
         if (checkpoints.isEmpty()) return commandText.noCheckpoints()
         return checkpoints.joinToString("\n") { checkpoint ->
             commandText.checkpointEntry(checkpoint.displayNumber, checkpoint.id == session.currentCheckpointId)
         }
     }
 
-    private suspend fun createCheckpoint(sessionId: String): CheckpointEntity? =
-        repository.database.withTransaction { createCheckpointInTransaction(sessionId) }
+    private suspend fun createCheckpoint(sessionId: String): SessionHistoryCheckpoint? {
+        val point = repository.database.withTransaction { createCheckpointInTransaction(sessionId) }
+        point?.let { historyStore.appendCheckpoint(it) }
+        return point
+    }
 
-    private suspend fun createCheckpointInTransaction(sessionId: String): CheckpointEntity? {
+    private suspend fun createCheckpointInTransaction(sessionId: String): SessionHistoryCheckpoint? {
         val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
         if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
         val latest = repository.database.turnDao().latest(sessionId)
         if (latest?.status != TURN_STATUS_COMPLETED) return null
         val checkpoints = repository.database.checkpointDao().getForSession(sessionId)
-        val point = CheckpointEntity(
+        val point = SessionHistoryCheckpoint(
             id = UUID.randomUUID().toString(),
             sessionId = sessionId,
             displayNumber = (checkpoints.maxOfOrNull { it.displayNumber } ?: 0) + 1,
             boundaryTurnSequence = latest.sequence,
-            creationOrder = repository.database.checkpointDao().nextCreationOrder(sessionId),
-            createdAt = System.currentTimeMillis(),
+            creationOrder = (checkpoints.maxOfOrNull { it.creationOrder } ?: 0L) + 1,
+            createdAtEpochMillis = System.currentTimeMillis(),
         )
-        repository.database.checkpointDao().insert(point)
+        repository.database.checkpointDao().insert(
+            CheckpointEntity(
+                id = point.id,
+                sessionId = point.sessionId,
+                displayNumber = point.displayNumber,
+                boundaryTurnSequence = point.boundaryTurnSequence,
+                creationOrder = point.creationOrder,
+                createdAt = point.createdAtEpochMillis,
+            ),
+        )
         repository.database.conversationDao().update(session.copy(currentCheckpointId = point.id))
         return point
     }
@@ -4484,7 +4839,7 @@ class ElymBotSessionService internal constructor(
         sessionId: String,
         displayNumber: Int,
         expectedCheckpointId: String? = null,
-    ): CheckpointEntity {
+    ): SessionHistoryCheckpoint {
         val restored = repository.database.withTransaction {
             restoreCheckpointStateInTransaction(sessionId, displayNumber, expectedCheckpointId)
         }
@@ -4499,9 +4854,10 @@ class ElymBotSessionService internal constructor(
     ): CheckpointRestoreResult {
         val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
         if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
-        val selected = repository.database.checkpointDao().getByNumber(sessionId, displayNumber)
+        val selected = historyStore.checkpoints(sessionId).firstOrNull { it.displayNumber == displayNumber }
             ?: fail(UiIssue.InvalidInput)
         if (expectedCheckpointId != null && selected.id != expectedCheckpointId) fail(UiIssue.InvalidInput)
+        repository.database.checkpointDao().deleteAfter(sessionId, selected.creationOrder)
         val retiredAt = System.currentTimeMillis()
         val removedTurns = repository.database.turnDao().after(sessionId, selected.boundaryTurnSequence)
         repository.database.retiredReplyDao().retireExecutions(
@@ -4541,26 +4897,31 @@ class ElymBotSessionService internal constructor(
             }
         repository.database.retiredReplyDao().insertReceipts(detachedReceipts)
         repository.database.retiredReplyDao().deleteDeliveredReceiptsForSession(sessionId)
-        val removedAssetPaths = repository.database.attachmentDao()
-            .pathsAfterTurn(sessionId, selected.boundaryTurnSequence)
         repository.database.turnDao().deleteAfter(sessionId, selected.boundaryTurnSequence)
-        repository.database.historySummaryDao().deleteAfter(sessionId, selected.boundaryTurnSequence)
-        repository.database.checkpointDao().deleteAfter(sessionId, selected.creationOrder)
         repository.database.conversationDao().update(
             session.copy(
                 currentCheckpointId = selected.id,
+                historyRestoreCheckpointId = selected.id,
                 unread = false,
                 lastActivityAt = System.currentTimeMillis(),
             ),
         )
-        return CheckpointRestoreResult(selected, removedAssetPaths)
+        return CheckpointRestoreResult(selected)
     }
 
     private suspend fun finishCheckpointRestore(sessionId: String, restored: CheckpointRestoreResult) {
-        if (restored.removedAssetPaths.isNotEmpty()) {
-            repository.cleanupUnreferencedAssets(restored.removedAssetPaths)
-        }
+        completeCheckpointRestore(sessionId, restored.checkpoint.id)
         commandMessages.update { it - sessionId }
+    }
+
+    private suspend fun completeCheckpointRestore(sessionId: String, checkpointId: String) {
+        val removedPaths = withContext(NonCancellable) {
+            afterCheckpointRestoreIntentCommitted()
+            val paths = repository.completeCheckpointRestoreIntent(sessionId, checkpointId)
+            releaseInboundAssetLeases(paths)
+            paths
+        }
+        repository.cleanupUnreferencedAssets(removedPaths)
     }
 
     private suspend fun finishCommandExecution(
@@ -4569,6 +4930,8 @@ class ElymBotSessionService internal constructor(
         outcome: CommandExecutionOutcome,
     ) {
         if (outcome.clearCommandMessages) commandMessages.update { it - sessionId }
+        outcome.restoreCheckpointId?.let { checkpointId -> completeCheckpointRestore(sessionId, checkpointId) }
+        outcome.checkpointToProject?.let { historyStore.appendCheckpoint(it) }
         if (outcome.removedAssetPaths.isNotEmpty()) {
             repository.cleanupUnreferencedAssets(outcome.removedAssetPaths)
         }
@@ -4595,17 +4958,17 @@ class ElymBotSessionService internal constructor(
 
     private fun externalConversationTimeline(
         displayed: List<ChatMessage>,
-        storedMessages: List<MessageWithAttachments>,
+        storedMessages: List<SessionHistoryMessage>,
         turns: List<TurnEntity>,
         delivery: SessionDeliveryState,
         commandGroups: List<CommandMessageGroup>,
         triggerTimes: List<PlatformInboundTurnTime>,
     ): List<ExternalConversationTimelineItem> {
-        val messagesById = storedMessages.associateBy { it.message.id }
+        val messagesById = storedMessages.associateBy(SessionHistoryMessage::id)
         val turnsBySequence = turns.associateBy(TurnEntity::sequence)
-        val triggerTimeBySequence = triggerTimes.mapNotNull { item ->
-            item.turnSequence?.let { sequence -> sequence to item }
-        }.toMap()
+        val triggerTimeByMessageId = triggerTimes.associate { item ->
+            stableHistoryMessageId("platform-inbound:${item.inboxId}") to item.receivedAtEpochMillis
+        }
         val commandTurnByMessageId = commandGroups.flatMap { group ->
             group.messages.map { it.id to group.beforeTurnSequence }
         }.toMap()
@@ -4620,18 +4983,18 @@ class ElymBotSessionService internal constructor(
             .mapValues { (_, items) -> items.minOf { it.delivery.updatedAtEpochMillis } }
 
         return displayed.mapIndexed { index, chatMessage ->
-            val stored = messagesById[chatMessage.id]?.message
+            val stored = messagesById[chatMessage.id]
             val requestedTurnSequence = stored?.turnSequence ?: commandTurnByMessageId[chatMessage.id]
             val turn = requestedTurnSequence?.let(turnsBySequence::get)
                 ?: requestedTurnSequence?.let { requested -> turns.firstOrNull { it.sequence >= requested } }
                 ?: turns.lastOrNull()
             val turnSequence = stored?.turnSequence ?: requestedTurnSequence ?: turn?.sequence
             val occurredAt = when (stored?.role) {
-                MESSAGE_ROLE_USER -> turnSequence?.let { triggerTimeBySequence[it]?.receivedAtEpochMillis }
-                    ?: turn?.startedAt
+                MESSAGE_ROLE_USER -> triggerTimeByMessageId[chatMessage.id]
+                    ?: stored?.createdAtEpochMillis
                 MESSAGE_ROLE_ASSISTANT -> visibleReplyTimeByMessageId[chatMessage.id]
-                    ?: turn?.finishedAt ?: turn?.startedAt
-                else -> turn?.finishedAt ?: turn?.startedAt
+                    ?: stored?.displayedAtEpochMillis ?: turn?.finishedAt ?: stored?.createdAtEpochMillis
+                else -> stored?.createdAtEpochMillis ?: turn?.finishedAt ?: turn?.startedAt
             } ?: 0L
             val eventPriority = when {
                 stored?.role == MESSAGE_ROLE_USER -> EXTERNAL_TIMELINE_FORMAL_INPUT_PRIORITY
@@ -4649,14 +5012,14 @@ class ElymBotSessionService internal constructor(
     }
 
     private fun mergeCommandMessages(
-        stored: List<MessageWithAttachments>,
+        stored: List<SessionHistoryMessage>,
         commandGroups: List<CommandMessageGroup>,
     ): MutableList<ChatMessage> {
         val displayed = mutableListOf<ChatMessage>()
         var commandIndex = 0
         stored.forEach { item ->
             while (commandIndex < commandGroups.size &&
-                commandGroups[commandIndex].beforeTurnSequence <= item.message.turnSequence
+                commandGroups[commandIndex].beforeTurnSequence <= item.turnSequence
             ) {
                 displayed += commandGroups[commandIndex].messages
                 commandIndex += 1
@@ -4923,19 +5286,33 @@ class ElymBotSessionService internal constructor(
     private fun ConversationSummaryRow.toMainSummary(mainPersonaName: String): ConversationSummary =
         copy(title = mainPersonaName).toSummary(mainPersonaName)
 
-    private fun MessageWithAttachments.toChatMessage() = ChatMessage(
-        id = message.id,
-        text = message.text,
-        assistant = message.role == MESSAGE_ROLE_ASSISTANT,
-        author = message.author,
+    private fun SessionHistoryMessage.previewText(): String? =
+        takeIf { category == MESSAGE_CATEGORY_HISTORY && historyVisible && text.isNotEmpty() }?.text
+
+    private fun List<SessionHistoryMessage>.previewText(): String? =
+        lastOrNull { it.category == MESSAGE_CATEGORY_HISTORY && it.historyVisible && it.text.isNotEmpty() }?.text
+
+    private fun SessionHistoryMessage.isVisibleInTranscript(deliveries: List<ReplyDeliveryWithSubmission>): Boolean =
+        historyVisible && (deliveries.isEmpty() || deliveries.any { item ->
+            item.delivery.status == ReplyDeliveryStatus.DELIVERED.name &&
+                (item.delivery.targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name ||
+                    item.delivery.historyVisibilityGate)
+        })
+
+    private fun SessionHistoryMessage.toChatMessage() = ChatMessage(
+        id = id,
+        text = text,
+        assistant = role == MESSAGE_ROLE_ASSISTANT,
+        author = author,
         image = attachments.firstOrNull()?.let { repository.assets.uri(it.privatePath) },
-        status = when (message.status) {
+        status = when (status) {
             TURN_STATUS_STOPPED -> MessageStatus.Stopped
             TURN_STATUS_INTERRUPTED, TURN_STATUS_FAILED, TURN_STATUS_TIMED_OUT,
             TURN_STATUS_CONTEXT_LIMIT, TURN_STATUS_OUTPUT_LIMIT -> MessageStatus.Interrupted
             else -> null
         },
-        scheduledTaskId = message.scheduledTaskId,
+        scheduledTaskId = scheduledTaskId,
+        timestampEpochMillis = displayedAtEpochMillis ?: createdAtEpochMillis,
     )
 
     private fun isActiveScheduledTaskRegistration(registration: ToolRegistration): Boolean {
@@ -5015,26 +5392,20 @@ class ElymBotSessionService internal constructor(
         task: SavedScheduledTask,
     ) {
         val messageId = scheduledTaskCardMessageId(owner, context, call, task.id)
-        repository.database.withTransaction {
-            val messages = repository.database.messageDao()
-            if (messages.get(messageId) != null || repository.database.turnDao().get(context.sessionId, context.turnSequence) == null) {
-                return@withTransaction
-            }
-            messages.insert(
-                MessageEntity(
-                    id = messageId,
-                    sessionId = context.sessionId,
-                    turnSequence = context.turnSequence,
-                    messageIndex = messages.nextIndex(context.sessionId, context.turnSequence),
-                    role = MESSAGE_ROLE_ASSISTANT,
-                    text = task.title,
-                    category = MESSAGE_CATEGORY_SCHEDULED_TASK,
-                    status = null,
-                    author = null,
-                    scheduledTaskId = task.id,
-                ),
-            )
-        }
+        if (repository.database.turnDao().get(context.sessionId, context.turnSequence) == null) return
+        appendSessionHistoryMessage(
+            SessionHistoryMessage(
+                id = messageId,
+                sessionId = context.sessionId,
+                turnSequence = context.turnSequence,
+                messageIndex = 0,
+                role = MESSAGE_ROLE_ASSISTANT,
+                text = task.title,
+                category = MESSAGE_CATEGORY_SCHEDULED_TASK,
+                createdAtEpochMillis = System.currentTimeMillis(),
+                scheduledTaskId = task.id,
+            ),
+        )
     }
 
     private fun scheduledTaskCardMessageId(
@@ -5088,7 +5459,18 @@ class ElymBotSessionService internal constructor(
 
     private fun fail(issue: UiIssue): Nothing = throw UiServiceException(issue)
 
+    private suspend fun ensureSessionHistoryReady(sessionId: String) {
+        val removedPaths = sessionLock(sessionId).withLock {
+            repository.ensureSessionHistoryReady(sessionId)
+        }
+        if (removedPaths.isNotEmpty()) {
+            withContext(NonCancellable) { releaseInboundAssetLeases(removedPaths) }
+            repository.cleanupUnreferencedAssets(removedPaths)
+        }
+    }
+
     private suspend fun requireWritableConversation(sessionId: String) {
+        ensureSessionHistoryReady(sessionId)
         if (repository.database.platformRouteDao().getForSession(sessionId) != null) {
             fail(UiIssue.ReadOnlyConversation)
         }
@@ -5125,11 +5507,13 @@ class ElymBotSessionService internal constructor(
         val userMessageId: String,
         val persona: PersonaPrompt,
         val kind: String,
+        val transferredAssetPaths: List<String> = emptyList(),
     )
 
     private data class InboundAcceptResult(
         val result: PlatformInboundResult,
         val sessionId: String? = null,
+        val inboxId: String? = null,
     )
 
     private enum class PlatformDispatchOutcome {
@@ -5155,12 +5539,13 @@ class ElymBotSessionService internal constructor(
     private data class CommandExecutionOutcome(
         val receipt: String,
         val removedAssetPaths: List<String> = emptyList(),
+        val restoreCheckpointId: String? = null,
         val clearCommandMessages: Boolean = false,
+        val checkpointToProject: SessionHistoryCheckpoint? = null,
     )
 
     private data class CheckpointRestoreResult(
-        val checkpoint: CheckpointEntity,
-        val removedAssetPaths: List<String>,
+        val checkpoint: SessionHistoryCheckpoint,
     )
 
     private data class CommandMessageGroup(
@@ -5180,7 +5565,7 @@ class ElymBotSessionService internal constructor(
     )
 
     private data class ConversationTranscriptSource(
-        val messages: List<MessageWithAttachments>,
+        val messages: List<SessionHistoryMessage>,
         val turns: List<TurnEntity>,
         val delivery: SessionDeliveryState,
         val live: Map<String, LiveExecutionState>,
@@ -5228,6 +5613,7 @@ class ElymBotSessionService internal constructor(
         const val TURN_STATUS_OUTPUT_LIMIT = "OUTPUT_LIMIT"
         const val MESSAGE_ROLE_USER = "USER"
         const val MESSAGE_ROLE_ASSISTANT = "ASSISTANT"
+        const val MESSAGE_CATEGORY_OUTBOX = "OUTBOX"
         const val MESSAGE_CATEGORY_HISTORY = "HISTORY"
         const val MESSAGE_CATEGORY_FEEDBACK = "FEEDBACK"
         const val MESSAGE_CATEGORY_COMMAND = "COMMAND"

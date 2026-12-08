@@ -111,7 +111,7 @@ internal class RoomReplySubmitter(
                     val delayMillis = reply.plannedDelayMillis(isInitialMessage = previousPlannedAt == null && ordinal == 0)
                     val plannedAt = Math.addExact(previousPlannedAt ?: acceptedAt, delayMillis)
                     val availableAt = if (ordinal == 0) maxOf(acceptedAt, plannedAt) else plannedAt
-                    val messageId = UUID.randomUUID().toString()
+                    val messageId = stableReplyMessageId(context, ordinal)
                     val messageIndex = database.messageDao().nextIndex(context.sessionId, context.turnSequence)
                     database.messageDao().insert(
                         MessageEntity(
@@ -121,7 +121,7 @@ internal class RoomReplySubmitter(
                             messageIndex = messageIndex,
                             role = MESSAGE_ROLE_ASSISTANT,
                             text = reply.text,
-                            category = MESSAGE_CATEGORY_HISTORY,
+                            category = MESSAGE_CATEGORY_OUTBOX,
                             status = null,
                             author = turn.personaName,
                         ),
@@ -201,6 +201,12 @@ internal class RoomReplySubmitter(
         val typingBaseline = typingBaselineMillis(text)
         val suggestedPause = suggestedDelayMillis.coerceAtMost(MAX_REPLY_SEGMENT_DELAY_MILLIS - typingBaseline)
         return typingBaseline + suggestedPause
+    }
+
+    private fun stableReplyMessageId(context: com.elymbot.core.contract.ReplySubmissionContext, ordinal: Int): String {
+        val value = "${context.sessionId}:${context.executionId}:${context.attemptId}:${context.turnSequence}:" +
+            "${context.toolStepOrdinal}:${context.toolCallOrdinal}:${context.toolCallId}:$ordinal"
+        return UUID.nameUUIDFromBytes(value.toByteArray(Charsets.UTF_8)).toString()
     }
 
     private fun typingBaselineMillis(text: String): Long {
@@ -283,6 +289,7 @@ internal class RoomReplySubmitter(
         const val RUNNING = "RUNNING"
         const val MESSAGE_ROLE_ASSISTANT = "ASSISTANT"
         const val MESSAGE_CATEGORY_HISTORY = "HISTORY"
+        const val MESSAGE_CATEGORY_OUTBOX = "OUTBOX"
         const val MAX_REPLY_SEGMENT_DELAY_MILLIS = 30_000L
         const val MIN_TYPING_BASELINE_MILLIS = 180L
         const val HAN_TYPING_MILLIS_PER_CHARACTER = 55L

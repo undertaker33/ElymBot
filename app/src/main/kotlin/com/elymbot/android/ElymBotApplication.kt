@@ -4,7 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.os.Bundle
 import com.elymbot.android.data.ElymBotDataRepository
-import com.elymbot.android.data.RoomHistoryStore
+import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.diagnostics.DiagnosticComponent
 import com.elymbot.android.diagnostics.DiagnosticEventCode
@@ -31,16 +31,17 @@ import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.model.OpenAiCompatibleModelGateway
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+
 class ElymBotApplication : Application() {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var foregroundController: PlatformForegroundRuntimeController? = null
@@ -140,15 +141,16 @@ class ElymBotApplication : Application() {
     }
 
     val uiService: ElymBotUiService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val historyStore = JsonlSessionHistoryStore(File(applicationContext.filesDir, SESSION_HISTORY_DIRECTORY))
         val repository = ElymBotDataRepository(
             context = applicationContext,
             beforeInitialize = {
                 appHostManagementUiService.restorePlugins()
             },
+            historyStore = historyStore,
         )
         val connectionProvider = RoomModelServiceConnectionProvider(repository)
         val modelGateway = OpenAiCompatibleModelGateway(connectionProvider)
-        val historyStore = RoomHistoryStore(repository.database)
         val contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway)
         val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyStore)
         val scheduledTaskHost = ScheduledTaskHost(
@@ -160,6 +162,7 @@ class ElymBotApplication : Application() {
         ElymBotSessionService(
             context = applicationContext,
             repository = repository,
+            historyStore = historyStore,
             connectionProvider = connectionProvider,
             modelGateway = modelGateway,
             agentRuntime = agentRuntime,
@@ -181,4 +184,8 @@ class ElymBotApplication : Application() {
 
     internal suspend fun processScheduledTaskWake(): Boolean =
         (uiService as? ElymBotSessionService)?.processScheduledTaskWake() ?: false
+
+    private companion object {
+        const val SESSION_HISTORY_DIRECTORY = "session-history"
+    }
 }

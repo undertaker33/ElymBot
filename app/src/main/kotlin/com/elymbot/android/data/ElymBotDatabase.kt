@@ -35,7 +35,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -394,6 +394,23 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE `conversations` ADD COLUMN `historyRestoreCheckpointId` TEXT")
+                database.execSQL("UPDATE `reply_deliveries` SET `status` = 'UNKNOWN', `updatedAtEpochMillis` = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE `status` = 'SENDING'")
+                database.execSQL("UPDATE `reply_deliveries` SET `status` = 'STALE', `failureCode` = COALESCE(`failureCode`, 'history-retired'), `updatedAtEpochMillis` = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE `status` IN ('PENDING', 'FAILED')")
+                database.execSQL("DELETE FROM `attachments`")
+                database.execSQL("DELETE FROM `history_summaries`")
+                database.execSQL("DELETE FROM `checkpoints`")
+                database.execSQL("UPDATE `messages` SET `text` = '', `category` = 'RETIRED', `status` = NULL, `author` = NULL, `scheduledTaskId` = NULL WHERE `id` IN (SELECT `messageId` FROM `reply_submissions`)")
+                database.execSQL("DELETE FROM `messages` WHERE `id` NOT IN (SELECT `messageId` FROM `reply_submissions`)")
+                database.execSQL("UPDATE `turns` SET `status` = 'RETIRED', `finishedAt` = CASE WHEN `status` = 'RUNNING' AND `finishedAt` IS NULL THEN CAST(strftime('%s', 'now') AS INTEGER) * 1000 ELSE `finishedAt` END, `failureKind` = NULL, `retryable` = 0, `successfulSilence` = 0, `personaPrompt` = ''")
+                database.execSQL("UPDATE `conversations` SET `currentCheckpointId` = 'empty:' || `id`, `unread` = 0, `historyRestoreCheckpointId` = NULL")
+                database.execSQL("DELETE FROM `platform_inbound_segments`")
+                database.execSQL("UPDATE `platform_inbound_inbox` SET `text` = '', `commandReceiptText` = NULL, `status` = CASE WHEN `status` IN ('STORED_CONTEXT', 'QUEUED', 'RUNNING', 'COMMAND_REPLY_PENDING') THEN 'STALE' WHEN `status` = 'COMMAND_REPLY_SENDING' THEN 'COMMAND_REPLY_UNKNOWN' ELSE `status` END, `updatedAtEpochMillis` = CASE WHEN `status` IN ('STORED_CONTEXT', 'QUEUED', 'RUNNING', 'COMMAND_REPLY_PENDING', 'COMMAND_REPLY_SENDING') THEN CAST(strftime('%s', 'now') AS INTEGER) * 1000 ELSE `updatedAtEpochMillis` END")
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -408,6 +425,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_7_8,
                     MIGRATION_8_9,
                     MIGRATION_9_10,
+                    MIGRATION_10_11,
                 )
                 .build()
     }

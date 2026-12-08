@@ -1,7 +1,9 @@
 package com.elymbot.android
 
-import android.security.NetworkSecurityPolicy
 import androidx.activity.compose.setContent
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -15,7 +17,7 @@ import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.ModelAssignmentEntity
 import com.elymbot.android.data.ModelProbeEntity
 import com.elymbot.android.data.ModelServiceEntity
-import com.elymbot.android.data.RoomHistoryStore
+import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.ui.ChatDeliveryStatus
 import com.elymbot.android.ui.ChatDeliveryTarget
 import com.elymbot.android.ui.ChatMessage
@@ -31,6 +33,7 @@ import com.elymbot.core.contract.HistoryDirection
 import com.elymbot.core.contract.HistoryReadRequest
 import java.io.BufferedInputStream
 import java.io.DataInputStream
+import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -47,6 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -148,7 +152,7 @@ class ReplyHostIntegrationTest {
         val firstPrompt = "prior-turn-${UUID.randomUUID().toString().take(8)}"
         sendPromptThroughMainActivity(firstPrompt)
         val session = replyFixtureRule.awaitSession(firstPrompt)
-        replyFixtureRule.server.awaitInitialRequest(0)
+        replyFixtureRule.awaitInitialRequest(session.id)
         replyFixtureRule.server.awaitFollowUpRequest(0)
         replyFixtureRule.server.releaseFinalResponse(0)
         val firstTurn = replyFixtureRule.awaitCompleted(session.id)
@@ -337,14 +341,41 @@ class ReplyHostIntegrationTest {
         val compose = activityRule
         val strings = compose.activity
         waitForText(compose, replyFixtureRule.personaName)
+        waitForActiveMainSession(compose, appFixtureRule.fixture.personaId)
         compose.onNodeWithText(replyFixtureRule.personaName).performClick()
-        waitForDescription(compose, strings.getString(R.string.elym_chat_menu))
-        compose.onNodeWithContentDescription(strings.getString(R.string.elym_chat_menu)).performClick()
+        val chatMenuLabel = strings.getString(R.string.elym_chat_menu)
+        waitForEnabledContentDescription(compose, chatMenuLabel)
+        compose.onNode(hasContentDescription(chatMenuLabel) and isEnabled()).performClick()
+        waitForText(compose, strings.getString(R.string.elym_sessions))
+        compose.waitForIdle()
         compose.onNodeWithText(strings.getString(R.string.elym_sessions)).performClick()
         waitForText(compose, strings.getString(R.string.elym_sessions))
         openNewSession(compose, strings.getString(R.string.elym_new_session))
-        compose.onNodeWithContentDescription(strings.getString(R.string.elym_type_message)).performTextInput(prompt)
-        compose.onNodeWithContentDescription(strings.getString(R.string.elym_send)).performClick()
+        val inputLabel = strings.getString(R.string.elym_type_message)
+        waitForEnabledContentDescription(compose, inputLabel)
+        compose.onNode(hasContentDescription(inputLabel) and isEnabled()).performTextInput(prompt)
+        val sendLabel = strings.getString(R.string.elym_send)
+        waitForEnabledContentDescription(compose, sendLabel)
+        compose.onNode(hasContentDescription(sendLabel) and isEnabled()).performClick()
+    }
+
+    private fun waitForActiveMainSession(compose: ComposeContentTestRule, personaId: String) {
+        val service = (activityRule.activity.application as ElymBotApplication).uiService
+        runBlocking {
+            withContext(Dispatchers.IO) {
+                val activePersonaId = service.activePersonaId.first { it == personaId }
+                val mainSession = requireNotNull(service.mainSession.first { it?.personaId == activePersonaId })
+                check(!service.conversation(mainSession.id).first().readOnly)
+            }
+        }
+    }
+
+    private fun waitForEnabledContentDescription(compose: ComposeContentTestRule, label: String) {
+        val enabledNode = hasContentDescription(label) and isEnabled()
+        compose.waitUntil(timeoutMillis = 20_000) {
+            compose.onAllNodes(enabledNode).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(enabledNode).assertIsEnabled()
     }
 
     private fun openNewSession(compose: ComposeContentTestRule, label: String) {
@@ -464,27 +495,10 @@ internal class ReplyHostFixtureRule(
         }
     }
 
-    fun awaitInitialRequest(sessionId: String, turnIndex: Int = 0): String = try {
-        server.awaitInitialRequest(turnIndex)
-    } catch (failure: AssertionError) {
-        val turn = runBlocking {
-            withContext(Dispatchers.IO) {
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                var latest = database.turnDao().latest(sessionId)
-                while (latest?.status == "RUNNING" && System.nanoTime() < deadline) {
-                    Thread.sleep(25)
-                    latest = database.turnDao().latest(sessionId)
-                }
-                latest
-            }
-        }
-        throw AssertionError(
-            "Local model request failed: receivedRequests=${server.receivedRequests}, " +
-                "turnStatus=${turn?.status}, failureKind=${turn?.failureKind}, " +
-                "localhostCleartext=${NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("localhost")}.",
-            failure,
-        )
-    }
+    fun awaitInitialRequest(
+        @Suppress("UNUSED_PARAMETER") sessionId: String,
+        turnIndex: Int = 0,
+    ): String = server.awaitInitialRequest(turnIndex)
 
     fun awaitCompleted(sessionId: String) = runBlocking {
         withContext(Dispatchers.IO) {
@@ -563,7 +577,8 @@ internal class ReplyHostFixtureRule(
 
     fun history(sessionId: String, sequence: Long) = runBlocking {
         withContext(Dispatchers.IO) {
-            RoomHistoryStore(database).read(
+            val context = appFixture().context.applicationContext
+            JsonlSessionHistoryStore(File(context.filesDir, "session-history")).read(
                 HistoryReadRequest(
                     sessionId = sessionId,
                     upperBoundExclusive = sequence + 1,
@@ -595,6 +610,7 @@ internal class ReplyHostFixtureRule(
             if (::server.isInitialized) server.close()
         }
     }
+
 }
 
 internal class LocalCompleteReplyServer : AutoCloseable {
@@ -621,7 +637,6 @@ internal class LocalCompleteReplyServer : AutoCloseable {
 
     val port: Int get() = serverSocket.localPort
     val receivedRequests: Int get() = requestOrdinal.get()
-
     fun prepare(items: List<ReplyItem>): Int {
         return prepare(items, failFirstRequest = false)
     }
