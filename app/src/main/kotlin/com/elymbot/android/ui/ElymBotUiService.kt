@@ -41,6 +41,7 @@ interface ElymBotUiService {
     suspend fun restoreCheckpoint(sessionId: String, displayNumber: Int, expectedCheckpointId: String)
     suspend fun setViewedConversation(sessionId: String?)
     suspend fun newSession(personaId: String): String
+    suspend fun resolveSessionOwner(sessionId: String): String? = null
     suspend fun activatePersona(personaId: String)
     suspend fun savePersona(persona: PersonaCard, makeGlobal: Boolean = false, createMissingTags: Boolean = true): String
     suspend fun createPersonaTag(tag: String)

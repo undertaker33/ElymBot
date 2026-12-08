@@ -269,6 +269,92 @@ class PlatformHostSafetyTest {
     }
 
     @Test
+    fun resolveSessionOwnerUsesAccessiblePersistedSessionAndPersona() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val assetsRoot = File(context.cacheDir, "session-owner-lookup-${System.nanoTime()}")
+        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
+        val serviceJob = SupervisorJob()
+        val service = ElymBotSessionService(
+            context = context,
+            repository = repository,
+            connectionProvider = RoomModelServiceConnectionProvider(repository),
+            modelGateway = UnusedModelGateway,
+            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
+            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+            scope = CoroutineScope(serviceJob + Dispatchers.IO),
+        )
+
+        try {
+            assertNull(service.resolveSessionOwner("main"))
+            val ownerId = service.savePersona(
+                com.elymbot.android.ui.PersonaCard(name = "Session owner test"),
+            )
+            val dedicatedSessionId = service.newSession(ownerId)
+            assertEquals(ownerId, service.resolveSessionOwner("main"))
+            assertEquals(ownerId, service.resolveSessionOwner(dedicatedSessionId))
+            assertNull(service.resolveSessionOwner("missing-session"))
+
+            val unsupportedSessionId = "unsupported-session-${System.nanoTime()}"
+            database.conversationDao().insert(
+                ConversationEntity(
+                    id = unsupportedSessionId,
+                    kind = "UNSUPPORTED",
+                    personaId = ownerId,
+                    title = null,
+                    mainKey = null,
+                    currentCheckpointId = "unused-checkpoint",
+                    nextTurnSequence = 1,
+                    unread = false,
+                    createdAt = 1,
+                    lastActivityAt = 1,
+                ),
+            )
+            assertNull(service.resolveSessionOwner(unsupportedSessionId))
+
+            val invalidDedicatedId = "invalid-dedicated-session-${System.nanoTime()}"
+            database.conversationDao().insert(
+                ConversationEntity(
+                    id = invalidDedicatedId,
+                    kind = "DEDICATED",
+                    personaId = ownerId,
+                    title = null,
+                    mainKey = "unexpected-main-key",
+                    currentCheckpointId = "unused-checkpoint",
+                    nextTurnSequence = 1,
+                    unread = false,
+                    createdAt = 1,
+                    lastActivityAt = 1,
+                ),
+            )
+            assertNull(service.resolveSessionOwner(invalidDedicatedId))
+
+            database.conversationDao().insert(
+                ConversationEntity(
+                    id = "duplicate-main-${System.nanoTime()}",
+                    kind = "MAIN",
+                    personaId = ownerId,
+                    title = null,
+                    mainKey = null,
+                    currentCheckpointId = "unused-checkpoint",
+                    nextTurnSequence = 1,
+                    unread = false,
+                    createdAt = 1,
+                    lastActivityAt = 1,
+                ),
+            )
+            assertNull(service.resolveSessionOwner("main"))
+        } finally {
+            withContext(NonCancellable) {
+                serviceJob.cancelAndJoin()
+                database.close()
+                assetsRoot.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
     fun cancellationDuringGuestHandoffStopsTheCreatedGuest() = runBlocking {
         val guest = RecordingGuestProcess()
         try {

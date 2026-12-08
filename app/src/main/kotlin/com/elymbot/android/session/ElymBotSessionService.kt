@@ -662,6 +662,24 @@ class ElymBotSessionService internal constructor(
         return id
     }
 
+    override suspend fun resolveSessionOwner(sessionId: String): String? {
+        repository.initialize()
+        val conversations = repository.database.conversationDao()
+        val session = conversations.get(sessionId) ?: return null
+        val isAccessible = when (session.kind) {
+            SESSION_KIND_MAIN -> {
+                val main = conversations.getMain()
+                conversations.countMain() == 1 && sessionId == MAIN_SESSION_ID &&
+                    session.id == MAIN_SESSION_ID && session.mainKey == MAIN_SESSION_ID &&
+                    main?.id == session.id && main.kind == SESSION_KIND_MAIN
+            }
+            SESSION_KIND_DEDICATED -> session.mainKey == null
+            else -> false
+        }
+        if (!isAccessible) return null
+        return repository.database.personaDao().get(session.personaId)?.id
+    }
+
     override suspend fun activatePersona(personaId: String) {
         repository.initialize()
         sessionLock(MAIN_SESSION_ID).withLock {
