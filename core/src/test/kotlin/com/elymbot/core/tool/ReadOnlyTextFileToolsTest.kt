@@ -2,6 +2,7 @@ package com.elymbot.core.tool
 
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolResultReferences
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import kotlinx.coroutines.CompletableDeferred
@@ -26,6 +27,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.charset.StandardCharsets
 import java.io.RandomAccessFile
+import java.security.MessageDigest
 
 class ReadOnlyTextFileToolsTest {
     private val tempRoots = mutableListOf<Path>()
@@ -392,6 +394,82 @@ class ReadOnlyTextFileToolsTest {
         assertEquals(result.content, ToolResultStatus.SUCCESS, result.status)
     }
 
+    @Test
+    fun registeredReadOnlyToolsShareTheToolResultReferencePathAndHideStoreMetadata() = runBlocking {
+        val filesRoot = newRoot()
+        val sessionRoot = Files.createDirectories(filesRoot.resolve(SESSION_ID))
+        val resultsRoot = Files.createDirectories(sessionRoot.resolve("tool-results"))
+        val reference = "0123456789abcdef0123456789abcdef"
+        assertTrue(ToolResultReferences.isValid(reference))
+        val resultDirectory = Files.createDirectories(resultsRoot.resolve(reference))
+        val resultContent = "first result line\nsecond result line\n"
+        Files.writeString(resultDirectory.resolve("content.bin"), resultContent)
+        Files.writeString(
+            resultDirectory.resolve("metadata.json"),
+            """{"session_id":"$SESSION_ID","ref":"$reference","size_bytes":${resultContent.toByteArray(StandardCharsets.UTF_8).size},"sha256":"${sha256(resultContent)}"}""",
+        )
+        val tempDirectory = Files.createDirectories(resultsRoot.resolve(".tmp-$reference"))
+        Files.writeString(tempDirectory.resolve("content.bin"), "pending")
+        val malformedDirectory = Files.createDirectories(resultsRoot.resolve("not-a-reference"))
+        Files.writeString(malformedDirectory.resolve("content.bin"), "not published")
+        Files.writeString(malformedDirectory.resolve("metadata.json"), "{}")
+
+        val roots = AuthorizedReadOnlyTextRoots(SESSION_ID, sessionRoot).withToolResultTextRoot(resultsRoot)
+        val resolver = ReadOnlyTextFileRootResolver { roots }
+        val registry = ToolRegistry(
+            listOf(
+                ReadFileToolSource(resolver),
+                GlobToolSource(resolver),
+                GrepToolSource(resolver),
+            ),
+        )
+        val logicalPath = "tool-results/$reference.txt"
+
+        val read = registry.execute(
+            call(ReadFileToolSource.TOOL_NAME, """{"root":"session","path":"$logicalPath"}"""),
+            mainContext(),
+        )
+        assertEquals(ToolResultStatus.SUCCESS, read.status)
+        val readJson = Json.parseToJsonElement(read.content).jsonObject
+        assertEquals(logicalPath, readJson.getValue("path").jsonPrimitive.content)
+        assertEquals("first result line", readJson.getValue("lines").jsonArray.first().jsonObject
+            .getValue("text").jsonPrimitive.content)
+
+        val glob = registry.execute(
+            call(GlobToolSource.TOOL_NAME, """{"root":"session","pattern":"tool-results/*.txt"}"""),
+            mainContext(),
+        )
+        assertEquals(listOf(logicalPath), Json.parseToJsonElement(glob.content).jsonObject
+            .getValue("paths").jsonArray.map { it.jsonPrimitive.content })
+
+        val grep = registry.execute(
+            call(GrepToolSource.TOOL_NAME, """{"root":"session","pattern":"second","pathGlob":"tool-results/*.txt"}"""),
+            mainContext(),
+        )
+        val grepMatch = Json.parseToJsonElement(grep.content).jsonObject.getValue("matches").jsonArray.single().jsonObject
+        assertEquals(logicalPath, grepMatch.getValue("path").jsonPrimitive.content)
+        assertEquals("second result line", grepMatch.getValue("text").jsonPrimitive.content)
+
+        val listing = Json.parseToJsonElement(registry.execute(
+            call(GlobToolSource.TOOL_NAME, """{"root":"session","pattern":"**/*"}"""),
+            mainContext(),
+        ).content).jsonObject.getValue("paths").jsonArray.map { it.jsonPrimitive.content }
+        assertEquals(listOf(logicalPath), listing)
+        val metadataRead = registry.execute(
+            call(ReadFileToolSource.TOOL_NAME, """{"root":"session","path":"tool-results/$reference/metadata.json"}"""),
+            mainContext(),
+        )
+        assertEquals(ToolResultStatus.REJECTED, metadataRead.status)
+
+        val copiedRoots = roots.copy()
+        val copiedRegistry = ToolRegistry(listOf(ReadFileToolSource(ReadOnlyTextFileRootResolver { copiedRoots })))
+        val copiedRead = copiedRegistry.execute(
+            call(ReadFileToolSource.TOOL_NAME, """{"root":"session","path":"$logicalPath"}"""),
+            mainContext(),
+        )
+        assertEquals(ToolResultStatus.REJECTED, copiedRead.status)
+    }
+
     private fun resolver(
         sessionRoot: Path?,
         workspaceRoot: Path?,
@@ -414,6 +492,10 @@ class ReadOnlyTextFileToolsTest {
     private fun personaContext() = mainContext().copy(scope = ToolScope.PERSONA_SESSION)
 
     private fun newRoot(): Path = Files.createTempDirectory("elymbot-readonly-tools-").also(tempRoots::add)
+
+    private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(StandardCharsets.UTF_8))
+        .joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
 
     private fun errorCode(content: String): String? = runCatching {
         Json.parseToJsonElement(content).jsonObject.getValue("error").jsonObject.getValue("code").jsonPrimitive.content

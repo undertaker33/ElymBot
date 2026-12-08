@@ -4,6 +4,7 @@ import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolExecutionResult
 import com.elymbot.core.contract.ToolResultPolicy
+import com.elymbot.core.contract.ToolResultReferences
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.google.re2j.Pattern
@@ -72,20 +73,42 @@ internal class ReadOnlyTextFileAccess(
         if (!isSafeRelativePath(validRelativePath)) {
             return rejected(call.callId, "INVALID_PATH", "The requested path is not available.")
         }
-        val authorizedRoot = resolveRoot(validRootName, context)
+        val authorizedRoots = resolveRoots(context)
             ?: return rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
+        if (validRootName == WORKSPACE_ROOT &&
+            (context.scope != ToolScope.MAIN_SESSION || authorizedRoots.mainWorkspaceRoot == null)
+        ) {
+            return rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
+        }
         return withContext(Dispatchers.IO) {
             val jobContext = currentCoroutineContext()
             jobContext.ensureActive()
-            val root = canonicalRoot(authorizedRoot)
-                ?: return@withContext rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
-            val target = resolveSafeFile(root, validRelativePath)
-                ?: return@withContext rejected(call.callId, "FILE_UNAVAILABLE", "The requested text file is not available.")
+            val isToolResultContent = validRootName == SESSION_ROOT && isToolResultLogicalPath(validRelativePath)
+            val configuredRoot = if (validRootName == WORKSPACE_ROOT) {
+                authorizedRoots.mainWorkspaceRoot
+            } else if (isToolResultContent) {
+                authorizedRoots.toolResultTextRoot?.directory
+            } else {
+                authorizedRoots.sessionTextRoot
+            }
+            val root = configuredRoot?.let(::canonicalRoot)
+                ?: return@withContext if (validRootName == SESSION_ROOT &&
+                    (isToolResultContent || authorizedRoots.sessionTextRoot == null)
+                ) {
+                    rejected(call.callId, "FILE_UNAVAILABLE", "The requested text file is not available.")
+                } else {
+                    rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
+                }
+            val target = if (isToolResultContent) {
+                resolveSafeToolResultFile(root, validRelativePath)
+            } else {
+                resolveSafeFile(root, validRelativePath)
+            } ?: return@withContext rejected(call.callId, "FILE_UNAVAILABLE", "The requested text file is not available.")
             try {
                 val offset = when {
                     requestedOffset != null -> requestedOffset
                     startLine == 1L -> 0L
-                    else -> findLineOffset(root, target, startLine, jobContext)
+                    else -> findLineOffset(root, target, startLine, jobContext, isToolResultContent)
                         ?: return@withContext rejected(call.callId, "LINE_UNAVAILABLE", "The requested line is outside the safe read range.")
                 }
                 if ((offset == 0L && startLine != 1L && requestedOffset != null) ||
@@ -93,7 +116,18 @@ internal class ReadOnlyTextFileAccess(
                 ) {
                     return@withContext rejected(call.callId, "INVALID_CURSOR", "ReadFile cursor arguments are inconsistent.")
                 }
-                readPage(call.callId, root, validRootName, validRelativePath, target, startLine, offset, limit.toInt(), jobContext)
+                readPage(
+                    call.callId,
+                    root,
+                    validRootName,
+                    validRelativePath,
+                    target,
+                    startLine,
+                    offset,
+                    limit.toInt(),
+                    jobContext,
+                    isToolResultContent,
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: TextFileFailure) {
@@ -119,15 +153,18 @@ internal class ReadOnlyTextFileAccess(
         val validRootName = rootName
         val matcher = compileGlob(pattern)
             ?: return rejected(call.callId, "INVALID_GLOB", "The glob pattern is invalid or unsupported.")
-        val authorizedRoot = resolveRoot(validRootName, context)
+        val authorizedRoots = resolveRoots(context)
             ?: return rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
+        if (validRootName == WORKSPACE_ROOT &&
+            (context.scope != ToolScope.MAIN_SESSION || authorizedRoots.mainWorkspaceRoot == null)
+        ) {
+            return rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
+        }
         return withContext(Dispatchers.IO) {
             val jobContext = currentCoroutineContext()
             jobContext.ensureActive()
-            val root = canonicalRoot(authorizedRoot)
-                ?: return@withContext rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
             try {
-                val listing = listTextFiles(root, jobContext)
+                val listing = listTextFiles(validRootName, authorizedRoots, jobContext)
                 val matches = listing.files.asSequence()
                     .filter { matcher.matches(it.logicalPath) }
                     .map { it.logicalPath }
@@ -191,15 +228,18 @@ internal class ReadOnlyTextFileAccess(
         }
         val pathMatcher = compileGlob(pathGlob)
             ?: return rejected(call.callId, "INVALID_GLOB", "The path glob is invalid or unsupported.")
-        val authorizedRoot = resolveRoot(validRootName, context)
+        val authorizedRoots = resolveRoots(context)
             ?: return rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
+        if (validRootName == WORKSPACE_ROOT &&
+            (context.scope != ToolScope.MAIN_SESSION || authorizedRoots.mainWorkspaceRoot == null)
+        ) {
+            return rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
+        }
         return withContext(Dispatchers.IO) {
             val jobContext = currentCoroutineContext()
             jobContext.ensureActive()
-            val root = canonicalRoot(authorizedRoot)
-                ?: return@withContext rejected(call.callId, "ROOT_UNAVAILABLE", "The requested read-only root is not available.")
             try {
-                search(call.callId, validRootName, root, matcher, pathMatcher, offset.toInt(), limit.toInt(), jobContext)
+                search(call.callId, validRootName, authorizedRoots, matcher, pathMatcher, offset.toInt(), limit.toInt(), jobContext)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -208,7 +248,7 @@ internal class ReadOnlyTextFileAccess(
         }
     }
 
-    private suspend fun resolveRoot(rootName: String, context: ToolExecutionContext): Path? {
+    private suspend fun resolveRoots(context: ToolExecutionContext): AuthorizedReadOnlyTextRoots? {
         val roots = try {
             resolver.resolve(context)
         } catch (cancelled: CancellationException) {
@@ -217,11 +257,7 @@ internal class ReadOnlyTextFileAccess(
             return null
         }
         if (roots.sessionId != context.sessionId || roots.sessionId.isBlank()) return null
-        return when (rootName) {
-            SESSION_ROOT -> roots.sessionTextRoot
-            WORKSPACE_ROOT -> if (context.scope == ToolScope.MAIN_SESSION) roots.mainWorkspaceRoot else null
-            else -> null
-        }
+        return roots
     }
 
     private fun canonicalRoot(configured: Path): Path? {
@@ -261,13 +297,69 @@ internal class ReadOnlyTextFileAccess(
         return resolvedWithoutFollowingFinal.takeIf { it.startsWith(root) }
     }
 
+    private fun resolveSafeToolResultFile(root: Path, logicalPath: String): Path? {
+        val components = logicalPath.split('/')
+        if (components.size != 2 || components[0] != TOOL_RESULTS_LOGICAL_DIRECTORY ||
+            !components[1].endsWith(TOOL_RESULT_LOGICAL_SUFFIX)
+        ) return null
+        val ref = components[1].removeSuffix(TOOL_RESULT_LOGICAL_SUFFIX)
+        if (!ToolResultReferences.isValid(ref)) return null
+
+        val entryDirectory = root.resolve(ref)
+        val directoryAttributes = try {
+            Files.readAttributes(entryDirectory, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!directoryAttributes.isDirectory || directoryAttributes.isSymbolicLink) return null
+        val entryNames = try {
+            Files.newDirectoryStream(entryDirectory).use { entries -> entries.map { it.fileName.toString() }.toSet() }
+        } catch (_: Exception) {
+            return null
+        }
+        if (entryNames != setOf(TOOL_RESULT_CONTENT_FILE, TOOL_RESULT_METADATA_FILE)) return null
+
+        val metadataAttributes = try {
+            Files.readAttributes(
+                entryDirectory.resolve(TOOL_RESULT_METADATA_FILE),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+        } catch (_: Exception) {
+            return null
+        }
+        if (!metadataAttributes.isRegularFile || metadataAttributes.isSymbolicLink) return null
+        val content = entryDirectory.resolve(TOOL_RESULT_CONTENT_FILE)
+        val attributes = try {
+            Files.readAttributes(content, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!attributes.isRegularFile || attributes.isSymbolicLink) return null
+        val resolved = try {
+            content.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        } catch (_: Exception) {
+            return null
+        }
+        return resolved.takeIf { it.startsWith(root) }
+    }
+
+    private fun isToolResultLogicalPath(path: String): Boolean =
+        path == TOOL_RESULTS_LOGICAL_DIRECTORY || path.startsWith("$TOOL_RESULTS_LOGICAL_DIRECTORY/")
+
+    private fun isToolResultContentRelativePath(relative: Path): Boolean =
+        relative.nameCount == 2 &&
+            ToolResultReferences.isValid(relative.getName(0).toString()) &&
+            relative.getName(1).toString() == TOOL_RESULT_CONTENT_FILE
+
     private fun findLineOffset(
         root: Path,
         path: Path,
         targetLine: Long,
         jobContext: kotlin.coroutines.CoroutineContext,
+        isToolResultContent: Boolean,
     ): Long? {
-        val channel = openChannelUnderRoot(root, path) ?: return null
+        val channel = openChannelUnderRoot(root, path, isToolResultContent) ?: return null
         channel.use { file ->
             val fileSize = file.size()
             if (fileSize > MAX_FILE_BYTES) throw TextFileFailure()
@@ -299,8 +391,9 @@ internal class ReadOnlyTextFileAccess(
         offset: Long,
         requestedLimit: Int,
         jobContext: kotlin.coroutines.CoroutineContext,
+        isToolResultContent: Boolean,
     ): ToolExecutionResult {
-        val channel = openChannelUnderRoot(root, path)
+        val channel = openChannelUnderRoot(root, path, isToolResultContent)
             ?: return rejected(callId, "FILE_UNAVAILABLE", "The requested text file is not available.")
         channel.use { file ->
             val fileSize = file.size()
@@ -357,7 +450,7 @@ internal class ReadOnlyTextFileAccess(
     private fun search(
         callId: String,
         rootName: String,
-        root: Path,
+        roots: AuthorizedReadOnlyTextRoots,
         regex: Pattern,
         pathGlob: Pattern,
         offset: Int,
@@ -365,7 +458,7 @@ internal class ReadOnlyTextFileAccess(
         jobContext: kotlin.coroutines.CoroutineContext,
     ): ToolExecutionResult {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MAX_GREP_MILLIS)
-        val listing = listTextFiles(root, jobContext)
+        val listing = listTextFiles(rootName, roots, jobContext)
         val page = mutableListOf<GrepMatch>()
         val pageLimit = minOf(requestedLimit, (MAX_PAGE_OFFSET - offset).toInt())
         var matchesSkipped = 0
@@ -385,7 +478,7 @@ internal class ReadOnlyTextFileAccess(
                 truncated = true
                 break
             }
-            val channel = openChannelUnderRoot(root, entry.path)
+            val channel = openChannelUnderRoot(entry.root, entry.path, entry.isToolResultContent)
             if (channel == null) {
                 truncated = true
                 continue
@@ -493,14 +586,58 @@ internal class ReadOnlyTextFileAccess(
         return success(callId, encodeGrep(rootName, page, nextOffset, hasMore, truncated))
     }
 
-    private fun listTextFiles(root: Path, jobContext: kotlin.coroutines.CoroutineContext): TextFileListing {
+    private fun listTextFiles(
+        rootName: String,
+        roots: AuthorizedReadOnlyTextRoots,
+        jobContext: kotlin.coroutines.CoroutineContext,
+    ): TextFileListing {
+        val files = mutableListOf<SafeTextFile>()
+        var truncated = false
+        fun appendRoot(configuredRoot: Path?, logicalPrefix: String = "", toolResults: Boolean = false) {
+            if (configuredRoot == null) return
+            val root = canonicalRoot(configuredRoot)
+            if (root == null) {
+                truncated = true
+                return
+            }
+            val listing = if (toolResults) {
+                listToolResultTextFiles(root, jobContext)
+            } else {
+                listRegularTextFiles(root, logicalPrefix, jobContext)
+            }
+            files += listing.files
+            truncated = truncated || listing.truncated
+        }
+
+        if (rootName == WORKSPACE_ROOT) {
+            appendRoot(roots.mainWorkspaceRoot)
+        } else {
+            appendRoot(roots.sessionTextRoot)
+            appendRoot(
+                roots.toolResultTextRoot?.directory,
+                toolResults = true,
+            )
+        }
+        val ordered = files.sortedBy { it.logicalPath }
+        if (ordered.size > MAX_DIRECTORY_ENTRIES) truncated = true
+        return TextFileListing(ordered.take(MAX_DIRECTORY_ENTRIES), truncated)
+    }
+
+    private fun listRegularTextFiles(
+        root: Path,
+        logicalPrefix: String,
+        jobContext: kotlin.coroutines.CoroutineContext,
+    ): TextFileListing {
         val files = mutableListOf<SafeTextFile>()
         var visited = 0
         var truncated = false
         Files.walkFileTree(root, emptySet<java.nio.file.FileVisitOption>(), MAX_DEPTH, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 jobContext.ensureActive()
-                if (attrs.isSymbolicLink || (dir != root && isDeniedRelative(root.relativize(dir)))) return SKIP_SUBTREE
+                val relative = root.relativize(dir)
+                if (attrs.isSymbolicLink || (dir != root &&
+                        (isDeniedRelative(relative) || relative.getName(0).toString() == TOOL_RESULTS_LOGICAL_DIRECTORY))
+                ) return SKIP_SUBTREE
                 visited += 1
                 if (visited > MAX_DIRECTORY_ENTRIES) {
                     truncated = true
@@ -522,9 +659,14 @@ internal class ReadOnlyTextFileAccess(
                 }
                 if (attrs.isRegularFile && !attrs.isSymbolicLink) {
                     val relative = root.relativize(file)
-                    val logical = logicalPath(relative)
-                    if (!isDeniedRelative(relative) && isAllowedTextName(relative.fileName.toString())) {
-                        files += SafeTextFile(logical, file)
+                    val isReservedToolResultsPath = relative.nameCount > 0 &&
+                        relative.getName(0).toString() == TOOL_RESULTS_LOGICAL_DIRECTORY
+                    val localPath = logicalPath(relative)
+                    val logical = if (logicalPrefix.isEmpty()) localPath else "$logicalPrefix/$localPath"
+                    if (!isReservedToolResultsPath && !isDeniedRelative(relative) &&
+                        isAllowedTextName(relative.fileName.toString())
+                    ) {
+                        files += SafeTextFile(root, logical, file, isToolResultContent = false)
                     }
                 }
                 return CONTINUE
@@ -535,6 +677,80 @@ internal class ReadOnlyTextFileAccess(
                 return CONTINUE
             }
         })
+        return TextFileListing(files.sortedBy { it.logicalPath }.take(MAX_DIRECTORY_ENTRIES), truncated)
+    }
+
+    private fun listToolResultTextFiles(
+        root: Path,
+        jobContext: kotlin.coroutines.CoroutineContext,
+    ): TextFileListing {
+        val files = mutableListOf<SafeTextFile>()
+        var visited = 0
+        var truncated = false
+        try {
+            Files.newDirectoryStream(root).use { entries ->
+                for (entry in entries) {
+                    jobContext.ensureActive()
+                    visited += 1
+                    if (visited > MAX_DIRECTORY_ENTRIES) {
+                        truncated = true
+                        break
+                    }
+                    val ref = entry.fileName.toString()
+                    if (!ToolResultReferences.isValid(ref) || Files.isSymbolicLink(entry)) continue
+                    val attributes = try {
+                        Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: Exception) {
+                        truncated = true
+                        continue
+                    }
+                    if (!attributes.isDirectory || attributes.isSymbolicLink) continue
+                    val names = try {
+                        Files.newDirectoryStream(entry).use { childEntries ->
+                            childEntries.map { it.fileName.toString() }.toSet()
+                        }
+                    } catch (_: Exception) {
+                        truncated = true
+                        continue
+                    }
+                    if (names != setOf(TOOL_RESULT_CONTENT_FILE, TOOL_RESULT_METADATA_FILE)) continue
+                    val metadataAttributes = try {
+                        Files.readAttributes(
+                            entry.resolve(TOOL_RESULT_METADATA_FILE),
+                            BasicFileAttributes::class.java,
+                            LinkOption.NOFOLLOW_LINKS,
+                        )
+                    } catch (_: Exception) {
+                        truncated = true
+                        continue
+                    }
+                    if (!metadataAttributes.isRegularFile || metadataAttributes.isSymbolicLink) continue
+                    val content = entry.resolve(TOOL_RESULT_CONTENT_FILE)
+                    val contentAttributes = try {
+                        Files.readAttributes(content, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: Exception) {
+                        truncated = true
+                        continue
+                    }
+                    if (!contentAttributes.isRegularFile || contentAttributes.isSymbolicLink) continue
+                    val safeContent = try {
+                        content.toRealPath(LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: Exception) {
+                        truncated = true
+                        continue
+                    }
+                    if (!safeContent.startsWith(root)) continue
+                    files += SafeTextFile(
+                        root = root,
+                        logicalPath = "$TOOL_RESULTS_LOGICAL_DIRECTORY/$ref$TOOL_RESULT_LOGICAL_SUFFIX",
+                        path = safeContent,
+                        isToolResultContent = true,
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            truncated = true
+        }
         return TextFileListing(files.sortedBy { it.logicalPath }, truncated)
     }
 
@@ -604,11 +820,15 @@ internal class ReadOnlyTextFileAccess(
      * where the filesystem provider supports it; the path-based fallback is best-effort and relies
      * on the host supplying a private trusted root that cannot be concurrently replaced.
      */
-    private fun openChannelUnderRoot(root: Path, path: Path): SeekableByteChannel? {
+    private fun openChannelUnderRoot(
+        root: Path,
+        path: Path,
+        isToolResultContent: Boolean = false,
+    ): SeekableByteChannel? {
         val canonicalRoot = canonicalRoot(root) ?: return null
         if (canonicalRoot != root || !path.startsWith(root)) return null
         val relative = root.relativize(path)
-        if (relative.nameCount == 0 || !revalidatePath(root, relative)) return null
+        if (relative.nameCount == 0 || !revalidatePath(root, relative, isToolResultContent)) return null
 
         val rootStream = try {
             Files.newDirectoryStream(root)
@@ -621,7 +841,7 @@ internal class ReadOnlyTextFileAccess(
             } catch (_: Exception) {
                 return null
             }
-            if (!revalidatePath(root, relative)) return null
+            if (!revalidatePath(root, relative, isToolResultContent)) return null
             return try {
                 Files.newByteChannel(path, setOf<OpenOption>(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))
             } catch (_: Exception) {
@@ -659,7 +879,8 @@ internal class ReadOnlyTextFileAccess(
         }
     }
 
-    private fun revalidatePath(root: Path, relative: Path): Boolean {
+    private fun revalidatePath(root: Path, relative: Path, isToolResultContent: Boolean): Boolean {
+        if (isToolResultContent && !isToolResultContentRelativePath(relative)) return false
         var current = root
         for (index in 0 until relative.nameCount) {
             val component = relative.getName(index).toString()
@@ -672,7 +893,10 @@ internal class ReadOnlyTextFileAccess(
             }
             if (attributes.isSymbolicLink) return false
             if (index < relative.nameCount - 1 && !attributes.isDirectory) return false
-            if (index == relative.nameCount - 1 && (!attributes.isRegularFile || !isAllowedTextName(component))) return false
+            if (index == relative.nameCount - 1 &&
+                (!attributes.isRegularFile ||
+                    if (isToolResultContent) component != TOOL_RESULT_CONTENT_FILE else !isAllowedTextName(component))
+            ) return false
             val realPath = try {
                 current.toRealPath(LinkOption.NOFOLLOW_LINKS)
             } catch (_: Exception) {
@@ -821,7 +1045,12 @@ internal class ReadOnlyTextFileAccess(
 
     private fun logicalPath(path: Path): String = path.joinToString("/") { it.toString() }
 
-    private data class SafeTextFile(val logicalPath: String, val path: Path)
+    private data class SafeTextFile(
+        val root: Path,
+        val logicalPath: String,
+        val path: Path,
+        val isToolResultContent: Boolean,
+    )
     private data class TextFileListing(val files: List<SafeTextFile>, val truncated: Boolean)
     private data class RawLine(val bytes: ByteArray, val bytesRead: Int, val terminated: Boolean)
     private data class ReadLine(val lineNumber: Long, val startOffset: Long, val nextOffset: Long, val text: String)
@@ -833,6 +1062,10 @@ internal class ReadOnlyTextFileAccess(
         const val SESSION_ROOT = "session"
         const val WORKSPACE_ROOT = "workspace"
         val ROOT_NAMES = setOf(SESSION_ROOT, WORKSPACE_ROOT)
+        private const val TOOL_RESULTS_LOGICAL_DIRECTORY = "tool-results"
+        private const val TOOL_RESULT_LOGICAL_SUFFIX = ".txt"
+        private const val TOOL_RESULT_CONTENT_FILE = "content.bin"
+        private const val TOOL_RESULT_METADATA_FILE = "metadata.json"
         private const val DEFAULT_READ_LINE_LIMIT = 40
         private const val MAX_READ_LINE_LIMIT = 120
         private const val MAX_LINE_NUMBER = 1_000_000L

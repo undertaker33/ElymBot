@@ -21,6 +21,27 @@ data class AuthorizedReadOnlyTextRoots(
     val sessionId: String,
     val sessionTextRoot: Path?,
     val mainWorkspaceRoot: Path? = null,
+) {
+    /**
+     * Explicitly host-attested ToolResultFileStore directory for this session. This is deliberately
+     * outside the primary constructor so existing JVM constructors and data-class copy calls retain
+     * their ABI; a plain copy drops this additional authority.
+     */
+    var toolResultTextRoot: AuthorizedToolResultTextRoot? = null
+        private set
+
+    /**
+     * Attaches the real result-store root after the host has checked session ownership and store
+     * location. Core maps only `<ref>/content.bin` beneath this root to `tool-results/<ref>.txt`.
+     */
+    fun withToolResultTextRoot(root: Path): AuthorizedReadOnlyTextRoots = copy().also {
+        it.toolResultTextRoot = AuthorizedToolResultTextRoot(root)
+    }
+}
+
+/** Host-only marker separating the real ToolResultFileStore root from ordinary text directories. */
+class AuthorizedToolResultTextRoot internal constructor(
+    val directory: Path,
 )
 
 /**
