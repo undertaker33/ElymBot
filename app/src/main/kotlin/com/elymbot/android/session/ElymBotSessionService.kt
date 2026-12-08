@@ -68,6 +68,7 @@ import com.elymbot.android.ui.PlatformConnectionsState
 import com.elymbot.android.ui.PlatformUiActionResult
 import com.elymbot.android.ui.PlatformUiFailure
 import com.elymbot.android.ui.QqOwnerBinding
+import com.elymbot.android.ui.QqPlatformAutoLoginSettingsUiState
 import com.elymbot.android.ui.QqPlatformCommandSettingsUiState
 import com.elymbot.android.ui.QqPlatformSettingsUiResult
 import com.elymbot.android.ui.QqPlatformSettingsUiState
@@ -124,6 +125,9 @@ import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformCommandSettingsHandle
 import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformCommandSettingsUpdateResult
+import com.elymbot.core.contract.QqAutoLoginSettingsHandle
+import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
+import com.elymbot.core.contract.QqAutoLoginSettingsUpdateResult
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.core.contract.QqPlatformSettingsRejection
@@ -1382,8 +1386,12 @@ class ElymBotSessionService internal constructor(
                                 ),
                             )
                         } else {
-                            val (settings, commandSettings) = settingsFlows
-                            combine(settings, commandSettings ?: flowOf(null)) { snapshot, commandSnapshot ->
+                            val (settings, commandSettings, autoLoginSettings) = settingsFlows
+                            combine(
+                                settings,
+                                commandSettings ?: flowOf(null),
+                                autoLoginSettings ?: flowOf(null),
+                            ) { snapshot, commandSnapshot, autoLoginSnapshot ->
                                 QqPlatformSettingsUiState(
                                     available = state.restorationComplete,
                                     snapshot = snapshot,
@@ -1392,6 +1400,9 @@ class ElymBotSessionService internal constructor(
                                     ),
                                     commandSettings = commandSnapshot?.let {
                                         QqPlatformCommandSettingsUiState(identity, it)
+                                    },
+                                    autoLoginSettings = autoLoginSnapshot?.let {
+                                        QqPlatformAutoLoginSettingsUiState(identity, it)
                                     },
                                 )
                             }
@@ -1812,6 +1823,29 @@ class ElymBotSessionService internal constructor(
         } ?: PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     }
 
+    override suspend fun updateQqAutoLoginSettings(
+        sessionId: String,
+        expectedInstallation: ToolInstallationIdentity,
+        expectedRevision: Long,
+        enabled: Boolean,
+    ): PlatformUiActionResult {
+        if (!isAuthorizedMainSession(sessionId)) {
+            return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        }
+        val result = pluginRuntimeManager?.withActivePluginHandle(
+            pluginId = QQ_PLATFORM_ID,
+            installationIdentity = expectedInstallation,
+            handleType = QqAutoLoginSettingsHandle::class.java,
+        ) { handle ->
+            if (!isAuthorizedMainSession(sessionId)) {
+                return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+            }
+            handle.updateAutoLogin(enabled, expectedRevision).toPlatformUiActionResult()
+        } ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+        signalPlatformChanged()
+        return result
+    }
+
     internal suspend fun processScheduledTaskWake(): Boolean {
         awaitScheduledServiceReady()
         val host = scheduledTaskHost ?: return false
@@ -2076,13 +2110,21 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun activeQqSettings(
         identity: ToolInstallationIdentity,
-    ): Pair<StateFlow<QqPlatformSettingsSnapshot>, StateFlow<QqPlatformCommandSettingsSnapshot>?>? =
+    ): Triple<
+        StateFlow<QqPlatformSettingsSnapshot>,
+        StateFlow<QqPlatformCommandSettingsSnapshot>?,
+        StateFlow<QqAutoLoginSettingsSnapshot>?,
+    >? =
         pluginRuntimeManager?.withActivePluginHandle(
             pluginId = QQ_PLATFORM_ID,
             installationIdentity = identity,
             handleType = QqPlatformSettingsHandle::class.java,
         ) { handle ->
-            handle.settings to (handle as? QqPlatformCommandSettingsHandle)?.commandSettings
+            Triple(
+                handle.settings,
+                (handle as? QqPlatformCommandSettingsHandle)?.commandSettings,
+                (handle as? QqAutoLoginSettingsHandle)?.autoLoginSettings,
+            )
         }
 
     private suspend fun isAuthorizedMainSession(sessionId: String): Boolean {
@@ -5756,6 +5798,14 @@ private fun PluginManagementActionResult.changedPluginRuntime(): Boolean =
     this == PluginManagementActionResult.Completed ||
         this is PluginManagementActionResult.Rejected &&
         reason == PluginManagementFailure.UninstallCleanupPending
+
+internal fun QqAutoLoginSettingsUpdateResult.toPlatformUiActionResult(): PlatformUiActionResult = when (this) {
+    is QqAutoLoginSettingsUpdateResult.Saved -> PlatformUiActionResult.Completed
+    is QqAutoLoginSettingsUpdateResult.Conflict ->
+        PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
+    is QqAutoLoginSettingsUpdateResult.Rejected ->
+        PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+}
 
 internal fun scheduledTaskCurrentInput(
     origin: ScheduledTaskRunOrigin,

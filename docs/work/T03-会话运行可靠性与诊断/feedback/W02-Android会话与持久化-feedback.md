@@ -152,3 +152,27 @@ Checklist 的 `T03.04` 未完成，以上只覆盖独立 JSONL 数据层的合�
 | Cause chain 真机诊断 | 总控在 Android 16 ARM64 临时用户运行目标 `ReplyHostIntegrationTest` 方法 | 28.052 秒，`ExceptionInInitializerError → PatternSyntaxException`，定位 `ToolRegistry` 静态初始化；请求数 0。临时用户删除，原用户恢复。 | `core/src/main/kotlin/com/elymbot/core/agent/ToolRegistry.kt` |
 | W02 fixture 竞态修复及 W03 Core 热修候选组包 | `$sdkPath = Join-Path $env:LOCALAPPDATA 'Android\\Sdk'; $env:ANDROID_HOME = $sdkPath; .\\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest --offline --no-daemon --console=plain` | BUILD SUCCESSFUL，54 秒，77 tasks（14 executed）。App `18,297,455` bytes，SHA-256 `A4702346AA4ACCDDE35D85F15AEAD6B3A049A36A688C284F68F1ED6BE8620AC7`；AndroidTest `2,687,807` bytes，SHA-256 `D2DBD8600CC9A4BA701D76C65E95DD59AB634ADA7C2E46B9B6DE2998CD2473EE`。仪器复验待总控执行。 | `app/src/androidTest/kotlin/com/elymbot/android/AndroidTestAppFixture.kt`、`app/src/androidTest/kotlin/com/elymbot/android/ReplyHostIntegrationTest.kt` |
 | 主聊天端到端复验 | 总控在 Android 16 ARM64 临时用户运行 `com.elymbot.android.ReplyHostIntegrationTest#newInputCancelsOlderPendingReplyAndKeepsDeliveredReplyOnce` | `OK (1 test)`，10.254 秒，退出码 0。总控确认测试后恢复原用户并清理临时用户数据。 | `app/src/androidTest/kotlin/com/elymbot/android/ReplyHostIntegrationTest.kt` |
+
+### 2026-12-08 · A10 QQ 自动登录偏好宿主桥接
+
+- `QqPlatformSettingsUiState.autoLoginSettings` 只在当前已启用的插件安装实现 `QqAutoLoginSettingsHandle` 时投影；状态包含宿主取得的 `ToolInstallationIdentity` 和插件自动登录偏好自己的 `QqAutoLoginSettingsSnapshot.revision`。旧插件缺少可选能力时留空，不从普通平台规则 revision 或账号绑定构造映射。
+- 新增的默认兼容 action 为 `updateQqAutoLoginSettings(sessionId, expectedInstallation, expectedRevision, enabled)`。SessionService 先校验 Room 中唯一 Main 会话，再通过 `PluginRuntimeManager.withActivePluginHandle` 锁定指定 installation identity，进入句柄后再次核验 Main 身份，并由插件按独立 revision 执行更新。成功返回 Completed，冲突映射为 SettingsConflict，缺失 runtime/能力或存储拒绝映射为 SettingsUnavailable；不写入账号绑定或权限配置。
+- W06 可直接消费 `QqPlatformAutoLoginSettingsUiState(installationIdentity, snapshot)` 与上述 action。页面没有在本批改动。
+
+| 检查 | 命令或操作 | 实际结果 | 证据 |
+| --- | --- | --- | --- |
+| A10 JVM 合成测试 | `:app:testDebugUnitTest --offline --no-daemon --console=plain --tests com.elymbot.android.session.QqAutoLoginSettingsBridgeTest` | BUILD SUCCESSFUL，2/2；覆盖 Saved/Conflict/Unavailable 映射、typed installation identity 与独立 revision 投影、缺能力的空状态。 | `app/src/test/kotlin/com/elymbot/android/session/QqAutoLoginSettingsBridgeTest.kt` |
+| App 与 AndroidTest Kotlin 编译 | `:app:compileDebugKotlin :app:compileDebugAndroidTestKotlin --offline --no-daemon --console=plain` | BUILD SUCCESSFUL。初次把 `--tests` 同时附给 compile task 的命令被 Gradle 拒绝配置；分开编译和 test task 后通过。 | `app/src/main/kotlin/com/elymbot/android/ui/ElymBotUiService.kt`、`app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt`、`app/src/androidTest/kotlin/com/elymbot/android/session/PlatformHostSafetyTest.kt` |
+| Main 身份与无 runtime 回退仪器测试首轮 | 总控在 Android 16 ARM64 临时用户运行 `com.elymbot.android.session.PlatformHostSafetyTest#qqAutoLoginActionRequiresMainSessionAndReportsUnavailableRuntime` | 失败发生在生产动作调用前：`PlatformHostSafetyTest.kt:225` 的 `getMain()` 为空。测试只建了内存 Room 并调用 `repository.initialize()`；初始化无 Persona 时不会创建 Main。总控恢复原用户并清理临时用户。 | `app/src/androidTest/kotlin/com/elymbot/android/session/PlatformHostSafetyTest.kt` |
+| 首轮隔离 App 与 AndroidTest APK 组装 | `:app:assembleDebug :app:assembleDebugAndroidTest --offline --no-daemon --console=plain` | BUILD SUCCESSFUL，77 tasks（5 executed）。App `17,853,540` bytes，SHA-256 `EC5BA2379C50FE73C843DC2979F39E540BA62DC5B7A1539D75C97764FFB54261`；AndroidTest `2,483,489` bytes，SHA-256 `008B1028028E68E8893EBF2FDA3168F92FD4556FA9F65196DDCE9A25105EB9D3`。此测试包因夹具缺少 Persona/Main 被替换。 | `app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` |
+
+- 真实旧 QQ 插件的可选能力缺失场景尚未通过动态插件仪器测试；真实 QQ 安装、偏好跨重启及启动行为也尚待插件/设备联测。总控负责 Android 设备操作。本轮只改服务契约、宿主桥、上述定向测试与本反馈，不编辑页面或原根工作树。
+
+#### A10 仪器夹具前置修复
+
+- 首轮 Android 16 运行未触及宿主 action：空的内存数据库没有 Persona，`repository.initialize()` 因而没有创建 Main。测试现在先插入独立临时 Persona，再经正式初始化建立 Main 与 empty checkpoint，然后从 Main 创建专属会话。
+
+| 检查 | 命令或操作 | 实际结果 | 证据 |
+| --- | --- | --- | --- |
+| 修复夹具后的 App 与 AndroidTest 组装 | `:app:assembleDebug :app:assembleDebugAndroidTest --offline --no-daemon --console=plain` | BUILD SUCCESSFUL，77 tasks（5 executed）。App `17,853,540` bytes，SHA-256 `EC5BA2379C50FE73C843DC2979F39E540BA62DC5B7A1539D75C97764FFB54261`；AndroidTest `2,483,724` bytes，SHA-256 `2FD0761869B7F148D7951D970551DA506DCE8AAF8AF8C94E2D5B297A6930F09D`。总控待重跑该单方法。 | `app/src/androidTest/kotlin/com/elymbot/android/session/PlatformHostSafetyTest.kt` |
+| 修复夹具后 Main 身份与无 runtime 回退仪器测试 | 总控在 Android 16 ARM64 临时用户运行 `com.elymbot.android.session.PlatformHostSafetyTest#qqAutoLoginActionRequiresMainSessionAndReportsUnavailableRuntime` | `OK (1 test)`，0.779 秒，退出码 0。所用 App 与 AndroidTest SHA/大小与上行一致；总控确认测试临时用户已删除并恢复原用户。真实旧 QQ 插件仍未动态加载。 | `app/src/androidTest/kotlin/com/elymbot/android/session/PlatformHostSafetyTest.kt` |

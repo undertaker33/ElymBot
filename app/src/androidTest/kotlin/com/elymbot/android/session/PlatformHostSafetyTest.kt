@@ -18,6 +18,8 @@ import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.PlatformTurnRouteEntity
 import com.elymbot.android.data.TurnEntity
+import com.elymbot.android.ui.PlatformUiActionResult
+import com.elymbot.android.ui.PlatformUiFailure
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.CommandParseResult
@@ -190,6 +192,73 @@ class PlatformHostSafetyTest {
             val binding = database.platformRouteDao().getOwnerBinding("qq")
             assertFalse(binding?.ownerBound ?: true)
             assertTrue(binding?.autoGrantedPrivatePermission ?: false)
+        } finally {
+            withContext(NonCancellable) {
+                serviceJob.cancelAndJoin()
+                database.close()
+                assetsRoot.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun qqAutoLoginActionRequiresMainSessionAndReportsUnavailableRuntime() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val assetsRoot = File(context.cacheDir, "qq-auto-login-host-safety-${System.nanoTime()}")
+        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
+        database.personaDao().insert(
+            PersonaEntity(
+                id = "qq-auto-login-persona-${System.nanoTime()}",
+                name = "QQ auto-login host test",
+                description = "",
+                tagsValue = "",
+                prompt = "",
+                favorite = false,
+                coverPath = null,
+                atlasTile = 0,
+                coverX = 0.5f,
+                coverY = 0.5f,
+                avatarX = 0.5f,
+                avatarY = 0.5f,
+                sortOrder = Int.MIN_VALUE,
+            ),
+        )
+        repository.initialize()
+        val serviceJob = SupervisorJob()
+        val service = ElymBotSessionService(
+            context = context,
+            repository = repository,
+            connectionProvider = RoomModelServiceConnectionProvider(repository),
+            modelGateway = UnusedModelGateway,
+            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
+            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+            scope = CoroutineScope(serviceJob + Dispatchers.IO),
+        )
+
+        try {
+            val identity = ToolInstallationIdentity("qq", "expected-installation")
+            val main = requireNotNull(database.conversationDao().getMain())
+            val dedicatedSessionId = service.newSession(main.personaId)
+            assertEquals(
+                PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession),
+                service.updateQqAutoLoginSettings(
+                    sessionId = dedicatedSessionId,
+                    expectedInstallation = identity,
+                    expectedRevision = 0,
+                    enabled = false,
+                ),
+            )
+            assertEquals(
+                PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable),
+                service.updateQqAutoLoginSettings(
+                    sessionId = main.id,
+                    expectedInstallation = identity,
+                    expectedRevision = 0,
+                    enabled = false,
+                ),
+            )
         } finally {
             withContext(NonCancellable) {
                 serviceJob.cancelAndJoin()

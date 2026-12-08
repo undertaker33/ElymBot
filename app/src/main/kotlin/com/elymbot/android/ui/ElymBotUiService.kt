@@ -3,6 +3,7 @@ package com.elymbot.android.ui
 import android.net.Uri
 import android.content.Intent
 import com.elymbot.core.contract.AgentExecutionSnapshot
+import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
 import com.elymbot.core.contract.QqDirectoryFailure
@@ -127,6 +128,12 @@ interface ElymBotUiService {
         expectedInstallation: ToolInstallationIdentity,
         expectedRevision: Long,
         settings: QqPlatformCommandSettings,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    suspend fun updateQqAutoLoginSettings(
+        sessionId: String,
+        expectedInstallation: ToolInstallationIdentity,
+        expectedRevision: Long,
+        enabled: Boolean,
     ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     suspend fun saveModelService(service: ModelServiceDraft)
     suspend fun deleteModelService(serviceId: String)
@@ -398,11 +405,17 @@ data class QqPlatformSettingsUiState(
     val snapshot: QqPlatformSettingsSnapshot? = null,
     val ownerBinding: QqOwnerBinding? = null,
     val commandSettings: QqPlatformCommandSettingsUiState? = null,
+    val autoLoginSettings: QqPlatformAutoLoginSettingsUiState? = null,
 )
 
 data class QqPlatformCommandSettingsUiState(
     val installationIdentity: ToolInstallationIdentity,
     val snapshot: QqPlatformCommandSettingsSnapshot,
+)
+
+data class QqPlatformAutoLoginSettingsUiState(
+    val installationIdentity: ToolInstallationIdentity,
+    val snapshot: QqAutoLoginSettingsSnapshot,
 )
 
 enum class PlatformUiFailure {
