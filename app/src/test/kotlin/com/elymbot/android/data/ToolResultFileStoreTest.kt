@@ -1,5 +1,6 @@
 package com.elymbot.android.data
 
+import com.elymbot.android.diagnostics.CacheCleanupCoordinator
 import com.elymbot.core.contract.ToolResultPolicy
 import com.elymbot.core.contract.ToolResultReferences
 import com.elymbot.core.contract.ToolResultStoreErrorCode
@@ -168,6 +169,94 @@ class ToolResultFileStoreTest {
         assertEquals(ToolResultStoreErrorCode.NOT_FOUND, failure?.code)
         assertFalse(File(root, "session-1/tool-results/${original.ref}").exists())
         assertFalse(File(root, "session-1/tool-results").exists())
+    }
+
+    @Test
+    fun cleanupKeepsPublishedResultsForExistingSessionsAndReportsActualOrphanBytes() = runBlocking {
+        val root = temporaryFolder.newFolder("cleanup-files")
+        val existingSessions = mutableSetOf("main", "removed-session")
+        val store = store(root, sessionExists = { it in existingSessions })
+        val retained = store.persist("main", "active and possibly referenced")
+        val orphan = store.persist("removed-session", "orphan payload")
+        existingSessions.remove("removed-session")
+
+        val temporaryRef = "a".repeat(32)
+        val temporaryDirectory = File(root, "main/tool-results/.tmp-$temporaryRef")
+        assertTrue(temporaryDirectory.mkdirs())
+        val temporaryContent = File(temporaryDirectory, "content.bin").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4, 5))
+        }
+        val orphanDirectory = File(root, "removed-session/tool-results/${orphan.ref}")
+        val expectedReclaimedBytes = temporaryContent.length() +
+            File(orphanDirectory, "content.bin").length() +
+            File(orphanDirectory, "metadata.json").length()
+
+        val coordinator = CacheCleanupCoordinator()
+        store.registerCacheOwner(coordinator)
+        assertEquals("active and possibly referenced", store.readPage("main", retained.ref, 0, 128).content)
+        val outcome = coordinator.cleanAll().single()
+
+        assertFalse(outcome.failed)
+        assertEquals(2, outcome.result?.removedItems)
+        assertEquals(expectedReclaimedBytes, outcome.result?.reclaimedBytes)
+        assertEquals(1, outcome.result?.protectedItems)
+        assertTrue(File(root, "main/tool-results/${retained.ref}").isDirectory)
+        assertFalse(orphanDirectory.exists())
+        assertFalse(temporaryDirectory.exists())
+    }
+
+    @Test
+    fun cleanupWaitsForReadLeaseBeforeReclaimingOrphanedPublishedResult() = runBlocking {
+        val root = temporaryFolder.newFolder("leased-cleanup-files")
+        val existingSessions = mutableSetOf("main")
+        val readExistenceCheckStarted = CompletableDeferred<Unit>()
+        val resumeReadExistenceCheck = CompletableDeferred<Unit>()
+        var pauseReadExistenceCheck = false
+        val store = store(root, sessionExists = { sessionId ->
+            if (pauseReadExistenceCheck && sessionId == "main") {
+                pauseReadExistenceCheck = false
+                val existedAtReadStart = sessionId in existingSessions
+                readExistenceCheckStarted.complete(Unit)
+                resumeReadExistenceCheck.await()
+                existedAtReadStart
+            } else {
+                sessionId in existingSessions
+            }
+        })
+        val reference = store.persist("main", "payload")
+        val resultDirectory = File(root, "main/tool-results/${reference.ref}")
+        val expectedReclaimedBytes = File(resultDirectory, "content.bin").length() +
+            File(resultDirectory, "metadata.json").length()
+        val coordinator = CacheCleanupCoordinator()
+        store.registerCacheOwner(coordinator)
+        pauseReadExistenceCheck = true
+        val read = async(Dispatchers.Default) {
+            runCatching { store.readPage("main", reference.ref, 0, 32) }
+        }
+        readExistenceCheckStarted.await()
+        existingSessions.remove("main")
+
+        val cleanupStarted = CompletableDeferred<Unit>()
+        val cleanup = async(Dispatchers.Default) {
+            cleanupStarted.complete(Unit)
+            coordinator.cleanAll().single().result
+        }
+        cleanupStarted.await()
+        delay(25)
+        assertFalse("cleanup must wait while the store read holds its lease", cleanup.isCompleted)
+        assertTrue(resultDirectory.isDirectory)
+
+        resumeReadExistenceCheck.complete(Unit)
+        assertEquals("payload", read.await().getOrThrow().content)
+        val firstCleanup = cleanup.await()
+        val reclaimed = if (resultDirectory.exists()) {
+            coordinator.cleanAll().single().result
+        } else {
+            firstCleanup
+        }
+        assertEquals(1, reclaimed?.removedItems)
+        assertEquals(expectedReclaimedBytes, reclaimed?.reclaimedBytes)
+        assertFalse(resultDirectory.exists())
     }
 
     private fun store(

@@ -1,5 +1,7 @@
 package com.elymbot.android.data
 
+import com.elymbot.android.diagnostics.CacheCleanupCoordinator
+import com.elymbot.android.diagnostics.CacheCleanupResult
 import com.elymbot.core.contract.ToolResultPage
 import com.elymbot.core.contract.ToolResultPolicy
 import com.elymbot.core.contract.ToolResultReference
@@ -41,6 +43,11 @@ internal class ToolResultFileStore(
 ) : ToolResultStore {
     private val rootPath = rootDirectory.absoluteFile.toPath().normalize()
     private val operationMutex = Mutex()
+    private val cacheRegistrationMutex = Mutex()
+    private val cacheCleanupOwner = ToolResultFileCacheCleanupOwner(this)
+
+    @Volatile
+    private var cacheCleanupCoordinator: CacheCleanupCoordinator? = null
 
     init {
         require(rootPath != rootPath.root) { "Tool result root must not be a filesystem root." }
@@ -107,6 +114,25 @@ internal class ToolResultFileStore(
         ref: String,
         offset: Long,
         limitBytes: Int,
+    ): ToolResultPage {
+        val coordinator = cacheCleanupCoordinator
+        return if (coordinator == null) {
+            readPageUnderStoreLock(sessionId, ref, offset, limitBytes)
+        } else {
+            coordinator.withLease(
+                cacheCleanupOwner.cleanupOwnerId,
+                ToolResultFileCacheCleanupOwner.resourceId(sessionId, ref),
+            ) {
+                readPageUnderStoreLock(sessionId, ref, offset, limitBytes)
+            }
+        }
+    }
+
+    private suspend fun readPageUnderStoreLock(
+        sessionId: String,
+        ref: String,
+        offset: Long,
+        limitBytes: Int,
     ): ToolResultPage = operationMutex.withLock {
         try {
             validateSessionId(sessionId)
@@ -134,6 +160,47 @@ internal class ToolResultFileStore(
         } catch (failure: Throwable) {
             throwAsStoreFailure(failure)
         }
+    }
+
+    /** Registers this store as the sole owner of its result files with the shared cache coordinator. */
+    suspend fun registerCacheOwner(coordinator: CacheCleanupCoordinator) = cacheRegistrationMutex.withLock {
+        val current = cacheCleanupCoordinator
+        if (current === coordinator) return@withLock
+        check(current == null) { "Tool result store is already registered with another cache coordinator." }
+        coordinator.registerOwner(cacheCleanupOwner)
+        cacheCleanupCoordinator = coordinator
+    }
+
+    /**
+     * Runs under the same gate as publish, read and session deletion. Existing sessions retain every
+     * published result because durable and paused-reference facts are not owned by this store.
+     */
+    internal suspend fun cleanCache(protectedResourceIds: Set<String>): CacheCleanupResult = operationMutex.withLock {
+        val candidates = withContext(Dispatchers.IO) { findCacheCleanupCandidates() }
+        var removedItems = 0
+        var reclaimedBytes = 0L
+        var protectedItems = 0
+        for (candidate in candidates) {
+            currentCoroutineContext().ensureActive()
+            if (!candidate.temporary) {
+                if (ToolResultFileCacheCleanupOwner.resourceId(candidate.sessionId, candidate.ref) in protectedResourceIds ||
+                    sessionExists(candidate.sessionId)
+                ) {
+                    protectedItems += 1
+                    continue
+                }
+            }
+            val deletedBytes = withContext(Dispatchers.IO) { deleteCacheCandidate(candidate.path) }
+            if (deletedBytes != null) {
+                removedItems += 1
+                reclaimedBytes = saturatingAdd(reclaimedBytes, deletedBytes)
+            }
+        }
+        CacheCleanupResult(
+            removedItems = removedItems,
+            reclaimedBytes = reclaimedBytes,
+            protectedItems = protectedItems,
+        )
     }
 
     /** Runs a session-delete transaction and removes its result trees before releasing the store gate. */
@@ -389,6 +456,72 @@ internal class ToolResultFileStore(
         })
     }
 
+    private fun findCacheCleanupCandidates(): List<CacheCleanupCandidate> {
+        assertSafeRootPath()
+        if (!Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)) return emptyList()
+        if (!Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+
+        val candidates = mutableListOf<CacheCleanupCandidate>()
+        Files.newDirectoryStream(rootPath).use { sessionDirectories ->
+            for (sessionDirectory in sessionDirectories) {
+                val sessionId = sessionDirectory.fileName.toString()
+                if (!SESSION_ID_PATTERN.matches(sessionId) || Files.isSymbolicLink(sessionDirectory) ||
+                    !Files.isDirectory(sessionDirectory, LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    continue
+                }
+                val resultsPath = sessionDirectory.resolve(RESULTS_DIRECTORY)
+                if (!Files.exists(resultsPath, LinkOption.NOFOLLOW_LINKS) ||
+                    Files.isSymbolicLink(resultsPath) || !Files.isDirectory(resultsPath, LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    continue
+                }
+                Files.newDirectoryStream(resultsPath).use { resultEntries ->
+                    for (entry in resultEntries) {
+                        val name = entry.fileName.toString()
+                        val temporary = name.startsWith(TEMP_PREFIX) &&
+                            TEMP_REFERENCE_PATTERN.matches(name.removePrefix(TEMP_PREFIX))
+                        val ref = if (temporary) name.removePrefix(TEMP_PREFIX) else name
+                        if ((!temporary && !ToolResultReferences.isValid(ref)) ||
+                            Files.isSymbolicLink(entry) || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
+                        ) {
+                            continue
+                        }
+                        candidates += CacheCleanupCandidate(sessionId, ref, entry, temporary)
+                    }
+                }
+            }
+        }
+        return candidates
+    }
+
+    private fun deleteCacheCandidate(path: Path): Long? {
+        assertSafePath(path)
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return null
+        var reclaimedBytes = 0L
+        Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                val sizeBytes = if (attributes.isRegularFile) attributes.size() else 0L
+                if (Files.deleteIfExists(file) && sizeBytes > 0) {
+                    reclaimedBytes = saturatingAdd(reclaimedBytes, sizeBytes)
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(directory: Path, failure: IOException?): FileVisitResult {
+                if (failure != null) throw failure
+                Files.deleteIfExists(directory)
+                return FileVisitResult.CONTINUE
+            }
+        })
+        return reclaimedBytes
+    }
+
+    private fun saturatingAdd(left: Long, right: Long): Long =
+        if (right > Long.MAX_VALUE - left) Long.MAX_VALUE else left + right
+
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
         .digest(bytes)
         .joinToString("") { "%02x".format(it) }
@@ -429,6 +562,13 @@ internal class ToolResultFileStore(
     private data class StoredResult(
         val bytes: ByteArray,
         val metadata: ResultMetadata,
+    )
+
+    private data class CacheCleanupCandidate(
+        val sessionId: String,
+        val ref: String,
+        val path: Path,
+        val temporary: Boolean,
     )
 
     companion object {
