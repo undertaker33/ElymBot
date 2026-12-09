@@ -16,15 +16,20 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.elymbot.android.AppLanguageMode
 import com.elymbot.android.R
+import com.elymbot.android.currentAppLanguageMode
 import com.elymbot.android.data.AppearanceMode
 import com.elymbot.android.data.MotionMode
+import com.elymbot.android.setAppLanguageMode
 
 @Composable
 internal fun SettingsPage(
@@ -46,6 +51,21 @@ internal fun SettingsPage(
     var editing by remember { mutableStateOf(false) }
     var appearanceOpen by remember { mutableStateOf(false) }
     var motionOpen by remember { mutableStateOf(false) }
+    var languageOpen by remember { mutableStateOf(false) }
+    val configuration = LocalConfiguration.current
+    val localeTags = configuration.locales.toLanguageTags()
+    var languageRefreshTick by remember { mutableIntStateOf(0) }
+    var refreshLanguageOnResume by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        if (refreshLanguageOnResume) {
+            languageRefreshTick++
+        }
+        refreshLanguageOnResume = true
+        onPauseOrDispose {}
+    }
+    val languageMode = remember(configuration, localeTags, languageRefreshTick) {
+        currentAppLanguageMode()
+    }
     val browseScroll = rememberScrollState()
     PrimaryPage(
         R.string.elym_settings, current, footerClearance,
@@ -64,6 +84,15 @@ internal fun SettingsPage(
                     icon = R.drawable.elym_motion,
                     valueLabel = stringResource(motionMode.label),
                     onClick = { motionOpen = true },
+                ),
+                SettingsEntry(
+                    title = stringResource(R.string.elym_language),
+                    icon = R.drawable.elym_chat,
+                    valueLabel = stringResource(languageMode.label),
+                    onClick = {
+                        languageRefreshTick++
+                        languageOpen = true
+                    },
                 ),
             ),
             buildList {
@@ -157,6 +186,35 @@ internal fun SettingsPage(
             }
         }
     }
+    if (current && languageOpen) {
+        Sheet(stringResource(R.string.elym_language), { languageOpen = false }) {
+            Column(Modifier.fillMaxWidth().selectableGroup()) {
+                for (mode in AppLanguageMode.entries) {
+                    val selected = mode == languageMode
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .selectable(
+                                selected = selected,
+                                role = Role.RadioButton,
+                                onClick = {
+                                    languageOpen = false
+                                    if (mode != languageMode) {
+                                        setAppLanguageMode(mode)
+                                        languageRefreshTick++
+                                    }
+                                },
+                            )
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        RadioButton(selected = selected, onClick = null)
+                        Text(stringResource(mode.label), color = Ink, fontSize = 15.sp)
+                    }
+                }
+            }
+        }
+    }
     if (current && editing) {
         val edited = remember(names) { mutableStateMapOf<ChatCommand, String>().apply { ChatCommand.entries.forEach { put(it, names[it] ?: it.defaultName) } } }
         Sheet(stringResource(R.string.elym_command_names), { editing = false }) {
@@ -191,6 +249,13 @@ private val MotionMode.label: Int
     get() = when (this) {
         MotionMode.STANDARD -> R.string.elym_motion_standard
         MotionMode.REDUCED -> R.string.elym_motion_reduced
+    }
+
+private val AppLanguageMode.label: Int
+    get() = when (this) {
+        AppLanguageMode.SYSTEM -> R.string.elym_language_system
+        AppLanguageMode.SIMPLIFIED_CHINESE -> R.string.elym_language_zh_cn
+        AppLanguageMode.ENGLISH -> R.string.elym_language_en
     }
 
 private data class SettingsEntry(

@@ -10,11 +10,20 @@
         android:name=".ElymBotApplication"
         android:icon="@mipmap/icon"
         android:label="${appLabel}"
+        android:localeConfig="@xml/elymbot_locales"
         android:networkSecurityConfig="@xml/elymbot_network_security_config"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/Theme.ElymBot">
         <meta-data
             android:name="com.elymbot.android.RELEASE_CHANNEL"
             android:value="${releaseChannel}" />
+        <service
+            android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
+            android:enabled="false"
+            android:exported="false">
+            <meta-data
+                android:name="autoStoreLocales"
+                android:value="true" />
+        </service>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.updates"

@@ -178,6 +178,7 @@ dependencies {
     testImplementation(libs.junit)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.appcompat)
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.compose.foundation.layout)
     implementation(libs.androidx.compose.material3)
