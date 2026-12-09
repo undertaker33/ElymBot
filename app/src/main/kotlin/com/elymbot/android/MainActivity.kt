@@ -95,6 +95,8 @@ class MainActivity : ComponentActivity() {
                         enableEdgeToEdge(statusStyle, navigationStyle)
                     }
                 },
+                pendingNotificationRoute = platformNotificationRouteState.pending,
+                onConsumeNotificationRoute = ::consumePlatformNotificationRoute,
             )
         }
     }

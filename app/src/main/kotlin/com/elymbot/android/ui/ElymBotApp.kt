@@ -46,7 +46,15 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.elymbot.android.R
 import com.elymbot.android.data.AppearanceMode
 import com.elymbot.android.data.MotionMode
+import com.elymbot.android.runtime.background.PlatformNotificationRouteRequest
+import com.elymbot.android.runtime.background.PlatformNotificationSessionRoute
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
@@ -106,6 +114,27 @@ internal fun resolveNavTransitionKind(
     container -> NavTransitionKind.Container
     next.depth == 0 -> if (current.depth > 0) NavTransitionKind.Back else NavTransitionKind.Tab
     else -> NavTransitionKind.Forward
+}
+
+internal fun resolveNotificationNavigationTarget(
+    current: Destination,
+    route: PlatformNotificationSessionRoute,
+    mainSessionId: String?,
+): Destination? {
+    val isMainSession = mainSessionId != null && route.sessionId == mainSessionId
+    val alreadyViewingTarget = current.page == Page.Chat &&
+        current.displayedChatId == route.sessionId &&
+        if (isMainSession) {
+            current.sessionId == null
+        } else {
+            current.sessionId == route.sessionId && current.ownerId == route.ownerId
+        }
+    if (alreadyViewingTarget) return null
+    return if (isMainSession) {
+        Destination(page = Page.Chat, mainId = route.sessionId)
+    } else {
+        Destination(page = Page.Chat, ownerId = route.ownerId, sessionId = route.sessionId)
+    }
 }
 
 internal data class Destination(
@@ -212,6 +241,8 @@ internal data class Destination(
 }
 
 private val RootPages = listOf(Page.Gallery, Page.Models, Page.Platform, Page.Plugins, Page.Settings)
+private val NoPendingNotificationRoute: StateFlow<PlatformNotificationRouteRequest?> =
+    MutableStateFlow<PlatformNotificationRouteRequest?>(null).asStateFlow()
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -222,6 +253,8 @@ internal fun ElymBotApp(
     motionMode: MotionMode = MotionMode.STANDARD,
     onMotionModeChange: (MotionMode) -> Unit = {},
     onAppearanceModeChange: (AppearanceMode) -> Unit,
+    pendingNotificationRoute: StateFlow<PlatformNotificationRouteRequest?>? = null,
+    onConsumeNotificationRoute: (requestId: String, resolvedOwnerId: String?) -> PlatformNotificationSessionRoute? = { _, _ -> null },
 ) {
     val model: ElymBotViewModel = viewModel { ElymBotViewModel(service) }
     val personas by service.personas.collectAsStateWithLifecycle(emptyList())
@@ -308,6 +341,58 @@ internal fun ElymBotApp(
     LifecycleStartEffect(visibleChatId) {
         model.perform { service.setViewedConversation(visibleChatId) }
         onStopOrDispose { model.perform { service.setViewedConversation(null) } }
+    }
+
+    val pendingNotification by key(pendingNotificationRoute) {
+        remember { pendingNotificationRoute ?: NoPendingNotificationRoute }
+            .collectAsStateWithLifecycle()
+    }
+    val currentOnConsumeNotificationRoute by rememberUpdatedState(onConsumeNotificationRoute)
+    val currentMainId by rememberUpdatedState(mainId)
+    LaunchedEffect(service, pendingNotificationRoute, pendingNotification?.requestId) {
+        val request = pendingNotification ?: return@LaunchedEffect
+        val resolvedOwnerId = try {
+            service.resolveSessionOwner(request.destination.sessionId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return@LaunchedEffect
+        }
+        val activeMainId = if (resolvedOwnerId != null) {
+            currentMainId ?: try {
+                service.mainSession.firstOrNull()?.id
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        currentCoroutineContext().ensureActive()
+        val route = currentOnConsumeNotificationRoute(request.requestId, resolvedOwnerId)
+            ?.takeIf {
+                it.requestId == request.requestId &&
+                    it.sessionId == request.destination.sessionId &&
+                    it.ownerId.isNotBlank()
+            }
+            ?: return@LaunchedEffect
+        personaForm = null
+        deletePersona = null
+        updateSheetOpen = false
+        val target = resolveNotificationNavigationTarget(
+            current = destination,
+            route = route,
+            mainSessionId = activeMainId,
+        )
+        if (target != null) {
+            navigate(target)
+        }
+    }
+    LaunchedEffect(mainId, destination.page, destination.sessionId) {
+        if (mainId != null && destination.page == Page.Chat && destination.sessionId == mainId) {
+            destination = Destination(page = Page.Chat, mainId = mainId, transition = destination.transition)
+        }
     }
 
     val dockDestinations = remember(pluginManagement?.hasAvailableUpdates, availableUpdate != null) {
