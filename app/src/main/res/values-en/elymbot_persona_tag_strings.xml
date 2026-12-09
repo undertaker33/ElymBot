@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="elym_add_tag">Add tag</string>
+    <string name="elym_tag_name">Tag name</string>
+    <string name="elym_tag_reserved">This name is reserved for a built-in filter</string>
+    <string name="elym_tag_separator">Tag names cannot contain separators</string>
+    <string name="elym_delete_tag">Delete tag</string>
+    <string name="elym_confirm_delete_tag">Delete \"%1$s\"?</string>
+    <string name="elym_delete_tag_effect">This tag will be removed from all personas.</string>
+    <string name="elym_choose_tags">Choose tags</string>
+    <string name="elym_search_tags">Search tags</string>
+    <string name="elym_tags_selected_only">Selected only</string>
+    <string name="elym_no_matching_tags">No matching tags</string>
+    <plurals name="elym_tags_selected">
+        <item quantity="one">Selected tags: %1$d</item>
+        <item quantity="other">Selected tags: %1$d</item>
+    </plurals>
+</resources>

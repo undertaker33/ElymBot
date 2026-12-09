@@ -417,4 +417,17 @@
     <string name="elym_chat_time_weekday">%1$s %2$s</string>
     <string name="elym_chat_time_month_day">%1$02d-%2$02d %3$s</string>
     <string name="elym_chat_time_year_month_day">%1$d-%2$02d-%3$02d %4$s</string>
+    <string name="elym_config_models">Models</string>
+    <string name="elym_config_context">Context</string>
+    <string name="elym_config_tools">Tools</string>
+    <string name="elym_config_empty">No configuration items</string>
+    <string name="elym_no_search_results">No matching results</string>
+    <string name="elym_no_platforms">No platforms</string>
+    <string name="elym_no_plugins">No plugins</string>
+    <string name="elym_about">About</string>
+    <string name="elym_about_links">Project links</string>
+    <string name="elym_about_repository">Source code</string>
+    <string name="elym_about_releases">Releases</string>
+    <string name="elym_about_license">Open-source license</string>
+    <string name="elym_about_browser_unavailable">No app available to open this link</string>
 </resources>
