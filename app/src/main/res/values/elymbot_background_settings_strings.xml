@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="elym_bg_settings_title">后台运行与权限</string>
+    <string name="elym_bg_settings_attention_badge">有待检查的后台权限项</string>
+    <string name="elym_bg_settings_refresh">刷新状态</string>
+    <string name="elym_bg_settings_refreshed">状态已刷新</string>
+
+    <string name="elym_bg_section_runtime">前台运行与保活</string>
+    <string name="elym_bg_section_notifications">通知与渠道</string>
+    <string name="elym_bg_section_system">系统与后台限制</string>
+
+    <string name="elym_bg_foreground_service">静默前台服务</string>
+    <string name="elym_bg_wake_lock">后台唤醒锁</string>
+    <string name="elym_bg_message_notifications">新消息通知</string>
+    <string name="elym_bg_notification_permission">通知权限</string>
+    <string name="elym_bg_app_notifications">系统通知</string>
+    <string name="elym_bg_message_channel">新消息渠道</string>
+    <string name="elym_bg_foreground_channel">静默服务渠道</string>
+    <string name="elym_bg_battery_optimization">电池优化</string>
+    <string name="elym_bg_background_restriction">后台运行限制</string>
+    <string name="elym_bg_vendor_autostart">厂商自启动</string>
+    <string name="elym_bg_guest_process_limit">子进程限制</string>
+
+    <string name="elym_bg_requirement_required">有活动平台</string>
+    <string name="elym_bg_requirement_not_required">无活动平台</string>
+    <string name="elym_bg_requirement_unknown">运行需求未知</string>
+
+    <string name="elym_bg_service_running">运行中</string>
+    <string name="elym_bg_service_starting">启动中</string>
+    <string name="elym_bg_service_stopping">停止中</string>
+    <string name="elym_bg_service_stopped">已停止</string>
+    <string name="elym_bg_service_unknown">状态未知</string>
+
+    <string name="elym_bg_wakelock_held">当前已持有</string>
+    <string name="elym_bg_wakelock_not_held">当前未持有</string>
+    <string name="elym_bg_wakelock_unknown">持有状态未知</string>
+    <string name="elym_bg_preference_unknown">开关状态未知</string>
+    <string name="elym_bg_wakelock_save_failed">无法保存唤醒锁设置</string>
+    <string name="elym_bg_message_notifications_save_failed">无法保存新消息通知开关</string>
+
+    <string name="elym_bg_status_granted">已授权</string>
+    <string name="elym_bg_status_not_granted">未授权</string>
+    <string name="elym_bg_status_enabled">已开启</string>
+    <string name="elym_bg_status_disabled">已关闭</string>
+    <string name="elym_bg_status_not_required">无需设置</string>
+    <string name="elym_bg_status_not_created">尚未创建</string>
+    <string name="elym_bg_status_battery_exempt">已忽略</string>
+    <string name="elym_bg_status_battery_optimized">受优化限制</string>
+    <string name="elym_bg_status_bg_unrestricted">未受限</string>
+    <string name="elym_bg_status_bg_restricted">已受限</string>
+    <string name="elym_bg_status_unknown">状态未知</string>
+    <string name="elym_bg_status_unavailable">无公开入口</string>
+
+    <string name="elym_bg_action_not_needed">当前已满足，无需跳转设置</string>
+    <string name="elym_bg_unavailable_api">当前系统版本不支持此项设置</string>
+    <string name="elym_bg_unavailable_channel_unknown">暂时无法读取通知渠道状态</string>
+    <string name="elym_bg_unavailable_no_public_action">系统未提供公开设置入口</string>
+    <string name="elym_bg_unavailable_no_activity">未找到可用的系统设置页面</string>
+    <string name="elym_bg_unavailable_permission_unknown">暂时无法确认通知权限状态</string>
+    <string name="elym_bg_action_launch_failed">无法打开系统设置页面</string>
+
+    <string name="elym_bg_setup_step_title">通知与后台权限</string>
+    <string name="elym_bg_setup_skippable">可跳过</string>
+    <string name="elym_bg_setup_skipped">已跳过</string>
+    <string name="elym_bg_setup_completed">已就绪</string>
+    <string name="elym_bg_setup_skip_action">跳过此步</string>
+    <string name="elym_bg_setup_open_full">查看全部权限</string>
+</resources>

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="elym_bg_settings_title">Background &amp; permissions</string>
+    <string name="elym_bg_settings_attention_badge">Background permissions need review</string>
+    <string name="elym_bg_settings_refresh">Refresh status</string>
+    <string name="elym_bg_settings_refreshed">Status refreshed</string>
+
+    <string name="elym_bg_section_runtime">Foreground runtime</string>
+    <string name="elym_bg_section_notifications">Notifications &amp; channels</string>
+    <string name="elym_bg_section_system">System &amp; background limits</string>
+
+    <string name="elym_bg_foreground_service">Silent foreground service</string>
+    <string name="elym_bg_wake_lock">Background wake lock</string>
+    <string name="elym_bg_message_notifications">New message notifications</string>
+    <string name="elym_bg_notification_permission">Notification permission</string>
+    <string name="elym_bg_app_notifications">App notifications</string>
+    <string name="elym_bg_message_channel">Message notification channel</string>
+    <string name="elym_bg_foreground_channel">Silent service channel</string>
+    <string name="elym_bg_battery_optimization">Battery optimization</string>
+    <string name="elym_bg_background_restriction">Background restriction</string>
+    <string name="elym_bg_vendor_autostart">Vendor auto-start</string>
+    <string name="elym_bg_guest_process_limit">Child process limit</string>
+
+    <string name="elym_bg_requirement_required">Active platform running</string>
+    <string name="elym_bg_requirement_not_required">No active platform</string>
+    <string name="elym_bg_requirement_unknown">Requirement unknown</string>
+
+    <string name="elym_bg_service_running">Running</string>
+    <string name="elym_bg_service_starting">Starting</string>
+    <string name="elym_bg_service_stopping">Stopping</string>
+    <string name="elym_bg_service_stopped">Stopped</string>
+    <string name="elym_bg_service_unknown">Unknown</string>
+
+    <string name="elym_bg_wakelock_held">Currently held</string>
+    <string name="elym_bg_wakelock_not_held">Not held</string>
+    <string name="elym_bg_wakelock_unknown">Hold state unknown</string>
+    <string name="elym_bg_preference_unknown">Setting state unknown</string>
+    <string name="elym_bg_wakelock_save_failed">Failed to save wake lock setting</string>
+    <string name="elym_bg_message_notifications_save_failed">Failed to save message notification setting</string>
+
+    <string name="elym_bg_status_granted">Granted</string>
+    <string name="elym_bg_status_not_granted">Not granted</string>
+    <string name="elym_bg_status_enabled">Enabled</string>
+    <string name="elym_bg_status_disabled">Disabled</string>
+    <string name="elym_bg_status_not_required">Not required</string>
+    <string name="elym_bg_status_not_created">Not created</string>
+    <string name="elym_bg_status_battery_exempt">Unrestricted</string>
+    <string name="elym_bg_status_battery_optimized">Optimized</string>
+    <string name="elym_bg_status_bg_unrestricted">Unrestricted</string>
+    <string name="elym_bg_status_bg_restricted">Restricted</string>
+    <string name="elym_bg_status_unknown">Unknown</string>
+    <string name="elym_bg_status_unavailable">No public API</string>
+
+    <string name="elym_bg_action_not_needed">Already satisfied; no action needed</string>
+    <string name="elym_bg_unavailable_api">Not supported on this Android version</string>
+    <string name="elym_bg_unavailable_channel_unknown">Unable to read notification channel status</string>
+    <string name="elym_bg_unavailable_no_public_action">No public system settings entry</string>
+    <string name="elym_bg_unavailable_no_activity">No compatible system settings screen found</string>
+    <string name="elym_bg_unavailable_permission_unknown">Unable to verify notification permission status</string>
+    <string name="elym_bg_action_launch_failed">Unable to open system settings</string>
+
+    <string name="elym_bg_setup_step_title">Notifications &amp; background permissions</string>
+    <string name="elym_bg_setup_skippable">Optional</string>
+    <string name="elym_bg_setup_skipped">Skipped</string>
+    <string name="elym_bg_setup_completed">Ready</string>
+    <string name="elym_bg_setup_skip_action">Skip this step</string>
+    <string name="elym_bg_setup_open_full">View all permissions</string>
+</resources>

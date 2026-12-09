@@ -39,6 +39,9 @@ internal fun SettingsPage(
     motionMode: MotionMode = MotionMode.STANDARD,
     onMotionModeChange: (MotionMode) -> Unit = {},
     hasAppUpdate: Boolean = false,
+    onBackgroundSettings: (() -> Unit)? = null,
+    backgroundStatusLabel: String? = null,
+    backgroundNeedsAttention: Boolean = false,
 ) {
     var editing by remember { mutableStateOf(false) }
     var appearanceOpen by remember { mutableStateOf(false) }
@@ -63,13 +66,31 @@ internal fun SettingsPage(
                     onClick = { motionOpen = true },
                 ),
             ),
-            listOf(
-                SettingsEntry(
-                    title = stringResource(R.string.elym_command_names),
-                    icon = R.drawable.elym_sliders,
-                    onClick = { editing = true },
-                ),
-            ),
+            buildList {
+                if (onBackgroundSettings != null) {
+                    add(
+                        SettingsEntry(
+                            title = stringResource(R.string.elym_bg_settings_title),
+                            icon = R.drawable.elym_lock,
+                            valueLabel = backgroundStatusLabel,
+                            badgeDot = backgroundNeedsAttention,
+                            badgeDotDescription = if (backgroundNeedsAttention) {
+                                stringResource(R.string.elym_bg_settings_attention_badge)
+                            } else {
+                                null
+                            },
+                            onClick = onBackgroundSettings,
+                        ),
+                    )
+                }
+                add(
+                    SettingsEntry(
+                        title = stringResource(R.string.elym_command_names),
+                        icon = R.drawable.elym_sliders,
+                        onClick = { editing = true },
+                    ),
+                )
+            },
             listOf(
                 SettingsEntry(
                     title = stringResource(R.string.elym_faq),
