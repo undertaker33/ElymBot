@@ -10,6 +10,7 @@ import com.elymbot.core.contract.PlatformInboundProcessing
 import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSource
 import com.elymbot.core.contract.PlatformInboundSourceAwareSink
+import com.elymbot.core.contract.QqGroupMember
 import com.elymbot.core.contract.QqPlatformSettings
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
@@ -85,7 +86,7 @@ class QqOneBotBackfillBridgeTest {
     }
 
     @Test
-    fun preservesTheHostPublicGroupRouteInsteadOfMemberOrigin() = runBlocking {
+    fun preservesHostPublicGroupIdentityAndAuthenticatedHistorySender() = runBlocking {
         val groupRoute = MessageRoute(
             channelId = QQ_PLATFORM_ID,
             conversationId = "group:$GROUP_ID",
@@ -95,12 +96,18 @@ class QqOneBotBackfillBridgeTest {
         val bridge = bridge(
             sendAction = { _, _ ->
                 QqOneBotActionResult.Response(
-                    historyResponse(listOf(historyMessage("group-remote", PEER_ID, GROUP_ID))),
+                    historyResponse(
+                        listOf(
+                            historyMessage("group-remote", PEER_ID, GROUP_ID),
+                            historyMessage("group-unallowed", OTHER_PEER_ID, GROUP_ID),
+                        ),
+                    ),
                 )
             },
             currentAccountProvider = { ACCOUNT_ID },
             settings = QqPlatformSettings(
-                whitelistEnabled = false,
+                whitelistEnabled = true,
+                allowedGroupMembers = setOf(QqGroupMember(userId = PEER_ID, groupId = GROUP_ID)),
                 publicGroupHistoryGroupIds = setOf(GROUP_ID),
             ),
         )
@@ -119,10 +126,14 @@ class QqOneBotBackfillBridgeTest {
             sink,
         )
 
-        assertEquals(1, result.submittedRecordCount)
-        assertEquals(groupRoute, sink.messages.single().message.origin)
+        assertEquals(2, result.fetchedRecordCount)
+        assertEquals(1, sink.messages.size)
+        assertEquals(groupRoute.copy(actorId = PEER_ID), sink.messages.single().message.origin)
+        assertEquals(null, sink.messages.single().message.target)
+        assertEquals(PlatformInboundProcessing.CONTEXT_ONLY, sink.messages.single().processing)
         assertEquals(PlatformHistoryVisibility.GROUP_PUBLIC, sink.messages.single().historyVisibility)
         assertEquals(PlatformInboundSource.BACKFILL, sink.sources.single())
+        assertEquals(POLICY_REVISION, sink.revisions.single())
     }
 
     @Test

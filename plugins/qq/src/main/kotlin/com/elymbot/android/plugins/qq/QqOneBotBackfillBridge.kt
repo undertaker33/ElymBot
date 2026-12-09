@@ -103,16 +103,45 @@ internal class QqOneBotBackfillBridge(
         canonicalRoute: MessageRoute,
         sink: PlatformInboundSourceAwareSink,
     ) = PlatformInboundSink { envelope ->
+        val parsedOrigin = envelope.message.origin
+        val deliveryOrigin = when (envelope.historyVisibility) {
+            PlatformHistoryVisibility.PRIVATE -> canonicalRoute.takeIf { route ->
+                route.channelId == QQ_PLATFORM_ID &&
+                    route.accountId == connectedAccountId &&
+                    route.actorId?.let(QQ_ID_PATTERN::matches) == true &&
+                    route.conversationId == "private:${route.actorId}"
+            }
+            PlatformHistoryVisibility.GROUP_PUBLIC -> {
+                val groupId = canonicalRoute.conversationId.removePrefix("group:")
+                    .takeIf {
+                        canonicalRoute.conversationId.startsWith("group:") && QQ_ID_PATTERN.matches(it)
+                    }
+                val senderId = parsedOrigin.actorId?.takeIf(QQ_ID_PATTERN::matches)
+                if (groupId != null && senderId != null &&
+                    canonicalRoute.channelId == QQ_PLATFORM_ID &&
+                    canonicalRoute.accountId == connectedAccountId &&
+                    canonicalRoute.actorId?.isNotBlank() != true &&
+                    parsedOrigin.channelId == canonicalRoute.channelId &&
+                    parsedOrigin.conversationId == canonicalRoute.conversationId &&
+                    parsedOrigin.accountId == connectedAccountId
+                ) {
+                    canonicalRoute.copy(actorId = senderId)
+                } else {
+                    null
+                }
+            }
+            PlatformHistoryVisibility.GROUP_MEMBER -> null
+        }
         when {
             currentAccountProvider() != connectedAccountId ->
                 PlatformInboundResult.Rejected(PlatformInboundRejection.INACTIVE_INSTANCE)
             envelope.processing != PlatformInboundProcessing.CONTEXT_ONLY ||
-                envelope.historyVisibility == PlatformHistoryVisibility.GROUP_MEMBER ->
+                deliveryOrigin == null ->
                 PlatformInboundResult.Rejected(PlatformInboundRejection.INVALID_MESSAGE)
             else -> sink.acceptBackfill(
                 envelope.copy(
                     message = envelope.message.copy(
-                        origin = canonicalRoute,
+                        origin = deliveryOrigin,
                         target = null,
                     ),
                 ),
