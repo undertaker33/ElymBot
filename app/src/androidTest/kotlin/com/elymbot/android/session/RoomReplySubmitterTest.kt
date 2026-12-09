@@ -37,6 +37,7 @@ import com.elymbot.core.contract.HistoryMessageStatus
 import com.elymbot.core.contract.HistoryReadRequest
 import com.elymbot.core.contract.HistoryRole
 import com.elymbot.core.contract.HistorySummaryCandidate
+import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelGateway
@@ -99,6 +100,51 @@ class RoomReplySubmitterTest {
                 .single { it.message.role == "ASSISTANT" }.message.text
             assertEquals(longText, assistantText)
             assertTrue(assistantText.length > 4_000)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun askUserDeliveryLookupRequiresExactRunningExecutionAndVisibleDeliveredGate() = runBlocking {
+        val database = newDatabase()
+        try {
+            val turn = seedRunningTurn(database, sequence = 1)
+            val submitter = RoomReplySubmitter(database, appTranscriptTarget())
+            val accepted = submitter.submit(submission(turn, 0, listOf("question"))) as ReplySubmissionResult.Accepted
+            val messageId = accepted.messageIds.single()
+            val key = AgentExecutionKey(turn.sessionId, turn.executionId, turn.attemptId, turn.sequence)
+
+            assertFalse(submitter.isReplyDelivered(key, messageId))
+            assertFalse(submitter.isReplyDelivered(key.copy(attemptId = "other-attempt"), messageId))
+
+            val delivery = database.replyDeliveryDao().forMessage(messageId).single()
+            val now = System.currentTimeMillis()
+            assertEquals(1, database.replyDeliveryDao().markSending(delivery.id, now))
+            assertEquals(
+                1,
+                database.replyDeliveryDao().resolveAttempt(
+                    id = delivery.id,
+                    status = ReplyDeliveryStatus.DELIVERED.name,
+                    remoteMessageId = "app:delivered",
+                    failureCode = null,
+                    now = now,
+                ),
+            )
+            assertFalse(submitter.isReplyDelivered(key, messageId))
+
+            val historyStore = newHistoryStore()
+            val repository = repository(database, historyStore)
+            assertTrue(repository.projectDeliveredHistoryMessage(turn.sessionId, messageId))
+            assertEquals("RUNNING", database.turnDao().get(turn.sessionId, turn.sequence)?.status)
+            assertTrue(database.messageDao().get(messageId)?.category == "PROJECTED_REPLY")
+            assertTrue(submitter.isReplyDelivered(key, messageId))
+
+            database.openHelper.writableDatabase.execSQL(
+                "UPDATE reply_deliveries SET historyVisibilityGate = 0 WHERE id = ?",
+                arrayOf(delivery.id),
+            )
+            assertFalse(submitter.isReplyDelivered(key, messageId))
         } finally {
             database.close()
         }

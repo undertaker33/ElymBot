@@ -41,12 +41,19 @@ import com.elymbot.android.data.ScheduledTaskRunInboxDao
 import com.elymbot.android.data.ModelProbeEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.MessageEntity
+import com.elymbot.android.data.MESSAGE_CATEGORY_POSITION_ANCHOR
+import com.elymbot.android.data.MESSAGE_CATEGORY_PROJECTION_OUTBOX
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PersonaTagEntity
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.SessionHistoryCheckpoint
 import com.elymbot.android.data.SessionHistoryAttachment
 import com.elymbot.android.data.SessionHistoryMessage
+import com.elymbot.android.data.SessionControlIntentEntity
+import com.elymbot.android.data.SESSION_CONTROL_ACTION_ANSWER
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_ACCEPTED
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_PERSISTED
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_PROJECTED
 import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
@@ -98,8 +105,16 @@ import com.elymbot.android.ui.ProbeStatus
 import com.elymbot.android.ui.UiIssue
 import com.elymbot.android.ui.UiServiceException
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentControlAction
+import com.elymbot.core.contract.AgentControlRequest
+import com.elymbot.core.contract.AgentControlRejection
+import com.elymbot.core.contract.AgentControlResult
+import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.AgentExecutionSnapshot
+import com.elymbot.core.contract.AgentRuntimeControl
+import com.elymbot.core.contract.AgentTurnInitiator
+import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.AgentSupplementalContext
 import com.elymbot.core.contract.AgentSupplementalContextMessage
 import com.elymbot.core.contract.AgentFailure
@@ -1020,6 +1035,7 @@ class ElymBotSessionService internal constructor(
         sessionLock(sessionId).withLock {
             repository.reconcileHistoryProjectionOutbox(sessionId)
             repository.reconcileDeliveredHistoryMessages(sessionId)
+            reconcileControlIntentsLocked(sessionId)
             val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
             if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
             val previous = repository.database.turnDao().latest(sessionId) ?: fail(UiIssue.InvalidInput)
@@ -3294,6 +3310,10 @@ class ElymBotSessionService internal constructor(
                     persona = prepared.persona,
                     sessionKind = prepared.kind,
                     platformInboxId = item.id,
+                    turnInitiator = AgentTurnInitiator(
+                        route = MessageRoute(item.channelId, item.conversationId, item.accountId, item.actorId),
+                        messageId = item.messageId,
+                    ),
                 )
                 return
             }
@@ -3519,7 +3539,14 @@ class ElymBotSessionService internal constructor(
         sessionLock(sessionId).withLock {
             repository.reconcileHistoryProjectionOutbox(sessionId)
             repository.reconcileDeliveredHistoryMessages(sessionId)
+            reconcileControlIntentsLocked(sessionId)
             val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
+            val active = activeExecutions[sessionId]
+            if (active != null) {
+                if (image != null) fail(UiIssue.InvalidInput)
+                submitAppAnswerLocked(active, text)
+                return@withLock
+            }
             if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
             val snapshot = runSnapshot(session)
             var importedPath: String? = null
@@ -3609,7 +3636,18 @@ class ElymBotSessionService internal constructor(
                 importedLease?.close()
                 importedLease = null
                 importedPath = null
-                launchExecution(session, prepared.turn, prepared.userMessageId, snapshot, prepared.persona, prepared.kind)
+                launchExecution(
+                    session,
+                    prepared.turn,
+                    prepared.userMessageId,
+                    snapshot,
+                    prepared.persona,
+                    prepared.kind,
+                    turnInitiator = AgentTurnInitiator(
+                        route = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID),
+                        messageId = prepared.userMessageId,
+                    ),
+                )
             } catch (failure: Throwable) {
                 val savedTurn = persistedTurn
                 importedLease?.close()
@@ -3625,6 +3663,338 @@ class ElymBotSessionService internal constructor(
         }
     }
 
+    /** Requires the session lock. A control is durable before it reaches the runtime mailbox. */
+    private suspend fun submitAppAnswerLocked(execution: ActiveExecution, text: String) {
+        val control = agentRuntime as? AgentRuntimeControl ?: fail(UiIssue.Busy)
+        if (text.isBlank() || !execution.isAppInitiatedTurn()) fail(UiIssue.Busy)
+
+        val key = execution.executionKey()
+        val principal = MessageRoute(APP_CHANNEL_ID, execution.sessionId, actorId = APP_USER_ID)
+        val initialSnapshot = agentExecutionSnapshots.value[execution.sessionId]
+        val initialTurn = repository.database.turnDao().get(execution.sessionId, execution.turnSequence)
+        if (activeExecutions[execution.sessionId] !== execution ||
+            initialSnapshot?.executionKey != key ||
+            initialSnapshot.phase != AgentExecutionPhase.WAITING_FOR_ANSWER ||
+            initialTurn?.matches(key) != true
+        ) {
+            fail(UiIssue.Busy)
+        }
+
+        val controlId = UUID.randomUUID().toString()
+        val createdAt = System.currentTimeMillis()
+        val intent = SessionControlIntentEntity(
+            controlId = controlId,
+            sessionId = key.sessionId,
+            executionId = key.executionId,
+            attemptId = key.attemptId,
+            turnSequence = key.turnSequence,
+            principalChannelId = principal.channelId,
+            principalConversationId = principal.conversationId,
+            principalAccountId = principal.accountId,
+            principalActorId = principal.actorId,
+            action = SESSION_CONTROL_ACTION_ANSWER,
+            messageText = text,
+            createdAtEpochMillis = createdAt,
+            status = SESSION_CONTROL_STATUS_PERSISTED,
+            resultCode = null,
+            updatedAtEpochMillis = createdAt,
+        )
+        repository.database.withTransaction {
+            val currentTurn = repository.database.turnDao().get(key.sessionId, key.turnSequence)
+            val currentSnapshot = agentExecutionSnapshots.value[key.sessionId]
+            if (activeExecutions[key.sessionId] !== execution ||
+                currentSnapshot?.executionKey != key ||
+                currentSnapshot.phase != AgentExecutionPhase.WAITING_FOR_ANSWER ||
+                currentTurn?.matches(key) != true
+            ) {
+                fail(UiIssue.Busy)
+            }
+            repository.database.sessionControlIntentDao().insert(intent)
+            repository.database.messageDao().insert(
+                MessageEntity(
+                    id = controlId,
+                    sessionId = key.sessionId,
+                    turnSequence = key.turnSequence,
+                    messageIndex = repository.database.messageDao().nextIndex(key.sessionId, key.turnSequence),
+                    role = "ANCHOR",
+                    text = "",
+                    category = MESSAGE_CATEGORY_POSITION_ANCHOR,
+                    status = null,
+                    author = null,
+                ),
+            )
+        }
+
+        if (!isAnswerControlCurrent(execution)) {
+            withContext(NonCancellable) {
+                repository.database.sessionControlIntentDao().markRejected(
+                    controlId,
+                    AgentControlRejection.INVALID_STATE.name,
+                    System.currentTimeMillis(),
+                )
+            }
+            fail(UiIssue.Busy)
+        }
+
+        val answer = AgentMessage(
+            messageId = controlId,
+            createdAtEpochMillis = createdAt,
+            origin = principal,
+            segments = listOf(AgentMessageSegment.Text(text)),
+        )
+        val result = try {
+            control.control(
+                AgentControlRequest(
+                    executionKey = key,
+                    controlId = controlId,
+                    principal = principal,
+                    action = AgentControlAction.Answer(answer),
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                repository.database.sessionControlIntentDao().markUnknown(
+                    controlId,
+                    "CONTROL_CANCELLED",
+                    System.currentTimeMillis(),
+                )
+            }
+            throw cancelled
+        } catch (_: Exception) {
+            withContext(NonCancellable) {
+                repository.database.sessionControlIntentDao().markUnknown(
+                    controlId,
+                    "CONTROL_RESULT_UNKNOWN",
+                    System.currentTimeMillis(),
+                )
+            }
+            fail(UiIssue.Failed)
+        }
+
+        when (result) {
+            AgentControlResult.Accepted -> {
+                withContext(NonCancellable) {
+                    repository.database.withTransaction {
+                        val changed = repository.database.sessionControlIntentDao().markAccepted(
+                            controlId,
+                            System.currentTimeMillis(),
+                        )
+                        if (changed != 1) {
+                            error("Accepted control intent could not be durably acknowledged.")
+                        }
+                        promoteAnswerPositionToProjectionOutbox(controlId, text)
+                    }
+                }
+                // Core may proceed immediately. Keep projection recoverable and never resubmit it.
+                withContext(NonCancellable) {
+                    try {
+                        projectAcceptedControlIntentLocked(controlId)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // The ACCEPTED Room intent is reconciled before the next history read.
+                    }
+                }
+            }
+
+            is AgentControlResult.Rejected -> {
+                withContext(NonCancellable) {
+                    repository.database.sessionControlIntentDao().markRejected(
+                        controlId,
+                        result.reason.name,
+                        System.currentTimeMillis(),
+                    )
+                }
+                fail(UiIssue.Busy)
+            }
+        }
+    }
+
+    private suspend fun isAnswerControlCurrent(execution: ActiveExecution): Boolean {
+        val key = execution.executionKey()
+        val turn = repository.database.turnDao().get(key.sessionId, key.turnSequence)
+        val snapshot = agentExecutionSnapshots.value[key.sessionId]
+        return activeExecutions[key.sessionId] === execution &&
+            snapshot?.executionKey == key &&
+            snapshot.phase == AgentExecutionPhase.WAITING_FOR_ANSWER &&
+            turn?.matches(key) == true
+    }
+
+    /** Requires the session lock. PERSISTED controls are never replayed without a Core checkpoint. */
+    private suspend fun reconcileControlIntentsLocked(sessionId: String) {
+        val dao = repository.database.sessionControlIntentDao()
+        dao.markPersistedUnknownForSession(sessionId, System.currentTimeMillis())
+        for (intent in dao.acceptedForSession(sessionId)) {
+            val turn = repository.database.turnDao().get(intent.sessionId, intent.turnSequence)
+            if (intent.action != SESSION_CONTROL_ACTION_ANSWER ||
+                intent.messageText == null ||
+                turn == null ||
+                turn.status == TURN_STATUS_RETIRED ||
+                turn.executionId != intent.executionId ||
+                turn.attemptId != intent.attemptId
+            ) {
+                withContext(NonCancellable) {
+                    dao.markAcceptedUnknown(intent.controlId, "EXECUTION_UNAVAILABLE", System.currentTimeMillis())
+                }
+                continue
+            }
+            projectAcceptedControlIntentLocked(intent.controlId)
+        }
+    }
+
+    /** Requires the session lock; successful projection is idempotent by the stable control ID. */
+    private suspend fun projectAcceptedControlIntentLocked(controlId: String) {
+        val dao = repository.database.sessionControlIntentDao()
+        val intent = dao.get(controlId) ?: return
+        if (intent.status != SESSION_CONTROL_STATUS_ACCEPTED) return
+        val text = intent.messageText ?: error("Accepted control intent has no recoverable text.")
+        val turn = repository.database.turnDao().get(intent.sessionId, intent.turnSequence)
+            ?: error("Accepted control intent turn is unavailable.")
+        check(turn.status != TURN_STATUS_RETIRED && turn.executionId == intent.executionId && turn.attemptId == intent.attemptId) {
+            "Accepted control intent no longer belongs to the current turn attempt."
+        }
+
+        val existingHistory = historyStore.message(intent.sessionId, controlId)
+        if (existingHistory != null) {
+            val row = repository.database.messageDao().get(controlId)
+                ?: error("Accepted control position reservation is unavailable.")
+            check(
+                existingHistory == SessionHistoryMessage(
+                    id = controlId,
+                    sessionId = intent.sessionId,
+                    turnSequence = intent.turnSequence,
+                    messageIndex = row.messageIndex,
+                    role = MESSAGE_ROLE_USER,
+                    text = text,
+                    category = MESSAGE_CATEGORY_HISTORY,
+                    createdAtEpochMillis = intent.createdAtEpochMillis,
+                ),
+            ) { "JSONL history disagrees with the accepted control intent or its reserved position." }
+            check(row.sessionId == intent.sessionId && row.turnSequence == intent.turnSequence) {
+                "Accepted control position belongs to a different session turn."
+            }
+
+            repository.database.withTransaction {
+                val latestIntent = dao.get(controlId)
+                    ?: error("Accepted control intent disappeared before projection finalization.")
+                check(latestIntent.status == SESSION_CONTROL_STATUS_ACCEPTED &&
+                    latestIntent.action == SESSION_CONTROL_ACTION_ANSWER &&
+                    latestIntent.sessionId == intent.sessionId &&
+                    latestIntent.turnSequence == intent.turnSequence &&
+                    latestIntent.executionId == intent.executionId &&
+                    latestIntent.attemptId == intent.attemptId &&
+                    latestIntent.messageText == text &&
+                    latestIntent.createdAtEpochMillis == intent.createdAtEpochMillis
+                ) { "Accepted control intent changed before projection finalization." }
+                val latestTurn = repository.database.turnDao().get(intent.sessionId, intent.turnSequence)
+                check(latestTurn?.status != TURN_STATUS_RETIRED &&
+                    latestTurn?.executionId == intent.executionId &&
+                    latestTurn.attemptId == intent.attemptId
+                ) { "Accepted control intent no longer belongs to the current turn attempt." }
+                val current = repository.database.messageDao().get(controlId)
+                    ?: error("Accepted control position reservation disappeared before projection finalization.")
+                check(current.sessionId == intent.sessionId && current.turnSequence == intent.turnSequence &&
+                    current.messageIndex == existingHistory.messageIndex
+                ) { "Accepted control position changed before projection finalization." }
+                when (current.category) {
+                    MESSAGE_CATEGORY_POSITION_ANCHOR -> check(current.role == "ANCHOR" && current.text.isEmpty() &&
+                        current.status == null && current.author == null && current.scheduledTaskId == null
+                    ) { "Accepted control position anchor is not empty." }
+
+                    MESSAGE_CATEGORY_PROJECTION_OUTBOX -> check(current.role == MESSAGE_ROLE_USER &&
+                        current.text == text && current.status == null && current.author == null &&
+                        current.scheduledTaskId == null
+                    ) { "Accepted control projection outbox disagrees with its durable intent." }
+
+                    else -> error("Accepted control has no reusable history position reservation.")
+                }
+                repository.database.messageDao().update(
+                    current.copy(
+                        role = "ANCHOR",
+                        text = "",
+                        category = MESSAGE_CATEGORY_POSITION_ANCHOR,
+                        status = null,
+                        author = null,
+                        scheduledTaskId = null,
+                    ),
+                )
+                repository.database.attachmentDao().deleteForMessage(controlId)
+                check(dao.markProjected(controlId, System.currentTimeMillis()) == 1) {
+                    "Projected control intent could not be durably acknowledged."
+                }
+            }
+            return
+        }
+
+        repository.database.withTransaction {
+            promoteAnswerPositionToProjectionOutbox(controlId, text)
+        }
+        repository.appendHistoryMessage(
+            SessionHistoryMessage(
+                id = intent.controlId,
+                sessionId = intent.sessionId,
+                turnSequence = intent.turnSequence,
+                messageIndex = 0,
+                role = MESSAGE_ROLE_USER,
+                text = text,
+                category = MESSAGE_CATEGORY_HISTORY,
+                createdAtEpochMillis = intent.createdAtEpochMillis,
+            ),
+        )
+        withContext(NonCancellable) {
+            val changed = dao.markProjected(controlId, System.currentTimeMillis())
+            if (changed != 1 && dao.get(controlId)?.status != SESSION_CONTROL_STATUS_PROJECTED) {
+                error("Projected control intent could not be durably acknowledged.")
+            }
+        }
+    }
+
+    private suspend fun promoteAnswerPositionToProjectionOutbox(controlId: String, text: String) {
+        val intent = repository.database.sessionControlIntentDao().get(controlId)
+            ?: error("Accepted control intent is unavailable.")
+        val row = repository.database.messageDao().get(controlId)
+            ?: error("Accepted control position reservation is unavailable.")
+        check(row.sessionId == intent.sessionId && row.turnSequence == intent.turnSequence) {
+            "Accepted control position belongs to a different session turn."
+        }
+        when (row.category) {
+            MESSAGE_CATEGORY_POSITION_ANCHOR -> {
+                check(row.role == "ANCHOR" && row.text.isEmpty()) {
+                    "Accepted control position reservation is not an empty anchor."
+                }
+                repository.database.messageDao().update(
+                    row.copy(
+                        role = MESSAGE_ROLE_USER,
+                        text = text,
+                        category = MESSAGE_CATEGORY_PROJECTION_OUTBOX,
+                        status = null,
+                        author = null,
+                        scheduledTaskId = null,
+                    ),
+                )
+            }
+
+            MESSAGE_CATEGORY_PROJECTION_OUTBOX -> check(row.role == MESSAGE_ROLE_USER && row.text == text) {
+                "Accepted control projection outbox disagrees with its durable intent."
+            }
+
+            else -> error("Accepted control has no reusable history position reservation.")
+        }
+    }
+
+    private fun ActiveExecution.isAppInitiatedTurn(): Boolean {
+        return scheduledRun == null && platformInboxId == null &&
+            hasExactTurnInitiator(
+                turnInitiator = turnInitiator,
+                expectedRoute = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID),
+                expectedMessageId = userMessageId,
+            )
+    }
+
+    private fun TurnEntity.matches(key: AgentExecutionKey): Boolean =
+        sessionId == key.sessionId && sequence == key.turnSequence &&
+            executionId == key.executionId && attemptId == key.attemptId && status == TURN_STATUS_RUNNING
+
     private suspend fun launchExecution(
         session: ConversationEntity,
         turn: TurnEntity,
@@ -3634,6 +4004,7 @@ class ElymBotSessionService internal constructor(
         sessionKind: String = session.kind,
         scheduledRun: ScheduledTaskRunRequest? = null,
         platformInboxId: String? = null,
+        turnInitiator: AgentTurnInitiator? = null,
     ) {
         val execution = ActiveExecution(
             sessionId = session.id,
@@ -3646,6 +4017,7 @@ class ElymBotSessionService internal constructor(
             snapshot = snapshot,
             scheduledRun = scheduledRun,
             platformInboxId = platformInboxId,
+            turnInitiator = turnInitiator,
         )
         execution.job = scope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -3706,7 +4078,7 @@ class ElymBotSessionService internal constructor(
         var successfulSilence = false
         var uiIssue: UiIssue? = null
         try {
-            repository.reconcileHistoryProjectionOutbox(execution.sessionId)
+            ensureSessionHistoryReady(execution.sessionId)
             execution.platformInboxId?.let { inboxId ->
                 repository.database.withTransaction {
                     repository.database.platformRouteDao().clearInboundMediaPaths(inboxId)
@@ -3790,10 +4162,18 @@ class ElymBotSessionService internal constructor(
                             }
                         },
                 ),
-                replySubmitter = replySubmitter,
+                replySubmitter = askUserScopedReplySubmitter(
+                    delegate = replySubmitter,
+                    turnInitiator = execution.turnInitiator,
+                    expectedAppRoute = MessageRoute(APP_CHANNEL_ID, execution.sessionId, actorId = APP_USER_ID),
+                    expectedMessageId = execution.userMessageId,
+                    isScheduledTurn = execution.scheduledRun != null,
+                    isPlatformTurn = execution.platformInboxId != null,
+                ),
                 supplementalContext = supplementalContext,
                 localTimeZoneId = if (timeAwarenessForTurn) ZoneId.systemDefault().id else null,
                 toolResultStore = toolResultFileStore,
+                turnInitiator = execution.turnInitiator,
             )
             var finished: AgentEvent.Finished? = null
             agentRuntime.run(request).takeWhile { event ->
@@ -4200,7 +4580,9 @@ class ElymBotSessionService internal constructor(
                 }
                 if (released && item.delivery.historyVisibilityGate) {
                     afterAppTranscriptStateCommitted()
-                    repository.projectDeliveredHistoryMessage(item.sessionId, item.delivery.messageId)
+                    if (repository.projectDeliveredHistoryMessage(item.sessionId, item.delivery.messageId)) {
+                        notifyAskUserReplyDelivered(item.delivery.messageId)
+                    }
                 }
             }
         }
@@ -4523,7 +4905,9 @@ class ElymBotSessionService internal constructor(
                 if (status == ReplyDeliveryStatus.DELIVERED && item.delivery.historyVisibilityGate) {
                     sessionLock(item.sessionId).withLock {
                         if (resolveDelivery() == 1) {
-                            repository.projectDeliveredHistoryMessage(item.sessionId, item.delivery.messageId)
+                            if (repository.projectDeliveredHistoryMessage(item.sessionId, item.delivery.messageId)) {
+                                notifyAskUserReplyDelivered(item.delivery.messageId)
+                            }
                         }
                     }
                 } else {
@@ -5187,6 +5571,22 @@ class ElymBotSessionService internal constructor(
 
     private fun sessionLock(sessionId: String): Mutex = sessionLocks.computeIfAbsent(sessionId) { Mutex() }
 
+    private suspend fun notifyAskUserReplyDelivered(messageId: String) {
+        val control = agentRuntime as? AgentRuntimeControl ?: return
+        val submission = repository.database.replySubmissionDao().get(messageId) ?: return
+        val executionKey = AgentExecutionKey(
+            sessionId = submission.sessionId,
+            executionId = submission.executionId,
+            attemptId = submission.attemptId,
+            turnSequence = submission.turnSequence,
+        )
+        val deliveryLookup = replySubmitter as? AskUserReplyDeliveryLookup ?: return
+        if (!deliveryLookup.isReplyDelivered(executionKey, messageId)) return
+        runCatching {
+            control.notifyAskUserReplyDelivered(executionKey, messageId)
+        }
+    }
+
     private fun publishLive(sessionId: String, state: LiveExecutionState) {
         liveExecutions.update { it + (sessionId to state) }
     }
@@ -5521,7 +5921,9 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun ensureSessionHistoryReady(sessionId: String) {
         val removedPaths = sessionLock(sessionId).withLock {
-            repository.ensureSessionHistoryReady(sessionId)
+            val removed = repository.ensureSessionHistoryReady(sessionId)
+            reconcileControlIntentsLocked(sessionId)
+            removed
         }
         if (removedPaths.isNotEmpty()) {
             withContext(NonCancellable) { releaseInboundAssetLeases(removedPaths) }
@@ -5651,6 +6053,7 @@ class ElymBotSessionService internal constructor(
         val snapshot: RunSnapshot,
         val scheduledRun: ScheduledTaskRunRequest? = null,
         val platformInboxId: String? = null,
+        val turnInitiator: AgentTurnInitiator? = null,
     ) {
         @Volatile var stopRequested = false
         val startupLock = Any()
@@ -5669,6 +6072,7 @@ class ElymBotSessionService internal constructor(
         const val TURN_STATUS_INTERRUPTED = "INTERRUPTED"
         const val TURN_STATUS_FAILED = "FAILED"
         const val TURN_STATUS_TIMED_OUT = "TIMED_OUT"
+        const val TURN_STATUS_RETIRED = "RETIRED"
         const val TURN_STATUS_CONTEXT_LIMIT = "CONTEXT_LIMIT"
         const val TURN_STATUS_OUTPUT_LIMIT = "OUTPUT_LIMIT"
         const val MESSAGE_ROLE_USER = "USER"
@@ -5843,4 +6247,32 @@ Saved task prompt:
         role = ModelRole.USER,
         content = listOf(ModelContentPart.Text(framing)) + promptContent,
     )
+}
+
+internal fun hasExactTurnInitiator(
+    turnInitiator: AgentTurnInitiator?,
+    expectedRoute: MessageRoute,
+    expectedMessageId: String,
+): Boolean = turnInitiator?.route == expectedRoute && turnInitiator.messageId == expectedMessageId
+
+internal fun askUserScopedReplySubmitter(
+    delegate: ReplySubmitter,
+    turnInitiator: AgentTurnInitiator?,
+    expectedAppRoute: MessageRoute,
+    expectedMessageId: String,
+    isScheduledTurn: Boolean,
+    isPlatformTurn: Boolean,
+): ReplySubmitter {
+    val lookup = delegate as? AskUserReplyDeliveryLookup
+    if (lookup == null || isScheduledTurn || isPlatformTurn ||
+        !hasExactTurnInitiator(turnInitiator, expectedAppRoute, expectedMessageId)
+    ) {
+        return object : ReplySubmitter by delegate {}
+    }
+    return object : ReplySubmitter by delegate, AskUserReplyDeliveryLookup {
+        override suspend fun isReplyDelivered(
+            executionKey: AgentExecutionKey,
+            submissionMessageId: String,
+        ): Boolean = lookup.isReplyDelivered(executionKey, submissionMessageId)
+    }
 }

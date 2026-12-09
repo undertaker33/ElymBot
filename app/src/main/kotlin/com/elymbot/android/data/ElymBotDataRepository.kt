@@ -185,7 +185,38 @@ class ElymBotDataRepository internal constructor(
             val message = item.message
             val turn = database.turnDao().get(message.sessionId, message.turnSequence) ?: continue
             if (turn.status == TURN_STATUS_RETIRED) continue
-            val createdAt = projectedInputTime(message, turn)
+            val controlIntent = database.sessionControlIntentDao().get(message.id)
+            val acceptedControl = controlIntent?.takeIf {
+                it.status == SESSION_CONTROL_STATUS_ACCEPTED &&
+                    it.action == SESSION_CONTROL_ACTION_ANSWER &&
+                    it.sessionId == message.sessionId &&
+                    it.turnSequence == message.turnSequence &&
+                    it.executionId == turn.executionId &&
+                    it.attemptId == turn.attemptId &&
+                    it.messageText == message.text
+            }
+            if (controlIntent != null && acceptedControl == null) {
+                database.withTransaction {
+                    if (controlIntent.status == SESSION_CONTROL_STATUS_ACCEPTED) {
+                        database.sessionControlIntentDao().markAcceptedUnknown(
+                            controlIntent.controlId,
+                            "PROJECTION_IDENTITY_MISMATCH",
+                            System.currentTimeMillis(),
+                        )
+                    }
+                    val current = database.messageDao().get(message.id)
+                    if (current != null && current.category in setOf(
+                            MESSAGE_CATEGORY_OUTBOX,
+                            MESSAGE_CATEGORY_PROJECTION_OUTBOX,
+                        )
+                    ) {
+                        database.messageDao().completeHistoryProjectionOutbox(message.id)
+                        database.attachmentDao().deleteForMessage(message.id)
+                    }
+                }
+                continue
+            }
+            val createdAt = acceptedControl?.createdAtEpochMillis ?: projectedInputTime(message, turn)
             val projectionLeases = item.attachments.map { attachment ->
                 assets.retainReferenceLease(attachment.privatePath)
             }
@@ -198,6 +229,7 @@ class ElymBotDataRepository internal constructor(
                     role = message.role,
                     text = message.text,
                     category = when {
+                        acceptedControl != null -> MESSAGE_CATEGORY_HISTORY
                         message.scheduledTaskId != null -> MESSAGE_CATEGORY_SCHEDULED_TASK
                         message.category == MESSAGE_CATEGORY_PROJECTION_OUTBOX -> MESSAGE_CATEGORY_FEEDBACK
                         else -> MESSAGE_CATEGORY_HISTORY

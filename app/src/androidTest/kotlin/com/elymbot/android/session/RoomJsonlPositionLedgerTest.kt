@@ -5,6 +5,7 @@ import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.android.data.AttachmentEntity
+import com.elymbot.android.data.ConversationEntity
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.JsonlSessionHistoryStore
@@ -15,14 +16,33 @@ import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ScheduledTaskRunInboxEntity
+import com.elymbot.android.data.SessionControlIntentEntity
+import com.elymbot.android.data.SESSION_CONTROL_ACTION_ANSWER
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_ACCEPTED
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_PERSISTED
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_PROJECTED
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_REJECTED
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_UNKNOWN
 import com.elymbot.android.data.SessionHistoryMessage
 import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.ui.ModelRole
+import com.elymbot.android.ui.UiIssue
+import com.elymbot.android.ui.UiServiceException
 import com.elymbot.core.contract.CommandParseResult
 import com.elymbot.core.contract.SlashCommandParser
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentControlAction
+import com.elymbot.core.contract.AgentControlRequest
+import com.elymbot.core.contract.AgentControlRejection
+import com.elymbot.core.contract.AgentControlResult
+import com.elymbot.core.contract.AgentExecutionKey
+import com.elymbot.core.contract.AgentExecutionPhase
+import com.elymbot.core.contract.AgentExecutionSnapshot
 import com.elymbot.core.contract.AgentRuntime
+import com.elymbot.core.contract.AgentRuntimeControl
+import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.AgentTerminalStatus
+import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelFinishReason
@@ -30,12 +50,19 @@ import com.elymbot.core.contract.ModelGateway
 import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelResponse
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.ReplyMessage
 import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ReplySubmissionResult
+import com.elymbot.core.contract.ReplySubmitter
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
@@ -46,12 +73,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -89,7 +118,9 @@ class RoomJsonlPositionLedgerTest {
                 ModelAssignmentEntity(ModelRole.Text.name, "fixture-model-service", "fixture-model"),
             )
 
+            var capturedTurnInitiator: AgentTurnInitiator? = null
             val runtime = AgentRuntime { request ->
+                capturedTurnInitiator = request.turnInitiator
                 flow {
                     emit(AgentEvent.AssistantFeedback(request.executionId, request.attemptId, "fixture feedback"))
                     val accepted = request.replySubmitter.submit(
@@ -125,6 +156,13 @@ class RoomJsonlPositionLedgerTest {
 
             val beforeRestart = history.messages(session.id)
             val user = beforeRestart.single { it.role == "USER" && it.text == "fixture App input" }
+            assertEquals(
+                AgentTurnInitiator(
+                    route = MessageRoute("app", session.id, actorId = "local-user"),
+                    messageId = user.id,
+                ),
+                capturedTurnInitiator,
+            )
             val feedback = beforeRestart.single { it.category == "FEEDBACK" }
             val reply = beforeRestart.single { it.role == "ASSISTANT" && it.text == "fixture reply" }
             assertEquals(listOf(0, 1, 2), listOf(user.messageIndex, feedback.messageIndex, reply.messageIndex))
@@ -149,6 +187,456 @@ class RoomJsonlPositionLedgerTest {
             assertEquals(3, afterRestart.size)
         } finally {
             scope.cancel()
+            database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appAnswerIsDurableBeforeCoreAndAcceptedProjectionRecoversExactlyOnce() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "control-answer-$token.db"
+        val historyRoot = File(context.cacheDir, "control-answer-history-$token")
+        val assetsRoot = File(context.cacheDir, "control-answer-assets-$token")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val failNextProjectionReservation = AtomicBoolean(false)
+        val runtime = AnswerControlRuntime()
+        val fixture = newAnswerFixture(
+            databaseName = databaseName,
+            historyRoot = historyRoot,
+            assetsRoot = assetsRoot,
+            scope = scope,
+            runtime = runtime,
+            afterHistoryProjectionReserved = {
+                if (failNextProjectionReservation.compareAndSet(true, false)) {
+                    error("synthetic accepted-control projection failure")
+                }
+            },
+        )
+
+        try {
+            runtime.beforeControl = { request ->
+                val answer = request.action as AgentControlAction.Answer
+                val intent = requireNotNull(fixture.database.sessionControlIntentDao().get(request.controlId))
+                assertEquals(SESSION_CONTROL_STATUS_PERSISTED, intent.status)
+                assertEquals(SESSION_CONTROL_ACTION_ANSWER, intent.action)
+                assertEquals("fixture answer", intent.messageText)
+                assertEquals("app", intent.principalChannelId)
+                assertEquals(fixture.session.id, intent.principalConversationId)
+                assertEquals("local-user", intent.principalActorId)
+                assertEquals(request.controlId, answer.message.messageId)
+                assertEquals("fixture answer", (answer.message.segments.single() as AgentMessageSegment.Text).value)
+                assertNull(fixture.history.message(fixture.session.id, request.controlId))
+            }
+
+            fixture.service.send(fixture.session.id, "fixture AskUser prompt", null)
+            val originalInitiator = requireNotNull(runtime.awaitAskUser())
+            assertEquals(MessageRoute("app", fixture.session.id, actorId = "local-user"), originalInitiator.route)
+            assertEquals(
+                fixture.history.messages(fixture.session.id).single { it.text == "fixture AskUser prompt" }.id,
+                originalInitiator.messageId,
+            )
+
+            failNextProjectionReservation.set(true)
+            fixture.service.send(fixture.session.id, "fixture answer", null)
+
+            val controlId = runtime.controlRequests.single().controlId
+            val accepted = requireNotNull(fixture.database.sessionControlIntentDao().get(controlId))
+            assertEquals(SESSION_CONTROL_STATUS_ACCEPTED, accepted.status)
+            assertEquals("fixture answer", accepted.messageText)
+            assertNull(fixture.history.message(fixture.session.id, controlId))
+            assertEquals("PROJECTION_OUTBOX", fixture.database.messageDao().get(controlId)?.category)
+            assertEquals(1, runtime.runCount.get())
+            assertEquals(1, runtime.deliveredNotifications.get())
+
+            fixture.service.conversation(fixture.session.id).first()
+            assertEquals(
+                SESSION_CONTROL_STATUS_PROJECTED,
+                fixture.database.sessionControlIntentDao().get(controlId)?.status,
+            )
+            assertNull(fixture.database.sessionControlIntentDao().get(controlId)?.messageText)
+            val firstRecoveryRow = requireNotNull(fixture.database.messageDao().get(controlId))
+            assertEquals("POSITION_ANCHOR", firstRecoveryRow.category)
+            assertEquals("", firstRecoveryRow.text)
+
+            fixture.service.conversation(fixture.session.id).first()
+
+            val projected = fixture.history.messages(fixture.session.id).single { it.id == controlId }
+            assertEquals("fixture answer", projected.text)
+            assertEquals("USER", projected.role)
+            assertTrue(projected.historyVisible)
+            assertEquals(accepted.createdAtEpochMillis, projected.createdAtEpochMillis)
+            assertEquals(2, projected.messageIndex)
+            assertEquals(SESSION_CONTROL_STATUS_PROJECTED, fixture.database.sessionControlIntentDao().get(controlId)?.status)
+            assertNull(fixture.database.sessionControlIntentDao().get(controlId)?.messageText)
+            assertEquals("POSITION_ANCHOR", fixture.database.messageDao().get(controlId)?.category)
+            assertEquals(1, fixture.history.messages(fixture.session.id).count { it.id == controlId })
+            assertEquals(1L, fixture.database.turnDao().latest(fixture.session.id)?.sequence)
+            assertEquals(1, runtime.controlRequests.size)
+            assertEquals(1, runtime.runCount.get())
+        } finally {
+            runCatching { fixture.service.stop(fixture.session.id) }
+            scope.cancel()
+            fixture.database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun acceptedAppAnswerKeepsItsReservedPositionBeforeAnImmediateCoreReply() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "control-order-$token.db"
+        val historyRoot = File(context.cacheDir, "control-order-history-$token")
+        val assetsRoot = File(context.cacheDir, "control-order-assets-$token")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val resultId = "core-result-$token"
+        lateinit var fixture: AnswerFixture
+        val runtime = AnswerControlRuntime(respondToControl = { request ->
+            val intent = requireNotNull(fixture.database.sessionControlIntentDao().get(request.controlId))
+            val answerAnchor = requireNotNull(fixture.database.messageDao().get(request.controlId))
+            assertEquals(SESSION_CONTROL_STATUS_PERSISTED, intent.status)
+            assertEquals("POSITION_ANCHOR", answerAnchor.category)
+            assertEquals(2, answerAnchor.messageIndex)
+
+            fixture.repository.appendHistoryMessage(
+                SessionHistoryMessage(
+                    id = resultId,
+                    sessionId = request.executionKey.sessionId,
+                    turnSequence = request.executionKey.turnSequence,
+                    messageIndex = 0,
+                    role = "ASSISTANT",
+                    text = "Core result accepted before control returns",
+                    category = "HISTORY",
+                    createdAtEpochMillis = System.currentTimeMillis() + 1,
+                ),
+            )
+            val resultRow = requireNotNull(fixture.database.messageDao().get(resultId))
+            assertEquals(3, resultRow.messageIndex)
+            AgentControlResult.Accepted
+        })
+        fixture = newAnswerFixture(databaseName, historyRoot, assetsRoot, scope, runtime)
+
+        try {
+            fixture.service.send(fixture.session.id, "fixture AskUser prompt", null)
+            runtime.awaitAskUser()
+
+            fixture.service.send(fixture.session.id, "fixture answer", null)
+
+            val answerId = runtime.controlRequests.single().controlId
+            val answer = requireNotNull(fixture.history.message(fixture.session.id, answerId))
+            val result = requireNotNull(fixture.history.message(fixture.session.id, resultId))
+            assertEquals("fixture answer", answer.text)
+            assertTrue(answer.messageIndex < result.messageIndex)
+            assertEquals(2, answer.messageIndex)
+            assertEquals(3, result.messageIndex)
+            assertEquals(
+                listOf("fixture AskUser prompt", "fixture question", "fixture answer", "Core result accepted before control returns"),
+                fixture.history.messages(fixture.session.id)
+                    .filter { it.turnSequence == 1L }
+                    .sortedBy(SessionHistoryMessage::messageIndex)
+                    .map(SessionHistoryMessage::text),
+            )
+            assertEquals(1, runtime.runCount.get())
+        } finally {
+            runCatching { fixture.service.stop(fixture.session.id) }
+            scope.cancel()
+            fixture.database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectedAppAnswerRemainsQueryableAndDoesNotCreateAnotherTurn() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "control-rejected-$token.db"
+        val historyRoot = File(context.cacheDir, "control-rejected-history-$token")
+        val assetsRoot = File(context.cacheDir, "control-rejected-assets-$token")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val runtime = AnswerControlRuntime(
+            respondToControl = { AgentControlResult.Rejected(AgentControlRejection.REENTRANT) },
+        )
+        val fixture = newAnswerFixture(databaseName, historyRoot, assetsRoot, scope, runtime)
+
+        try {
+            fixture.service.send(fixture.session.id, "fixture AskUser prompt", null)
+            runtime.awaitAskUser()
+
+            val issue = try {
+                fixture.service.send(fixture.session.id, "rejected answer", null)
+                null
+            } catch (failure: UiServiceException) {
+                failure.issue
+            }
+            assertEquals(UiIssue.Busy, issue)
+            val intent = fixture.database.sessionControlIntentDao().forSession(fixture.session.id).single()
+            assertEquals(SESSION_CONTROL_STATUS_REJECTED, intent.status)
+            assertEquals(AgentControlRejection.REENTRANT.name, intent.resultCode)
+            assertEquals("rejected answer", intent.messageText)
+            assertNull(fixture.history.message(fixture.session.id, intent.controlId))
+            assertEquals("POSITION_ANCHOR", fixture.database.messageDao().get(intent.controlId)?.category)
+            assertEquals("", fixture.database.messageDao().get(intent.controlId)?.text)
+            assertEquals(1, runtime.controlRequests.size)
+            assertEquals(1, runtime.runCount.get())
+
+            fixture.service.conversation(fixture.session.id).first()
+            assertEquals(SESSION_CONTROL_STATUS_REJECTED, fixture.database.sessionControlIntentDao().get(intent.controlId)?.status)
+            assertEquals(1, runtime.controlRequests.size)
+            assertEquals(1, runtime.runCount.get())
+        } finally {
+            runCatching { fixture.service.stop(fixture.session.id) }
+            scope.cancel()
+            fixture.database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unknownAppAnswerIsRetainedAndNeverReplayed() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "control-unknown-$token.db"
+        val historyRoot = File(context.cacheDir, "control-unknown-history-$token")
+        val assetsRoot = File(context.cacheDir, "control-unknown-assets-$token")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val runtime = AnswerControlRuntime(
+            respondToControl = { error("synthetic unknown control result") },
+        )
+        val fixture = newAnswerFixture(databaseName, historyRoot, assetsRoot, scope, runtime)
+
+        try {
+            fixture.service.send(fixture.session.id, "fixture AskUser prompt", null)
+            runtime.awaitAskUser()
+
+            val issue = try {
+                fixture.service.send(fixture.session.id, "uncertain answer", null)
+                null
+            } catch (failure: UiServiceException) {
+                failure.issue
+            }
+            assertEquals(UiIssue.Failed, issue)
+            val intent = fixture.database.sessionControlIntentDao().forSession(fixture.session.id).single()
+            assertEquals(SESSION_CONTROL_STATUS_UNKNOWN, intent.status)
+            assertEquals("CONTROL_RESULT_UNKNOWN", intent.resultCode)
+            assertEquals("uncertain answer", intent.messageText)
+            assertNull(fixture.history.message(fixture.session.id, intent.controlId))
+            assertEquals("POSITION_ANCHOR", fixture.database.messageDao().get(intent.controlId)?.category)
+            assertEquals("", fixture.database.messageDao().get(intent.controlId)?.text)
+
+            fixture.service.conversation(fixture.session.id).first()
+            assertEquals(SESSION_CONTROL_STATUS_UNKNOWN, fixture.database.sessionControlIntentDao().get(intent.controlId)?.status)
+            assertEquals(1, runtime.controlRequests.size)
+            assertEquals(1, runtime.runCount.get())
+        } finally {
+            runCatching { fixture.service.stop(fixture.session.id) }
+            scope.cancel()
+            fixture.database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appAnswerRequiresExactOriginalAppInitiator() {
+        val appRoute = MessageRoute("app", "session", actorId = "local-user")
+        val exact = AgentTurnInitiator(appRoute, "original-input")
+        assertTrue(hasExactTurnInitiator(exact, appRoute, "original-input"))
+        assertFalse(hasExactTurnInitiator(exact, appRoute, "different-input"))
+        assertFalse(hasExactTurnInitiator(AgentTurnInitiator(MessageRoute("qq", "session", "acct", "owner"), "original-input"), appRoute, "original-input"))
+        assertFalse(hasExactTurnInitiator(AgentTurnInitiator(MessageRoute("app", "session", actorId = "other-user"), "original-input"), appRoute, "original-input"))
+        assertFalse(hasExactTurnInitiator(null, appRoute, "original-input"))
+    }
+
+    @Test
+    fun askUserDeliveryCapabilityIsScopedToTheExactAppInitiator() {
+        val appRoute = MessageRoute("app", "session", actorId = "local-user")
+        val appInitiator = AgentTurnInitiator(appRoute, "original-input")
+        val markedSubmitter = object : ReplySubmitter, AskUserReplyDeliveryLookup {
+            override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult =
+                error("No reply should be submitted by this capability check.")
+
+            override suspend fun isReplyDelivered(
+                executionKey: AgentExecutionKey,
+                submissionMessageId: String,
+            ): Boolean = false
+        }
+
+        val appRequestSubmitter = askUserScopedReplySubmitter(
+            delegate = markedSubmitter,
+            turnInitiator = appInitiator,
+            expectedAppRoute = appRoute,
+            expectedMessageId = "original-input",
+            isScheduledTurn = false,
+            isPlatformTurn = false,
+        )
+        assertTrue(appRequestSubmitter is AskUserReplyDeliveryLookup)
+
+        val qqRequestSubmitter = askUserScopedReplySubmitter(
+            delegate = markedSubmitter,
+            turnInitiator = AgentTurnInitiator(
+                MessageRoute("qq", "session", accountId = "account", actorId = "owner"),
+                "qq-input",
+            ),
+            expectedAppRoute = appRoute,
+            expectedMessageId = "qq-input",
+            isScheduledTurn = false,
+            isPlatformTurn = true,
+        )
+        assertFalse(qqRequestSubmitter is AskUserReplyDeliveryLookup)
+
+        val scheduledRequestSubmitter = askUserScopedReplySubmitter(
+            delegate = markedSubmitter,
+            turnInitiator = null,
+            expectedAppRoute = appRoute,
+            expectedMessageId = "scheduled-input",
+            isScheduledTurn = true,
+            isPlatformTurn = false,
+        )
+        assertFalse(scheduledRequestSubmitter is AskUserReplyDeliveryLookup)
+
+        val retryRequestSubmitter = askUserScopedReplySubmitter(
+            delegate = markedSubmitter,
+            turnInitiator = null,
+            expectedAppRoute = appRoute,
+            expectedMessageId = "retry-input",
+            isScheduledTurn = false,
+            isPlatformTurn = false,
+        )
+        assertFalse(retryRequestSubmitter is AskUserReplyDeliveryLookup)
+    }
+
+    @Test
+    fun retryServicePathDoesNotExposeAskUserDeliveryCapability() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "retry-ask-user-capability-$token.db"
+        val historyRoot = File(context.cacheDir, "retry-ask-user-history-$token")
+        val assetsRoot = File(context.cacheDir, "retry-ask-user-assets-$token")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val askUserCapability = CompletableDeferred<Boolean>()
+        val turnInitiator = CompletableDeferred<AgentTurnInitiator?>()
+        val runtime = AgentRuntime { request ->
+            askUserCapability.complete(request.replySubmitter is AskUserReplyDeliveryLookup)
+            turnInitiator.complete(request.turnInitiator)
+            flow {
+                emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+            }
+        }
+        val fixture = newAnswerFixture(databaseName, historyRoot, assetsRoot, scope, runtime)
+
+        try {
+            val now = System.currentTimeMillis()
+            val userMessageId = "retry-user-$token"
+            val persona = requireNotNull(fixture.database.personaDao().get(fixture.session.personaId))
+            val previousTurn = testTurn(fixture.session.id, persona, sequence = 1, startedAt = now).copy(
+                status = "FAILED",
+                finishedAt = now + 1,
+                primaryServiceId = "fixture-model-service",
+                primaryModelId = "fixture-model",
+                failureKind = "CONNECTION",
+                retryable = true,
+            )
+            fixture.database.turnDao().insert(previousTurn)
+            fixture.database.messageDao().insert(
+                com.elymbot.android.data.MessageEntity(
+                    id = userMessageId,
+                    sessionId = fixture.session.id,
+                    turnSequence = previousTurn.sequence,
+                    messageIndex = 0,
+                    role = "USER",
+                    text = "retry input",
+                    category = "HISTORY",
+                    status = null,
+                    author = null,
+                ),
+            )
+            fixture.history.appendMessage(
+                SessionHistoryMessage(
+                    id = userMessageId,
+                    sessionId = fixture.session.id,
+                    turnSequence = previousTurn.sequence,
+                    messageIndex = 0,
+                    role = "USER",
+                    text = "retry input",
+                    category = "HISTORY",
+                    createdAtEpochMillis = now,
+                ),
+            )
+
+            fixture.service.retry(fixture.session.id)
+
+            assertFalse(withTimeout(15_000L) { askUserCapability.await() })
+            assertEquals(null, withTimeout(15_000L) { turnInitiator.await() })
+            withTimeout(15_000L) {
+                fixture.database.turnDao().observeForSession(fixture.session.id).first { turns ->
+                    turns.singleOrNull {
+                        it.sequence == previousTurn.sequence &&
+                            it.attemptId != previousTurn.attemptId &&
+                            it.status == "COMPLETED"
+                    } != null
+                }
+            }
+            assertEquals("COMPLETED", fixture.database.turnDao().latest(fixture.session.id)?.status)
+        } finally {
+            runCatching { fixture.service.stop(fixture.session.id) }
+            scope.cancel()
+            fixture.database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun answerControlIdCannotBeReusedForAnotherIntent() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "control-id-$token.db"
+        val historyRoot = File(context.cacheDir, "control-id-history-$token")
+        val assetsRoot = File(context.cacheDir, "control-id-assets-$token")
+        val database = ElymBotDatabase.open(context, databaseName)
+        try {
+            database.personaDao().insert(testPersona())
+            val repository = repository(
+                database,
+                JsonlSessionHistoryStore(historyRoot),
+                assetsRoot,
+            )
+            repository.initialize()
+            val sessionId = requireNotNull(database.conversationDao().getMain()).id
+            val now = System.currentTimeMillis()
+            val intent = SessionControlIntentEntity(
+                controlId = "stable-control-id",
+                sessionId = sessionId,
+                executionId = "execution",
+                attemptId = "attempt",
+                turnSequence = 1,
+                principalChannelId = "app",
+                principalConversationId = sessionId,
+                principalAccountId = null,
+                principalActorId = "local-user",
+                action = SESSION_CONTROL_ACTION_ANSWER,
+                messageText = "first intent",
+                createdAtEpochMillis = now,
+                status = SESSION_CONTROL_STATUS_PERSISTED,
+                resultCode = null,
+                updatedAtEpochMillis = now,
+            )
+            database.sessionControlIntentDao().insert(intent)
+            var collisionRejected = false
+            try {
+                database.sessionControlIntentDao().insert(intent.copy(messageText = "different intent"))
+            } catch (_: Exception) {
+                collisionRejected = true
+            }
+            assertTrue(collisionRejected)
+            assertEquals(intent, database.sessionControlIntentDao().get(intent.controlId))
+        } finally {
             database.close()
             context.deleteDatabase(databaseName)
             historyRoot.deleteRecursively()
@@ -574,6 +1062,132 @@ class RoomJsonlPositionLedgerTest {
         afterHistoryProjectionPersisted = afterHistoryProjectionPersisted,
         afterHistoryProjectionReserved = afterHistoryProjectionReserved,
     )
+
+    private suspend fun newAnswerFixture(
+        databaseName: String,
+        historyRoot: File,
+        assetsRoot: File,
+        scope: CoroutineScope,
+        runtime: AgentRuntime,
+        afterHistoryProjectionReserved: suspend () -> Unit = {},
+    ): AnswerFixture {
+        context.deleteDatabase(databaseName)
+        val database = ElymBotDatabase.open(context, databaseName)
+        try {
+            database.personaDao().insert(testPersona())
+            val history = JsonlSessionHistoryStore(historyRoot)
+            val repository = repository(
+                database = database,
+                history = history,
+                assetsRoot = assetsRoot,
+                afterHistoryProjectionReserved = afterHistoryProjectionReserved,
+            )
+            repository.initialize()
+            val session = requireNotNull(database.conversationDao().getMain())
+            database.modelConfigurationDao().upsertService(
+                ModelServiceEntity(
+                    id = "fixture-model-service",
+                    provider = "fixture",
+                    name = "Fixture model",
+                    baseUrl = "http://127.0.0.1:1",
+                    modelId = "fixture-model",
+                    catalogValue = "",
+                ),
+            )
+            database.modelConfigurationDao().upsertAssignment(
+                ModelAssignmentEntity(ModelRole.Text.name, "fixture-model-service", "fixture-model"),
+            )
+            val service = ElymBotSessionService(
+                context = context,
+                repository = repository,
+                connectionProvider = RoomModelServiceConnectionProvider(repository),
+                modelGateway = FixtureModelGateway,
+                agentRuntime = runtime,
+                commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+                scope = scope,
+            )
+            return AnswerFixture(database, history, repository, service, session)
+        } catch (failure: Throwable) {
+            database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+            throw failure
+        }
+    }
+
+    private data class AnswerFixture(
+        val database: ElymBotDatabase,
+        val history: JsonlSessionHistoryStore,
+        val repository: ElymBotDataRepository,
+        val service: ElymBotSessionService,
+        val session: ConversationEntity,
+    )
+
+    private class AnswerControlRuntime(
+        private val respondToControl: suspend (AgentControlRequest) -> AgentControlResult = {
+            AgentControlResult.Accepted
+        },
+    ) : AgentRuntime, AgentRuntimeControl {
+        val runCount = AtomicInteger()
+        val deliveredNotifications = AtomicInteger()
+        val controlRequests = CopyOnWriteArrayList<AgentControlRequest>()
+        private val askUserReady = CompletableDeferred<AgentTurnInitiator?>()
+        private val answerApplied = CompletableDeferred<Unit>()
+        @Volatile var beforeControl: suspend (AgentControlRequest) -> Unit = {}
+
+        override fun run(request: com.elymbot.core.contract.AgentRequest) = flow {
+            runCount.incrementAndGet()
+            val key = AgentExecutionKey(
+                sessionId = request.sessionId,
+                executionId = request.executionId,
+                attemptId = request.attemptId,
+                turnSequence = request.turnSequence,
+            )
+            val accepted = request.replySubmitter.submit(
+                ReplySubmission(
+                    context = ReplySubmissionContext(
+                        sessionId = request.sessionId,
+                        executionId = request.executionId,
+                        attemptId = request.attemptId,
+                        turnSequence = request.turnSequence,
+                        toolStepOrdinal = 0,
+                        toolCallOrdinal = 0,
+                        toolCallId = "fixture-ask-user",
+                    ),
+                    messages = listOf(ReplyMessage("fixture question", suggestedDelayMillis = 0)),
+                ),
+            ) as? ReplySubmissionResult.Accepted ?: error("Fixture AskUser reply was not accepted.")
+            val lookup = request.replySubmitter as? AskUserReplyDeliveryLookup
+                ?: error("Host did not provide the durable AskUser delivery lookup.")
+            withTimeout(15_000L) {
+                while (!lookup.isReplyDelivered(key, accepted.messageIds.single())) delay(10L)
+            }
+            emit(AgentEvent.Snapshot(AgentExecutionSnapshot(key, AgentExecutionPhase.WAITING_FOR_ANSWER)))
+            askUserReady.complete(request.turnInitiator)
+            answerApplied.await()
+            emit(AgentEvent.Snapshot(AgentExecutionSnapshot(key, AgentExecutionPhase.RUNNING)))
+            emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+        }
+
+        override suspend fun control(request: AgentControlRequest): AgentControlResult {
+            controlRequests += request
+            beforeControl(request)
+            val result = respondToControl(request)
+            if (result == AgentControlResult.Accepted) answerApplied.complete(Unit)
+            return result
+        }
+
+        override suspend fun notifyAskUserReplyDelivered(
+            executionKey: AgentExecutionKey,
+            submissionMessageId: String,
+        ): AgentControlResult {
+            deliveredNotifications.incrementAndGet()
+            return AgentControlResult.Accepted
+        }
+
+        suspend fun awaitAskUser(): AgentTurnInitiator? = withTimeout(15_000L) { askUserReady.await() }
+    }
 
     private suspend fun awaitReplyProjection(
         database: ElymBotDatabase,

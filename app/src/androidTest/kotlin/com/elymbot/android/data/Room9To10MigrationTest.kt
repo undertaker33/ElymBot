@@ -17,20 +17,20 @@ import org.junit.runner.RunWith
 @SdkSuppress(minSdkVersion = 34)
 class Room9To10MigrationTest {
     @Test
-    fun migrationAddsNullableScheduledTaskIdAndPreservesExistingMessage() = runBlocking {
+    fun migrationFromVersion9RunsThroughCurrentAndRetiresHistorySafely() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val databaseName = "room-9-to-10-" + UUID.randomUUID() + ".db"
+        val databaseName = "room-9-to-current-" + UUID.randomUUID() + ".db"
         var openDatabase: ElymBotDatabase? = null
 
         try {
-            val version10Database = ElymBotDatabase.open(context, databaseName)
-            openDatabase = version10Database
+            val currentSchemaDatabase = ElymBotDatabase.open(context, databaseName)
+            openDatabase = currentSchemaDatabase
 
             val personaId = "migration-persona"
             val sessionId = "migration-session"
             val messageId = "migration-message"
             val now = System.currentTimeMillis()
-            version10Database.personaDao().insert(
+            currentSchemaDatabase.personaDao().insert(
                 PersonaEntity(
                     id = personaId,
                     name = "Migration",
@@ -47,7 +47,7 @@ class Room9To10MigrationTest {
                     sortOrder = 0,
                 ),
             )
-            version10Database.conversationDao().insert(
+            currentSchemaDatabase.conversationDao().insert(
                 ConversationEntity(
                     id = sessionId,
                     kind = "MAIN",
@@ -61,7 +61,7 @@ class Room9To10MigrationTest {
                     lastActivityAt = now,
                 ),
             )
-            version10Database.turnDao().insert(
+            currentSchemaDatabase.turnDao().insert(
                 TurnEntity(
                     sessionId = sessionId,
                     sequence = 1L,
@@ -81,7 +81,7 @@ class Room9To10MigrationTest {
                     retryable = false,
                 ),
             )
-            version10Database.messageDao().insert(
+            currentSchemaDatabase.messageDao().insert(
                 MessageEntity(
                     id = messageId,
                     sessionId = sessionId,
@@ -94,8 +94,24 @@ class Room9To10MigrationTest {
                     author = null,
                 ),
             )
+            currentSchemaDatabase.replySubmissionDao().insert(
+                ReplySubmissionEntity(
+                    messageId = messageId,
+                    sessionId = sessionId,
+                    turnSequence = 1L,
+                    executionId = "migration-execution",
+                    attemptId = "migration-attempt",
+                    toolStepOrdinal = 0,
+                    toolCallOrdinal = 0,
+                    messageOrdinal = 0,
+                    toolCallId = "migration-tool-call",
+                    suggestedDelayMillis = 0L,
+                    historyVisibilityTargetKey = "app:transcript",
+                    acceptedAtEpochMillis = now,
+                ),
+            )
 
-            version10Database.close()
+            currentSchemaDatabase.close()
             openDatabase = null
 
             val sqliteDatabase = SQLiteDatabase.openDatabase(
@@ -105,7 +121,10 @@ class Room9To10MigrationTest {
             )
             try {
                 sqliteDatabase.execSQL("ALTER TABLE messages DROP COLUMN scheduledTaskId")
+                sqliteDatabase.execSQL("ALTER TABLE conversations DROP COLUMN historyRestoreCheckpointId")
+                sqliteDatabase.execSQL("DROP TABLE `session_control_intents`")
                 sqliteDatabase.execSQL("PRAGMA user_version = 9")
+                assertEquals(9, userVersion(sqliteDatabase))
             } finally {
                 sqliteDatabase.close()
             }
@@ -115,11 +134,24 @@ class Room9To10MigrationTest {
             val retainedMessage = migratedDatabase.messageDao().get(messageId)
 
             assertNotNull(retainedMessage)
-            assertEquals("Message retained through migration", retainedMessage?.text)
+            assertEquals("RETIRED", retainedMessage?.category)
+            assertEquals("", retainedMessage?.text)
             assertNull(retainedMessage?.scheduledTaskId)
+            assertNotNull(migratedDatabase.replySubmissionDao().get(messageId))
+            val currentVersion = migratedDatabase.openHelper.readableDatabase.query("PRAGMA user_version").use { cursor ->
+                check(cursor.moveToFirst())
+                cursor.getInt(0)
+            }
+            assertEquals(12, currentVersion)
         } finally {
             openDatabase?.close()
             context.deleteDatabase(databaseName)
         }
     }
+
+    private fun userVersion(database: SQLiteDatabase): Int =
+        database.rawQuery("PRAGMA user_version", null).use { cursor ->
+            check(cursor.moveToFirst())
+            cursor.getInt(0)
+        }
 }

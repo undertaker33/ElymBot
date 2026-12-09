@@ -13,6 +13,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ConversationEntity::class,
         TurnEntity::class,
         MessageEntity::class,
+        SessionControlIntentEntity::class,
         AttachmentEntity::class,
         CheckpointEntity::class,
         HistorySummaryEntity::class,
@@ -35,7 +36,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 11,
+    version = 12,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -44,6 +45,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
     abstract fun turnDao(): TurnDao
     abstract fun messageDao(): MessageDao
+    abstract fun sessionControlIntentDao(): SessionControlIntentDao
     abstract fun attachmentDao(): AttachmentDao
     abstract fun checkpointDao(): CheckpointDao
     abstract fun historySummaryDao(): HistorySummaryDao
@@ -411,6 +413,42 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `session_control_intents` (
+                        `controlId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `executionId` TEXT NOT NULL,
+                        `attemptId` TEXT NOT NULL,
+                        `turnSequence` INTEGER NOT NULL,
+                        `principalChannelId` TEXT NOT NULL,
+                        `principalConversationId` TEXT NOT NULL,
+                        `principalAccountId` TEXT,
+                        `principalActorId` TEXT,
+                        `action` TEXT NOT NULL,
+                        `messageText` TEXT,
+                        `createdAtEpochMillis` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `resultCode` TEXT,
+                        `updatedAtEpochMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`controlId`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                database.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_session_control_intents_sessionId_status_createdAtEpochMillis` " +
+                        "ON `session_control_intents` (`sessionId`, `status`, `createdAtEpochMillis`)",
+                )
+                database.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_session_control_intents_sessionId_executionId_attemptId_turnSequence` " +
+                        "ON `session_control_intents` (`sessionId`, `executionId`, `attemptId`, `turnSequence`)",
+                )
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -426,6 +464,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_8_9,
                     MIGRATION_9_10,
                     MIGRATION_10_11,
+                    MIGRATION_11_12,
                 )
                 .build()
     }

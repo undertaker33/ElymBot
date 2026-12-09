@@ -28,8 +28,8 @@ class Room10To11MigrationTest {
         var openDatabase: ElymBotDatabase? = null
 
         try {
-            val version11Database = ElymBotDatabase.open(context, databaseName)
-            openDatabase = version11Database
+            val currentSchemaDatabase = ElymBotDatabase.open(context, databaseName)
+            openDatabase = currentSchemaDatabase
             val now = System.currentTimeMillis()
             val sessionId = "migration-session-$token"
             val platformSessionId = "migration-platform-session-$token"
@@ -46,7 +46,7 @@ class Room10To11MigrationTest {
             val commandSendingMessageId = "command-sending-$token"
             val replyMessageId = "reply-$token"
 
-            version11Database.personaDao().insert(
+            currentSchemaDatabase.personaDao().insert(
                 PersonaEntity(
                     id = personaId,
                     name = "Migration fixture",
@@ -63,8 +63,8 @@ class Room10To11MigrationTest {
                     sortOrder = 0,
                 ),
             )
-            version11Database.personaTagDao().insert(PersonaTagEntity("fixture", 0))
-            version11Database.conversationDao().insert(
+            currentSchemaDatabase.personaTagDao().insert(PersonaTagEntity("fixture", 0))
+            currentSchemaDatabase.conversationDao().insert(
                 ConversationEntity(
                     id = sessionId,
                     kind = "MAIN",
@@ -78,7 +78,7 @@ class Room10To11MigrationTest {
                     lastActivityAt = now,
                 ),
             )
-            version11Database.conversationDao().insert(
+            currentSchemaDatabase.conversationDao().insert(
                 ConversationEntity(
                     id = platformSessionId,
                     kind = "DEDICATED",
@@ -92,7 +92,7 @@ class Room10To11MigrationTest {
                     lastActivityAt = now,
                 ),
             )
-            version11Database.turnDao().insert(
+            currentSchemaDatabase.turnDao().insert(
                 TurnEntity(
                     sessionId = sessionId,
                     sequence = 5,
@@ -112,7 +112,7 @@ class Room10To11MigrationTest {
                     retryable = true,
                 ),
             )
-            version11Database.turnDao().insert(
+            currentSchemaDatabase.turnDao().insert(
                 TurnEntity(
                     sessionId = platformSessionId,
                     sequence = 3,
@@ -132,7 +132,7 @@ class Room10To11MigrationTest {
                     retryable = true,
                 ),
             )
-            version11Database.messageDao().insertAll(
+            currentSchemaDatabase.messageDao().insertAll(
                 listOf(
                     MessageEntity(
                         id = "history-$token",
@@ -169,7 +169,7 @@ class Room10To11MigrationTest {
                     ),
                 ),
             )
-            version11Database.attachmentDao().insert(
+            currentSchemaDatabase.attachmentDao().insert(
                 AttachmentEntity(
                     id = "attachment-$token",
                     messageId = "history-$token",
@@ -178,19 +178,19 @@ class Room10To11MigrationTest {
                     byteSize = 3,
                 ),
             )
-            version11Database.checkpointDao().insert(
+            currentSchemaDatabase.checkpointDao().insert(
                 CheckpointEntity("legacy-checkpoint-$token", sessionId, 1, 5, 1, now),
             )
-            version11Database.checkpointDao().insert(
+            currentSchemaDatabase.checkpointDao().insert(
                 CheckpointEntity("legacy-platform-checkpoint-$token", platformSessionId, 1, 3, 1, now),
             )
-            version11Database.historySummaryDao().insert(
+            currentSchemaDatabase.historySummaryDao().insert(
                 HistorySummaryEntity("summary-$token", sessionId, 1, 5, "synthetic summary", now),
             )
-            version11Database.historySummaryDao().insert(
+            currentSchemaDatabase.historySummaryDao().insert(
                 HistorySummaryEntity("platform-summary-$token", platformSessionId, 1, 3, "synthetic platform summary", now),
             )
-            version11Database.replySubmissionDao().insert(
+            currentSchemaDatabase.replySubmissionDao().insert(
                 ReplySubmissionEntity(
                     messageId = replyMessageId,
                     sessionId = sessionId,
@@ -206,7 +206,7 @@ class Room10To11MigrationTest {
                     acceptedAtEpochMillis = now,
                 ),
             )
-            version11Database.replyDeliveryDao().insertAll(
+            currentSchemaDatabase.replyDeliveryDao().insertAll(
                 listOf(
                     migrationDelivery("pending-$token", replyMessageId, "app:transcript", "PENDING", now),
                     migrationDelivery("sending-$token", replyMessageId, "platform:test", "SENDING", now),
@@ -216,7 +216,7 @@ class Room10To11MigrationTest {
                         .copy(remoteMessageId = "remote-delivered-$token"),
                 ),
             )
-            version11Database.platformRouteDao().insertBinding(
+            currentSchemaDatabase.platformRouteDao().insertBinding(
                 PlatformConversationBindingEntity(
                     pluginId = pluginId,
                     installationInstanceId = installationId,
@@ -230,7 +230,7 @@ class Room10To11MigrationTest {
                     updatedAtEpochMillis = now,
                 ),
             )
-            version11Database.platformRouteDao().upsertOwnerBinding(
+            currentSchemaDatabase.platformRouteDao().upsertOwnerBinding(
                 PlatformOwnerBindingEntity(
                     pluginId = pluginId,
                     installationInstanceId = installationId,
@@ -243,7 +243,7 @@ class Room10To11MigrationTest {
                     updatedAtEpochMillis = now,
                 ),
             )
-            version11Database.platformRouteDao().insertInbound(
+            currentSchemaDatabase.platformRouteDao().insertInbound(
                 migrationInbound(
                     id = "inbox-$token",
                     pluginId = pluginId,
@@ -261,7 +261,7 @@ class Room10To11MigrationTest {
                     now = now,
                 ),
             )
-            version11Database.platformRouteDao().insertInbound(
+            currentSchemaDatabase.platformRouteDao().insertInbound(
                 migrationInbound(
                     id = "stored-context-inbox-$token",
                     pluginId = pluginId,
@@ -278,7 +278,7 @@ class Room10To11MigrationTest {
                     now = now - 500,
                 ),
             )
-            version11Database.platformRouteDao().insertInbound(
+            currentSchemaDatabase.platformRouteDao().insertInbound(
                 migrationInbound(
                     id = "running-inbox-$token",
                     pluginId = pluginId,
@@ -295,7 +295,7 @@ class Room10To11MigrationTest {
                     now = now,
                 ),
             )
-            version11Database.platformRouteDao().insertInbound(
+            currentSchemaDatabase.platformRouteDao().insertInbound(
                 migrationInbound(
                     id = "command-pending-inbox-$token",
                     pluginId = pluginId,
@@ -313,7 +313,7 @@ class Room10To11MigrationTest {
                     now = now,
                 ),
             )
-            version11Database.platformRouteDao().insertInbound(
+            currentSchemaDatabase.platformRouteDao().insertInbound(
                 migrationInbound(
                     id = "command-sending-inbox-$token",
                     pluginId = pluginId,
@@ -331,7 +331,7 @@ class Room10To11MigrationTest {
                     now = now,
                 ),
             )
-            version11Database.platformRouteDao().insertInboundSegments(
+            currentSchemaDatabase.platformRouteDao().insertInboundSegments(
                 listOf(
                     PlatformInboundSegmentEntity(
                         inboxId = "stored-context-inbox-$token",
@@ -348,7 +348,7 @@ class Room10To11MigrationTest {
                     ),
                 ),
             )
-            version11Database.modelConfigurationDao().upsertService(
+            currentSchemaDatabase.modelConfigurationDao().upsertService(
                 ModelServiceEntity(
                     id = "migration-model-$token",
                     provider = "fixture-provider",
@@ -358,15 +358,15 @@ class Room10To11MigrationTest {
                     catalogValue = "[]",
                 ),
             )
-            version11Database.modelConfigurationDao().upsertAssignment(
+            currentSchemaDatabase.modelConfigurationDao().upsertAssignment(
                 ModelAssignmentEntity("PRIMARY", "migration-model-$token", "fixture-model"),
             )
             val syntheticIv = byteArrayOf(1, 2, 3)
             val syntheticCiphertext = byteArrayOf(4, 5, 6)
-            version11Database.credentialDao().upsert(
+            currentSchemaDatabase.credentialDao().upsert(
                 CredentialEntity("migration-model-$token", syntheticIv, syntheticCiphertext),
             )
-            version11Database.scheduledTaskRunInboxDao().insertIfAbsent(
+            currentSchemaDatabase.scheduledTaskRunInboxDao().insertIfAbsent(
                 ScheduledTaskRunInboxEntity(
                     runId = "scheduled-run-$token",
                     taskId = "scheduled-task-$token",
@@ -385,7 +385,7 @@ class Room10To11MigrationTest {
                 ),
             )
 
-            version11Database.close()
+            currentSchemaDatabase.close()
             openDatabase = null
 
             val sqliteDatabase = SQLiteDatabase.openDatabase(
@@ -394,11 +394,14 @@ class Room10To11MigrationTest {
                 SQLiteDatabase.OPEN_READWRITE,
             )
             try {
-                assertEquals(11, userVersion(sqliteDatabase))
+                assertEquals(12, userVersion(sqliteDatabase))
                 assertTrue(hasColumn(sqliteDatabase, "conversations", "historyRestoreCheckpointId"))
-                // The committed v10 schema predates this sole v11 column.
+                assertTrue(hasTable(sqliteDatabase, "session_control_intents"))
+                // Version 10 predates both the restore marker and session control intents.
                 sqliteDatabase.execSQL("ALTER TABLE `conversations` DROP COLUMN `historyRestoreCheckpointId`")
+                sqliteDatabase.execSQL("DROP TABLE `session_control_intents`")
                 assertFalse(hasColumn(sqliteDatabase, "conversations", "historyRestoreCheckpointId"))
+                assertFalse(hasTable(sqliteDatabase, "session_control_intents"))
                 sqliteDatabase.execSQL("PRAGMA user_version = 10")
                 assertEquals(10, userVersion(sqliteDatabase))
             } finally {
@@ -407,6 +410,11 @@ class Room10To11MigrationTest {
 
             val migratedDatabase = ElymBotDatabase.open(context, databaseName)
             openDatabase = migratedDatabase
+            val currentVersion = migratedDatabase.openHelper.readableDatabase.query("PRAGMA user_version").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                cursor.getInt(0)
+            }
+            assertEquals(12, currentVersion)
             val conversation = migratedDatabase.conversationDao().get(sessionId)
             val platformConversation = migratedDatabase.conversationDao().get(platformSessionId)
             val retiredRunningTurn = migratedDatabase.turnDao().get(sessionId, 5)
@@ -626,6 +634,12 @@ class Room10To11MigrationTest {
         }
         return found
     }
+
+    private fun hasTable(database: SQLiteDatabase, table: String): Boolean =
+        database.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            arrayOf(table),
+        ).use { cursor -> cursor.moveToFirst() }
 
     private fun migrationDelivery(
         id: String,

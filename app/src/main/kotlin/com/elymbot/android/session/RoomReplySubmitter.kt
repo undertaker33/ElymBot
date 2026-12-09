@@ -7,7 +7,10 @@ import com.elymbot.android.data.ReplyDeliveryEntity
 import com.elymbot.android.data.ReplyDeliveryStatus
 import com.elymbot.android.data.ReplyDeliveryTargetKind
 import com.elymbot.android.data.ReplySubmissionEntity
+import com.elymbot.android.data.MESSAGE_CATEGORY_PROJECTED_REPLY
 import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.AgentExecutionKey
+import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.ReplyFailureCode
 import com.elymbot.core.contract.ReplyMessage
 import com.elymbot.core.contract.ReplyRejectionCode
@@ -53,7 +56,40 @@ internal class RoomReplySubmitter(
         )
     },
     private val now: () -> Long = System::currentTimeMillis,
-) : ReplySubmitter {
+) : ReplySubmitter, AskUserReplyDeliveryLookup {
+    override suspend fun isReplyDelivered(
+        executionKey: AgentExecutionKey,
+        submissionMessageId: String,
+    ): Boolean = database.withTransaction {
+        val submission = database.replySubmissionDao().get(submissionMessageId) ?: return@withTransaction false
+        if (submission.sessionId != executionKey.sessionId ||
+            submission.executionId != executionKey.executionId ||
+            submission.attemptId != executionKey.attemptId ||
+            submission.turnSequence != executionKey.turnSequence
+        ) {
+            return@withTransaction false
+        }
+        val turn = database.turnDao().get(submission.sessionId, submission.turnSequence)
+            ?: return@withTransaction false
+        if (turn.executionId != executionKey.executionId || turn.attemptId != executionKey.attemptId ||
+            turn.status != RUNNING ||
+            database.retiredReplyDao().isRetired(submission.sessionId, submission.executionId, submission.attemptId)
+        ) {
+            return@withTransaction false
+        }
+        val message = database.messageDao().get(submissionMessageId) ?: return@withTransaction false
+        if (message.sessionId != executionKey.sessionId ||
+            message.turnSequence != executionKey.turnSequence ||
+            message.role != MESSAGE_ROLE_ASSISTANT ||
+            message.category != MESSAGE_CATEGORY_PROJECTED_REPLY
+        ) {
+            return@withTransaction false
+        }
+        database.replyDeliveryDao().forMessage(submissionMessageId).any { delivery ->
+            delivery.historyVisibilityGate && delivery.status == ReplyDeliveryStatus.DELIVERED.name
+        }
+    }
+
     override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult {
         if (!submission.isValid()) return ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
 
