@@ -14,17 +14,36 @@ import kotlinx.coroutines.sync.withLock
 /** Single-writer control mailbox polled by the active run only at safe boundaries. */
 internal class AgentControlCoordinator(
     private val executionKey: AgentExecutionKey,
+    initialPhase: AgentExecutionPhase = AgentExecutionPhase.RUNNING,
+    initialAcceptedControlIds: List<String> = emptyList(),
+    initialPendingAskUserSubmissionId: String? = null,
+    initialAskUserDeliveryConfirmed: Boolean = false,
+    initialLastDeliveredAskUserSubmissionId: String? = null,
 ) {
     private val lock = Mutex()
     private val signal = Channel<Unit>(Channel.CONFLATED)
-    private val acceptedControlIds = linkedSetOf<String>()
-    private var phase = AgentExecutionPhase.RUNNING
+    private val acceptedControlIds = linkedSetOf<String>().apply { addAll(initialAcceptedControlIds) }
+    private var phase = initialPhase
     private var pending: AgentControlRequest? = null
     private var stopRequested = false
-    private var askUserReplyPending: Boolean = false
-    private var expectedAskUserReplyMessageId: String? = null
-    private var lastAskUserReplyMessageId: String? = null
-    private var askUserReplyDelivered = false
+    private var askUserReplyPending: Boolean = initialPendingAskUserSubmissionId != null
+    private var expectedAskUserReplyMessageId: String? = initialPendingAskUserSubmissionId
+    private var lastAskUserReplyMessageId: String? = initialLastDeliveredAskUserSubmissionId
+    private var askUserReplyDelivered: Boolean = initialAskUserDeliveryConfirmed
+
+    init {
+        require(initialAcceptedControlIds.size <= MAX_CONTROL_IDS_PER_EXECUTION)
+        require(initialAcceptedControlIds.all(String::isNotBlank))
+        require(initialAcceptedControlIds.toSet().size == initialAcceptedControlIds.size)
+        require(initialPendingAskUserSubmissionId == null || initialPendingAskUserSubmissionId.isNotBlank())
+        require(initialLastDeliveredAskUserSubmissionId == null || initialLastDeliveredAskUserSubmissionId.isNotBlank())
+        require(initialPhase == AgentExecutionPhase.RUNNING || initialPhase == AgentExecutionPhase.PAUSED ||
+            initialPhase == AgentExecutionPhase.WAITING_FOR_ANSWER)
+        if (initialPhase == AgentExecutionPhase.WAITING_FOR_ANSWER) {
+            require(initialPendingAskUserSubmissionId == null)
+            require(initialLastDeliveredAskUserSubmissionId != null)
+        }
+    }
 
     /** The caller must authenticate the principal before submitting this host-authorized DTO. */
     suspend fun submit(request: AgentControlRequest): AgentControlResult = lock.withLock {
@@ -148,6 +167,17 @@ internal class AgentControlCoordinator(
 
     suspend fun currentPhase(): AgentExecutionPhase = lock.withLock { phase }
 
+    suspend fun checkpointState(): AgentControlCheckpointState? = lock.withLock {
+        if (pending != null || stopRequested) return@withLock null
+        AgentControlCheckpointState(
+            phase = phase,
+            acceptedControlIds = acceptedControlIds.toList(),
+            pendingAskUserSubmissionId = expectedAskUserReplyMessageId.takeIf { askUserReplyPending },
+            askUserDeliveryConfirmed = askUserReplyDelivered,
+            lastDeliveredAskUserSubmissionId = lastAskUserReplyMessageId,
+        )
+    }
+
     /** Wakes the run owner so it can inspect a queued control at its next safe point. */
     suspend fun awaitSignal() {
         signal.receive()
@@ -245,3 +275,11 @@ internal sealed interface AgentControlDirective {
 
     data class Steer(val message: AgentMessage) : AgentControlDirective
 }
+
+internal data class AgentControlCheckpointState(
+    val phase: AgentExecutionPhase,
+    val acceptedControlIds: List<String>,
+    val pendingAskUserSubmissionId: String?,
+    val askUserDeliveryConfirmed: Boolean,
+    val lastDeliveredAskUserSubmissionId: String?,
+)

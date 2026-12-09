@@ -7,6 +7,9 @@ import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentControlRejection
 import com.elymbot.core.contract.AgentControlRequest
 import com.elymbot.core.contract.AgentControlResult
+import com.elymbot.core.contract.AgentContinuationCheckpoint
+import com.elymbot.core.contract.AgentContinuationStore
+import com.elymbot.core.contract.AgentContinuationSuspension
 import com.elymbot.core.contract.AgentFailure
 import com.elymbot.core.contract.AgentFailureKind
 import com.elymbot.core.contract.AgentExecutionKey
@@ -16,6 +19,7 @@ import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
+import com.elymbot.core.contract.AgentRuntimeContinuation
 import com.elymbot.core.contract.AgentRuntimeControl
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.AskUserReplyDeliveryLookup
@@ -61,11 +65,14 @@ import java.time.Clock
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -97,7 +104,8 @@ class ReActAgentRuntime(
     private val toolTimeoutMillis: Long = ToolRegistry.DEFAULT_TOOL_TIMEOUT_MILLIS,
     private val turnTimeoutMillis: Long = DEFAULT_TURN_TIMEOUT_MILLIS,
     private val clock: Clock = Clock.systemUTC(),
-) : AgentRuntime, AgentRuntimeControl {
+    private val continuationStore: AgentContinuationStore? = null,
+) : AgentRuntime, AgentRuntimeControl, AgentRuntimeContinuation {
     private val activeControls = ConcurrentHashMap<AgentExecutionKey, AgentControlCoordinator>()
 
     init {
@@ -107,8 +115,83 @@ class ReActAgentRuntime(
         require(turnTimeoutMillis > 0)
     }
 
-    override fun run(request: AgentRequest): Flow<AgentEvent> = channelFlow {
-        val coordinator = AgentControlCoordinator(request.executionKey)
+    override fun run(request: AgentRequest): Flow<AgentEvent> = runInternal(request, restore = false)
+
+    override fun resume(request: AgentRequest): Flow<AgentEvent> = runInternal(request, restore = true)
+
+    private fun runInternal(request: AgentRequest, restore: Boolean): Flow<AgentEvent> = channelFlow {
+        val restoredCheckpoint = if (restore) {
+            val store = continuationStore
+            if (store == null || activeControls.containsKey(request.executionKey)) {
+                null
+            } else {
+                try {
+                    store.read(request.executionKey)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } else {
+            null
+        }
+        if (restore && (restoredCheckpoint == null || !restoredCheckpoint.matches(request))) {
+            send(
+                AgentEvent.Snapshot(
+                    AgentExecutionSnapshot(
+                        executionKey = request.executionKey,
+                        phase = AgentExecutionPhase.FAILED,
+                        failureKind = AgentFailureKind.INTERNAL,
+                    ),
+                ),
+            )
+            send(
+                finished(
+                    request,
+                    AgentTerminalStatus.FAILED,
+                    AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+                ),
+            )
+            return@channelFlow
+        }
+        val restoreBudgetFailureKind = restoredCheckpoint?.let { checkpoint ->
+            when {
+                checkpoint.toolCallCount > minOf(maxToolCalls, checkpoint.maxToolCalls) -> AgentFailureKind.TOOL_LIMIT
+                checkpoint.modelCallCount > minOf(maxModelCalls, checkpoint.maxModelCalls) -> {
+                    AgentFailureKind.EXECUTION_LIMIT
+                }
+
+                else -> null
+            }
+        }
+        if (restore && restoreBudgetFailureKind != null) {
+            send(
+                AgentEvent.Snapshot(
+                    AgentExecutionSnapshot(
+                        executionKey = request.executionKey,
+                        phase = AgentExecutionPhase.FAILED,
+                        failureKind = restoreBudgetFailureKind,
+                    ),
+                ),
+            )
+            send(
+                finished(
+                    request,
+                    AgentTerminalStatus.FAILED,
+                    AgentFailure(restoreBudgetFailureKind, retryable = false),
+                ),
+            )
+            return@channelFlow
+        }
+        val coordinator = AgentControlCoordinator(
+            executionKey = request.executionKey,
+            initialPhase = restoredCheckpoint?.toExecutionPhase() ?: AgentExecutionPhase.RUNNING,
+            initialAcceptedControlIds = restoredCheckpoint?.acceptedControlIds.orEmpty(),
+            initialPendingAskUserSubmissionId = restoredCheckpoint?.pendingAskUserSubmissionId,
+            initialAskUserDeliveryConfirmed = restoredCheckpoint?.pendingAskUserDeliveryConfirmed ?: false,
+            initialLastDeliveredAskUserSubmissionId = restoredCheckpoint?.lastDeliveredAskUserSubmissionId,
+        )
         if (activeControls.putIfAbsent(request.executionKey, coordinator) != null) {
             send(
                 AgentEvent.Snapshot(
@@ -129,8 +212,8 @@ class ReActAgentRuntime(
             return@channelFlow
         }
         val ownerJob = currentCoroutineContext()[Job]
-        var modelCallCount = 0
-        var toolCallCount = 0
+        var modelCallCount = restoredCheckpoint?.modelCallCount ?: 0
+        var toolCallCount = restoredCheckpoint?.toolCallCount ?: 0
         var activeToolCall = false
         var terminalPhase: AgentExecutionPhase? = null
         suspend fun emitSnapshot(phase: AgentExecutionPhase, failureKind: AgentFailureKind? = null) {
@@ -180,10 +263,12 @@ class ReActAgentRuntime(
             )
         }
         try {
-            emitSnapshot(AgentExecutionPhase.RUNNING)
+            emitSnapshot(restoredCheckpoint?.toExecutionPhase() ?: AgentExecutionPhase.RUNNING)
             val successfullySilent = runTurn(
                 originalRequest = request,
                 coordinator = coordinator,
+                restoredCheckpoint = restoredCheckpoint,
+                continuationStore = continuationStore,
                 emitEvent = { event -> send(event) },
                 emitProgressSnapshot = { models, tools, active ->
                     modelCallCount = models
@@ -239,81 +324,56 @@ class ReActAgentRuntime(
     private suspend fun runTurn(
         originalRequest: AgentRequest,
         coordinator: AgentControlCoordinator,
+        restoredCheckpoint: AgentContinuationCheckpoint?,
+        continuationStore: AgentContinuationStore?,
         emitEvent: suspend (AgentEvent) -> Unit,
         emitProgressSnapshot: suspend (modelCalls: Int, toolCalls: Int, activeToolCall: Boolean) -> Unit,
         emitPhaseSnapshot: suspend (phase: AgentExecutionPhase) -> Unit,
     ): Boolean {
         val localTimeInstruction = localTimeInstruction(originalRequest)
-        val request = prepareVision(originalRequest, coordinator, emitPhaseSnapshot)
-        val askUserDeliveryLookup = request.replySubmitter as? AskUserReplyDeliveryLookup
-        // UNKNOWN means there is no capability evidence, not that the provider refused tools.
-        if (request.primaryModel.capabilities.structuredToolCalls == CapabilityStatus.UNSUPPORTED) {
-            throw AgentRunFailure(
-                AgentTerminalStatus.FAILED,
-                AgentFailure(AgentFailureKind.MODEL_REJECTED, retryable = false),
-            )
-        }
-        val replyToolSource = ReplyToolSource(request.replySubmitter)
-        val registrations = buildList {
-            addAll(request.toolRegistrations)
-            add(ToolRegistration(replyToolSource))
-            add(ToolRegistration(HistoryReadToolSource(historyReader)))
-            request.toolResultStore?.let { store ->
-                add(ToolRegistration(ToolResultReadToolSource(store)))
-            }
-            if (askUserDeliveryLookup != null) {
-                add(ToolRegistration(AskUserQuestionToolSource(request.replySubmitter)))
-            }
-        }
-        val registry = try {
-            ToolRegistry(
-                sources = request.toolSources,
-                executionTimeoutMillis = toolTimeoutMillis,
-                registrations = registrations,
-                accessPolicy = request.toolAccessPolicy,
-                resultMaterializer = DefaultToolResultMaterializer(store = request.toolResultStore),
-            )
-        } catch (_: IllegalArgumentException) {
-            throw AgentRunFailure(
-                AgentTerminalStatus.FAILED,
-                AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
-            )
-        }
-        val toolAccessContext = ToolAccessContext(
-            scope = request.toolScope,
-            sessionId = request.sessionId,
-            executionId = request.executionId,
-            attemptId = request.attemptId,
-            turnSequence = request.turnSequence,
-            historyUpperBoundExclusive = request.historyUpperBoundExclusive,
-            inputMessage = request.inputMessage,
-        ).withTurnInitiator(request.turnInitiator)
+        var request = originalRequest
+        val askUserDeliveryLookup = originalRequest.replySubmitter as? AskUserReplyDeliveryLookup
+        lateinit var replyToolSource: ReplyToolSource
+        lateinit var registry: ToolRegistry
+        lateinit var toolAccessContext: ToolAccessContext
         var queryReceipts = emptySet<ToolQueryReceipt>()
-        val batches = mutableListOf<List<ModelMessage>>()
-        var toolBatchSummary: String? = null
-        var modelCalls = 0
-        var toolCalls = 0
-        var toolStepOrdinal = 0
-        var replyToolAttempted = false
-        var acceptedReplies = 0
-        var missingReplyCorrectionUsed = false
-        var repairableReplyCorrectionUsed = false
-        var replyCorrectionInstruction: String? = null
-        var unresolvedReplyRejection = false
-        var acceptedReplyTailSafeToClose = false
-        var contextRecoveryUsed = false
+        val batches = restoredCheckpoint?.closedBatches.orEmpty().mapTo(mutableListOf()) { it.toList() }
+        var toolBatchSummary: String? = restoredCheckpoint?.toolBatchSummary
+        val maxModelCalls = minOf(this.maxModelCalls, restoredCheckpoint?.maxModelCalls ?: this.maxModelCalls)
+        val maxToolCalls = minOf(this.maxToolCalls, restoredCheckpoint?.maxToolCalls ?: this.maxToolCalls)
+        var modelCalls = restoredCheckpoint?.modelCallCount ?: 0
+        var toolCalls = restoredCheckpoint?.toolCallCount ?: 0
+        var toolStepOrdinal = restoredCheckpoint?.toolStepOrdinal ?: 0
+        var replyToolAttempted = restoredCheckpoint?.replyToolAttempted ?: false
+        var acceptedReplies = restoredCheckpoint?.acceptedReplyCount ?: 0
+        val acceptedReplyTextSequences = restoredCheckpoint?.acceptedReplyTextSequences
+            .orEmpty()
+            .mapTo(mutableListOf()) { it.toList() }
+        var missingReplyCorrectionUsed = restoredCheckpoint?.missingReplyCorrectionUsed ?: false
+        var repairableReplyCorrectionUsed = restoredCheckpoint?.repairableReplyCorrectionUsed ?: false
+        var replyCorrectionInstruction: String? = restoredCheckpoint?.replyCorrectionInstruction
+        var unresolvedReplyRejection = restoredCheckpoint?.unresolvedReplyRejection ?: false
+        var pendingAskUserReplyRejection = restoredCheckpoint?.pendingAskUserReplyRejection ?: false
+        var pendingAskUserReplyCorrectionAllowed =
+            restoredCheckpoint?.pendingAskUserReplyCorrectionAllowed ?: false
+        var restoredAskUserReplyRejectionPending =
+            restoredCheckpoint?.pendingAskUserReplyRejection ?: false
+        var acceptedReplyTailSafeToClose = restoredCheckpoint?.acceptedReplyTailSafeToClose ?: false
+        var contextRecoveryUsed = restoredCheckpoint?.contextRecoveryUsed ?: false
         val closeoutReserved = maxModelCalls >= 2 && maxToolCalls >= 2
         val normalModelCallLimit = if (closeoutReserved) maxModelCalls - 1 else maxModelCalls
         val normalToolCallLimit = if (closeoutReserved) maxToolCalls - 1 else maxToolCalls
-        var closeoutUsed = false
-        var toolCloseoutFailureKind: AgentFailureKind? = null
-        var consecutiveToolFailures = 0
-        var repeatedBatchCount = 0
-        var failureCorrectionIssued = false
-        var stagnationCorrectionIssued = false
-        var toolLoopCorrectionInstruction: String? = null
-        val recentBatchFingerprints = mutableListOf<String>()
-        val unknownEffectCallFingerprints = mutableSetOf<String>()
+        var closeoutUsed = restoredCheckpoint?.closeoutUsed ?: false
+        var toolCloseoutFailureKind: AgentFailureKind? = restoredCheckpoint?.toolCloseoutFailureKind
+        var consecutiveToolFailures = restoredCheckpoint?.consecutiveToolFailures ?: 0
+        var repeatedBatchCount = restoredCheckpoint?.repeatedBatchCount ?: 0
+        var failureCorrectionIssued = restoredCheckpoint?.failureCorrectionIssued ?: false
+        var stagnationCorrectionIssued = restoredCheckpoint?.stagnationCorrectionIssued ?: false
+        var toolLoopCorrectionInstruction: String? = restoredCheckpoint?.toolLoopCorrectionInstruction
+        val recentBatchFingerprints = restoredCheckpoint?.recentBatchFingerprints.orEmpty().toMutableList()
+        val unknownEffectCallFingerprints = restoredCheckpoint?.unknownEffectCallFingerprints.orEmpty().toMutableSet()
+        var checkpointBoundaryAvailable = true
+        var activeCheckpointId: String? = restoredCheckpoint?.checkpointId
 
         fun refreshToolLoopCorrection() {
             toolLoopCorrectionInstruction = listOfNotNull(
@@ -339,10 +399,111 @@ class ReActAgentRuntime(
             FINAL_REPLY_ONLY_CLOSEOUT.takeIf { closeoutOnly },
         ).joinToString("\n")
 
+        fun settlePendingAskUserReplyRejection() {
+            if (!pendingAskUserReplyRejection) return
+            val correctionAllowed = pendingAskUserReplyCorrectionAllowed &&
+                !repairableReplyCorrectionUsed && modelCalls < maxModelCalls
+            pendingAskUserReplyRejection = false
+            pendingAskUserReplyCorrectionAllowed = false
+            if (!correctionAllowed) throw protocolFailure()
+            repairableReplyCorrectionUsed = true
+            replyCorrectionInstruction = REJECTED_REPLY_CORRECTION
+        }
+
         fun loopFailure(kind: AgentFailureKind): AgentRunFailure = AgentRunFailure(
             AgentTerminalStatus.FAILED,
             AgentFailure(kind, retryable = false),
         )
+
+        suspend fun commitCheckpoint(suspension: AgentContinuationSuspension): Boolean {
+            val store = continuationStore ?: return true
+            if (!checkpointBoundaryAvailable) return true
+            val controlState = coordinator.checkpointState() ?: return false
+            val expectedPhase = when (suspension) {
+                AgentContinuationSuspension.PAUSED -> AgentExecutionPhase.PAUSED
+                AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING -> AgentExecutionPhase.RUNNING
+                AgentContinuationSuspension.WAITING_FOR_ANSWER -> AgentExecutionPhase.WAITING_FOR_ANSWER
+            }
+            if (controlState.phase != expectedPhase) return false
+            val checkpoint = AgentContinuationCheckpoint(
+                checkpointId = UUID.randomUUID().toString(),
+                executionKey = originalRequest.executionKey,
+                turnInitiator = originalRequest.turnInitiator,
+                requestFingerprint = requestFingerprint(originalRequest),
+                suspension = suspension,
+                closedBatches = batches.map { it.toList() },
+                toolBatchSummary = toolBatchSummary,
+                modelCallCount = modelCalls,
+                toolCallCount = toolCalls,
+                maxModelCalls = maxModelCalls,
+                maxToolCalls = maxToolCalls,
+                toolStepOrdinal = toolStepOrdinal,
+                replyToolAttempted = replyToolAttempted,
+                acceptedReplyCount = acceptedReplies,
+                acceptedReplyTextSequences = acceptedReplyTextSequences.map { it.toList() },
+                acceptedReplyTailSafeToClose = acceptedReplyTailSafeToClose,
+                unresolvedReplyRejection = unresolvedReplyRejection,
+                missingReplyCorrectionUsed = missingReplyCorrectionUsed,
+                repairableReplyCorrectionUsed = repairableReplyCorrectionUsed,
+                replyCorrectionInstruction = replyCorrectionInstruction,
+                contextRecoveryUsed = contextRecoveryUsed,
+                closeoutUsed = closeoutUsed,
+                toolCloseoutFailureKind = toolCloseoutFailureKind,
+                consecutiveToolFailures = consecutiveToolFailures,
+                repeatedBatchCount = repeatedBatchCount,
+                failureCorrectionIssued = failureCorrectionIssued,
+                stagnationCorrectionIssued = stagnationCorrectionIssued,
+                toolLoopCorrectionInstruction = toolLoopCorrectionInstruction,
+                recentBatchFingerprints = recentBatchFingerprints.toList(),
+                unknownEffectCallFingerprints = unknownEffectCallFingerprints.toSet(),
+                acceptedControlIds = controlState.acceptedControlIds,
+                pendingAskUserSubmissionId = controlState.pendingAskUserSubmissionId,
+                pendingAskUserDeliveryConfirmed = controlState.askUserDeliveryConfirmed,
+                lastDeliveredAskUserSubmissionId = controlState.lastDeliveredAskUserSubmissionId,
+                pendingAskUserReplyRejection = pendingAskUserReplyRejection,
+                pendingAskUserReplyCorrectionAllowed = pendingAskUserReplyCorrectionAllowed,
+            )
+            val committed = try {
+                store.commit(checkpoint)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!committed) throw loopFailure(AgentFailureKind.INTERNAL)
+            activeCheckpointId = checkpoint.checkpointId
+            val currentControlState = coordinator.checkpointState() ?: return false
+            return currentControlState.phase == expectedPhase &&
+                currentControlState.acceptedControlIds == controlState.acceptedControlIds
+        }
+
+        suspend fun claimActiveCheckpoint() {
+            val checkpointId = activeCheckpointId ?: return
+            val store = continuationStore ?: throw loopFailure(AgentFailureKind.INTERNAL)
+            val claimed = try {
+                store.claim(originalRequest.executionKey, checkpointId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!claimed) throw loopFailure(AgentFailureKind.INTERNAL)
+            activeCheckpointId = null
+        }
+
+        suspend fun discardActiveCheckpoint(stopMustWin: Boolean = false) {
+            val checkpointId = activeCheckpointId ?: return
+            val store = continuationStore ?: return
+            val discarded = try {
+                store.discard(originalRequest.executionKey, checkpointId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            activeCheckpointId = null
+            if (!discarded && !stopMustWin) throw loopFailure(AgentFailureKind.INTERNAL)
+        }
 
         fun recordToolResultFailure(call: ModelToolCall, result: ToolExecutionResult): Boolean {
             if (call.name == ReplyToolSource.TOOL_NAME) return false
@@ -418,20 +579,41 @@ class ReActAgentRuntime(
                 yield()
                 when (val directive = coordinator.nextAtSafeBoundary()) {
                     AgentControlDirective.Continue -> return null
-                    AgentControlDirective.Pause -> emitPhaseSnapshot(AgentExecutionPhase.PAUSED)
-                    AgentControlDirective.Resume -> emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
-                    AgentControlDirective.AskUserDelivered -> emitPhaseSnapshot(AgentExecutionPhase.WAITING_FOR_ANSWER)
+                    AgentControlDirective.Pause -> {
+                        if (!commitCheckpoint(AgentContinuationSuspension.PAUSED)) continue
+                        emitPhaseSnapshot(AgentExecutionPhase.PAUSED)
+                    }
+                    AgentControlDirective.Resume -> {
+                        val controlState = coordinator.checkpointState() ?: continue
+                        if (activeCheckpointId != null && controlState.pendingAskUserSubmissionId != null) {
+                            if (!commitCheckpoint(AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING)) continue
+                        } else {
+                            claimActiveCheckpoint()
+                        }
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                    }
+                    AgentControlDirective.AskUserDelivered -> {
+                        if (!commitCheckpoint(AgentContinuationSuspension.WAITING_FOR_ANSWER)) continue
+                        emitPhaseSnapshot(AgentExecutionPhase.WAITING_FOR_ANSWER)
+                    }
                     AgentControlDirective.Stop -> {
+                        discardActiveCheckpoint(stopMustWin = true)
                         emitPhaseSnapshot(AgentExecutionPhase.STOPPING)
                         throw AgentRunStopped()
                     }
                     AgentControlDirective.Terminated -> throw AgentRunStopped()
                     is AgentControlDirective.Answer -> {
+                        claimActiveCheckpoint()
+                        if (restoredAskUserReplyRejectionPending) {
+                            restoredAskUserReplyRejectionPending = false
+                            settlePendingAskUserReplyRejection()
+                        }
                         resetToolLoopState(clearFingerprints = true)
                         emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
                         return directive.message
                     }
                     is AgentControlDirective.Steer -> {
+                        claimActiveCheckpoint()
                         resetToolLoopState(clearFingerprints = true)
                         emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
                         return directive.message
@@ -489,6 +671,74 @@ class ReActAgentRuntime(
             appendClosedToolCalls(closedBatch, calls, 0, reason)
             batches.add(closedBatch)
         }
+
+        if (restoredCheckpoint?.pendingAskUserSubmissionId != null &&
+            !restoredCheckpoint.pendingAskUserDeliveryConfirmed
+        ) {
+            val lookup = askUserDeliveryLookup ?: throw loopFailure(AgentFailureKind.INTERNAL)
+            val delivered = try {
+                lookup.isReplyDelivered(
+                    restoredCheckpoint.executionKey,
+                    restoredCheckpoint.pendingAskUserSubmissionId,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw loopFailure(AgentFailureKind.INTERNAL)
+            }
+            if (delivered) {
+                coordinator.notifyAskUserReplyDelivered(
+                    restoredCheckpoint.executionKey,
+                    restoredCheckpoint.pendingAskUserSubmissionId,
+                )
+            }
+        }
+        val initialControlMessage = applyControlsAtSafeBoundary()
+        if (initialControlMessage != null) appendControlMessage(initialControlMessage)
+
+        request = prepareVision(originalRequest, coordinator, emitPhaseSnapshot)
+        // UNKNOWN means there is no capability evidence, not that the provider refused tools.
+        if (request.primaryModel.capabilities.structuredToolCalls == CapabilityStatus.UNSUPPORTED) {
+            throw AgentRunFailure(
+                AgentTerminalStatus.FAILED,
+                AgentFailure(AgentFailureKind.MODEL_REJECTED, retryable = false),
+            )
+        }
+        replyToolSource = ReplyToolSource(request.replySubmitter)
+        val registrations = buildList {
+            addAll(request.toolRegistrations)
+            add(ToolRegistration(replyToolSource))
+            add(ToolRegistration(HistoryReadToolSource(historyReader)))
+            request.toolResultStore?.let { store ->
+                add(ToolRegistration(ToolResultReadToolSource(store)))
+            }
+            if (askUserDeliveryLookup != null) {
+                add(ToolRegistration(AskUserQuestionToolSource(request.replySubmitter)))
+            }
+        }
+        registry = try {
+            ToolRegistry(
+                sources = request.toolSources,
+                executionTimeoutMillis = toolTimeoutMillis,
+                registrations = registrations,
+                accessPolicy = request.toolAccessPolicy,
+                resultMaterializer = DefaultToolResultMaterializer(store = request.toolResultStore),
+            )
+        } catch (_: IllegalArgumentException) {
+            throw AgentRunFailure(
+                AgentTerminalStatus.FAILED,
+                AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+            )
+        }
+        toolAccessContext = ToolAccessContext(
+            scope = request.toolScope,
+            sessionId = request.sessionId,
+            executionId = request.executionId,
+            attemptId = request.attemptId,
+            turnSequence = request.turnSequence,
+            historyUpperBoundExclusive = request.historyUpperBoundExclusive,
+            inputMessage = request.inputMessage,
+        ).withTurnInitiator(request.turnInitiator)
 
         while (true) {
             val pendingControlMessage = applyControlsAtSafeBoundary()
@@ -561,6 +811,7 @@ class ReActAgentRuntime(
                     if (controlMessage != null) appendControlMessage(controlMessage)
                     continue
                 }
+                checkpointBoundaryAvailable = false
                 val initialControl = try {
                     applyControlsAtSafeBoundary()
                 } catch (stopped: AgentRunStopped) {
@@ -576,6 +827,7 @@ class ReActAgentRuntime(
                         "Tool call was closed without execution because the turn was steered.",
                     )
                     appendControlMessage(initialControl)
+                    checkpointBoundaryAvailable = true
                     continue
                 }
                 initialAttempt
@@ -647,6 +899,7 @@ class ReActAgentRuntime(
                     if (controlMessage != null) appendControlMessage(controlMessage)
                     continue
                 }
+                checkpointBoundaryAvailable = false
                 val recoveredControl = try {
                     applyControlsAtSafeBoundary()
                 } catch (stopped: AgentRunStopped) {
@@ -662,6 +915,7 @@ class ReActAgentRuntime(
                         "Tool call was closed without execution because the turn was steered.",
                     )
                     appendControlMessage(recoveredControl)
+                    checkpointBoundaryAvailable = true
                     continue
                 }
                 recoveredAttempt
@@ -671,6 +925,7 @@ class ReActAgentRuntime(
             when (modelAttempt.finishReason) {
                 ModelFinishReason.STOP -> {
                     if (modelAttempt.toolCalls.isNotEmpty()) throw protocolFailure()
+                    checkpointBoundaryAvailable = true
                     if (modelAttempt.text.isNotBlank()) {
                         if (acceptedReplies > 0 && !unresolvedReplyRejection) {
                             val finalControl = applyControlsAtSafeBoundary()
@@ -859,7 +1114,16 @@ class ReActAgentRuntime(
                             closeoutUsed = true
                         }
                         val callFingerprint = operationFingerprint(call)
-                        val result = if (callFingerprint in unknownEffectCallFingerprints) {
+                        val replyTextSequence = call.replyTextSequenceOrNull()
+                        val result = if (replyTextSequence != null &&
+                            replyTextSequence in acceptedReplyTextSequences
+                        ) {
+                            ToolExecutionResult(
+                                call.callId,
+                                ToolResultStatus.SUCCESS,
+                                "Reply text batch was already accepted in this turn; no messages were submitted again.",
+                            )
+                        } else if (callFingerprint in unknownEffectCallFingerprints) {
                             ToolExecutionResult(
                                 call.callId,
                                 ToolResultStatus.REJECTED,
@@ -929,6 +1193,8 @@ class ReActAgentRuntime(
                             acceptedReplies += 1
                             replyAcceptedInBatch = true
                             acceptedReplyTailSafeToClose = true
+                            replyTextSequence?.takeIf { it !in acceptedReplyTextSequences }
+                                ?.let(acceptedReplyTextSequences::add)
                         } else if (acceptedReplies > 0 &&
                             (result.status != ToolResultStatus.SUCCESS ||
                                 (!isReplyCall && !registry.isReadOnly(call)))
@@ -969,6 +1235,7 @@ class ReActAgentRuntime(
                     }
                     queryReceipts = queryReceipts + newlyQueriedReceipts
                     batches += batchMessages
+                    checkpointBoundaryAvailable = true
                     if (batchCompleteForStagnation && steeringAfterBatch == null && !stopAfterBatch) {
                         recordCompletedBatch(executedBatchCalls, executedBatchResults)
                     }
@@ -992,6 +1259,11 @@ class ReActAgentRuntime(
                     }
                     if (askUserSubmission != null) {
                         val metadata = askUserSubmission
+                        if (replyRejected) {
+                            pendingAskUserReplyRejection = true
+                            pendingAskUserReplyCorrectionAllowed = replyCorrectionAllowed
+                        }
+                        commitCheckpoint(AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING)
                         val delivered = try {
                             checkNotNull(askUserDeliveryLookup).isReplyDelivered(
                                 metadata.executionKey,
@@ -1020,6 +1292,8 @@ class ReActAgentRuntime(
                         if (replyCorrectionAllowed && !repairableReplyCorrectionUsed && modelCalls < maxModelCalls) {
                             repairableReplyCorrectionUsed = true
                             replyCorrectionInstruction = REJECTED_REPLY_CORRECTION
+                            pendingAskUserReplyRejection = false
+                            pendingAskUserReplyCorrectionAllowed = false
                             if (steeringAfterBatch != null) {
                                 appendControlMessage(steeringAfterBatch)
                             }
@@ -1332,6 +1606,34 @@ class ReActAgentRuntime(
         listOf(call.name, canonicalArguments(call.argumentsJson)),
     )
 
+    private fun ModelToolCall.replyTextSequenceOrNull(): List<String>? {
+        if (name != ReplyToolSource.TOOL_NAME) return null
+        if (argumentsJson.length > ReplyToolSource.MAX_ARGUMENT_CHARACTERS) return null
+        val arguments = runCatching { Json.parseToJsonElement(argumentsJson) as? JsonObject }.getOrNull()
+            ?: return null
+        if (arguments.keys != setOf("messages")) return null
+        val messages = arguments["messages"] as? JsonArray ?: return null
+        if (messages.isEmpty() || messages.size > ReplyToolSource.MAX_MESSAGES_PER_CALL) return null
+        var totalCharacters = 0
+        return messages.map { element ->
+            val message = element as? JsonObject ?: return null
+            if (message.keys.any { it !in setOf("text", "delayMillis") }) return null
+            val text = message["text"] as? JsonPrimitive ?: return null
+            if (!text.isString) return null
+            val textValue = text.content
+            if (textValue.length > ReplyToolSource.MAX_MESSAGE_CHARACTERS) return null
+            totalCharacters += textValue.length
+            if (totalCharacters > ReplyToolSource.MAX_TOTAL_CHARACTERS_PER_CALL) return null
+            val delayMillis = when (val value = message["delayMillis"]) {
+                null -> 0L
+                is JsonPrimitive -> if (!value.isString) value.longOrNull else null
+                else -> null
+            } ?: return null
+            if (delayMillis !in 0L..ReplyToolSource.MAX_SUGGESTED_DELAY_MILLIS.toLong()) return null
+            textValue.takeIf(String::isNotBlank) ?: return null
+        }
+    }
+
     private fun batchFingerprint(
         calls: List<ModelToolCall>,
         results: List<ToolExecutionResult>,
@@ -1351,6 +1653,125 @@ class ReActAgentRuntime(
         val parsed = runCatching { Json.parseToJsonElement(raw) }.getOrNull() ?: return raw
         return parsed.canonicalized().toString()
     }
+
+    private fun AgentContinuationCheckpoint.matches(request: AgentRequest): Boolean =
+        executionKey == request.executionKey &&
+            turnInitiator == request.turnInitiator &&
+            requestFingerprint == requestFingerprint(request)
+
+    private fun AgentContinuationCheckpoint.toExecutionPhase(): AgentExecutionPhase = when (suspension) {
+        AgentContinuationSuspension.PAUSED -> AgentExecutionPhase.PAUSED
+        AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING -> AgentExecutionPhase.RUNNING
+        AgentContinuationSuspension.WAITING_FOR_ANSWER -> AgentExecutionPhase.WAITING_FOR_ANSWER
+    }
+
+    /** Hashes only the host-reconstructed request identity; neither content nor credentials are stored here. */
+    private fun requestFingerprint(request: AgentRequest): String {
+        val fields = mutableListOf(
+            request.sessionId,
+            request.executionId,
+            request.attemptId,
+            request.turnSequence.toString(),
+            request.historyUpperBoundExclusive.toString(),
+            request.persona.personaId,
+            request.persona.name,
+            request.persona.prompt,
+            request.toolScope.name,
+            request.localTimeZoneId.orEmpty(),
+        )
+        fun addSelection(selection: ModelSelection?) {
+            if (selection == null) {
+                fields += "no-model"
+                return
+            }
+            fields += selection.reference.serviceId
+            fields += selection.reference.modelId
+            fields += selection.capabilities.availability.name
+            fields += selection.capabilities.vision.name
+            fields += selection.capabilities.structuredToolCalls.name
+        }
+        fun addRoute(route: com.elymbot.core.contract.MessageRoute?) {
+            if (route == null) {
+                fields += "no-route"
+                return
+            }
+            fields += route.channelId
+            fields += route.conversationId
+            fields += route.accountId.orEmpty()
+            fields += route.actorId.orEmpty()
+        }
+        addSelection(request.primaryModel)
+        addSelection(request.visionModel)
+        fields += request.currentInput.role.name
+        fields += request.currentInput.reasoningContent.orEmpty()
+        request.currentInput.content.forEach { part ->
+            when (part) {
+                is Text -> {
+                    fields += "text"
+                    fields += part.value
+                }
+
+                is ModelContentPart.Image -> {
+                    fields += "image"
+                    fields += part.mediaType
+                    fields += fingerprintBytes(part.bytes)
+                }
+            }
+        }
+        request.inputMessage?.let { message ->
+            fields += message.messageId.orEmpty()
+            fields += message.createdAtEpochMillis?.toString().orEmpty()
+            addRoute(message.origin)
+            addRoute(message.target)
+            addRoute(message.reference?.route)
+            fields += message.reference?.messageId.orEmpty()
+            message.segments.forEach { segment ->
+                when (segment) {
+                    is AgentMessageSegment.Text -> {
+                        fields += "message-text"
+                        fields += segment.value
+                    }
+
+                    is AgentMessageSegment.Image -> {
+                        fields += "message-image"
+                        fields += segment.resource.resourceId
+                        fields += segment.resource.mediaType
+                    }
+
+                    is AgentMessageSegment.Audio -> {
+                        fields += "message-audio"
+                        fields += segment.resource.resourceId
+                        fields += segment.resource.mediaType
+                    }
+
+                    is AgentMessageSegment.Video -> {
+                        fields += "message-video"
+                        fields += segment.resource.resourceId
+                        fields += segment.resource.mediaType
+                    }
+
+                    is AgentMessageSegment.File -> {
+                        fields += "message-file"
+                        fields += segment.resource.resourceId
+                        fields += segment.resource.mediaType
+                    }
+                }
+            }
+        } ?: run { fields += "no-input-message" }
+        request.supplementalContext.forEach { context ->
+            fields += context.sourceLabel
+            context.messages.forEach { message ->
+                fields += message.authorId
+                fields += message.text
+                fields += message.createdAtEpochMillis.toString()
+            }
+        }
+        return fingerprintFields(fields)
+    }
+
+    private fun fingerprintBytes(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
+        .digest(bytes)
+        .joinToString(separator = "") { byte -> byte.toUByte().toString(16).padStart(2, '0') }
 
     private fun JsonElement.canonicalized(): JsonElement = when (this) {
         is JsonObject -> JsonObject(

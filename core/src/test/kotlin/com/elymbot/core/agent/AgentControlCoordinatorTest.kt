@@ -212,6 +212,54 @@ class AgentControlCoordinatorTest {
         )
     }
 
+    @Test
+    fun restoredCheckpointKeepsAppliedControlIdsAndPausePhase() = runTest {
+        val coordinator = AgentControlCoordinator(executionKey)
+        assertEquals(AgentControlResult.Accepted, coordinator.submit(control("pause-checkpoint", AgentControlAction.Pause)))
+        assertEquals(AgentControlDirective.Pause, coordinator.nextAtSafeBoundary())
+
+        val checkpointState = checkNotNull(coordinator.checkpointState())
+        assertEquals(AgentExecutionPhase.PAUSED, checkpointState.phase)
+        assertEquals(listOf("pause-checkpoint"), checkpointState.acceptedControlIds)
+
+        val restored = AgentControlCoordinator(
+            executionKey = executionKey,
+            initialPhase = checkpointState.phase,
+            initialAcceptedControlIds = checkpointState.acceptedControlIds,
+        )
+        assertEquals(
+            AgentControlResult.Rejected(AgentControlRejection.DUPLICATE),
+            restored.submit(control("pause-checkpoint", AgentControlAction.Resume)),
+        )
+        assertEquals(AgentControlResult.Accepted, restored.submit(control("resume-checkpoint", AgentControlAction.Resume)))
+        assertEquals(AgentControlDirective.Resume, restored.nextAtSafeBoundary())
+    }
+
+    @Test
+    fun restoredAskUserDeliveryWaitRetainsTheExactPendingSubmissionId() = runTest {
+        val coordinator = AgentControlCoordinator(executionKey)
+        coordinator.expectAskUserReplyDelivery("submission-checkpoint")
+        val state = checkNotNull(coordinator.checkpointState())
+        assertEquals("submission-checkpoint", state.pendingAskUserSubmissionId)
+        assertFalse(state.askUserDeliveryConfirmed)
+
+        val restored = AgentControlCoordinator(
+            executionKey = executionKey,
+            initialPhase = state.phase,
+            initialAcceptedControlIds = state.acceptedControlIds,
+            initialPendingAskUserSubmissionId = state.pendingAskUserSubmissionId,
+            initialAskUserDeliveryConfirmed = state.askUserDeliveryConfirmed,
+            initialLastDeliveredAskUserSubmissionId = state.lastDeliveredAskUserSubmissionId,
+        )
+        assertEquals(
+            AgentControlResult.Rejected(AgentControlRejection.STALE_EXECUTION),
+            restored.notifyAskUserReplyDelivered(executionKey, "wrong-submission"),
+        )
+        assertEquals(AgentControlResult.Accepted, restored.notifyAskUserReplyDelivered(executionKey, "submission-checkpoint"))
+        assertEquals(AgentControlDirective.AskUserDelivered, restored.nextAtSafeBoundary())
+        assertEquals(AgentExecutionPhase.WAITING_FOR_ANSWER, restored.currentPhase())
+    }
+
     private fun control(id: String, action: AgentControlAction) = AgentControlRequest(
         executionKey = executionKey,
         controlId = id,

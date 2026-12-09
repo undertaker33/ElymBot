@@ -110,7 +110,7 @@
 
 ## 限制与待验
 
-- Checklist 的 A03/A04/A05、A07/A08/A10 尚未完成。Core 同进程状态机和 JVM fake 已通过；W02 尚未把 `AgentRuntimeControl` 接入会话服务、持久 AskUser delivery lookup、入站 actor 授权与会话队列。跨进程暂停/问答续跑及 continuation checkpoint 仍未实现。
+- Checklist 的 A03/A07/A08/A10 及宿主侧 A04/A05 尚未完成。Core 已提供首批 continuation checkpoint 和 JVM 重建路径；W02 仍需接入持久 Store、控制输入先持久化、会话服务、AskUser exact delivery lookup、入站 actor 授权与会话队列。当前 checkpoint 只覆盖模型步骤间的已应用暂停，以及 AskUser 精确投递前/后的安全边界；开放工具批内暂停仍只支持同进程恢复，活动视觉请求暂停后的继续也没有跨进程 checkpoint。缺少与请求匹配的 checkpoint 时，宿主必须收敛为 INTERRUPTED，不能声称恢复成功或重放控制。
 - App 需由 W02 在穷尽 `AgentEvent` 的分支中接收 `AgentEvent.Snapshot` 并聚合跨会话状态。此批未做 App 构建。
 - 插件工具 ToolQuery 成功凭据与执行时权限复核已在 Core ReAct runtime 接通；脱敏工具进度未加入 `AgentEvent`，本批保留旧构造/消费 ABI。平台 source/scope 与 auto-login 能力只有 Core contract，W02/W04 的宿主、插件持久化和 UI 接线尚待交付。本阶段在隔离 worktree 做了 Core JVM 验证；没有对本批 Runtime 接线做 App 构建、插件 AAR 实际链接、模拟器或真机验证。
 
@@ -176,3 +176,44 @@
 | --- | --- | --- | --- | --- |
 | A07 Hydrogen 最后工具额度边界回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，71/71：0 失败、0 错误、0 跳过；生产与测试 Kotlin 编译通过。覆盖最后 Reply 进度快照期间的 Pause→Steer、未开始调用配对及保留额度后唯一收尾。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` |
 | 三次返审差异检查 | `git diff --check -- core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 隔离 Windows Core JVM worktree | 通过，无空白错误。未执行 App/AAR/APK 构建、ADB、模拟器或真机验证。 | 本节所列 3 个文件 |
+
+### 2026-12-09 · T03.02 跨进程暂停与 AskUser 首批 Core continuation
+
+- 新增可选 `AgentContinuationStore` 和 `AgentRuntimeContinuation`。宿主可将 `AgentContinuationCheckpoint` 原子提交、按 exact `AgentExecutionKey` 非消费读取、按 checkpoint ID 一次性 claim 或 discard。`ReActAgentRuntime` 的尾部 `continuationStore` 参数默认空，旧构造和 `run(request)` 不变；新宿主可调用 `resume(request)`。恢复前 Core 校验执行键、原始 `turnInitiator` 和原请求 fingerprint；不匹配或缺失 checkpoint 以受控失败结束，不消费 checkpoint、不调用模型或工具。
+- checkpoint 只在安全边界包含已闭合的模型/工具消息和当前轮预算、已接受 Reply 去重信息、熔断/收尾状态、未知副作用指纹、AskUser exact submission 锚点及控制状态。恢复保留模型/工具调用计数和硬上限，旧的 opaque ToolQuery receipt 不持久化，恢复从空 receipt set 开始；插件工具需在当前 registry 下再次成功执行 ToolQuery 才会重新广告。当前 ToolRegistry 尚无将安全查询事实按活动安装身份和当前授权复校后签发新 receipt 的 capability。含消息正文的 closed batches 属会话私有数据，宿主存储必须沿用会话现有的私有保护；checkpoint 不携带模型凭据或授权回调。
+- 对本批支持恢复的边界，配置 Store 后 Core 只有在 `commit(checkpoint)` 确认持久化成功才发对应 PAUSED/WAITING 快照；false 或异常不伪装成已持久挂起。无 Store 配置及上述范围外的进程内暂停仍保留既有快照行为，但不代表可跨进程恢复。`read` 不消费仍挂起的状态；实际 Resume/Answer/Steer 应用前，Core 对准确 checkpoint 执行一次性 `claim`。`acceptedControlIds` 只记录已在单写者安全边界应用的 control ID；仅排队获 Accepted 的输入不进 checkpoint。Stop 继续优先，未应用的持久控制应由宿主先写入 durable inbox，再调用 `AgentRuntimeControl.control`；无匹配 continuation 的进程重启不能重放。
+- AskUser 工具批完成后先提交 `ASK_USER_DELIVERY_PENDING` checkpoint，再按 exact execution key + submission ID 查询宿主 durable `DELIVERED && historyVisibilityGate`。恢复 pending checkpoint 时只重新查该送达事实，不重新提交问题。只有事实成立后才提交 `WAITING_FOR_ANSWER` checkpoint 并报告等待状态；Accepted/排队回执不算送达。
+- 暂不承诺开放工具批内 Pause 的跨进程恢复：它仍在当前进程按原语义保留未开始调用及原 call ID；该路径不写 checkpoint。活动视觉步骤的暂停也未接入 continuation Store。宿主尚未接入 `resume`/Store、控制 inbox 与 actor 认证；本批不包含 Android DB migration 或 App 构建，因此接口和 fake Store 路径已验证，端到端持久化仍待 W02。
+- 本批变更文件：`core/src/main/kotlin/com/elymbot/core/contract/AgentContracts.kt`、`core/src/main/kotlin/com/elymbot/core/contract/AgentRuntimeControl.kt`、`core/src/main/kotlin/com/elymbot/core/agent/AgentControlCoordinator.kt`、`core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt` 和本 Feedback。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| A04/A05 Core continuation 编译 | `gradlew.bat :core:compileKotlin --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL。验证本批 Core 合约、协调器及 Runtime 可编译；不代表 Android 宿主接线。 | `core/src/main/kotlin/com/elymbot/core/contract/AgentContracts.kt`、`core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt` |
+| Core 控制与 Runtime 重建回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --tests com.elymbot.core.agent.AgentControlCoordinatorTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，87/87：ReActAgentRuntimeTest 75、AgentControlCoordinatorTest 12；0 失败、0 错误、0 跳过。报告确认时间为 2026-12-09。覆盖模型边界 Pause 后同一 execution 重建、预算/原 initiator/fingerprint 匹配、错 initiator 不消费 checkpoint、exact AskUser gate 送达前后恢复且不重复提交问题、已接受 Reply 文本去重、Store commit 失败不发挂起快照、恢复前已应用 control ID 幂等，以及批内 Pause 不写跨进程 checkpoint并保留同进程调用配对。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt` |
+| 本批差异检查与文件范围 | `git diff --check`；对照本批七文件 allowlist | 隔离工作树；Windows | 通过，无空白错误。仅修改本节所列 Core 文件、对应 JVM 测试与 W01 Feedback；未改主工作树、W02/W03/W04/W05/W06 所有者路径、DB、App 或模型 ABI。未执行 App/AAR/APK 构建、ADB、模拟器或真机检查。 | 本节所列七个文件 |
+
+### 2026-12-09 · Hydrogen 复审修复：挂起提交竞态与 AskUser 恢复
+
+- STOP 文本响应在安全点之前将 `checkpointBoundaryAvailable` 恢复为 true；Steering 使 STOP 分支继续后，后续 Pause 能在下一条模型请求取消后提交 checkpoint，不会出现本地 PAUSED、Store 无可恢复记录的情况。
+- `commitCheckpoint` 现在返回是否可发布该暂停/等待快照，并在 durable commit 后重读 Coordinator 状态。若 Pause/AskUser 转 WAITING 的 commit 期间收到 Stop 或其他控制，不发过时的 PAUSED/WAITING 快照，保留已提交 checkpoint 供单写者在下一安全点处理；Stop 路径再精确 discard。
+- AskUser delivery pending 状态收到 Pause 后，Resume 不再 claim 并删除唯一 checkpoint；它提交新的 `ASK_USER_DELIVERY_PENDING` checkpoint，记入已应用的 Resume control ID，并保留同一个 AskUser submission ID。允许该中间 checkpoint 记录 delivery 已确认但尚未由 Coordinator 转为 WAITING，恢复时再推进到 WAITING。
+- 当同一闭合工具批既有可纠偏 Reply rejection 又已提交 AskUser 时，checkpoint 记录待结算的 rejection 与是否允许纠偏。用户 Answer 在另一个 Runtime 实例恢复后仍会消费同一批工具结果并收到原 Reply 纠偏指令；不可纠偏拒绝仍按协议失败处理。没有持久化 `ToolQueryReceipt`：恢复后插件工具需重新查询；复校安全 claim 并签发当前 receipt 的 registry API 仍需 W03 独立提供。
+- 新增或扩展 5 个 ReAct 回归：STOP 文本后的 Steering 再 Pause 仍能写 checkpoint；PAUSED 与 WAITING checkpoint 提交期间分别注入 Stop/Answer，验证不会发陈旧阶段快照且后续控制结算；AskUser pending 的 Pause→Resume 保留唯一 checkpoint 与 applied ID；可纠偏 Reply rejection + AskUser 后跨 Runtime 重建并 Answer，校验 call ID 配对和纠偏指令未丢。
+- 本轮仍限原七文件 allowlist；没有改主工作树、Room/App、W03 工具契约/注册表、ADB 或 Git。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| Hydrogen continuation ReAct/Coordinator 定向回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --tests com.elymbot.core.agent.AgentControlCoordinatorTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，90/90：ReActAgentRuntimeTest 78、AgentControlCoordinatorTest 12；0 失败、0 错误、0 跳过。Core 与测试 Kotlin 编译通过。首次编译发现 `commitCheckpoint` 新 Boolean 函数漏显式 return，修正后复跑通过。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt` |
+| 本轮差异与文档检查 | `git diff --check`；`python check_utf8_docs.py docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 隔离工作树；Windows | 通过；Feedback UTF-8、mojibake 与 Markdown fence 检查通过，无 whitespace 错误。未重跑 W03 专属 suite；未执行 App/AAR/APK、ADB、模拟器或真机验证。 | 本节所列七个文件 |
+
+### 2026-12-09 · Hydrogen 窄复审：恢复作用域与降低预算
+
+- Reply rejection 纠偏只在本次恢复 checkpoint 自带 AskUser rejection 状态时结算一次。恢复后的运行若进入新工具批次并遇到新的 Reply rejection + AskUser，Answer 仍由该批本地处理；不会受 `restoredCheckpoint` 非空这一历史事实影响而抢先消耗纠偏机会。
+- 若恢复时宿主运行上限低于 checkpoint 已消费的模型或工具调用数，Core 在创建活动 Coordinator 和 claim checkpoint 前明确以 `EXECUTION_LIMIT` 或 `TOOL_LIMIT` 失败。原 durable checkpoint 保留，未发模型/工具请求，宿主可在预算恢复后再处理原 continuation。
+- 新增 ReAct 回归覆盖：从无 rejection 的 AskUser checkpoint 恢复并回答后，当前 Runtime 的后续批次产生新的可纠偏 Reply rejection 和 AskUser；第二次 Answer 后模型恰好获得一次 Reply 纠偏指令并成功结束。另覆盖模型与工具预算降低时均在不 claim 原 checkpoint 的情况下失败。
+- 本轮仍在原七文件 allowlist 内；没有改 W02/W03/W04/W05/W06 文件、主工作树、App、Git 或设备。
+
+| Checklist 项 | 方法或命令 | 平台或工具版本 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| Hydrogen 窄项 continuation ReAct/Coordinator 回归 | `gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest --tests com.elymbot.core.agent.AgentControlCoordinatorTest --offline --no-daemon --console=plain` | Gradle Wrapper 9.9.1；隔离 Windows Core JVM worktree | BUILD SUCCESSFUL，92/92：ReActAgentRuntimeTest 80、AgentControlCoordinatorTest 12；0 失败、0 错误、0 跳过。生产与测试 Kotlin 编译通过。一个测试 fake 的 override 参数名产生 Kotlin 命名警告，不影响编译或测试结果。 | `core/src/test/kotlin/com/elymbot/core/agent/ReActAgentRuntimeTest.kt`、`core/src/test/kotlin/com/elymbot/core/agent/AgentControlCoordinatorTest.kt` |
+| 本轮差异与文档检查 | `git diff --check`；`python check_utf8_docs.py docs/work/T03-会话运行可靠性与诊断/feedback/W01-Core运行与上下文-feedback.md` | 隔离工作树；Windows | 通过；未重跑 W03 专属 suite，未执行 App/AAR/APK、ADB、模拟器或真机验证。 | 本节所列七个文件 |

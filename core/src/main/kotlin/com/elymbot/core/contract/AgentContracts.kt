@@ -203,6 +203,123 @@ data class AgentExecutionSnapshot(
     val failureKind: AgentFailureKind? = null,
 )
 
+/** Durable suspension phase for a continuation that can be claimed by one later runtime instance. */
+enum class AgentContinuationSuspension {
+    PAUSED,
+    /** AskUser submission is not yet transitioned to WAITING; the exact delivery fact may be known. */
+    ASK_USER_DELIVERY_PENDING,
+    WAITING_FOR_ANSWER,
+}
+
+/**
+ * Core-owned continuation state at a safe boundary. It contains only closed model/tool messages
+ * and bounded run state; current host callbacks, tool authorization receipts and credentials are
+ * deliberately reconstructed by the host and current runtime when the continuation is claimed.
+ * Closed batches are local conversation/tool data and must use the session store's existing private
+ * storage protections; this DTO never carries model-service connection credentials.
+ */
+data class AgentContinuationCheckpoint(
+    val checkpointId: String,
+    val executionKey: AgentExecutionKey,
+    val turnInitiator: AgentTurnInitiator?,
+    /** SHA-256 identity of the original request inputs, excluding runtime callbacks and secrets. */
+    val requestFingerprint: String,
+    val suspension: AgentContinuationSuspension,
+    val closedBatches: List<List<ModelMessage>>,
+    val toolBatchSummary: String?,
+    val modelCallCount: Int,
+    val toolCallCount: Int,
+    val maxModelCalls: Int,
+    val maxToolCalls: Int,
+    val toolStepOrdinal: Int,
+    val replyToolAttempted: Boolean,
+    val acceptedReplyCount: Int,
+    /** Ordered text sequences accepted by Reply, used to prevent duplicate delivery after restore. */
+    val acceptedReplyTextSequences: List<List<String>>,
+    val acceptedReplyTailSafeToClose: Boolean,
+    val unresolvedReplyRejection: Boolean,
+    val missingReplyCorrectionUsed: Boolean,
+    val repairableReplyCorrectionUsed: Boolean,
+    val replyCorrectionInstruction: String?,
+    val contextRecoveryUsed: Boolean,
+    val closeoutUsed: Boolean,
+    val toolCloseoutFailureKind: AgentFailureKind?,
+    val consecutiveToolFailures: Int,
+    val repeatedBatchCount: Int,
+    val failureCorrectionIssued: Boolean,
+    val stagnationCorrectionIssued: Boolean,
+    val toolLoopCorrectionInstruction: String?,
+    val recentBatchFingerprints: List<String>,
+    val unknownEffectCallFingerprints: Set<String>,
+    /** Accepted control ids are carried so a host inbox replay remains idempotent after restore. */
+    val acceptedControlIds: List<String>,
+    /** Non-null only while an AskUser prompt is awaiting its exact durable delivery fact. */
+    val pendingAskUserSubmissionId: String?,
+    /** True only when [pendingAskUserSubmissionId] has its exact durable delivery fact. */
+    val pendingAskUserDeliveryConfirmed: Boolean,
+    /** Exact durable AskUser prompt that established WAITING_FOR_ANSWER, if any. */
+    val lastDeliveredAskUserSubmissionId: String?,
+    /** A correctable Reply rejection in the AskUser batch must be settled after the user's answer. */
+    val pendingAskUserReplyRejection: Boolean = false,
+    /** Whether that pending rejection was explicitly safe to correct. */
+    val pendingAskUserReplyCorrectionAllowed: Boolean = false,
+) {
+    init {
+        require(checkpointId.isNotBlank())
+        require(requestFingerprint.isNotBlank())
+        require(modelCallCount >= 0 && toolCallCount >= 0 && toolStepOrdinal >= 0)
+        require(maxModelCalls > 0 && maxToolCalls >= 0)
+        require(modelCallCount <= maxModelCalls && toolCallCount <= maxToolCalls)
+        require(acceptedReplyCount >= 0 && consecutiveToolFailures >= 0 && repeatedBatchCount >= 0)
+        require(acceptedReplyTextSequences.size <= toolCallCount)
+        require(acceptedReplyTextSequences.all { sequence -> sequence.isNotEmpty() && sequence.all(String::isNotBlank) })
+        require(acceptedControlIds.size <= 128)
+        require(acceptedControlIds.all(String::isNotBlank))
+        require(acceptedControlIds.toSet().size == acceptedControlIds.size)
+        require(recentBatchFingerprints.size <= 4)
+        require(pendingAskUserSubmissionId == null || pendingAskUserSubmissionId.isNotBlank())
+        require(lastDeliveredAskUserSubmissionId == null || lastDeliveredAskUserSubmissionId.isNotBlank())
+        require(!pendingAskUserReplyCorrectionAllowed || pendingAskUserReplyRejection)
+        require(
+            !pendingAskUserReplyRejection || pendingAskUserSubmissionId != null ||
+                (suspension == AgentContinuationSuspension.WAITING_FOR_ANSWER &&
+                    lastDeliveredAskUserSubmissionId != null),
+        )
+        if (suspension == AgentContinuationSuspension.WAITING_FOR_ANSWER) {
+            require(pendingAskUserSubmissionId == null)
+            require(lastDeliveredAskUserSubmissionId != null)
+        }
+        if (suspension == AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING) {
+            require(pendingAskUserSubmissionId != null)
+        }
+    }
+}
+
+/** Host storage commits each checkpoint atomically per session and consumes it at most once. */
+interface AgentContinuationStore {
+    /**
+     * Atomically replaces the session's restorable continuation. True is the durable acknowledgement
+     * required before Core reports a checkpoint-backed PAUSED or WAITING_FOR_ANSWER state; false means
+     * no checkpoint committed. A process-local pause inside an open tool batch is not restorable.
+     */
+    suspend fun commit(checkpoint: AgentContinuationCheckpoint): Boolean
+
+    /** Reads the latest checkpoint without consuming it, so a still-suspended run survives cancellation. */
+    suspend fun read(executionKey: AgentExecutionKey): AgentContinuationCheckpoint?
+
+    /** Atomically consumes this exact checkpoint before the run resumes past its safe boundary. */
+    suspend fun claim(executionKey: AgentExecutionKey, checkpointId: String): Boolean
+
+    /** Removes only the checkpoint with this exact id; true means it is durably invalidated. */
+    suspend fun discard(executionKey: AgentExecutionKey, checkpointId: String): Boolean
+}
+
+/** Optional capability for explicitly restoring a host-claimed continuation. */
+interface AgentRuntimeContinuation {
+    /** Reads on collection; the exact checkpoint is claimed only before a control resumes execution. */
+    fun resume(request: AgentRequest): Flow<AgentEvent>
+}
+
 /** Runs one session turn. Returned flow preserves the caller's cancellation. */
 fun interface AgentRuntime {
     fun run(request: AgentRequest): Flow<AgentEvent>
