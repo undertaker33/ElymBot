@@ -796,8 +796,11 @@ class DiagnosticPipelineTest {
             throw IllegalStateException("synthetic export boundary")
         }
 
-        override fun createShareIntent(handle: DiagnosticExportHandle): android.content.Intent =
+        override suspend fun createShareIntent(handle: DiagnosticExportHandle): android.content.Intent =
             throw UnsupportedOperationException("share is not used by this JVM fixture")
+
+        override suspend fun previewExportFile(handle: DiagnosticExportHandle, entryName: String): String =
+            throw UnsupportedOperationException("preview is not used by this JVM fixture")
 
         override suspend fun saveZipTo(handle: DiagnosticExportHandle, destination: android.net.Uri) =
             throw UnsupportedOperationException("save is not used by this JVM fixture")

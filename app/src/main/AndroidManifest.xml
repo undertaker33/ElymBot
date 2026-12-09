@@ -25,7 +25,7 @@
                 android:resource="@xml/app_update_paths" />
         </provider>
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="com.elymbot.android.diagnostics.AndroidDiagnosticFileProvider"
             android:authorities="${applicationId}.diagnostics"
             android:exported="false"
             android:grantUriPermissions="true">

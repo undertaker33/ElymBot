@@ -29,7 +29,8 @@ internal interface DiagnosticExportOperations {
     suspend fun registerCacheOwner()
     suspend fun collectLocalSnapshot(): DiagnosticSnapshot
     suspend fun createExport(symptom: String? = null): DiagnosticExportHandle
-    fun createShareIntent(handle: DiagnosticExportHandle): Intent
+    suspend fun createShareIntent(handle: DiagnosticExportHandle): Intent
+    suspend fun previewExportFile(handle: DiagnosticExportHandle, entryName: String): String
     suspend fun saveZipTo(handle: DiagnosticExportHandle, destination: Uri): Long
     fun createIssueUri(issueCreationPage: Uri, title: String, handle: DiagnosticExportHandle): Uri
 }
@@ -180,7 +181,15 @@ internal class AndroidDiagnosticService(
         return exports.createExport(symptom)
     }
 
-    fun createShareIntent(handle: DiagnosticExportHandle): Intent = exports.createShareIntent(handle)
+    suspend fun createShareIntent(handle: DiagnosticExportHandle): Intent {
+        ensureCacheOwnersRegistered()
+        return exports.createShareIntent(handle)
+    }
+
+    suspend fun previewExportFile(handle: DiagnosticExportHandle, entryName: String): String {
+        ensureCacheOwnersRegistered()
+        return exports.previewExportFile(handle, entryName)
+    }
 
     suspend fun saveZipTo(handle: DiagnosticExportHandle, destination: Uri) = exports.saveZipTo(handle, destination)
 

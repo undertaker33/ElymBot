@@ -42,6 +42,8 @@ internal class AndroidDiagnosticExportService(
     private val exportDirectory = java.io.File(appContext.cacheDir, EXPORT_DIRECTORY)
     private val writer = DiagnosticExportWriter(exportDirectory)
     private val transaction = DiagnosticExportTransaction(cleanupCoordinator)
+    private val shareProtector = DiagnosticExportShareProtector(exportDirectory, cleanupCoordinator)
+    private val previewReader = DiagnosticExportPreviewReader(exportDirectory, cleanupCoordinator)
     private val containerLogStore = ContainerRuntimeLogStores.forCacheDirectory(appContext.cacheDir)
     private val authority = "${appContext.packageName}.$FILE_PROVIDER_SUFFIX"
     private val cacheRegistrationMutex = Mutex()
@@ -103,11 +105,20 @@ internal class AndroidDiagnosticExportService(
         )
     }
 
-    override fun createShareIntent(handle: DiagnosticExportHandle): Intent = Intent(Intent.ACTION_SEND).apply {
-        type = MIME_TYPE_ZIP
-        putExtra(Intent.EXTRA_STREAM, handle.uri)
-        clipData = ClipData.newRawUri(null, handle.uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    override suspend fun createShareIntent(handle: DiagnosticExportHandle): Intent {
+        registerCacheOwner()
+        shareProtector.protectForShare(handle.sourceFile())
+        return Intent(Intent.ACTION_SEND).apply {
+            type = MIME_TYPE_ZIP
+            putExtra(Intent.EXTRA_STREAM, handle.uri)
+            clipData = ClipData.newRawUri(null, handle.uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    override suspend fun previewExportFile(handle: DiagnosticExportHandle, entryName: String): String {
+        registerCacheOwner()
+        return previewReader.readEntry(handle.sourceFile(), handle.manifest, entryName)
     }
 
     override suspend fun saveZipTo(handle: DiagnosticExportHandle, destination: Uri): Long =
