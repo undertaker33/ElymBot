@@ -1,6 +1,7 @@
 package com.elymbot.android.data
 
 import com.elymbot.android.diagnostics.CacheCleanupCoordinator
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.core.contract.ToolResultPolicy
 import com.elymbot.core.contract.ToolResultReferences
 import com.elymbot.core.contract.ToolResultStoreErrorCode
@@ -19,7 +20,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.LinkOption
 import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 
 class ToolResultFileStoreTest {
     @get:Rule
@@ -172,12 +175,13 @@ class ToolResultFileStoreTest {
     }
 
     @Test
-    fun cleanupKeepsPublishedResultsForExistingSessionsAndReportsActualOrphanBytes() = runBlocking {
+    fun inspectionAndCleanupAgreeOnActiveAndExtantToolResultCandidates() = runBlocking {
         val root = temporaryFolder.newFolder("cleanup-files")
         val existingSessions = mutableSetOf("main", "removed-session")
         val store = store(root, sessionExists = { it in existingSessions })
         val retained = store.persist("main", "active and possibly referenced")
         val orphan = store.persist("removed-session", "orphan payload")
+        val leasedOrphan = store.persist("removed-session", "active read lease")
         existingSessions.remove("removed-session")
 
         val temporaryRef = "a".repeat(32)
@@ -186,23 +190,55 @@ class ToolResultFileStoreTest {
         val temporaryContent = File(temporaryDirectory, "content.bin").apply {
             writeBytes(byteArrayOf(1, 2, 3, 4, 5))
         }
+        val retainedDirectory = File(root, "main/tool-results/${retained.ref}")
         val orphanDirectory = File(root, "removed-session/tool-results/${orphan.ref}")
-        val expectedReclaimedBytes = temporaryContent.length() +
-            File(orphanDirectory, "content.bin").length() +
-            File(orphanDirectory, "metadata.json").length()
+        val leasedOrphanDirectory = File(root, "removed-session/tool-results/${leasedOrphan.ref}")
+        val expectedReclaimableBytes = temporaryContent.length() + storedResultBytes(orphanDirectory)
+        val expectedLeasedOrphanBytes = storedResultBytes(leasedOrphanDirectory)
+        val expectedProtectedBytes = storedResultBytes(retainedDirectory) + expectedLeasedOrphanBytes
 
         val coordinator = CacheCleanupCoordinator()
         store.registerCacheOwner(coordinator)
-        assertEquals("active and possibly referenced", store.readPage("main", retained.ref, 0, 128).content)
-        val outcome = coordinator.cleanAll().single()
+        val readLease = coordinator.acquireLease(
+            ToolResultFileCacheCleanupOwner.OWNER_ID,
+            ToolResultFileCacheCleanupOwner.resourceId("removed-session", leasedOrphan.ref),
+        )
+        val filesBeforeInspection = snapshotCacheTree(root)
 
-        assertFalse(outcome.failed)
-        assertEquals(2, outcome.result?.removedItems)
-        assertEquals(expectedReclaimedBytes, outcome.result?.reclaimedBytes)
-        assertEquals(1, outcome.result?.protectedItems)
-        assertTrue(File(root, "main/tool-results/${retained.ref}").isDirectory)
+        val inspection = coordinator.inspectAll().single()
+
+        assertFalse(inspection.failed)
+        assertEquals(
+            CacheOwnerUsage(
+                reclaimableItems = 2,
+                reclaimableBytes = expectedReclaimableBytes,
+                protectedItems = 2,
+                protectedBytes = expectedProtectedBytes,
+            ),
+            inspection.usage,
+        )
+        assertEquals(filesBeforeInspection, snapshotCacheTree(root))
+
+        val cleanupWhileReadLeaseActive = coordinator.cleanAll().single()
+
+        assertFalse(cleanupWhileReadLeaseActive.failed)
+        assertEquals(2, cleanupWhileReadLeaseActive.result?.removedItems)
+        assertEquals(expectedReclaimableBytes, cleanupWhileReadLeaseActive.result?.reclaimedBytes)
+        assertEquals(2, cleanupWhileReadLeaseActive.result?.protectedItems)
+        assertTrue(retainedDirectory.isDirectory)
+        assertTrue(leasedOrphanDirectory.isDirectory)
         assertFalse(orphanDirectory.exists())
         assertFalse(temporaryDirectory.exists())
+
+        readLease.release()
+        val cleanupAfterReadLease = coordinator.cleanAll().single()
+
+        assertFalse(cleanupAfterReadLease.failed)
+        assertEquals(1, cleanupAfterReadLease.result?.removedItems)
+        assertEquals(expectedLeasedOrphanBytes, cleanupAfterReadLease.result?.reclaimedBytes)
+        assertEquals(1, cleanupAfterReadLease.result?.protectedItems)
+        assertTrue(retainedDirectory.isDirectory)
+        assertFalse(leasedOrphanDirectory.exists())
     }
 
     @Test
@@ -264,6 +300,35 @@ class ToolResultFileStoreTest {
         policy: ToolResultPolicy = ToolResultPolicy(),
         sessionExists: suspend (String) -> Boolean = { it == "main" },
     ) = ToolResultFileStore(root, sessionExists, policy)
+
+    private fun storedResultBytes(directory: File): Long =
+        File(directory, "content.bin").length() + File(directory, "metadata.json").length()
+
+    private fun snapshotCacheTree(root: File): Map<String, CacheFileSnapshot> {
+        val rootPath = root.toPath()
+        val snapshot = linkedMapOf<String, CacheFileSnapshot>()
+        Files.walk(rootPath).use { paths ->
+            val iterator = paths.iterator()
+            while (iterator.hasNext()) {
+                val path = iterator.next()
+                val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                snapshot[rootPath.relativize(path).toString()] = CacheFileSnapshot(
+                    isDirectory = attributes.isDirectory,
+                    sizeBytes = attributes.size(),
+                    modifiedMillis = attributes.lastModifiedTime().toMillis(),
+                    content = if (attributes.isRegularFile) Files.readAllBytes(path).toList() else null,
+                )
+            }
+        }
+        return snapshot
+    }
+
+    private data class CacheFileSnapshot(
+        val isDirectory: Boolean,
+        val sizeBytes: Long,
+        val modifiedMillis: Long,
+        val content: List<Byte>?,
+    )
 
     private suspend fun assertStoreError(
         expected: ToolResultStoreErrorCode,

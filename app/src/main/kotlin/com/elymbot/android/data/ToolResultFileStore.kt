@@ -2,6 +2,7 @@ package com.elymbot.android.data
 
 import com.elymbot.android.diagnostics.CacheCleanupCoordinator
 import com.elymbot.android.diagnostics.CacheCleanupResult
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.core.contract.ToolResultPage
 import com.elymbot.core.contract.ToolResultPolicy
 import com.elymbot.core.contract.ToolResultReference
@@ -34,6 +35,7 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
 
 /** App-private, session-scoped storage for complete tool results. */
 internal class ToolResultFileStore(
@@ -182,13 +184,9 @@ internal class ToolResultFileStore(
         var protectedItems = 0
         for (candidate in candidates) {
             currentCoroutineContext().ensureActive()
-            if (!candidate.temporary) {
-                if (ToolResultFileCacheCleanupOwner.resourceId(candidate.sessionId, candidate.ref) in protectedResourceIds ||
-                    sessionExists(candidate.sessionId)
-                ) {
-                    protectedItems += 1
-                    continue
-                }
+            if (isProtectedCleanupCandidate(candidate, protectedResourceIds)) {
+                protectedItems += 1
+                continue
             }
             val deletedBytes = withContext(Dispatchers.IO) { deleteCacheCandidate(candidate.path) }
             if (deletedBytes != null) {
@@ -202,6 +200,45 @@ internal class ToolResultFileStore(
             protectedItems = protectedItems,
         )
     }
+
+    /** Inspects the same candidates and protections as cleanup without changing the filesystem. */
+    internal suspend fun inspectCache(protectedResourceIds: Set<String>): CacheOwnerUsage = operationMutex.withLock {
+        val candidates = withContext(Dispatchers.IO) { findCacheCleanupCandidates() }
+        val coroutineContext = currentCoroutineContext()
+        var reclaimableItems = 0
+        var reclaimableBytes = 0L
+        var protectedItems = 0
+        var protectedBytes = 0L
+
+        for (candidate in candidates) {
+            coroutineContext.ensureActive()
+            val protected = isProtectedCleanupCandidate(candidate, protectedResourceIds)
+            val bytes = withContext(Dispatchers.IO) { measureCacheCandidate(candidate.path, coroutineContext) }
+                ?: continue
+            if (protected) {
+                protectedItems += 1
+                protectedBytes = saturatingAdd(protectedBytes, bytes)
+            } else {
+                reclaimableItems += 1
+                reclaimableBytes = saturatingAdd(reclaimableBytes, bytes)
+            }
+        }
+
+        CacheOwnerUsage(
+            reclaimableItems = reclaimableItems,
+            reclaimableBytes = reclaimableBytes,
+            protectedItems = protectedItems,
+            protectedBytes = protectedBytes,
+        )
+    }
+
+    private suspend fun isProtectedCleanupCandidate(
+        candidate: CacheCleanupCandidate,
+        protectedResourceIds: Set<String>,
+    ): Boolean = !candidate.temporary && (
+        ToolResultFileCacheCleanupOwner.resourceId(candidate.sessionId, candidate.ref) in protectedResourceIds ||
+            sessionExists(candidate.sessionId)
+        )
 
     /** Runs a session-delete transaction and removes its result trees before releasing the store gate. */
     suspend fun <T> withDeletedSessions(delete: suspend () -> Pair<T, Collection<String>>): T =
@@ -517,6 +554,33 @@ internal class ToolResultFileStore(
             }
         })
         return reclaimedBytes
+    }
+
+    private fun measureCacheCandidate(path: Path, coroutineContext: CoroutineContext): Long? {
+        assertSafePath(path)
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return null
+        var measuredBytes = 0L
+        Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(directory: Path, attributes: BasicFileAttributes): FileVisitResult {
+                coroutineContext.ensureActive()
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                coroutineContext.ensureActive()
+                if (attributes.isRegularFile) {
+                    measuredBytes = saturatingAdd(measuredBytes, attributes.size())
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(directory: Path, failure: IOException?): FileVisitResult {
+                if (failure != null) throw failure
+                coroutineContext.ensureActive()
+                return FileVisitResult.CONTINUE
+            }
+        })
+        return measuredBytes
     }
 
     private fun saturatingAdd(left: Long, right: Long): Long =

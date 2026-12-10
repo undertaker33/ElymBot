@@ -2,6 +2,7 @@ package com.elymbot.android.data
 
 import com.elymbot.android.diagnostics.CacheCleanupOwner
 import com.elymbot.android.diagnostics.CacheCleanupResult
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.core.contract.ToolResultReferences
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -14,6 +15,9 @@ internal class ToolResultFileCacheCleanupOwner(
 
     override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult =
         store.cleanCache(protectedResourceIds)
+
+    override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage =
+        store.inspectCache(protectedResourceIds)
 
     companion object {
         internal const val OWNER_ID = "tool-results"
