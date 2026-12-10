@@ -1,6 +1,10 @@
 package com.elymbot.android.runtime.pluginpackage
 
 import android.content.Context
+import com.elymbot.android.diagnostics.CacheCleanupCoordinator
+import com.elymbot.android.diagnostics.CacheCleanupOwner
+import com.elymbot.android.diagnostics.CacheCleanupResult
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.android.ui.ArtifactTransferPhase
 import com.elymbot.android.ui.ArtifactTransferProgress
 import java.io.File
@@ -12,9 +16,11 @@ import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.OpenOption
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -60,6 +66,7 @@ internal class ArtifactIntegrityFailure(message: String, cause: Throwable? = nul
 /** App-private, signed-identity keyed transfer state shared by plugin and App downloads. */
 internal object ResumableArtifactTransfer {
     private const val DIRECTORY_NAME = "resumable-artifacts"
+    internal const val CACHE_OWNER_ID = "resumable-artifacts"
     private const val MAX_REDIRECTS = 5
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
@@ -73,6 +80,29 @@ internal object ResumableArtifactTransfer {
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val activePaths = mutableSetOf<String>()
     private val maintenanceLock = Any()
+
+    /** Registers the existing private partial-download directory with the shared cache coordinator. */
+    internal suspend fun registerCacheOwner(context: Context, coordinator: CacheCleanupCoordinator) {
+        val cacheDirectory = context.applicationContext.cacheDir
+        coordinator.registerOwner(object : CacheCleanupOwner {
+            override val cleanupOwnerId: String = CACHE_OWNER_ID
+
+            override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage =
+                inspectPartialArtifacts(cacheDirectory, protectedResourceIds)
+
+            override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult =
+                cleanPartialArtifacts(cacheDirectory, protectedResourceIds)
+        })
+    }
+
+    /** Opaque coordinator key for callers that need to pin one partial artifact. */
+    internal fun cacheResourceId(partFile: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(partFile.name.toByteArray(Charsets.UTF_8))
+            .copyOf(24)
+            .toHex()
+        return "part-$digest"
+    }
 
     suspend fun download(
         context: Context,
@@ -441,6 +471,119 @@ internal object ResumableArtifactTransfer {
                 }
         }
     }
+
+    private suspend fun inspectPartialArtifacts(
+        cacheDirectory: File,
+        protectedResourceIds: Set<String>,
+    ): CacheOwnerUsage = withContext(Dispatchers.IO) {
+        val coroutineContext = currentCoroutineContext()
+        synchronized(maintenanceLock) {
+            val directory = existingTransferDirectory(cacheDirectory)
+                ?: return@synchronized CacheOwnerUsage(0, 0, 0, 0)
+            var reclaimableItems = 0
+            var reclaimableBytes = 0L
+            var protectedItems = 0
+            var protectedBytes = 0L
+
+            for (part in findRegularPartFiles(directory, coroutineContext)) {
+                coroutineContext.ensureActive()
+                if (isProtectedPart(part.path, protectedResourceIds)) {
+                    protectedItems += 1
+                    protectedBytes = saturatingAdd(protectedBytes, part.sizeBytes)
+                } else {
+                    reclaimableItems += 1
+                    reclaimableBytes = saturatingAdd(reclaimableBytes, part.sizeBytes)
+                }
+            }
+
+            CacheOwnerUsage(reclaimableItems, reclaimableBytes, protectedItems, protectedBytes)
+        }
+    }
+
+    private suspend fun cleanPartialArtifacts(
+        cacheDirectory: File,
+        protectedResourceIds: Set<String>,
+    ): CacheCleanupResult = withContext(Dispatchers.IO) {
+        val coroutineContext = currentCoroutineContext()
+        synchronized(maintenanceLock) {
+            val directory = existingTransferDirectory(cacheDirectory)
+                ?: return@synchronized CacheCleanupResult()
+            var removedItems = 0
+            var reclaimedBytes = 0L
+            var protectedItems = 0
+
+            for (part in findRegularPartFiles(directory, coroutineContext)) {
+                coroutineContext.ensureActive()
+                if (isProtectedPart(part.path, protectedResourceIds)) {
+                    protectedItems += 1
+                    continue
+                }
+                val attributes = try {
+                    Files.readAttributes(part.path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: NoSuchFileException) {
+                    continue
+                }
+                if (!attributes.isRegularFile) continue
+                if (Files.deleteIfExists(part.path)) {
+                    removedItems += 1
+                    reclaimedBytes = saturatingAdd(reclaimedBytes, attributes.size())
+                }
+            }
+
+            CacheCleanupResult(removedItems, reclaimedBytes, protectedItems)
+        }
+    }
+
+    private fun isProtectedPart(path: java.nio.file.Path, protectedResourceIds: Set<String>): Boolean =
+        path.toFile().absolutePath in activePaths || cacheResourceId(path.toFile()) in protectedResourceIds
+
+    private fun existingTransferDirectory(cacheDirectory: File): java.nio.file.Path? {
+        val cacheRoot = cacheDirectory.canonicalFile.toPath()
+        val rootAttributes = try {
+            Files.readAttributes(cacheRoot, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        }
+        if (!rootAttributes.isDirectory || rootAttributes.isSymbolicLink) {
+            throw IOException("Artifact cache root is unavailable")
+        }
+
+        val directory = cacheRoot.resolve(DIRECTORY_NAME)
+        val attributes = try {
+            Files.readAttributes(directory, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        }
+        if (!attributes.isDirectory || attributes.isSymbolicLink) {
+            throw IOException("Partial artifact cache directory is unsafe")
+        }
+        val canonicalDirectory = directory.toFile().canonicalFile.toPath()
+        if (!canonicalDirectory.startsWith(cacheRoot)) {
+            throw IOException("Partial artifact cache directory escaped its root")
+        }
+        return canonicalDirectory
+    }
+
+    private fun findRegularPartFiles(
+        directory: java.nio.file.Path,
+        coroutineContext: kotlin.coroutines.CoroutineContext,
+    ): List<PartCacheCandidate> {
+        val parts = mutableListOf<PartCacheCandidate>()
+        Files.newDirectoryStream(directory).use { entries ->
+            for (path in entries) {
+                coroutineContext.ensureActive()
+                if (!path.fileName.toString().endsWith(".part")) continue
+                val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                if (attributes.isRegularFile) parts += PartCacheCandidate(path, attributes.size())
+            }
+        }
+        return parts
+    }
+
+    private fun saturatingAdd(left: Long, right: Long): Long =
+        if (right > Long.MAX_VALUE - left) Long.MAX_VALUE else left + right
+
+    private data class PartCacheCandidate(val path: java.nio.file.Path, val sizeBytes: Long)
 
     private fun pruneOldVersions(directory: File, familyPrefix: String, currentPart: File) = synchronized(maintenanceLock) {
         directory.listFiles().orEmpty()
