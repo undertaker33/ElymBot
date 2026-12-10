@@ -386,3 +386,14 @@
 
 - 本轮仅追加 A10 真机复验文档证据并同步轮次 10 限制口径，保留轮次 10 编译记录，未改动代码、资源、测试或构建配置；文档至此冻结。
 - 上述实测属于真机 Compose + 假宿主交互验证，仅证明 UI 能力门禁、持久快照驱动、防重与冲突/拒绝反馈链路，不代表 A10 整项验收通过；真实 QQ 登录与跨进程持久化仍待 W07 集成验证。
+
+## 轮次 12 · A13 Android 16 标准动效真机复验（仅文档追加）
+
+### 复验结果
+
+| Checklist 项 | 方法 | 平台与前置状态 | 实际结果 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| `T03.15`（A13 任务列表与详情标准动效路由） | `com.elymbot.android.TaskAndUpdateLifecycleTest#scheduledTasksListAndDetailNavigateInStandardMotion` | Android 16 临时用户；冷启动前验证系统全局 `animator_duration_scale=0` | `OK (1 test)`，耗时 `6.415s`。A13 页面路由在本批 Settings/FAQ/Diagnostics 候选中复用。 | `app/src/androidTest/kotlin/com/elymbot/android/TaskAndUpdateLifecycleTest.kt` |
+
+- 与 W06-A08/A09 候选共用 App APK：`19,366,957 bytes`，SHA-256 `E18B9745D8CE345C71CB6D441DB909EA7F6849A3D25E66621306D71D50718ECD`；AndroidTest APK：`2,984,783 bytes`，SHA-256 `19DF08472E710737F6BABB1336A02D304F69BBB749D2F43A568B990672721586`。
+- 测后已恢复原系统动画设置、切回原用户并确认临时用户移除。该测试使用合成任务服务；本次未验证暖启动返回、预测性返回手势或真实插件。

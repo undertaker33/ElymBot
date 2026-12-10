@@ -1,8 +1,12 @@
 package com.elymbot.android.ui
 
 import android.animation.ValueAnimator
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
@@ -32,20 +36,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.elymbot.android.ElymBotApplication
 import com.elymbot.android.R
 import com.elymbot.android.data.AppearanceMode
 import com.elymbot.android.data.MotionMode
+import com.elymbot.android.diagnostics.AndroidDiagnosticService
+import com.elymbot.android.diagnostics.DiagnosticRepairTarget
+import com.elymbot.android.runtime.background.AndroidBackgroundSettingsSnapshot
+import com.elymbot.android.runtime.background.BackgroundSettingsActionResult
+import com.elymbot.android.runtime.background.BackgroundSystemStatus
+import com.elymbot.android.runtime.background.ForegroundServiceObservation
 import com.elymbot.android.runtime.background.PlatformNotificationRouteRequest
 import com.elymbot.android.runtime.background.PlatformNotificationSessionRoute
 import kotlinx.coroutines.CancellationException
@@ -88,8 +102,10 @@ internal enum class Page(val title: Int, val icon: Int) {
     Plugins(R.string.elym_plugins, R.drawable.elym_plugin),
     PluginDetail(R.string.elym_plugins, R.drawable.elym_plugin),
     Settings(R.string.elym_settings, R.drawable.elym_settings),
+    BackgroundSettings(R.string.elym_bg_settings_title, R.drawable.elym_lock),
     About(R.string.elym_about, R.drawable.elym_settings),
     Faq(R.string.elym_faq, R.drawable.elym_info),
+    Diagnostics(R.string.elym_diag_title, R.drawable.elym_info),
     AppSetup(R.string.elym_guide_title, R.drawable.elym_sliders),
     ScheduledTasks(R.string.elym_scheduled_tasks, R.drawable.elym_clock),
     ScheduledTaskDetail(R.string.elym_task_detail, R.drawable.elym_clock),
@@ -157,6 +173,8 @@ internal data class Destination(
                 Page.Chat -> if (sessionId == null) 1 else sessionsDepth + 1
                 Page.Sessions -> sessionsDepth
                 Page.About, Page.Faq -> 1
+                Page.BackgroundSettings -> 1 + backPages.size
+                Page.Diagnostics -> if (backPages.isEmpty()) 2 else 1 + backPages.size
                 Page.Models, Page.Plugins -> if (backPages.isEmpty()) 0 else 1 + backPages.size
                 Page.PluginDetail -> if (backPages.isEmpty()) 1 else 2 + backPages.size
                 Page.Qq -> 1 + backPages.size
@@ -182,7 +200,8 @@ internal data class Destination(
         else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
             Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
             Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
-            Page.About, Page.Faq -> Destination(Page.Settings)
+            Page.About, Page.Faq, Page.BackgroundSettings -> Destination(Page.Settings)
+            Page.Diagnostics -> Destination(Page.Faq)
             Page.Qq -> Destination(Page.Platform)
             Page.ScheduledTasks -> Destination(Page.Chat, mainId = mainId)
             else -> Destination()
@@ -244,6 +263,39 @@ private val RootPages = listOf(Page.Gallery, Page.Models, Page.Platform, Page.Pl
 private val NoPendingNotificationRoute: StateFlow<PlatformNotificationRouteRequest?> =
     MutableStateFlow<PlatformNotificationRouteRequest?>(null).asStateFlow()
 
+@Composable
+private fun rememberDiagnosticService(): AndroidDiagnosticService {
+    val appContext = LocalContext.current.applicationContext
+    val application = appContext as? ElymBotApplication
+    return remember(application) {
+        requireNotNull(application) {
+            "DiagnosticsPage requires ElymBotApplication.diagnosticService or an explicit AndroidDiagnosticService."
+        }.diagnosticService
+    }
+}
+
+internal fun resolveBackgroundSettingsSummaryStatusRes(
+    snapshot: AndroidBackgroundSettingsSnapshot,
+): Int = when {
+    snapshot.needsBackgroundSettingsAttention() -> R.string.elym_diag_status_attention
+    snapshot.notificationPermission == BackgroundSystemStatus.UNKNOWN ||
+        snapshot.appNotifications == BackgroundSystemStatus.UNKNOWN ||
+        snapshot.batteryOptimization == BackgroundSystemStatus.UNKNOWN ||
+        snapshot.appBackgroundRestriction == BackgroundSystemStatus.UNKNOWN ||
+        snapshot.foregroundService == ForegroundServiceObservation.UNKNOWN -> R.string.elym_diag_status_unknown
+    else -> R.string.elym_diag_status_ok
+}
+
+private suspend fun refreshLocalDiagnosticsBestEffort(diagnosticService: AndroidDiagnosticService) {
+    try {
+        diagnosticService.refreshLocalSnapshot()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        Unit
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ElymBotApp(
@@ -255,6 +307,11 @@ internal fun ElymBotApp(
     onAppearanceModeChange: (AppearanceMode) -> Unit,
     pendingNotificationRoute: StateFlow<PlatformNotificationRouteRequest?>? = null,
     onConsumeNotificationRoute: (requestId: String, resolvedOwnerId: String?) -> PlatformNotificationSessionRoute? = { _, _ -> null },
+    backgroundSettingsPort: BackgroundSettingsPort? = null,
+    diagnosticService: AndroidDiagnosticService? = null,
+    onLaunchBackgroundPermission: ((String) -> Unit)? = null,
+    onLaunchBackgroundSettingsIntent: ((Intent) -> Unit)? = null,
+    diagnosticPlatformActions: DiagnosticPlatformActions? = null,
 ) {
     val model: ElymBotViewModel = viewModel { ElymBotViewModel(service) }
     val personas by service.personas.collectAsStateWithLifecycle(emptyList())
@@ -297,9 +354,40 @@ internal fun ElymBotApp(
     var dockPluginTab by rememberSaveable { mutableStateOf(PluginTab.Discover) }
     var faqPluginTab by rememberSaveable { mutableStateOf(PluginTab.Installed) }
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var personaForm by remember { mutableStateOf<PersonaCard?>(null) }
     var deletePersona by remember { mutableStateOf<PersonaCard?>(null) }
     val active = personas.firstOrNull { it.id == main?.personaId }
+    val currentPersonas by rememberUpdatedState(personas)
+    val currentActivePersona by rememberUpdatedState(active)
+    val activeBackgroundPort = backgroundSettingsPort ?: rememberBackgroundSettingsPort()
+    var backgroundSummarySnapshot by remember(activeBackgroundPort) {
+        mutableStateOf(activeBackgroundPort.refresh())
+    }
+    LaunchedEffect(activeBackgroundPort, destination.key) {
+        if (destination.page == Page.Settings) {
+            backgroundSummarySnapshot = activeBackgroundPort.refresh()
+        }
+    }
+    LifecycleResumeEffect(activeBackgroundPort, destination.page) {
+        if (destination.page == Page.Settings) {
+            backgroundSummarySnapshot = activeBackgroundPort.refresh()
+        }
+        onPauseOrDispose {}
+    }
+    val latestLaunchBackgroundPermission by rememberUpdatedState(onLaunchBackgroundPermission)
+    val latestLaunchBackgroundSettingsIntent by rememberUpdatedState(onLaunchBackgroundSettingsIntent)
+    val diagnosticRepairRefreshRef = remember { mutableStateOf<(() -> Unit)?>(null) }
+    val diagnosticPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) {
+        diagnosticRepairRefreshRef.value?.invoke()
+    }
+    val diagnosticSettingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        diagnosticRepairRefreshRef.value?.invoke()
+    }
     var systemAnimatorsEnabled by remember { mutableStateOf(ValueAnimator.areAnimatorsEnabled()) }
     LifecycleStartEffect(Unit) {
         systemAnimatorsEnabled = ValueAnimator.areAnimatorsEnabled()
@@ -311,7 +399,10 @@ internal fun ElymBotApp(
     var backFromRight by remember { mutableStateOf(false) }
 
     fun navigate(next: Destination, returning: Boolean = false, container: Boolean = false) {
-        if (destination.key != next.key) focusManager.clearFocus(force = true)
+        if (destination.key != next.key) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
         val kind = resolveNavTransitionKind(destination, next, returning = returning, container = container)
         destination = next.copy(transition = kind)
     }
@@ -535,19 +626,23 @@ internal fun ElymBotApp(
                                 }
                             }
                             Page.Models -> stateHolder.SaveableStateProvider(screen.key) {
-                                val fromFaq = screen.backPages.lastOrNull() == Page.Faq
+                                val isSubRoute = screen.backPages.isNotEmpty()
                                 ConfigurationPage(
                                     model, config, current, footerClearance,
-                                    category = if (fromFaq) faqConfigurationCategory else dockConfigurationCategory,
+                                    category = if (isSubRoute) faqConfigurationCategory else dockConfigurationCategory,
                                     onCategoryChange = { category ->
                                         if (current) {
-                                            if (fromFaq) faqConfigurationCategory = category else dockConfigurationCategory = category
+                                            if (isSubRoute) faqConfigurationCategory = category else dockConfigurationCategory = category
                                         }
                                     },
-                                    onBack = backFromScreen.takeIf { screen.backPages.isNotEmpty() },
+                                    onBack = backFromScreen.takeIf { isSubRoute },
                                 )
                             }
                             Page.Settings -> stateHolder.SaveableStateProvider(screen.key) {
+                                val backgroundNeedsAttention = backgroundSummarySnapshot.needsBackgroundSettingsAttention()
+                                val backgroundStatusLabel = stringResource(
+                                    resolveBackgroundSettingsSummaryStatusRes(backgroundSummarySnapshot),
+                                )
                                 SettingsPage(
                                     model = model,
                                     names = commands,
@@ -560,8 +655,20 @@ internal fun ElymBotApp(
                                     motionMode = motionMode,
                                     onMotionModeChange = onMotionModeChange,
                                     hasAppUpdate = availableUpdate != null,
+                                    onBackgroundSettings = {
+                                        if (current) navigate(Destination(Page.BackgroundSettings))
+                                    },
+                                    backgroundStatusLabel = backgroundStatusLabel,
+                                    backgroundNeedsAttention = backgroundNeedsAttention,
                                 )
                             }
+                            Page.BackgroundSettings -> BackgroundSettingsPage(
+                                back = backFromScreen,
+                                current = current,
+                                port = activeBackgroundPort,
+                                onLaunchPermission = onLaunchBackgroundPermission,
+                                onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
+                            )
                             Page.About -> AboutPage(
                                 backFromScreen, appUpdate,
                                 onCheckForUpdate = {
@@ -587,47 +694,196 @@ internal fun ElymBotApp(
                                         if (qqConnection != null) put(FaqAction.Qq, R.string.elym_faq_open_qq)
                                         if (mainId != null && tasksAvailable) put(FaqAction.Tasks, R.string.elym_faq_open_tasks)
                                     },
-                                ) { action ->
+                                    onAction = { action ->
+                                        if (current) {
+                                            val faqBack = listOf(Page.Faq)
+                                            val page = when (action) {
+                                                FaqAction.Setup -> Destination(Page.AppSetup, backPages = faqBack)
+                                                FaqAction.Models -> {
+                                                    faqConfigurationCategory = ConfigurationCategory.Models
+                                                    Destination(Page.Models, backPages = faqBack)
+                                                }
+                                                FaqAction.Tasks -> mainId?.takeIf { tasksAvailable }?.let {
+                                                    Destination(Page.ScheduledTasks, mainId = it, backPages = faqBack)
+                                                }
+                                                FaqAction.Plugins -> pluginManagement?.let {
+                                                    faqPluginTab = PluginTab.Installed
+                                                    Destination(Page.Plugins, backPages = faqBack)
+                                                }
+                                                FaqAction.Qq -> mainId?.takeIf { qqConnection != null }?.let {
+                                                    Destination(Page.Qq, mainId = it, backPages = faqBack)
+                                                }
+                                            }
+                                            if (page != null) navigate(page)
+                                        }
+                                    },
+                                    onOpenDiagnostics = {
+                                        if (destination.key == screen.key) {
+                                            navigate(Destination(Page.Diagnostics, backPages = listOf(Page.Faq)))
+                                        }
+                                    },
+                                )
+                            }
+                            Page.Diagnostics -> stateHolder.SaveableStateProvider(screen.key) {
+                                val activeDiagnosticService = diagnosticService ?: rememberDiagnosticService()
+                                SideEffect {
                                     if (current) {
-                                        val faqBack = listOf(Page.Faq)
-                                        val page = when (action) {
-                                            FaqAction.Setup -> Destination(Page.AppSetup, backPages = faqBack)
-                                            FaqAction.Models -> {
-                                                faqConfigurationCategory = ConfigurationCategory.Models
-                                                Destination(Page.Models, backPages = faqBack)
-                                            }
-                                            FaqAction.Tasks -> mainId?.takeIf { tasksAvailable }?.let {
-                                                Destination(Page.ScheduledTasks, mainId = it, backPages = faqBack)
-                                            }
-                                            FaqAction.Plugins -> pluginManagement?.let {
-                                                faqPluginTab = PluginTab.Installed
-                                                Destination(Page.Plugins, backPages = faqBack)
-                                            }
-                                            FaqAction.Qq -> mainId?.takeIf { qqConnection != null }?.let {
-                                                Destination(Page.Qq, mainId = it, backPages = faqBack)
+                                        diagnosticRepairRefreshRef.value = {
+                                            if (destination.page == Page.Diagnostics) {
+                                                model.perform {
+                                                    refreshLocalDiagnosticsBestEffort(activeDiagnosticService)
+                                                }
                                             }
                                         }
-                                        if (page != null) navigate(page)
                                     }
                                 }
+                                DisposableEffect(activeDiagnosticService) {
+                                    onDispose {
+                                        diagnosticRepairRefreshRef.value = null
+                                    }
+                                }
+                                DiagnosticsPage(
+                                    diagnosticService = activeDiagnosticService,
+                                    back = backFromScreen,
+                                    onRepair = { target ->
+                                        if (destination.key != screen.key) return@DiagnosticsPage
+                                        when (target) {
+                                            is DiagnosticRepairTarget.BackgroundSettings -> {
+                                                val launched = when (val result = activeBackgroundPort.resolveAction(target.action)) {
+                                                    BackgroundSettingsActionResult.NotNeeded -> {
+                                                        model.perform {
+                                                            refreshLocalDiagnosticsBestEffort(activeDiagnosticService)
+                                                        }
+                                                        true
+                                                    }
+                                                    is BackgroundSettingsActionResult.RequestRuntimePermission -> try {
+                                                        val override = latestLaunchBackgroundPermission
+                                                        if (override != null) override(result.permission)
+                                                        else diagnosticPermissionLauncher.launch(result.permission)
+                                                        true
+                                                    } catch (_: ActivityNotFoundException) {
+                                                        false
+                                                    } catch (_: SecurityException) {
+                                                        false
+                                                    } catch (_: IllegalStateException) {
+                                                        false
+                                                    }
+                                                    is BackgroundSettingsActionResult.OpenSystemSettings -> try {
+                                                        val override = latestLaunchBackgroundSettingsIntent
+                                                        if (override != null) override(result.intent)
+                                                        else diagnosticSettingsLauncher.launch(result.intent)
+                                                        true
+                                                    } catch (_: ActivityNotFoundException) {
+                                                        false
+                                                    } catch (_: SecurityException) {
+                                                        false
+                                                    } catch (_: IllegalStateException) {
+                                                        false
+                                                    }
+                                                    is BackgroundSettingsActionResult.Unavailable -> false
+                                                }
+                                                if (!launched && destination.key == screen.key) {
+                                                    navigate(
+                                                        Destination(
+                                                            Page.BackgroundSettings,
+                                                            backPages = screen.backPages + Page.Diagnostics,
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                            DiagnosticRepairTarget.OpenPlatforms -> {
+                                                navigate(Destination(Page.Platform))
+                                            }
+                                            is DiagnosticRepairTarget.OpenSession -> {
+                                                val originKey = screen.key
+                                                model.perform {
+                                                    val ownerId = try {
+                                                        service.resolveSessionOwner(target.sessionId)
+                                                    } catch (cancelled: CancellationException) {
+                                                        throw cancelled
+                                                    } catch (_: Exception) {
+                                                        null
+                                                    }?.takeIf { it.isNotBlank() }
+                                                    val activeMainId = currentMainId ?: try {
+                                                        service.mainSession.firstOrNull()?.id
+                                                    } catch (cancelled: CancellationException) {
+                                                        throw cancelled
+                                                    } catch (_: Exception) {
+                                                        null
+                                                    }
+                                                    val isMainSession = activeMainId != null && target.sessionId == activeMainId
+                                                    val personaExists = if (isMainSession) {
+                                                        currentActivePersona != null
+                                                    } else {
+                                                        ownerId != null && currentPersonas.any { it.id == ownerId }
+                                                    }
+                                                    currentCoroutineContext().ensureActive()
+                                                    if (destination.key != originKey) return@perform
+                                                    if (ownerId != null && personaExists) {
+                                                        val next = if (isMainSession) {
+                                                            Destination(page = Page.Chat, mainId = target.sessionId)
+                                                        } else {
+                                                            Destination(
+                                                                page = Page.Chat,
+                                                                ownerId = ownerId,
+                                                                sessionId = target.sessionId,
+                                                            )
+                                                        }
+                                                        navigate(next)
+                                                    } else {
+                                                        refreshLocalDiagnosticsBestEffort(activeDiagnosticService)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onConfigureModels = {
+                                        if (destination.key == screen.key) {
+                                            faqConfigurationCategory = ConfigurationCategory.Models
+                                            navigate(
+                                                Destination(
+                                                    Page.Models,
+                                                    backPages = screen.backPages + Page.Diagnostics,
+                                                ),
+                                            )
+                                        }
+                                    },
+                                    current = current,
+                                    platformActions = diagnosticPlatformActions,
+                                )
                             }
-                            Page.AppSetup -> AppSetupPage(
-                                model, config, personas, appGuide.structuredToolCalls, main != null && active != null,
-                                current, backFromScreen,
-                                onCreatePersona = { if (current) personaForm = PersonaCard() },
-                                onStartChat = {
-                                    val id = main?.id
-                                    if (current && id != null && appGuide.status == AppGuideStatus.Ready) {
-                                        navigate(Destination(Page.Chat, mainId = id))
-                                    }
-                                },
-                                onSkip = {
-                                    if (current) model.perform {
-                                        service.skipAppGuide()
-                                        backFromScreen()
-                                    }
-                                },
-                            )
+                            Page.AppSetup -> stateHolder.SaveableStateProvider(screen.key) {
+                                AppSetupPage(
+                                    model, config, personas, appGuide.structuredToolCalls, main != null && active != null,
+                                    current, backFromScreen,
+                                    onCreatePersona = { if (current) personaForm = PersonaCard() },
+                                    onStartChat = {
+                                        val id = main?.id
+                                        if (current && id != null && appGuide.status == AppGuideStatus.Ready) {
+                                            navigate(Destination(Page.Chat, mainId = id))
+                                        }
+                                    },
+                                    onSkip = {
+                                        if (current) model.perform {
+                                            service.skipAppGuide()
+                                            backFromScreen()
+                                        }
+                                    },
+                                    backgroundSettingsPort = activeBackgroundPort,
+                                    onOpenBackgroundSettings = {
+                                        if (destination.key == screen.key) {
+                                            navigate(
+                                                Destination(
+                                                    Page.BackgroundSettings,
+                                                    backPages = screen.backPages + Page.AppSetup,
+                                                ),
+                                            )
+                                        }
+                                    },
+                                    onLaunchBackgroundPermission = onLaunchBackgroundPermission,
+                                    onLaunchBackgroundSettingsIntent = onLaunchBackgroundSettingsIntent,
+                                )
+                            }
                             Page.Plugins -> stateHolder.SaveableStateProvider(screen.key) {
                                 val fromFaq = screen.backPages.lastOrNull() == Page.Faq
                                 PluginsPage(
@@ -774,7 +1030,11 @@ internal fun ElymBotApp(
             var selectedRoot by remember {
                 mutableStateOf(
                     destination.page.takeIf { destination.depth == 0 } ?: when (destination.page) {
-                        Page.About, Page.Faq -> Page.Settings
+                        Page.About, Page.Faq, Page.Diagnostics -> Page.Settings
+                        Page.BackgroundSettings -> when (destination.backPages.firstOrNull()) {
+                            Page.AppSetup -> Page.Gallery
+                            else -> Page.Settings
+                        }
                         Page.Models -> if (destination.backPages.isEmpty()) Page.Models else Page.Settings
                         Page.Plugins -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
                         Page.PluginDetail -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings

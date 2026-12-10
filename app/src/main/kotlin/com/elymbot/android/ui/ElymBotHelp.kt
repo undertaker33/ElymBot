@@ -1,5 +1,6 @@
 package com.elymbot.android.ui
 
+import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -13,16 +14,21 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -35,6 +41,7 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
@@ -79,6 +86,7 @@ internal fun FaqPage(
     back: () -> Unit,
     actions: Map<FaqAction, Int>,
     onAction: (FaqAction) -> Unit,
+    onOpenDiagnostics: (() -> Unit)? = null,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf(FaqCategory.All) }
@@ -105,7 +113,13 @@ internal fun FaqPage(
             query.matchesPageSearch(stringResource(item.title), stringResource(item.answer), stringResource(item.category))
     }
     Column(Modifier.fillMaxSize().imePadding()) {
-        HelpHeader(R.string.elym_faq, back)
+        HelpHeader(
+            title = R.string.elym_faq,
+            back = back,
+            trailing = onOpenDiagnostics?.let { openDiagnostics ->
+                { FaqDiagnosticsHeaderAction(onClick = openDiagnostics) }
+            },
+        )
         Column(Modifier.weight(1f).fillMaxWidth().then(LocalPageBodyMotion.current)) {
             Input(query, { query = it; open = null }, search, Modifier.fillMaxWidth().padding(horizontal = 18.dp))
             TagStrip(rememberScrollState()) {
@@ -160,6 +174,10 @@ internal fun AppSetupPage(
     onCreatePersona: () -> Unit,
     onStartChat: () -> Unit,
     onSkip: () -> Unit,
+    backgroundSettingsPort: BackgroundSettingsPort = rememberBackgroundSettingsPort(),
+    onOpenBackgroundSettings: (() -> Unit)? = null,
+    onLaunchBackgroundPermission: ((String) -> Unit)? = null,
+    onLaunchBackgroundSettingsIntent: ((Intent) -> Unit)? = null,
 ) {
     val serviceReady = config.services.isNotEmpty()
     val modelReady = toolStatus == ProbeStatus.Supported
@@ -175,8 +193,10 @@ internal fun AppSetupPage(
     var choosingModel by remember { mutableStateOf(false) }
     var choosingPersona by remember { mutableStateOf(false) }
     var verifying by remember(choice) { mutableStateOf(false) }
-    var verified by remember(choice) { mutableStateOf(false) }
-    var verificationIssue by remember(choice) { mutableStateOf<UiIssue?>(null) }
+    var verified by rememberSaveable(choice?.serviceId, choice?.modelId) { mutableStateOf(false) }
+    var verificationIssue by rememberSaveable(choice?.serviceId, choice?.modelId) { mutableStateOf<UiIssue?>(null) }
+    var permissionsStepSkipped by rememberSaveable { mutableStateOf(false) }
+    val scroll = rememberScrollState()
     fun verify() {
         if (!current || verifying || selectedService == null || choice == null) return
         verifying = true
@@ -199,8 +219,8 @@ internal fun AppSetupPage(
     Column(Modifier.fillMaxSize()) {
         HelpHeader(R.string.elym_guide_title, back)
         Column(
-            Modifier.fillMaxWidth().then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp).padding(bottom = 20.dp),
+            Modifier.weight(1f).fillMaxWidth().then(LocalPageBodyMotion.current).verticalScroll(scroll)
+                .padding(horizontal = 18.dp).padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -272,12 +292,25 @@ internal fun AppSetupPage(
                     ::verify, primary = true, enabled = !verifying,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (modelReady && hasMainConversation) {
-                    Action(stringResource(R.string.elym_guide_start_chat), onStartChat, primary = true)
-                }
-                Action(stringResource(R.string.elym_guide_later), onSkip)
+            BackgroundPermissionsSetupStep(
+                skipped = permissionsStepSkipped,
+                onSkip = { permissionsStepSkipped = true },
+                current = current,
+                port = backgroundSettingsPort,
+                onOpenFullSettings = onOpenBackgroundSettings,
+                onLaunchPermission = onLaunchBackgroundPermission,
+                onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
+            )
+        }
+        HorizontalDivider(color = Line)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (modelReady && hasMainConversation) {
+                Action(stringResource(R.string.elym_guide_start_chat), onStartChat, primary = true)
             }
+            Action(stringResource(R.string.elym_guide_later), onSkip)
         }
     }
     if (current && addingService) ModelEditor(model, ModelServiceDraft(), hasKey = false) { addingService = false }
@@ -338,12 +371,68 @@ private fun FaqEntry(item: FaqItem, open: Boolean, toggle: () -> Unit, action: (
 }
 
 @Composable
-private fun HelpHeader(title: Int, back: () -> Unit) {
+private fun HelpHeader(
+    title: Int,
+    back: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null,
+) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), back)
-        Text(stringResource(title), Modifier.semantics { heading() }, color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text(
+            text = stringResource(title),
+            modifier = Modifier.weight(1f).semantics { heading() },
+            color = Ink,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        trailing?.invoke()
+    }
+}
+
+@Composable
+private fun FaqDiagnosticsHeaderAction(onClick: () -> Unit) {
+    val reduced = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && !reduced) 0.95f else 1f,
+        animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
+        label = "FAQ diagnostics action scale",
+    )
+    Row(
+        modifier = Modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .heightIn(min = 38.dp)
+            .clip(CircleShape)
+            .background(Soft)
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true),
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.elym_sliders),
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+            tint = Accent,
+        )
+        Text(
+            text = stringResource(R.string.elym_diag_title),
+            color = Accent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+        )
     }
 }

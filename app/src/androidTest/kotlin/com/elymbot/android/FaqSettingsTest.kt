@@ -14,6 +14,7 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
@@ -48,6 +49,7 @@ class FaqSettingsTest {
         configurationTab.performClick()
         tools.performClick().assertIsSelected()
         compose.onNode(hasText(label(R.string.elym_settings)) and hasClickAction()).performClick()
+        aboutEntry.performScrollTo()
         val faqBounds = faqEntry.assertIsDisplayed().getUnclippedBoundsInRoot()
         val aboutBounds = aboutEntry.assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue(aboutBounds.top - faqBounds.bottom in 0.dp..2.dp)
