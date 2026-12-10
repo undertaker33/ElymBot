@@ -61,22 +61,48 @@ internal class BoundedRedactedContainerLogStore(
             .take(MAX_TOTAL_CHARACTERS)
     }
 
+    override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage = synchronized(lock) {
+        measureUsage(protectedResourceIds)
+    }
+
     override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult = synchronized(lock) {
-        val files = listOf(currentFile, previousFile).filter(File::isFile)
-        if (activeProducers > 0 || protectedResourceIds.any { it in READ_RESOURCE_IDS }) {
-            return@synchronized CacheCleanupResult(protectedItems = files.size)
+        val usage = measureUsage(protectedResourceIds)
+        val readLeaseActive = READ_RESOURCE_ID in protectedResourceIds
+        val reclaimableFiles = buildList {
+            if (activeProducers == 0 && !readLeaseActive) currentFile.takeIf(File::isFile)?.let(::add)
+            if (!readLeaseActive) previousFile.takeIf(File::isFile)?.let(::add)
         }
 
         var removedItems = 0
         var reclaimedBytes = 0L
-        files.forEach { file ->
+        reclaimableFiles.forEach { file ->
             val size = file.length()
             if (file.delete()) {
                 removedItems += 1
                 reclaimedBytes += size
             }
         }
-        CacheCleanupResult(removedItems, reclaimedBytes)
+        CacheCleanupResult(removedItems, reclaimedBytes, protectedItems = usage.protectedItems)
+    }
+
+    private fun measureUsage(protectedResourceIds: Set<String>): CacheOwnerUsage {
+        val current = currentFile.takeIf(File::isFile)
+        val previous = previousFile.takeIf(File::isFile)
+        val readLeaseActive = READ_RESOURCE_ID in protectedResourceIds
+        val reclaimableFiles = buildList {
+            if (activeProducers == 0 && !readLeaseActive) current?.let(::add)
+            if (!readLeaseActive) previous?.let(::add)
+        }
+        val protectedFiles = buildList {
+            if (activeProducers > 0 || readLeaseActive) current?.let(::add)
+            if (readLeaseActive) previous?.let(::add)
+        }
+        return CacheOwnerUsage(
+            reclaimableItems = reclaimableFiles.size,
+            reclaimableBytes = reclaimableFiles.sumOf { it.length() },
+            protectedItems = protectedFiles.size,
+            protectedBytes = protectedFiles.sumOf { it.length() },
+        )
     }
 
     private fun ensureDirectory() {
@@ -105,7 +131,6 @@ internal class BoundedRedactedContainerLogStore(
     internal companion object {
         const val OWNER_ID = "container_logs"
         const val READ_RESOURCE_ID = "container_log_read"
-        private val READ_RESOURCE_IDS = setOf(READ_RESOURCE_ID)
         private const val CURRENT_FILE_NAME = "container-runtime.log"
         private const val PREVIOUS_FILE_NAME = "container-runtime.log.1"
         private const val MAX_LINE_CHARACTERS = 1_000

@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -65,6 +66,18 @@ class ProotGuestProcessTest {
         val coordinator = CacheCleanupCoordinator()
         runBlocking { coordinator.registerOwner(owner) }
         val resourceLease = runBlocking { coordinator.acquireLease(owner.cleanupOwnerId, activeDirectory.name) }
+        val filesBeforeInspection = cacheDirectory.listFiles().orEmpty().associate { file ->
+            file.name to (file.length() to file.lastModified())
+        }
+
+        val inspection = runBlocking { coordinator.inspectAll().single() }
+
+        assertFalse(inspection.failed)
+        assertNull(inspection.usage)
+        assertEquals(
+            filesBeforeInspection,
+            cacheDirectory.listFiles().orEmpty().associate { file -> file.name to (file.length() to file.lastModified()) },
+        )
 
         val whileActive = runBlocking { coordinator.cleanAll().single().result }
 
@@ -75,6 +88,7 @@ class ProotGuestProcessTest {
 
         activeLease.close()
         runBlocking { resourceLease.release() }
+        assertNull(runBlocking { coordinator.inspectAll().single().usage })
         val afterExit = runBlocking { coordinator.cleanAll().single().result }
         assertEquals(1, afterExit?.removedItems)
         assertTrue((afterExit?.reclaimedBytes ?: 0) > 0)

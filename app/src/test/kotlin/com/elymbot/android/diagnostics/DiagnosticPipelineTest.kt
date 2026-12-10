@@ -356,7 +356,7 @@ class DiagnosticPipelineTest {
     }
 
     @Test
-    fun runtimeLogCacheOwnerProtectsAnExportReadAndRemovesBothRotatedFiles() = runBlocking {
+    fun runtimeLogCacheOwnerPreservesCurrentLogAndRemovesOnlyUnpinnedRotation() = runBlocking {
         val root = temporaryFolder.newFolder("runtime-log-cleanup")
         val store = RuntimeDiagnosticLogStore(root, maxFileBytes = 160)
         repeat(8) {
@@ -365,6 +365,15 @@ class DiagnosticPipelineTest {
         val coordinator = CacheCleanupCoordinator()
         coordinator.registerOwner(store)
         val readLease = coordinator.acquireLease(store.cleanupOwnerId, RuntimeDiagnosticLogStore.READ_RESOURCE_ID)
+        val current = File(root, "app-runtime.log")
+        val rotated = File(root, "app-runtime.log.1")
+
+        val readInspection = coordinator.inspectAll().single()
+
+        assertEquals(
+            CacheOwnerUsage(0, 0, 2, current.length() + rotated.length()),
+            readInspection.usage,
+        )
 
         val whileReading = coordinator.cleanAll().single().result
 
@@ -374,11 +383,55 @@ class DiagnosticPipelineTest {
         assertTrue(File(root, "app-runtime.log.1").isFile)
 
         readLease.release()
+        val unpinnedInspection = coordinator.inspectAll().single()
+        assertEquals(
+            CacheOwnerUsage(1, rotated.length(), 1, current.length()),
+            unpinnedInspection.usage,
+        )
         val afterRead = coordinator.cleanAll().single().result
-        assertEquals(2, afterRead?.removedItems)
+        assertEquals(1, afterRead?.removedItems)
+        assertEquals(1, afterRead?.protectedItems)
         assertTrue((afterRead?.reclaimedBytes ?: 0) > 0)
-        assertFalse(File(root, "app-runtime.log").exists())
-        assertFalse(File(root, "app-runtime.log.1").exists())
+        assertTrue(current.isFile)
+        assertFalse(rotated.exists())
+    }
+
+    @Test
+    fun runtimeLogCacheOwnerKeepsRotatedRecentCrashRecord() = runBlocking {
+        val root = temporaryFolder.newFolder("runtime-log-crash-retention")
+        val store = RuntimeDiagnosticLogStore(root)
+        val current = File(root, "app-runtime.log").apply {
+            writeText(RuntimeDiagnosticRecord(2, DiagnosticSeverity.INFO, DiagnosticComponent.APP, DiagnosticEventCode.APP_STARTED).encode() + "\n")
+        }
+        val rotated = File(root, "app-runtime.log.1").apply {
+            writeText(
+                RuntimeDiagnosticRecord(
+                    1,
+                    DiagnosticSeverity.ERROR,
+                    DiagnosticComponent.APP,
+                    DiagnosticEventCode.PROCESS_CRASH_RECORDED,
+                ).encode() + "\n",
+            )
+        }
+        val coordinator = CacheCleanupCoordinator().apply { registerOwner(store) }
+
+        val inspection = coordinator.inspectAll().single()
+
+        assertEquals(
+            CacheOwnerUsage(
+                reclaimableItems = 0,
+                reclaimableBytes = 0,
+                protectedItems = 2,
+                protectedBytes = current.length() + rotated.length(),
+            ),
+            inspection.usage,
+        )
+        val cleanup = coordinator.cleanAll().single().result
+
+        assertEquals(0, cleanup?.removedItems)
+        assertEquals(2, cleanup?.protectedItems)
+        assertTrue(current.isFile)
+        assertTrue(rotated.isFile)
     }
 
     @Test
@@ -418,9 +471,11 @@ class DiagnosticPipelineTest {
     }
 
     @Test
-    fun containerOutputIsRedactedBoundedAndProtectedWhileProducerIsActive() = runBlocking {
+    fun containerOutputIsRedactedAndCleansOnlyRotationsWhileProducerIsActive() = runBlocking {
         val directory = temporaryFolder.newFolder("container-log-cache")
         val store = BoundedRedactedContainerLogStore(directory, maxFileBytes = 256)
+        val coordinator = CacheCleanupCoordinator()
+        coordinator.registerOwner(store)
         val producer = store.acquireProducer()
 
         repeat(20) { index ->
@@ -433,11 +488,33 @@ class DiagnosticPipelineTest {
         val log = store.readRecent()
         assertFalse(log.contains("container-secret-marker"))
         assertFalse(log.contains("Oak Street"))
-        assertTrue(store.clean(emptySet()).protectedItems > 0)
+        val current = File(directory, "container-runtime.log")
+        val previous = File(directory, "container-runtime.log.1")
+        assertTrue(current.isFile)
+        assertTrue(previous.isFile)
+
+        val readLease = coordinator.acquireLease(store.cleanupOwnerId, BoundedRedactedContainerLogStore.READ_RESOURCE_ID)
+        val whileReading = coordinator.inspectAll().single().usage
+        assertEquals(CacheOwnerUsage(0, 0, 2, current.length() + previous.length()), whileReading)
+        assertEquals(0, coordinator.cleanAll().single().result?.removedItems)
+        assertTrue(current.isFile)
+        assertTrue(previous.isFile)
+        readLease.release()
+
+        val whileProducing = coordinator.inspectAll().single().usage
+        assertEquals(CacheOwnerUsage(1, previous.length(), 1, current.length()), whileProducing)
+        val activeCleanup = coordinator.cleanAll().single().result
+        assertEquals(1, activeCleanup?.removedItems)
+        assertEquals(1, activeCleanup?.protectedItems)
+        assertTrue(current.isFile)
+        assertFalse(previous.exists())
 
         producer.close()
-        val cleaned = store.clean(emptySet())
-        assertTrue(cleaned.removedItems > 0)
+        val idleUsage = coordinator.inspectAll().single().usage
+        assertEquals(CacheOwnerUsage(1, current.length(), 0, 0), idleUsage)
+        val cleaned = coordinator.cleanAll().single().result
+        assertEquals(1, cleaned?.removedItems)
+        assertFalse(current.exists())
         assertEquals("", store.readRecent())
     }
 

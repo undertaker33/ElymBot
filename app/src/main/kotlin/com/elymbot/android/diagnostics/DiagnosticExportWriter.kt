@@ -4,6 +4,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -111,53 +112,88 @@ internal class DiagnosticExportCacheOwner(
 ) : CacheCleanupOwner {
     override val cleanupOwnerId: String = OWNER_ID
 
+    override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage? {
+        val plan = cleanupPlan(protectedResourceIds)
+        if ((plan.reclaimableFiles + plan.protectedFiles).any {
+                Files.isSymbolicLink(it.toPath()) || !it.isFile
+            }
+        ) return null
+        return CacheOwnerUsage(
+            reclaimableItems = plan.reclaimableFiles.size,
+            reclaimableBytes = plan.reclaimableFiles.sumOf(::storedFileBytes),
+            protectedItems = plan.protectedFiles.size,
+            protectedBytes = plan.protectedFiles.sumOf(::storedFileBytes),
+        )
+    }
+
     override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult {
-        if (WRITE_RESOURCE_ID in protectedResourceIds) {
-            val count = exportDirectory.listFiles()?.count(::isOwnedExport) ?: 0
-            return CacheCleanupResult(protectedItems = count)
-        }
-        val files = exportDirectory.listFiles().orEmpty()
+        val plan = cleanupPlan(protectedResourceIds)
         var removedItems = 0
         var reclaimedBytes = 0L
-        var protectedItems = 0
-
-        fun remove(file: File) {
-            val size = file.length()
+        plan.reclaimableFiles.forEach { file ->
+            val size = storedFileBytes(file)
             if (file.delete()) {
                 removedItems += 1
                 reclaimedBytes += size
             }
         }
+        return CacheCleanupResult(removedItems, reclaimedBytes, plan.protectedFiles.size)
+    }
 
-        val now = nowMillis()
+    private fun cleanupPlan(protectedResourceIds: Set<String>): CleanupPlan {
+        val files: List<File> = when {
+            Files.isSymbolicLink(exportDirectory.toPath()) ->
+                throw IOException("Diagnostic export cache path is not a directory")
+            !exportDirectory.exists() -> emptyList()
+            !exportDirectory.isDirectory -> throw IOException("Diagnostic export cache path is not a directory")
+            else -> exportDirectory.listFiles()?.toList()
+                ?: throw IOException("Unable to read diagnostic export cache")
+        }
+        if (WRITE_RESOURCE_ID in protectedResourceIds) {
+            return CleanupPlan(
+                reclaimableFiles = emptyList(),
+                protectedFiles = files.filter(::isCleanupTrackedFile),
+            )
+        }
+
+        val reclaimableFiles = mutableListOf<File>()
+        val protectedFiles = mutableListOf<File>()
         val sharedResourceIds = mutableSetOf<String>()
+        val now = nowMillis()
         files.forEach { file ->
             if (file.name.startsWith(".share-") && file.name.endsWith(".lease")) {
                 val resourceId = DiagnosticExportShareLeaseFiles.archiveResourceIdFromMarker(file.name)
                 val expiresAt = readShareLeaseExpiry(file)
-                if (resourceId != null && expiresAt != null && expiresAt > now && File(exportDirectory, resourceId).isFile) {
+                if (resourceId != null && expiresAt != null && expiresAt > now &&
+                    File(exportDirectory, resourceId).isFile
+                ) {
                     sharedResourceIds += resourceId
+                    protectedFiles += file
                 } else {
-                    remove(file)
+                    reclaimableFiles += file
                 }
             } else if (file.name.startsWith(DiagnosticExportShareLeaseFiles.TEMP_PREFIX)) {
                 val resourceId = DiagnosticExportShareLeaseFiles.archiveResourceIdFromTemporary(file.name)
-                if (resourceId == null || resourceId !in protectedResourceIds) remove(file)
+                if (resourceId == null || resourceId !in protectedResourceIds) {
+                    reclaimableFiles += file
+                } else {
+                    protectedFiles += file
+                }
             }
         }
-
         files.forEach { file ->
             if (!file.isFile || !isOwnedExport(file)) return@forEach
             if (file.name in protectedResourceIds || file.name in sharedResourceIds) {
-                protectedItems += 1
+                protectedFiles += file
             } else {
-                remove(file)
+                reclaimableFiles += file
             }
         }
-        return CacheCleanupResult(removedItems, reclaimedBytes, protectedItems)
+        return CleanupPlan(reclaimableFiles, protectedFiles)
     }
 
     private fun readShareLeaseExpiry(file: File): Long? {
+        if (Files.isSymbolicLink(file.toPath())) return null
         if (file.length() !in 1L..DiagnosticExportShareLeaseFiles.MAX_MARKER_BYTES) return null
         return runCatching { file.readText(Charsets.US_ASCII).trim().toLongOrNull() }.getOrNull()
             ?.takeIf { it >= 0 }
@@ -166,6 +202,22 @@ internal class DiagnosticExportCacheOwner(
     private fun isOwnedExport(file: File): Boolean =
         file.name.matches(Regex("diagnostic-[0-9a-fA-F-]{36}\\.zip")) ||
             file.name.matches(Regex("\\.writing-[0-9a-fA-F-]{36}"))
+
+    private fun isCleanupTrackedFile(file: File): Boolean =
+        isOwnedExport(file) ||
+            (file.name.startsWith(".share-") && file.name.endsWith(".lease")) ||
+            file.name.startsWith(DiagnosticExportShareLeaseFiles.TEMP_PREFIX)
+
+    private fun storedFileBytes(file: File): Long = if (file.isFile && !Files.isSymbolicLink(file.toPath())) {
+        file.length()
+    } else {
+        0L
+    }
+
+    private data class CleanupPlan(
+        val reclaimableFiles: List<File>,
+        val protectedFiles: List<File>,
+    )
 
     internal companion object {
         const val OWNER_ID = "diagnostic_exports"

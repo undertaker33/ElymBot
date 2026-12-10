@@ -2,6 +2,7 @@ package com.elymbot.android.runtime.container
 
 import com.elymbot.android.diagnostics.CacheCleanupOwner
 import com.elymbot.android.diagnostics.CacheCleanupResult
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import java.io.File
 import java.io.IOException
 import java.nio.channels.FileChannel
@@ -114,6 +115,29 @@ internal object ProotTemporaryDirectoryCleaner {
         }.getOrDefault(ProotTemporaryCleanupResult())
     }
 
+    /** Reads candidate metadata only; determining live-vs-stale would require acquiring the OS lease. */
+    fun inspect(cacheDirectory: File): CacheOwnerUsage? = withCacheRootLock(cacheDirectory) { cacheRoot ->
+        if (!cacheRoot.exists()) return@withCacheRootLock CacheOwnerUsage(0, 0, 0, 0)
+        if (!cacheRoot.isDirectory || Files.isSymbolicLink(cacheRoot.toPath())) {
+            throw IOException("App cache directory is unavailable")
+        }
+        val candidates = cacheRoot.listFiles() ?: throw IOException("Unable to inspect PRoot temporary directories")
+        val ownedDirectories = candidates.filter { candidate ->
+            candidate.name.startsWith(DIRECTORY_PREFIX) &&
+                !Files.isSymbolicLink(candidate.toPath()) &&
+                candidate.isDirectory &&
+                candidate.canonicalFile.parentFile == cacheRoot &&
+                !Files.isSymbolicLink(File(candidate, ACTIVE_MARKER).toPath()) &&
+                File(candidate, ACTIVE_MARKER).isFile
+        }
+        if (ownedDirectories.isEmpty()) {
+            CacheOwnerUsage(0, 0, 0, 0)
+        } else {
+            // A file-lock probe would acquire the same OS lock used by live PRoot owners, so do not report estimates.
+            null
+        }
+    }
+
     internal fun cleanStaleLocked(
         cacheRoot: File,
         protectedResourceIds: Set<String> = emptySet(),
@@ -203,6 +227,10 @@ internal class ProotTemporaryDirectoryCacheOwner(
             reclaimedBytes = cleaned.reclaimedBytes,
             protectedItems = cleaned.protectedDirectories,
         )
+    }
+
+    override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage? = withContext(Dispatchers.IO) {
+        ProotTemporaryDirectoryCleaner.inspect(cacheDirectory)
     }
 
     private companion object {

@@ -41,7 +41,7 @@ class DiagnosticExportLifecycleTest {
         // A new coordinator represents the app/provider process after the page and process are gone.
         val restartedCoordinator = coordinator(directory, now)
         val cleanupWhileRecipientHasNotOpenedUri = restartedCoordinator.cleanAll().single().result
-        assertEquals(1, cleanupWhileRecipientHasNotOpenedUri?.protectedItems)
+        assertEquals(2, cleanupWhileRecipientHasNotOpenedUri?.protectedItems)
         assertTrue(archive.file.exists())
 
         val preview = DiagnosticExportPreviewReader(directory, restartedCoordinator)
@@ -64,6 +64,55 @@ class DiagnosticExportLifecycleTest {
 
         assertEquals(1, cleanup?.removedItems)
         assertFalse(archive.file.exists())
+    }
+
+    @Test
+    fun cacheInspectionMeasuresSharedAndLeasedExportsWithoutChangingFiles() = runBlocking {
+        val directory = temporaryFolder.newFolder("export-cache-inspection")
+        val now = AtomicLong(1_000L)
+        val coordinator = coordinator(directory, now)
+        val shared = DiagnosticExportWriter(directory).write(snapshot(), recentEvents = emptyList())
+        val pinned = DiagnosticExportWriter(directory).write(snapshot(), recentEvents = emptyList())
+        val inactive = DiagnosticExportWriter(directory).write(snapshot(), recentEvents = emptyList())
+        DiagnosticExportShareProtector(
+            exportDirectory = directory,
+            cleanupCoordinator = coordinator,
+            nowMillis = now::get,
+            ttlMillis = TEST_SHARE_TTL_MILLIS,
+        ).protectForShare(shared.file)
+        val pinnedLease = coordinator.acquireLease(DiagnosticExportCacheOwner.OWNER_ID, pinned.file.name)
+        val shareMarker = directory.listFiles().orEmpty().single { it.name.endsWith(".lease") }
+        val filesBefore = directory.listFiles().orEmpty().associate { file ->
+            file.name to (file.length() to file.lastModified())
+        }
+
+        val inspection = coordinator.inspectAll().single()
+
+        assertFalse(inspection.failed)
+        assertEquals(
+            CacheOwnerUsage(
+                reclaimableItems = 1,
+                reclaimableBytes = inactive.file.length(),
+                protectedItems = 3,
+                protectedBytes = shared.file.length() + pinned.file.length() + shareMarker.length(),
+            ),
+            inspection.usage,
+        )
+        assertEquals(
+            filesBefore,
+            directory.listFiles().orEmpty().associate { file -> file.name to (file.length() to file.lastModified()) },
+        )
+
+        val cleanup = coordinator.cleanAll().single().result
+
+        assertEquals(1, cleanup?.removedItems)
+        // Owner counts are stored files: the share marker and its ZIP count separately.
+        assertEquals(3, cleanup?.protectedItems)
+        assertTrue(shared.file.isFile)
+        assertTrue(pinned.file.isFile)
+        assertTrue(shareMarker.isFile)
+        assertFalse(inactive.file.exists())
+        pinnedLease.release()
     }
 
     @Test

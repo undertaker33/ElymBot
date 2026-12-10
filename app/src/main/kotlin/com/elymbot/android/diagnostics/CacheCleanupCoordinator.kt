@@ -12,6 +12,9 @@ internal interface CacheCleanupOwner {
 
     /** Called under the coordinator lock; owners must skip every resource whose ID is protected. */
     suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult
+
+    /** Called under the coordinator lock; must not mutate storage. Null means safe measurement is unavailable. */
+    suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage? = null
 }
 
 internal data class CacheCleanupResult(
@@ -27,6 +30,23 @@ internal data class CacheCleanupResult(
 internal data class CacheOwnerCleanupResult(
     val ownerId: String,
     val result: CacheCleanupResult?,
+    val failed: Boolean,
+)
+
+internal data class CacheOwnerUsage(
+    val reclaimableItems: Int,
+    val reclaimableBytes: Long,
+    val protectedItems: Int,
+    val protectedBytes: Long,
+) {
+    init {
+        require(reclaimableItems >= 0 && reclaimableBytes >= 0 && protectedItems >= 0 && protectedBytes >= 0)
+    }
+}
+
+internal data class CacheOwnerInspectionResult(
+    val ownerId: String,
+    val usage: CacheOwnerUsage?,
     val failed: Boolean,
 )
 
@@ -64,15 +84,30 @@ internal class CacheCleanupCoordinator {
         }
     }
 
+    suspend fun inspectAll(): List<CacheOwnerInspectionResult> = mutex.withLock {
+        owners.values.map { owner ->
+            try {
+                CacheOwnerInspectionResult(
+                    ownerId = owner.cleanupOwnerId,
+                    usage = owner.inspect(protectedResourceIds(owner.cleanupOwnerId)),
+                    failed = false,
+                )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                CacheOwnerInspectionResult(owner.cleanupOwnerId, usage = null, failed = true)
+            }
+        }
+    }
+
     suspend fun cleanAll(): List<CacheOwnerCleanupResult> = mutex.withLock {
         owners.values.map { owner ->
-            val protected = activeResources.keys
-                .asSequence()
-                .filter { (id, _) -> id == owner.cleanupOwnerId }
-                .map { (_, resourceId) -> resourceId }
-                .toSet()
             try {
-                CacheOwnerCleanupResult(owner.cleanupOwnerId, owner.clean(protected), failed = false)
+                CacheOwnerCleanupResult(
+                    owner.cleanupOwnerId,
+                    owner.clean(protectedResourceIds(owner.cleanupOwnerId)),
+                    failed = false,
+                )
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: Exception) {
@@ -80,6 +115,12 @@ internal class CacheCleanupCoordinator {
             }
         }
     }
+
+    private fun protectedResourceIds(ownerId: String): Set<String> = activeResources.keys
+        .asSequence()
+        .filter { (id, _) -> id == ownerId }
+        .map { (_, resourceId) -> resourceId }
+        .toSet()
 
     private companion object {
         val SAFE_ID = Regex("[A-Za-z0-9._-]{1,96}")

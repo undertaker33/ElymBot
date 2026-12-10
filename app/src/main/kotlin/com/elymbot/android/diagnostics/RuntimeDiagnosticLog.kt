@@ -113,26 +113,56 @@ internal class RuntimeDiagnosticLogStore(
             .takeLast(limit)
     }
 
-    override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult =
+    override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage =
         withContext(Dispatchers.IO) {
-            synchronized(lock) {
-                val files = listOf(currentFile, previousFile).filter(File::isFile)
-                if (READ_RESOURCE_ID in protectedResourceIds) {
-                    return@synchronized CacheCleanupResult(protectedItems = files.size)
-                }
-
-                var removedItems = 0
-                var reclaimedBytes = 0L
-                files.forEach { file ->
-                    val size = file.length()
-                    if (file.delete()) {
-                        removedItems += 1
-                        reclaimedBytes += size
-                    }
-                }
-                CacheCleanupResult(removedItems, reclaimedBytes)
-            }
+            synchronized(lock) { inventory(protectedResourceIds).usage }
         }
+
+    override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val inventory = inventory(protectedResourceIds)
+            if (READ_RESOURCE_ID in protectedResourceIds) {
+                return@synchronized CacheCleanupResult(protectedItems = inventory.usage.protectedItems)
+            }
+
+            val rotatedFile = previousFile.takeIf { inventory.rotatedFileReclaimable && it.isFile }
+            val reclaimedBytes = rotatedFile?.length() ?: 0L
+            val removedItems = if (rotatedFile?.delete() == true) 1 else 0
+            CacheCleanupResult(
+                removedItems = removedItems,
+                reclaimedBytes = if (removedItems > 0) reclaimedBytes else 0L,
+                protectedItems = inventory.usage.protectedItems,
+            )
+        }
+    }
+
+    private fun inventory(protectedResourceIds: Set<String>): RuntimeLogInventory {
+        val current = currentFile.takeIf(File::isFile)
+        val rotated = previousFile.takeIf(File::isFile)
+        val readLeaseActive = READ_RESOURCE_ID in protectedResourceIds
+        val crashRecordInRotatedLog = rotated?.let(::containsCrashRecord) == true
+        val rotatedIsProtected = readLeaseActive || crashRecordInRotatedLog
+        val protectedFiles = listOfNotNull(current, rotated.takeIf { rotatedIsProtected })
+        val reclaimable = rotated.takeUnless { rotatedIsProtected }
+        return RuntimeLogInventory(
+            usage = CacheOwnerUsage(
+                reclaimableItems = if (reclaimable == null) 0 else 1,
+                reclaimableBytes = reclaimable?.length() ?: 0L,
+                protectedItems = protectedFiles.size,
+                protectedBytes = protectedFiles.sumOf { it.length() },
+            ),
+            rotatedFileReclaimable = reclaimable != null,
+        )
+    }
+
+    private fun containsCrashRecord(file: File): Boolean = file.useLines(Charsets.UTF_8) { lines ->
+        lines.any { line -> RuntimeDiagnosticRecord.decode(line)?.event == DiagnosticEventCode.PROCESS_CRASH_RECORDED }
+    }
+
+    private data class RuntimeLogInventory(
+        val usage: CacheOwnerUsage,
+        val rotatedFileReclaimable: Boolean,
+    )
 
     private fun ensureDirectory() {
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
