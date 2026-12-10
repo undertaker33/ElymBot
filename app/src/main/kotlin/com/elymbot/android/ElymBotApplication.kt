@@ -222,6 +222,7 @@ class ElymBotApplication : Application() {
             context = applicationContext,
             repository = repository,
             historyStore = historyStore,
+            contextCompiler = contextCompiler,
             connectionProvider = connectionProvider,
             modelGateway = modelGateway,
             agentRuntime = agentRuntime,

@@ -108,6 +108,8 @@ import com.elymbot.android.ui.PluginReleaseReference
 import com.elymbot.android.ui.ProbeStatus
 import com.elymbot.android.ui.UiIssue
 import com.elymbot.android.ui.UiServiceException
+import com.elymbot.core.context.ContextCompiler
+import com.elymbot.core.context.ContextOperationRequest
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentControlAction
 import com.elymbot.core.contract.AgentControlRequest
@@ -280,6 +282,7 @@ class ElymBotSessionService internal constructor(
     private val afterCheckpointRestoreIntentCommitted: suspend () -> Unit = {},
     private val afterAppTranscriptStateCommitted: suspend () -> Unit = {},
     private val notificationEventSink: (PlatformMessageNotificationEvent) -> Unit = {},
+    private val contextCompiler: ContextCompiler? = null,
 ) : ElymBotUiService {
     override val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>>
         get() = agentExecutionSnapshots.asStateFlow()
@@ -289,6 +292,7 @@ class ElymBotSessionService internal constructor(
     private val prootGuestLauncher = ProotGuestLauncher(appContext)
     private val appGuidePreferences = AppGuidePreferences(appContext)
     private val modelConfigurationService = ElymBotModelConfigurationService(repository, connectionProvider, modelGateway)
+    private val statusCommandText = AndroidStatusCommandTextProvider(appContext)
     private val viewedSessionId = MutableStateFlow<String?>(null)
     internal val viewedConversation: StateFlow<String?> = viewedSessionId.asStateFlow()
     private val viewedConversationGeneration = AtomicLong(0L)
@@ -1008,11 +1012,22 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun send(sessionId: String, text: String, image: Uri?) {
         repository.initialize()
+        val parsedSlashCommand = if (image == null && text.trimStart().startsWith('/')) {
+            val names = commandNamesForSession()
+            names to commandParser.parse(text, names)
+        } else {
+            null
+        }
+        if (parsedSlashCommand?.second == CommandParseResult.Action(CommandAction.Status)) {
+            requireWritableStatusConversation(sessionId)
+            recordCommand(sessionId, text, statusCommandText.render(statusReport(sessionId)))
+            return
+        }
+
         requireWritableConversation(sessionId)
         if (text.isBlank() && image == null) fail(UiIssue.InvalidInput)
-        if (image == null && text.trimStart().startsWith('/')) {
-            val names = commandNamesForSession()
-            when (val result = commandParser.parse(text, names)) {
+        parsedSlashCommand?.let { (names, result) ->
+            when (result) {
                 CommandParseResult.NotCommand -> Unit
                 is CommandParseResult.Invalid -> {
                     sessionLock(sessionId).withLock {
@@ -3470,7 +3485,7 @@ class ElymBotSessionService internal constructor(
             }
 
             val platformNames = CommandNames()
-            val configuredNames = commandNamesForSession()
+            val configuredNames = commandNamesForSession(includeAppStatus = false)
             val input = item.text.trimStart()
             val parsed = commandParser.parse(input, platformNames).let {
                 if (it == CommandParseResult.NotCommand && configuredNames != platformNames) {
@@ -5410,6 +5425,7 @@ class ElymBotSessionService internal constructor(
                     )
                 }
             }
+            CommandAction.Status -> CommandExecutionOutcome(commandText.unsupportedCommand(names.help))
         }
     }
 
@@ -5735,14 +5751,95 @@ class ElymBotSessionService internal constructor(
         return normalized.substring(0, end)
     }
 
-    private suspend fun commandNamesForSession(): CommandNames {
+    private suspend fun commandNamesForSession(includeAppStatus: Boolean = true): CommandNames {
         val saved = repository.database.commandNameDao().getAll().associate { it.behaviorId to it.name }
+        val legacyNames = ChatCommand.entries
+            .filterNot { it == ChatCommand.Status }
+            .map { saved[it.name] ?: it.defaultName }
+        val statusName = (saved[ChatCommand.Status.name] ?: ChatCommand.Status.defaultName)
+            .takeIf { includeAppStatus && legacyNames.none { legacy -> legacy.equals(it, ignoreCase = true) } }
         return CommandNames(
             help = saved[ChatCommand.Help.name] ?: ChatCommand.Help.defaultName,
             persona = saved[ChatCommand.Persona.name] ?: ChatCommand.Persona.defaultName,
             checkpoint = saved[ChatCommand.Checkpoint.name] ?: ChatCommand.Checkpoint.defaultName,
             reset = saved[ChatCommand.Reset.name] ?: ChatCommand.Reset.defaultName,
             mark = saved[ChatCommand.Mark.name] ?: ChatCommand.Mark.defaultName,
+            status = statusName,
+        )
+    }
+
+    private suspend fun requireWritableStatusConversation(sessionId: String) {
+        if (repository.database.conversationDao().get(sessionId) == null) fail(UiIssue.InvalidInput)
+        if (repository.database.platformRouteDao().getForSession(sessionId) != null) {
+            fail(UiIssue.ReadOnlyConversation)
+        }
+    }
+
+    private suspend fun statusReport(sessionId: String): AppStatusReport {
+        val database = repository.database
+        val session = database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
+        val latestTurn = database.turnDao().latest(sessionId)
+        val active = activeExecutions[sessionId]?.takeIf { execution ->
+            latestTurn?.matches(execution.executionKey()) == true
+        }
+        val snapshot = active?.let { execution ->
+            agentExecutionSnapshots.value[sessionId]?.takeIf { it.executionKey == execution.executionKey() }
+        }
+        val phase = when {
+            active != null -> when (snapshot?.phase) {
+                AgentExecutionPhase.PAUSED -> AppStatusPhase.PAUSED
+                AgentExecutionPhase.WAITING_FOR_ANSWER -> AppStatusPhase.WAITING_FOR_ANSWER
+                AgentExecutionPhase.STOPPING -> AppStatusPhase.STOPPING
+                AgentExecutionPhase.COMPLETED,
+                AgentExecutionPhase.INTERRUPTED,
+                AgentExecutionPhase.FAILED,
+                AgentExecutionPhase.TIMED_OUT -> AppStatusPhase.FINALIZING
+                null -> AppStatusPhase.RUNNING
+                AgentExecutionPhase.RUNNING -> AppStatusPhase.RUNNING
+            }
+            latestTurn?.status == TURN_STATUS_RUNNING -> AppStatusPhase.RECOVERING
+            else -> AppStatusPhase.IDLE
+        }
+
+        val activeModel = active?.snapshot?.primary
+        val selectedModel = activeModel?.selection?.reference
+        val modelReference = selectedModel
+            ?: database.modelConfigurationDao().getAssignment(UiModelRole.Text.name)?.let { assignment ->
+                ModelReference(assignment.serviceId, assignment.modelId)
+            }
+        val modelName = if (activeModel != null) {
+            val service = database.modelConfigurationDao().getService(activeModel.persistedServiceId)
+            service?.name?.let { name ->
+                appContext.getString(R.string.elym_command_status_model_value, name, activeModel.modelId)
+            } ?: activeModel.modelId
+        } else {
+            modelReference?.let { model ->
+                val service = database.modelConfigurationDao().getService(model.serviceId)
+                service?.name?.let { name -> appContext.getString(R.string.elym_command_status_model_value, name, model.modelId) }
+                    ?: model.modelId
+            }
+        }
+        val persona = active?.persona ?: database.personaDao().get(session.personaId)?.let { entity ->
+            PersonaPrompt(entity.id, entity.name, entity.prompt)
+        }
+        val inspection = contextCompiler?.inspectContext(
+            ContextOperationRequest(
+                sessionId = sessionId,
+                historyUpperBoundExclusive = session.nextTurnSequence,
+                model = modelReference,
+                persona = persona,
+            ),
+        )
+        val currentCheckpoint = database.checkpointDao().getForSession(sessionId)
+            .firstOrNull { it.id == session.currentCheckpointId }
+            ?.displayNumber
+
+        return AppStatusReport(
+            phase = phase,
+            modelName = modelName,
+            personaName = persona?.name,
+            contextInspection = inspection,
+            currentCheckpointNumber = currentCheckpoint,
         )
     }
 

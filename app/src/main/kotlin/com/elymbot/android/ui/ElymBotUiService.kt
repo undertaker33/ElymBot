@@ -256,7 +256,7 @@ enum class UiIssue {
 class UiServiceException(val issue: UiIssue) : RuntimeException()
 
 enum class ChatCommand(val defaultName: String) {
-    Help("help"), Persona("persona"), Checkpoint("checkpoint"), Reset("reset"), Mark("mark"),
+    Help("help"), Persona("persona"), Checkpoint("checkpoint"), Reset("reset"), Mark("mark"), Status("status"),
 }
 
 enum class ModelRole { Text, Vision }

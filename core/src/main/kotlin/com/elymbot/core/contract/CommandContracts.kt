@@ -6,6 +6,8 @@ data class CommandNames(
     val checkpoint: String = "checkpoint",
     val reset: String = "reset",
     val mark: String = "mark",
+    /** Null when this host does not expose the App-local status command. */
+    val status: String? = null,
 )
 
 sealed interface CommandAction {
@@ -18,6 +20,8 @@ sealed interface CommandAction {
     data object Reset : CommandAction
 
     data object Mark : CommandAction
+
+    data object Status : CommandAction
 }
 
 sealed interface CommandParseResult {

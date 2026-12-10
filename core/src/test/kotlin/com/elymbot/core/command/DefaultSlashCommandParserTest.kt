@@ -20,6 +20,7 @@ class DefaultSlashCommandParserTest {
         assertEquals(CommandParseResult.Action(CommandAction.Checkpoint(4)), parser.parse("/checkpoint   4  ", names))
         assertEquals(CommandParseResult.Action(CommandAction.Reset), parser.parse("/reset", names))
         assertEquals(CommandParseResult.Action(CommandAction.Mark), parser.parse("/mark", names))
+        assertEquals(CommandParseResult.NotCommand, parser.parse("/status", names))
         assertEquals(CommandParseResult.NotCommand, parser.parse("ordinary message", names))
     }
 
@@ -36,5 +37,14 @@ class DefaultSlashCommandParserTest {
         assertTrue(parser.parse("/commands extra", renamed) is CommandParseResult.Invalid)
         assertTrue(parser.parse("/clear anything", renamed) is CommandParseResult.Invalid)
         assertEquals(CommandParseResult.NotCommand, parser.parse("/not-configured", renamed))
+    }
+
+    @Test
+    fun parsesOnlyConfiguredStatusNameWithoutArguments() {
+        val names = CommandNames(status = "state")
+
+        assertEquals(CommandParseResult.Action(CommandAction.Status), parser.parse("/state", names))
+        assertTrue(parser.parse("/state details", names) is CommandParseResult.Invalid)
+        assertEquals(CommandParseResult.NotCommand, parser.parse("/status", names))
     }
 }
