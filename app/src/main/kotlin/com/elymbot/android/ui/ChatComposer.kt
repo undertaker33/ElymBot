@@ -67,9 +67,10 @@ internal fun ChatComposer(
     onRemoveImage: () -> Unit,
     onPickImage: () -> Unit,
     onSend: () -> Unit,
+    attachmentsEnabled: Boolean = true,
     sendAction: @Composable () -> Unit,
 ) {
-    var expanded by remember(enabled) { mutableStateOf(false) }
+    var expanded by remember(enabled, attachmentsEnabled) { mutableStateOf(false) }
     var composerHasFocus by remember { mutableStateOf(false) }
     var dismissed by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
@@ -86,13 +87,14 @@ internal fun ChatComposer(
     }
     val commandDraft = SlashCommandTrigger.prompt(draft.text, availableCommands.values)
     BackHandler(candidates.isNotEmpty()) { dismissed = true }
+    val visibleImage = image.takeIf { attachmentsEnabled }
     Column(
         Modifier.fillMaxWidth().onFocusChanged { composerHasFocus = it.hasFocus }.focusGroup(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (image != null || candidates.isNotEmpty()) {
+        if (visibleImage != null || candidates.isNotEmpty()) {
             Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (image != null) {
+                if (visibleImage != null) {
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = SurfaceColor,
@@ -104,7 +106,7 @@ internal fun ChatComposer(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Photo(Uri.parse(image), Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)))
+                            Photo(Uri.parse(visibleImage), Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)))
                             Text(stringResource(R.string.elym_attachment), Modifier.weight(1f), color = Muted, fontSize = 12.sp)
                             RoundAction(R.drawable.elym_close, stringResource(R.string.elym_remove_image), onRemoveImage)
                         }
@@ -160,20 +162,23 @@ internal fun ChatComposer(
                         offset = IntOffset(0, popupOffsetY),
                         upward = true,
                     ) {
-                        FlClashMenuItem(
-                            label = stringResource(R.string.elym_add_image),
-                            icon = R.drawable.elym_photo,
-                            index = 0,
-                            upward = true,
-                        ) {
-                            expanded = false
-                            dismissed = true
-                            onPickImage()
+                        var menuIndex = 0
+                        if (attachmentsEnabled) {
+                            FlClashMenuItem(
+                                label = stringResource(R.string.elym_add_image),
+                                icon = R.drawable.elym_photo,
+                                index = menuIndex++,
+                                upward = true,
+                            ) {
+                                expanded = false
+                                dismissed = true
+                                onPickImage()
+                            }
                         }
                         FlClashMenuItem(
                             label = stringResource(R.string.elym_composer_commands),
                             icon = R.drawable.elym_chat,
-                            index = 1,
+                            index = menuIndex,
                             enabled = commandDraft.text.length <= MaxDraftLength,
                             upward = true,
                         ) {

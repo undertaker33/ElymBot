@@ -517,7 +517,11 @@ class ElymBotSessionService internal constructor(
         ) { messages, turns, delivery, live, commands ->
             ConversationTranscriptSource(messages, turns, delivery, live, commands)
         }
-        val transcript = combine(transcriptSource, platformState) { source, routeState ->
+        val transcript = combine(
+            transcriptSource,
+            platformState,
+            agentExecutionSnapshots,
+        ) { source, routeState, executionSnapshots ->
             val messages = source.messages
             val turns = source.turns
             val delivery = source.delivery
@@ -525,6 +529,7 @@ class ElymBotSessionService internal constructor(
             val commands = source.commands
             val latestTurn = turns.lastOrNull()
             val active = live[sessionId]
+            val activeExecution = activeExecutions[sessionId]
             val deliveriesByMessage = delivery.deliveries.groupBy { it.delivery.messageId }
             val visibleMessages = messages.filter { message ->
                 (message.category != MESSAGE_CATEGORY_SCHEDULED_TASK || message.role != MESSAGE_ROLE_USER) &&
@@ -590,6 +595,14 @@ class ElymBotSessionService internal constructor(
                     .map { it.delivery.toChatPendingDelivery() }
                     .toList(),
                 readOnly = binding != null,
+                canAnswerAskUser = activeExecution?.let { execution ->
+                    execution.canAnswerAskUser(
+                        snapshot = executionSnapshots[sessionId],
+                        currentTurn = latestTurn,
+                        originalInput = messages.firstOrNull { it.id == execution.userMessageId },
+                        writable = binding == null,
+                    )
+                } == true,
                 platformChannelId = binding?.channelId,
                 externalConversationId = binding?.conversationId,
                 externalConversationKind = externalKind,
@@ -3776,6 +3789,9 @@ class ElymBotSessionService internal constructor(
     private suspend fun submitAppAnswerLocked(execution: ActiveExecution, text: String) {
         val control = agentRuntime as? AgentRuntimeControl ?: fail(UiIssue.Busy)
         if (text.isBlank() || !execution.isAppInitiatedTurn()) fail(UiIssue.Busy)
+        if (repository.database.platformRouteDao().getForSession(execution.sessionId) != null) {
+            fail(UiIssue.ReadOnlyConversation)
+        }
 
         val key = execution.executionKey()
         val principal = MessageRoute(APP_CHANNEL_ID, execution.sessionId, actorId = APP_USER_ID)
@@ -3811,6 +3827,9 @@ class ElymBotSessionService internal constructor(
         repository.database.withTransaction {
             val currentTurn = repository.database.turnDao().get(key.sessionId, key.turnSequence)
             val currentSnapshot = agentExecutionSnapshots.value[key.sessionId]
+            if (repository.database.platformRouteDao().getForSession(key.sessionId) != null) {
+                fail(UiIssue.ReadOnlyConversation)
+            }
             if (activeExecutions[key.sessionId] !== execution ||
                 currentSnapshot?.executionKey != key ||
                 currentSnapshot.phase != AgentExecutionPhase.WAITING_FOR_ANSWER ||
@@ -4098,6 +4117,28 @@ class ElymBotSessionService internal constructor(
                 expectedRoute = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID),
                 expectedMessageId = userMessageId,
             )
+    }
+
+    private fun ActiveExecution.canAnswerAskUser(
+        snapshot: AgentExecutionSnapshot?,
+        currentTurn: TurnEntity?,
+        originalInput: SessionHistoryMessage?,
+        writable: Boolean,
+    ): Boolean {
+        val key = executionKey()
+        return writable &&
+            activeExecutions[sessionId] === this &&
+            snapshot?.executionKey == key &&
+            snapshot.phase == AgentExecutionPhase.WAITING_FOR_ANSWER &&
+            currentTurn?.matches(key) == true &&
+            originalInput?.let { message ->
+                message.id == userMessageId &&
+                    message.sessionId == sessionId &&
+                    message.turnSequence == turnSequence &&
+                    message.role == MESSAGE_ROLE_USER &&
+                    message.historyVisible
+            } == true &&
+            isAppInitiatedTurn()
     }
 
     private fun TurnEntity.matches(key: AgentExecutionKey): Boolean =

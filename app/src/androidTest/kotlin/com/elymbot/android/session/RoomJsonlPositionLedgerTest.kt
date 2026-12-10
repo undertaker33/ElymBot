@@ -12,6 +12,7 @@ import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.ModelAssignmentEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
+import com.elymbot.android.data.PlatformConversationBindingEntity
 import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
@@ -238,6 +239,11 @@ class RoomJsonlPositionLedgerTest {
                 fixture.history.messages(fixture.session.id).single { it.text == "fixture AskUser prompt" }.id,
                 originalInitiator.messageId,
             )
+            val waitingConversation = withTimeout(15_000L) {
+                fixture.service.conversation(fixture.session.id).first { it.canAnswerAskUser }
+            }
+            assertTrue(waitingConversation.generating)
+            assertFalse(waitingConversation.readOnly)
 
             failNextProjectionReservation.set(true)
             fixture.service.send(fixture.session.id, "fixture answer", null)
@@ -251,7 +257,10 @@ class RoomJsonlPositionLedgerTest {
             assertEquals(1, runtime.runCount.get())
             assertEquals(1, runtime.deliveredNotifications.get())
 
-            fixture.service.conversation(fixture.session.id).first()
+            val answeredConversation = withTimeout(15_000L) {
+                fixture.service.conversation(fixture.session.id).first { !it.canAnswerAskUser }
+            }
+            assertFalse(answeredConversation.readOnly)
             assertEquals(
                 SESSION_CONTROL_STATUS_PROJECTED,
                 fixture.database.sessionControlIntentDao().get(controlId)?.status,
@@ -276,6 +285,112 @@ class RoomJsonlPositionLedgerTest {
             assertEquals(1L, fixture.database.turnDao().latest(fixture.session.id)?.sequence)
             assertEquals(1, runtime.controlRequests.size)
             assertEquals(1, runtime.runCount.get())
+        } finally {
+            runCatching { fixture.service.stop(fixture.session.id) }
+            scope.cancel()
+            fixture.database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appAskUserCapabilityIsSessionLocalAndInvalidatedForReadOnlySession() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "ask-user-capability-$token.db"
+        val historyRoot = File(context.cacheDir, "ask-user-capability-history-$token")
+        val assetsRoot = File(context.cacheDir, "ask-user-capability-assets-$token")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val runtime = AnswerControlRuntime()
+        val fixture = newAnswerFixture(
+            databaseName = databaseName,
+            historyRoot = historyRoot,
+            assetsRoot = assetsRoot,
+            scope = scope,
+            runtime = runtime,
+        )
+
+        try {
+            fixture.service.send(fixture.session.id, "fixture AskUser prompt", null)
+            runtime.awaitAskUser()
+
+            val waitingConversation = withTimeout(15_000L) {
+                fixture.service.conversation(fixture.session.id).first { it.canAnswerAskUser }
+            }
+            assertFalse(waitingConversation.readOnly)
+
+            val otherSessionId = fixture.service.newSession(fixture.session.personaId)
+            assertFalse(fixture.service.conversation(otherSessionId).first().canAnswerAskUser)
+
+            val now = System.currentTimeMillis()
+            fixture.database.platformRouteDao().insertBinding(
+                PlatformConversationBindingEntity(
+                    pluginId = "fixture.qq",
+                    installationInstanceId = "fixture-installation",
+                    channelId = "qq",
+                    accountId = "fixture-account",
+                    conversationId = "fixture-conversation",
+                    actorId = "fixture-owner",
+                    sessionId = fixture.session.id,
+                    historyVisibility = "PRIVATE_ONLY",
+                    createdAtEpochMillis = now,
+                    updatedAtEpochMillis = now,
+                ),
+            )
+            val readOnlyConversation = withTimeout(15_000L) {
+                fixture.service.conversation(fixture.session.id).first { it.readOnly }
+            }
+            assertFalse(readOnlyConversation.canAnswerAskUser)
+
+            val sendFailure = runCatching {
+                fixture.service.send(fixture.session.id, "fixture answer", null)
+            }.exceptionOrNull()
+            assertTrue(sendFailure is UiServiceException)
+            assertEquals(UiIssue.ReadOnlyConversation, (sendFailure as UiServiceException).issue)
+            assertTrue(runtime.controlRequests.isEmpty())
+
+        } finally {
+            runCatching { fixture.service.stop(fixture.session.id) }
+            scope.cancel()
+            fixture.database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appAskUserCapabilityClearsWhenTurnIsStopped() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "ask-user-stop-$token.db"
+        val historyRoot = File(context.cacheDir, "ask-user-stop-history-$token")
+        val assetsRoot = File(context.cacheDir, "ask-user-stop-assets-$token")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val runtime = AnswerControlRuntime()
+        val fixture = newAnswerFixture(
+            databaseName = databaseName,
+            historyRoot = historyRoot,
+            assetsRoot = assetsRoot,
+            scope = scope,
+            runtime = runtime,
+        )
+
+        try {
+            fixture.service.send(fixture.session.id, "fixture AskUser prompt", null)
+            runtime.awaitAskUser()
+            withTimeout(15_000L) {
+                fixture.service.conversation(fixture.session.id).first { it.canAnswerAskUser }
+            }
+
+            fixture.service.stop(fixture.session.id)
+            val stoppedConversation = withTimeout(15_000L) {
+                fixture.service.conversation(fixture.session.id).first {
+                    !it.generating && !it.canAnswerAskUser
+                }
+            }
+            assertFalse(stoppedConversation.canAnswerAskUser)
+            assertEquals("STOPPED", fixture.database.turnDao().latest(fixture.session.id)?.status)
         } finally {
             runCatching { fixture.service.stop(fixture.session.id) }
             scope.cancel()

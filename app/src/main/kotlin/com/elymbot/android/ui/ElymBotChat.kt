@@ -75,6 +75,8 @@ internal fun ChatPage(
     val conversation = observedConversation ?: Conversation()
     val writable = current && observedConversation?.readOnly == false
     val showComposerChrome = main || observedConversation?.readOnly == false
+    val askUserWaiting = observedConversation?.readOnly == false && conversation.canAnswerAskUser
+    val activeTurn = conversation.generating || askUserWaiting
     val sessionList by remember(persona.id, main) {
         if (main) kotlinx.coroutines.flow.flowOf(emptyList()) else service.sessions(persona.id)
     }.collectAsStateWithLifecycle(emptyList())
@@ -134,9 +136,9 @@ internal fun ChatPage(
         message.deliveryTargets.any { it.status.inFlight }
     }
     val waitingForChatMessage = pending.any { it.releasesChatMessage && it.status.inFlight }
-    val showTyping = (conversation.generating && pendingTask == null) || waitingForChatMessage
+    val showTyping = (conversation.generating && !askUserWaiting && pendingTask == null) || waitingForChatMessage
     val showEmpty = loaded && conversation.messages.isEmpty() && unreleasedReceipts.isEmpty() && receipts.isEmpty() && pendingTask == null &&
-        !conversation.generating && !hasActiveDelivery && conversation.issue == null
+        !activeTurn && !hasActiveDelivery && conversation.issue == null
     val tailItemCount = unreleasedReceipts.size + receipts.size +
         listOf(pendingTask != null, conversation.issue != null).count { it }
     val itemCount = conversation.messages.size + tailItemCount + if (showEmpty) 1 else 0
@@ -194,17 +196,22 @@ internal fun ChatPage(
     fun retryDelivery(messageId: String, deliveryId: String) {
         if (writable) model.perform { service.retryDelivery(messageId, deliveryId) }
     }
-    fun submit(text: String, attachment: Uri?) {
+    fun submit(text: String, attachment: Uri?, clearAttachment: Boolean = true) {
         if (!writable || submitting || stopping) return
+        if (text.isBlank() && attachment == null) return
         val sentDraft = SentDraft(text, attachment != null).watchNewEcho(conversation.messages, pendingSendScroll)
         submitting = true
         model.perform {
             try {
                 service.send(id, text, attachment)
                 pendingSendScroll = sentDraft
-                if (text == draft.text.trim() && attachment?.toString() == image) {
+                if (clearAttachment) {
+                    if (text == draft.text.trim() && attachment?.toString() == image) {
+                        draft = TextFieldValue()
+                        image = null
+                    }
+                } else if (text == draft.text.trim()) {
                     draft = TextFieldValue()
-                    image = null
                 }
             } catch (failure: UiServiceException) {
                 if (failure.issue != UiIssue.MainModelMissing) throw failure
@@ -292,7 +299,7 @@ internal fun ChatPage(
                                     onOpenTasks()
                                 }
                             }
-                            if (conversation.generating) {
+                            if (activeTurn) {
                                 FlClashMenuItem(stringResource(R.string.elym_other_sessions), R.drawable.elym_person, itemIndex++) {
                                     menu = false
                                     chooseSessions = true
@@ -312,7 +319,7 @@ internal fun ChatPage(
                             stringResource(R.string.elym_checkpoints),
                             R.drawable.elym_clock,
                             itemIndex++,
-                            enabled = !conversation.generating && !submitting,
+                            enabled = !activeTurn && !submitting,
                         ) {
                             menu = false
                             showCheckpoints = true
@@ -512,14 +519,28 @@ internal fun ChatPage(
             } else {
                 Box(Modifier.fillMaxWidth().padding(horizontal = FloatingComposerHorizontalMargin, vertical = 8.dp)) {
                     val running = conversation.generating
-                    val canSend = writable && !running && !submitting && !stopping &&
-                        (draft.text.isNotBlank() || image != null)
+                    val stopOnly = running && !askUserWaiting
+                    val showStop = askUserWaiting || running || hasActiveDelivery
+                    val showSend = !stopOnly
+                    val canSend = writable && !submitting && !stopping && when {
+                        askUserWaiting -> draft.text.isNotBlank()
+                        running -> false
+                        else -> draft.text.isNotBlank() || image != null
+                    }
                     val sendScale by animateFloatAsState(
                         targetValue = if (canSend) 1f else 0.92f,
                         animationSpec = if (reduced) snap() else ElymBotMotion.bouncySpring(),
                         label = "Send scale",
                     )
-                    val sendDraft = { if (canSend) submit(draft.text.trim(), image?.let(Uri::parse)) }
+                    val sendDraft = {
+                        if (canSend) {
+                            if (askUserWaiting) {
+                                submit(draft.text.trim(), null, clearAttachment = false)
+                            } else {
+                                submit(draft.text.trim(), image?.let(Uri::parse), clearAttachment = true)
+                            }
+                        }
+                    }
                     ChatComposer(
                         draft = draft,
                         onDraftChange = { draft = it },
@@ -527,21 +548,26 @@ internal fun ChatPage(
                         main = main,
                         enabled = writable,
                         image = image,
-                        onRemoveImage = { image = null },
-                        onPickImage = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                        onRemoveImage = { if (!askUserWaiting) image = null },
+                        onPickImage = {
+                            if (!askUserWaiting) {
+                                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            }
+                        },
                         onSend = sendDraft,
+                        attachmentsEnabled = !askUserWaiting,
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (running || hasActiveDelivery) {
+                            if (showStop) {
                                 RoundAction(
                                     R.drawable.elym_stop,
-                                    stringResource(if (running) R.string.elym_stop else R.string.elym_stop_delivery),
+                                    stringResource(if (running || askUserWaiting) R.string.elym_stop else R.string.elym_stop_delivery),
                                     ::stopReply,
-                                    primary = running,
-                                    enabled = current && !stopping,
+                                    primary = stopOnly,
+                                    enabled = writable && !stopping,
                                 )
                             }
-                            if (!running) {
+                            if (showSend) {
                                 RoundAction(
                                     R.drawable.elym_arrow_up,
                                     stringResource(R.string.elym_send),
@@ -610,10 +636,10 @@ internal fun ChatPage(
         model.perform { service.renameSession(id, edited); onRename(edited); rename = false }
     }
     if (writable && showCheckpoints) {
-        CheckpointsSheet(model, id, conversation.generating, { showCheckpoints = false })
+        CheckpointsSheet(model, id, activeTurn, { showCheckpoints = false })
     }
     if (writable && delete) ConfirmSessionDelete(
-        conversation.generating, stringResource(R.string.elym_confirm_session, displayTitle), { delete = false },
+        activeTurn, stringResource(R.string.elym_confirm_session, displayTitle), { delete = false },
     ) { model.perform { service.deleteSessions(persona.id, setOf(id)); delete = false; back() } }
 }
 

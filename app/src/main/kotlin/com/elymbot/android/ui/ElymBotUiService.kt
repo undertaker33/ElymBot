@@ -183,6 +183,7 @@ data class Conversation(
     val platformChannelId: String? = null,
     val externalConversationId: String? = null,
     val externalConversationKind: ExternalConversationKind? = null,
+    val canAnswerAskUser: Boolean = false,
 )
 
 enum class ExternalConversationKind { PRIVATE, GROUP }
