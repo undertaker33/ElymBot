@@ -41,6 +41,7 @@ import com.elymbot.android.data.ScheduledTaskRunInboxDao
 import com.elymbot.android.data.ModelProbeEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.MessageEntity
+import com.elymbot.android.data.NewlyProjectedDeliveredHistoryMessage
 import com.elymbot.android.data.MESSAGE_CATEGORY_POSITION_ANCHOR
 import com.elymbot.android.data.MESSAGE_CATEGORY_PROJECTION_OUTBOX
 import com.elymbot.android.data.PersonaEntity
@@ -58,6 +59,9 @@ import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
+import com.elymbot.android.runtime.background.PlatformMessageNotificationEvent
+import com.elymbot.android.runtime.background.PlatformNotificationEventOrigin
+import com.elymbot.android.runtime.background.PlatformNotificationEventState
 import com.elymbot.android.runtime.container.ProotGuestLauncher
 import com.elymbot.android.ui.ChatCheckpoint
 import com.elymbot.android.ui.ChatCommand
@@ -131,6 +135,7 @@ import com.elymbot.core.contract.PlatformInboundEnvelope
 import com.elymbot.core.contract.PlatformInboundProcessing
 import com.elymbot.core.contract.PlatformInboundRejection
 import com.elymbot.core.contract.PlatformInboundResult
+import com.elymbot.core.contract.PlatformInboundSink
 import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.PluginHandle
@@ -205,6 +210,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -263,6 +269,7 @@ class ElymBotSessionService internal constructor(
     private val scheduledTaskHost: ScheduledTaskHost? = null,
     private val appHostManagement: AppHostManagementUiService? = null,
     private val pluginRuntimeManager: PluginRuntimeManager? = null,
+    private val platformInboundRuntimeAccess: PlatformInboundRuntimeAccess? = null,
     private val toolRegistrations: () -> List<ToolRegistration> = { emptyList() },
     private val toolAccessPolicy: ToolAccessPolicy = BuiltInOnlyToolAccessPolicy,
     private val toolResultFileStore: ToolResultFileStore = ToolResultFileStore(
@@ -272,6 +279,7 @@ class ElymBotSessionService internal constructor(
     private val historyStore: JsonlSessionHistoryStore = repository.historyStore,
     private val afterCheckpointRestoreIntentCommitted: suspend () -> Unit = {},
     private val afterAppTranscriptStateCommitted: suspend () -> Unit = {},
+    private val notificationEventSink: (PlatformMessageNotificationEvent) -> Unit = {},
 ) : ElymBotUiService {
     override val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>>
         get() = agentExecutionSnapshots.asStateFlow()
@@ -282,6 +290,9 @@ class ElymBotSessionService internal constructor(
     private val appGuidePreferences = AppGuidePreferences(appContext)
     private val modelConfigurationService = ElymBotModelConfigurationService(repository, connectionProvider, modelGateway)
     private val viewedSessionId = MutableStateFlow<String?>(null)
+    internal val viewedConversation: StateFlow<String?> = viewedSessionId.asStateFlow()
+    private val viewedConversationGeneration = AtomicLong(0L)
+    private val viewedConversationLock = Any()
     private val liveExecutions = MutableStateFlow<Map<String, LiveExecutionState>>(emptyMap())
     private val agentExecutionSnapshots = MutableStateFlow<Map<String, AgentExecutionSnapshot>>(emptyMap())
     private val commandMessages = MutableStateFlow<Map<String, List<CommandMessageGroup>>>(emptyMap())
@@ -633,13 +644,42 @@ class ElymBotSessionService internal constructor(
     }
 
     override suspend fun setViewedConversation(sessionId: String?) {
+        val generation = publishViewedConversation(sessionId)
+        if (sessionId == null) return
+
         repository.initialize()
-        if (sessionId != null) ensureSessionHistoryReady(sessionId)
-        viewedSessionId.value = sessionId
-        if (sessionId != null && repository.database.conversationDao().get(sessionId) != null) {
-            repository.database.conversationDao().setUnread(sessionId, false)
+        if (!isCurrentViewedConversation(generation, sessionId)) return
+        ensureSessionHistoryReady(sessionId)
+        if (!isCurrentViewedConversation(generation, sessionId)) return
+        repository.database.withTransaction {
+            if (isCurrentViewedConversation(generation, sessionId) &&
+                repository.database.conversationDao().get(sessionId) != null &&
+                isCurrentViewedConversation(generation, sessionId)
+            ) {
+                repository.database.conversationDao().setUnread(sessionId, false)
+            }
         }
     }
+
+    private fun publishViewedConversation(sessionId: String?): Long {
+        return synchronized(viewedConversationLock) {
+            val generation = viewedConversationGeneration.incrementAndGet()
+            viewedSessionId.value = sessionId
+            generation
+        }
+    }
+
+    private fun clearViewedConversationIfRemoved(sessionIds: Set<String>) {
+        synchronized(viewedConversationLock) {
+            if (viewedSessionId.value in sessionIds) {
+                viewedConversationGeneration.incrementAndGet()
+                viewedSessionId.value = null
+            }
+        }
+    }
+
+    private fun isCurrentViewedConversation(generation: Long, sessionId: String): Boolean =
+        viewedConversationGeneration.get() == generation && viewedSessionId.value == sessionId
 
     override suspend fun newSession(personaId: String): String {
         repository.initialize()
@@ -948,7 +988,7 @@ class ElymBotSessionService internal constructor(
                 // A failed history read keeps its assets protected by the cleanup scan.
             }
         }
-        if (viewedSessionId.value in sessionIds) viewedSessionId.value = null
+        clearViewedConversationIfRemoved(sessionIds)
         commandMessages.update { current -> current - sessionIds }
         repository.cleanupUnreferencedAssets(removedAssetPaths + historyAssetPaths)
     }
@@ -2445,11 +2485,11 @@ class ElymBotSessionService internal constructor(
         )
     }
 
-    private inner class HostPlatformInboundSink(
+    internal inner class HostPlatformInboundSink(
         private val identity: ToolInstallationIdentity,
         private val runtimePlatformId: String,
         private val runtimeState: StateFlow<PlatformRuntimeState>,
-    ) : com.elymbot.core.contract.PlatformInboundSink, QqInboundCandidateObservationSink {
+    ) : PlatformInboundSink, QqInboundCandidateObservationSink {
         override suspend fun accept(message: PlatformInboundEnvelope): PlatformInboundResult =
             acceptPlatformInbound(identity, message)
 
@@ -2543,8 +2583,7 @@ class ElymBotSessionService internal constructor(
         identity: ToolInstallationIdentity,
         envelope: PlatformInboundEnvelope,
     ): PlatformInboundResult {
-        val manager = pluginRuntimeManager ?: return PlatformInboundResult.Rejected(PlatformInboundRejection.INACTIVE_INSTANCE)
-        if (!manager.isActive(identity) || identity.pluginId != QQ_PLATFORM_ID) {
+        if (!isInboundPlatformInstanceActive(identity) || identity.pluginId != QQ_PLATFORM_ID) {
             return PlatformInboundResult.Rejected(PlatformInboundRejection.INACTIVE_INSTANCE)
         }
         val message = envelope.message
@@ -2584,29 +2623,25 @@ class ElymBotSessionService internal constructor(
 
         val lockKey = listOf(identity.pluginId, origin.channelId, accountId, origin.conversationId).joinToString("\u001f")
         val result = platformRouteLocks.computeIfAbsent(lockKey) { Mutex() }.withLock {
-            manager.withActivePluginHandle<PlatformPluginHandle, InboundAcceptResult>(
-                pluginId = identity.pluginId,
-                installationIdentity = identity,
-                handleType = PlatformPluginHandle::class.java,
-            ) { handle ->
+            withActiveInboundPlatformHandle(identity) { handle ->
                 if (handle.platformId != QQ_PLATFORM_ID) {
                     InboundAcceptResult(PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE))
                 } else {
                     val settingsHandle = handle as? QqPlatformSettingsHandle
-                        ?: return@withActivePluginHandle InboundAcceptResult(
+                        ?: return@withActiveInboundPlatformHandle InboundAcceptResult(
                             PlatformInboundResult.Rejected(PlatformInboundRejection.PERSISTENCE),
                         )
                     val accountAtAuthorization = handle.state.value.accountId
                     val settingsAtAuthorization = settingsHandle.settings.value
                     val revision = settingsAtAuthorization.revision
                     if (accountAtAuthorization != accountId) {
-                        return@withActivePluginHandle InboundAcceptResult(
+                        return@withActiveInboundPlatformHandle InboundAcceptResult(
                             PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
                         )
                     }
                     suspend fun stillAuthorized(): Boolean {
                         val settingsBeforeRouteCheck = settingsHandle.settings.value
-                        if (!manager.isActive(identity) || handle.state.value.accountId != accountAtAuthorization ||
+                        if (!isInboundPlatformInstanceActive(identity) || handle.state.value.accountId != accountAtAuthorization ||
                             settingsBeforeRouteCheck.revision != revision
                         ) {
                             return false
@@ -2616,7 +2651,7 @@ class ElymBotSessionService internal constructor(
                             envelope,
                             settingsBeforeRouteCheck.settings,
                         )
-                        val activeAfterRouteCheck = manager.isActive(identity)
+                        val activeAfterRouteCheck = isInboundPlatformInstanceActive(identity)
                         val accountAfterRouteCheck = handle.state.value.accountId
                         val settingsAfterRouteCheck = settingsHandle.settings.value
                         return routeAuthorized && activeAfterRouteCheck && accountAfterRouteCheck == accountAtAuthorization &&
@@ -2631,12 +2666,12 @@ class ElymBotSessionService internal constructor(
                         messageId = messageId,
                     )
                     if (!stillAuthorized()) {
-                        return@withActivePluginHandle InboundAcceptResult(
+                        return@withActiveInboundPlatformHandle InboundAcceptResult(
                             PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
                         )
                     }
                     if (duplicate != null) {
-                        return@withActivePluginHandle InboundAcceptResult(PlatformInboundResult.Duplicate)
+                        return@withActiveInboundPlatformHandle InboundAcceptResult(PlatformInboundResult.Duplicate)
                     }
 
                     val stagedSegments = mutableListOf<PlatformInboundSegmentEntity>()
@@ -2685,7 +2720,7 @@ class ElymBotSessionService internal constructor(
                                             stillAuthorized = { stillAuthorized() },
                                         )
                                         when (imported) {
-                                            PlatformInboundImageResult.Unauthorized -> return@withActivePluginHandle InboundAcceptResult(
+                                            PlatformInboundImageResult.Unauthorized -> return@withActiveInboundPlatformHandle InboundAcceptResult(
                                                 PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
                                             )
                                             is PlatformInboundImageResult.Stored -> {
@@ -2736,7 +2771,7 @@ class ElymBotSessionService internal constructor(
                             }
                         }
                         if (!stillAuthorized()) {
-                            return@withActivePluginHandle InboundAcceptResult(
+                            return@withActiveInboundPlatformHandle InboundAcceptResult(
                                 PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
                             )
                         }
@@ -2760,6 +2795,12 @@ class ElymBotSessionService internal constructor(
                 PlatformInboundResult.Rejected(PlatformInboundRejection.INACTIVE_INSTANCE),
             )
         }
+        emitCommittedLiveInboundNotification(
+            result = result.result,
+            sessionId = result.sessionId,
+            inboxId = result.inboxId,
+            envelope = envelope,
+        )
         if (result.result == PlatformInboundResult.Accepted && result.sessionId != null &&
             envelope.processing == PlatformInboundProcessing.TRIGGER_AGENT
         ) {
@@ -2767,6 +2808,24 @@ class ElymBotSessionService internal constructor(
         }
         signalPlatformChanged()
         return result.result
+    }
+
+    private fun isInboundPlatformInstanceActive(identity: ToolInstallationIdentity): Boolean =
+        platformInboundRuntimeAccess?.isActive(identity) ?: pluginRuntimeManager?.isActive(identity) ?: false
+
+    private suspend fun <Result> withActiveInboundPlatformHandle(
+        identity: ToolInstallationIdentity,
+        action: suspend (PlatformPluginHandle) -> Result,
+    ): Result? {
+        val access = platformInboundRuntimeAccess
+        if (access != null) return access.withActivePlatformHandle(identity, action)
+        val manager = pluginRuntimeManager ?: return null
+        return manager.withActivePluginHandle<PlatformPluginHandle, Result>(
+            pluginId = identity.pluginId,
+            installationIdentity = identity,
+            handleType = PlatformPluginHandle::class.java,
+            action = action,
+        )
     }
 
     private fun platformInboundMediaEntity(
@@ -2795,17 +2854,67 @@ class ElymBotSessionService internal constructor(
             INBOUND_SEGMENT_NOT_PROJECTED
         }
 
+    private fun emitNotificationEvent(event: PlatformMessageNotificationEvent) {
+        try {
+            notificationEventSink(event)
+        } catch (_: Exception) {
+            // Notification observation cannot change an already committed platform result.
+        }
+    }
+
+    private fun committedLiveInboundNotificationEvent(
+        result: PlatformInboundResult,
+        sessionId: String?,
+        inboxId: String?,
+        envelope: PlatformInboundEnvelope,
+    ): PlatformMessageNotificationEvent? {
+        if (result != PlatformInboundResult.Accepted ||
+            envelope.processing != PlatformInboundProcessing.TRIGGER_AGENT ||
+            envelope.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC ||
+            envelope.message.origin.channelId != QQ_PLATFORM_ID || envelope.message.target == null
+        ) {
+            return null
+        }
+        val resolvedSessionId = sessionId?.takeIf(String::isNotBlank) ?: return null
+        val resolvedInboxId = inboxId?.takeIf(String::isNotBlank) ?: return null
+        val message = envelope.message
+        val pureTextCommand = message.segments.isNotEmpty() &&
+            message.segments.all { it is AgentMessageSegment.Text } &&
+            message.segments.filterIsInstance<AgentMessageSegment.Text>()
+                .joinToString(separator = "") { it.value }
+                .trimStart()
+                .startsWith('/')
+        if (pureTextCommand) return null
+        return PlatformMessageNotificationEvent(
+            eventId = resolvedInboxId,
+            sessionId = resolvedSessionId,
+            origin = PlatformNotificationEventOrigin.LIVE_INBOUND,
+            state = PlatformNotificationEventState.COMMITTED,
+        )
+    }
+
+    private fun emitCommittedLiveInboundNotification(
+        result: PlatformInboundResult,
+        sessionId: String?,
+        inboxId: String?,
+        envelope: PlatformInboundEnvelope,
+    ): PlatformMessageNotificationEvent? = committedLiveInboundNotificationEvent(
+        result = result,
+        sessionId = sessionId,
+        inboxId = inboxId,
+        envelope = envelope,
+    )?.also(::emitNotificationEvent)
+
     private suspend fun platformInboundAuthorizedBeforeRead(
         identity: ToolInstallationIdentity,
         envelope: PlatformInboundEnvelope,
         settings: QqPlatformSettings,
     ): Boolean {
-        val manager = pluginRuntimeManager ?: return false
         val message = envelope.message
         val origin = message.origin
         val accountId = origin.accountId ?: return false
         val actorId = origin.actorId ?: return false
-        if (!manager.isActive(identity) || identity.pluginId != QQ_PLATFORM_ID ||
+        if (!isInboundPlatformInstanceActive(identity) || identity.pluginId != QQ_PLATFORM_ID ||
             !validPlatformEnvelope(envelope) ||
             !inboundPolicyAllows(origin.conversationId, actorId, envelope.historyVisibility.name, settings)
         ) {
@@ -4580,7 +4689,13 @@ class ElymBotSessionService internal constructor(
                 }
                 if (released && item.delivery.historyVisibilityGate) {
                     afterAppTranscriptStateCommitted()
-                    if (repository.projectDeliveredHistoryMessage(item.sessionId, item.delivery.messageId)) {
+                    if (repository.projectDeliveredHistoryMessageWithNotification(
+                            item.sessionId,
+                            item.delivery.messageId,
+                        ) { projection ->
+                            emitDeliveredReplyNotification(projection)
+                        }
+                    ) {
                         notifyAskUserReplyDelivered(item.delivery.messageId)
                     }
                 }
@@ -4905,7 +5020,13 @@ class ElymBotSessionService internal constructor(
                 if (status == ReplyDeliveryStatus.DELIVERED && item.delivery.historyVisibilityGate) {
                     sessionLock(item.sessionId).withLock {
                         if (resolveDelivery() == 1) {
-                            if (repository.projectDeliveredHistoryMessage(item.sessionId, item.delivery.messageId)) {
+                            if (repository.projectDeliveredHistoryMessageWithNotification(
+                                    item.sessionId,
+                                    item.delivery.messageId,
+                                ) { projection ->
+                                    emitDeliveredReplyNotification(projection)
+                                }
+                            ) {
                                 notifyAskUserReplyDelivered(item.delivery.messageId)
                             }
                         }
@@ -4931,6 +5052,21 @@ class ElymBotSessionService internal constructor(
         } else {
             outcome
         }
+    }
+
+    private fun emitDeliveredReplyNotification(projection: NewlyProjectedDeliveredHistoryMessage) {
+        emitNotificationEvent(
+            PlatformMessageNotificationEvent(
+                eventId = projection.messageId,
+                sessionId = projection.sessionId,
+                origin = if (projection.isScheduledResult) {
+                    PlatformNotificationEventOrigin.SCHEDULED_RESULT
+                } else {
+                    PlatformNotificationEventOrigin.REPLY_DELIVERY
+                },
+                state = PlatformNotificationEventState.DELIVERED,
+            ),
+        )
     }
 
     private suspend fun isPlatformDeliveryStillAuthorized(
@@ -6275,4 +6411,14 @@ internal fun askUserScopedReplySubmitter(
             submissionMessageId: String,
         ): Boolean = lookup.isReplyDelivered(executionKey, submissionMessageId)
     }
+}
+
+/** Instrumentation seam for an active fake handle; admission and policy checks remain in the service. */
+internal interface PlatformInboundRuntimeAccess {
+    fun isActive(identity: ToolInstallationIdentity): Boolean
+
+    suspend fun <Result> withActivePlatformHandle(
+        identity: ToolInstallationIdentity,
+        action: suspend (PlatformPluginHandle) -> Result,
+    ): Result?
 }

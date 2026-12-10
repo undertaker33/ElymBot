@@ -2,6 +2,7 @@ package com.elymbot.android.data
 
 import android.content.Context
 import androidx.room.withTransaction
+import com.elymbot.core.contract.ScheduledTaskRunOrigin
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -368,9 +369,29 @@ class ElymBotDataRepository internal constructor(
         }
     }
 
-    private suspend fun projectDeliveredHistoryMessageLocked(sessionId: String, messageId: String): Boolean {
+    internal suspend fun projectDeliveredHistoryMessageWithNotification(
+        sessionId: String,
+        messageId: String,
+        onNewProjection: (NewlyProjectedDeliveredHistoryMessage) -> Unit,
+    ): Boolean {
+        return withHistoryProjectionLock(sessionId) {
+            projectDeliveredHistoryMessageLocked(sessionId, messageId, onNewProjection)
+        }
+    }
+
+    private suspend fun projectDeliveredHistoryMessageLocked(
+        sessionId: String,
+        messageId: String,
+        onNewProjection: ((NewlyProjectedDeliveredHistoryMessage) -> Unit)? = null,
+    ): Boolean {
         val delivered = database.replyDeliveryDao()
             .deliveredHistoryVisibilityMessage(sessionId, messageId) ?: return false
+        val scheduledRun = if (onNewProjection != null) {
+            database.scheduledTaskRunInboxDao().getForTurn(delivered.sessionId, delivered.turnSequence)
+        } else {
+            null
+        }
+        val isScheduledResult = scheduledRun?.origin == ScheduledTaskRunOrigin.SCHEDULED.name
         val projected = SessionHistoryMessage(
             id = delivered.messageId,
             sessionId = delivered.sessionId,
@@ -404,8 +425,21 @@ class ElymBotDataRepository internal constructor(
                     )
                 }
             }
-            database.withTransaction {
-                database.messageDao().markReplyHistoryProjected(messageId)
+            val newlyProjected = database.withTransaction {
+                database.messageDao().markReplyHistoryProjected(messageId) == 1
+            }
+            if (newlyProjected && onNewProjection != null) {
+                try {
+                    onNewProjection(
+                        NewlyProjectedDeliveredHistoryMessage(
+                            sessionId = delivered.sessionId,
+                            messageId = delivered.messageId,
+                            isScheduledResult = isScheduledResult,
+                        ),
+                    )
+                } catch (_: Exception) {
+                    // The durable delivery projection remains valid if an observer is unavailable.
+                }
             }
         }
         return true
@@ -672,6 +706,12 @@ class ElymBotDataRepository internal constructor(
         const val MESSAGE_CATEGORY_SCHEDULED_TASK = "SCHEDULED_TASK"
     }
 }
+
+internal data class NewlyProjectedDeliveredHistoryMessage(
+    val sessionId: String,
+    val messageId: String,
+    val isScheduledResult: Boolean,
+)
 
 private fun List<ConversationEntity>.plusNotNull(item: ConversationEntity?): List<ConversationEntity> =
     if (item == null) this else this + item

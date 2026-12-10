@@ -20,6 +20,9 @@ import com.elymbot.android.diagnostics.selectedDiagnosticTextModel
 import com.elymbot.android.runtime.background.AndroidBackgroundSettingsHost
 import com.elymbot.android.runtime.background.ForegroundRuntimeRequirement
 import com.elymbot.android.runtime.background.PlatformForegroundRuntimeController
+import com.elymbot.android.runtime.background.PlatformMessageNotificationHost
+import com.elymbot.android.runtime.background.PlatformNotificationActivityVisibilityTracker
+import com.elymbot.android.runtime.background.SharedPreferencesPlatformMessageNotificationPreferenceStore
 import com.elymbot.android.runtime.background.foregroundRuntimeRequirement
 import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.OfficialAppUpdateService
@@ -53,6 +56,7 @@ import kotlinx.coroutines.launch
 
 class ElymBotApplication : Application() {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val notificationActivityVisibility = PlatformNotificationActivityVisibilityTracker()
     @Volatile private var foregroundController: PlatformForegroundRuntimeController? = null
 
     override fun onCreate() {
@@ -65,11 +69,23 @@ class ElymBotApplication : Application() {
         foregroundController = controller
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStarted(activity: Activity) {
+                if (notificationActivityVisibility.onActivityStarted(activity)) {
+                    updateNotificationVisibility()
+                }
+            }
             override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) {
+                if (notificationActivityVisibility.onActivityStopped(activity)) {
+                    updateNotificationVisibility()
+                }
+            }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) {
+                if (notificationActivityVisibility.onActivityStopped(activity)) {
+                    updateNotificationVisibility()
+                }
+            }
 
             override fun onActivityResumed(activity: Activity) {
                 controller.retryLatest()
@@ -92,6 +108,19 @@ class ElymBotApplication : Application() {
                     controller.update(requirement)
                 }
         }
+        applicationScope.launch {
+            val graph = appGraph
+            graph.sessionService.viewedConversation.collect {
+                updateNotificationVisibility(graph)
+            }
+        }
+    }
+
+    private fun updateNotificationVisibility(graph: AppGraph = appGraph) {
+        notificationActivityVisibility.publishCurrentVisibility(
+            viewedConversationId = { graph.sessionService.viewedConversation.value },
+            publish = graph.platformMessageNotificationHost::updateForegroundVisibility,
+        )
     }
 
     internal fun onForegroundRuntimeServiceChanged() {
@@ -172,6 +201,13 @@ class ElymBotApplication : Application() {
             pluginRuntimeManager = pluginRuntimeManager,
             systemScheduler = ScheduledTaskSystemScheduler(applicationContext),
         )
+        val messageNotificationPreferences = SharedPreferencesPlatformMessageNotificationPreferenceStore(
+            applicationContext,
+        )
+        val platformMessageNotificationHost = PlatformMessageNotificationHost(
+            context = applicationContext,
+            preferences = messageNotificationPreferences,
+        )
         val sessionService = ElymBotSessionService(
             context = applicationContext,
             repository = repository,
@@ -193,8 +229,12 @@ class ElymBotApplication : Application() {
             },
             toolAccessPolicy = AppToolAccessPolicy(pluginRuntimeManager),
             toolResultFileStore = toolResultFileStore,
+            notificationEventSink = { event -> platformMessageNotificationHost.submit(event) },
         )
-        val backgroundSettingsHost = AndroidBackgroundSettingsHost(applicationContext)
+        val backgroundSettingsHost = AndroidBackgroundSettingsHost(
+            context = applicationContext,
+            messageNotificationPreferences = messageNotificationPreferences,
+        )
         val diagnosticLogStore = RuntimeDiagnosticLogStores.forCacheDirectory(applicationContext.cacheDir)
         val snapshotProvider = AndroidDiagnosticSnapshotProvider(
             repository = repository,
@@ -220,6 +260,7 @@ class ElymBotApplication : Application() {
 
         AppGraph(
             sessionService = sessionService,
+            platformMessageNotificationHost = platformMessageNotificationHost,
             diagnosticService = diagnosticService,
             backgroundSettingsHost = backgroundSettingsHost,
             cleanupCoordinator = cleanupCoordinator,
@@ -243,6 +284,7 @@ class ElymBotApplication : Application() {
 
     private data class AppGraph(
         val sessionService: ElymBotSessionService,
+        val platformMessageNotificationHost: PlatformMessageNotificationHost,
         val diagnosticService: AndroidDiagnosticService,
         val backgroundSettingsHost: AndroidBackgroundSettingsHost,
         val cleanupCoordinator: CacheCleanupCoordinator,
