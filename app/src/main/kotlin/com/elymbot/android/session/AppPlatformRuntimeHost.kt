@@ -3,6 +3,8 @@ package com.elymbot.android.session
 import com.elymbot.android.runtime.container.ProotGuestLauncher
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.contract.PlatformGuestProcess
+import com.elymbot.core.contract.PlatformHistoryScopeProvider
+import com.elymbot.core.contract.PlatformHistoryScopeSnapshot
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
@@ -20,7 +22,11 @@ internal class AppPlatformRuntimeHost(
     private val installation: ToolInstallationIdentity,
     private val pluginRuntimeManager: PluginRuntimeManager,
     private val guestLauncher: ProotGuestLauncher,
-) : PlatformRuntimeHost {
+    private val historyScopeProvider: PlatformHistoryScopeProvider? = null,
+) : PlatformRuntimeHost, PlatformHistoryScopeProvider {
+    override suspend fun historyScopeSnapshot(): PlatformHistoryScopeSnapshot =
+        historyScopeProvider?.historyScopeSnapshot() ?: CLOSED_HISTORY_SCOPE_SNAPSHOT
+
     override suspend fun launchGuest(
         rootfsRelativePath: String,
         guestEntry: String,
@@ -54,6 +60,14 @@ internal class AppPlatformRuntimeHost(
             require(!Files.isSymbolicLink(current))
         }
         return candidate.toFile()
+    }
+
+    private companion object {
+        val CLOSED_HISTORY_SCOPE_SNAPSHOT = PlatformHistoryScopeSnapshot(
+            verifiedAccountId = "",
+            policyRevision = "",
+            scopes = emptyList(),
+        )
     }
 }
 

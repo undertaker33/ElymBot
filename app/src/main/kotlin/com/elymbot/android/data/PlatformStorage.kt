@@ -259,6 +259,25 @@ interface PlatformRouteDao {
     @Query("SELECT * FROM platform_conversation_bindings WHERE sessionId = :sessionId LIMIT 1")
     suspend fun getForSession(sessionId: String): PlatformConversationBindingEntity?
 
+    @Query(
+        """
+        SELECT b.* FROM platform_conversation_bindings b
+        INNER JOIN conversations c ON c.id = b.sessionId
+        WHERE b.pluginId = :pluginId
+            AND b.installationInstanceId = :installationInstanceId
+            AND b.channelId = :channelId
+            AND b.accountId = :accountId
+            AND c.kind = 'DEDICATED'
+        ORDER BY b.channelId, b.accountId, b.conversationId, b.actorId, b.sessionId
+        """,
+    )
+    suspend fun dedicatedHistoryBindings(
+        pluginId: String,
+        installationInstanceId: String,
+        channelId: String,
+        accountId: String,
+    ): List<PlatformConversationBindingEntity>
+
     @Query("SELECT * FROM platform_conversation_bindings WHERE sessionId = :sessionId LIMIT 1")
     fun observeForSession(sessionId: String): Flow<PlatformConversationBindingEntity?>
 
