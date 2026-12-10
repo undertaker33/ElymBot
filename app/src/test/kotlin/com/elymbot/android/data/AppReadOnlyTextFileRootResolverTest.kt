@@ -1,7 +1,9 @@
 package com.elymbot.android.data
 
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.ToolAccessContext
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolResultReferences
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
@@ -58,12 +60,17 @@ class AppReadOnlyTextFileRootResolverTest {
             Files.readString(filesRoot.resolve("$sessionId/tool-results/${reference.ref}/content.bin")),
         )
 
-        val registry = ToolRegistry(
-            listOf(
-                ReadFileToolSource(resolver),
-                GlobToolSource(resolver),
-                GrepToolSource(resolver),
-            ),
+        val registrations = readOnlyTextFileToolRegistrations(resolver)
+        assertEquals(
+            setOf(ReadFileToolSource.TOOL_NAME, GlobToolSource.TOOL_NAME, GrepToolSource.TOOL_NAME),
+            registrations.map { it.source.definition.name }.toSet(),
+        )
+        assertTrue(registrations.all { it.owner == ToolRegistrationOwner.Host })
+        val registry = ToolRegistry(sources = emptyList(), registrations = registrations)
+        assertEquals(
+            registrations.map { it.source.definition.name }.toSet(),
+            registry.definitionsFor(ToolAccessContext(ToolScope.PERSONA_SESSION))
+                .map { it.name }.toSet(),
         )
         val logicalPath = "tool-results/${reference.ref}.txt"
         val executionContext = context(sessionId, ToolScope.PERSONA_SESSION)
@@ -119,6 +126,14 @@ class AppReadOnlyTextFileRootResolverTest {
         val otherSession = resolver.resolve(context("other", ToolScope.MAIN_SESSION))
         assertNull(otherSession.mainWorkspaceRoot)
         assertNull(otherSession.toolResultTextRoot)
+
+        val staleMainResolver = AppReadOnlyTextFileRootResolver(
+            filesDirectory = filesRoot.toFile(),
+            sessionExists = { it == "main" },
+            isCurrentMainSession = { false },
+        )
+        val noLongerMain = staleMainResolver.resolve(context("main", ToolScope.MAIN_SESSION))
+        assertNull(noLongerMain.mainWorkspaceRoot)
     }
 
     @Test

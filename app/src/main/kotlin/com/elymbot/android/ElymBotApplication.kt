@@ -3,10 +3,12 @@ package com.elymbot.android
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import com.elymbot.android.data.AppReadOnlyTextFileRootResolver
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ToolResultFileStore
+import com.elymbot.android.data.readOnlyTextFileToolRegistrations
 import com.elymbot.android.diagnostics.AndroidDiagnosticExportService
 import com.elymbot.android.diagnostics.AndroidDiagnosticService
 import com.elymbot.android.diagnostics.AndroidDiagnosticSnapshotProvider
@@ -196,6 +198,14 @@ class ElymBotApplication : Application() {
             rootDirectory = applicationContext.filesDir,
             sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
         )
+        val readOnlyTextFileRootResolver = AppReadOnlyTextFileRootResolver(
+            filesDirectory = applicationContext.filesDir,
+            sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
+            isCurrentMainSession = { sessionId ->
+                repository.database.conversationDao().getMain()?.id == sessionId
+            },
+        )
+        val readOnlyTextFileRegistrations = readOnlyTextFileToolRegistrations(readOnlyTextFileRootResolver)
         val scheduledTaskHost = ScheduledTaskHost(
             repository = repository,
             pluginRuntimeManager = pluginRuntimeManager,
@@ -225,7 +235,9 @@ class ElymBotApplication : Application() {
                 pluginRuntimeManager = pluginRuntimeManager,
             ),
             toolRegistrations = {
-                pluginRuntimeManager.activeRegistrations() + ToolRegistration(appHostManagementUiService.catalogTool)
+                pluginRuntimeManager.activeRegistrations() +
+                    ToolRegistration(appHostManagementUiService.catalogTool) +
+                    readOnlyTextFileRegistrations
             },
             toolAccessPolicy = AppToolAccessPolicy(pluginRuntimeManager),
             toolResultFileStore = toolResultFileStore,
