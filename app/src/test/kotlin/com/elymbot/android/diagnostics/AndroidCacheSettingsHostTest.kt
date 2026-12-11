@@ -12,6 +12,7 @@ class AndroidCacheSettingsHostTest {
     fun inspectionRegistersOwnersBeforeTakingCoordinatorLockAndNeverCleans() = runBlocking {
         val coordinator = CacheCleanupCoordinator()
         var initializationCalls = 0
+        var registrationCalls = 0
         var registered = false
         var cleanCalls = 0
         val owner = object : CacheCleanupOwner {
@@ -32,6 +33,7 @@ class AndroidCacheSettingsHostTest {
         val host = AndroidCacheSettingsHost(coordinator) {
             initializationCalls += 1
             if (!registered) {
+                registrationCalls += 1
                 coordinator.registerOwner(owner)
                 registered = true
             }
@@ -53,6 +55,7 @@ class AndroidCacheSettingsHostTest {
         val cleanup = withTimeout(2_000) { host.clean() }
 
         assertEquals(2, initializationCalls)
+        assertEquals(1, registrationCalls)
         assertEquals(1, cleanCalls)
         assertEquals(
             CacheOwnerCleanupResult(

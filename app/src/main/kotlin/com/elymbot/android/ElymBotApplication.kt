@@ -9,6 +9,7 @@ import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ToolResultFileStore
 import com.elymbot.android.data.readOnlyTextFileToolRegistrations
+import com.elymbot.android.diagnostics.AndroidCacheSettingsHost
 import com.elymbot.android.diagnostics.AndroidDiagnosticExportService
 import com.elymbot.android.diagnostics.AndroidDiagnosticService
 import com.elymbot.android.diagnostics.AndroidDiagnosticSnapshotProvider
@@ -33,6 +34,7 @@ import com.elymbot.android.runtime.pluginpackage.OfficialPluginDistributionConfi
 import com.elymbot.android.runtime.pluginpackage.OfficialPluginDistributionRepository
 import com.elymbot.android.runtime.pluginpackage.OfficialReleaseIndexProvider
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
+import com.elymbot.android.runtime.pluginpackage.ResumableArtifactTransfer
 import com.elymbot.android.session.ScheduledTaskHost
 import com.elymbot.android.session.ScheduledTaskSystemScheduler
 import com.elymbot.android.session.AppToolAccessPolicy
@@ -262,7 +264,13 @@ class ElymBotApplication : Application() {
             cleanupCoordinator = cleanupCoordinator,
             snapshotProvider = snapshotProvider::collect,
             toolResultFileStore = toolResultFileStore,
+            registerAdditionalCacheOwners = {
+                ResumableArtifactTransfer.registerCacheOwner(applicationContext, cleanupCoordinator)
+            },
         )
+        val cacheSettingsHost = AndroidCacheSettingsHost(cleanupCoordinator) {
+            exportService.registerCacheOwner()
+        }
         val diagnosticService = AndroidDiagnosticService(
             exports = exportService,
             textModelProvider = DiagnosticTextModelProvider {
@@ -276,6 +284,7 @@ class ElymBotApplication : Application() {
             platformMessageNotificationHost = platformMessageNotificationHost,
             diagnosticService = diagnosticService,
             backgroundSettingsHost = backgroundSettingsHost,
+            cacheSettingsHost = cacheSettingsHost,
             cleanupCoordinator = cleanupCoordinator,
         )
     }
@@ -287,6 +296,9 @@ class ElymBotApplication : Application() {
 
     /** Resolves the real system settings target attached to a diagnostic repair action. */
     internal val backgroundSettingsHost: AndroidBackgroundSettingsHost get() = appGraph.backgroundSettingsHost
+
+    /** Exposes typed cache inspection and cleanup results to the Settings UI. */
+    internal val cacheSettingsHost: AndroidCacheSettingsHost get() = appGraph.cacheSettingsHost
 
     internal suspend fun processScheduledTaskWake(): Boolean =
         (uiService as? ElymBotSessionService)?.processScheduledTaskWake() ?: false
@@ -300,6 +312,7 @@ class ElymBotApplication : Application() {
         val platformMessageNotificationHost: PlatformMessageNotificationHost,
         val diagnosticService: AndroidDiagnosticService,
         val backgroundSettingsHost: AndroidBackgroundSettingsHost,
+        val cacheSettingsHost: AndroidCacheSettingsHost,
         val cleanupCoordinator: CacheCleanupCoordinator,
     )
 }

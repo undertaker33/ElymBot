@@ -37,6 +37,7 @@ internal class AndroidDiagnosticExportService(
     private val cleanupCoordinator: CacheCleanupCoordinator,
     private val snapshotProvider: suspend () -> DiagnosticSnapshot,
     private val toolResultFileStore: ToolResultFileStore? = null,
+    private val registerAdditionalCacheOwners: suspend () -> Unit = {},
 ) : DiagnosticExportOperations {
     private val appContext = context.applicationContext
     private val exportDirectory = java.io.File(appContext.cacheDir, EXPORT_DIRECTORY)
@@ -59,6 +60,7 @@ internal class AndroidDiagnosticExportService(
             cleanupCoordinator.registerOwner(DiagnosticExportCacheOwner(exportDirectory))
             cleanupCoordinator.registerOwner(containerLogStore)
             cleanupCoordinator.registerOwner(ProotTemporaryDirectoryCacheOwner(appContext.cacheDir))
+            registerAdditionalCacheOwners()
             cacheOwnersRegistered = true
         }
     }
