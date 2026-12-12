@@ -32,3 +32,23 @@
 - **A01**：修正 Room fixture 后，上文同名 `ReplyHostIntegrationTest#mainActivityRetryReusesTheUserMessageAndCompletesThroughReply` selector 返回 `OK (1 test)`，10.599 秒；AndroidTest SHA-256 `4DAE552AEE60A025CACB1201CD57C8B98B7509067B5801B0E8D3AEBA1679DA07`，App SHA-256 `14E14C55E5A3EA500786091937609960AA41B40FB1B95FDE164554F5E6F84481`。多输入缺少模型场景仍在修正中。
 - **A09 目录索引**：隔离候选 selector `OfficialPluginDistributionRepositoryTest#legacyDirectoryCacheIsCleanedOnlyWhenMatchingVerifiedIndexCanReplaceIt` 在 Android 16 API 36 返回 `OK (1 test)`，1.637 秒；App SHA-256 `95BCA13E409F4B256F62356668DC498BB7A008AC8472F3BDD0AAEA3506F2083F`，AndroidTest SHA-256 `2026C03CF6783F3A18BBBBE53516AB9F11A1F6529C3DCC8F5EB831AAC41A43CE`。复验后已恢复原 Android 用户并删除 QA 用户；该候选的 Hydrogen 代码审查仍待完成，未在此处声称已集成。
 - 本追加仅汇总内部候选证据，不修改 Checklist，也不表示整包、Compose 或 QQ 验收完成。
+
+## 2026-12-12 · W02 Android 16 API 36 候选实测与 T03.01–03 行级复核
+
+以下两组 W02 结果来自隔离候选，均待 Gemini 4 Hydrogen High 独立复核。此前 A07 compact 复核调用因 `RESOURCE_EXHAUSTED`（429）未完成，A04/A05 复核排队等待同一额度。设备操作结束后均恢复原 Android 用户并删除 QA 临时用户。候选结果仅支持列明的测试，不据此勾选未闭合的复合验收项。
+
+- **A04/A05 同轮控制与 Answer 恢复**：Android 16 API 36 执行 `AppTurnControlIntegrationTest#appPauseResumeAndSteerStayOnOneTurnAndProjectSteerOnce` 与 `RoomJsonlPositionLedgerTest#appAnswerIsDurableBeforeCoreAndAcceptedProjectionRecoversExactlyOnce`，AndroidJUnitRunner 返回 `OK (2 tests)`，5.707 秒。App APK SHA-256：`ADA645779344219A9A829C10FF6215249682696CC2AB74E867D4EC7B4C2E312D`；AndroidTest APK SHA-256：`90BE920747A078BEBFFC17C4E2C779C75DE5F82726922FC3EF4A73DF5A7B0BD9`。前一测试覆盖同一 App turn 的暂停、恢复、转向投影；后一测试覆盖持久 Answer 接受后的 JSONL 投影和恢复幂等。未覆盖 Compose 操作、跨进程恢复或 QQ 控制接管。
+- **A01 普通重试与多输入重试**：Android 16 API 36 上，`ReplyHostIntegrationTest#mainActivityRetryReusesTheUserMessageAndCompletesThroughReply` 通过；App APK SHA-256 为 `F84AB61E35694C8F4C1839815A206D6141B8599E34A28DF0C71FD6F31DCD2FDF`，该次 AndroidTest APK SHA-256 为 `074E2DCB96009F6C2C166625D1F52A1567D2203A61784AB4B8E66BBC00CA89C7`。同一 App APK 下，`ReplyHostIntegrationTest#missingTextModelPersistsThreeInputsAndOneRetryUsesEachOnce` 后续通过，`OK (1 test)`，12.025 秒；修正夹具后的 AndroidTest APK SHA-256 为 `6003A39166B01139344C62FE15E748AA855DC10719C78BA07CA224F21C3C5BF2`。该项覆盖缺文本模型时三条输入落入权威历史、单一错误块、会话隔离及恢复模型后每条输入只聚合一次。
+
+  最新同 App 候选又通过 `ReplyHostIntegrationTest#missingModelBacklogSurvivesSessionReopenAndNewInputCompletesThroughReply`，`OK (1 test)`，13.119 秒；AndroidTest APK SHA-256 为 `B5635F7D66D87C37801A5658FFD64EDEE2B976F74A3FA7B632DAD6226C3DB093`，App APK 仍为 `F84AB61E35694C8F4C1839815A206D6141B8599E34A28DF0C71FD6F31DCD2FDF`。覆盖会话重开后 3 条缺模型积压输入及新输入在首个 mock HTTP 请求中按序且各一次出现、早先消息 ID 稳定，并最终完成一条回复。三个 AndroidTest APK 指纹对应不同修正阶段；设备操作后已恢复原用户并删除 QA 用户。
+
+### Checklist 行级复核
+
+- **T03.01 A03/A04/A05** 保持未勾选：W01 有 Core JVM 来源/执行契约与控制测试，W02 A03 有合成 Room scope resolver 仪器测试，W02 A05 有 App Answer 会话范围与停止投影实测；这些仍未闭合两来源身份/批次和普通群不可接管的整条正式路径，也未证明 W02/W04 对同一平台契约的实际复用。新增 A04/A05 候选未覆盖这些条件，且待独立复核。
+- **T03.01 A07/A08/A10** 保持未勾选：现有反馈没有基础 App 与两种插件组合的构建/链接证据，也未完整验证可选能力缺失时的降级及命令、平台状态投影不泄漏凭据。
+- **T03.02 A04/A05** 保持未勾选：W01 已有 Core JVM 控制与精确 AskUser 投递测试，W02 A05 已实测 App Answer 会话范围/停止投影；新增设备候选覆盖 App 暂停/恢复/转向和已接受 Answer 恢复。失败或未知 Answer、工具执行中暂停、并发翻转/取消及无过期副作用的组合仍缺完整证据。
+- **T03.02 A07** 保持未勾选：W01 记录了 3 次纠偏、5 次熔断、进展/转向重置及唯一收尾测试；Checklist 所要求的长延迟与持续推进步进组合没有对应的完整验证记录。
+- **T03.03 A01/A03** 保持未勾选：W01 的上下文投影和配对测试，加上隔离 A01 重试候选，尚未覆盖取消与离线输入的完整聚合路径、授权历史/实时语境下的图片与原图引用投影组合。
+- **T03.03 A07** 保持未勾选：W01 已验证默认预算、小窗、ContextLimit 恢复、计数不可用、严格下降、无降幅及取消；前述 W07 A07 候选还通过了重复无降幅保留既有边界及 HistoryRead 回读原文的集成路径。现有证据仍未明确覆盖未知模型窗口上限夹具，且该集成候选待 Hydrogen 复核。
+
+本次没有修改 T03.01–03 Checklist 勾选状态；上述候选仍待独立审核与后续集成复核。
