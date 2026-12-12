@@ -51,6 +51,9 @@ interface ElymBotUiService {
     suspend fun deleteSessions(personaId: String, sessionIds: Set<String>)
     suspend fun send(sessionId: String, text: String, image: Uri?)
     suspend fun stop(sessionId: String)
+    suspend fun pauseTurn(sessionId: String)
+    suspend fun resumeTurn(sessionId: String)
+    suspend fun steerTurn(sessionId: String, text: String)
     suspend fun retry(sessionId: String)
     suspend fun retryDelivery(messageId: String, deliveryId: String)
     suspend fun skipAppGuide()
@@ -184,6 +187,11 @@ data class Conversation(
     val externalConversationId: String? = null,
     val externalConversationKind: ExternalConversationKind? = null,
     val canAnswerAskUser: Boolean = false,
+    val canPauseTurn: Boolean = false,
+    val canResumeTurn: Boolean = false,
+    val canSteerTurn: Boolean = false,
+    val compacting: Boolean = false,
+    val canStopCompaction: Boolean = false,
 )
 
 enum class ExternalConversationKind { PRIVATE, GROUP }
@@ -256,7 +264,7 @@ enum class UiIssue {
 class UiServiceException(val issue: UiIssue) : RuntimeException()
 
 enum class ChatCommand(val defaultName: String) {
-    Help("help"), Persona("persona"), Checkpoint("checkpoint"), Reset("reset"), Mark("mark"), Status("status"),
+    Help("help"), Persona("persona"), Checkpoint("checkpoint"), Reset("reset"), Mark("mark"), Status("status"), Compact("compact"),
 }
 
 enum class ModelRole { Text, Vision }

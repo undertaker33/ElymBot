@@ -8,13 +8,18 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
 
 internal const val SESSION_CONTROL_ACTION_ANSWER = "ANSWER"
+internal const val SESSION_CONTROL_ACTION_PAUSE = "PAUSE"
+internal const val SESSION_CONTROL_ACTION_RESUME = "RESUME"
+internal const val SESSION_CONTROL_ACTION_STEER = "STEER"
 internal const val SESSION_CONTROL_STATUS_PERSISTED = "PERSISTED"
 internal const val SESSION_CONTROL_STATUS_ACCEPTED = "ACCEPTED"
 internal const val SESSION_CONTROL_STATUS_REJECTED = "REJECTED"
 internal const val SESSION_CONTROL_STATUS_UNKNOWN = "UNKNOWN"
 internal const val SESSION_CONTROL_STATUS_PROJECTED = "PROJECTED"
+internal const val SESSION_CONTROL_STATUS_OBSERVED = "OBSERVED"
 
 @Entity(
     tableName = "session_control_intents",
@@ -66,6 +71,12 @@ interface SessionControlIntentDao {
     )
     suspend fun forSession(sessionId: String): List<SessionControlIntentEntity>
 
+    @Query(
+        "SELECT * FROM session_control_intents WHERE sessionId = :sessionId " +
+            "ORDER BY createdAtEpochMillis, controlId",
+    )
+    fun observeForSession(sessionId: String): Flow<List<SessionControlIntentEntity>>
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(intent: SessionControlIntentEntity)
 
@@ -92,6 +103,35 @@ interface SessionControlIntentDao {
             "WHERE controlId = :controlId AND status = 'ACCEPTED'",
     )
     suspend fun markAcceptedUnknown(controlId: String, reason: String, updatedAt: Long): Int
+
+    @Query(
+        "UPDATE session_control_intents SET status = 'OBSERVED', resultCode = NULL, updatedAtEpochMillis = :updatedAt " +
+            "WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId " +
+            "AND turnSequence = :turnSequence " +
+            "AND action = :action AND status = 'ACCEPTED'",
+    )
+    suspend fun markPhaseObserved(
+        sessionId: String,
+        executionId: String,
+        attemptId: String,
+        turnSequence: Long,
+        action: String,
+        updatedAt: Long,
+    ): Int
+
+    @Query(
+        "UPDATE session_control_intents SET status = 'UNKNOWN', resultCode = 'EXECUTION_FINISHED_BEFORE_PHASE_OBSERVED', " +
+            "updatedAtEpochMillis = :updatedAt WHERE sessionId = :sessionId AND executionId = :executionId " +
+            "AND attemptId = :attemptId AND turnSequence = :turnSequence " +
+            "AND status = 'ACCEPTED' AND action IN ('PAUSE', 'RESUME')",
+    )
+    suspend fun markAcceptedPhaseControlsUnknown(
+        sessionId: String,
+        executionId: String,
+        attemptId: String,
+        turnSequence: Long,
+        updatedAt: Long,
+    ): Int
 
     @Query(
         "UPDATE session_control_intents SET status = 'UNKNOWN', resultCode = 'PROCESS_INTERRUPTED', " +

@@ -226,6 +226,7 @@ internal fun SettingsPage(
                     ChatCommand.Reset -> R.string.elym_command_reset
                     ChatCommand.Mark -> R.string.elym_command_mark
                     ChatCommand.Status -> R.string.elym_command_status
+                    ChatCommand.Compact -> R.string.elym_command_compact
                 }
                 Field(stringResource(label), edited.getValue(command), { edited[command] = it })
             }

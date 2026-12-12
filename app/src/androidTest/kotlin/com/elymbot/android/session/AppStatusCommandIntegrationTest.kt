@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.android.R
+import com.elymbot.android.data.CredentialVault
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.JsonlSessionHistoryStore
@@ -43,6 +44,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.security.KeyStore
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -56,7 +58,14 @@ class AppStatusCommandIntegrationTest {
             .build()
         val historyDirectory = File(context.cacheDir, "app-status-${UUID.randomUUID()}")
         val historyStore = JsonlSessionHistoryStore(historyDirectory)
-        val repository = ElymBotDataRepository(context, database, historyStore = historyStore)
+        val credentialKeyAlias = "app-status-test-${UUID.randomUUID()}"
+        val credentialMarker = "synthetic-status-credential-${UUID.randomUUID()}"
+        val repository = ElymBotDataRepository(
+            context,
+            database,
+            credentials = CredentialVault(database.credentialDao(), credentialKeyAlias),
+            historyStore = historyStore,
+        )
         val modelGateway = NoCallModelGateway()
         val runtime = ControlledStatusRuntime()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -96,6 +105,8 @@ class AppStatusCommandIntegrationTest {
             database.modelConfigurationDao().upsertAssignment(
                 ModelAssignmentEntity("Text", modelServiceId, "status-model"),
             )
+            repository.credentials.store(modelServiceId, credentialMarker)
+            assertTrue(database.credentialDao().get(modelServiceId) != null)
 
             val contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway)
             val sessionService = ElymBotSessionService(
@@ -114,10 +125,18 @@ class AppStatusCommandIntegrationTest {
             val idleStatus = sessionService.conversation("main").first().messages
                 .last { it.localReceipt }.text
             assertTrue(idleStatus.contains(context.getString(R.string.elym_command_status_phase_idle)))
+            assertFalse(idleStatus.contains(credentialMarker))
             assertTrue(idleStatus.contains("Status test model service · status-model"))
             assertTrue(idleStatus.contains("Status test persona"))
             assertTrue(idleStatus.contains(context.getString(R.string.elym_command_status_context_source_local)))
             assertTrue(idleStatus.contains(context.getString(R.string.elym_command_status_checkpoint, 1)))
+
+            val platformProjection = withTimeout(5_000) {
+                sessionService.platformConnections("main").first { it.authorized }
+            }
+            assertTrue(platformProjection.connections.any { it.pluginId == "qq" })
+            assertFalse(platformProjection.toString().contains(credentialMarker))
+
             assertEquals(null, database.turnDao().latest("main"))
             assertTrue(historyStore.observeMessages("main").first().isEmpty())
             assertEquals(0, runtime.runCount.get())
@@ -134,6 +153,7 @@ class AppStatusCommandIntegrationTest {
             sessionService.send("main", "/state", null)
             val runningStatus = sessionService.conversation("main").first().messages.last { it.localReceipt }.text
             assertTrue(runningStatus.contains(context.getString(R.string.elym_command_status_phase_running)))
+            assertFalse(runningStatus.contains(credentialMarker))
             assertTrue(runningStatus.contains("Status test model service · status-model"))
             assertTrue(runningStatus.contains(context.getString(R.string.elym_command_status_context_source_local)))
             assertTrue(runningStatus.contains("208000"))
@@ -145,12 +165,14 @@ class AppStatusCommandIntegrationTest {
             sessionService.send("main", "/state", null)
             val pausedStatus = sessionService.conversation("main").first().messages.last { it.localReceipt }.text
             assertTrue(pausedStatus.contains(context.getString(R.string.elym_command_status_phase_paused)))
+            assertFalse(pausedStatus.contains(credentialMarker))
 
             runtime.emitPhase(request, AgentExecutionPhase.WAITING_FOR_ANSWER)
             awaitPhase(sessionService, AgentExecutionPhase.WAITING_FOR_ANSWER)
             sessionService.send("main", "/state", null)
             val waitingStatus = sessionService.conversation("main").first().messages.last { it.localReceipt }.text
             assertTrue(waitingStatus.contains(context.getString(R.string.elym_command_status_phase_waiting)))
+            assertFalse(waitingStatus.contains(credentialMarker))
 
             assertEquals(1, runtime.runCount.get())
             assertEquals(0, modelGateway.completionCount.get())
@@ -161,8 +183,19 @@ class AppStatusCommandIntegrationTest {
             }
             runtime.close()
             scope.cancel()
-            database.close()
-            historyDirectory.deleteRecursively()
+            try {
+                repository.credentials.delete(modelServiceId)
+            } finally {
+                try {
+                    KeyStore.getInstance("AndroidKeyStore").apply {
+                        load(null)
+                        deleteEntry(credentialKeyAlias)
+                    }
+                } finally {
+                    database.close()
+                    historyDirectory.deleteRecursively()
+                }
+            }
         }
     }
 

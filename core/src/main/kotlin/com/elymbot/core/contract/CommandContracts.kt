@@ -8,6 +8,8 @@ data class CommandNames(
     val mark: String = "mark",
     /** Null when this host does not expose the App-local status command. */
     val status: String? = null,
+    /** Null when this host does not expose the App-local compaction command. */
+    val compact: String? = null,
 )
 
 sealed interface CommandAction {
@@ -22,6 +24,8 @@ sealed interface CommandAction {
     data object Mark : CommandAction
 
     data object Status : CommandAction
+
+    data object Compact : CommandAction
 }
 
 sealed interface CommandParseResult {

@@ -6,7 +6,9 @@ import com.elymbot.android.data.ConversationEntity
 import com.elymbot.android.data.CheckpointEntity
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
+import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.PersonaEntity
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -117,13 +119,24 @@ internal class AndroidTestAppFixture {
 
                     val main = previousMain
                     if (main != null) database.conversationDao().update(main)
-                    else database.conversationDao().delete(listOf("main"))
+                    else {
+                        database.conversationDao().delete(listOf("main"))
+                        val removedHistoryAssets = JsonlSessionHistoryStore(
+                            File(context.filesDir, SESSION_HISTORY_DIRECTORY),
+                        ).deleteSession(MAIN_SESSION_ID)
+                        ElymBotDataRepository(context, database).cleanupUnreferencedAssets(removedHistoryAssets)
+                    }
                     database.personaDao().delete(personaId)
                 }
             }
         } finally {
             database.close()
         }
+    }
+
+    private companion object {
+        const val MAIN_SESSION_ID = "main"
+        const val SESSION_HISTORY_DIRECTORY = "session-history"
     }
 }
 

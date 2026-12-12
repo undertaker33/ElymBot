@@ -60,6 +60,17 @@ class ContextCompilerTest {
     }
 
     @Test
+    fun defaultModelBudgetUsesFallbackWhenWindowIsUnknown() {
+        val budget = DefaultModelContextBudgetProvider().budgetFor(
+            ModelReference("service-with-unknown-window", "model-with-unknown-window"),
+        )
+
+        assertEquals(ContextBudget.DEFAULT_CONTEXT_WINDOW_TOKENS, budget.contextWindowTokens)
+        assertEquals(ContextBudget.DEFAULT_INPUT_LIMIT_TOKENS, budget.inputLimitTokens)
+        assertEquals(ContextBudget.DEFAULT_COMPACTION_TARGET_TOKENS, budget.effectiveCompactionTargetTokens)
+    }
+
+    @Test
     fun inspectContextIsReadOnlyAndReportsItsLocalEstimateAndProtectedSummaryFacts() = kotlinx.coroutines.runBlocking {
         val reader = FakeHistoryReader(
             listOf(

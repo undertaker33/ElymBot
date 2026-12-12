@@ -6,6 +6,10 @@ import com.elymbot.core.context.ContextEstimateSource
 import com.elymbot.core.context.ContextInspectionAvailability
 import com.elymbot.core.context.ContextInspectionResult
 import com.elymbot.core.context.ContextInspectionUnavailableReason
+import com.elymbot.core.context.ContextCompactionFailureReason
+import com.elymbot.core.context.ContextCompactionNoChangeReason
+import com.elymbot.core.context.ContextCompactionResult
+import com.elymbot.core.context.ContextCompactionUnavailableReason
 import com.elymbot.core.contract.CommandNames
 
 interface CommandTextProvider {
@@ -39,9 +43,17 @@ class AndroidCommandTextProvider(context: Context) : CommandTextProvider {
                 arrayOf(names.help, names.checkpoint, names.reset, names.mark)
             },
         )
-        val appHelp = names.status?.takeIf(String::isNotBlank)?.let { statusName ->
-            "$help\n${resources.getString(R.string.elym_command_help_status, statusName)}"
-        } ?: help
+        val appHelp = buildString {
+            append(help)
+            names.status?.takeIf(String::isNotBlank)?.let { statusName ->
+                append("\n")
+                append(resources.getString(R.string.elym_command_help_status, statusName))
+            }
+            names.compact?.takeIf(String::isNotBlank)?.let { compactName ->
+                append("\n")
+                append(resources.getString(R.string.elym_command_help_compact, compactName))
+            }
+        }
         return if (qqCommandsAvailable) {
             appHelp + "\n\n" + resources.getString(R.string.elym_command_help_qq)
         } else {
@@ -80,6 +92,46 @@ class AndroidCommandTextProvider(context: Context) : CommandTextProvider {
         resources.getString(R.string.elym_command_unsupported, helpName)
 }
 
+internal class AndroidCompactCommandTextProvider(context: Context) {
+    private val resources = context.applicationContext.resources
+
+    fun result(result: ContextCompactionResult): String = when (result) {
+        is ContextCompactionResult.Compacted -> resources.getString(
+            R.string.elym_command_compact_committed,
+            result.fromTurnInclusive,
+            result.toTurnInclusive,
+            result.previousEstimatedInputTokens,
+            result.estimatedInputTokens,
+        )
+        is ContextCompactionResult.NoChange -> resources.getString(
+            when (result.reason) {
+                ContextCompactionNoChangeReason.NO_SAFE_PREFIX -> R.string.elym_command_compact_no_safe_prefix
+                ContextCompactionNoChangeReason.NO_STRICT_REDUCTION -> R.string.elym_command_compact_no_reduction
+                ContextCompactionNoChangeReason.SNAPSHOT_CHANGED -> R.string.elym_command_compact_snapshot_changed
+                ContextCompactionNoChangeReason.STORE_REJECTED -> R.string.elym_command_compact_store_rejected
+            },
+        )
+        is ContextCompactionResult.Unavailable -> resources.getString(
+            when (result.reason) {
+                ContextCompactionUnavailableReason.MODEL_UNAVAILABLE -> R.string.elym_command_compact_unavailable_model
+                ContextCompactionUnavailableReason.BUDGET_UNAVAILABLE -> R.string.elym_command_compact_unavailable_budget
+                ContextCompactionUnavailableReason.TOKEN_ESTIMATE_UNAVAILABLE -> R.string.elym_command_compact_unavailable_estimate
+                ContextCompactionUnavailableReason.CONTEXT_UNAVAILABLE -> R.string.elym_command_compact_unavailable_context
+            },
+        )
+        is ContextCompactionResult.Failed -> resources.getString(
+            when (result.reason) {
+                ContextCompactionFailureReason.CONTEXT_READ_FAILED,
+                ContextCompactionFailureReason.SUMMARY_STORE_READ_FAILED -> R.string.elym_command_compact_failed_read
+                ContextCompactionFailureReason.SUMMARY_REQUEST_FAILED -> R.string.elym_command_compact_failed_summary
+                ContextCompactionFailureReason.SUMMARY_STORE_FAILED -> R.string.elym_command_compact_failed_commit
+            },
+        )
+    }
+
+    fun cancelled(): String = resources.getString(R.string.elym_command_compact_cancelled)
+}
+
 internal enum class AppStatusPhase {
     IDLE,
     RUNNING,
@@ -88,6 +140,7 @@ internal enum class AppStatusPhase {
     STOPPING,
     FINALIZING,
     RECOVERING,
+    COMPACTING,
 }
 
 internal data class AppStatusReport(
@@ -182,6 +235,7 @@ internal class AndroidStatusCommandTextProvider(context: Context) {
         AppStatusPhase.STOPPING -> R.string.elym_command_status_phase_stopping
         AppStatusPhase.FINALIZING -> R.string.elym_command_status_phase_finalizing
         AppStatusPhase.RECOVERING -> R.string.elym_command_status_phase_recovering
+        AppStatusPhase.COMPACTING -> R.string.elym_command_status_phase_compacting
     }
 
     private fun ContextEstimateSource?.label(): String = when (this) {

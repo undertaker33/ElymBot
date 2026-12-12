@@ -12,6 +12,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.ModelAssignmentEntity
@@ -28,9 +29,10 @@ import com.elymbot.android.ui.ElymBotTheme
 import com.elymbot.android.ui.ElymBotUiService
 import com.elymbot.android.ui.ElymBotViewModel
 import com.elymbot.android.ui.PersonaCard
-import com.elymbot.core.tool.ReplyToolSource
 import com.elymbot.core.contract.HistoryDirection
 import com.elymbot.core.contract.HistoryReadRequest
+import com.elymbot.core.contract.HistoryRole
+import com.elymbot.core.tool.ReplyToolSource
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.File
@@ -258,10 +260,11 @@ class ReplyHostIntegrationTest {
         assertEquals("FAILED", failedTurn.status)
         assertEquals("MODEL_REJECTED", failedTurn.failureKind)
         assertTrue("Retryable failure kind was ${failedTurn.failureKind}", failedTurn.retryable)
-        val originalUser = replyFixtureRule.messages(session.id, failedTurn.sequence)
-            .single { it.message.role == "USER" }.message
+        val failedHistory = replyFixtureRule.history(session.id, failedTurn.sequence)
+            .filter { it.turnSequence == failedTurn.sequence }
+        val originalUser = failedHistory.single { it.role == HistoryRole.USER }
         assertEquals(prompt, originalUser.text)
-        assertTrue(replyFixtureRule.messages(session.id, failedTurn.sequence).none { it.message.role == "ASSISTANT" })
+        assertFalse(failedHistory.any { it.role == HistoryRole.ASSISTANT })
         assertEquals(1, replyFixtureRule.server.receivedRequests)
 
         waitForText(activityRule, activityRule.activity.getString(R.string.elym_retry))
@@ -270,17 +273,263 @@ class ReplyHostIntegrationTest {
         val retriedRequest = replyFixtureRule.server.awaitRetryInitialRequest()
         assertTrue(retriedRequest.contains("\"stream\":false"))
         assertTrue(retriedRequest.contains(prompt))
-        replyFixtureRule.server.awaitFollowUpRequest()
+        assertTrue("The retry request must still include the Reply tool", retriedRequest.contains("\"name\":\"reply\""))
+        val replyFollowUp = replyFixtureRule.server.awaitFollowUpRequest()
+        assertTrue(
+            "The real Reply submission must be acknowledged before completion",
+            replyFollowUp.contains("Reply accepted for durable delivery"),
+        )
         replyFixtureRule.server.releaseFinalResponse()
         val completedTurn = replyFixtureRule.awaitCompleted(session.id)
         assertEquals(failedTurn.sequence, completedTurn.sequence)
         assertTrue("Retry must create a new execution attempt", failedTurn.attemptId != completedTurn.attemptId)
         waitForText(activityRule, reply)
 
-        val stored = replyFixtureRule.messages(session.id, completedTurn.sequence)
-        assertEquals(1, stored.count { it.message.role == "USER" })
-        assertEquals(originalUser.id, stored.single { it.message.role == "USER" }.message.id)
-        assertEquals(listOf(prompt, reply), replyFixtureRule.history(session.id, completedTurn.sequence).map { it.text })
+        val completedHistory = replyFixtureRule.history(session.id, completedTurn.sequence)
+            .filter { it.turnSequence == completedTurn.sequence }
+        val finalUsers = completedHistory.filter { it.role == HistoryRole.USER }
+        val finalReplies = completedHistory.filter { it.role == HistoryRole.ASSISTANT }
+        assertEquals(1, finalUsers.size)
+        assertEquals(originalUser.messageId, finalUsers.single().messageId)
+        assertEquals(prompt, finalUsers.single().text)
+        assertEquals(1, finalReplies.size)
+        assertEquals(reply, finalReplies.single().text)
+        assertEquals("DELIVERED", replyFixtureRule.deliveryStatus(finalReplies.single().messageId))
+        assertEquals(listOf(prompt, reply), completedHistory.map { it.text })
+    }
+
+    @Test
+    fun missingTextModelPersistsThreeInputsAndOneRetryUsesEachOnce() {
+        val prompts = listOf(
+            "missing-model-first-${UUID.randomUUID().toString().take(8)}",
+            "missing-model-second-${UUID.randomUUID().toString().take(8)}",
+            "missing-model-third-${UUID.randomUUID().toString().take(8)}",
+        )
+        val unrelatedPrompt = "missing-model-other-${UUID.randomUUID().toString().take(8)}"
+        val reply = "missing-model-reply-${UUID.randomUUID().toString().take(8)}"
+        val database = appFixtureRule.fixture.database
+        val application = activityRule.activity.application as ElymBotApplication
+        val service = application.uiService
+        val textAssignment = runBlocking {
+            withContext(Dispatchers.IO) { database.modelConfigurationDao().getAssignment("Text") }
+        }
+        val savedTextAssignment = requireNotNull(textAssignment)
+
+        try {
+            runBlocking {
+                withContext(Dispatchers.IO) { database.modelConfigurationDao().deleteAssignment("Text") }
+            }
+            sendPromptThroughMainActivity(prompts.first())
+            val session = replyFixtureRule.awaitSession(prompts.first())
+            var failedTurn = replyFixtureRule.awaitFinished(session.id)
+            assertEquals("FAILED", failedTurn.status)
+            assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
+            assertTrue(failedTurn.retryable)
+            assertEquals(0, replyFixtureRule.server.receivedRequests)
+            assertEquals(
+                listOf(prompts.first()),
+                replyFixtureRule.history(session.id, failedTurn.sequence)
+                    .filter { it.role == HistoryRole.USER }
+                    .map { it.text },
+            )
+            waitForComposerCleared()
+
+            prompts.drop(1).forEachIndexed { index, prompt ->
+                activityRule.onNodeWithContentDescription(
+                    activityRule.activity.getString(R.string.elym_type_message),
+                ).performTextInput(prompt)
+                activityRule.onNodeWithContentDescription(
+                    activityRule.activity.getString(R.string.elym_send),
+                ).performClick()
+                failedTurn = replyFixtureRule.awaitFinished(session.id, failedTurn.sequence)
+                assertEquals("FAILED", failedTurn.status)
+                assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
+                assertTrue(failedTurn.retryable)
+                assertEquals(0, replyFixtureRule.server.receivedRequests)
+                assertEquals(
+                    prompts.take(index + 2),
+                    replyFixtureRule.history(session.id, failedTurn.sequence)
+                        .filter { it.role == HistoryRole.USER }
+                        .map { it.text },
+                )
+                waitForComposerCleared()
+            }
+
+            val failureLabel = activityRule.activity.getString(R.string.elym_reply_failed)
+            activityRule.waitUntil(timeoutMillis = 20_000) {
+                activityRule.onAllNodesWithText(failureLabel, useUnmergedTree = true)
+                    .fetchSemanticsNodes().size == 1
+            }
+            val failedUsers = replyFixtureRule.history(session.id, failedTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(prompts, failedUsers.map { it.text })
+            val failedUserIds = failedUsers.map { it.messageId }
+            assertEquals(3, failedUserIds.toSet().size)
+
+            val otherSessionId = runBlocking {
+                withContext(Dispatchers.IO) { service.newSession(appFixtureRule.fixture.personaId) }
+            }
+            runBlocking {
+                withContext(Dispatchers.IO) { service.send(otherSessionId, unrelatedPrompt, null) }
+            }
+            val otherTurn = replyFixtureRule.awaitFinished(otherSessionId)
+            val otherUsers = replyFixtureRule.history(otherSessionId, otherTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(listOf(unrelatedPrompt), otherUsers.map { it.text })
+            assertFalse(replyFixtureRule.history(session.id, failedTurn.sequence).any { it.text == unrelatedPrompt })
+
+            runBlocking {
+                withContext(Dispatchers.IO) {
+                    database.modelConfigurationDao().upsertAssignment(savedTextAssignment)
+                }
+            }
+            replyFixtureRule.server.prepare(listOf(ReplyItem(reply, 0)))
+            waitForText(activityRule, activityRule.activity.getString(R.string.elym_retry))
+            activityRule.onNodeWithText(activityRule.activity.getString(R.string.elym_retry)).performClick()
+            val retryRequest = replyFixtureRule.server.awaitInitialRequest()
+            assertTrue("The single retry request must include the Reply tool", retryRequest.contains("\"name\":\"reply\""))
+            prompts.forEach { prompt ->
+                assertEquals(
+                    "Each persisted input must appear once in the single retry request",
+                    1,
+                    Regex(Regex.escape(prompt)).findAll(retryRequest).count(),
+                )
+            }
+            assertFalse("A different session's input must not enter this request", retryRequest.contains(unrelatedPrompt))
+            replyFixtureRule.server.awaitFollowUpRequest()
+            replyFixtureRule.server.releaseFinalResponse()
+
+            val completedTurn = replyFixtureRule.awaitCompleted(session.id)
+            assertEquals(failedTurn.sequence, completedTurn.sequence)
+            assertTrue(failedTurn.attemptId != completedTurn.attemptId)
+            assertEquals(savedTextAssignment.serviceId, completedTurn.primaryServiceId)
+            assertEquals(savedTextAssignment.modelId, completedTurn.primaryModelId)
+            waitForText(activityRule, reply)
+            assertEquals(2, replyFixtureRule.server.receivedRequests)
+            val completedUsers = replyFixtureRule.history(session.id, completedTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(prompts, completedUsers.map { it.text })
+            assertEquals(failedUserIds, completedUsers.map { it.messageId })
+        } finally {
+            runBlocking {
+                withContext(Dispatchers.IO) {
+                    database.modelConfigurationDao().upsertAssignment(savedTextAssignment)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun missingModelBacklogSurvivesSessionReopenAndNewInputCompletesThroughReply() {
+        val previousPrompts = listOf(
+            "missing-model-reopen-first-${UUID.randomUUID().toString().take(8)}",
+            "missing-model-reopen-second-${UUID.randomUUID().toString().take(8)}",
+            "missing-model-reopen-third-${UUID.randomUUID().toString().take(8)}",
+        )
+        val newPrompt = "missing-model-reopen-new-${UUID.randomUUID().toString().take(8)}"
+        val reply = "missing-model-reopen-reply-${UUID.randomUUID().toString().take(8)}"
+        val database = appFixtureRule.fixture.database
+        val textAssignment = requireNotNull(runBlocking {
+            withContext(Dispatchers.IO) { database.modelConfigurationDao().getAssignment("Text") }
+        })
+
+        try {
+            runBlocking {
+                withContext(Dispatchers.IO) { database.modelConfigurationDao().deleteAssignment("Text") }
+            }
+            sendPromptThroughMainActivity(previousPrompts.first())
+
+            val session = replyFixtureRule.awaitSession(previousPrompts.first())
+            var failedTurn = replyFixtureRule.awaitFinished(session.id)
+            assertEquals("FAILED", failedTurn.status)
+            assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
+            assertTrue(failedTurn.retryable)
+            assertEquals(0, replyFixtureRule.server.receivedRequests)
+            waitForComposerCleared()
+
+            previousPrompts.drop(1).forEach { prompt ->
+                activityRule.onNodeWithContentDescription(
+                    activityRule.activity.getString(R.string.elym_type_message),
+                ).performTextInput(prompt)
+                activityRule.onNodeWithContentDescription(
+                    activityRule.activity.getString(R.string.elym_send),
+                ).performClick()
+                failedTurn = replyFixtureRule.awaitFinished(session.id, failedTurn.sequence)
+                assertEquals("FAILED", failedTurn.status)
+                assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
+                assertTrue(failedTurn.retryable)
+                assertEquals(0, replyFixtureRule.server.receivedRequests)
+                waitForComposerCleared()
+            }
+
+            val beforeReopen = replyFixtureRule.history(session.id, failedTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(previousPrompts, beforeReopen.map { it.text })
+            val previousMessageIds = beforeReopen.map { it.messageId }
+            assertEquals(previousPrompts.size, previousMessageIds.toSet().size)
+
+            activityRule.runOnUiThread { activityRule.activity.onBackPressedDispatcher.onBackPressed() }
+            waitForText(activityRule, activityRule.activity.getString(R.string.elym_sessions))
+            activityRule.onNodeWithText(requireNotNull(session.title)).performClick()
+            waitForText(activityRule, previousPrompts.last())
+
+            val reopenedUsers = replyFixtureRule.history(session.id, failedTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(previousPrompts, reopenedUsers.map { it.text })
+            assertEquals("Reopening the session must preserve the JSONL message IDs", previousMessageIds, reopenedUsers.map { it.messageId })
+
+            runBlocking {
+                withContext(Dispatchers.IO) {
+                    database.modelConfigurationDao().upsertAssignment(textAssignment)
+                }
+            }
+            replyFixtureRule.server.prepare(listOf(ReplyItem(reply, 0)))
+            activityRule.onNodeWithContentDescription(
+                activityRule.activity.getString(R.string.elym_type_message),
+            ).performTextInput(newPrompt)
+            activityRule.onNodeWithContentDescription(
+                activityRule.activity.getString(R.string.elym_send),
+            ).performClick()
+
+            val initialRequest = replyFixtureRule.awaitInitialRequest(session.id)
+            val expectedInputs = previousPrompts + newPrompt
+            var previousInputIndex = -1
+            expectedInputs.forEach { prompt ->
+                assertEquals(
+                    "Each persisted and new input must appear once in the initial request",
+                    1,
+                    Regex(Regex.escape(prompt)).findAll(initialRequest).count(),
+                )
+                val inputIndex = initialRequest.indexOf(prompt)
+                assertTrue("Inputs must remain in user order", inputIndex > previousInputIndex)
+                previousInputIndex = inputIndex
+            }
+            assertTrue("The initial request must include the Reply tool", initialRequest.contains("\"name\":\"reply\""))
+
+            replyFixtureRule.server.awaitFollowUpRequest()
+            replyFixtureRule.server.releaseFinalResponse()
+            val completedTurn = replyFixtureRule.awaitCompleted(session.id)
+            assertTrue("The new input must complete in a later turn", completedTurn.sequence > failedTurn.sequence)
+            assertEquals("COMPLETED", completedTurn.status)
+
+            waitForText(activityRule, reply)
+            val completedHistory = replyFixtureRule.history(session.id, completedTurn.sequence)
+            val completedUsers = completedHistory.filter { it.role == HistoryRole.USER }
+            assertEquals(expectedInputs, completedUsers.map { it.text })
+            assertEquals(previousMessageIds, completedUsers.take(previousPrompts.size).map { it.messageId })
+            assertEquals(completedUsers.size, completedUsers.map { it.messageId }.toSet().size)
+            val completedReplies = completedHistory.filter { it.role == HistoryRole.ASSISTANT }
+            assertEquals(1, completedReplies.size)
+            assertEquals(reply, completedReplies.single().text)
+            assertEquals("DELIVERED", replyFixtureRule.deliveryStatus(completedReplies.single().messageId))
+            assertEquals(2, replyFixtureRule.server.receivedRequests)
+        } finally {
+            runBlocking {
+                withContext(Dispatchers.IO) {
+                    database.modelConfigurationDao().upsertAssignment(textAssignment)
+                }
+            }
+        }
     }
 
     @Test
@@ -357,6 +606,17 @@ class ReplyHostIntegrationTest {
         val sendLabel = strings.getString(R.string.elym_send)
         waitForEnabledContentDescription(compose, sendLabel)
         compose.onNode(hasContentDescription(sendLabel) and isEnabled()).performClick()
+    }
+
+    private fun waitForComposerCleared() {
+        val input = activityRule.onNodeWithContentDescription(
+            activityRule.activity.getString(R.string.elym_type_message),
+        )
+        activityRule.waitUntil(timeoutMillis = 20_000) {
+            runCatching {
+                input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text.isEmpty()
+            }.getOrDefault(false)
+        }
     }
 
     private fun waitForActiveMainSession(compose: ComposeContentTestRule, personaId: String) {
@@ -528,11 +788,14 @@ internal class ReplyHostFixtureRule(
         withContext(Dispatchers.IO) { requireNotNull(database.turnDao().latest(sessionId)) }
     }
 
-    fun awaitFinished(sessionId: String) = runBlocking {
+    fun awaitFinished(sessionId: String, afterSequence: Long? = null) = runBlocking {
         withContext(Dispatchers.IO) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
             var turn = database.turnDao().latest(sessionId)
-            while ((turn == null || turn.status == "RUNNING") && System.nanoTime() < deadline) {
+            while ((turn == null || turn.status == "RUNNING" ||
+                    (afterSequence != null && turn.sequence <= afterSequence)
+                ) && System.nanoTime() < deadline
+            ) {
                 Thread.sleep(25)
                 turn = database.turnDao().latest(sessionId)
             }

@@ -19,11 +19,12 @@ class DefaultSlashCommandParser : SlashCommandParser {
             names.reset -> CommandAction.Reset
             names.mark -> CommandAction.Mark
             names.status -> CommandAction.Status
+            names.compact -> CommandAction.Compact
             else -> return CommandParseResult.NotCommand
         }
         val hasArgument = arguments.isNotEmpty()
         val valid = when (action) {
-            CommandAction.Help, CommandAction.Reset, CommandAction.Mark, CommandAction.Status -> !hasArgument
+            CommandAction.Help, CommandAction.Reset, CommandAction.Mark, CommandAction.Status, CommandAction.Compact -> !hasArgument
             is CommandAction.Persona -> !hasArgument || action.index != null
             is CommandAction.Checkpoint -> !hasArgument || action.number != null
         }

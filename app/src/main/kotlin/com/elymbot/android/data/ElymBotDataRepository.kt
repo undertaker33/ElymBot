@@ -193,7 +193,7 @@ class ElymBotDataRepository internal constructor(
             val controlIntent = database.sessionControlIntentDao().get(message.id)
             val acceptedControl = controlIntent?.takeIf {
                 it.status == SESSION_CONTROL_STATUS_ACCEPTED &&
-                    it.action == SESSION_CONTROL_ACTION_ANSWER &&
+                    it.action in setOf(SESSION_CONTROL_ACTION_ANSWER, SESSION_CONTROL_ACTION_STEER) &&
                     it.sessionId == message.sessionId &&
                     it.turnSequence == message.turnSequence &&
                     it.executionId == turn.executionId &&

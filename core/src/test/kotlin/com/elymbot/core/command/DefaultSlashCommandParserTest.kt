@@ -21,6 +21,7 @@ class DefaultSlashCommandParserTest {
         assertEquals(CommandParseResult.Action(CommandAction.Reset), parser.parse("/reset", names))
         assertEquals(CommandParseResult.Action(CommandAction.Mark), parser.parse("/mark", names))
         assertEquals(CommandParseResult.NotCommand, parser.parse("/status", names))
+        assertEquals(CommandParseResult.NotCommand, parser.parse("/compact", names))
         assertEquals(CommandParseResult.NotCommand, parser.parse("ordinary message", names))
     }
 
@@ -46,5 +47,14 @@ class DefaultSlashCommandParserTest {
         assertEquals(CommandParseResult.Action(CommandAction.Status), parser.parse("/state", names))
         assertTrue(parser.parse("/state details", names) is CommandParseResult.Invalid)
         assertEquals(CommandParseResult.NotCommand, parser.parse("/status", names))
+    }
+
+    @Test
+    fun parsesOnlyConfiguredCompactNameWithoutArguments() {
+        val names = CommandNames(compact = "shrink")
+
+        assertEquals(CommandParseResult.Action(CommandAction.Compact), parser.parse("/shrink", names))
+        assertTrue(parser.parse("/shrink now", names) is CommandParseResult.Invalid)
+        assertEquals(CommandParseResult.NotCommand, parser.parse("/compact", names))
     }
 }

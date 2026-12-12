@@ -45,6 +45,10 @@ import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.CapabilityStatus
+import com.elymbot.core.contract.HistoryCursor
+import com.elymbot.core.contract.HistoryDirection
+import com.elymbot.core.contract.HistoryReadPage
+import com.elymbot.core.contract.HistoryReadRequest
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelGateway
@@ -186,6 +190,185 @@ class RoomJsonlPositionLedgerTest {
             assertEquals(beforeRestart.map { it.id to it.messageIndex }, afterRestart.map { it.id to it.messageIndex })
             assertEquals(beforeRestart.map(SessionHistoryMessage::text), afterRestart.map(SessionHistoryMessage::text))
             assertEquals(3, afterRestart.size)
+        } finally {
+            scope.cancel()
+            database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun jsonlHistoryPagesAndAppTranscriptPreserveIdentityOrderTimePreviewAndUnread() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "jsonl-pages-$token.db"
+        val historyRoot = File(context.cacheDir, "jsonl-pages-history-$token")
+        val assetsRoot = File(context.cacheDir, "jsonl-pages-assets-$token")
+        context.deleteDatabase(databaseName)
+        val database = ElymBotDatabase.open(context, databaseName)
+        val history = JsonlSessionHistoryStore(historyRoot)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        try {
+            database.personaDao().insert(testPersona())
+            val repository = repository(database, history, assetsRoot)
+            repository.initialize()
+            val session = requireNotNull(database.conversationDao().getMain())
+            database.modelConfigurationDao().upsertService(
+                ModelServiceEntity(
+                    id = "fixture-model-service",
+                    provider = "fixture",
+                    name = "Fixture model",
+                    baseUrl = "http://127.0.0.1:1",
+                    modelId = "fixture-model",
+                    catalogValue = "",
+                ),
+            )
+            database.modelConfigurationDao().upsertAssignment(
+                ModelAssignmentEntity(ModelRole.Text.name, "fixture-model-service", "fixture-model"),
+            )
+            val runtime = AgentRuntime { request ->
+                flow {
+                    val accepted = request.replySubmitter.submit(
+                        ReplySubmission(
+                            context = ReplySubmissionContext(
+                                sessionId = request.sessionId,
+                                executionId = request.executionId,
+                                attemptId = request.attemptId,
+                                turnSequence = request.turnSequence,
+                                toolStepOrdinal = 0,
+                                toolCallOrdinal = 0,
+                                toolCallId = "jsonl-page-reply-${request.turnSequence}",
+                            ),
+                            messages = listOf(
+                                ReplyMessage("fixture reply ${request.turnSequence}", suggestedDelayMillis = 0),
+                            ),
+                        ),
+                    )
+                    check(accepted is ReplySubmissionResult.Accepted)
+                    emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                }
+            }
+            val service = ElymBotSessionService(
+                context = context,
+                repository = repository,
+                connectionProvider = RoomModelServiceConnectionProvider(repository),
+                modelGateway = FixtureModelGateway,
+                agentRuntime = runtime,
+                commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+                scope = scope,
+            )
+
+            suspend fun awaitCompletedTurn(sequence: Long) {
+                withTimeout(15_000L) {
+                    while (true) {
+                        val latest = database.turnDao().latest(session.id)
+                        if (latest != null && latest.sequence == sequence && latest.status != "RUNNING") {
+                            assertEquals("COMPLETED", latest.status)
+                            return@withTimeout
+                        }
+                        delay(20L)
+                    }
+                }
+            }
+
+            service.send(session.id, "fixture input 1", null)
+            val firstSummary = withTimeout(15_000L) {
+                service.mainSession.first { summary ->
+                    summary != null && summary.preview == "fixture reply 1" && summary.unread
+                }
+            }
+            assertEquals(session.id, firstSummary?.id)
+            awaitCompletedTurn(1L)
+
+            service.setViewedConversation(session.id)
+            val viewedFirstSummary = withTimeout(15_000L) {
+                service.mainSession.first { summary ->
+                    summary != null && summary.id == session.id && summary.preview == "fixture reply 1" && !summary.unread
+                }
+            }
+            assertFalse(viewedFirstSummary?.unread ?: true)
+            service.setViewedConversation(null)
+
+            service.send(session.id, "fixture input 2", null)
+            val secondSummary = withTimeout(15_000L) {
+                service.mainSession.first { summary ->
+                    summary != null && summary.preview == "fixture reply 2" && summary.unread
+                }
+            }
+            assertEquals(session.id, secondSummary?.id)
+            awaitCompletedTurn(2L)
+
+            val expectedMessages = history.messages(session.id)
+                .filter { it.category == "HISTORY" && it.historyVisible && it.role in setOf("USER", "ASSISTANT") }
+                .sortedWith(compareBy(SessionHistoryMessage::turnSequence, SessionHistoryMessage::messageIndex))
+            assertEquals(listOf("fixture input 1", "fixture reply 1", "fixture input 2", "fixture reply 2"), expectedMessages.map { it.text })
+            val expectedIds = expectedMessages.map(SessionHistoryMessage::id)
+            assertEquals(expectedIds.size, expectedIds.toSet().size)
+
+            assertFalse(history.appendMessage(expectedMessages.last()))
+            assertEquals(expectedIds, history.messages(session.id)
+                .filter { it.category == "HISTORY" && it.historyVisible && it.role in setOf("USER", "ASSISTANT") }
+                .sortedWith(compareBy(SessionHistoryMessage::turnSequence, SessionHistoryMessage::messageIndex))
+                .map(SessionHistoryMessage::id))
+
+            suspend fun readAllPages(direction: HistoryDirection): List<HistoryReadPage> {
+                val pages = mutableListOf<HistoryReadPage>()
+                var cursor: HistoryCursor? = null
+                while (true) {
+                    val page = history.read(
+                        HistoryReadRequest(
+                            sessionId = session.id,
+                            upperBoundExclusive = Long.MAX_VALUE,
+                            direction = direction,
+                            cursor = cursor,
+                            pageSize = 2,
+                            tokenBudget = 10_000,
+                        ),
+                    )
+                    pages += page
+                    if (!page.hasMore) return pages
+                    cursor = requireNotNull(page.continuation)
+                }
+            }
+
+            val oldestPages = readAllPages(HistoryDirection.OLDEST_TO_NEWEST)
+            assertEquals(2, oldestPages.size)
+            assertTrue(oldestPages.all { it.records.isNotEmpty() && it.records.size <= 2 })
+            val oldestRecords = oldestPages.flatMap(HistoryReadPage::records)
+            assertEquals(expectedIds, oldestRecords.map { it.messageId })
+            assertEquals(expectedIds.size, oldestRecords.map { it.messageId }.toSet().size)
+            assertEquals(
+                expectedMessages.map { it.turnSequence to it.messageIndex },
+                oldestRecords.map { it.turnSequence to it.messageIndex },
+            )
+
+            val newestPages = readAllPages(HistoryDirection.NEWEST_TO_OLDEST)
+            assertEquals(2, newestPages.size)
+            assertEquals(expectedIds, newestPages.asReversed().flatMap { it.records }.map { it.messageId })
+            assertEquals(expectedIds.size, newestPages.flatMap { it.records }.map { it.messageId }.toSet().size)
+
+            val transcript = withTimeout(15_000L) {
+                service.conversation(session.id).first { conversation ->
+                    expectedIds.all { id -> conversation.messages.any { it.id == id } }
+                }
+            }
+            val displayed = transcript.messages.filter { it.id in expectedIds.toSet() }
+            assertEquals(expectedIds, displayed.map { it.id })
+            assertEquals(expectedMessages.map(SessionHistoryMessage::text), displayed.map { it.text })
+            assertEquals(
+                expectedMessages.map { it.displayedAtEpochMillis ?: it.createdAtEpochMillis },
+                displayed.map { it.timestampEpochMillis },
+            )
+
+            service.setViewedConversation(session.id)
+            val viewedSecondSummary = withTimeout(15_000L) {
+                service.mainSession.first { summary ->
+                    summary != null && summary.id == session.id && summary.preview == "fixture reply 2" && !summary.unread
+                }
+            }
+            assertFalse(viewedSecondSummary?.unread ?: true)
         } finally {
             scope.cancel()
             database.close()

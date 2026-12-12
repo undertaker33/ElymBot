@@ -52,7 +52,11 @@ import com.elymbot.android.data.SessionHistoryAttachment
 import com.elymbot.android.data.SessionHistoryMessage
 import com.elymbot.android.data.SessionControlIntentEntity
 import com.elymbot.android.data.SESSION_CONTROL_ACTION_ANSWER
+import com.elymbot.android.data.SESSION_CONTROL_ACTION_PAUSE
+import com.elymbot.android.data.SESSION_CONTROL_ACTION_RESUME
+import com.elymbot.android.data.SESSION_CONTROL_ACTION_STEER
 import com.elymbot.android.data.SESSION_CONTROL_STATUS_ACCEPTED
+import com.elymbot.android.data.SESSION_CONTROL_STATUS_OBSERVED
 import com.elymbot.android.data.SESSION_CONTROL_STATUS_PERSISTED
 import com.elymbot.android.data.SESSION_CONTROL_STATUS_PROJECTED
 import com.elymbot.android.data.TurnEntity
@@ -109,6 +113,10 @@ import com.elymbot.android.ui.ProbeStatus
 import com.elymbot.android.ui.UiIssue
 import com.elymbot.android.ui.UiServiceException
 import com.elymbot.core.context.ContextCompiler
+import com.elymbot.core.context.ContextCompactionFailureReason
+import com.elymbot.core.context.ContextCompactionNoChangeReason
+import com.elymbot.core.context.ContextCompactionResult
+import com.elymbot.core.context.ContextCompactionUnavailableReason
 import com.elymbot.core.context.ContextOperationRequest
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentControlAction
@@ -217,12 +225,13 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -294,6 +303,7 @@ class ElymBotSessionService internal constructor(
     private val appGuidePreferences = AppGuidePreferences(appContext)
     private val modelConfigurationService = ElymBotModelConfigurationService(repository, connectionProvider, modelGateway)
     private val statusCommandText = AndroidStatusCommandTextProvider(appContext)
+    private val compactCommandText = AndroidCompactCommandTextProvider(appContext)
     private val viewedSessionId = MutableStateFlow<String?>(null)
     internal val viewedConversation: StateFlow<String?> = viewedSessionId.asStateFlow()
     private val viewedConversationGeneration = AtomicLong(0L)
@@ -303,6 +313,8 @@ class ElymBotSessionService internal constructor(
     private val commandMessages = MutableStateFlow<Map<String, List<CommandMessageGroup>>>(emptyMap())
     private val platformChangeVersion = MutableStateFlow(0L)
     private val activeExecutions = ConcurrentHashMap<String, ActiveExecution>()
+    private val compactionRegistrationLock = Any()
+    private val activeCompactions = MutableStateFlow<Map<String, ActiveCompaction>>(emptyMap())
     private val inboundAssetLeases = ConcurrentHashMap<String, AssetReferenceLease>()
     private val sessionLocks = ConcurrentHashMap<String, Mutex>()
     private val platformRouteLocks = ConcurrentHashMap<String, Mutex>()
@@ -526,7 +538,9 @@ class ElymBotSessionService internal constructor(
             transcriptSource,
             platformState,
             agentExecutionSnapshots,
-        ) { source, routeState, executionSnapshots ->
+            repository.database.sessionControlIntentDao().observeForSession(sessionId),
+            activeCompactions,
+        ) { source, routeState, executionSnapshots, controlIntents, compactions ->
             val messages = source.messages
             val turns = source.turns
             val delivery = source.delivery
@@ -548,6 +562,15 @@ class ElymBotSessionService internal constructor(
             val displayedIds = displayed.map(ChatMessage::id).toSet()
             val binding = routeState.binding
             val externalKind = binding?.externalConversationKind()
+            val phaseControlPending = activeExecution?.let { execution ->
+                controlIntents.any { intent ->
+                    intent.status == SESSION_CONTROL_STATUS_ACCEPTED &&
+                        intent.executionId == execution.executionId &&
+                        intent.attemptId == execution.attemptId &&
+                        intent.turnSequence == execution.turnSequence &&
+                        intent.action in setOf(SESSION_CONTROL_ACTION_PAUSE, SESSION_CONTROL_ACTION_RESUME)
+                }
+            } == true
             val formalTimeline = externalConversationTimeline(
                 displayed = displayed,
                 storedMessages = messages,
@@ -608,6 +631,28 @@ class ElymBotSessionService internal constructor(
                         writable = binding == null,
                     )
                 } == true,
+                canPauseTurn = activeExecution?.canControlAppTurn(
+                    snapshot = executionSnapshots[sessionId],
+                    currentTurn = latestTurn,
+                    writable = binding == null,
+                    pendingPhaseControl = phaseControlPending,
+                    requiredPhase = AgentExecutionPhase.RUNNING,
+                ) == true,
+                canResumeTurn = activeExecution?.canControlAppTurn(
+                    snapshot = executionSnapshots[sessionId],
+                    currentTurn = latestTurn,
+                    writable = binding == null,
+                    pendingPhaseControl = phaseControlPending,
+                    requiredPhase = AgentExecutionPhase.PAUSED,
+                ) == true,
+                canSteerTurn = activeExecution?.canSteerAppTurn(
+                    snapshot = executionSnapshots[sessionId],
+                    currentTurn = latestTurn,
+                    writable = binding == null,
+                    pendingPhaseControl = phaseControlPending,
+                ) == true,
+                compacting = compactions[sessionId]?.admitted == true,
+                canStopCompaction = compactions[sessionId]?.admitted == true,
                 platformChannelId = binding?.channelId,
                 externalConversationId = binding?.conversationId,
                 externalConversationKind = externalKind,
@@ -644,6 +689,7 @@ class ElymBotSessionService internal constructor(
         repository.initialize()
         requireWritableConversation(sessionId)
         sessionLock(sessionId).withLock {
+            ensureNoActiveCompactionLocked(sessionId)
             if (createCheckpoint(sessionId) == null) fail(UiIssue.NoCheckpointBoundary)
         }
     }
@@ -652,6 +698,7 @@ class ElymBotSessionService internal constructor(
         repository.initialize()
         requireWritableConversation(sessionId)
         sessionLock(sessionId).withLock {
+            ensureNoActiveCompactionLocked(sessionId)
             val checkpoint = restoreCheckpointState(sessionId, displayNumber, expectedCheckpointId)
             recordCommand(
                 sessionId = sessionId,
@@ -756,6 +803,7 @@ class ElymBotSessionService internal constructor(
     override suspend fun activatePersona(personaId: String) {
         repository.initialize()
         sessionLock(MAIN_SESSION_ID).withLock {
+            ensureNoActiveCompactionLocked(MAIN_SESSION_ID)
             repository.database.withTransaction {
                 val persona = repository.database.personaDao().get(personaId) ?: fail(UiIssue.InvalidInput)
                 val main = repository.database.conversationDao().getMain() ?: fail(UiIssue.Failed)
@@ -799,6 +847,11 @@ class ElymBotSessionService internal constructor(
                     val personas = repository.database.personaDao()
                     val conversations = repository.database.conversationDao()
                     val main = conversations.getMain()
+                    if (main != null && isCompactionActive(main.id) &&
+                        (makeGlobal || main.personaId == id)
+                    ) {
+                        fail(UiIssue.Busy)
+                    }
                     if (makeGlobal && main != null && repository.database.turnDao().isRunning(main.id)) {
                         fail(UiIssue.Busy)
                     }
@@ -933,21 +986,25 @@ class ElymBotSessionService internal constructor(
         repository.initialize()
         var deletedDraftIds = emptyList<String>()
         val oldCover = toolResultFileStore.withDeletedSessions {
-            repository.database.withTransaction {
-                val persona = repository.database.personaDao().get(personaId) ?: fail(UiIssue.InvalidInput)
-                if (repository.database.personaDao().count() <= 1) fail(UiIssue.InvalidInput)
-                val drafts = repository.database.conversationDao().emptyDraftIds(personaId)
-                deletedDraftIds = drafts
-                if (drafts.isNotEmpty()) repository.database.conversationDao().delete(drafts)
-                if (repository.database.conversationDao().dedicatedCount(personaId) > 0) fail(UiIssue.OwnedSessions)
-                val main = repository.database.conversationDao().getMain() ?: fail(UiIssue.Failed)
-                if (main.personaId == personaId) {
-                    if (repository.database.turnDao().isRunning(main.id)) fail(UiIssue.Busy)
-                    val replacement = repository.database.personaDao().getAll().first { it.id != personaId }
-                    repository.database.conversationDao().setActivePersona(replacement.id)
+            sessionLock(MAIN_SESSION_ID).withLock {
+                ensureNoActiveCompactionLocked(MAIN_SESSION_ID)
+                repository.database.withTransaction {
+                    val persona = repository.database.personaDao().get(personaId) ?: fail(UiIssue.InvalidInput)
+                    if (repository.database.personaDao().count() <= 1) fail(UiIssue.InvalidInput)
+                    val drafts = repository.database.conversationDao().emptyDraftIds(personaId)
+                    if (drafts.any(::isCompactionActive)) fail(UiIssue.Busy)
+                    deletedDraftIds = drafts
+                    if (drafts.isNotEmpty()) repository.database.conversationDao().delete(drafts)
+                    if (repository.database.conversationDao().dedicatedCount(personaId) > 0) fail(UiIssue.OwnedSessions)
+                    val main = repository.database.conversationDao().getMain() ?: fail(UiIssue.Failed)
+                    if (main.personaId == personaId) {
+                        if (repository.database.turnDao().isRunning(main.id)) fail(UiIssue.Busy)
+                        val replacement = repository.database.personaDao().getAll().first { it.id != personaId }
+                        repository.database.conversationDao().setActivePersona(replacement.id)
+                    }
+                    repository.database.personaDao().delete(persona.id)
+                    persona.coverPath to drafts
                 }
-                repository.database.personaDao().delete(persona.id)
-                persona.coverPath to drafts
             }
         }
         val removedHistoryPaths = mutableListOf<String>()
@@ -980,35 +1037,44 @@ class ElymBotSessionService internal constructor(
         repository.initialize()
         if (sessionIds.isEmpty()) return
         val ids = sessionIds.toList()
-        val sessions = ids.map { id -> repository.database.conversationDao().get(id) ?: fail(UiIssue.InvalidInput) }
-        if (sessions.any { it.kind != SESSION_KIND_DEDICATED || it.personaId != personaId }) fail(UiIssue.InvalidInput)
-        if (ids.any { repository.database.platformRouteDao().getForSession(it) != null }) fail(UiIssue.ReadOnlyConversation)
-        if (sessions.any { repository.database.turnDao().isRunning(it.id) }) fail(UiIssue.Busy)
-        val removedAssetPaths = toolResultFileStore.withDeletedSessions {
-            repository.database.withTransaction {
-                val current = ids.map { repository.database.conversationDao().get(it) ?: fail(UiIssue.InvalidInput) }
-                if (current.any { it.kind != SESSION_KIND_DEDICATED || it.personaId != personaId }) fail(UiIssue.InvalidInput)
-                if (ids.any { repository.database.platformRouteDao().getForSession(it) != null }) fail(UiIssue.ReadOnlyConversation)
-                if (current.any { repository.database.turnDao().isRunning(it.id) }) fail(UiIssue.Busy)
-                repository.database.conversationDao().delete(ids)
-                repository.database.retiredReplyDao().deleteExecutionsForSessions(ids)
-                repository.database.retiredReplyDao().deleteReceiptsForSessions(ids)
-                emptyList<String>() to ids
+        withSessionLocks(ids) {
+            ids.forEach(::ensureNoActiveCompactionLocked)
+            val sessions = ids.map { id -> repository.database.conversationDao().get(id) ?: fail(UiIssue.InvalidInput) }
+            if (sessions.any { it.kind != SESSION_KIND_DEDICATED || it.personaId != personaId }) fail(UiIssue.InvalidInput)
+            if (ids.any { repository.database.platformRouteDao().getForSession(it) != null }) {
+                fail(UiIssue.ReadOnlyConversation)
             }
-        }
-        val historyAssetPaths = mutableListOf<String>()
-        for (id in ids) {
-            try {
-                historyAssetPaths += historyStore.deleteSession(id)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // A failed history read keeps its assets protected by the cleanup scan.
+            if (sessions.any { repository.database.turnDao().isRunning(it.id) }) fail(UiIssue.Busy)
+            val removedAssetPaths = toolResultFileStore.withDeletedSessions {
+                repository.database.withTransaction {
+                    val current = ids.map { repository.database.conversationDao().get(it) ?: fail(UiIssue.InvalidInput) }
+                    if (current.any { it.kind != SESSION_KIND_DEDICATED || it.personaId != personaId }) {
+                        fail(UiIssue.InvalidInput)
+                    }
+                    if (ids.any { repository.database.platformRouteDao().getForSession(it) != null }) {
+                        fail(UiIssue.ReadOnlyConversation)
+                    }
+                    if (current.any { repository.database.turnDao().isRunning(it.id) }) fail(UiIssue.Busy)
+                    repository.database.conversationDao().delete(ids)
+                    repository.database.retiredReplyDao().deleteExecutionsForSessions(ids)
+                    repository.database.retiredReplyDao().deleteReceiptsForSessions(ids)
+                    emptyList<String>() to ids
+                }
             }
+            val historyAssetPaths = mutableListOf<String>()
+            for (id in ids) {
+                try {
+                    historyAssetPaths += historyStore.deleteSession(id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A failed history read keeps its assets protected by the cleanup scan.
+                }
+            }
+            clearViewedConversationIfRemoved(sessionIds)
+            commandMessages.update { current -> current - sessionIds }
+            repository.cleanupUnreferencedAssets(removedAssetPaths + historyAssetPaths)
         }
-        clearViewedConversationIfRemoved(sessionIds)
-        commandMessages.update { current -> current - sessionIds }
-        repository.cleanupUnreferencedAssets(removedAssetPaths + historyAssetPaths)
     }
 
     override suspend fun send(sessionId: String, text: String, image: Uri?) {
@@ -1022,6 +1088,10 @@ class ElymBotSessionService internal constructor(
         if (parsedSlashCommand?.second == CommandParseResult.Action(CommandAction.Status)) {
             requireWritableStatusConversation(sessionId)
             recordCommand(sessionId, text, statusCommandText.render(statusReport(sessionId)))
+            return
+        }
+        if (parsedSlashCommand?.second == CommandParseResult.Action(CommandAction.Compact)) {
+            executeCompactCommand(sessionId, text)
             return
         }
 
@@ -1045,23 +1115,140 @@ class ElymBotSessionService internal constructor(
         startTurn(sessionId, text, image)
     }
 
-    override suspend fun stop(sessionId: String) {
-        repository.initialize()
-        val execution = activeExecutions[sessionId]
-            ?: sessionLock(sessionId).withLock {
-                val current = activeExecutions[sessionId]
-                if (current == null) {
-                    withContext(NonCancellable) {
-                        repository.database.withTransaction {
-                            val now = System.currentTimeMillis()
-                            repository.database.replyDeliveryDao().cancelPendingForSession(sessionId, now)
-                            repository.database.replyDeliveryDao().markSendingUnknownForSession(sessionId, now)
-                        }
-                    }
+    private suspend fun executeCompactCommand(sessionId: String, commandInput: String) {
+        val completion = CompletableDeferred<String>()
+        lateinit var active: ActiveCompaction
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = compactHistory(sessionId, active)
+                completion.complete(compactCommandText.result(result))
+            } catch (cancelled: CancellationException) {
+                completion.complete(compactCommandText.cancelled())
+            } catch (failure: Exception) {
+                completion.completeExceptionally(failure)
+            } finally {
+                val wasAdmitted = activeCompactions.value[sessionId]?.let {
+                    it.job === active.job && it.admitted
+                } == true
+                removeActiveCompaction(sessionId, active)
+                if (wasAdmitted) {
+                    if (sessionId == MAIN_SESSION_ID) scope.launch { drainScheduledTaskRuns() }
+                    scope.launch { drainPlatformInboundQueue(sessionId) }
                 }
+            }
+        }
+        active = ActiveCompaction(job)
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                completion.complete(compactCommandText.cancelled())
+            } else if (cause != null) {
+                completion.completeExceptionally(cause)
+            }
+            removeActiveCompaction(sessionId, active)
+        }
+        val registered = synchronized(compactionRegistrationLock) {
+            if (activeCompactions.value.containsKey(sessionId)) {
+                false
+            } else {
+                activeCompactions.update { it + (sessionId to active) }
+                true
+            }
+        }
+        if (!registered) {
+            job.cancel()
+            fail(UiIssue.Busy)
+        }
+        job.start()
+        try {
+            val receipt = completion.await()
+            job.join()
+            recordCommand(sessionId, commandInput, receipt)
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { job.cancelAndJoin() }
+            throw cancelled
+        } catch (failure: Exception) {
+            withContext(NonCancellable) { job.join() }
+            throw failure
+        }
+    }
+
+    private fun markCompactionAdmitted(sessionId: String, active: ActiveCompaction) {
+        activeCompactions.update { current ->
+            val registered = current[sessionId]
+            if (registered?.job === active.job) {
+                current + (sessionId to registered.copy(admitted = true))
+            } else {
                 current
             }
-            ?: return
+        }
+    }
+
+    private fun removeActiveCompaction(sessionId: String, active: ActiveCompaction) {
+        activeCompactions.update { current ->
+            if (current[sessionId]?.job === active.job) current - sessionId else current
+        }
+    }
+
+    private suspend fun compactHistory(sessionId: String, active: ActiveCompaction): ContextCompactionResult {
+        ensureSessionHistoryReady(sessionId)
+        val request = sessionLock(sessionId).withLock {
+            val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
+            if (repository.database.platformRouteDao().getForSession(sessionId) != null) {
+                fail(UiIssue.ReadOnlyConversation)
+            }
+            if (activeCompactions.value[sessionId]?.job !== active.job) fail(UiIssue.Busy)
+            if (activeExecutions[sessionId] != null || repository.database.turnDao().isRunning(sessionId)) {
+                fail(UiIssue.Busy)
+            }
+            if (repository.database.replySubmissionDao().hasIneligibleHistoryMessages(
+                    sessionId,
+                    0,
+                    (session.nextTurnSequence - 1).coerceAtLeast(0),
+                )
+            ) {
+                fail(UiIssue.Busy)
+            }
+            val persona = repository.database.personaDao().get(session.personaId)
+                ?: return@withLock null
+            val assignment = repository.database.modelConfigurationDao().getAssignment(UiModelRole.Text.name)
+            markCompactionAdmitted(sessionId, active)
+            ContextOperationRequest(
+                sessionId = sessionId,
+                historyUpperBoundExclusive = session.nextTurnSequence,
+                model = assignment?.let { ModelReference(it.serviceId, it.modelId) },
+                persona = PersonaPrompt(persona.id, persona.name, persona.prompt),
+            )
+        } ?: return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.CONTEXT_UNAVAILABLE)
+        val compiler = contextCompiler
+            ?: return ContextCompactionResult.Unavailable(ContextCompactionUnavailableReason.CONTEXT_UNAVAILABLE)
+        return compiler.compactHistory(request)
+    }
+
+    override suspend fun stop(sessionId: String) {
+        repository.initialize()
+        val observedCompaction = activeCompactions.value[sessionId]
+        val execution = if (observedCompaction != null) {
+            val executionBeforeCancellation = activeExecutions[sessionId]
+            observedCompaction.job.cancel()
+            observedCompaction.job.join()
+            executionBeforeCancellation?.takeIf { activeExecutions[sessionId] === it } ?: return
+        } else {
+            activeExecutions[sessionId]
+                ?: sessionLock(sessionId).withLock {
+                    val current = activeExecutions[sessionId]
+                    if (current == null) {
+                        withContext(NonCancellable) {
+                            repository.database.withTransaction {
+                                val now = System.currentTimeMillis()
+                                repository.database.replyDeliveryDao().cancelPendingForSession(sessionId, now)
+                                repository.database.replyDeliveryDao().markSendingUnknownForSession(sessionId, now)
+                            }
+                        }
+                    }
+                    current
+                }
+                ?: return
+        }
         val notEntered = synchronized(execution.startupLock) {
             execution.stopRequested = true
             !execution.runBodyEntered
@@ -1098,10 +1285,42 @@ class ElymBotSessionService internal constructor(
         }
     }
 
+    override suspend fun pauseTurn(sessionId: String) {
+        repository.initialize()
+        requireWritableConversation(sessionId)
+        sessionLock(sessionId).withLock {
+            reconcileControlIntentsLocked(sessionId)
+            val execution = activeExecutions[sessionId] ?: fail(UiIssue.Busy)
+            submitAppTurnControlLocked(execution, SESSION_CONTROL_ACTION_PAUSE)
+        }
+    }
+
+    override suspend fun resumeTurn(sessionId: String) {
+        repository.initialize()
+        requireWritableConversation(sessionId)
+        sessionLock(sessionId).withLock {
+            reconcileControlIntentsLocked(sessionId)
+            val execution = activeExecutions[sessionId] ?: fail(UiIssue.Busy)
+            submitAppTurnControlLocked(execution, SESSION_CONTROL_ACTION_RESUME)
+        }
+    }
+
+    override suspend fun steerTurn(sessionId: String, text: String) {
+        repository.initialize()
+        requireWritableConversation(sessionId)
+        if (text.isBlank()) fail(UiIssue.InvalidInput)
+        sessionLock(sessionId).withLock {
+            reconcileControlIntentsLocked(sessionId)
+            val execution = activeExecutions[sessionId] ?: fail(UiIssue.Busy)
+            submitAppTurnControlLocked(execution, SESSION_CONTROL_ACTION_STEER, text)
+        }
+    }
+
     override suspend fun retry(sessionId: String) {
         repository.initialize()
         requireWritableConversation(sessionId)
         sessionLock(sessionId).withLock {
+            ensureNoActiveCompactionLocked(sessionId)
             repository.reconcileHistoryProjectionOutbox(sessionId)
             repository.reconcileDeliveredHistoryMessages(sessionId)
             reconcileControlIntentsLocked(sessionId)
@@ -1154,6 +1373,10 @@ class ElymBotSessionService internal constructor(
                         status = TURN_STATUS_RUNNING,
                         startedAt = maxOf(now + 1L, turn.startedAt + 1L),
                         finishedAt = null,
+                        primaryServiceId = snapshot.primary.persistedServiceId,
+                        primaryModelId = snapshot.primary.modelId,
+                        visionServiceId = snapshot.vision?.persistedServiceId,
+                        visionModelId = snapshot.vision?.modelId,
                         failureKind = null,
                         retryable = false,
                         successfulSilence = false,
@@ -1184,11 +1407,14 @@ class ElymBotSessionService internal constructor(
         val sessionId = repository.database.replySubmissionDao().sessionForMessage(messageId)
             ?: fail(UiIssue.InvalidInput)
         requireWritableConversation(sessionId)
-        val changed = deliveries.retryConfirmedFailure(
-            messageId = messageId,
-            deliveryId = deliveryId,
-            now = System.currentTimeMillis(),
-        )
+        val changed = sessionLock(sessionId).withLock {
+            ensureNoActiveCompactionLocked(sessionId)
+            deliveries.retryConfirmedFailure(
+                messageId = messageId,
+                deliveryId = deliveryId,
+                now = System.currentTimeMillis(),
+            )
+        }
         if (changed != 1) fail(UiIssue.InvalidInput)
         drainPlatformOutbox()
     }
@@ -2286,6 +2512,7 @@ class ElymBotSessionService internal constructor(
         val host = scheduledTaskHost ?: return
         ensureSessionHistoryReady(MAIN_SESSION_ID)
         sessionLock(MAIN_SESSION_ID).withLock {
+            if (isCompactionActive(MAIN_SESSION_ID)) return
             val session = repository.database.conversationDao().getMain() ?: return
             if (repository.database.turnDao().isRunning(session.id)) return
             val dao = repository.database.scheduledTaskRunInboxDao()
@@ -3230,6 +3457,7 @@ class ElymBotSessionService internal constructor(
         val manager = pluginRuntimeManager ?: return
         ensureSessionHistoryReady(sessionId)
         sessionLock(sessionId).withLock {
+            if (isCompactionActive(sessionId)) return
             if (repository.database.turnDao().isRunning(sessionId)) return
             val routes = repository.database.platformRouteDao()
             for (item in routes.queuedForSession(sessionId)) {
@@ -3486,7 +3714,7 @@ class ElymBotSessionService internal constructor(
             }
 
             val platformNames = CommandNames()
-            val configuredNames = commandNamesForSession(includeAppStatus = false)
+            val configuredNames = commandNamesForSession(includeAppCommands = false)
             val input = item.text.trimStart()
             val parsed = commandParser.parse(input, platformNames).let {
                 if (it == CommandParseResult.NotCommand && configuredNames != platformNames) {
@@ -3675,6 +3903,7 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun startTurn(sessionId: String, text: String, image: Uri?) {
         sessionLock(sessionId).withLock {
+            ensureNoActiveCompactionLocked(sessionId)
             repository.reconcileHistoryProjectionOutbox(sessionId)
             repository.reconcileDeliveredHistoryMessages(sessionId)
             reconcileControlIntentsLocked(sessionId)
@@ -3686,10 +3915,10 @@ class ElymBotSessionService internal constructor(
                 return@withLock
             }
             if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
-            val snapshot = runSnapshot(session)
             var importedPath: String? = null
             var importedLease: AssetReferenceLease? = null
             var persistedTurn: TurnEntity? = null
+            var unlaunchedTurnFinalized = false
             try {
                 val asset = image?.let {
                     repository.assets.import(it).also { copied ->
@@ -3699,6 +3928,7 @@ class ElymBotSessionService internal constructor(
                 }
                 val executionId = UUID.randomUUID().toString()
                 val attemptId = UUID.randomUUID().toString()
+                // The input must survive a missing model or a connection failure during preflight.
                 val prepared = repository.database.withTransaction {
                     val conversations = repository.database.conversationDao()
                     val current = conversations.get(sessionId) ?: fail(UiIssue.InvalidInput)
@@ -3735,10 +3965,10 @@ class ElymBotSessionService internal constructor(
                         personaId = persona.id,
                         personaName = persona.name,
                         personaPrompt = persona.prompt,
-                        primaryServiceId = snapshot.primary.persistedServiceId,
-                        primaryModelId = snapshot.primary.modelId,
-                        visionServiceId = snapshot.vision?.persistedServiceId,
-                        visionModelId = snapshot.vision?.modelId,
+                        primaryServiceId = null,
+                        primaryModelId = null,
+                        visionServiceId = null,
+                        visionModelId = null,
                         failureKind = null,
                         retryable = false,
                     )
@@ -3789,48 +4019,126 @@ class ElymBotSessionService internal constructor(
                     )
                 }
                 persistedTurn = prepared.turn
-                repository.reconcileHistoryProjectionOutbox(sessionId)
-                check(historyStore.message(sessionId, prepared.userMessageId) != null) {
-                    "Turn input could not be projected into session history."
-                }
                 importedLease?.close()
                 importedLease = null
                 importedPath = null
-                val appTurnInitiator = AgentTurnInitiator(
-                    route = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID),
-                    messageId = prepared.userMessageId,
-                )
-                val authorizedTurnInitiator = prepared.scheduledTaskManagementOrigin?.let { origin ->
-                    appTurnInitiator.withHostScheduledTaskManagementOrigin(origin)
-                } ?: appTurnInitiator
-                launchExecution(
-                    session,
-                    prepared.turn,
-                    prepared.userMessageId,
-                    snapshot,
-                    prepared.persona,
-                    prepared.kind,
-                    turnInitiator = authorizedTurnInitiator,
-                )
+
+                try {
+                    repository.reconcileHistoryProjectionOutbox(sessionId)
+                    check(historyStore.message(sessionId, prepared.userMessageId) != null) {
+                        "Turn input could not be projected into session history."
+                    }
+                } catch (cancelled: CancellationException) {
+                    markUnlaunchedTurnInterrupted(prepared.turn)
+                    unlaunchedTurnFinalized = true
+                    throw cancelled
+                } catch (_: Exception) {
+                    markUnlaunchedTurnInterrupted(prepared.turn)
+                    unlaunchedTurnFinalized = true
+                    return@withLock
+                }
+
+                var snapshot: RunSnapshot? = null
+                try {
+                    val preparedSnapshot = runSnapshot(session)
+                    snapshot = preparedSnapshot
+                    val turnWithModel = repository.database.withTransaction {
+                        val current = repository.database.turnDao().get(sessionId, prepared.turn.sequence)
+                            ?: return@withTransaction null
+                        if (current.executionId != prepared.turn.executionId ||
+                            current.attemptId != prepared.turn.attemptId ||
+                            current.status != TURN_STATUS_RUNNING
+                        ) {
+                            return@withTransaction null
+                        }
+                        val updated = current.copy(
+                            primaryServiceId = preparedSnapshot.primary.persistedServiceId,
+                            primaryModelId = preparedSnapshot.primary.modelId,
+                            visionServiceId = preparedSnapshot.vision?.persistedServiceId,
+                            visionModelId = preparedSnapshot.vision?.modelId,
+                        )
+                        repository.database.turnDao().update(updated)
+                        updated
+                    }
+                    if (turnWithModel == null) {
+                        markUnlaunchedTurnInterrupted(prepared.turn)
+                        unlaunchedTurnFinalized = true
+                        return@withLock
+                    }
+                    val appTurnInitiator = AgentTurnInitiator(
+                        route = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID),
+                        messageId = prepared.userMessageId,
+                    )
+                    val authorizedTurnInitiator = prepared.scheduledTaskManagementOrigin?.let { origin ->
+                        appTurnInitiator.withHostScheduledTaskManagementOrigin(origin)
+                    } ?: appTurnInitiator
+                    launchExecution(
+                        session,
+                        turnWithModel,
+                        prepared.userMessageId,
+                        preparedSnapshot,
+                        prepared.persona,
+                        prepared.kind,
+                        turnInitiator = authorizedTurnInitiator,
+                    )
+                    snapshot = null
+                } catch (cancelled: CancellationException) {
+                    finishUnlaunchedTurn(
+                        turn = prepared.turn,
+                        status = TURN_STATUS_INTERRUPTED,
+                        failureKind = AgentFailureKind.STREAM_INTERRUPTED.name,
+                        retryable = true,
+                    )
+                    unlaunchedTurnFinalized = true
+                    throw cancelled
+                } catch (failure: UiServiceException) {
+                    finishUnlaunchedTurn(
+                        turn = prepared.turn,
+                        status = TURN_STATUS_FAILED,
+                        failureKind = TURN_FAILURE_UI_ISSUE_PREFIX + failure.issue.name,
+                        retryable = true,
+                    )
+                    unlaunchedTurnFinalized = true
+                } catch (_: Exception) {
+                    markUnlaunchedTurnInterrupted(prepared.turn)
+                    unlaunchedTurnFinalized = true
+                } finally {
+                    snapshot?.close()
+                }
             } catch (failure: Throwable) {
+                if (failure is CancellationException && unlaunchedTurnFinalized) throw failure
                 val savedTurn = persistedTurn
                 importedLease?.close()
                 if (savedTurn == null) {
                     repository.assets.delete(importedPath)
                 } else {
-                    markUnlaunchedTurnInterrupted(savedTurn)
-                    repository.cleanupUnreferencedAssets(listOfNotNull(importedPath))
+                    if (!unlaunchedTurnFinalized) {
+                        markUnlaunchedTurnInterrupted(savedTurn)
+                        if (importedPath != null) {
+                            repository.cleanupUnreferencedAssets(listOf(importedPath))
+                        }
+                    }
                 }
-                snapshot.close()
-                throw failure
+                if (savedTurn == null || failure is CancellationException || failure !is Exception) throw failure
             }
         }
     }
 
     /** Requires the session lock. A control is durable before it reaches the runtime mailbox. */
     private suspend fun submitAppAnswerLocked(execution: ActiveExecution, text: String) {
+        submitAppTurnControlLocked(execution, SESSION_CONTROL_ACTION_ANSWER, text)
+    }
+
+    /** Requires the session lock; no path waits for a Core phase transition while holding it. */
+    private suspend fun submitAppTurnControlLocked(
+        execution: ActiveExecution,
+        actionName: String,
+        text: String? = null,
+    ) {
+        ensureNoActiveCompactionLocked(execution.sessionId)
         val control = agentRuntime as? AgentRuntimeControl ?: fail(UiIssue.Busy)
-        if (text.isBlank() || !execution.isAppInitiatedTurn()) fail(UiIssue.Busy)
+        if (text != null && text.isBlank()) fail(UiIssue.InvalidInput)
+        if (!execution.isAppInitiatedTurn()) fail(UiIssue.Busy)
         if (repository.database.platformRouteDao().getForSession(execution.sessionId) != null) {
             fail(UiIssue.ReadOnlyConversation)
         }
@@ -3839,9 +4147,9 @@ class ElymBotSessionService internal constructor(
         val principal = MessageRoute(APP_CHANNEL_ID, execution.sessionId, actorId = APP_USER_ID)
         val initialSnapshot = agentExecutionSnapshots.value[execution.sessionId]
         val initialTurn = repository.database.turnDao().get(execution.sessionId, execution.turnSequence)
-        if (activeExecutions[execution.sessionId] !== execution ||
+        if (!execution.isControlPhaseAllowed(actionName, initialSnapshot?.phase) ||
+            activeExecutions[execution.sessionId] !== execution ||
             initialSnapshot?.executionKey != key ||
-            initialSnapshot.phase != AgentExecutionPhase.WAITING_FOR_ANSWER ||
             initialTurn?.matches(key) != true
         ) {
             fail(UiIssue.Busy)
@@ -3859,7 +4167,7 @@ class ElymBotSessionService internal constructor(
             principalConversationId = principal.conversationId,
             principalAccountId = principal.accountId,
             principalActorId = principal.actorId,
-            action = SESSION_CONTROL_ACTION_ANSWER,
+            action = actionName,
             messageText = text,
             createdAtEpochMillis = createdAt,
             status = SESSION_CONTROL_STATUS_PERSISTED,
@@ -3873,29 +4181,42 @@ class ElymBotSessionService internal constructor(
                 fail(UiIssue.ReadOnlyConversation)
             }
             if (activeExecutions[key.sessionId] !== execution ||
-                currentSnapshot?.executionKey != key ||
-                currentSnapshot.phase != AgentExecutionPhase.WAITING_FOR_ANSWER ||
+                currentSnapshot == null ||
+                currentSnapshot.executionKey != key ||
+                !execution.isControlPhaseAllowed(actionName, currentSnapshot.phase) ||
                 currentTurn?.matches(key) != true
             ) {
                 fail(UiIssue.Busy)
             }
+            if (actionName in setOf(SESSION_CONTROL_ACTION_PAUSE, SESSION_CONTROL_ACTION_RESUME) &&
+                repository.database.sessionControlIntentDao().forSession(key.sessionId).any { existing ->
+                    existing.status == SESSION_CONTROL_STATUS_ACCEPTED &&
+                        existing.executionId == key.executionId &&
+                        existing.attemptId == key.attemptId &&
+                        existing.action in setOf(SESSION_CONTROL_ACTION_PAUSE, SESSION_CONTROL_ACTION_RESUME)
+                }
+            ) {
+                fail(UiIssue.Busy)
+            }
             repository.database.sessionControlIntentDao().insert(intent)
-            repository.database.messageDao().insert(
-                MessageEntity(
-                    id = controlId,
-                    sessionId = key.sessionId,
-                    turnSequence = key.turnSequence,
-                    messageIndex = repository.database.messageDao().nextIndex(key.sessionId, key.turnSequence),
-                    role = "ANCHOR",
-                    text = "",
-                    category = MESSAGE_CATEGORY_POSITION_ANCHOR,
-                    status = null,
-                    author = null,
-                ),
-            )
+            if (text != null) {
+                repository.database.messageDao().insert(
+                    MessageEntity(
+                        id = controlId,
+                        sessionId = key.sessionId,
+                        turnSequence = key.turnSequence,
+                        messageIndex = repository.database.messageDao().nextIndex(key.sessionId, key.turnSequence),
+                        role = "ANCHOR",
+                        text = "",
+                        category = MESSAGE_CATEGORY_POSITION_ANCHOR,
+                        status = null,
+                        author = null,
+                    ),
+                )
+            }
         }
 
-        if (!isAnswerControlCurrent(execution)) {
+        if (!isAppTurnControlCurrent(execution, actionName)) {
             withContext(NonCancellable) {
                 repository.database.sessionControlIntentDao().markRejected(
                     controlId,
@@ -3906,19 +4227,28 @@ class ElymBotSessionService internal constructor(
             fail(UiIssue.Busy)
         }
 
-        val answer = AgentMessage(
-            messageId = controlId,
-            createdAtEpochMillis = createdAt,
-            origin = principal,
-            segments = listOf(AgentMessageSegment.Text(text)),
-        )
+        val message = text?.let {
+            AgentMessage(
+                messageId = controlId,
+                createdAtEpochMillis = createdAt,
+                origin = principal,
+                segments = listOf(AgentMessageSegment.Text(it)),
+            )
+        }
+        val coreAction = when (actionName) {
+            SESSION_CONTROL_ACTION_ANSWER -> AgentControlAction.Answer(checkNotNull(message))
+            SESSION_CONTROL_ACTION_PAUSE -> AgentControlAction.Pause
+            SESSION_CONTROL_ACTION_RESUME -> AgentControlAction.Resume
+            SESSION_CONTROL_ACTION_STEER -> AgentControlAction.Steer(checkNotNull(message))
+            else -> error("Unsupported App session control action.")
+        }
         val result = try {
             control.control(
                 AgentControlRequest(
                     executionKey = key,
                     controlId = controlId,
                     principal = principal,
-                    action = AgentControlAction.Answer(answer),
+                    action = coreAction,
                 ),
             )
         } catch (cancelled: CancellationException) {
@@ -3949,21 +4279,23 @@ class ElymBotSessionService internal constructor(
                             controlId,
                             System.currentTimeMillis(),
                         )
-                        if (changed != 1) {
-                            error("Accepted control intent could not be durably acknowledged.")
-                        }
-                        promoteAnswerPositionToProjectionOutbox(controlId, text)
+                        if (changed != 1) error("Accepted control intent could not be durably acknowledged.")
+                        if (text != null) promoteTextControlPositionToProjectionOutbox(controlId, text)
                     }
                 }
-                // Core may proceed immediately. Keep projection recoverable and never resubmit it.
-                withContext(NonCancellable) {
-                    try {
-                        projectAcceptedControlIntentLocked(controlId)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // The ACCEPTED Room intent is reconciled before the next history read.
+                if (text != null) {
+                    var projectionFailed = false
+                    // JSONL projection is part of successful steering; an accepted outbox is never replayed to Core.
+                    withContext(NonCancellable) {
+                        try {
+                            projectAcceptedControlIntentLocked(controlId)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            projectionFailed = true
+                        }
                     }
+                    if (projectionFailed && actionName == SESSION_CONTROL_ACTION_STEER) fail(UiIssue.Failed)
                 }
             }
 
@@ -3980,14 +4312,16 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    private suspend fun isAnswerControlCurrent(execution: ActiveExecution): Boolean {
+    private suspend fun isAppTurnControlCurrent(execution: ActiveExecution, actionName: String): Boolean {
         val key = execution.executionKey()
         val turn = repository.database.turnDao().get(key.sessionId, key.turnSequence)
         val snapshot = agentExecutionSnapshots.value[key.sessionId]
         return activeExecutions[key.sessionId] === execution &&
-            snapshot?.executionKey == key &&
-            snapshot.phase == AgentExecutionPhase.WAITING_FOR_ANSWER &&
-            turn?.matches(key) == true
+            repository.database.platformRouteDao().getForSession(key.sessionId) == null &&
+            snapshot != null && snapshot.executionKey == key &&
+            execution.isControlPhaseAllowed(actionName, snapshot.phase) &&
+            turn?.matches(key) == true &&
+            execution.isAppInitiatedTurn()
     }
 
     /** Requires the session lock. PERSISTED controls are never replayed without a Core checkpoint. */
@@ -3996,19 +4330,69 @@ class ElymBotSessionService internal constructor(
         dao.markPersistedUnknownForSession(sessionId, System.currentTimeMillis())
         for (intent in dao.acceptedForSession(sessionId)) {
             val turn = repository.database.turnDao().get(intent.sessionId, intent.turnSequence)
-            if (intent.action != SESSION_CONTROL_ACTION_ANSWER ||
-                intent.messageText == null ||
-                turn == null ||
-                turn.status == TURN_STATUS_RETIRED ||
-                turn.executionId != intent.executionId ||
-                turn.attemptId != intent.attemptId
-            ) {
+            val expectedPrincipal = MessageRoute(APP_CHANNEL_ID, intent.sessionId, actorId = APP_USER_ID)
+            val principalMatches = intent.principalChannelId == expectedPrincipal.channelId &&
+                intent.principalConversationId == expectedPrincipal.conversationId &&
+                intent.principalAccountId == expectedPrincipal.accountId &&
+                intent.principalActorId == expectedPrincipal.actorId
+            val sameTurn = turn != null && turn.status != TURN_STATUS_RETIRED &&
+                turn.executionId == intent.executionId && turn.attemptId == intent.attemptId
+            if (!principalMatches || !sameTurn) {
                 withContext(NonCancellable) {
                     dao.markAcceptedUnknown(intent.controlId, "EXECUTION_UNAVAILABLE", System.currentTimeMillis())
                 }
                 continue
             }
-            projectAcceptedControlIntentLocked(intent.controlId)
+            when (intent.action) {
+                SESSION_CONTROL_ACTION_ANSWER, SESSION_CONTROL_ACTION_STEER -> {
+                    if (intent.messageText.isNullOrBlank()) {
+                        withContext(NonCancellable) {
+                            dao.markAcceptedUnknown(intent.controlId, "CONTROL_TEXT_UNAVAILABLE", System.currentTimeMillis())
+                        }
+                    } else {
+                        projectAcceptedControlIntentLocked(intent.controlId)
+                    }
+                }
+
+                SESSION_CONTROL_ACTION_PAUSE, SESSION_CONTROL_ACTION_RESUME -> {
+                    val active = activeExecutions[sessionId]
+                    val key = AgentExecutionKey(sessionId, intent.executionId, intent.attemptId, intent.turnSequence)
+                    val snapshot = agentExecutionSnapshots.value[sessionId]
+                    if (active == null || active.executionKey() != key || !active.isAppInitiatedTurn() || turn?.matches(key) != true) {
+                        withContext(NonCancellable) {
+                            dao.markAcceptedUnknown(intent.controlId, "EXECUTION_NOT_LIVE", System.currentTimeMillis())
+                        }
+                    } else {
+                        val expectedPhase = when (intent.action) {
+                            SESSION_CONTROL_ACTION_PAUSE -> AgentExecutionPhase.PAUSED
+                            else -> AgentExecutionPhase.RUNNING
+                        }
+                        val sourcePhase = when (intent.action) {
+                            SESSION_CONTROL_ACTION_PAUSE -> AgentExecutionPhase.RUNNING
+                            else -> AgentExecutionPhase.PAUSED
+                        }
+                        when (snapshot?.takeIf { it.executionKey == key }?.phase) {
+                            expectedPhase -> dao.markPhaseObserved(
+                                sessionId = sessionId,
+                                executionId = key.executionId,
+                                attemptId = key.attemptId,
+                                turnSequence = key.turnSequence,
+                                action = intent.action,
+                                updatedAt = System.currentTimeMillis(),
+                            )
+
+                            sourcePhase -> Unit
+                            else -> withContext(NonCancellable) {
+                                dao.markAcceptedUnknown(intent.controlId, "PHASE_TRANSITION_UNRESOLVED", System.currentTimeMillis())
+                            }
+                        }
+                    }
+                }
+
+                else -> withContext(NonCancellable) {
+                    dao.markAcceptedUnknown(intent.controlId, "UNSUPPORTED_CONTROL_ACTION", System.currentTimeMillis())
+                }
+            }
         }
     }
 
@@ -4048,7 +4432,7 @@ class ElymBotSessionService internal constructor(
                 val latestIntent = dao.get(controlId)
                     ?: error("Accepted control intent disappeared before projection finalization.")
                 check(latestIntent.status == SESSION_CONTROL_STATUS_ACCEPTED &&
-                    latestIntent.action == SESSION_CONTROL_ACTION_ANSWER &&
+                    latestIntent.action in setOf(SESSION_CONTROL_ACTION_ANSWER, SESSION_CONTROL_ACTION_STEER) &&
                     latestIntent.sessionId == intent.sessionId &&
                     latestIntent.turnSequence == intent.turnSequence &&
                     latestIntent.executionId == intent.executionId &&
@@ -4097,7 +4481,7 @@ class ElymBotSessionService internal constructor(
         }
 
         repository.database.withTransaction {
-            promoteAnswerPositionToProjectionOutbox(controlId, text)
+            promoteTextControlPositionToProjectionOutbox(controlId, text)
         }
         repository.appendHistoryMessage(
             SessionHistoryMessage(
@@ -4119,7 +4503,7 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    private suspend fun promoteAnswerPositionToProjectionOutbox(controlId: String, text: String) {
+    private suspend fun promoteTextControlPositionToProjectionOutbox(controlId: String, text: String) {
         val intent = repository.database.sessionControlIntentDao().get(controlId)
             ?: error("Accepted control intent is unavailable.")
         val row = repository.database.messageDao().get(controlId)
@@ -4160,6 +4544,42 @@ class ElymBotSessionService internal constructor(
                 expectedMessageId = userMessageId,
             )
     }
+
+    private fun ActiveExecution.isControlPhaseAllowed(actionName: String, phase: AgentExecutionPhase?): Boolean = when (actionName) {
+        SESSION_CONTROL_ACTION_ANSWER -> phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        SESSION_CONTROL_ACTION_PAUSE -> phase == AgentExecutionPhase.RUNNING
+        SESSION_CONTROL_ACTION_RESUME -> phase == AgentExecutionPhase.PAUSED
+        SESSION_CONTROL_ACTION_STEER -> phase == AgentExecutionPhase.RUNNING || phase == AgentExecutionPhase.PAUSED
+        else -> false
+    }
+
+    private fun ActiveExecution.canUseAppTurnControls(
+        snapshot: AgentExecutionSnapshot?,
+        currentTurn: TurnEntity?,
+        writable: Boolean,
+        pendingPhaseControl: Boolean,
+    ): Boolean = writable && !pendingPhaseControl &&
+        activeExecutions[sessionId] === this &&
+        snapshot?.executionKey == executionKey() &&
+        currentTurn?.matches(executionKey()) == true &&
+        isAppInitiatedTurn()
+
+    private fun ActiveExecution.canControlAppTurn(
+        snapshot: AgentExecutionSnapshot?,
+        currentTurn: TurnEntity?,
+        writable: Boolean,
+        pendingPhaseControl: Boolean,
+        requiredPhase: AgentExecutionPhase,
+    ): Boolean = canUseAppTurnControls(snapshot, currentTurn, writable, pendingPhaseControl) &&
+        snapshot?.phase == requiredPhase
+
+    private fun ActiveExecution.canSteerAppTurn(
+        snapshot: AgentExecutionSnapshot?,
+        currentTurn: TurnEntity?,
+        writable: Boolean,
+        pendingPhaseControl: Boolean,
+    ): Boolean = canUseAppTurnControls(snapshot, currentTurn, writable, pendingPhaseControl) &&
+        (snapshot?.phase == AgentExecutionPhase.RUNNING || snapshot?.phase == AgentExecutionPhase.PAUSED)
 
     private fun ActiveExecution.canAnswerAskUser(
         snapshot: AgentExecutionSnapshot?,
@@ -4562,6 +4982,13 @@ class ElymBotSessionService internal constructor(
                     successfulSilence = status == TURN_STATUS_COMPLETED && successfulSilence,
                 ),
             )
+            repository.database.sessionControlIntentDao().markAcceptedPhaseControlsUnknown(
+                sessionId = execution.sessionId,
+                executionId = execution.executionId,
+                attemptId = execution.attemptId,
+                turnSequence = execution.turnSequence,
+                updatedAt = System.currentTimeMillis(),
+            )
             execution.platformInboxId?.let { inboxId ->
                 repository.database.platformRouteDao().updateInboundStatus(
                     id = inboxId,
@@ -4698,8 +5125,22 @@ class ElymBotSessionService internal constructor(
     }
 
     private suspend fun markUnlaunchedTurnInterrupted(turn: TurnEntity) {
+        finishUnlaunchedTurn(
+            turn = turn,
+            status = TURN_STATUS_INTERRUPTED,
+            failureKind = AgentFailureKind.INTERNAL.name,
+            retryable = true,
+        )
+    }
+
+    private suspend fun finishUnlaunchedTurn(
+        turn: TurnEntity,
+        status: String,
+        failureKind: String,
+        retryable: Boolean,
+    ) {
         withContext(NonCancellable) {
-            val retiredAt = System.currentTimeMillis()
+            val finishedAt = System.currentTimeMillis()
             val changed = repository.database.withTransaction {
                 val current = repository.database.turnDao().get(turn.sessionId, turn.sequence)
                     ?: return@withTransaction false
@@ -4712,32 +5153,32 @@ class ElymBotSessionService internal constructor(
                     sessionId = turn.sessionId,
                     executionId = turn.executionId,
                     attemptId = turn.attemptId,
-                    now = retiredAt,
+                    now = finishedAt,
                 )
                 repository.database.replyDeliveryDao().markSendingUnknownForAttempt(
                     sessionId = turn.sessionId,
                     executionId = turn.executionId,
                     attemptId = turn.attemptId,
-                    now = retiredAt,
+                    now = finishedAt,
                 )
                 repository.database.turnDao().update(
                     current.copy(
-                        status = TURN_STATUS_INTERRUPTED,
-                        finishedAt = retiredAt,
-                        failureKind = AgentFailureKind.INTERNAL.name,
-                        retryable = true,
+                        status = status,
+                        finishedAt = finishedAt,
+                        failureKind = failureKind,
+                        retryable = retryable,
                     ),
                 )
                 repository.database.conversationDao().setCompletionState(
                     id = turn.sessionId,
                     unread = viewedSessionId.value != turn.sessionId,
-                    lastActivityAt = retiredAt,
+                    lastActivityAt = finishedAt,
                 )
                 true
             }
             if (changed) {
                 runCatching {
-                    historyStore.appendTurnState(turn.sessionId, turn.sequence, TURN_STATUS_INTERRUPTED)
+                    historyStore.appendTurnState(turn.sessionId, turn.sequence, status)
                 }
             }
         }
@@ -4750,39 +5191,48 @@ class ElymBotSessionService internal constructor(
     }
 
     private suspend fun releaseDueAppTranscript(item: PendingAppTranscriptDelivery) {
-        sessionLock(item.sessionId).withLock {
-            withContext(NonCancellable) {
-                val released = repository.database.withTransaction {
-                    val deliveries = repository.database.replyDeliveryDao()
-                    val currentHead = deliveries.pendingAppTranscriptSnapshot()
-                        .firstOrNull { it.sessionId == item.sessionId }
-                        ?: return@withTransaction false
-                    if (currentHead.delivery.id != item.delivery.id) return@withTransaction false
-
-                    val now = System.currentTimeMillis()
-                    if (item.delivery.availableAtEpochMillis > now) return@withTransaction false
-                    if (deliveries.releaseDueAppTranscript(item.delivery.id, now) != 1) return@withTransaction false
-
-                    repository.database.conversationDao().setCompletionState(
-                        id = item.sessionId,
-                        unread = viewedSessionId.value != item.sessionId,
-                        lastActivityAt = now,
-                    )
-                    true
+        while (true) {
+            awaitCompactionFinished(item.sessionId)
+            var retryAfterCompaction = false
+            sessionLock(item.sessionId).withLock {
+                if (isCompactionActive(item.sessionId)) {
+                    retryAfterCompaction = true
+                    return@withLock
                 }
-                if (released && item.delivery.historyVisibilityGate) {
-                    afterAppTranscriptStateCommitted()
-                    if (repository.projectDeliveredHistoryMessageWithNotification(
-                            item.sessionId,
-                            item.delivery.messageId,
-                        ) { projection ->
-                            emitDeliveredReplyNotification(projection)
+                withContext(NonCancellable) {
+                    val released = repository.database.withTransaction {
+                        val deliveries = repository.database.replyDeliveryDao()
+                        val currentHead = deliveries.pendingAppTranscriptSnapshot()
+                            .firstOrNull { it.sessionId == item.sessionId }
+                            ?: return@withTransaction false
+                        if (currentHead.delivery.id != item.delivery.id) return@withTransaction false
+
+                        val now = System.currentTimeMillis()
+                        if (item.delivery.availableAtEpochMillis > now) return@withTransaction false
+                        if (deliveries.releaseDueAppTranscript(item.delivery.id, now) != 1) return@withTransaction false
+
+                        repository.database.conversationDao().setCompletionState(
+                            id = item.sessionId,
+                            unread = viewedSessionId.value != item.sessionId,
+                            lastActivityAt = now,
+                        )
+                        true
+                    }
+                    if (released && item.delivery.historyVisibilityGate) {
+                        afterAppTranscriptStateCommitted()
+                        if (repository.projectDeliveredHistoryMessageWithNotification(
+                                item.sessionId,
+                                item.delivery.messageId,
+                            ) { projection ->
+                                emitDeliveredReplyNotification(projection)
+                            }
+                        ) {
+                            notifyAskUserReplyDelivered(item.delivery.messageId)
                         }
-                    ) {
-                        notifyAskUserReplyDelivered(item.delivery.messageId)
                     }
                 }
             }
+            if (!retryAfterCompaction) return
         }
     }
 
@@ -5101,17 +5551,25 @@ class ElymBotSessionService internal constructor(
                     resolvedAt,
                 )
                 if (status == ReplyDeliveryStatus.DELIVERED && item.delivery.historyVisibilityGate) {
-                    sessionLock(item.sessionId).withLock {
-                        if (resolveDelivery() == 1) {
-                            if (repository.projectDeliveredHistoryMessageWithNotification(
-                                    item.sessionId,
-                                    item.delivery.messageId,
-                                ) { projection ->
-                                    emitDeliveredReplyNotification(projection)
-                                }
-                            ) {
-                                notifyAskUserReplyDelivered(item.delivery.messageId)
+                    var projected = false
+                    while (!projected) {
+                        awaitCompactionFinished(item.sessionId)
+                        sessionLock(item.sessionId).withLock {
+                            if (isCompactionActive(item.sessionId)) {
+                                return@withLock
                             }
+                            if (resolveDelivery() == 1) {
+                                if (repository.projectDeliveredHistoryMessageWithNotification(
+                                        item.sessionId,
+                                        item.delivery.messageId,
+                                    ) { projection ->
+                                        emitDeliveredReplyNotification(projection)
+                                    }
+                                ) {
+                                    notifyAskUserReplyDelivered(item.delivery.messageId)
+                                }
+                            }
+                            projected = true
                         }
                     }
                 } else {
@@ -5287,8 +5745,11 @@ class ElymBotSessionService internal constructor(
             ?: fail(UiIssue.InvalidInput)
         val configuredModels = repository.database.withTransaction {
             val dao = repository.database.modelConfigurationDao()
-            val primaryAssignment = if (retry == null) dao.getAssignment(UiModelRole.Text.name) else null
-            val visionAssignment = if (retry == null) dao.getAssignment(UiModelRole.Vision.name) else null
+            // A retry with no original model snapshot can use a model configured after that input arrived.
+            val useCurrentAssignments = retry == null ||
+                (retry.primaryServiceId == null && retry.primaryModelId == null)
+            val primaryAssignment = if (useCurrentAssignments) dao.getAssignment(UiModelRole.Text.name) else null
+            val visionAssignment = if (useCurrentAssignments) dao.getAssignment(UiModelRole.Vision.name) else null
 
             suspend fun configuredModel(serviceId: String?, modelId: String?): ConfiguredModel? {
                 if (serviceId == null || modelId.isNullOrBlank()) return null
@@ -5317,15 +5778,17 @@ class ElymBotSessionService internal constructor(
                 return ConfiguredModel(service, modelId, capabilities, credential)
             }
 
-            val primary = if (retry == null) {
+            val primary = if (useCurrentAssignments) {
                 primaryAssignment?.let { configuredModel(it.serviceId, it.modelId) }
             } else {
-                configuredModel(retry.primaryServiceId, retry.primaryModelId)
+                val pinnedTurn = requireNotNull(retry)
+                configuredModel(pinnedTurn.primaryServiceId, pinnedTurn.primaryModelId)
             }
-            val vision = if (retry == null) {
+            val vision = if (useCurrentAssignments) {
                 visionAssignment?.let { configuredModel(it.serviceId, it.modelId) }
             } else {
-                configuredModel(retry.visionServiceId, retry.visionModelId)
+                val pinnedTurn = requireNotNull(retry)
+                configuredModel(pinnedTurn.visionServiceId, pinnedTurn.visionModelId)
             }
             primary to vision
         }
@@ -5367,6 +5830,7 @@ class ElymBotSessionService internal constructor(
     }
 
     private suspend fun executeCommand(sessionId: String, commandInput: String, action: CommandAction) {
+        ensureNoActiveCompactionLocked(sessionId)
         val outcome = repository.database.withTransaction {
             executeCommandInTransaction(sessionId, action, commandNamesForSession())
         }
@@ -5452,7 +5916,8 @@ class ElymBotSessionService internal constructor(
                     )
                 }
             }
-            CommandAction.Status -> CommandExecutionOutcome(commandText.unsupportedCommand(names.help))
+            CommandAction.Status,
+            CommandAction.Compact -> CommandExecutionOutcome(commandText.unsupportedCommand(names.help))
         }
     }
 
@@ -5778,13 +6243,21 @@ class ElymBotSessionService internal constructor(
         return normalized.substring(0, end)
     }
 
-    private suspend fun commandNamesForSession(includeAppStatus: Boolean = true): CommandNames {
+    private suspend fun commandNamesForSession(includeAppCommands: Boolean = true): CommandNames {
         val saved = repository.database.commandNameDao().getAll().associate { it.behaviorId to it.name }
         val legacyNames = ChatCommand.entries
-            .filterNot { it == ChatCommand.Status }
+            .filterNot { it == ChatCommand.Status || it == ChatCommand.Compact }
             .map { saved[it.name] ?: it.defaultName }
-        val statusName = (saved[ChatCommand.Status.name] ?: ChatCommand.Status.defaultName)
-            .takeIf { includeAppStatus && legacyNames.none { legacy -> legacy.equals(it, ignoreCase = true) } }
+        val statusCandidate = saved[ChatCommand.Status.name] ?: ChatCommand.Status.defaultName
+        val compactCandidate = saved[ChatCommand.Compact.name] ?: ChatCommand.Compact.defaultName
+        val statusName = statusCandidate.takeIf {
+            includeAppCommands && legacyNames.none { legacy -> legacy.equals(it, ignoreCase = true) }
+        }
+        val compactName = compactCandidate.takeIf {
+            includeAppCommands &&
+                legacyNames.none { legacy -> legacy.equals(it, ignoreCase = true) } &&
+                (statusName == null || !statusName.equals(it, ignoreCase = true))
+        }
         return CommandNames(
             help = saved[ChatCommand.Help.name] ?: ChatCommand.Help.defaultName,
             persona = saved[ChatCommand.Persona.name] ?: ChatCommand.Persona.defaultName,
@@ -5792,6 +6265,7 @@ class ElymBotSessionService internal constructor(
             reset = saved[ChatCommand.Reset.name] ?: ChatCommand.Reset.defaultName,
             mark = saved[ChatCommand.Mark.name] ?: ChatCommand.Mark.defaultName,
             status = statusName,
+            compact = compactName,
         )
     }
 
@@ -5813,6 +6287,7 @@ class ElymBotSessionService internal constructor(
             agentExecutionSnapshots.value[sessionId]?.takeIf { it.executionKey == execution.executionKey() }
         }
         val phase = when {
+            activeCompactions.value[sessionId]?.admitted == true -> AppStatusPhase.COMPACTING
             active != null -> when (snapshot?.phase) {
                 AgentExecutionPhase.PAUSED -> AppStatusPhase.PAUSED
                 AgentExecutionPhase.WAITING_FOR_ANSWER -> AppStatusPhase.WAITING_FOR_ANSWER
@@ -5872,6 +6347,33 @@ class ElymBotSessionService internal constructor(
 
     private fun sessionLock(sessionId: String): Mutex = sessionLocks.computeIfAbsent(sessionId) { Mutex() }
 
+    private fun isCompactionActive(sessionId: String): Boolean =
+        activeCompactions.value[sessionId]?.admitted == true
+
+    private fun ensureNoActiveCompactionLocked(sessionId: String) {
+        if (isCompactionActive(sessionId)) fail(UiIssue.Busy)
+    }
+
+    private suspend fun awaitCompactionFinished(sessionId: String) {
+        activeCompactions.first { it[sessionId]?.admitted != true }
+    }
+
+    private suspend fun <T> withSessionLocks(sessionIds: Collection<String>, block: suspend () -> T): T {
+        val locks = sessionIds.distinct().sorted().map(::sessionLock)
+        var acquired = 0
+        try {
+            for (lock in locks) {
+                lock.lock()
+                acquired++
+            }
+            return block()
+        } finally {
+            for (index in acquired - 1 downTo 0) {
+                locks[index].unlock()
+            }
+        }
+    }
+
     private suspend fun notifyAskUserReplyDelivered(messageId: String) {
         val control = agentRuntime as? AgentRuntimeControl ?: return
         val submission = repository.database.replySubmissionDao().get(messageId) ?: return
@@ -5892,10 +6394,27 @@ class ElymBotSessionService internal constructor(
         liveExecutions.update { it + (sessionId to state) }
     }
 
-    private fun publishExecutionSnapshot(execution: ActiveExecution, snapshot: AgentExecutionSnapshot) {
-        val key = execution.executionKey()
-        if (snapshot.executionKey != key || activeExecutions[execution.sessionId] !== execution) return
-        agentExecutionSnapshots.update { current -> current + (execution.sessionId to snapshot) }
+    private suspend fun publishExecutionSnapshot(execution: ActiveExecution, snapshot: AgentExecutionSnapshot) {
+        sessionLock(execution.sessionId).withLock {
+            val key = execution.executionKey()
+            if (snapshot.executionKey != key || activeExecutions[execution.sessionId] !== execution) return@withLock
+            val observedAction = when (snapshot.phase) {
+                AgentExecutionPhase.PAUSED -> SESSION_CONTROL_ACTION_PAUSE
+                AgentExecutionPhase.RUNNING -> SESSION_CONTROL_ACTION_RESUME
+                else -> null
+            }
+            if (observedAction != null) {
+                repository.database.sessionControlIntentDao().markPhaseObserved(
+                    sessionId = key.sessionId,
+                    executionId = key.executionId,
+                    attemptId = key.attemptId,
+                    turnSequence = key.turnSequence,
+                    action = observedAction,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            }
+            agentExecutionSnapshots.update { current -> current + (execution.sessionId to snapshot) }
+        }
     }
 
     private fun clearExecutionSnapshot(execution: ActiveExecution) {
@@ -5998,16 +6517,22 @@ class ElymBotSessionService internal constructor(
         else -> TURN_STATUS_FAILED
     }
 
-    private fun failureKindToIssue(kind: String): UiIssue = runCatching { AgentFailureKind.valueOf(kind).toUiIssue() }
-        .getOrElse {
-            when (kind) {
-                TURN_STATUS_TIMED_OUT -> UiIssue.TimedOut
-                TURN_STATUS_CONTEXT_LIMIT -> UiIssue.InvalidInput
-                TURN_STATUS_OUTPUT_LIMIT -> UiIssue.OutputLimit
-                TURN_STATUS_INTERRUPTED -> UiIssue.Connection
-                else -> UiIssue.Failed
-            }
+    private fun failureKindToIssue(kind: String): UiIssue {
+        if (kind.startsWith(TURN_FAILURE_UI_ISSUE_PREFIX)) {
+            return runCatching { UiIssue.valueOf(kind.removePrefix(TURN_FAILURE_UI_ISSUE_PREFIX)) }
+                .getOrDefault(UiIssue.Failed)
         }
+        return runCatching { AgentFailureKind.valueOf(kind).toUiIssue() }
+            .getOrElse {
+                when (kind) {
+                    TURN_STATUS_TIMED_OUT -> UiIssue.TimedOut
+                    TURN_STATUS_CONTEXT_LIMIT -> UiIssue.InvalidInput
+                    TURN_STATUS_OUTPUT_LIMIT -> UiIssue.OutputLimit
+                    TURN_STATUS_INTERRUPTED -> UiIssue.Connection
+                    else -> UiIssue.Failed
+                }
+            }
+    }
 
     private fun turnIssue(turn: TurnEntity): UiIssue? = turn.failureKind?.let(::failureKindToIssue)
         ?: when (turn.status) {
@@ -6222,9 +6747,13 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun ensureSessionHistoryReady(sessionId: String) {
         val removedPaths = sessionLock(sessionId).withLock {
-            val removed = repository.ensureSessionHistoryReady(sessionId)
-            reconcileControlIntentsLocked(sessionId)
-            removed
+            if (isCompactionActive(sessionId)) {
+                emptyList()
+            } else {
+                val removed = repository.ensureSessionHistoryReady(sessionId)
+                reconcileControlIntentsLocked(sessionId)
+                removed
+            }
         }
         if (removedPaths.isNotEmpty()) {
             withContext(NonCancellable) { releaseInboundAssetLeases(removedPaths) }
@@ -6238,6 +6767,11 @@ class ElymBotSessionService internal constructor(
             fail(UiIssue.ReadOnlyConversation)
         }
     }
+
+    private data class ActiveCompaction(
+        val job: Job,
+        val admitted: Boolean = false,
+    )
 
     private data class ConfiguredModel(
         val service: ModelServiceEntity,
@@ -6377,6 +6911,7 @@ class ElymBotSessionService internal constructor(
         const val TURN_STATUS_RETIRED = "RETIRED"
         const val TURN_STATUS_CONTEXT_LIMIT = "CONTEXT_LIMIT"
         const val TURN_STATUS_OUTPUT_LIMIT = "OUTPUT_LIMIT"
+        const val TURN_FAILURE_UI_ISSUE_PREFIX = "UI_ISSUE_"
         const val MESSAGE_ROLE_USER = "USER"
         const val MESSAGE_ROLE_ASSISTANT = "ASSISTANT"
         const val MESSAGE_CATEGORY_OUTBOX = "OUTBOX"

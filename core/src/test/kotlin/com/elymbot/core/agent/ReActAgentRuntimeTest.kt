@@ -80,6 +80,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -1551,6 +1552,60 @@ class ReActAgentRuntimeTest {
             request.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
                 .any { it.value.contains("Several tool calls have failed in a row") }
         })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun longAggregateModelDelayWithProgressDoesNotTimeoutTheTurn() = runTest {
+        val turnTimeoutMillis = 50L
+        val delayPerModelStepMillis = 40L
+        val gateway = FakeGateway { call, _ ->
+            delay(delayPerModelStepMillis)
+            when (call) {
+                1, 2 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("progress-$call", "progress", "{}")),
+                        ),
+                    )
+                }
+
+                3 -> replyResponse()
+                4 -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+                else -> error("Unexpected model request $call")
+            }
+        }
+        val progressResults = mutableListOf<String>()
+        val progressTool = object : ToolSource {
+            override val definition = agentTestTool("progress")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                val result = "confirmed-state-${progressResults.size + 1}"
+                progressResults += result
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, result)
+            }
+        }
+        val acceptedReplies = mutableListOf<ReplySubmission>()
+
+        val events = runtime(gateway, turnTimeoutMillis = turnTimeoutMillis).run(
+            request(
+                toolSources = listOf(progressTool),
+                replySubmitter = ReplySubmitter { submission ->
+                    acceptedReplies += submission
+                    ReplySubmissionResult.Accepted(listOf("delayed-progress-reply"))
+                },
+            ),
+        ).toList()
+
+        assertTrue(testScheduler.currentTime >= delayPerModelStepMillis * 4)
+        assertEquals(4, gateway.requests.size)
+        assertEquals(listOf("confirmed-state-1", "confirmed-state-2"), progressResults)
+        assertEquals(1, acceptedReplies.size)
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
     }
 
@@ -3221,6 +3276,38 @@ class ReActAgentRuntimeTest {
             message.role == ModelRole.USER && message.content.filterIsInstance<ModelContentPart.Text>()
                 .any { it.value.contains("Use option two.") }
         })
+    }
+
+    @Test
+    fun askUserDeliveryLookupFailureFailsClosedAndKeepsPendingCheckpoint() = runTest {
+        val gateway = FakeGateway { _, _ -> askUserResponse() }
+        val continuationStore = FakeContinuationStore()
+        val submitter = AskUserTestSubmitter(
+            delivered = false,
+            onLookup = { _, _ -> error("delivery lookup unavailable") },
+        )
+        val executionRequest = request(replySubmitter = submitter)
+        val events = runtime(gateway, continuationStore = continuationStore)
+            .run(executionRequest)
+            .toList()
+
+        val checkpoint = checkNotNull(continuationStore.read(executionRequest.executionKey))
+        val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+        assertEquals(AgentTerminalStatus.FAILED, finished.status)
+        assertEquals(AgentFailureKind.INTERNAL, finished.failure?.kind)
+        assertFalse(events.filterIsInstance<AgentEvent.Snapshot>().any {
+            it.value.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+        })
+        assertEquals(1, gateway.requests.size)
+        assertEquals(1, submitter.submissions.size)
+        assertEquals(1, submitter.lookupCalls)
+        assertEquals(AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING, checkpoint.suspension)
+        assertEquals(
+            submitter.messageId(executionRequest.executionId),
+            checkpoint.pendingAskUserSubmissionId,
+        )
+        assertFalse(checkpoint.pendingAskUserDeliveryConfirmed)
+        assertEquals(null, checkpoint.lastDeliveredAskUserSubmissionId)
     }
 
     @Test
