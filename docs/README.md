@@ -13,6 +13,7 @@
 | [子代理协作规则](rules/子代理协作规则.md) | 分派、模型选择、审核与 Gemini 调用 |
 | [发布与签名规则](rules/发布与签名规则.md) | Alpha / Stable 交付、插件版本与签名目录、GitHub 发布交接及 Gitee 镜像 |
 | [当前上下文与工作包状态](Context-Index.md) | 当前源码入口、工作包状态和验收证据 |
+| [T03 当前实施与验收进度](Context-Index.md#t03-实施进度) | Checklist 进度、用户分批验收条件与 [W07 内部候选证据](work/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) |
 | [能力欠账](OutstandingDebtList.md) | 工作包因后置依赖而明确暂缓的事项 |
 | [重构待办清单](重构待办清单.md) | F001–F059 的新版状态及新旧行为差异 |
 | [工作记录](records/工作记录.md) | 项目文件改动记录与工作包起止时间 |

@@ -27,10 +27,12 @@ ElymBot 是独立运行的原生 Android 个人助手，基于 Kotlin 与 Jetpac
 
 | 频道 | 当前版本 | 说明 | 获取方式 |
 | --- | --- | --- | --- |
-| Stable | `v0.2.0` | 正式稳定版，适合日常使用（提供正式版与可共存调试版）。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-stable) · [更新日志](updates/stable/v0.2.0/CHANGELOG.md) |
-| Alpha | `v0.2.0-alpha.3` | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存，包含分条回复、插件市场、QQ 与定时任务插件。 | [GitHub Releases](https://github.com/undertaker33/ElymBot/releases) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases) · [更新日志](updates/alpha/v0.2.0-alpha.3/CHANGELOG.md) |
+| Stable | `v0.2.0` | 正式稳定版，适合日常使用（提供正式版与可共存调试版）。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-stable) · [Stable v0.2.0 更新日志](updates/stable/v0.2.0/CHANGELOG.md) |
+| Alpha | `v0.2.0-alpha.3` | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存，包含分条回复、插件市场、QQ 与定时任务插件。 | [GitHub Releases](https://github.com/undertaker33/ElymBot/releases) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases) · [Alpha v0.2.0-alpha.3 更新日志](updates/alpha/v0.2.0-alpha.3/CHANGELOG.md) |
 
 > 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传；QQ 插件运行环境目前面向 ARM64 设备。
+
+表中仅列已公开发行版本。T03 会话可靠性与诊断仍在内部实施和验证，用户分批验收尚未开始；T03 工作分支及隔离测试候选尚未发布，不属于上述下载或升级版本。
 
 ## 快速上手
 
@@ -47,7 +49,7 @@ ElymBot 是独立运行的原生 Android 个人助手，基于 Kotlin 与 Jetpac
 
 ElymBot 将宿主逻辑与 Android 平台解耦，并保持基础应用与可选插件的物理隔离：
 
-- `:app` 依赖 `:core`，负责 Android 入口、Compose 界面、Room 本地存储与依赖装配，基础 APK 不包含可选插件实现。
+- `:app` 依赖 `:core`，负责 Android 入口、Compose 界面和依赖装配。Room 保存模型配置、人格、会话状态与索引；当前 T03 开发分支以应用私有 JSONL 文件保存会话历史。基础 APK 不包含可选插件实现。
 - `:core` 为纯 Kotlin/JVM 模块，不依赖 Android Framework、Compose 或具体插件。
 - `plugins/*` 为独立 Android Library 模块，开发阶段可单独构建 AAR 验证，面向分发的插件以独立签名包提供。
 

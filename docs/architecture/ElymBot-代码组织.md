@@ -2,6 +2,12 @@
 
 Core 与各插件保持物理隔离；临时探针和设备日志不纳入仓库文档。当前 Gradle 骨架包含 `:app`、`:core`、`:plugins:qq` 和 `:plugins:scheduled-tasks`。其余目录随实际功能建立。
 
+## 当前模块与运行接线
+
+当前构建入口以 [`settings.gradle.kts`](../../settings.gradle.kts) 为准：App 通过 `implementation(project(":core"))` 依赖 Core；QQ 与定时任务是 Android library 插件模块，通过宿主契约接入，不作为 App 的 Gradle 实现依赖。App 的 [`ElymBotApplication`](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。插件包经宿主校验后由运行时加载器激活。
+
+目前 Gradle 已接入的插件只有 QQ 和定时任务。语音识别、语音合成、音色克隆及独立工具插件属于后续候选；Core 的通用契约或宿主加载能力不代表这些插件已经接线或可运行。模块存在和源码接线也不替代设备上的安装与运行验收。
+
 ## 先按职责定位，再看职责内部的分层
 
 ```text
@@ -20,9 +26,9 @@ docs/                      产品决定、设计与工程说明
 ## 把插件边界落实到构建
 
 - **源码边界。** 每个插件使用自己的 `plugins/<插件标识>/`。Core 不引用具体插件，插件之间不直接依赖彼此的实现。插件与宿主之间只通过实际接入需要的契约交互。
-- **编译边界。** 建议每个插件拥有独立的 Gradle 构建边界和独立制品。应用装配 Core 和插件加载入口，基础 App 制品不打包可选插件实现。模块内部优先收窄可见性，只有真实跨模块使用的类型才成为契约。
+- **编译边界。** 当前每个已接入插件都有独立的 Gradle 模块和签名插件制品；App 依赖 Core，并装配通用插件加载入口，不以 Gradle 依赖打包 QQ 或定时任务的实现。插件模块通过 Core 公共契约与宿主交互。模块内部优先收窄可见性，只有真实跨模块使用的类型才成为契约。
 - **拆分粒度。** `agent/`、`context/`、`model/` 可先作为 Core 内部的 Kotlin 包。需要强制依赖方向、独立构建或隔离平台依赖时，再升级成 Gradle 子模块。小功能也可先放在所属功能的包里。
-- **交付边界。** 用户先安装基础 APK，再按需下载、安装和删除单个插件。基础 APK 不包含插件实现和专用资源，但可包含 App 侧必需的最小启动能力，例如 proot 启动组件；QQ 插件实现、Ubuntu rootfs、Linux QQ、NapCat 和可下载运行资产按需获取。现有模块生成的 AAR 用于编译验证，正式插件以独立签名 `.elymbot-plugin` 包经共享签名索引 `release-index.json` 分发，由宿主按安装身份以 `DexClassLoader` 动态加载。
+- **交付边界。** 产品目标是先安装基础 APK，再按需安装和删除插件。当前 App 包含通用插件分发、校验与动态加载宿主；QQ 和定时任务以独立签名 `.elymbot-plugin` 包交付，AAR 仅用于构建验证。QQ 运行所需的插件代码、Ubuntu rootfs、Linux QQ、NapCat 和运行附件按发行配置提供，不据此推断设备端已完成首次启动验收。宿主按安装身份以 `DexClassLoader` 加载插件代码。
 
 ## 参考项目
 

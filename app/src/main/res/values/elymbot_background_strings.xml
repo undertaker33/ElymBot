@@ -3,5 +3,5 @@
     <string name="elym_platform_foreground_channel_description">保持已启动的平台连接。</string>
     <string name="elym_platform_foreground_title">平台运行中</string>
     <string name="elym_platform_foreground_body">ElymBot 正在后台维持已启动的平台。</string>
-    <string name="elym_platform_foreground_subtype">Maintaining user-started platform connections in the background.</string>
+    <string name="elym_platform_foreground_subtype" translatable="false">Maintaining user-started platform connections in the background.</string>
 </resources>
