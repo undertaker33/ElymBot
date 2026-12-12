@@ -36,8 +36,8 @@ Alpha `versionCode=6` Release APK 尚未在设备完成安装或覆盖升级验�
 
 ## 发布文件
 
-两个插件包面向 ARM64 设备。
+两个插件包面向 ARM64 设备。GitHub 与 Gitee 附件已完成全量下载核验。
 
-- `ElymBot-v0.3.0-alpha.1.apk`
-- `qq-0.2.0-alpha.1.elymbot-plugin`
-- `scheduled-tasks-0.2.0-alpha.1.elymbot-plugin`
+- `ElymBot-v0.3.0-alpha.1.apk` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.3.0-alpha.1/ElymBot-v0.3.0-alpha.1.apk) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.3.0-alpha.1/ElymBot-v0.3.0-alpha.1.apk)
+- `qq-0.2.0-alpha.1.elymbot-plugin` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.3.0-alpha.1/qq-0.2.0-alpha.1.elymbot-plugin) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.3.0-alpha.1/qq-0.2.0-alpha.1.elymbot-plugin)
+- `scheduled-tasks-0.2.0-alpha.1.elymbot-plugin` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.3.0-alpha.1/scheduled-tasks-0.2.0-alpha.1.elymbot-plugin) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.3.0-alpha.1/scheduled-tasks-0.2.0-alpha.1.elymbot-plugin)

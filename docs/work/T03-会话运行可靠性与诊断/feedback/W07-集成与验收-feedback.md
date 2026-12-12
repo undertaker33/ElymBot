@@ -108,5 +108,20 @@
 - 此轮证据来自集成 Debug APK，不代表 Alpha 正式签名 APK 已在设备验证，也不代表所有 App 页面交互或 QQ 行为已验收。实际 QQ 登录、收发消息及 QQ 触发的定时任务仍待后续批次。
 - A01/A07 多条输入聚合重试已有候选验证；较早失败轮在后续上下文压缩中是否仍被视为未完成，列入 Alpha.2 待复验范围，若复现再修正。
 - Alpha.1 `versionCode=6` Release APK 已构建，大小 14,164,894 字节，SHA-256 `8ECC1376DEAFFDB7F82381193B552F747DA725CC2E8F2B8E9F733C309D242C94`。`aapt` 核对包名 `com.elymbot.android.alpha`、版本 `0.3.0-alpha.1` 和 `versionCode=6`；Alpha channel、官方 App 签名及 `create-app-release-sidecar.ps1 -ValidateOnly` 均核验通过。APK 内公开根 `directory-root.der` SHA-256 为 `CE097AC1F107E93D5D2F899376171C70F29A59AB60500924278B0358B1A871A2`。该结果不代表设备安装或覆盖升级已验收；本次两个插件包继续使用上文列出的候选文件。
-- 发布交接：GitHub Release 由用户本人发布。用户提供已发布的 GitHub Release 链接后，再核对并同步 Gitee 制品与双源签名索引；当前仅准备本地候选。
-- 当前 T03 Checklist 仍为 7/36；Alpha.1 目标候选和更新说明见 [Alpha.1 更新说明](../../../../updates/alpha/v0.3.0-alpha.1/CHANGELOG.md)。截至本记录，Alpha.1 尚未公开发布。
+- 发布交接：GitHub Release 由用户本人发布。用户提供已发布的 GitHub Release 链接后，再核对并同步 Gitee 制品与双源签名索引。此前本地候选状态由下方发行记录更新。
+- 当前 T03 Checklist 仍为 7/36；Alpha.1 更新说明见 [Alpha.1 更新说明](../../../../updates/alpha/v0.3.0-alpha.1/CHANGELOG.md)。
+
+## 2026-12-12 · Alpha.1 双源发行附件核验
+
+- 用户发布 GitHub Release `v0.3.0-alpha.1`，tag 指向 `554e9f9`。总控在 Gitee 建立同名预发行版、上传三个附件，并核对两端发行说明正文一致。
+- 对 GitHub 与 Gitee 的三项资产分别进行匿名全量下载；两端均返回 HTTP 200。文件大小和 SHA-256 与本地 Alpha.1 版本目录 `SHA256SUMS.txt` 一致：
+  - `ElymBot-v0.3.0-alpha.1.apk`：14,164,894 字节，`8ECC1376DEAFFDB7F82381193B552F747DA725CC2E8F2B8E9F733C309D242C94`。
+  - `qq-0.2.0-alpha.1.elymbot-plugin`：65,831,099 字节，`4C6FDCD890FE30121CAA03EE3BD6138B7397140A981076BB656E81E25278A33D`。
+  - `scheduled-tasks-0.2.0-alpha.1.elymbot-plugin`：179,331 字节，`FBB33DB470D23AC49B9D94101757AB12B93B61F746F8D0A901D4F92E0A6E89BA`。
+- 本记录确认两端发行页正文和附件字节一致；双源签名索引结果见下方追加记录。
+
+## 2026-12-12 · Alpha.1 双源签名索引同步与核验
+
+- GitHub `release-index` 分支提交 `5c5018b2489696d93dd31283a3fd64e522defb84`；Gitee 下载仓库 `main` 分支提交 `e3154a7f3bcbd81383b2a098f0f765b1d570dbdd`。
+- 两端匿名读取固定 Raw 地址均返回 HTTP 200，文件均为 15,977 字节，SHA-256 均为 `CD4A06B269399FF80C8286DD107E8CC30F987C69404252158BAF39A3D08E9CBA`；签名均通过 App 内公开根验证。索引保留 Stable `0.2.0`，Alpha 为 `0.3.0-alpha.1` / `versionCode=6`，并含 7 条插件记录。
+- 两端索引字节与签名核验通过；当前 Alpha.1 公开附件和索引已完成双源同步。
