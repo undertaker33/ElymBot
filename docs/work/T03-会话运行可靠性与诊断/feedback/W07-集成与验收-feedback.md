@@ -29,7 +29,7 @@
 
 - **A06**：集成基线 `b1e12a5` 的 `ScheduledTasksHandleTest` 为 `12/12`；Android 16 API 36 fixture-free selector `ScheduledTaskHostIntegrationTest#canonicalAppMainStampFlowsThroughCoreAndPersonalRouteCannotSpoofIt` 返回 `OK (1 test)`。signed-plugin 全链路因启动器拒绝本地测试 fixture 生成而未运行。只有显式新建的 canonical App MAIN turn 获得授权；retry 缺少已证明来源时仍保守拒绝。[W03 A06 定时任务免确认 Feedback](W03-A06-定时任务免确认-feedback.md)
 - **A07**：候选 App SHA-256 `4173DE79C4325FC5B2669DEA268F52E7E53F80812AF468FFC9FC1096EA0EB5F5` 配合早先 AndroidTest `506E54825D151C6016E5EA395A7D4EA078532F6B76CF1AF0E8C3441982533311` 运行 `5/6`，7.633 秒；同一 App 的修正 AndroidTest `CDC61F41E4D1F6788D4D86AD719C4935DB66B7146598A8B5036ABC4F9C62EDCC` 中 `AppCompactCommandIntegrationTest#appCompactCommitsStrictReductionAndHistoryReadRetainsOriginalTurns` 返回 `OK (1 test)`，2.037 秒，累计覆盖六个 host selectors。Hydrogen 复核仍待配额；这是候选证据，不含 Compose 或 QQ 验收。
-- **A01**：修正 Room fixture 后，上文同名 `ReplyHostIntegrationTest#mainActivityRetryReusesTheUserMessageAndCompletesThroughReply` selector 返回 `OK (1 test)`，10.599 秒；AndroidTest SHA-256 `4DAE552AEE60A025CACB1201CD57C8B98B7509067B5801B0E8D3AEBA1679DA07`，App SHA-256 `14E14C55E5A3EA500786091937609960AA41B40FB1B95FDE164554F5E6F84481`。多输入缺少模型场景仍在修正中。
+- **A01**：修正 Room fixture 后，上文同名 `ReplyHostIntegrationTest#mainActivityRetryReusesTheUserMessageAndCompletesThroughReply` selector 返回 `OK (1 test)`，10.599 秒；AndroidTest SHA-256 `4DAE552AEE60A025CACB1201CD57C8B98B7509067B5801B0E8D3AEBA1679DA07`，App SHA-256 `14E14C55E5A3EA500786091937609960AA41B40FB1B95FDE164554F5E6F84481`。当时多输入缺失模型场景仍在修正；后续缺失模型积压重试与会话重开接续均已复验通过，详见 [A01 MainActivity 重试与权威历史 Feedback](W02-A01-MainActivity重试权威历史-feedback.md)。
 - **A09 目录索引**：隔离候选 selector `OfficialPluginDistributionRepositoryTest#legacyDirectoryCacheIsCleanedOnlyWhenMatchingVerifiedIndexCanReplaceIt` 在 Android 16 API 36 返回 `OK (1 test)`，1.637 秒；App SHA-256 `95BCA13E409F4B256F62356668DC498BB7A008AC8472F3BDD0AAEA3506F2083F`，AndroidTest SHA-256 `2026C03CF6783F3A18BBBBE53516AB9F11A1F6529C3DCC8F5EB831AAC41A43CE`。复验后已恢复原 Android 用户并删除 QA 用户；该候选的 Hydrogen 代码审查仍待完成，未在此处声称已集成。
 - 本追加仅汇总内部候选证据，不修改 Checklist，也不表示整包、Compose 或 QQ 验收完成。
 
@@ -97,3 +97,16 @@
 - 主树 `cacda2f` 首次运行 `:app:assembleRelease` 时，`lintVitalRelease` 因仅供 Manifest 使用的 `elym_platform_foreground_subtype` 默认技术值与英文资源重复而失败。保留默认技术值并移除英文重复资源后，Alpha Release 构建命令 `:app:assembleRelease --offline --no-daemon --console=plain -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.3.0 -PelymbotAlphaSequence=1 -PelymbotAlphaVersionCode=5` 通过。
 - `aapt` 核验 APK 身份为 `com.elymbot.android.alpha`、版本 `0.3.0-alpha.1`、`versionCode=5`、Release 变体；APK 为 14,132,430 字节，SHA-256 `F941D970D6F7D478CF205D6774A19668A0DC237F8A74EFDCFD6748DC09A1C1BA`。签名证书 SHA-256 `FD4EF592C4DDB82BB26411F977180F689313E8138F1795BA18064B301CF1928F` 与发布规则中的正式 App 证书一致；`ValidateOnly`、sidecar 与 APK 摘要配对、以及 APK 内 `directory-root.der` SHA-256 `CE097AC1F107E93D5D2F899376171C70F29A59AB60500924278B0358B1A871A2` 均核验通过。该 APK 与上述两份插件包现组成同一 Alpha 本地候选附件集。
 - 该 App 候选以主树 `cacda2f` 为代码基线，仅含上述资源修复；不包含会话集成和目录缓存隔离候选改动，因此不是前述 14 项多轮真机联测所使用的 App APK（SHA-256 `4D392A2D988F42DAFF455B568A027D5D3C9F9A05FA62C533F59B9E8A7552B671`）。构建通过不代表这些路径已完成设备复验或用户验收。
+
+## 2026-12-12 · Alpha.1 阶段决定与集成候选复验
+
+- 用户授权：先集成已验证项，再准备并发布 `0.3.0-alpha.1`，公开候选使用 `versionCode=6`。`cacda2f` / `versionCode=5` 的旧候选已保留为备份，不作为本次发布目标。该决定更新 2026-12-10 的首批 Alpha 条件。
+- 后续批次按用户决定执行：Alpha.2 纳入已实现但尚未验证的功能；Alpha.3 覆盖除实际 QQ 登录外的全部功能。此项为 T03 本阶段的发布安排，不修改全局规则。
+- Gemini 恢复前，会话集成审核与问题排查由 `6-luna Max` 承担，页面审核由 `6.3-astra Low` 承担。会话宿主候选经独立审核后合入 `7d83105`；目录缓存改动 `9a1ecfe` 与后台设置项改动 `cf06208` 已审核并合入。
+- 在主树 `7d83105` 执行 `:app:assembleDebug :app:assembleDebugAndroidTest --offline --no-daemon --console=plain`，Gradle Wrapper 9.9.1 返回 `BUILD SUCCESSFUL`。App Debug SHA-256：`E3BD2D23026ED768C15F305E61075D0298EC5528272E5FE1DE4050E943FB96A7`；AndroidTest SHA-256：`5628FAB36DE1A565419D880CE9ECD0CF6C642E96575655796B643A279194D683`。
+- Android 16 / API 36 独立临时用户中以该 App/AndroidTest Debug APK 单轮运行 17 项，AndroidJUnitRunner `OK (17 tests)`，31.874 秒。覆盖此前 14 项会话候选选择器，以及目录缓存替换 `OfficialPluginDistributionRepositoryTest#legacyDirectoryCacheIsCleanedOnlyWhenMatchingVerifiedIndexCanReplaceIt`、后台设置 `BackgroundSettingsUiTest#rendersSnapshotFieldsLaunchesOnlyOnClickAndRefreshesOnResume` 与 `#unknownAndUnavailableReportTruthfullyAndSwitchesUpdateThroughPort`。结束后恢复原用户并确认测试用户已删除。
+- 此轮证据来自集成 Debug APK，不代表 Alpha 正式签名 APK 已在设备验证，也不代表所有 App 页面交互或 QQ 行为已验收。实际 QQ 登录、收发消息及 QQ 触发的定时任务仍待后续批次。
+- A01/A07 多条输入聚合重试已有候选验证；较早失败轮在后续上下文压缩中是否仍被视为未完成，列入 Alpha.2 待复验范围，若复现再修正。
+- Alpha.1 `versionCode=6` Release APK 已构建，大小 14,164,894 字节，SHA-256 `8ECC1376DEAFFDB7F82381193B552F747DA725CC2E8F2B8E9F733C309D242C94`。`aapt` 核对包名 `com.elymbot.android.alpha`、版本 `0.3.0-alpha.1` 和 `versionCode=6`；Alpha channel、官方 App 签名及 `create-app-release-sidecar.ps1 -ValidateOnly` 均核验通过。APK 内公开根 `directory-root.der` SHA-256 为 `CE097AC1F107E93D5D2F899376171C70F29A59AB60500924278B0358B1A871A2`。该结果不代表设备安装或覆盖升级已验收；本次两个插件包继续使用上文列出的候选文件。
+- 发布交接：GitHub Release 由用户本人发布。用户提供已发布的 GitHub Release 链接后，再核对并同步 Gitee 制品与双源签名索引；当前仅准备本地候选。
+- 当前 T03 Checklist 仍为 7/36；Alpha.1 目标候选和更新说明见 [Alpha.1 更新说明](../../../../updates/alpha/v0.3.0-alpha.1/CHANGELOG.md)。截至本记录，Alpha.1 尚未公开发布。
