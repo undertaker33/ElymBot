@@ -23,6 +23,7 @@ import java.io.File
 import java.nio.file.LinkOption
 import java.nio.file.Files
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 
 class ToolResultFileStoreTest {
     @get:Rule
@@ -77,15 +78,114 @@ class ToolResultFileStoreTest {
         val store = store(root, policy = policy)
 
         val first = store.persist("main", "12345")
+        val firstDirectory = File(root, "main/tool-results/${first.ref}").toPath()
+        Files.setLastModifiedTime(firstDirectory, FileTime.fromMillis(1L))
+        val activeTurn = store.acquireSessionProtection("main")
         assertStoreError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED) {
             store.persist("main", "6789")
+        }
+        assertTrue(Files.isDirectory(firstDirectory))
+        activeTurn.release()
+        assertFalse(Files.exists(firstDirectory))
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) {
+            store.readPage("main", first.ref, 0, 8)
+        }
+        val retained = store.persist("main", "333")
+        assertStoreError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED) {
+            store.persist("main", "x".repeat(9))
         }
         assertStoreError(ToolResultStoreErrorCode.RESULT_TOO_LARGE) {
             store.persist("main", "x".repeat(17))
         }
+        assertEquals("333", store.readPage("main", retained.ref, 0, 8).content)
 
-        assertEquals("12345", store.readPage("main", first.ref, 0, 8).content)
         assertFalse(File(root, "main/tool-results").list()!!.any { it.startsWith(".tmp-") })
+    }
+
+    @Test
+    fun quotaReclamationUsesLeastRecentlyUsedResultsAndKeepsCurrentTurnOutput() = runBlocking {
+        val root = temporaryFolder.newFolder("quota-reclaim-files")
+        val policy = ToolResultPolicy(
+            inlineThresholdBytes = 2,
+            previewLimitBytes = 2,
+            singleResultHardCapBytes = 16,
+            sessionQuotaBytes = 10,
+            readPageLimitBytes = 64,
+        )
+        val store = store(root, policy = policy)
+        val older = store.persist("main", "old")
+        val newer = store.persist("main", "mid")
+        val olderDirectory = File(root, "main/tool-results/${older.ref}").toPath()
+        val newerDirectory = File(root, "main/tool-results/${newer.ref}").toPath()
+        Files.setLastModifiedTime(olderDirectory, FileTime.fromMillis(1L))
+        Files.setLastModifiedTime(newerDirectory, FileTime.fromMillis(2L))
+        assertEquals("old", store.readPage("main", older.ref, 0, 8).content)
+
+        val activeTurn = store.acquireSessionProtection("main")
+        val currentTurnOutput = store.persist("main", "new")
+        assertStoreError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED) {
+            store.persist("main", "fit")
+        }
+        activeTurn.release()
+
+        assertEquals("old", store.readPage("main", older.ref, 0, 8).content)
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) {
+            store.readPage("main", newer.ref, 0, 8)
+        }
+        assertEquals("new", store.readPage("main", currentTurnOutput.ref, 0, 8).content)
+    }
+
+    @Test
+    fun quotaReclamationWaitsForAnInProgressReadBeforePruning() = runBlocking {
+        val root = temporaryFolder.newFolder("quota-read-files")
+        val policy = ToolResultPolicy(
+            inlineThresholdBytes = 2,
+            previewLimitBytes = 2,
+            singleResultHardCapBytes = 16,
+            sessionQuotaBytes = 8,
+            readPageLimitBytes = 64,
+        )
+        val readCheckStarted = CompletableDeferred<Unit>()
+        val resumeReadCheck = CompletableDeferred<Unit>()
+        var pauseReadCheck = false
+        val store = store(root, policy = policy, sessionExists = { sessionId ->
+            if (pauseReadCheck && sessionId == "main") {
+                pauseReadCheck = false
+                readCheckStarted.complete(Unit)
+                resumeReadCheck.await()
+                true
+            } else {
+                sessionId == "main"
+            }
+        })
+        val old = store.persist("main", "12345")
+        val oldDirectory = File(root, "main/tool-results/${old.ref}").toPath()
+        Files.setLastModifiedTime(oldDirectory, FileTime.fromMillis(1L))
+        val activeTurn = store.acquireSessionProtection("main")
+        assertStoreError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED) {
+            store.persist("main", "6789")
+        }
+
+        pauseReadCheck = true
+        val read = async(Dispatchers.Default) {
+            store.readPage("main", old.ref, 0, 8)
+        }
+        readCheckStarted.await()
+
+        val releaseStarted = CompletableDeferred<Unit>()
+        val releaseProtection = async(Dispatchers.Default) {
+            releaseStarted.complete(Unit)
+            activeTurn.release()
+        }
+        releaseStarted.await()
+        delay(25)
+        assertFalse("quota cleanup must wait for the in-progress read", releaseProtection.isCompleted)
+        assertTrue(Files.isDirectory(oldDirectory))
+
+        resumeReadCheck.complete(Unit)
+        assertEquals("12345", read.await().content)
+        releaseProtection.await()
+        assertTrue(Files.isDirectory(oldDirectory))
     }
 
     @Test
@@ -175,7 +275,7 @@ class ToolResultFileStoreTest {
     }
 
     @Test
-    fun inspectionAndCleanupAgreeOnActiveAndExtantToolResultCandidates() = runBlocking {
+    fun inspectionAndCleanupProtectActiveSessionAndReadReferencesButReclaimsIdleResults() = runBlocking {
         val root = temporaryFolder.newFolder("cleanup-files")
         val existingSessions = mutableSetOf("main", "removed-session")
         val store = store(root, sessionExists = { it in existingSessions })
@@ -199,6 +299,7 @@ class ToolResultFileStoreTest {
 
         val coordinator = CacheCleanupCoordinator()
         store.registerCacheOwner(coordinator)
+        val activeSessionProtection = store.acquireSessionProtection("main")
         val readLease = coordinator.acquireLease(
             ToolResultFileCacheCleanupOwner.OWNER_ID,
             ToolResultFileCacheCleanupOwner.resourceId("removed-session", leasedOrphan.ref),
@@ -239,6 +340,19 @@ class ToolResultFileStoreTest {
         assertEquals(1, cleanupAfterReadLease.result?.protectedItems)
         assertTrue(retainedDirectory.isDirectory)
         assertFalse(leasedOrphanDirectory.exists())
+
+        activeSessionProtection.release()
+        val expectedRetainedBytes = storedResultBytes(retainedDirectory)
+        val cleanupAfterSessionIdle = coordinator.cleanAll().single()
+
+        assertFalse(cleanupAfterSessionIdle.failed)
+        assertEquals(1, cleanupAfterSessionIdle.result?.removedItems)
+        assertEquals(expectedRetainedBytes, cleanupAfterSessionIdle.result?.reclaimedBytes)
+        assertEquals(0, cleanupAfterSessionIdle.result?.protectedItems)
+        assertFalse(retainedDirectory.exists())
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) {
+            store.readPage("main", retained.ref, 0, 32)
+        }
     }
 
     @Test

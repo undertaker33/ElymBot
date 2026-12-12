@@ -17,6 +17,7 @@ import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.TimeAwarenessPreferences
 import com.elymbot.android.data.ToolResultFileStore
+import com.elymbot.android.data.ToolResultSessionProtectionLease
 import com.elymbot.android.data.PendingAppTranscriptDelivery
 import com.elymbot.android.data.PendingPlatformDelivery
 import com.elymbot.android.data.PlatformCommandReceiptStatus
@@ -985,8 +986,8 @@ class ElymBotSessionService internal constructor(
     override suspend fun deletePersona(personaId: String) {
         repository.initialize()
         var deletedDraftIds = emptyList<String>()
-        val oldCover = toolResultFileStore.withDeletedSessions {
-            sessionLock(MAIN_SESSION_ID).withLock {
+        val oldCover = sessionLock(MAIN_SESSION_ID).withLock {
+            toolResultFileStore.withDeletedSessions {
                 ensureNoActiveCompactionLocked(MAIN_SESSION_ID)
                 repository.database.withTransaction {
                     val persona = repository.database.personaDao().get(personaId) ?: fail(UiIssue.InvalidInput)
@@ -4618,68 +4619,75 @@ class ElymBotSessionService internal constructor(
         platformInboxId: String? = null,
         turnInitiator: AgentTurnInitiator? = null,
     ) {
-        val execution = ActiveExecution(
-            sessionId = session.id,
-            turnSequence = turn.sequence,
-            executionId = turn.executionId,
-            attemptId = turn.attemptId,
-            userMessageId = userMessageId,
-            persona = persona,
-            sessionKind = sessionKind,
-            snapshot = snapshot,
-            scheduledRun = scheduledRun,
-            platformInboxId = platformInboxId,
-            turnInitiator = turnInitiator,
-        )
-        execution.job = scope.launch(start = CoroutineStart.LAZY) {
-            try {
-                val shouldRun = synchronized(execution.startupLock) {
-                    if (execution.stopRequested) false
-                    else {
-                        execution.runBodyEntered = true
-                        true
-                    }
-                }
-                if (shouldRun) runTurn(execution)
-            } finally {
-                if (!execution.finalizationStarted.get()) {
-                    val stopped = execution.stopRequested
-                    withContext(NonCancellable) {
-                        finalizeExecution(
-                            execution = execution,
-                            status = if (stopped) TURN_STATUS_STOPPED else TURN_STATUS_INTERRUPTED,
-                            failureKind = if (stopped) null else AgentFailureKind.STREAM_INTERRUPTED.name,
-                            retryable = !stopped,
-                            issue = if (stopped) null else UiIssue.Connection,
-                        )
-                    }
-                }
-            }
-        }
-        val started = synchronized(execution.startupLock) {
-            activeExecutions[session.id] = execution
-            publishLive(
-                session.id,
-                LiveExecutionState(
-                    executionId = turn.executionId,
-                    attemptId = turn.attemptId,
-                    issue = null,
-                    running = true,
-                ),
+        val sessionProtection = toolResultFileStore.acquireSessionProtection(session.id)
+        try {
+            val execution = ActiveExecution(
+                sessionId = session.id,
+                turnSequence = turn.sequence,
+                executionId = turn.executionId,
+                attemptId = turn.attemptId,
+                userMessageId = userMessageId,
+                persona = persona,
+                sessionKind = sessionKind,
+                snapshot = snapshot,
+                scheduledRun = scheduledRun,
+                platformInboxId = platformInboxId,
+                turnInitiator = turnInitiator,
+                toolResultSessionProtection = sessionProtection,
             )
-            execution.job?.start() == true
-        }
-        if (!started) {
-            withContext(NonCancellable) {
-                finalizeExecution(
-                    execution = execution,
-                    status = TURN_STATUS_INTERRUPTED,
-                    failureKind = AgentFailureKind.STREAM_INTERRUPTED.name,
-                    retryable = true,
-                    issue = UiIssue.Connection,
-                    sessionLockHeld = true,
-                )
+            execution.job = scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val shouldRun = synchronized(execution.startupLock) {
+                        if (execution.stopRequested) false
+                        else {
+                            execution.runBodyEntered = true
+                            true
+                        }
+                    }
+                    if (shouldRun) runTurn(execution)
+                } finally {
+                    if (!execution.finalizationStarted.get()) {
+                        val stopped = execution.stopRequested
+                        withContext(NonCancellable) {
+                            finalizeExecution(
+                                execution = execution,
+                                status = if (stopped) TURN_STATUS_STOPPED else TURN_STATUS_INTERRUPTED,
+                                failureKind = if (stopped) null else AgentFailureKind.STREAM_INTERRUPTED.name,
+                                retryable = !stopped,
+                                issue = if (stopped) null else UiIssue.Connection,
+                            )
+                        }
+                    }
+                }
             }
+            val started = synchronized(execution.startupLock) {
+                activeExecutions[session.id] = execution
+                publishLive(
+                    session.id,
+                    LiveExecutionState(
+                        executionId = turn.executionId,
+                        attemptId = turn.attemptId,
+                        issue = null,
+                        running = true,
+                    ),
+                )
+                execution.job?.start() == true
+            }
+            if (!started) {
+                withContext(NonCancellable) {
+                    finalizeExecution(
+                        execution = execution,
+                        status = TURN_STATUS_INTERRUPTED,
+                        failureKind = AgentFailureKind.STREAM_INTERRUPTED.name,
+                        retryable = true,
+                        issue = UiIssue.Connection,
+                        sessionLockHeld = true,
+                    )
+                }
+            }
+        } catch (failure: Throwable) {
+            sessionProtection.release()
+            throw failure
         }
     }
 
@@ -5066,16 +5074,20 @@ class ElymBotSessionService internal constructor(
                 execution.snapshot.close()
             } finally {
                 activeExecutions.remove(execution.sessionId, execution)
-                clearExecutionSnapshot(execution)
-                liveExecutions.update { current ->
-                    val state = current[execution.sessionId]
-                    if (state?.belongsTo(execution) == true) current - execution.sessionId else current
-                }
-                if (execution.sessionId == MAIN_SESSION_ID) {
-                    scope.launch { drainScheduledTaskRuns() }
-                }
-                if (execution.platformInboxId != null) {
-                    scope.launch { drainPlatformInboundQueue(execution.sessionId) }
+                try {
+                    execution.toolResultSessionProtection.release()
+                } finally {
+                    clearExecutionSnapshot(execution)
+                    liveExecutions.update { current ->
+                        val state = current[execution.sessionId]
+                        if (state?.belongsTo(execution) == true) current - execution.sessionId else current
+                    }
+                    if (execution.sessionId == MAIN_SESSION_ID) {
+                        scope.launch { drainScheduledTaskRuns() }
+                    }
+                    if (execution.platformInboxId != null) {
+                        scope.launch { drainPlatformInboundQueue(execution.sessionId) }
+                    }
                 }
             }
         }
@@ -6901,6 +6913,7 @@ class ElymBotSessionService internal constructor(
         val scheduledRun: ScheduledTaskRunRequest? = null,
         val platformInboxId: String? = null,
         val turnInitiator: AgentTurnInitiator? = null,
+        val toolResultSessionProtection: ToolResultSessionProtectionLease,
     ) {
         @Volatile var stopRequested = false
         val startupLock = Any()

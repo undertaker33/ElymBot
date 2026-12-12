@@ -33,8 +33,11 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.CoroutineContext
 
 /** App-private, session-scoped storage for complete tool results. */
@@ -47,6 +50,11 @@ internal class ToolResultFileStore(
     private val operationMutex = Mutex()
     private val cacheRegistrationMutex = Mutex()
     private val cacheCleanupOwner = ToolResultFileCacheCleanupOwner(this)
+    private val activeSessionProtections = mutableMapOf<String, Int>()
+    private val activeSessionStartedAtMillis = mutableMapOf<String, Long>()
+    private val pendingQuotaReclamations = ConcurrentHashMap<String, QuotaReclamationRequest>()
+    private val activeReadLock = Any()
+    private val activeReadReferences = mutableMapOf<String, Int>()
 
     @Volatile
     private var cacheCleanupCoordinator: CacheCleanupCoordinator? = null
@@ -80,7 +88,30 @@ internal class ToolResultFileStore(
                 if (usedBytes > policy.sessionQuotaBytes ||
                     prepared.sizeBytes > policy.sessionQuotaBytes - usedBytes
                 ) {
-                    throw storeError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED)
+                    if (prepared.sizeBytes <= policy.sessionQuotaBytes) {
+                        val quotaReclamationCutoff = activeSessionStartedAtMillis[sessionId]
+                            ?: System.currentTimeMillis()
+                        val request = rememberQuotaReclamation(
+                            sessionId = sessionId,
+                            requiredBytes = prepared.sizeBytes,
+                            olderThanMillis = quotaReclamationCutoff,
+                        )
+                        if ((activeSessionProtections[sessionId] ?: 0) == 0 &&
+                            reclaimSessionQuota(sessionId, request)
+                        ) {
+                            pendingQuotaReclamations.remove(sessionId)
+                        }
+                        val reclaimedUsage = measureSessionUsage(sessionId, resultsPath)
+                        if (reclaimedUsage <= policy.sessionQuotaBytes &&
+                            prepared.sizeBytes <= policy.sessionQuotaBytes - reclaimedUsage
+                        ) {
+                            pendingQuotaReclamations.remove(sessionId)
+                        } else {
+                            throw storeError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED)
+                        }
+                    } else {
+                        throw storeError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED)
+                    }
                 }
 
                 val ref = newReference(resultsPath)
@@ -117,16 +148,20 @@ internal class ToolResultFileStore(
         offset: Long,
         limitBytes: Int,
     ): ToolResultPage {
-        val coordinator = cacheCleanupCoordinator
-        return if (coordinator == null) {
-            readPageUnderStoreLock(sessionId, ref, offset, limitBytes)
-        } else {
-            coordinator.withLease(
-                cacheCleanupOwner.cleanupOwnerId,
-                ToolResultFileCacheCleanupOwner.resourceId(sessionId, ref),
-            ) {
+        val resourceId = ToolResultFileCacheCleanupOwner.resourceId(sessionId, ref)
+        acquireReadReference(resourceId)
+        try {
+            val coordinator = cacheCleanupCoordinator
+            return if (coordinator == null) {
                 readPageUnderStoreLock(sessionId, ref, offset, limitBytes)
+            } else {
+                coordinator.withLease(cacheCleanupOwner.cleanupOwnerId, resourceId) {
+                    readPageUnderStoreLock(sessionId, ref, offset, limitBytes)
+                }
             }
+        } finally {
+            releaseReadReference(resourceId)
+            retryPendingQuotaReclamation(sessionId)
         }
     }
 
@@ -150,6 +185,7 @@ internal class ToolResultFileStore(
             val entry = withContext(Dispatchers.IO) { readEntry(sessionId, ref) }
             if (offset > entry.bytes.size.toLong()) throw storeError(ToolResultStoreErrorCode.INVALID_OFFSET)
             val slice = ToolResultUtf8.slice(entry.bytes, offset, limitBytes)
+            withContext(Dispatchers.IO) { touchResultEntry(sessionId, ref) }
             ToolResultPage(
                 ref = ref,
                 content = slice.content,
@@ -173,10 +209,53 @@ internal class ToolResultFileStore(
         cacheCleanupCoordinator = coordinator
     }
 
-    /**
-     * Runs under the same gate as publish, read and session deletion. Existing sessions retain every
-     * published result because durable and paused-reference facts are not owned by this store.
-     */
+    /** Protects all results in a session while its current turn can still reference them. */
+    suspend fun acquireSessionProtection(sessionId: String): ToolResultSessionProtectionLease =
+        operationMutex.withLock {
+            validateSessionId(sessionId)
+            if (!sessionExists(sessionId)) throw storeError(ToolResultStoreErrorCode.NOT_FOUND)
+            val references = activeSessionProtections[sessionId] ?: 0
+            if (references == 0) {
+                val startedAt = System.currentTimeMillis()
+                activeSessionStartedAtMillis[sessionId] = startedAt
+                pendingQuotaReclamations[sessionId]?.let { request ->
+                    pendingQuotaReclamations[sessionId] = request.copy(
+                        olderThanMillis = maxOf(request.olderThanMillis, startedAt),
+                    )
+                }
+            }
+            activeSessionProtections[sessionId] = references + 1
+            ToolResultSessionProtectionLease { releaseSessionProtection(sessionId) }
+        }
+
+    private suspend fun releaseSessionProtection(sessionId: String) {
+        withContext(NonCancellable) {
+            operationMutex.withLock {
+                val references = activeSessionProtections[sessionId] ?: return@withLock
+                if (references == 1) {
+                    activeSessionProtections.remove(sessionId)
+                    activeSessionStartedAtMillis.remove(sessionId)
+                    val request = pendingQuotaReclamations[sessionId]
+                    if (request != null) {
+                        try {
+                            val reclaimed = withContext(Dispatchers.IO) {
+                                reclaimSessionQuota(sessionId, request)
+                            }
+                            if (reclaimed) pendingQuotaReclamations.remove(sessionId)
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (_: Exception) {
+                            // Keep the request for the next safe cleanup opportunity.
+                        }
+                    }
+                } else {
+                    activeSessionProtections[sessionId] = references - 1
+                }
+            }
+        }
+    }
+
+    /** Runs under the same gate as publish, read, session protection and session deletion. */
     internal suspend fun cleanCache(protectedResourceIds: Set<String>): CacheCleanupResult = operationMutex.withLock {
         val candidates = withContext(Dispatchers.IO) { findCacheCleanupCandidates() }
         var removedItems = 0
@@ -232,13 +311,15 @@ internal class ToolResultFileStore(
         )
     }
 
-    private suspend fun isProtectedCleanupCandidate(
+    private fun isProtectedCleanupCandidate(
         candidate: CacheCleanupCandidate,
         protectedResourceIds: Set<String>,
-    ): Boolean = !candidate.temporary && (
-        ToolResultFileCacheCleanupOwner.resourceId(candidate.sessionId, candidate.ref) in protectedResourceIds ||
-            sessionExists(candidate.sessionId)
-        )
+    ): Boolean {
+        if (candidate.temporary) return false
+        val resourceId = ToolResultFileCacheCleanupOwner.resourceId(candidate.sessionId, candidate.ref)
+        return resourceId in protectedResourceIds || isReadReferenceActive(resourceId) ||
+            (activeSessionProtections[candidate.sessionId] ?: 0) > 0
+    }
 
     /** Runs a session-delete transaction and removes its result trees before releasing the store gate. */
     suspend fun <T> withDeletedSessions(delete: suspend () -> Pair<T, Collection<String>>): T =
@@ -250,6 +331,7 @@ internal class ToolResultFileStore(
                     try {
                         validateSessionId(sessionId)
                         withContext(Dispatchers.IO) { deleteSessionResults(sessionId) }
+                        pendingQuotaReclamations.remove(sessionId)
                     } catch (failure: Throwable) {
                         if (failure is CancellationException) throw failure
                         if (cleanupFailure == null) cleanupFailure = failure
@@ -322,8 +404,19 @@ internal class ToolResultFileStore(
         return StoredResult(bytes, metadata)
     }
 
-    private fun measureSessionUsage(sessionId: String, resultsPath: Path): Long {
-        var totalBytes = 0L
+    private fun measureSessionUsage(sessionId: String, resultsPath: Path): Long =
+        findSessionQuotaCandidates(sessionId, resultsPath)
+            .fold(0L) { total, candidate -> saturatingAdd(total, candidate.sizeBytes) }
+
+    private fun findSessionQuotaCandidates(
+        sessionId: String,
+        resultsPath: Path,
+    ): List<SessionQuotaCandidate> {
+        if (!Files.exists(resultsPath, LinkOption.NOFOLLOW_LINKS)) return emptyList()
+        if (Files.isSymbolicLink(resultsPath) || !Files.isDirectory(resultsPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+        val candidates = mutableListOf<SessionQuotaCandidate>()
         Files.newDirectoryStream(resultsPath).use { entries ->
             for (entry in entries) {
                 val name = entry.fileName.toString()
@@ -337,16 +430,95 @@ internal class ToolResultFileStore(
                     throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
                 }
                 val stored = readEntry(sessionId, name)
-                val storedBytes = stored.bytes.size.toLong()
-                if (totalBytes > policy.sessionQuotaBytes ||
-                    storedBytes > policy.sessionQuotaBytes - totalBytes
-                ) {
-                    throw storeError(ToolResultStoreErrorCode.SESSION_QUOTA_EXCEEDED)
-                }
-                totalBytes += storedBytes
+                candidates += SessionQuotaCandidate(
+                    ref = name,
+                    path = entry,
+                    sizeBytes = stored.bytes.size.toLong(),
+                    lastAccessMillis = Files.getLastModifiedTime(entry, LinkOption.NOFOLLOW_LINKS).toMillis(),
+                )
             }
         }
-        return totalBytes
+        return candidates
+    }
+
+    private fun rememberQuotaReclamation(
+        sessionId: String,
+        requiredBytes: Long,
+        olderThanMillis: Long,
+    ): QuotaReclamationRequest {
+        val current = pendingQuotaReclamations[sessionId]
+        val request = QuotaReclamationRequest(
+            requiredBytes = maxOf(requiredBytes, current?.requiredBytes ?: 0L),
+            olderThanMillis = maxOf(olderThanMillis, current?.olderThanMillis ?: Long.MIN_VALUE),
+        )
+        pendingQuotaReclamations[sessionId] = request
+        return request
+    }
+
+    /** Reclaims only results older than the active turn and skips references with an active read. */
+    private fun reclaimSessionQuota(sessionId: String, request: QuotaReclamationRequest): Boolean {
+        if ((activeSessionProtections[sessionId] ?: 0) > 0) return false
+        val resultsPath = sessionResultsPath(sessionId)
+        val candidates = findSessionQuotaCandidates(sessionId, resultsPath)
+            .sortedBy(SessionQuotaCandidate::lastAccessMillis)
+        var usedBytes = candidates.fold(0L) { total, candidate -> saturatingAdd(total, candidate.sizeBytes) }
+        val maxUsedBytes = policy.sessionQuotaBytes - request.requiredBytes
+
+        for (candidate in candidates) {
+            if (usedBytes <= maxUsedBytes) break
+            if (candidate.lastAccessMillis >= request.olderThanMillis) continue
+            val resourceId = ToolResultFileCacheCleanupOwner.resourceId(sessionId, candidate.ref)
+            val deletedBytes = synchronized(activeReadLock) {
+                if ((activeReadReferences[resourceId] ?: 0) > 0) null
+                else deleteCacheCandidate(candidate.path)
+            }
+            if (deletedBytes != null) usedBytes = (usedBytes - candidate.sizeBytes).coerceAtLeast(0L)
+        }
+        return usedBytes <= maxUsedBytes
+    }
+
+    private fun touchResultEntry(sessionId: String, ref: String) {
+        val entryDirectory = sessionResultsPath(sessionId).resolve(ref)
+        assertSafePath(entryDirectory)
+        if (!Files.isDirectory(entryDirectory, LinkOption.NOFOLLOW_LINKS)) {
+            throw storeError(ToolResultStoreErrorCode.NOT_FOUND)
+        }
+        Files.setLastModifiedTime(entryDirectory, FileTime.fromMillis(System.currentTimeMillis()))
+    }
+
+    private fun acquireReadReference(resourceId: String) {
+        synchronized(activeReadLock) {
+            activeReadReferences[resourceId] = (activeReadReferences[resourceId] ?: 0) + 1
+        }
+    }
+
+    private fun releaseReadReference(resourceId: String) {
+        synchronized(activeReadLock) {
+            val references = activeReadReferences[resourceId] ?: return
+            if (references == 1) activeReadReferences.remove(resourceId)
+            else activeReadReferences[resourceId] = references - 1
+        }
+    }
+
+    private fun isReadReferenceActive(resourceId: String): Boolean = synchronized(activeReadLock) {
+        (activeReadReferences[resourceId] ?: 0) > 0
+    }
+
+    private suspend fun retryPendingQuotaReclamation(sessionId: String) {
+        if (!pendingQuotaReclamations.containsKey(sessionId)) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            operationMutex.withLock {
+                if ((activeSessionProtections[sessionId] ?: 0) > 0) return@withLock
+                val request = pendingQuotaReclamations[sessionId] ?: return@withLock
+                try {
+                    if (reclaimSessionQuota(sessionId, request)) pendingQuotaReclamations.remove(sessionId)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // Keep the request for the next safe cleanup opportunity.
+                }
+            }
+        }
     }
 
     private fun deleteSessionResults(sessionId: String) {
@@ -628,6 +800,18 @@ internal class ToolResultFileStore(
         val metadata: ResultMetadata,
     )
 
+    private data class QuotaReclamationRequest(
+        val requiredBytes: Long,
+        val olderThanMillis: Long,
+    )
+
+    private data class SessionQuotaCandidate(
+        val ref: String,
+        val path: Path,
+        val sizeBytes: Long,
+        val lastAccessMillis: Long,
+    )
+
     private data class CacheCleanupCandidate(
         val sessionId: String,
         val ref: String,
@@ -647,5 +831,15 @@ internal class ToolResultFileStore(
         private val METADATA_PATTERN = Regex(
             """\{"session_id":"([A-Za-z0-9][A-Za-z0-9._-]{0,127})","ref":"([0-9a-f]{32})","size_bytes":(0|[1-9][0-9]*),"sha256":"([0-9a-f]{64})"\}""",
         )
+    }
+}
+
+internal class ToolResultSessionProtectionLease internal constructor(
+    private val releaseAction: suspend () -> Unit,
+) {
+    private val released = AtomicBoolean(false)
+
+    suspend fun release() {
+        if (released.compareAndSet(false, true)) releaseAction()
     }
 }
