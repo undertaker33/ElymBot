@@ -125,3 +125,30 @@
 - GitHub `release-index` 分支提交 `5c5018b2489696d93dd31283a3fd64e522defb84`；Gitee 下载仓库 `main` 分支提交 `e3154a7f3bcbd81383b2a098f0f765b1d570dbdd`。
 - 两端匿名读取固定 Raw 地址均返回 HTTP 200，文件均为 15,977 字节，SHA-256 均为 `CD4A06B269399FF80C8286DD107E8CC30F987C69404252158BAF39A3D08E9CBA`；签名均通过 App 内公开根验证。索引保留 Stable `0.2.0`，Alpha 为 `0.3.0-alpha.1` / `versionCode=6`，并含 7 条插件记录。
 - 两端索引字节与签名核验通过；当前 Alpha.1 公开附件和索引已完成双源同步。
+
+## 2026-12-12 · Alpha.2 用户确认增量基线
+
+- 用户授权在 T03 既有 A01–A13 基础上实施 A2-01 至 A2-06：本应用电池行为控制与返回刷新；多段回复问题排查；AskUser 问题/选项分列普通气泡且不重复附加 `Suggested options`；聊天 Markdown 长按选择复制；App 主会话对话完成授权后的定时任务增改、停启、删除和立即执行免二次确认（手动 UI 既有确认不变）；修复自然语言定时任务；工具发现/契约按 Spec 增补对齐。
+- A2-06 的 ToolQuery 门槛仅限可插拔工具；基础内建工具沿用自身授权。A2-07 至 A2-23 按用户确认已有实现、待验证，可并行检查并复用有效证据，不设串行阻塞。失败项按负责人修复并做受影响路径复验。
+- A2-09 本批仅验证暂停、恢复和 Steering 的宿主行为，不要求 UI 或跨进程验证；该 UI/跨进程范围留在 Alpha.3。A2-17 后台行为可在未登录 QQ 的情形验证。
+- A2-23 验证 Alpha.1 覆盖至 Alpha.2；两者使用同一 JSONL 方案，现有聊天记录须保留。旧 v10 升级清历史规则不适用于该覆盖路径。
+- 后续批次按本次用户决定：Alpha.3 补齐除真实 QQ 登录外的剩余功能，包括平台明确退出后的手动一键启动；Stable 需完成真实 QQ 登录及 T03 整包验收。本记录只更新工作包范围，不代表上述增量已实施、验收或发布。
+
+## 2026-12-12 · Alpha.2 内部候选基线证据
+
+- 在基线 `13a2259` 执行 `:app:assembleDebug :app:assembleDebugAndroidTest --offline`，构建成功。Android 16 / API 36 Flyme 隔离用户上，AndroidJUnitRunner 汇总 `OK (21 tests)`，33.307 秒；其中 20 项实际执行通过，`ScheduledTaskHostIntegrationTest#runNowPersistsOnceAndWaitsForTheBusyMainSession` 因 `t02ScheduleProbe` 前置条件未开启而由 `assumeTrue` 跳过，不能计为通过，待带真实签名 fixture 定向复验。
+- 本轮选择器还包括 `ScheduledTaskHostIntegrationTest#canonicalAppMainStampFlowsThroughCoreAndPersonalRouteCannotSpoofIt`、`#timeAwarenessPreferenceDefaultsOnAndSurvivesServiceRecreation`、`session.PlatformMessageNotificationProducerTest`、`runtime.background.PlatformNotificationActivityRouteTest`、`diagnostics.AndroidDiagnosticExportServiceTest`、`DiagnosticsPageTest` 和 `AskUserChatUiTest`。这些是候选仪器证据，不自动关闭 Alpha.2 Checklist 项，也不代表真实 LLM 或真实 QQ 验收。
+- 在同一 Android 16 / API 36 环境通过 Intent action `android.settings.VIEW_ADVANCED_POWER_USAGE_DETAIL` 并以本应用 `package:` 为目标，实际进入该应用耗电详情；系统页可见后台使用以及“优化/无限制”状态。此操作仅支持 A2-01 的系统设置目标已核对；未验证返回 App 后的状态刷新，故不关闭 A2-01 Checklist。
+
+## 2026-12-12 · Alpha Debug 聊天 Markdown 与后台设置页面候选实测
+
+- 在独立页面工作树 Alpha Debug 设备运行 `ChatMarkdownUiTest` 与 `BackgroundSettingsUiTest`；AndroidJUnitRunner `-w -r` 返回 `6/6` 通过，无跳过。
+- 聊天 Markdown 测试通过真实消息气泡长按后由测试 toolbar 触发复制原文；未覆盖厂商原生选择菜单。背景设置页面测试为独立候选，不代表上文 `13a2259` 整包候选，也未执行 Alpha.1 到 Alpha.2 正式签名覆盖升级。
+- 该结果作为 A2-03 / A2-01 的组件级候选证据，覆盖边界按上文记录；不据此关闭 Alpha.2 Checklist，不代表整包或用户验收完成。
+
+## 2026-12-12 · 定时插件签名仪器夹具
+
+- 首次离线打包因当前进程未设置 `ANDROID_HOME` 而失败，未生成插件包；确认已有 SDK 目录后，仅在重试进程临时设置该变量，未写入 `local.properties`。随后以 `scripts/package-plugin.ps1 -Offline` 成功完成 `packagePluginDex`，Gradle `BUILD SUCCESSFUL`。
+- 为仪器注入新生成的合成 RSA 测试密钥，使用身份 `synthetic.elymbot.tests` / `scheduled-tasks` / `0.0.1-probe` / `host-api-test-1` / `arm64-v8a`，入口 `com.elymbot.android.plugins.tasks.ScheduledTasksPluginEntrypoint`。测试私钥仅暂存于系统临时目录，打包完成后删除；只交付公钥 DER。
+- 产物位于 `build/outputs/t03a-baseline/`：`scheduled-tasks-probe.elymbot-plugin`（179,210 字节，SHA-256 `49F715472D57503F841AF808DE799B09779539C6EFC1CFB29F9A9749D46F2927`）与 `probe-publisher-public.der`（294 字节，SHA-256 `16CB74C7F3E366FE8B0FB18633E8FC470EEDE85DB50480BD410D09A3DF9A0044`）。已核对清单身份，并使用 DER 公钥验证包内签名通过；无临时 RSA 密钥目录残留。
+- 本轮只构建并静态核对夹具，未执行 ADB 或设备安装。`runNowPersistsOnceAndWaitsForTheBusyMainSession` 的设备复验仍待总控执行；该测试夹具不是官方发布插件，不进入 Alpha/Stable。
