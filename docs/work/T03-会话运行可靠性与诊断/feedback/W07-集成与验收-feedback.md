@@ -164,20 +164,20 @@
 | Checklist | 结果 | 证据及缺口 |
 | --- | --- | --- |
 | A2-07 积压重试 | 通过，可勾选 | `ReplyHostIntegrationTest#missingTextModelPersistsThreeInputsAndOneRetryUsesEachOnce` 与 `#missingModelBacklogSurvivesSessionReopenAndNewInputCompletesThroughReply` 均通过；覆盖三条输入各保存一次、单次重试及重开后积压接续。 |
-| A2-08 独立队列 | 未验 | 本轮没有两个会话并发推进、其中一个挂起而另一个继续的选择器。 |
+| A2-08 独立队列 | 未验，含失败 | signed-int8 的 `AppTurnControlIntegrationTest#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 未完成：B 会话 turn 1 为 `FAILED:PROTOCOL`，等待 `COMPLETED` 超时，不能证明挂起的 A 会话期间 B 独立完成。 |
 | A2-09 暂停、恢复与 Steering 宿主 | 通过，可勾选 | `AppTurnControlIntegrationTest#appPauseResumeAndSteerStayOnOneTurnAndProjectSteerOnce` 通过；与已通过的 T03.02 Core 控制回归合并覆盖同一 Turn、取消优先和未开始调用闭合。此结论仅限宿主层。 |
-| A2-10 AskUser 问答 | 未验，含失败 | 三个 AskUser UI 选择器通过；`normalRunningStaysStopOnlyWhileAskUserShowsLeftStopRightSendAndBlankGuard` 失败，且本轮未闭合所有授权者/迟到答案条件。 |
+| A2-10 AskUser 问答 | 未验，含失败 | 既有 UI 选择器覆盖展示和按钮；signed-int8 的宿主 AskUser 测试在 B turn 1 `FAILED:PROTOCOL` 后超时，未到达 A 的选项与自由文本回答闭环。`#appLateAnswerAfterStopDoesNotResumeTheStoppedTurn` 的新 turn 2 也为 `FAILED:PROTOCOL`，因此迟到答案场景未验收。 |
 | A2-11 `/status` | 通过，可勾选 | `AppStatusCommandIntegrationTest#statusCommandUsesAppHostSnapshotAndDoesNotCallModelOrWriteHistory` 通过；覆盖空闲、运行、暂停、等待问答状态，确认不调用模型、不改写历史。 |
 | A2-12 `/compact` | 通过，可勾选 | `AppCompactCommandIntegrationTest` 五项均通过，覆盖严格降幅与 HistoryRead、无安全前缀/无降幅、运行态拒绝及用户取消/Stop 取消。 |
-| A2-13 工具查询熔断 | 未验 | 既有 A07 Core 回归覆盖通用工具失败/停滞熔断，但本轮未注入 ToolQuery 连续失败或无进展的专门选择器，不能据通用熔断关闭该项。 |
+| A2-13 工具查询熔断 | 当时未验，现由下文补充证据更新 | 该表记录此前验收快照：当时未注入 ToolQuery 连续失败或无进展的专门选择器；2026-12-12 的专门 Core Runtime 测试见下文。 |
 | A2-14 只读文件 | 未验 | 本轮无正式只读工具路径授权、越界拒绝、分页或取消验证。 |
 | A2-15 大结果缓存 | 未验 | 本轮无大结果引用回读、活跃引用保护及闲置回收验证。 |
 | A2-16 回执 | 未验，含失败 | `delivery` 组 18/19 通过；回执目标列表失败项仍未修复，且失败/未知副作用/迟到回执各条件未形成完整闭环。 |
 | A2-17 后台运行 | 未验 | 本轮没有后台服务、锁屏恢复或停止后不自启验证；A2-01 电池设置页操作不替代后台运行验收。 |
 | A2-18 通知 | 未验 | 既有 `13a2259` 候选的通知生产者与冷/热路由选择器通过，但未覆盖本 Checklist 所需的通知显隐条件、合并及设备通知呈现，保持未勾选。 |
-| A2-19 本地预检 | 未验 | 既有诊断页候选覆盖检查项展示，但未从正式入口闭合无模型/离线、无模型调用及无聊天写入的完整条件。 |
-| A2-20 智能诊断 | 未验 | 既有诊断页候选以记录型模型网关验证点击触发和内联结果；未完整核对脱敏请求范围和聊天隔离，不能关闭复合项。 |
-| A2-21 诊断导出 | 未验 | 既有诊断页/导出服务候选覆盖预览、保存、分享、复制和 Issue 动作的一部分；未解包核验实际导出物的完整敏感信息排除条件。 |
+| A2-19 本地预检 | 通过，可勾选 | Android 16 / API 36 真机从「设置 → 常见问题 → 问题诊断」进入，无模型时显示模型、通知权限和电池三项待处理及配置入口。`DiagnosticPipelineTest#localRefreshAndExportDoNotCallTheModel` 与诊断快照/会话隔离代码核对支持本地预检不请求模型、不写聊天历史；`DiagnosticsPageTest#missingModelDisablesSmartDiagnosisWhileExportActionsAndHandleLifecycleWork` 复验无模型禁用状态。 |
+| A2-20 智能诊断 | 通过，可勾选 | `DiagnosticsPageTest#smartDiagnosisCallsModelOnlyOnExplicitButtonClickAndRendersInlineResult` 在记录网关下验证只有点击才请求且结果留在诊断页；`DiagnosticPipelineTest#smartDiagnosisUsesOneRedactedToolFreeTextRequestAndBoundsConclusion` 验证单次脱敏、无工具请求和有界结论。诊断服务与会话历史隔离；无模型状态由前述页面选择器覆盖。此处使用记录网关，不是外部真实模型验收。 |
+| A2-21 诊断导出 | 通过，可勾选 | Android 16 / API 36 真机预览 ZIP 为 799 B，含 `diagnostics.md` 882 B 与 `runtime.log` 0 B；解包 CRC 正常，敏感信息筛查仅见时间戳。SAF 实际保存文件为 799 B，完成核对后删除。`DiagnosticsPageTest#missingModelDisablesSmartDiagnosisWhileExportActionsAndHandleLifecycleWork` 覆盖保存、复制 Markdown、Issue 预填和分享入口；`AndroidDiagnosticExportServiceTest#sharedExportSurvivesHandleReleaseAndCleanupForDelayedProviderRead` 覆盖分享 URI/句柄生命周期。页面动作使用记录适配器；Issue 和分享仅验证入口，没有外发或提交。 |
 | A2-22 缓存底层 | 未验 | 本轮未并发覆盖工具、附件、日志/容器和诊断导出引用的缓存保护与回收。 |
 
 ### A2-01 电池设置页补充证据
@@ -190,3 +190,15 @@
 - `reply-int4.log` 使用 AndroidTest APK SHA-256 `71B425A7582B53B3BDC8B4A3DC43D3D98DB6EAFD7ECF79D6E4FBE3B5A69B4145`，`ChatMarkdownUiTest#longPressCopiesOnlySelectedRenderedMarkdownWord` 返回 `OK (1 test)`；选中的粗体词经标准 Copy 后仅复制 `bold`。不覆盖厂商菜单行为。
 - `signed-int4.log` 同为脚本模型，Runner `OK (2 tests)`：`ScheduledTaskHostIntegrationTest#appMainNaturalLanguageTaskDiscoveryCreateUpdateAndMissingTimePrerequisite` 与此前失败的 `#runNowPersistsOnceAndWaitsForTheBusyMainSession` 均通过。对应 AndroidTest APK SHA-256 为 `71B425A7582B53B3BDC8B4A3DC43D3D98DB6EAFD7ECF79D6E4FBE3B5A69B4145`；不代表真实 LLM 交互。
 - 上述轮次是普通 Debug App 的 Android 16 / API 36 仪器复验，使用脚本模型和合成夹具。首轮 `controls-int1.log`、`signed-int1.log` 与 `delivery-int1.log` 失败快照保留为历史，int2/int4 仅表明相关选择器后续通过；不代表正式聊天页全验、真实模型/QQ 验收或 Alpha 正式签名覆盖升级。A2-02/A2-03/A2-04/A2-05 的 Checklist 是否关闭仍以各自完整验收条件为准。
+
+## 2026-12-12 · A2-13 熔断、int5 与 live2 补充证据
+
+- **A2-13 Core Runtime 熔断**：`ReActAgentRuntimeTest` 全类通过 85/85，0 失败、0 错误、0 跳过。新增 `repeatedToolQueryFailuresFuseToOneReplyOnlyCloseout` 注入连续 ToolQuery 参数拒绝并在同一批次加入阈值后的额外查询，核对其被受控闭合、失败结果配对、收尾请求只暴露 `reply` 且只提交一次；`repeatedSuccessfulToolQueriesFuseAsNoProgressBeforeOneReplyCloseout` 验证相同的可用目录响应重复六次后给出无进展指引、只提供一次 `reply` 收尾并只提交一次。FakeGateway 驱动实际 `ReActAgentRuntime`/`ToolRegistry`，属于 Core JVM 行为验证。详细证据见 [W01 A2 工具边界 Feedback](W01-A2-工具边界-feedback.md)。Checklist A2-13 已据此勾选；不代表 Android 端到端或真实模型验收。
+- **签名插件 int5**：Android 16 真机 AndroidJUnitRunner `OK (2 tests)`；`ScheduledTaskHostIntegrationTest#appMainNaturalLanguageTaskDiscoveryCreateUpdateAndMissingTimePrerequisite` 与 `#runNowPersistsOnceAndWaitsForTheBusyMainSession` 通过。使用签名合成插件夹具及脚本模型；不代表真实 LLM 路径。
+- **真实模型 live2**：`LiveTaskDiscoveryTest#createsAndUpdatesReminderWithLiveModel` 采用测试自定的本地上限，最多允许 8 次请求；这不是模型服务商配额。实际 8 次均收到 HTTP 200，第 9 次在测试端预算 guard 被本地拦截，未转发。模型响应中观察到的工具调用名包括 `ToolQuery`、`ScheduledTasks`、`reply`；该轮最终为 `FAILED / PROTOCOL`，没有确认任务持久化，也不能据此关闭 A2-05。详见 [W03 A2-05 真实模型 Feedback](W03-A2-真实模型-feedback.md)。
+
+## 2026-12-13 · 调度、诊断与宿主控制复验
+
+- **定时任务调度刷新**：静态复核 `observeScheduledTaskMutations` 只包装当前 active 的 ScheduledTasks 插件注册；对成功且执行身份仍匹配的非 `list` 操作在 `NonCancellable` 中刷新调度，创建任务卡片仍保留 canonical App 主会话授权条件。`ScheduledTaskHostIntegrationTest` 合成路径覆盖 update 精确 wake、pause/resume 分别替换 wake、delete 清空 wake；signed-int8 的 `#appMainNaturalLanguageTaskDiscoveryCreateUpdateAndMissingTimePrerequisite` 返回 `STATUS_CODE 0`。真实模型 live3 新建/修改同一任务至 revision 2、16:00 的持久化断言通过，但实际 wake 仍为 07:00Z（期望 08:00Z），故失败。调度刷新修复后的 live4 通过：9 次上游请求均为 HTTP 200，同一 task ID 更新至 revision 2、16:00，记录型调度器的 wake 也为 16:00。详细轮次见 [W03 A2-05 真实模型 Feedback](W03-A2-真实模型-feedback.md)。A2-05 仍不勾：live4 验证的是明确时间的创建/修改，未验证缺少必要时间信息时只追问、不创建或误改。
+- **诊断 A2-19 至 A2-21**：diag-int6 三项 Android 16 / API 36 仪器选择器通过：无模型下禁用智能诊断并验证导出操作与句柄生命周期；显式点击后才请求记录网关并在页内显示结论；延迟 Provider 读取期间共享导出在句柄释放及清理后仍可读取。结合本地预检和智能诊断 JVM 管线的既有脱敏、无请求证据，以及真机 SAF ZIP 检查，Checklist A2-19/20/21 已勾选。模型交互用记录网关；Issue 和分享仅核对动作入口，没有实际外发或提交。
+- **宿主控制失败**：signed-int8 的 `AppTurnControlIntegrationTest#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 中 B turn 1 以 `FAILED:PROTOCOL` 结束，后续 `turn-status-COMPLETED` 等待超时；`#appLateAnswerAfterStopDoesNotResumeTheStoppedTurn` 的新 turn 2 同样以 `FAILED:PROTOCOL` 结束后超时。静态定位表明裸 `STOP` 非空文本会触发 Runtime 的 missing-reply correction；fake gateway 后续分支没有按该请求脚本化，导致协议失败。第一项测试 A 的最终 fake 响应也走同一裸文本路径。应先修正 fake 响应/后续脚本并复验；A2-08/A2-10 保持未勾选。此结论不改变已通过的 A2-09 pause/resume/steer 证据。

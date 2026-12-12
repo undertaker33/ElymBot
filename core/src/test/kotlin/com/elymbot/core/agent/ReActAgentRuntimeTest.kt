@@ -1507,6 +1507,190 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
+    fun repeatedToolQueryFailuresFuseToOneReplyOnlyCloseout() = runTest {
+        val identity = ToolInstallationIdentity("query-fuse-plugin", "query-fuse-instance")
+        val source = RecordingTool("query-fuse-target", mutableListOf())
+        val policy = object : ToolAccessPolicy {
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean = owner == ToolRegistrationOwner.Host || owner == ToolRegistrationOwner.Plugin(identity)
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision = if (canAdvertise(definition, owner, context)) {
+                ToolAccessDecision.Allowed
+            } else {
+                ToolAccessDecision.Rejected(ToolAccessDenial.HOST_AUTHORITY_REQUIRED)
+            }
+        }
+        val submissions = mutableListOf<ReplySubmission>()
+        var replyCalls = 0
+        val gateway = FakeGateway { call, modelRequest ->
+            if (call == 4) {
+                assertTrue(modelRequest.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                    .any { it.value.contains("Several tool calls have failed in a row") })
+            }
+            if (call == 6) {
+                assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                assertTrue(modelRequest.messages.any { message ->
+                    message.toolCallId == "query-after-fuse" &&
+                        message.content.filterIsInstance<ModelContentPart.Text>()
+                            .any { it.value.contains("closed after the repeated tool-failure stop threshold") }
+                })
+                replyCalls += 1
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall(
+                                    "query-fuse-reply",
+                                    "reply",
+                                    """{"messages":[{"text":"Tool discovery could not be completed."}]}""",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            } else {
+                assertTrue(modelRequest.tools.any { it.name == ToolQueryToolSource.TOOL_NAME })
+                val queryCall = ModelToolCall(
+                    if (call == 5) "query-failure-5" else "query-failure-$call",
+                    ToolQueryToolSource.TOOL_NAME,
+                    """{"unsupported":true}""",
+                )
+                val calls = if (call == 5) {
+                    listOf(queryCall, ModelToolCall("query-after-fuse", ToolQueryToolSource.TOOL_NAME, "{}"))
+                } else {
+                    listOf(queryCall)
+                }
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, calls)) }
+            }
+        }
+        val input = request(
+            replySubmitter = ReplySubmitter { submission ->
+                submissions += submission
+                ReplySubmissionResult.Accepted(listOf("query-fuse-delivery"))
+            },
+        ).copy(
+            toolScope = ToolScope.MAIN_SESSION,
+            toolRegistrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(identity))),
+            toolAccessPolicy = policy,
+        )
+
+        val events = runtime(gateway, maxModelCalls = 12, maxToolCalls = 24).run(input).toList()
+        val closeout = gateway.requests.last()
+        val queryFailureResults = (1..5).map { callId ->
+            closeout.messages.single { it.role == ModelRole.TOOL && it.toolCallId == "query-failure-$callId" }
+        }
+
+        assertTrue(queryFailureResults.all { message ->
+            message.content.filterIsInstance<ModelContentPart.Text>()
+                .any { it.value.contains("arguments contains an unsupported field") }
+        })
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(6, gateway.requests.size)
+        assertEquals(1, replyCalls)
+        assertEquals(1, submissions.size)
+    }
+
+    @Test
+    fun repeatedSuccessfulToolQueriesFuseAsNoProgressBeforeOneReplyCloseout() = runTest {
+        val identity = ToolInstallationIdentity("query-stagnation-plugin", "query-stagnation-instance")
+        val source = RecordingTool("query-stagnation-target", mutableListOf())
+        val policy = object : ToolAccessPolicy {
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean = owner == ToolRegistrationOwner.Host || owner == ToolRegistrationOwner.Plugin(identity)
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision = if (canAdvertise(definition, owner, context)) {
+                ToolAccessDecision.Allowed
+            } else {
+                ToolAccessDecision.Rejected(ToolAccessDenial.HOST_AUTHORITY_REQUIRED)
+            }
+        }
+        val submissions = mutableListOf<ReplySubmission>()
+        var replyCalls = 0
+        val gateway = FakeGateway { call, modelRequest ->
+            if (call == 5) {
+                assertTrue(modelRequest.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                    .any { it.value.contains("repeat a short cycle") })
+            }
+            if (call == 7) {
+                assertEquals(listOf("reply"), modelRequest.tools.map { it.name })
+                assertTrue(modelRequest.messages.flatMap { it.content.filterIsInstance<ModelContentPart.Text>() }
+                    .any { it.value.contains("single reserved final response step") })
+                replyCalls += 1
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall(
+                                    "query-stagnation-reply",
+                                    "reply",
+                                    """{"messages":[{"text":"The tool catalog did not change."}]}""",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            } else {
+                assertTrue(modelRequest.tools.any { it.name == ToolQueryToolSource.TOOL_NAME })
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(
+                                ModelToolCall(
+                                    "query-no-progress-$call",
+                                    ToolQueryToolSource.TOOL_NAME,
+                                    "{}",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+        val input = request(
+            replySubmitter = ReplySubmitter { submission ->
+                submissions += submission
+                ReplySubmissionResult.Accepted(listOf("query-stagnation-delivery"))
+            },
+        ).copy(
+            toolScope = ToolScope.MAIN_SESSION,
+            toolRegistrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(identity))),
+            toolAccessPolicy = policy,
+        )
+
+        val events = runtime(gateway, maxModelCalls = 12, maxToolCalls = 24).run(input).toList()
+        val repeatedQueryResults = gateway.requests.drop(1).map { modelRequest ->
+            modelRequest.messages.last { it.role == ModelRole.TOOL }
+                .content.filterIsInstance<ModelContentPart.Text>()
+                .single().value
+        }
+
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(7, gateway.requests.size)
+        assertEquals(6, repeatedQueryResults.size)
+        assertEquals(1, repeatedQueryResults.distinct().size)
+        assertTrue(repeatedQueryResults.all { it.contains("\"status\":\"available\"") })
+        assertEquals(1, replyCalls)
+        assertEquals(1, submissions.size)
+    }
+
+    @Test
     fun successBeforeFailureInOneBatchDoesNotEraseTheTrailingFailureStreak() = runTest {
         val gateway = FakeGateway { call, modelRequest ->
             when (call) {
