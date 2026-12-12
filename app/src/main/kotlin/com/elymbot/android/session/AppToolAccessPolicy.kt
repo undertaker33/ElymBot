@@ -2,6 +2,7 @@ package com.elymbot.android.session
 
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.contract.BuiltInOnlyToolAccessPolicy
+import com.elymbot.core.contract.ScheduledTaskManagementOrigin
 import com.elymbot.core.contract.ToolAccessContext
 import com.elymbot.core.contract.ToolAccessDecision
 import com.elymbot.core.contract.ToolAccessDenial
@@ -47,6 +48,7 @@ internal class AppToolAccessPolicy(
         val origin = context.inputMessage?.origin ?: return false
         return context.scope == ToolScope.MAIN_SESSION &&
             context.sessionId == MAIN_SESSION_ID &&
+            context.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.APP_MAIN &&
             origin.channelId == APP_CHANNEL_ID &&
             origin.conversationId == MAIN_SESSION_ID &&
             origin.actorId == APP_USER_ID

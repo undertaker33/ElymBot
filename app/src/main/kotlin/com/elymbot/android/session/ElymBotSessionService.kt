@@ -195,6 +195,7 @@ import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.ScheduledTaskAction
 import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskRejection
+import com.elymbot.core.contract.ScheduledTaskManagementOrigin
 import com.elymbot.core.contract.ScheduledTaskSnapshotResult
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ScheduledTaskRunFailureKind
@@ -3699,8 +3700,24 @@ class ElymBotSessionService internal constructor(
                 val executionId = UUID.randomUUID().toString()
                 val attemptId = UUID.randomUUID().toString()
                 val prepared = repository.database.withTransaction {
-                    val current = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
+                    val conversations = repository.database.conversationDao()
+                    val current = conversations.get(sessionId) ?: fail(UiIssue.InvalidInput)
                     if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
+                    val main = conversations.getMain()
+                    val scheduledTaskManagementOrigin = if (
+                        conversations.countMain() == 1 &&
+                        current.id == MAIN_SESSION_ID &&
+                        current.kind == SESSION_KIND_MAIN &&
+                        current.mainKey == MAIN_SESSION_ID &&
+                        main != null &&
+                        main.id == current.id &&
+                        main.kind == SESSION_KIND_MAIN &&
+                        main.mainKey == MAIN_SESSION_ID
+                    ) {
+                        ScheduledTaskManagementOrigin.APP_MAIN
+                    } else {
+                        null
+                    }
                     val persona = repository.database.personaDao().get(current.personaId) ?: fail(UiIssue.InvalidInput)
                     val now = System.currentTimeMillis()
                     repository.database.replyDeliveryDao().cancelPendingForSession(sessionId, now)
@@ -3763,7 +3780,13 @@ class ElymBotSessionService internal constructor(
                             lastActivityAt = System.currentTimeMillis(),
                         ),
                     )
-                    StartTurn(turn, userMessageId, PersonaPrompt(persona.id, persona.name, persona.prompt), current.kind)
+                    StartTurn(
+                        turn,
+                        userMessageId,
+                        PersonaPrompt(persona.id, persona.name, persona.prompt),
+                        current.kind,
+                        scheduledTaskManagementOrigin = scheduledTaskManagementOrigin,
+                    )
                 }
                 persistedTurn = prepared.turn
                 repository.reconcileHistoryProjectionOutbox(sessionId)
@@ -3773,6 +3796,13 @@ class ElymBotSessionService internal constructor(
                 importedLease?.close()
                 importedLease = null
                 importedPath = null
+                val appTurnInitiator = AgentTurnInitiator(
+                    route = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID),
+                    messageId = prepared.userMessageId,
+                )
+                val authorizedTurnInitiator = prepared.scheduledTaskManagementOrigin?.let { origin ->
+                    appTurnInitiator.withHostScheduledTaskManagementOrigin(origin)
+                } ?: appTurnInitiator
                 launchExecution(
                     session,
                     prepared.turn,
@@ -3780,10 +3810,7 @@ class ElymBotSessionService internal constructor(
                     snapshot,
                     prepared.persona,
                     prepared.kind,
-                    turnInitiator = AgentTurnInitiator(
-                        route = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID),
-                        messageId = prepared.userMessageId,
-                    ),
+                    turnInitiator = authorizedTurnInitiator,
                 )
             } catch (failure: Throwable) {
                 val savedTurn = persistedTurn
@@ -6244,6 +6271,7 @@ class ElymBotSessionService internal constructor(
         val persona: PersonaPrompt,
         val kind: String,
         val transferredAssetPaths: List<String> = emptyList(),
+        val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin? = null,
     )
 
     private data class InboundAcceptResult(
