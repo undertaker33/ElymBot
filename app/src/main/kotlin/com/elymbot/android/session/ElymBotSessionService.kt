@@ -4725,7 +4725,7 @@ class ElymBotSessionService internal constructor(
             } else {
                 registeredTools.filterNot(::isScheduledTaskRegistration)
             }
-            val requestToolRegistrations = observeScheduledTaskCreates(modelPluginRegistrations).toMutableList()
+            val requestToolRegistrations = observeScheduledTaskMutations(modelPluginRegistrations).toMutableList()
             if (timeAwarenessForTurn) requestToolRegistrations += ToolRegistration(CurrentTimeToolSource())
             val normalizedPlatformSegments = execution.platformInboxId
                 ?.let { repository.database.platformRouteDao().inboundSegments(it) }
@@ -6612,7 +6612,7 @@ class ElymBotSessionService internal constructor(
             registration.source.definition.id == SCHEDULED_TASK_TOOL_ID
     }
 
-    private fun observeScheduledTaskCreates(registrations: List<ToolRegistration>): List<ToolRegistration> {
+    private fun observeScheduledTaskMutations(registrations: List<ToolRegistration>): List<ToolRegistration> {
         val manager = pluginRuntimeManager ?: return registrations
         val host = scheduledTaskHost ?: return registrations
         return registrations.map { registration ->
@@ -6633,17 +6633,28 @@ class ElymBotSessionService internal constructor(
                     ): ToolExecutionResult {
                         val result = source.execute(call, context, onProgress)
                         val savedTask = result.savedScheduledTaskOrNull()
-                        if (savedTask != null && isAuthorizedMainTaskCreate(owner, call, context) && manager.isActive(owner)) {
+                        val persistCreatedTaskCard = savedTask != null &&
+                            isAuthorizedMainTaskCreate(owner, call, context) && manager.isActive(owner)
+                        val refreshTaskSchedule = result.status == ToolResultStatus.SUCCESS &&
+                            call.name == SCHEDULED_TASK_TOOL_NAME &&
+                            call.scheduledTaskAction()?.let { it != SCHEDULED_TASK_LIST_ACTION } == true &&
+                            context.installationIdentity == owner &&
+                            manager.isActive(owner)
+                        if (persistCreatedTaskCard || refreshTaskSchedule) {
                             withContext(NonCancellable) {
-                                try {
-                                    persistScheduledTaskCard(owner, context, call, savedTask)
-                                } catch (_: Exception) {
-                                    // Keep the successful tool result so retrying cannot create a second task.
+                                if (persistCreatedTaskCard && manager.isActive(owner)) {
+                                    try {
+                                        persistScheduledTaskCard(owner, context, call, requireNotNull(savedTask))
+                                    } catch (_: Exception) {
+                                        // Keep the successful tool result so retrying cannot create a second task.
+                                    }
                                 }
-                                try {
-                                    host.refreshSchedule()
-                                } catch (_: Exception) {
-                                    // The plugin already confirmed the create; host refresh cannot turn it into a failure.
+                                if (refreshTaskSchedule && manager.isActive(owner)) {
+                                    try {
+                                        host.refreshSchedule()
+                                    } catch (_: Exception) {
+                                        // A committed action cannot be turned into a tool failure by a wake refresh.
+                                    }
                                 }
                             }
                         }

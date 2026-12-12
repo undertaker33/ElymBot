@@ -688,6 +688,8 @@ class ScheduledTaskHostIntegrationTest {
         val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val createInput = "Every day at 09:00 starting tomorrow, remind me to drink water."
         val updateInput = "Move my daily drink water reminder to 10:30 local time."
+        val lifecycleInput = "Pause and then resume my daily drink water reminder."
+        val deleteInput = "Delete my daily drink water reminder."
         val createStart = LocalDateTime.now().plusDays(1).withHour(9).withMinute(0).withSecond(0).withNano(0)
         val updateStart = createStart.withHour(10).withMinute(30)
         var scriptedStep = 0
@@ -781,11 +783,49 @@ class ScheduledTaskHostIntegrationTest {
                 }
                 8 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
                 9 -> {
+                    assertTrue(request.containsUserText(lifecycleInput))
+                    assertTrue(request.tools.any { it.name == "ToolQuery" })
+                    toolCall("lifecycle-query", "ToolQuery", "{}")
+                }
+                10 -> {
+                    assertTrue(request.toolResultText("lifecycle-query").contains("\"status\":\"available\""))
+                    assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                    val taskId = requireNotNull(createdTaskId)
+                    val pause = JSONObject()
+                        .put("action", "pause")
+                        .put("taskId", taskId)
+                        .put("expectedRevision", 2)
+                    val resume = JSONObject()
+                        .put("action", "resume")
+                        .put("taskId", taskId)
+                        .put("expectedRevision", 3)
+                    ModelResponse(
+                        text = "",
+                        finishReason = ModelFinishReason.TOOL_CALLS,
+                        toolCalls = listOf(
+                            ModelToolCall("lifecycle-pause", "ScheduledTasks", pause.toString()),
+                            ModelToolCall("lifecycle-resume", "ScheduledTasks", resume.toString()),
+                        ),
+                    )
+                }
+                11 -> {
+                    val paused = JSONObject(request.toolResultText("lifecycle-pause"))
+                    assertEquals("SAVED", paused.getString("status"))
+                    assertEquals(3L, paused.getJSONObject("task").getLong("revision"))
+                    assertFalse(paused.getJSONObject("task").getBoolean("enabled"))
+                    val resumed = JSONObject(request.toolResultText("lifecycle-resume"))
+                    assertEquals("SAVED", resumed.getString("status"))
+                    assertEquals(4L, resumed.getJSONObject("task").getLong("revision"))
+                    assertTrue(resumed.getJSONObject("task").getBoolean("enabled"))
+                    toolCall("lifecycle-reply", "reply", """{"messages":[{"text":"Reminder resumed."}]}""")
+                }
+                12 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                13 -> {
                     assertTrue(request.tools.any { it.name == "ToolQuery" })
                     assertFalse(request.tools.any { it.name == "ScheduledTasks" })
                     toolCall("missing-time-query", "ToolQuery", "{}")
                 }
-                10 -> {
+                14 -> {
                     val discovery = request.toolResultText("missing-time-query")
                     assertTrue(discovery.contains("\"status\":\"precondition_missing\""))
                     assertTrue(discovery.contains("time awareness", ignoreCase = true))
@@ -793,13 +833,13 @@ class ScheduledTaskHostIntegrationTest {
                     assertFalse(request.tools.any { it.name == "ScheduledTasks" })
                     toolCall("missing-time-reply", "reply", """{"messages":[{"text":"Enable time awareness first."}]}""")
                 }
-                11 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                12 -> {
+                15 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                16 -> {
                     assertTrue(request.tools.any { it.name == "ToolQuery" })
                     assertFalse(request.tools.any { it.name == "ScheduledTasks" })
                     toolCall("disabled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
                 }
-                13 -> {
+                17 -> {
                     val discovery = request.toolResultText("disabled-query")
                     assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
                     assertTrue(discovery.contains("\"status\":\"disabled\""))
@@ -808,13 +848,34 @@ class ScheduledTaskHostIntegrationTest {
                     assertFalse(request.tools.any { it.name == "ScheduledTasks" })
                     toolCall("disabled-reply", "reply", """{"messages":[{"text":"Scheduled Tasks is disabled."}]}""")
                 }
-                14 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                15 -> {
+                18 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                19 -> {
+                    assertTrue(request.containsUserText(deleteInput))
+                    assertTrue(request.tools.any { it.name == "ToolQuery" })
+                    toolCall("delete-query", "ToolQuery", "{}")
+                }
+                20 -> {
+                    assertTrue(request.toolResultText("delete-query").contains("\"status\":\"available\""))
+                    assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                    val delete = JSONObject()
+                        .put("action", "delete")
+                        .put("taskId", requireNotNull(createdTaskId))
+                        .put("expectedRevision", 4)
+                    toolCall("delete-task", "ScheduledTasks", delete.toString())
+                }
+                21 -> {
+                    val result = JSONObject(request.toolResultText("delete-task"))
+                    assertEquals("DELETED", result.getString("status"))
+                    assertEquals(requireNotNull(createdTaskId), result.getString("taskId"))
+                    toolCall("delete-reply", "reply", """{"messages":[{"text":"Reminder deleted."}]}""")
+                }
+                22 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                23 -> {
                     assertTrue(request.tools.any { it.name == "ToolQuery" })
                     assertFalse(request.tools.any { it.name == "ScheduledTasks" })
                     toolCall("uninstalled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
                 }
-                16 -> {
+                24 -> {
                     val discovery = request.toolResultText("uninstalled-query")
                     assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
                     assertTrue(discovery.contains("\"status\":\"uninstalled\""))
@@ -823,7 +884,7 @@ class ScheduledTaskHostIntegrationTest {
                     assertFalse(request.tools.any { it.name == "ScheduledTasks" })
                     toolCall("uninstalled-reply", "reply", """{"messages":[{"text":"Scheduled Tasks is uninstalled."}]}""")
                 }
-                17 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                25 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
                 else -> error("Unexpected scheduled task model request $scriptedStep")
             }
 
@@ -935,18 +996,35 @@ class ScheduledTaskHostIntegrationTest {
             assertEquals(updateStart, updated.startLocalDateTime)
             assertEquals(created.title, updated.title)
             assertEquals(created.prompt, updated.prompt)
+            val expectedUpdatedWake = updateStart.atZone(ZoneId.systemDefault()).toInstant()
+            assertEquals(expectedUpdatedWake, scheduler.scheduledAt.last())
+            assertEquals(ScheduledTaskScheduleMode.REPLACE, scheduler.modes.last())
+
+            val lifecycleScheduleStart = scheduler.scheduledAt.size
+            service.send(main.id, lifecycleInput, null)
+            awaitCompletedTurn(database, main.id, 3L)
+            assertTrue(
+                "Pause and resume each replace the scheduled wake",
+                scheduler.scheduledAt.drop(lifecycleScheduleStart) == listOf(null, expectedUpdatedWake) &&
+                    scheduler.modes.drop(lifecycleScheduleStart) == List(2) { ScheduledTaskScheduleMode.REPLACE },
+            )
+            val afterLifecycle = (service.scheduledTasksSnapshot(main.id, created.id)
+                as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
+            assertEquals(4L, afterLifecycle.revision)
+            assertTrue(afterLifecycle.enabled)
+            assertEquals(updateStart, afterLifecycle.startLocalDateTime)
 
             service.setTimeAwarenessEnabled(false)
             assertFalse(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
             service.send(main.id, "Create a reminder tomorrow at noon.", null)
-            awaitCompletedTurn(database, main.id, 3L)
+            awaitCompletedTurn(database, main.id, 4L)
             val afterMissingPrecondition = (service.scheduledTasksSnapshot(main.id, created.id)
                 as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
-            assertEquals(updated, afterMissingPrecondition)
+            assertEquals(afterLifecycle, afterMissingPrecondition)
             assertFalse(historyStore.messages(main.id).any {
                 "precondition_missing" in it.text || "unknown_or_uninstalled" in it.text
             })
-            assertEquals(12, scriptedStep)
+            assertEquals(16, scriptedStep)
 
             val registration = runtimeManager.activeRegistrations().single {
                 it.source.definition.id == "elymbot.scheduled-tasks"
@@ -1015,8 +1093,8 @@ class ScheduledTaskHostIntegrationTest {
             assertEquals(PluginToolAvailability.DISABLED, restoredDisabled.availability)
             assertEquals(replacementWhileDisabled.installationIdentity, restoredDisabled.installationIdentity)
             service.send(main.id, "List my scheduled reminders.", null)
-            awaitCompletedTurn(database, main.id, 4L)
-            assertEquals(15, scriptedStep)
+            awaitCompletedTurn(database, main.id, 5L)
+            assertEquals(19, scriptedStep)
 
             val reenabled = runtimeManager.enable("scheduled-tasks", expectation)
             assertTrue(replacementWhileDisabled.installationIdentity != reenabled.installationIdentity)
@@ -1038,6 +1116,18 @@ class ScheduledTaskHostIntegrationTest {
                 ),
             )
             service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+            val beforeDelete = scheduler.scheduledAt.size
+            service.setTimeAwarenessEnabled(true)
+            assertTrue(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
+            service.send(main.id, deleteInput, null)
+            awaitCompletedTurn(database, main.id, 6L)
+            assertEquals(listOf<Instant?>(null), scheduler.scheduledAt.drop(beforeDelete))
+            assertEquals(listOf(ScheduledTaskScheduleMode.REPLACE), scheduler.modes.drop(beforeDelete))
+            val deletedSnapshot = (service.scheduledTasksSnapshot(main.id)
+                as ScheduledTaskSnapshotResult.Visible).snapshot
+            assertTrue(deletedSnapshot.tasks.isEmpty())
+            assertEquals(23, scriptedStep)
+
             runtimeManager.uninstall("scheduled-tasks", deleteData = true)
             service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
             val uninstalled = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
@@ -1054,8 +1144,8 @@ class ScheduledTaskHostIntegrationTest {
                 ),
             )
             service.send(main.id, "List my scheduled reminders.", null)
-            awaitCompletedTurn(database, main.id, 5L)
-            assertEquals(18, scriptedStep)
+            awaitCompletedTurn(database, main.id, 7L)
+            assertEquals(26, scriptedStep)
             assertFalse(historyStore.messages(main.id).any {
                 "\"status\":\"uninstalled\"" in it.text
             })
