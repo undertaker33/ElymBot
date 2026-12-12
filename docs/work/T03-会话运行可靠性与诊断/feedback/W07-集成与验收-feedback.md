@@ -52,3 +52,10 @@
 - **T03.03 A07** 保持未勾选：W01 已验证默认预算、小窗、ContextLimit 恢复、计数不可用、严格下降、无降幅及取消；前述 W07 A07 候选还通过了重复无降幅保留既有边界及 HistoryRead 回读原文的集成路径。现有证据仍未明确覆盖未知模型窗口上限夹具，且该集成候选待 Hydrogen 复核。
 
 本次没有修改 T03.01–03 Checklist 勾选状态；上述候选仍待独立审核与后续集成复核。
+
+## 2026-12-12 · A01/A11 JSONL 尾部分页实测与 T03.04 闭合
+
+- Android 16 / API 36 运行精确选择器 `com.elymbot.android.session.RoomJsonlPositionLedgerTest#jsonlHistoryPagesAndAppTranscriptPreserveIdentityOrderTimePreviewAndUnread`，`OK (1 test)`，3.633 秒。App APK SHA-256：`ADA645779344219A9A829C10FF6215249682696CC2AB74E867D4EC7B4C2E312D`；AndroidTest APK SHA-256：`698E48780A62CB96F5471BC89C79EBBDEB013C5C33577B5DC2194FF7602A828F`。
+- 测试通过实际 App Service、Room 数据库/Repository 与 `JsonlSessionHistoryStore` 验证两轮消息；Agent Runtime 使用确定性合成夹具，不使用 `RoomHistoryStore`。每页 2 条的旧到新分页覆盖 4 条消息并保持稳定 ID、位置顺序；新到旧分页反转页序后与之相同；所有页的 ID 无重复；JSONL 重复追加返回 `false` 且 ID 序列不变；App transcript 的 ID、文本、时间戳与权威 JSONL 记录一致；摘要预览更新到最新回复；未查看的新消息置未读，进入会话后清除未读。
+- 验收在独立 Android 临时用户内完成，结束后恢复原用户并移除 QA 临时用户。
+- 该证据闭合冻结项 `T03.04 A01/A11`，现已勾选。聊天展示仍由 `ElymBotSessionService.conversation()` 收集完整 `observeMessages()` transcript，尚未接入尾部分页；本项证明存储页与当前完整 App 投影的一致性，不验证 Compose 时间分组标签、滚动行为或大量消息渲染性能。未修改生产实现。
