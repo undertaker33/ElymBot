@@ -85,10 +85,6 @@ class BackgroundSettingsUiTest {
                     BackgroundSettingsActionResult.OpenSystemSettings(
                         Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                     ),
-                BackgroundSettingsAction.OPEN_APP_DETAILS to
-                    BackgroundSettingsActionResult.OpenSystemSettings(
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS),
-                    ),
             ),
         )
         val launchedPermissions = mutableListOf<String>()
@@ -160,18 +156,16 @@ class BackgroundSettingsUiTest {
                 launchedIntents.map { it.action },
             )
 
-            compose.onNode(
-                hasText(label(R.string.elym_bg_background_restriction)) and
-                    hasStateDescription(label(R.string.elym_bg_status_bg_restricted)),
-            ).performScrollTo().assertIsDisplayed()
-            compose.onNode(
-                hasText(label(R.string.elym_bg_vendor_autostart)) and
-                    hasStateDescription(label(R.string.elym_bg_status_unavailable)),
-            ).performScrollTo().assertIsDisplayed()
-            compose.onNode(
-                hasText(label(R.string.elym_bg_guest_process_limit)) and
-                    hasStateDescription(label(R.string.elym_bg_status_unavailable)),
-            ).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_bg_background_restriction)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_vendor_autostart)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_guest_process_limit)).assertDoesNotExist()
+            assertEquals(
+                listOf(
+                    BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
+                    BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST,
+                ),
+                port.resolvedActions,
+            )
 
             port.snapshot = port.snapshot.copy(
                 notificationPermission = BackgroundSystemStatus.ENABLED,
@@ -204,8 +198,8 @@ class BackgroundSettingsUiTest {
                 messageNotificationsEnabled = false,
                 batteryOptimization = BackgroundSystemStatus.UNKNOWN,
                 appBackgroundRestriction = BackgroundSystemStatus.UNKNOWN,
-                vendorAutoStart = BackgroundSystemStatus.UNAVAILABLE,
-                guestProcessLimit = BackgroundSystemStatus.UNAVAILABLE,
+                vendorAutoStart = BackgroundSystemStatus.UNKNOWN,
+                guestProcessLimit = BackgroundSystemStatus.UNKNOWN,
                 foregroundRuntimeRequirement = ForegroundRuntimeRequirement.UNKNOWN,
                 foregroundService = ForegroundServiceObservation.UNKNOWN,
                 wakeLock = ForegroundWakeLockObservation.UNKNOWN,
@@ -215,14 +209,6 @@ class BackgroundSettingsUiTest {
                 BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION to
                     BackgroundSettingsActionResult.Unavailable(
                         BackgroundSettingsUnavailableReason.PERMISSION_STATE_UNKNOWN,
-                    ),
-                BackgroundSettingsAction.OPEN_VENDOR_AUTO_START to
-                    BackgroundSettingsActionResult.Unavailable(
-                        BackgroundSettingsUnavailableReason.NO_PUBLIC_SYSTEM_ACTION,
-                    ),
-                BackgroundSettingsAction.OPEN_GUEST_PROCESS_LIMITS to
-                    BackgroundSettingsActionResult.Unavailable(
-                        BackgroundSettingsUnavailableReason.NO_PUBLIC_SYSTEM_ACTION,
                     ),
             ),
         )
@@ -257,25 +243,11 @@ class BackgroundSettingsUiTest {
             compose.waitForIdle()
             compose.onNodeWithText(label(R.string.elym_bg_unavailable_permission_unknown)).assertIsDisplayed()
 
-            compose.onNode(
-                hasText(label(R.string.elym_bg_vendor_autostart)) and
-                    hasStateDescription(label(R.string.elym_bg_status_unavailable)),
-            ).performScrollTo().performClick()
-            compose.waitForIdle()
-            compose.onNodeWithText(label(R.string.elym_bg_unavailable_no_public_action)).assertIsDisplayed()
-
-            compose.onNode(
-                hasText(label(R.string.elym_bg_guest_process_limit)) and
-                    hasStateDescription(label(R.string.elym_bg_status_unavailable)),
-            ).performScrollTo().performClick()
-            compose.waitForIdle()
-            compose.onNodeWithText(label(R.string.elym_bg_unavailable_no_public_action)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_bg_background_restriction)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_vendor_autostart)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_guest_process_limit)).assertDoesNotExist()
             assertEquals(
-                listOf(
-                    BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
-                    BackgroundSettingsAction.OPEN_VENDOR_AUTO_START,
-                    BackgroundSettingsAction.OPEN_GUEST_PROCESS_LIMITS,
-                ),
+                listOf(BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION),
                 port.resolvedActions,
             )
             assertTrue(launchedPermissions.isEmpty())

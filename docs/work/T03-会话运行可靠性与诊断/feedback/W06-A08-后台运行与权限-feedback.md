@@ -81,3 +81,12 @@
 
 - 使用上节已记录 SHA-256 的 `app-debug.apk` 与 `app-debug-androidTest.apk`，总控在 Android 16 上运行 `com.elymbot.android.BackgroundSettingsUiTest` 全类，结果 `OK (5 tests)`，耗时 17.324 秒。
 - 测试后已恢复原用户并删除临时用户。该结果覆盖本轮未知偏好无 Toggle、反馈出现后的连续点击命中、生命周期刷新及同类其余场景；未新增设备标识或测试残留。
+
+## 2026-12-12 修复无专属系统入口占位行
+
+- `ElymBotBackgroundSettings.kt`：移除「后台运行限制」「厂商自启动」「子进程限制」三行及其分隔线。前者此前只打开通用应用详情页；后两项的宿主动作固定返回 `UNAVAILABLE / NO_PUBLIC_SYSTEM_ACTION`。同时删除只供这三行显示状态的 helper。保留电池优化入口及宿主状态采集、后台诊断逻辑。
+- `BackgroundSettingsUiTest.kt`：对 `UNAVAILABLE` 与 `UNKNOWN` 状态快照均断言三行不存在；验证通知权限与电池优化仍触发各自动作，且隐藏行未解析通用应用详情、自启动或子进程动作。
+- 初次组装中 App Debug 已成功，AndroidTest 编译因新增的无效顶层 `assertDoesNotExist` import 失败；移除该 import 后，节点断言使用 Compose 测试节点交互现有成员方法。重跑命令：`.\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest --offline --no-daemon --console=plain`（PowerShell 进程内设置 `ANDROID_HOME`）。Gradle 9.9.1，`BUILD SUCCESSFUL in 38s`，77 actionable tasks（9 executed、68 up-to-date）；App 与 AndroidTest Kotlin 编译通过，既有项目编译警告未涉及本次文件。
+- 产物：`app/build/outputs/apk/debug/app-debug.apk`，19,446,889 bytes，SHA-256 `ec1e504751c8f465e60b2b85d586b4cbdebfbf2b0264835772475f594fc75f18`；`app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`，2,502,131 bytes，SHA-256 `ff180e66460f7df7dae298ab2a0dba32fc82e3aa377642aa3e6b74da794ca3b5`。`aapt` 核对 App 为 `com.elymbot.android.debug`、`versionCode=2`、`versionName=0.2.0-debug`；仪器测试包为 `com.elymbot.android.debug.test`。
+- 受本次改动影响的精确仪器测试选择器：`com.elymbot.android.BackgroundSettingsUiTest#rendersSnapshotFieldsLaunchesOnlyOnClickAndRefreshesOnResume`、`com.elymbot.android.BackgroundSettingsUiTest#unknownAndUnavailableReportTruthfullyAndSwitchesUpdateThroughPort`。本 Worker 仅组装 APK，未运行仪器测试或 ADB；总控复验结果见下。
+- 总控在 Android 16 / API 36 上运行上述两个精确选择器，结果 `OK (2 tests)`，耗时 10.19 秒。测试后已切回原用户并删除 QA 临时用户；本轮 Worker 未操作 ADB。

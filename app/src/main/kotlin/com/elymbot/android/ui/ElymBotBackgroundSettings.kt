@@ -509,36 +509,6 @@ internal fun BackgroundSettingsPage(
                             if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST)
                         },
                     )
-                    HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
-                    BackgroundActionRow(
-                        title = stringResource(R.string.elym_bg_background_restriction),
-                        icon = R.drawable.elym_lock,
-                        status = backgroundRestrictionDisplay(snapshot.appBackgroundRestriction),
-                        enabled = current,
-                        onClick = {
-                            if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_APP_DETAILS)
-                        },
-                    )
-                    HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
-                    BackgroundActionRow(
-                        title = stringResource(R.string.elym_bg_vendor_autostart),
-                        icon = R.drawable.elym_settings,
-                        status = vendorOrProcessStatusDisplay(snapshot.vendorAutoStart),
-                        enabled = current,
-                        onClick = {
-                            if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_VENDOR_AUTO_START)
-                        },
-                    )
-                    HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
-                    BackgroundActionRow(
-                        title = stringResource(R.string.elym_bg_guest_process_limit),
-                        icon = R.drawable.elym_sliders,
-                        status = vendorOrProcessStatusDisplay(snapshot.guestProcessLimit),
-                        enabled = current,
-                        onClick = {
-                            if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_GUEST_PROCESS_LIMITS)
-                        },
-                    )
                 }
             }
             AnimatedVisibility(
@@ -1188,52 +1158,6 @@ internal fun batteryOptimizationDisplay(status: BackgroundSystemStatus): Backgro
         BackgroundStatusDisplay(R.string.elym_bg_status_disabled, BackgroundStatusTone.Warning)
     BackgroundSystemStatus.NOT_CREATED ->
         BackgroundStatusDisplay(R.string.elym_bg_status_not_created, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.BACKGROUND_UNRESTRICTED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_bg_unrestricted, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.BACKGROUND_RESTRICTED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_bg_restricted, BackgroundStatusTone.Warning)
-}
-
-internal fun backgroundRestrictionDisplay(status: BackgroundSystemStatus): BackgroundStatusDisplay = when (status) {
-    BackgroundSystemStatus.BACKGROUND_UNRESTRICTED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_bg_unrestricted, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.BACKGROUND_RESTRICTED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_bg_restricted, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.NOT_REQUIRED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_not_required, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.UNKNOWN ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_unknown, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.UNAVAILABLE ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_unavailable, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.ENABLED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_enabled, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.DISABLED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_disabled, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.NOT_CREATED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_not_created, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.BATTERY_EXEMPT ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_battery_exempt, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.BATTERY_OPTIMIZED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_battery_optimized, BackgroundStatusTone.Warning)
-}
-
-internal fun vendorOrProcessStatusDisplay(status: BackgroundSystemStatus): BackgroundStatusDisplay = when (status) {
-    BackgroundSystemStatus.UNAVAILABLE ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_unavailable, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.UNKNOWN ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_unknown, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.ENABLED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_enabled, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.DISABLED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_disabled, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.NOT_REQUIRED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_not_required, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.NOT_CREATED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_not_created, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.BATTERY_EXEMPT ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_battery_exempt, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.BATTERY_OPTIMIZED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_battery_optimized, BackgroundStatusTone.Warning)
     BackgroundSystemStatus.BACKGROUND_UNRESTRICTED ->
         BackgroundStatusDisplay(R.string.elym_bg_status_bg_unrestricted, BackgroundStatusTone.Positive)
     BackgroundSystemStatus.BACKGROUND_RESTRICTED ->
