@@ -47,11 +47,19 @@
 - **T03.01 A03/A04/A05** 保持未勾选：W01 有 Core JVM 来源/执行契约与控制测试，W02 A03 有合成 Room scope resolver 仪器测试，W02 A05 有 App Answer 会话范围与停止投影实测；这些仍未闭合两来源身份/批次和普通群不可接管的整条正式路径，也未证明 W02/W04 对同一平台契约的实际复用。新增 A04/A05 候选未覆盖这些条件，且待独立复核。
 - **T03.01 A07/A08/A10** 保持未勾选：现有反馈没有基础 App 与两种插件组合的构建/链接证据，也未完整验证可选能力缺失时的降级及命令、平台状态投影不泄漏凭据。
 - **T03.02 A04/A05** 保持未勾选：W01 已有 Core JVM 控制与精确 AskUser 投递测试，W02 A05 已实测 App Answer 会话范围/停止投影；新增设备候选覆盖 App 暂停/恢复/转向和已接受 Answer 恢复。失败或未知 Answer、工具执行中暂停、并发翻转/取消及无过期副作用的组合仍缺完整证据。
-- **T03.02 A07** 保持未勾选：W01 记录了 3 次纠偏、5 次熔断、进展/转向重置及唯一收尾测试；Checklist 所要求的长延迟与持续推进步进组合没有对应的完整验证记录。
+- **T03.02 A07** 已勾选：W01 既有 Core JVM 回归覆盖普通/重复失败、短周期无进展、3 次纠偏/5 次熔断、有效进展与 Steering 重置及唯一 Reply 收尾；本次新增虚拟时间回归补足累计长延迟仍持续推进的组合。
 - **T03.03 A01/A03** 保持未勾选：W01 的上下文投影和配对测试，加上隔离 A01 重试候选，尚未覆盖取消与离线输入的完整聚合路径、授权历史/实时语境下的图片与原图引用投影组合。
-- **T03.03 A07** 保持未勾选：W01 已验证默认预算、小窗、ContextLimit 恢复、计数不可用、严格下降、无降幅及取消；前述 W07 A07 候选还通过了重复无降幅保留既有边界及 HistoryRead 回读原文的集成路径。现有证据仍未明确覆盖未知模型窗口上限夹具，且该集成候选待 Hydrogen 复核。
+- **T03.03 A07** 已勾选：W01 已验证大/小窗口、默认预算、ContextLimit 恢复、计数不可用、严格下降、无降幅及取消；本次新增 Core JVM 回归明确验证未知模型窗口回退到 256k/208k/96k。前述 W07 A07 Android 16 API 36 候选验证严格下降后提交、HistoryRead 回读原文及重复无降幅时保留既有边界；该设备候选仍待 Hydrogen 复核和集成。
 
-本次没有修改 T03.01–03 Checklist 勾选状态；上述候选仍待独立审核与后续集成复核。
+本次仅勾选 T03.02 A07 与 T03.03 A07；其他 T03.01–03 项状态不变。W07 Android 候选尚待独立审核与后续集成复核。
+
+## 2026-12-12 · A07 Core JVM 定向证据与 Checklist 勾选
+
+- **本次 Core JVM selector**：`ReActAgentRuntimeTest.longAggregateModelDelayWithProgressDoesNotTimeoutTheTurn` 与 `ContextCompilerTest.defaultModelBudgetUsesFallbackWhenWindowIsUnknown`。命令：`gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest.longAggregateModelDelayWithProgressDoesNotTimeoutTheTurn --tests com.elymbot.core.context.ContextCompilerTest.defaultModelBudgetUsesFallbackWhenWindowIsUnknown --offline --no-daemon --console=plain`；Gradle Wrapper 9.9.1 返回 `BUILD SUCCESSFUL`，2 tests、0 skipped、0 failures、0 errors。
+- **T03.02 A07 增补范围**：使用虚拟时间，每次模型请求延迟 40 ms、每步限时 50 ms；四次模型请求累计 160 ms，期间两步执行返回新状态的成功工具结果，随后接受一次 Reply 并完成。该 JVM 用例证明总历时超过单步限时仍可继续推进，不是 Android 设备时钟实测。
+- **T03.03 A07 增补范围**：未知窗口模型的默认预算断言为 256,000 窗口、208,000 输入上限、96,000 压缩目标；不改变生产逻辑。
+- **测试源码基线与集成状态**：结果来自隔离 Core JVM 工作树基线 `597697899aec2a9c947e73084b493b188cb5d306` 上未提交的 W01 测试增补。对应 `ReActAgentRuntime.kt`、`ContextCompiler.kt`、`ContextBudget.kt` 及 `core/build.gradle.kts` 与主工作树 `030dcd185f28eca442d6ee661783cd50a7668dbe` 内容一致；隔离工作树另有其他 Worker 的命令解析/契约改动，未纳入本次 W07 证据范围。两个 selector 与 W01 Feedback 尚待集成，故没有链接到隔离文件。
+- **Android 设备证据**：上文 A07 候选在 Android 16 API 36 运行 `AppCompactCommandIntegrationTest#appCompactCommitsStrictReductionAndHistoryReadRetainsOriginalTurns` 返回 `OK (1 test)`，并记录了重复无降幅保留既有边界。它是单独的 Android 候选结果，不是上述虚拟时间 JVM 用例；Hydrogen 复核尚待配额，候选尚未集成，也不代表 Compose 或 QQ 验收。
 
 ## 2026-12-12 · A01/A11 JSONL 尾部分页实测与 T03.04 闭合
 
