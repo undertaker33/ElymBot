@@ -44,6 +44,7 @@ import com.elymbot.core.contract.ModelSelection
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PersonaPrompt
+import com.elymbot.core.contract.PluginToolDiscovery
 import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ReplySubmission
@@ -880,6 +881,109 @@ class ReActAgentRuntimeTest {
         assertTrue(advertised.filter { it.installationIdentity != null }.all { it.turnInitiator == turnInitiator })
         assertTrue(betaOrder.isEmpty())
         assertEquals(5, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun runtimeListsScopedPluginMetadataAndAddsSchemaAfterEmptyToolQuery() = runTest {
+        val identity = ToolInstallationIdentity("inventory-plugin", "inventory-instance")
+        val source = object : ToolSource {
+            override val definition = agentTestTool("inventory_lookup").copy(
+                description = "Read the current inventory snapshot.",
+                parametersJsonSchema = """{"type":"object","properties":{"category":{"type":"string"}},"required":["category"],"additionalProperties":false}""",
+                scopes = setOf(ToolScope.MAIN_SESSION),
+            )
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ) = ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "inventory")
+        }
+        val discovery = PluginToolDiscovery(
+            definition = source.definition,
+            installationIdentity = identity,
+            preconditions = listOf("The main session must be active."),
+        )
+        val policy = object : ToolAccessPolicy {
+            override fun supportsPluginToolDiscovery(): Boolean = true
+
+            override fun discoverPluginTools(context: ToolAccessContext): List<PluginToolDiscovery> = listOf(discovery)
+
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean = owner == ToolRegistrationOwner.Host ||
+                (owner == ToolRegistrationOwner.Plugin(identity) && context.scope == ToolScope.MAIN_SESSION)
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision = if (owner == ToolRegistrationOwner.Host || owner == ToolRegistrationOwner.Plugin(identity)) {
+                ToolAccessDecision.Allowed
+            } else {
+                ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED)
+            }
+        }
+        val gateway = FakeGateway { call, modelRequest ->
+            when (call) {
+                1 -> {
+                    assertTrue(modelRequest.tools.any { it.name == ToolQueryToolSource.TOOL_NAME })
+                    assertFalse(modelRequest.tools.any { it.name == source.definition.name })
+                    val systemText = modelRequest.messages.first().content
+                        .filterIsInstance<ModelContentPart.Text>()
+                        .joinToString("\n") { it.value }
+                    assertTrue(systemText.contains("Do not guess a tool name"))
+                    assertTrue(systemText.contains(source.definition.name))
+                    assertTrue(systemText.contains(source.definition.description))
+                    assertTrue(systemText.contains("The main session must be active."))
+                    assertFalse(systemText.contains("\"required\":[\"category\"]"))
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("query-inventory", ToolQueryToolSource.TOOL_NAME, "{}")),
+                            ),
+                        )
+                    }
+                }
+
+                2 -> {
+                    val schema = modelRequest.tools.single { it.name == source.definition.name }
+                    assertEquals(source.definition.description, schema.description)
+                    assertEquals(source.definition.parametersJsonSchema, schema.parametersJsonSchema)
+                    val queryResult = modelRequest.messages.last { it.role == ModelRole.TOOL }.content
+                        .filterIsInstance<ModelContentPart.Text>()
+                        .joinToString("\n") { it.value }
+                    assertTrue(queryResult.contains("\"status\":\"available\""))
+                    assertTrue(queryResult.contains("The main session must be active."))
+                    modelResponse {
+                        emit(
+                            ModelResponsePart.Terminal(
+                                ModelFinishReason.TOOL_CALLS,
+                                listOf(ModelToolCall("final-inventory-reply", "reply", """{"messages":[{"text":"Done."}]}""")),
+                            ),
+                        )
+                    }
+                }
+
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val events = runtime(gateway).run(
+            request(
+                sessionId = "main",
+                replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("inventory-reply")) },
+            ).copy(
+                toolScope = ToolScope.MAIN_SESSION,
+                toolRegistrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(identity))),
+                toolAccessPolicy = policy,
+            ),
+        ).toList()
+
+        assertEquals(3, gateway.requests.size)
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
     }
 

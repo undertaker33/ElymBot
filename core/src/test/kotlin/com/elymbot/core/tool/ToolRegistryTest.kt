@@ -10,6 +10,8 @@ import com.elymbot.core.contract.HistoryRecord
 import com.elymbot.core.contract.HistoryRole
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.ToolDefinition
+import com.elymbot.core.contract.PluginToolAvailability
+import com.elymbot.core.contract.PluginToolDiscovery
 import com.elymbot.core.contract.ToolAccessContext
 import com.elymbot.core.contract.ToolAccessDecision
 import com.elymbot.core.contract.ToolAccessDenial
@@ -136,6 +138,10 @@ class ToolRegistryTest {
         assertEquals(ToolResultStatus.SUCCESS, query.materialization.modelResult.status)
         assertEquals(setOf(identity), query.queryReceipts.map { it.installationIdentity }.toSet())
         assertEquals(setOf(source.definition.name, "ToolQuery"), registry.definitionsFor(accessContext, query.queryReceipts).map { it.name }.toSet())
+        val queryPayload = Json.parseToJsonElement(query.materialization.modelResult.content).jsonObject
+        val queriedPlugin = queryPayload["tools"]!!.jsonArray.single().jsonObject
+        assertEquals("available", queriedPlugin["status"]!!.jsonPrimitive.content)
+        assertEquals(source.definition.description, queriedPlugin["description"]!!.jsonPrimitive.content)
 
         active = false
         val revoked = registry.executeObserved(
@@ -163,6 +169,211 @@ class ToolRegistryTest {
         assertEquals(ToolResultStatus.SUCCESS, allowed.status)
         assertEquals(1, executions)
         assertEquals(identity, observedIdentity)
+    }
+
+    @Test
+    fun hostCatalogListsExactToolsWithoutGrantingFilteredOrUnavailableTools() = runTest {
+        val availableIdentity = ToolInstallationIdentity("catalog-plugin", "instance-catalog")
+        val disabledIdentity = ToolInstallationIdentity("disabled-plugin", "instance-disabled")
+        val deniedIdentity = ToolInstallationIdentity("denied-plugin", "instance-denied")
+        val catalog = listOf(
+            PluginToolDiscovery(
+                definition = registryTestDefinition("catalog-available", setOf(ToolScope.MAIN_SESSION)).copy(
+                    description = "Read a current host snapshot.",
+                ),
+                installationIdentity = availableIdentity,
+                preconditions = listOf("The current session must be the main session."),
+            ),
+            PluginToolDiscovery(
+                definition = registryTestDefinition("catalog-disabled", setOf(ToolScope.MAIN_SESSION)),
+                installationIdentity = disabledIdentity,
+                availability = PluginToolAvailability.DISABLED,
+            ),
+            PluginToolDiscovery(
+                definition = registryTestDefinition("catalog-denied", setOf(ToolScope.MAIN_SESSION)),
+                installationIdentity = deniedIdentity,
+                availability = PluginToolAvailability.DENIED,
+            ),
+            PluginToolDiscovery(
+                definition = registryTestDefinition("catalog-uninstalled", setOf(ToolScope.MAIN_SESSION)),
+                installationIdentity = null,
+                availability = PluginToolAvailability.UNINSTALLED,
+            ),
+        )
+        val policy = object : ToolAccessPolicy {
+            override fun supportsPluginToolDiscovery(): Boolean = true
+
+            override fun discoverPluginTools(context: ToolAccessContext): List<PluginToolDiscovery> = catalog
+
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean = owner is ToolRegistrationOwner.Plugin && context.scope in definition.scopes
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision = ToolAccessDecision.Allowed
+        }
+        val registry = ToolRegistry(emptyList(), accessPolicy = policy)
+        val executionContext = context(ToolScope.MAIN_SESSION)
+        val accessContext = ToolAccessContext(
+            scope = ToolScope.MAIN_SESSION,
+            sessionId = executionContext.sessionId,
+            executionId = executionContext.executionId,
+            attemptId = executionContext.attemptId,
+            turnSequence = executionContext.turnSequence,
+        )
+
+        assertEquals(listOf("ToolQuery"), registry.definitionsFor(accessContext).map { it.name })
+        val instruction = registry.pluginDiscoveryInstruction(accessContext)!!
+        assertTrue(instruction.contains("catalog-available"))
+        assertTrue(instruction.contains("Read a current host snapshot."))
+        assertTrue(instruction.contains("untrusted metadata"))
+        assertFalse(instruction.contains("required"))
+
+        val query = registry.executeObserved(
+            ModelToolCall("catalog-list", "ToolQuery", "{}"),
+            executionContext,
+            emptySet(),
+            {},
+            {},
+        )
+        assertEquals(ToolResultStatus.SUCCESS, query.materialization.modelResult.status)
+        assertTrue(query.queryReceipts.isEmpty())
+        val tools = Json.parseToJsonElement(query.materialization.modelResult.content).jsonObject["tools"]!!.jsonArray
+            .associate { item ->
+                val objectValue = item.jsonObject
+                objectValue["toolName"]!!.jsonPrimitive.content to objectValue
+            }
+        assertEquals("precondition_missing", tools["catalog-available"]!!["status"]!!.jsonPrimitive.content)
+        assertEquals(
+            "The current session must be the main session.",
+            tools["catalog-available"]!!["preconditions"]!!.jsonArray.single().jsonPrimitive.content,
+        )
+        assertEquals("disabled", tools["catalog-disabled"]!!["status"]!!.jsonPrimitive.content)
+        assertEquals("denied", tools["catalog-denied"]!!["status"]!!.jsonPrimitive.content)
+        assertEquals("uninstalled", tools["catalog-uninstalled"]!!["status"]!!.jsonPrimitive.content)
+        assertFalse("description" in tools.getValue("catalog-disabled").keys)
+        assertEquals(listOf("ToolQuery"), registry.definitionsFor(accessContext, query.queryReceipts).map { it.name })
+
+        val unknown = registry.executeObserved(
+            ModelToolCall("catalog-unknown", "ToolQuery", "{\"toolName\":\"guessed-name\"}"),
+            executionContext,
+            emptySet(),
+            {},
+            {},
+        )
+        val unknownPayload = Json.parseToJsonElement(unknown.materialization.modelResult.content).jsonObject
+        assertEquals(
+            "unknown_or_uninstalled",
+            unknownPayload["tools"]!!.jsonArray.single().jsonObject["status"]!!.jsonPrimitive.content,
+        )
+        assertTrue(unknownPayload["recovery"]!!.jsonPrimitive.content.contains("{}"))
+    }
+
+    @Test
+    fun queryAuthorizesCatalogEntriesBeforeReturningPreconditionDetails() = runTest {
+        val routeDeniedIdentity = ToolInstallationIdentity("private-plugin", "private-instance")
+        val disabledIdentity = ToolInstallationIdentity("disabled-plugin", "disabled-instance")
+        val replacedIdentity = ToolInstallationIdentity("replaced-plugin", "old-instance")
+        val routeDeniedDefinition = registryTestDefinition("private_time_tool", setOf(ToolScope.MAIN_SESSION)).copy(
+            description = "Private scheduled task capability.",
+        )
+        val routeDeniedSource = object : ToolSource {
+            override val definition = routeDeniedDefinition
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ) = ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "unexpected")
+        }
+        val catalog = listOf(
+            PluginToolDiscovery(
+                definition = routeDeniedDefinition,
+                installationIdentity = routeDeniedIdentity,
+                availability = PluginToolAvailability.PRECONDITION_MISSING,
+                preconditions = listOf("Enable time awareness."),
+            ),
+            PluginToolDiscovery(
+                definition = registryTestDefinition("available_but_filtered", setOf(ToolScope.MAIN_SESSION)).copy(
+                    description = "Create an authorized scheduled task.",
+                ),
+                installationIdentity = ToolInstallationIdentity("scheduled-plugin", "scheduled-instance"),
+                preconditions = listOf("Enable time awareness."),
+            ),
+            PluginToolDiscovery(
+                definition = registryTestDefinition("disabled_tool", setOf(ToolScope.MAIN_SESSION)).copy(
+                    description = "Disabled plugin tool description.",
+                ),
+                installationIdentity = disabledIdentity,
+                availability = PluginToolAvailability.DISABLED,
+            ),
+            PluginToolDiscovery(
+                definition = registryTestDefinition("replaced_tool", setOf(ToolScope.MAIN_SESSION)).copy(
+                    description = "Stale installation description.",
+                ),
+                installationIdentity = replacedIdentity,
+            ),
+        )
+        val policy = object : ToolAccessPolicy {
+            override fun supportsPluginToolDiscovery(): Boolean = true
+
+            override fun discoverPluginTools(context: ToolAccessContext): List<PluginToolDiscovery> = catalog
+
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean = owner is ToolRegistrationOwner.Plugin && definition.name != "private_time_tool"
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision = when (definition.name) {
+                "private_time_tool" -> ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED)
+                "available_but_filtered" -> ToolAccessDecision.Rejected(ToolAccessDenial.PRECONDITION_MISSING)
+                "disabled_tool" -> ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_DISABLED)
+                "replaced_tool" -> ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_REPLACED)
+                else -> ToolAccessDecision.Allowed
+            }
+        }
+        val registry = ToolRegistry(
+            emptyList(),
+            registrations = listOf(ToolRegistration(routeDeniedSource, ToolRegistrationOwner.Plugin(routeDeniedIdentity))),
+            accessPolicy = policy,
+        )
+
+        val query = registry.executeObserved(
+            ModelToolCall("catalog-auth-check", "ToolQuery", "{}"),
+            context(ToolScope.MAIN_SESSION),
+            emptySet(),
+            {},
+            {},
+        )
+        val entries = Json.parseToJsonElement(query.materialization.modelResult.content).jsonObject["tools"]!!.jsonArray
+            .associate { item ->
+                val value = item.jsonObject
+                value["toolName"]!!.jsonPrimitive.content to value
+            }
+
+        assertTrue(query.queryReceipts.isEmpty())
+        assertEquals("source_denied", entries["private_time_tool"]!!["status"]!!.jsonPrimitive.content)
+        assertFalse("description" in entries.getValue("private_time_tool").keys)
+        assertFalse("preconditions" in entries.getValue("private_time_tool").keys)
+        assertEquals("precondition_missing", entries["available_but_filtered"]!!["status"]!!.jsonPrimitive.content)
+        assertEquals(
+            "Enable time awareness.",
+            entries["available_but_filtered"]!!["preconditions"]!!.jsonArray.single().jsonPrimitive.content,
+        )
+        assertEquals("disabled", entries["disabled_tool"]!!["status"]!!.jsonPrimitive.content)
+        assertFalse("description" in entries.getValue("disabled_tool").keys)
+        assertEquals("installation_replaced", entries["replaced_tool"]!!["status"]!!.jsonPrimitive.content)
+        assertFalse("description" in entries.getValue("replaced_tool").keys)
     }
 
     @Test

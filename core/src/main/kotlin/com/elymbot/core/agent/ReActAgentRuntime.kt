@@ -395,6 +395,7 @@ class ReActAgentRuntime(
         fun currentHostInstruction(closeoutOnly: Boolean = false): String = listOfNotNull(
             localTimeInstruction,
             toolLoopCorrectionInstruction,
+            registry.pluginDiscoveryInstruction(toolAccessContext).takeUnless { closeoutOnly },
             replyCorrectionInstruction,
             FINAL_REPLY_ONLY_CLOSEOUT.takeIf { closeoutOnly },
         ).joinToString("\n")

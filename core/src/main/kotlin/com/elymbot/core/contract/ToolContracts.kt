@@ -37,6 +37,33 @@ data class ToolRegistration(
     val owner: ToolRegistrationOwner = ToolRegistrationOwner.Host,
 )
 
+/** Host-provided discovery metadata, which never grants execution authority. */
+data class PluginToolDiscovery(
+    val definition: ToolDefinition,
+    val installationIdentity: ToolInstallationIdentity?,
+    val availability: PluginToolAvailability = PluginToolAvailability.AVAILABLE,
+    val preconditions: List<String> = emptyList(),
+) {
+    init {
+        require(availability == PluginToolAvailability.UNINSTALLED || installationIdentity != null) {
+            "Installed plugin tool discovery metadata requires its verified installation identity."
+        }
+        require(availability != PluginToolAvailability.UNINSTALLED || installationIdentity == null) {
+            "Uninstalled plugin tool discovery metadata cannot carry an active installation identity."
+        }
+    }
+}
+
+/** Availability of a catalog item when it is not backed by this request's active ToolSource. */
+enum class PluginToolAvailability {
+    AVAILABLE,
+    DISABLED,
+    UNINSTALLED,
+    DENIED,
+    INSTALLATION_UNAVAILABLE,
+    PRECONDITION_MISSING,
+}
+
 /** Identity and request metadata available to the host authorization policy. */
 data class ToolAccessContext(
     val scope: ToolScope,
@@ -77,6 +104,7 @@ enum class ToolAccessDenial {
     INSTALLATION_UNAVAILABLE,
     ROUTE_NOT_AUTHORIZED,
     SESSION_NOT_AUTHORIZED,
+    /** Installation, session, and source access passed; a declared runtime precondition is missing. */
     PRECONDITION_MISSING,
 }
 
@@ -91,6 +119,16 @@ sealed interface ToolAccessDecision {
  * access. Authorization is rechecked immediately before invoking a source.
  */
 interface ToolAccessPolicy {
+    /** Whether the host can provide a plugin catalog even when this request has no active tools. */
+    fun supportsPluginToolDiscovery(): Boolean = false
+
+    /**
+     * Return host-verified plugin metadata visible to the current request context. Entries are
+     * descriptive only; ToolRegistry issues a query receipt only for an exact active registration
+     * that also passes current advertisement and execution authorization checks.
+     */
+    fun discoverPluginTools(context: ToolAccessContext): List<PluginToolDiscovery> = emptyList()
+
     fun canAdvertise(
         definition: ToolDefinition,
         owner: ToolRegistrationOwner,

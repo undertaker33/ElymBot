@@ -16,7 +16,7 @@ internal class ToolQueryToolSource : ReadOnlyToolSource {
     override val definition = ToolDefinition(
         id = TOOL_ID,
         name = TOOL_NAME,
-        description = "Inspect current plugin tool installation and access. Call before using a plugin tool.",
+        description = "Discover plugin tools by their exact registered name. Call with {} to list current tools and statuses, or with toolName to inspect one exact name. Do not guess names. A successful available result makes that tool's full schema available in the next request.",
         parametersJsonSchema = PARAMETERS_SCHEMA,
         scopes = setOf(ToolScope.MAIN_SESSION, ToolScope.PERSONA_SESSION),
     )
@@ -48,7 +48,12 @@ internal class ToolQueryToolSource : ReadOnlyToolSource {
             {
               "type": "object",
               "properties": {
-                "toolName": {"type": "string", "minLength": 1, "maxLength": 128}
+                "toolName": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "description": "Exact tool name from the current catalog; omit this field to list tools."
+                }
               },
               "additionalProperties": false
             }
