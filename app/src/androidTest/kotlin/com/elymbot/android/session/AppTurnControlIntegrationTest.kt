@@ -11,12 +11,16 @@ import com.elymbot.android.data.ModelAssignmentEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
+import com.elymbot.android.data.SESSION_CONTROL_ACTION_ANSWER
 import com.elymbot.android.data.SESSION_CONTROL_ACTION_PAUSE
 import com.elymbot.android.data.SESSION_CONTROL_ACTION_RESUME
 import com.elymbot.android.data.SESSION_CONTROL_ACTION_STEER
 import com.elymbot.android.data.SESSION_CONTROL_STATUS_OBSERVED
 import com.elymbot.android.data.SESSION_CONTROL_STATUS_PROJECTED
+import com.elymbot.android.ui.UiIssue
+import com.elymbot.android.ui.Conversation
 import com.elymbot.android.ui.ModelRole as UiModelRole
+import com.elymbot.android.ui.UiServiceException
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.context.ContextCompiler
@@ -27,6 +31,7 @@ import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelGateway
 import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
+import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelToolCall
 import java.io.File
@@ -40,6 +45,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.awaitCancellation
 import org.junit.Assert.assertEquals
@@ -189,6 +195,499 @@ class AppTurnControlIntegrationTest {
         }
     }
 
+    @Test
+    fun appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost() = runBlocking {
+        val modelGateway = ConcurrentAskUserModelGateway()
+        val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(modelGateway, serviceScope)
+        val firstSessionId = fixture.mainSessionId
+        val secondSessionId = fixture.service.newSession(fixture.personaId)
+
+        try {
+            fixture.service.send(firstSessionId, ASK_USER_SESSION_MARKER, null)
+
+            val firstAsk = awaitAskUser(fixture, firstSessionId, OPTIONS_QUESTION)
+            assertTrue(firstAsk.generating)
+            val originalTurn = requireNotNull(fixture.database.turnDao().latest(firstSessionId))
+            assertEquals(1L, originalTurn.sequence)
+            assertEquals("RUNNING", originalTurn.status)
+            assertEquals(
+                "Choose a format.\n\n1. Short\n2. Detailed\n3. Checklist",
+                fixture.history.messages(firstSessionId).single { it.role == "ASSISTANT" }.text,
+            )
+
+            val crossSessionSteer = runCatching {
+                fixture.service.steerTurn(secondSessionId, "Choose A's option")
+            }.exceptionOrNull()
+            assertTrue(crossSessionSteer is UiServiceException)
+            assertEquals(UiIssue.Busy, (crossSessionSteer as UiServiceException).issue)
+            assertTrue(fixture.service.conversation(firstSessionId).first { it.canAnswerAskUser }.canAnswerAskUser)
+            assertTrue(fixture.database.turnDao().observeForSession(secondSessionId).first().isEmpty())
+
+            fixture.service.send(secondSessionId, "$SECOND_SESSION_MARKER 2", null)
+            val secondRequest = awaitPhase("B-model-entered", fixture, secondSessionId) {
+                modelGateway.secondSessionEntered.await()
+            }
+            assertTrue(userTextParts(secondRequest).any {
+                it.contains(SECOND_SESSION_MARKER) && it.endsWith("2")
+            })
+            val secondSessionConversation = awaitPhase("B-conversation-generating", fixture, secondSessionId) {
+                fixture.service.conversation(secondSessionId).first { it.generating }
+            }
+            assertTrue(secondSessionConversation.generating)
+            assertTrue(
+                fixture.service.conversation(firstSessionId).first { it.canAnswerAskUser }.canAnswerAskUser,
+            )
+            assertEquals("RUNNING", fixture.database.turnDao().latest(firstSessionId)?.status)
+            assertEquals("RUNNING", fixture.database.turnDao().latest(secondSessionId)?.status)
+
+            val duplicateTurn = runCatching {
+                fixture.service.send(secondSessionId, "duplicate while busy", null)
+            }.exceptionOrNull()
+            assertTrue(duplicateTurn is UiServiceException)
+            assertEquals(UiIssue.Busy, (duplicateTurn as UiServiceException).issue)
+            assertEquals(1, fixture.database.turnDao().observeForSession(secondSessionId).first().size)
+
+            modelGateway.releaseSecondSession.complete(Unit)
+            awaitTurnStatus(fixture, secondSessionId, "COMPLETED")
+            awaitAssistantReply(fixture, secondSessionId, "B completed independently.")
+            assertTrue(
+                fixture.service.conversation(firstSessionId).first { it.canAnswerAskUser }.canAnswerAskUser,
+            )
+            assertEquals("RUNNING", fixture.database.turnDao().latest(firstSessionId)?.status)
+
+            fixture.service.send(firstSessionId, "2", null)
+            val choiceAnswerRequest = awaitPhase("A-choice-answer-reached-model", fixture, firstSessionId) {
+                modelGateway.choiceAnswerRequest.await()
+            }
+            assertTrue(userTextParts(choiceAnswerRequest).contains("2"))
+            assertFalse(userTextParts(choiceAnswerRequest).any { it.contains(SECOND_SESSION_MARKER) })
+            awaitAskUser(fixture, firstSessionId, FREE_TEXT_QUESTION)
+            val sameTurnAfterChoice = requireNotNull(fixture.database.turnDao().latest(firstSessionId))
+            assertEquals(originalTurn.sequence, sameTurnAfterChoice.sequence)
+            assertEquals(originalTurn.executionId, sameTurnAfterChoice.executionId)
+            assertEquals(originalTurn.attemptId, sameTurnAfterChoice.attemptId)
+
+            fixture.service.send(firstSessionId, "Use compact section headings.", null)
+            val freeTextAnswerRequest = awaitPhase("A-free-text-answer-reached-model", fixture, firstSessionId) {
+                modelGateway.freeTextAnswerRequest.await()
+            }
+            assertTrue(userTextParts(freeTextAnswerRequest).contains("Use compact section headings."))
+            awaitTurnStatus(fixture, firstSessionId, "COMPLETED")
+            awaitAssistantReply(fixture, firstSessionId, "A completed after both answers.")
+
+            val firstTurnRows = fixture.database.turnDao().observeForSession(firstSessionId).first()
+            val secondTurnRows = fixture.database.turnDao().observeForSession(secondSessionId).first()
+            assertEquals(1, firstTurnRows.size)
+            assertEquals(1, secondTurnRows.size)
+            val answerIntents = fixture.database.sessionControlIntentDao().forSession(firstSessionId)
+                .filter { it.action == SESSION_CONTROL_ACTION_ANSWER }
+            assertEquals(2, answerIntents.size)
+            val answerControlIds = answerIntents.map { it.controlId }.toSet()
+            val projectedAnswers = fixture.history.messages(firstSessionId).filter { it.id in answerControlIds }
+            assertEquals(2, projectedAnswers.size)
+            assertEquals(
+                setOf("2", "Use compact section headings."),
+                projectedAnswers.map { it.text }.toSet(),
+            )
+            assertTrue(projectedAnswers.all {
+                it.role == "USER" && it.category == "HISTORY" &&
+                    it.turnSequence == originalTurn.sequence && it.historyVisible
+            })
+            assertTrue(answerIntents.all {
+                it.executionId == originalTurn.executionId &&
+                    it.attemptId == originalTurn.attemptId &&
+                    it.turnSequence == originalTurn.sequence &&
+                    it.principalChannelId == "app" &&
+                    it.principalConversationId == firstSessionId &&
+                    it.principalActorId == "local-user" &&
+                    it.messageText == null &&
+                    it.status == SESSION_CONTROL_STATUS_PROJECTED
+            })
+            for (controlId in answerControlIds) {
+                val anchor = fixture.database.messageDao().get(controlId)
+                assertTrue(
+                    anchor != null && anchor.role == "ANCHOR" &&
+                        anchor.text.isEmpty() && anchor.category == "POSITION_ANCHOR",
+                )
+            }
+            assertTrue(fixture.database.sessionControlIntentDao().forSession(secondSessionId).isEmpty())
+            assertTrue(
+                fixture.history.messages(firstSessionId).any {
+                    it.role == "ASSISTANT" && it.text == "A completed after both answers."
+                },
+            )
+            assertTrue(
+                fixture.history.messages(secondSessionId).any {
+                    it.role == "ASSISTANT" && it.text == "B completed independently."
+                },
+            )
+        } finally {
+            runCatching { fixture.service.stop(secondSessionId) }
+            runCatching { fixture.service.stop(firstSessionId) }
+            serviceScope.cancel()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appLateAnswerAfterStopDoesNotResumeTheStoppedTurn() = runBlocking {
+        val modelGateway = StopThenLateAnswerModelGateway()
+        val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(modelGateway, serviceScope)
+
+        try {
+            fixture.service.send(fixture.mainSessionId, "Stop-and-late-answer input", null)
+            awaitAskUser(fixture, fixture.mainSessionId, STOP_QUESTION)
+            val stoppedTurn = requireNotNull(fixture.database.turnDao().latest(fixture.mainSessionId))
+
+            fixture.service.stop(fixture.mainSessionId)
+            awaitPhase("stop-cleared-active-turn", fixture, fixture.mainSessionId) {
+                fixture.service.conversation(fixture.mainSessionId).first {
+                    !it.generating && !it.canAnswerAskUser
+                }
+            }
+            assertEquals("STOPPED", fixture.database.turnDao().latest(fixture.mainSessionId)?.status)
+
+            fixture.service.send(fixture.mainSessionId, "Late answer after stop", null)
+            val lateRequest = awaitPhase("late-text-entered-new-model-turn", fixture, fixture.mainSessionId) {
+                modelGateway.lateAnswerRequest.await()
+            }
+            assertTrue(userTextParts(lateRequest).contains("Late answer after stop"))
+            awaitTurnStatus(fixture, fixture.mainSessionId, "COMPLETED")
+
+            val turns = fixture.database.turnDao().observeForSession(fixture.mainSessionId).first()
+            assertEquals(2, turns.size)
+            assertEquals("STOPPED", turns.single { it.sequence == stoppedTurn.sequence }.status)
+            assertEquals("COMPLETED", turns.single { it.sequence == 2L }.status)
+            assertTrue(
+                fixture.database.sessionControlIntentDao().forSession(fixture.mainSessionId)
+                    .none { it.action == SESSION_CONTROL_ACTION_ANSWER },
+            )
+        } finally {
+            runCatching { fixture.service.stop(fixture.mainSessionId) }
+            serviceScope.cancel()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
+    private suspend fun newSessionFixture(
+        modelGateway: ModelGateway,
+        serviceScope: CoroutineScope,
+    ): SessionFixture {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val historyDirectory = File(context.cacheDir, "ask-user-host-${UUID.randomUUID()}")
+        val historyStore = JsonlSessionHistoryStore(historyDirectory)
+        val repository = ElymBotDataRepository(context, database, historyStore = historyStore)
+        val personaId = "ask-user-host-persona-${UUID.randomUUID()}"
+        database.personaDao().insert(
+            PersonaEntity(
+                id = personaId,
+                name = "AskUser host test persona",
+                description = "",
+                tagsValue = "",
+                prompt = "",
+                favorite = false,
+                coverPath = null,
+                atlasTile = 0,
+                coverX = 0.5f,
+                coverY = 0.5f,
+                avatarX = 0.5f,
+                avatarY = 0.5f,
+                sortOrder = 0,
+            ),
+        )
+        repository.initialize()
+        val serviceId = "ask-user-host-service-${UUID.randomUUID()}"
+        database.modelConfigurationDao().upsertService(
+            ModelServiceEntity(
+                id = serviceId,
+                provider = "test",
+                name = "AskUser host test model",
+                baseUrl = "https://ask-user-host.invalid/v1",
+                modelId = "ask-user-host-model",
+                catalogValue = "[]",
+            ),
+        )
+        database.modelConfigurationDao().upsertAssignment(
+            ModelAssignmentEntity(UiModelRole.Text.name, serviceId, "ask-user-host-model"),
+        )
+        val runtime = ReActAgentRuntime(
+            modelGateway = modelGateway,
+            contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway),
+            historyReader = historyStore,
+        )
+        val service = ElymBotSessionService(
+            context = context,
+            repository = repository,
+            connectionProvider = RoomModelServiceConnectionProvider(repository),
+            modelGateway = modelGateway,
+            agentRuntime = runtime,
+            commandParser = DefaultSlashCommandParser(),
+            scope = serviceScope,
+        )
+        return SessionFixture(
+            database = database,
+            history = historyStore,
+            service = service,
+            modelGateway = modelGateway,
+            personaId = personaId,
+            mainSessionId = requireNotNull(database.conversationDao().getMain()).id,
+            historyDirectory = historyDirectory,
+        )
+    }
+
+    private suspend fun awaitAskUser(
+        fixture: SessionFixture,
+        sessionId: String,
+        expectedQuestion: String,
+    ): Conversation {
+        val waiting = awaitPhase("ask-user-capability", fixture, sessionId) {
+            fixture.service.conversation(sessionId).first { it.canAnswerAskUser }
+        }
+        awaitPhase("ask-user-question-jsonl", fixture, sessionId) {
+            while (fixture.history.messages(sessionId).none {
+                    it.role == "ASSISTANT" && it.text == expectedQuestion
+                }
+            ) {
+                delay(10L)
+            }
+        }
+        return waiting
+    }
+
+    private suspend fun awaitTurnStatus(
+        fixture: SessionFixture,
+        sessionId: String,
+        expectedStatus: String,
+    ) = awaitPhase("turn-status-$expectedStatus", fixture, sessionId) {
+        var turn = fixture.database.turnDao().latest(sessionId)
+        while (turn?.status != expectedStatus) {
+            if (turn != null && turn.status in TERMINAL_TURN_STATUSES) {
+                throw AssertionError(
+                    "Expected turn status=$expectedStatus, got=${turn.status}; ${hostDiagnostic(fixture, sessionId)}",
+                )
+            }
+            delay(10L)
+            turn = fixture.database.turnDao().latest(sessionId)
+        }
+        requireNotNull(turn)
+    }
+
+    private suspend fun awaitAssistantReply(
+        fixture: SessionFixture,
+        sessionId: String,
+        expectedText: String,
+    ) = awaitPhase("assistant-reply-projection", fixture, sessionId) {
+        while (fixture.history.messages(sessionId).none {
+                it.role == "ASSISTANT" && it.text == expectedText && it.historyVisible
+            }
+        ) {
+            delay(10L)
+        }
+    }
+
+    private suspend fun <T> awaitPhase(
+        phase: String,
+        fixture: SessionFixture,
+        sessionId: String,
+        block: suspend () -> T,
+    ): T = try {
+        withTimeout(15_000L) { block() }
+    } catch (timeout: TimeoutCancellationException) {
+        throw AssertionError("Timed out at phase=$phase; ${hostDiagnostic(fixture, sessionId)}", timeout)
+    }
+
+    private suspend fun hostDiagnostic(fixture: SessionFixture, sessionId: String): String {
+        val turn = fixture.database.turnDao().latest(sessionId)
+        val conversation = fixture.service.conversation(sessionId).first()
+        val history = fixture.history.messages(sessionId)
+        val answerIntents = fixture.database.sessionControlIntentDao().forSession(sessionId)
+            .count { it.action == SESSION_CONTROL_ACTION_ANSWER }
+        val modelCalls = when (val gateway = fixture.modelGateway) {
+            is ConcurrentAskUserModelGateway -> gateway.calls.get()
+            is StopThenLateAnswerModelGateway -> gateway.calls.get()
+            else -> -1
+        }
+        return "turn=${turn?.sequence}:${turn?.status}:${turn?.failureKind ?: "none"}; " +
+            "generating=${conversation.generating}; canAnswer=${conversation.canAnswerAskUser}; " +
+            "issue=${conversation.issue?.name ?: "none"}; historyCount=${history.size}; " +
+            "answerControls=$answerIntents; modelCalls=$modelCalls"
+    }
+
+    private data class SessionFixture(
+        val database: ElymBotDatabase,
+        val history: JsonlSessionHistoryStore,
+        val service: ElymBotSessionService,
+        val modelGateway: ModelGateway,
+        val personaId: String,
+        val mainSessionId: String,
+        val historyDirectory: File,
+    )
+
+    private class ConcurrentAskUserModelGateway : ModelGateway {
+        val secondSessionEntered = CompletableDeferred<ModelRequest>()
+        val releaseSecondSession = CompletableDeferred<Unit>()
+        val choiceAnswerRequest = CompletableDeferred<ModelRequest>()
+        val freeTextAnswerRequest = CompletableDeferred<ModelRequest>()
+        val calls = AtomicInteger()
+
+        override suspend fun listModels(serviceId: String): List<String> = emptyList()
+
+        override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
+            model = model,
+            availability = CapabilityStatus.SUPPORTED,
+            vision = CapabilityStatus.UNSUPPORTED,
+            structuredToolCalls = CapabilityStatus.SUPPORTED,
+        )
+
+        override suspend fun complete(request: ModelRequest): ModelResponse {
+            val userTexts = userTextParts(request)
+            return when (calls.incrementAndGet()) {
+                1 -> {
+                    check(userTexts.any { it.contains(ASK_USER_SESSION_MARKER) })
+                    ModelResponse(
+                        text = "",
+                        finishReason = ModelFinishReason.TOOL_CALLS,
+                        toolCalls = listOf(
+                            ModelToolCall(
+                                "first-session-options",
+                                "AskUserQuestion",
+                                """{"question":"Choose a format.","options":["Short","Detailed","Checklist"]}""",
+                            ),
+                        ),
+                    )
+                }
+                2 -> {
+                    check(userTexts.any { it.contains(SECOND_SESSION_MARKER) })
+                    check(userTexts.none { it.contains(ASK_USER_SESSION_MARKER) })
+                    secondSessionEntered.complete(request)
+                    releaseSecondSession.await()
+                    ModelResponse(
+                        text = "",
+                        finishReason = ModelFinishReason.TOOL_CALLS,
+                        toolCalls = listOf(
+                            ModelToolCall(
+                                "second-session-reply",
+                                "reply",
+                                """{"messages":[{"text":"B completed independently."}]}""",
+                            ),
+                        ),
+                    )
+                }
+                3 -> {
+                    check(userTexts.any { it.contains(SECOND_SESSION_MARKER) })
+                    check(userTexts.none { it.contains(ASK_USER_SESSION_MARKER) })
+                    ModelResponse("", ModelFinishReason.STOP)
+                }
+                4 -> {
+                    check(userTexts.any { it.contains(ASK_USER_SESSION_MARKER) })
+                    check(userTexts.none { it.contains(SECOND_SESSION_MARKER) })
+                    choiceAnswerRequest.complete(request)
+                    ModelResponse(
+                        text = "",
+                        finishReason = ModelFinishReason.TOOL_CALLS,
+                        toolCalls = listOf(
+                            ModelToolCall(
+                                "first-session-free-text",
+                                "AskUserQuestion",
+                                """{"question":"What should the section headings say?"}""",
+                            ),
+                        ),
+                    )
+                }
+                5 -> {
+                    check(userTexts.any { it.contains(ASK_USER_SESSION_MARKER) })
+                    check(userTexts.none { it.contains(SECOND_SESSION_MARKER) })
+                    freeTextAnswerRequest.complete(request)
+                    ModelResponse(
+                        text = "",
+                        finishReason = ModelFinishReason.TOOL_CALLS,
+                        toolCalls = listOf(
+                            ModelToolCall(
+                                "first-session-final-reply",
+                                "reply",
+                                """{"messages":[{"text":"A completed after both answers."}]}""",
+                            ),
+                        ),
+                    )
+                }
+                6 -> {
+                    check(userTexts.any { it.contains(ASK_USER_SESSION_MARKER) })
+                    check(userTexts.none { it.contains(SECOND_SESSION_MARKER) })
+                    ModelResponse("", ModelFinishReason.STOP)
+                }
+                else -> error("Unexpected concurrent AskUser model step ${calls.get()}.")
+            }
+        }
+    }
+
+    private class StopThenLateAnswerModelGateway : ModelGateway {
+        val lateAnswerRequest = CompletableDeferred<ModelRequest>()
+        val calls = AtomicInteger()
+
+        override suspend fun listModels(serviceId: String): List<String> = emptyList()
+
+        override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
+            model = model,
+            availability = CapabilityStatus.SUPPORTED,
+            vision = CapabilityStatus.UNSUPPORTED,
+            structuredToolCalls = CapabilityStatus.SUPPORTED,
+        )
+
+        override suspend fun complete(request: ModelRequest): ModelResponse = when (calls.incrementAndGet()) {
+            1 -> ModelResponse(
+                text = "",
+                finishReason = ModelFinishReason.TOOL_CALLS,
+                toolCalls = listOf(
+                    ModelToolCall(
+                        "stop-test-question",
+                        "AskUserQuestion",
+                        """{"question":"Should this stopped turn continue?"}""",
+                    ),
+                ),
+            )
+            2 -> {
+                lateAnswerRequest.complete(request)
+                ModelResponse(
+                    text = "",
+                    finishReason = ModelFinishReason.TOOL_CALLS,
+                    toolCalls = listOf(
+                        ModelToolCall(
+                            "late-answer-new-turn-reply",
+                            "reply",
+                            """{"messages":[{"text":"A separate new turn completed."}]}""",
+                        ),
+                    ),
+                )
+            }
+            3 -> ModelResponse("", ModelFinishReason.STOP)
+            else -> error("Unexpected stop/late-answer model step ${calls.get()}.")
+        }
+    }
+
+    private companion object {
+        val TERMINAL_TURN_STATUSES = setOf(
+            "COMPLETED",
+            "STOPPED",
+            "INTERRUPTED",
+            "FAILED",
+            "TIMED_OUT",
+            "CONTEXT_LIMIT",
+            "OUTPUT_LIMIT",
+        )
+        const val ASK_USER_SESSION_MARKER = "A_SESSION_MARKER"
+        const val SECOND_SESSION_MARKER = "B_SESSION_MARKER"
+        const val OPTIONS_QUESTION = "Choose a format.\n\n1. Short\n2. Detailed\n3. Checklist"
+        const val FREE_TEXT_QUESTION = "What should the section headings say?"
+        const val STOP_QUESTION = "Should this stopped turn continue?"
+    }
+
     private class PausingTurnControlModelGateway : ModelGateway {
         val firstRequest = CompletableDeferred<ModelRequest>()
         val secondRequest = CompletableDeferred<ModelRequest>()
@@ -234,3 +733,7 @@ class AppTurnControlIntegrationTest {
         }
     }
 }
+
+private fun userTextParts(request: ModelRequest): List<String> = request.messages
+    .filter { it.role == ModelRole.USER }
+    .flatMap { message -> message.content.filterIsInstance<ModelContentPart.Text>().map { it.value } }

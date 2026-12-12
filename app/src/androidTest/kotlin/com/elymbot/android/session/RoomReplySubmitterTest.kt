@@ -54,6 +54,7 @@ import com.elymbot.core.contract.SummaryCommitResult
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -69,6 +70,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.After
 import org.junit.Test
@@ -906,6 +908,158 @@ class RoomReplySubmitterTest {
         } finally {
             scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
+        }
+    }
+
+    @Test
+    fun lateDeliveryCallbackAfterCheckpointRollbackAndReopenCannotReviveRetiredReply() = runBlocking {
+        val databaseName = "reply-retired-late-${UUID.randomUUID()}.db"
+        var database: ElymBotDatabase? = null
+        val originalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val reopenedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val historyStore = newHistoryStore()
+        try {
+            val original = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = original
+            original.personaDao().insert(testPersona())
+            val originalRepository = repository(original, historyStore)
+            originalRepository.initialize()
+            val session = requireNotNull(original.conversationDao().getMain())
+            insertCompletedTurn(original, session, sequence = 1)
+            historyStore.seedRoomHistory(original, session.id)
+            val originalService = service(originalRepository, originalScope)
+            originalService.saveCheckpoint(session.id)
+            val checkpoint = originalService.checkpoints(session.id).first().single { it.displayNumber == 2 }
+
+            val retiredTurn = insertRunningTurn(original, session.id, sequence = 2)
+            historyStore.seedRoomHistory(original, session.id)
+            val accepted = RoomReplySubmitter(original, externalTargets("late"))
+                .submit(submission(retiredTurn, callOrdinal = 0, messages = listOf("late external reply")))
+                as ReplySubmissionResult.Accepted
+            val delivery = original.replyDeliveryDao().forMessage(accepted.messageIds.single()).single()
+            assertEquals(1, original.replyDeliveryDao().markSending(delivery.id, System.currentTimeMillis()))
+            original.turnDao().update(
+                retiredTurn.copy(status = "COMPLETED", finishedAt = System.currentTimeMillis()),
+            )
+
+            originalService.restoreCheckpoint(session.id, checkpoint.displayNumber, checkpoint.id)
+
+            val retiredReceipt = original.retiredReplyDao().observeReceiptsForSession(session.id).first().single()
+            assertEquals(ReplyDeliveryStatus.UNKNOWN.name, retiredReceipt.status)
+            assertNull(retiredReceipt.remoteMessageId)
+            assertNull(original.replyDeliveryDao().get(delivery.id))
+            assertTrue(original.messageDao().forTurn(session.id, retiredTurn.sequence).isEmpty())
+
+            originalScope.coroutineContext[Job]?.cancelAndJoin()
+            original.close()
+            database = null
+
+            val reopened = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = reopened
+            val reopenedRepository = repository(reopened, historyStore)
+            reopenedRepository.initialize()
+
+            assertEquals(
+                0,
+                reopened.replyDeliveryDao().resolveAttempt(
+                    id = delivery.id,
+                    status = ReplyDeliveryStatus.DELIVERED.name,
+                    remoteMessageId = "late-remote-id",
+                    failureCode = null,
+                    now = System.currentTimeMillis(),
+                ),
+            )
+            assertNull(reopened.replyDeliveryDao().get(delivery.id))
+            val receipts = reopened.retiredReplyDao().observeReceiptsForSession(session.id).first()
+            assertEquals(1, receipts.size)
+            assertEquals(ReplyDeliveryStatus.UNKNOWN.name, receipts.single().status)
+            assertNull(receipts.single().remoteMessageId)
+            assertTrue(reopened.replyDeliveryDao().observePending().first().isEmpty())
+            assertTrue(reopened.replyDeliveryDao().pendingPlatformSnapshot().isEmpty())
+            assertTrue(reopened.replyDeliveryDao().pendingAppTranscriptSnapshot().isEmpty())
+            assertNull(reopened.replyDeliveryDao().deliveredHistoryVisibilityMessage(
+                session.id,
+                accepted.messageIds.single(),
+            ))
+            assertTrue(reopened.replyDeliveryDao().deliveredHistoryVisibilityMessages().isEmpty())
+            assertFalse(historyStore.messages(session.id).any { it.text == "late external reply" })
+
+            val reopenedService = service(reopenedRepository, reopenedScope)
+            val conversation = reopenedService.conversation(session.id).first()
+            assertFalse(conversation.messages.any { it.text == "late external reply" })
+            assertTrue(conversation.pendingDeliveries.none { it.messageId == accepted.messageIds.single() })
+            assertEquals(ChatDeliveryStatus.Unknown, conversation.detachedDeliveryReceipts.single().status)
+        } finally {
+            originalScope.coroutineContext[Job]?.cancelAndJoin()
+            reopenedScope.coroutineContext[Job]?.cancelAndJoin()
+            database?.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun reopenedServiceDrainsRecoveredPendingAppTranscriptExactlyOnce() = runBlocking {
+        val databaseName = "reply-app-drain-${UUID.randomUUID()}.db"
+        var database: ElymBotDatabase? = null
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val historyStore = newHistoryStore()
+        val messageText = "recovered App transcript reply"
+        try {
+            val original = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = original
+            val turn = seedRunningTurn(original, sequence = 1)
+            historyStore.seedRoomHistory(original, turn.sessionId)
+            val accepted = RoomReplySubmitter(original, appTranscriptTarget())
+                .submit(submission(turn, callOrdinal = 0, messages = listOf(messageText)))
+                as ReplySubmissionResult.Accepted
+            val messageId = accepted.messageIds.single()
+            val delivery = original.replyDeliveryDao().forMessage(messageId).single()
+            assertEquals(ReplyDeliveryStatus.PENDING.name, delivery.status)
+            original.turnDao().update(
+                turn.copy(status = "COMPLETED", finishedAt = System.currentTimeMillis()),
+            )
+            original.close()
+            database = null
+
+            val reopened = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = reopened
+            val repository = repository(reopened, historyStore)
+            repository.initialize()
+            val releaseObserved = CompletableDeferred<Unit>()
+            val releaseCount = AtomicInteger()
+            val service = service(
+                repository,
+                scope,
+                afterAppTranscriptStateCommitted = {
+                    if (releaseCount.incrementAndGet() == 1) releaseObserved.complete(Unit)
+                },
+            )
+
+            withTimeout(10_000L) { releaseObserved.await() }
+            withTimeout(10_000L) {
+                while (historyStore.messages(turn.sessionId).none { it.id == messageId }) delay(20L)
+            }
+            assertEquals(ReplyDeliveryStatus.DELIVERED.name, reopened.replyDeliveryDao().get(delivery.id)?.status)
+            assertTrue(reopened.replyDeliveryDao().pendingAppTranscriptSnapshot().isEmpty())
+            assertEquals(1, historyStore.messages(turn.sessionId).count { it.id == messageId })
+            val conversation = service.conversation(turn.sessionId).first()
+            assertEquals(1, conversation.messages.count { it.id == messageId && it.text == messageText })
+            assertFalse(conversation.pendingDeliveries.any { it.messageId == messageId })
+
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            assertEquals(1, releaseCount.get())
+        } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            database?.close()
+            context.deleteDatabase(databaseName)
         }
     }
 

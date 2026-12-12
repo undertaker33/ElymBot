@@ -158,21 +158,23 @@
 - 总控在 Android 16 隔离普通 Debug App 上执行本轮 AndroidJUnitRunner。App SHA-256：`FF83861AF2D2B4ED7E4DA0FB26DD1AD996D00E75C44BAB905A9C2A464EC1557A`；AndroidTest SHA-256：`802987D339F5844E39E04051B34908F2FB68842E2FBAC606C04EF8498747890D`。以下结论只覆盖列出的选择器，不代表真实 LLM、真实 QQ 或整包用户验收。
 - `controls` 组共 13 项：App 宿主暂停/恢复 1 项、Status 1 项、Compact 5 项、AskUser UI 4 项、积压重试 2 项；12 项通过、1 项失败。失败项 `AskUserChatUiTest#normalRunningStaysStopOnlyWhileAskUserShowsLeftStopRightSendAndBlankGuard` 未在预期 composer 节点发现 AskUser 问题文本；另外 3 项 AskUser UI 选择器通过。
 - `signed` 组 2 项中 1 项通过、1 项失败，均使用脚本模型：自然语言创建/修改/缺时追问选择器通过；`runNowPersistsOnceAndWaitsForTheBusyMainSession` 在测试模型断言时预期时区为空、实际得到 `Asia/Shanghai`，仍待修复和复验。
-- `delivery` 组 19 项中 18 项通过、1 项失败。`RoomReplySubmitterTest#newTurnHidesCancelledAppReceiptFromInterruptedPreviousTurnAndKeepsOtherStates` 期望的目标列表包含 `app:transcript`，实际列表未包含；回执复合项不关闭。
+- `delivery` 组首轮 19 项中 18 项通过；失败的 `RoomReplySubmitterTest#newTurnHidesCancelledAppReceiptFromInterruptedPreviousTurnAndKeepsOtherStates` 由 `16aea93` 修正断言后，在 `reply-int2.log` 对应复验返回 `STATUS_CODE 0`。
 - A2-09 同轮宿主选择器与既有 Core 控制回归合并看待；Core 的 Stop 优先、工具安全边界、未开始调用闭合等证据已记录并通过原 T03.02 A04/A05 Checklist，见 [W01 Feedback](W01-Core运行与上下文-feedback.md)。
 
 | Checklist | 结果 | 证据及缺口 |
 | --- | --- | --- |
+| A2-04 App 主会话定时任务操作 | 未关闭，主要生命周期路径通过 | signed-int8 覆盖 ReAct→ToolQuery→ScheduledTasks 的创建、修改、暂停、恢复、删除及调度刷新；RunNow 集成选择器仍通过 `service.requestScheduledTaskAction` 直接调用 App 服务，不是工具调用。Checklist 明确要求通过工具立即执行，尚缺该路径的宿主验证。 |
+| A2-06 工具发现与调用契约 | 通过，可勾选 | Core ToolRegistry/Runtime JVM 用例与 App 签名宿主 int5/int8 组合覆盖精确名称、用途/Schema、先查询后调用、缺前提、停用/未安装、即时撤权、装卸/启停和聊天历史不落发现结果。来源拒绝由 Core ToolQuery/ToolRegistry 回归与真实 AppToolAccessPolicy 的拒绝授权断言分层验证；尚无单一 signed AppToolAccessPolicy→ToolQuery 拒绝端到端用例，不影响各层通过。 |
 | A2-07 积压重试 | 通过，可勾选 | `ReplyHostIntegrationTest#missingTextModelPersistsThreeInputsAndOneRetryUsesEachOnce` 与 `#missingModelBacklogSurvivesSessionReopenAndNewInputCompletesThroughReply` 均通过；覆盖三条输入各保存一次、单次重试及重开后积压接续。 |
-| A2-08 独立队列 | 未验，含失败 | signed-int8 的 `AppTurnControlIntegrationTest#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 未完成：B 会话 turn 1 为 `FAILED:PROTOCOL`，等待 `COMPLETED` 超时，不能证明挂起的 A 会话期间 B 独立完成。 |
+| A2-08 独立队列 | 通过，可勾选 | `AppTurnControlIntegrationTest#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 在 controls4 Android 16 API 36 真机 `OK (1 test)`；B 在 A 等待 AskUser 时独立完成，同会话重入被拒绝，A 的 Turn 保持等待并完成。 |
 | A2-09 暂停、恢复与 Steering 宿主 | 通过，可勾选 | `AppTurnControlIntegrationTest#appPauseResumeAndSteerStayOnOneTurnAndProjectSteerOnce` 通过；与已通过的 T03.02 Core 控制回归合并覆盖同一 Turn、取消优先和未开始调用闭合。此结论仅限宿主层。 |
-| A2-10 AskUser 问答 | 未验，含失败 | 既有 UI 选择器覆盖展示和按钮；signed-int8 的宿主 AskUser 测试在 B turn 1 `FAILED:PROTOCOL` 后超时，未到达 A 的选项与自由文本回答闭环。`#appLateAnswerAfterStopDoesNotResumeTheStoppedTurn` 的新 turn 2 也为 `FAILED:PROTOCOL`，因此迟到答案场景未验收。 |
+| A2-10 AskUser 问答 | 通过，可勾选 | controls4 的 `#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 验证多选项与自由文本回答到达同一原 Turn、答案落入 JSONL，A/B 历史隔离；controls-receipts3 的 `#appLateAnswerAfterStopDoesNotResumeTheStoppedTurn` 返回 `STATUS_CODE 0`，停止后的迟到文本仅进入新 Turn。AskUser UI 展示与按钮由既有 `reply-int2.log` 选择器复验通过。 |
 | A2-11 `/status` | 通过，可勾选 | `AppStatusCommandIntegrationTest#statusCommandUsesAppHostSnapshotAndDoesNotCallModelOrWriteHistory` 通过；覆盖空闲、运行、暂停、等待问答状态，确认不调用模型、不改写历史。 |
 | A2-12 `/compact` | 通过，可勾选 | `AppCompactCommandIntegrationTest` 五项均通过，覆盖严格降幅与 HistoryRead、无安全前缀/无降幅、运行态拒绝及用户取消/Stop 取消。 |
 | A2-13 工具查询熔断 | 当时未验，现由下文补充证据更新 | 该表记录此前验收快照：当时未注入 ToolQuery 连续失败或无进展的专门选择器；2026-12-12 的专门 Core Runtime 测试见下文。 |
 | A2-14 只读文件 | 未验 | 本轮无正式只读工具路径授权、越界拒绝、分页或取消验证。 |
 | A2-15 大结果缓存 | 未验 | 本轮无大结果引用回读、活跃引用保护及闲置回收验证。 |
-| A2-16 回执 | 未验，含失败 | `delivery` 组 18/19 通过；回执目标列表失败项仍未修复，且失败/未知副作用/迟到回执各条件未形成完整闭环。 |
+| A2-16 回执 | 通过，可勾选 | 既有 `delivery` 组覆盖成功送达、失败和未知外部状态；目标列表失败项修正后 `reply-int2.log` 的 `#newTurnHidesCancelledAppReceiptFromInterruptedPreviousTurnAndKeepsOtherStates` 返回 `STATUS_CODE 0`。`controls-receipts3` 的 `#lateDeliveryCallbackAfterCheckpointRollbackAndReopenCannotReviveRetiredReply` 与 `#reopenedServiceDrainsRecoveredPendingAppTranscriptExactlyOnce` 均返回 `STATUS_CODE 0`，补齐迟到回执不可复活和重开后只释放一次。细节见 [W03 A2-16 回执 Feedback](W03-A2-回执反馈.md)。 |
 | A2-17 后台运行 | 未验 | 本轮没有后台服务、锁屏恢复或停止后不自启验证；A2-01 电池设置页操作不替代后台运行验收。 |
 | A2-18 通知 | 未验 | 既有 `13a2259` 候选的通知生产者与冷/热路由选择器通过，但未覆盖本 Checklist 所需的通知显隐条件、合并及设备通知呈现，保持未勾选。 |
 | A2-19 本地预检 | 通过，可勾选 | Android 16 / API 36 真机从「设置 → 常见问题 → 问题诊断」进入，无模型时显示模型、通知权限和电池三项待处理及配置入口。`DiagnosticPipelineTest#localRefreshAndExportDoNotCallTheModel` 与诊断快照/会话隔离代码核对支持本地预检不请求模型、不写聊天历史；`DiagnosticsPageTest#missingModelDisablesSmartDiagnosisWhileExportActionsAndHandleLifecycleWork` 复验无模型禁用状态。 |
@@ -201,4 +203,11 @@
 
 - **定时任务调度刷新**：静态复核 `observeScheduledTaskMutations` 只包装当前 active 的 ScheduledTasks 插件注册；对成功且执行身份仍匹配的非 `list` 操作在 `NonCancellable` 中刷新调度，创建任务卡片仍保留 canonical App 主会话授权条件。`ScheduledTaskHostIntegrationTest` 合成路径覆盖 update 精确 wake、pause/resume 分别替换 wake、delete 清空 wake；signed-int8 的 `#appMainNaturalLanguageTaskDiscoveryCreateUpdateAndMissingTimePrerequisite` 返回 `STATUS_CODE 0`。真实模型 live3 新建/修改同一任务至 revision 2、16:00 的持久化断言通过，但实际 wake 仍为 07:00Z（期望 08:00Z），故失败。调度刷新修复后的 live4 通过：9 次上游请求均为 HTTP 200，同一 task ID 更新至 revision 2、16:00，记录型调度器的 wake 也为 16:00。详细轮次见 [W03 A2-05 真实模型 Feedback](W03-A2-真实模型-feedback.md)。A2-05 仍不勾：live4 验证的是明确时间的创建/修改，未验证缺少必要时间信息时只追问、不创建或误改。
 - **诊断 A2-19 至 A2-21**：diag-int6 三项 Android 16 / API 36 仪器选择器通过：无模型下禁用智能诊断并验证导出操作与句柄生命周期；显式点击后才请求记录网关并在页内显示结论；延迟 Provider 读取期间共享导出在句柄释放及清理后仍可读取。结合本地预检和智能诊断 JVM 管线的既有脱敏、无请求证据，以及真机 SAF ZIP 检查，Checklist A2-19/20/21 已勾选。模型交互用记录网关；Issue 和分享仅核对动作入口，没有实际外发或提交。
-- **宿主控制失败**：signed-int8 的 `AppTurnControlIntegrationTest#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 中 B turn 1 以 `FAILED:PROTOCOL` 结束，后续 `turn-status-COMPLETED` 等待超时；`#appLateAnswerAfterStopDoesNotResumeTheStoppedTurn` 的新 turn 2 同样以 `FAILED:PROTOCOL` 结束后超时。静态定位表明裸 `STOP` 非空文本会触发 Runtime 的 missing-reply correction；fake gateway 后续分支没有按该请求脚本化，导致协议失败。第一项测试 A 的最终 fake 响应也走同一裸文本路径。应先修正 fake 响应/后续脚本并复验；A2-08/A2-10 保持未勾选。此结论不改变已通过的 A2-09 pause/resume/steer 证据。
+- **宿主控制失败（signed-int8 历史结果）**：当轮 `AppTurnControlIntegrationTest` 两个新增选择器因脚本模型用裸 `STOP` 返回非空文本而触发 Runtime 的 missing-reply correction，fake gateway 后续脚本错位并报 `FAILED:PROTOCOL`。修正为 `reply` 工具调用并补空 `STOP` 收尾后，后续 controls4/controls-receipts3 真机复验已通过，详见下文；历史失败仍保留。
+
+## 2026-12-13 · A2-08/10/16 与 A2-04/06 复核
+
+- **A2-08/10**：controls4 的双会话 AskUser 用例 `OK (1 test)`；controls-receipts3 的停止后迟到文本选择器 `STATUS_CODE 0`。结合既有 AskUser UI 复验，原先的脚本协议失败已被修正后的真机结果替代，宿主并发、选项/自由文本、原 Turn 连续性、JSONL 与停止后新 Turn 均通过。
+- **A2-16**：`16aea93` 修正目标列表断言后，`reply-int2.log` 的 `newTurnHidesCancelledAppReceiptFromInterruptedPreviousTurnAndKeepsOtherStates` 返回 `STATUS_CODE 0`。controls-receipts3 的迟到平台回执退役与重开恢复各一次选择器也均 `STATUS_CODE 0`；加上既有成功、失败和未知外部状态覆盖，Checklist 条件齐全。
+- **A2-04**：signed-int8 通过 Agent 的 ScheduledTasks 工具覆盖创建、修改、暂停、恢复、删除和对应 wake 更新；RunNow 测试仍从 `requestScheduledTaskAction` 直调 App 服务，没有走 ToolQuery→ScheduledTasks `run_now`。Checklist 明确写“通过工具立即执行”，此子项仍待真实宿主工具调用验收。
+- **A2-06**：Core 的 `ToolRegistryTest`/`ReActAgentRuntimeTest`（108 项）及授权详情保护回归（15 项），与 App 签名 int5/int8、production `AppToolAccessPolicy` 的拒绝授权断言和 fixture-free ToolQuery source-denied 集成结果组合，覆盖定义/Schema、查询门槛、来源拒绝、缺前提、停用、未安装、即时撤权、生命周期变化及历史不落发现结果。来源拒绝还没有一条同时使用签名插件、production AppToolAccessPolicy 和 ToolQuery 的组合设备用例；分层证据已验证 Checklist 所要求的各边界，本项通过并保留此验证粒度说明。

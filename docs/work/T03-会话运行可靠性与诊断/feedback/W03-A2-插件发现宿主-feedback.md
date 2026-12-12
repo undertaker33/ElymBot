@@ -23,9 +23,15 @@
 - 脚本模型提供固定的自然语言样例解析结果；该测试验证正式宿主调用链、插件权限、持久化和投影，不代表外部模型对任意自然语言解析准确率的真实服务验收。
 - int5 签名 Android 16 API 36 仪器复验由集成负责人执行：上述两个 selector 2/2 通过，无跳过；独立复审通过。此前 int4 后发现的“停用后同版本签名包替换”查名问题已在 int5 覆盖。该测试仅验证同版本替换包的名称映射、当前安装身份与停用状态，未验证跨版本工具定义变化。本 Worker 未执行 ADB 或仪器测试。
 
-### A2-04/05/06 剩余缺口
+### A2-04/05/06 剩余缺口（int5 验收快照）
 
 - **A2-04：**int5 的签名正式宿主链路覆盖任务创建/修改和 RunNow 执行/回执；RunNow 排队操作由集成用例直接调用 App 主会话动作入口。签名 `ReActAgentRuntime → ToolQuery → ScheduledTasks` 路径尚未逐项实测 pause、resume、delete；既有插件单测与 host 直连接口覆盖不能替代这三项的完整生产工具调用验收。手动任务界面的原有确认交互也未做 UI 手工复验。
 - **A2-05：**签名宿主用例通过脚本 `ModelGateway` 提供固定解析动作，证明正式调用、持久化和字段映射；它本身不验证真实模型解析。独立真实模型选择器已实际运行，模型主动调用了三个工具，但达到 8 次请求上限；完整自然语言创建、修改及持久化链路仍未证实。缺少时间、对象或动作信息时通过 AskUser 追问且不误建/误改的路径也尚未验收。详细证据见 `W03-A2-真实模型-feedback.md`。
 - **A2-06：**int5 覆盖无参发现、精确名称调用、缺前提、停用/替换、未安装及聊天历史不落发现结果；Core JVM 与 fixture-free 路径另有来源拒绝和 ToolQuery 门槛覆盖。当前签名用例没有用生产 `AppToolAccessPolicy` 经真实 `ToolQuery` 重放一次被拒绝来源的完整设备链路；停用期间同版本替换没有证明跨版本工具名/Schema 的演进处理。来源拒绝的描述/前提不泄漏已由 Core 及 App policy 级测试验证，生产签名路径仍待此项补验。
 - UI 手动确认保护未在本轮手工设备操作中复验；本次没有修改相关界面入口或操作行为。
+
+### 2026-12-13 · signed-int8 后续复核
+
+- 总控完成 signed-int8 复验。`appMainNaturalLanguageTaskDiscoveryCreateUpdateAndMissingTimePrerequisite` 现经正式 App 主会话的 ReAct→ToolQuery→签名 ScheduledTasks 插件调用创建、修改、暂停、恢复和删除任务；断言更新后的精确 wake、pause/resume 的 `REPLACE` 以及删除后清除 wake。先前 int6 的 revision 2/4 比较错误已改为比较 pause/resume 后的快照，int7 删除后改为读取任务列表；signed-int8 通过。
+- **A2-04 仍待完成。** `runNowPersistsOnceAndWaitsForTheBusyMainSession` 的入队仍通过 `service.requestScheduledTaskAction` 直接调用 App 服务，后续任务执行与回执通过；目前没有签名 ReAct→ToolQuery→ScheduledTasks `run_now` 工具调用。A2-04 Checklist 明确要求通过工具立即执行，因此只关闭了其余 Agent 工具生命周期路径，整项不能勾选。手动任务 UI 确认交互本轮未手工复验。
+- **A2-06 通过分层证据验收。** Core ToolRegistry/Runtime 的 108 项与 ToolRegistry 授权详情保护 15 项 JVM 回归通过；int5/int8 签名宿主覆盖准确名称与 Schema、查询后调用、缺前提、停用、未安装、生命周期变化和聊天历史不落发现结果。来源拒绝由 Core ToolQuery/ToolRegistry 拒绝语义、fixture-free ReAct 宿主用例和签名宿主对生产 `AppToolAccessPolicy` 的拒绝授权断言分别覆盖。仍没有单一的签名插件 + 生产 AppToolAccessPolicy + ToolQuery source-denied 组合设备用例；当前分层用例覆盖了各层契约，本项按验收条件关闭。跨版本工具定义演进不是本项要求，留作未覆盖范围说明。
