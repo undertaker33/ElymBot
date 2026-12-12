@@ -58,11 +58,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -249,7 +250,7 @@ class RoomReplySubmitterTest {
             val repeatedReconcileService = service(repository, scope)
             repeatedReconcileService.selectedLaunchPlatformIds.first()
             assertEquals(reconciledMessages, historyStore.messages(turn.sessionId))
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
 
             database.turnDao().update(turn.copy(status = "RUNNING", finishedAt = null, failureKind = null))
             historyStore.appendTurnState(turn.sessionId, turn.sequence, "RUNNING")
@@ -285,7 +286,7 @@ class RoomReplySubmitterTest {
             assertTrue(silentUser.successfulSilence)
             assertFalse(silentHistory.records.any { it.turnSequence == 2L && it.role == HistoryRole.ASSISTANT })
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -575,7 +576,7 @@ class RoomReplySubmitterTest {
             assertTrue(retryFailure is UiServiceException)
             assertEquals(UiIssue.InvalidInput, (retryFailure as UiServiceException).issue)
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -666,7 +667,7 @@ class RoomReplySubmitterTest {
             nextTurn.join()
         } finally {
             resumeProjection.complete(Unit)
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -703,7 +704,7 @@ class RoomReplySubmitterTest {
             assertTrue(conversation.pendingDeliveries.isEmpty())
             assertTrue(conversation.canRetry)
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -748,6 +749,8 @@ class RoomReplySubmitterTest {
                 database.replyDeliveryDao().cancelPendingForSession(interruptedTurn.sessionId, System.currentTimeMillis()),
             )
 
+            // Initialize recovery before creating the replacement turn so it remains an active pending delivery.
+            repository.initialize()
             val currentTurn = insertRunningTurn(database, interruptedTurn.sessionId, sequence = 2)
             historyStore.seedRoomHistory(database, interruptedTurn.sessionId)
             val session = database.conversationDao().get(interruptedTurn.sessionId)!!
@@ -784,7 +787,7 @@ class RoomReplySubmitterTest {
                 pendingByTarget.values.map { it.messageId }.toSet(),
             )
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -825,7 +828,7 @@ class RoomReplySubmitterTest {
             assertEquals(UiIssue.OutputLimit, service.conversation(outputStatusFallback.sessionId).first().issue)
             assertEquals(UiIssue.ExecutionLimit, service.conversation(executionFailure.sessionId).first().issue)
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -901,7 +904,7 @@ class RoomReplySubmitterTest {
             )
             assertFalse(receipts.any { it.targetKey == "pending" || it.targetKey == "failed" })
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -1066,7 +1069,7 @@ class RoomReplySubmitterTest {
             assertFalse(historyStore.messages(session.id).any { it.turnSequence == 2L })
             assertEquals(null, original.conversationDao().get(session.id)?.historyRestoreCheckpointId)
 
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             original.close()
             database = null
             val reopened = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
@@ -1083,7 +1086,7 @@ class RoomReplySubmitterTest {
             assertEquals(null, reopened.conversationDao().get(session.id)?.historyRestoreCheckpointId)
         } finally {
             resumeRestore.complete(Unit)
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database?.close()
             context.deleteDatabase(databaseName)
         }
@@ -1116,7 +1119,7 @@ class RoomReplySubmitterTest {
 
             assertFalse(conversation.messages.any { it.text == "must stay hidden" })
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -1238,20 +1241,21 @@ class RoomReplySubmitterTest {
         val persona = testPersona()
         val now = System.currentTimeMillis()
         database.personaDao().insert(persona)
+        val checkpointId = "checkpoint-${UUID.randomUUID()}"
         val session = ConversationEntity(
             id = "session-${UUID.randomUUID()}",
             kind = "DEDICATED",
             personaId = persona.id,
             title = "Test",
             mainKey = null,
-            currentCheckpointId = "checkpoint",
+            currentCheckpointId = checkpointId,
             nextTurnSequence = sequence + 1,
             unread = false,
             createdAt = now,
             lastActivityAt = now,
         )
         database.conversationDao().insert(session)
-        database.checkpointDao().insert(CheckpointEntity("checkpoint", session.id, 1, 0, 1, now))
+        database.checkpointDao().insert(CheckpointEntity(checkpointId, session.id, 1, 0, 1, now))
         return insertRunningTurn(database, session.id, sequence)
     }
 

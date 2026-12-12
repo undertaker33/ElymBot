@@ -24,6 +24,7 @@ import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelSelection
+import com.elymbot.core.contract.ModelToolDefinition
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.PersonaPrompt
 import com.elymbot.core.contract.ReplySubmissionResult
@@ -38,6 +39,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ContextCompilerTest {
+    @Test
+    fun askUserInstructionIsInjectedOnlyWhenTheToolIsAvailable() = kotlinx.coroutines.runBlocking {
+        val compiled = compiler(
+            FakeHistoryReader(emptyList()),
+            FakeSummaryStore(),
+            FakeGateway { error("compiling the base instructions must not call the model") },
+        ).compile(
+            request(),
+            listOf(ModelToolDefinition("AskUserQuestion", "Ask one direct question", "{}")),
+        )
+        val systemText = compiled.messages.first().content
+            .filterIsInstance<ModelContentPart.Text>()
+            .joinToString("\n") { it.value }
+
+        assertTrue(systemText.contains("When AskUserQuestion is available, send needed context with `reply` first"))
+        assertTrue(systemText.contains("ends the remaining calls in its batch"))
+
+        val withoutAskUser = compiler(
+            FakeHistoryReader(emptyList()),
+            FakeSummaryStore(),
+            FakeGateway { error("compiling the base instructions must not call the model") },
+        ).compile(request(), emptyList())
+        val baseSystemText = withoutAskUser.messages.first().content
+            .filterIsInstance<ModelContentPart.Text>()
+            .joinToString("\n") { it.value }
+        assertFalse(baseSystemText.contains("When AskUserQuestion is available"))
+    }
+
     @Test
     fun defaultAndSmallerBudgetsUseExpectedContextTargets() {
         val defaults = ContextBudget()

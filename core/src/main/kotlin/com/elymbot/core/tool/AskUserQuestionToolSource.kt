@@ -34,8 +34,11 @@ internal class AskUserQuestionToolSource(
     override val definition = ToolDefinition(
         id = TOOL_ID,
         name = TOOL_NAME,
-        description = "Ask one question when clarification is needed. Include at most three recommended options; " +
-            "the user may answer with an option or free text. The host waits only after confirming delivery.",
+        description = "Ask one concise, direct question only when missing information blocks a useful answer or action. " +
+            "Keep setup and explanation in a separate reply sent before this tool call; put up to three choices in options. " +
+            "The host combines the question and choices into one ordinary message, preserving a matching option list already " +
+            "present in question and adding a simple numbered list only when it is absent. " +
+            "The user may answer with a choice or free text; the host waits only after confirming delivery.",
         parametersJsonSchema = PARAMETERS_SCHEMA,
         scopes = setOf(ToolScope.MAIN_SESSION, ToolScope.PERSONA_SESSION),
     )
@@ -135,17 +138,65 @@ internal class AskUserQuestionToolSource(
             }
             else -> return null
         }
-        val formatted = buildString {
-            append(question)
-            if (options.isNotEmpty()) {
-                append("\n\nSuggested options:\n")
-                options.forEachIndexed { index, option ->
-                    if (index > 0) append('\n')
-                    append(index + 1).append(". ").append(option)
-                }
-            }
+        val prompt = when {
+            options.isEmpty() || hasEmbeddedOptions(question, options) -> question
+            else -> "$question\n\n${formatOptions(options)}"
         }
-        return formatted.takeIf { it.length <= ReplyToolSource.MAX_MESSAGE_CHARACTERS }
+        return prompt.takeIf { it.length <= ReplyToolSource.MAX_MESSAGE_CHARACTERS }
+    }
+
+    private fun hasEmbeddedOptions(question: String, options: List<String>): Boolean {
+        if (options.isEmpty()) return false
+        val lines = question.lines()
+        if (lines.size < options.size) return false
+
+        for (start in 0..lines.size - options.size) {
+            val choices = lines.subList(start, start + options.size).map(::parseChoiceLine)
+            if (choices.any { it == null }) continue
+            val parsedChoices = choices.filterNotNull()
+            val labels = parsedChoices.map(EmbeddedChoice::label)
+            if (!isSequentialChoiceLabels(labels)) continue
+            if (!options.indices.all { index -> matchesOption(parsedChoices[index], options[index]) }) continue
+            return true
+        }
+        return false
+    }
+
+    private fun parseChoiceLine(value: String): EmbeddedChoice? {
+        val match = CHOICE_LINE.matchEntire(value.trim()) ?: return null
+        return EmbeddedChoice(
+            label = match.groupValues[1].uppercase(),
+            text = match.groupValues[2].trim(),
+        )
+    }
+
+    private fun isSequentialChoiceLabels(labels: List<String>): Boolean =
+        labels == LETTERED_OPTION_LABELS.take(labels.size) || labels == NUMBERED_OPTION_LABELS.take(labels.size)
+
+    private fun matchesOption(embedded: EmbeddedChoice, rawOption: String): Boolean {
+        val structuredChoice = parseChoiceLine(rawOption)
+        if (structuredChoice != null && structuredChoice.label != embedded.label) return false
+        val existingText = canonicalOptionText(embedded.text)
+        val providedText = canonicalOptionText(structuredChoice?.text ?: rawOption)
+        if (existingText.isEmpty() || providedText.isEmpty()) return false
+        if (existingText.contains(providedText) || providedText.contains(existingText)) return true
+
+        val commonPrefix = existingText.zip(providedText).takeWhile { (left, right) -> left == right }.size
+        val shorterLength = minOf(existingText.length, providedText.length)
+        return commonPrefix >= minOf(MIN_SHARED_OPTION_PREFIX, shorterLength) && commonPrefix * 2 >= shorterLength
+    }
+
+    private fun canonicalOptionText(value: String): String = value
+        .lowercase()
+        .filter(Char::isLetterOrDigit)
+
+    private fun formatOptions(options: List<String>): String = buildString {
+        options.forEachIndexed { index, option ->
+            if (index > 0) append('\n')
+            val structuredChoice = parseChoiceLine(option)
+            val text = structuredChoice?.text ?: option
+            append(index + 1).append(". ").append(text)
+        }
     }
 
     private fun ToolExecutionContext.hasValidReplyCoordinates(callId: String): Boolean =
@@ -199,6 +250,10 @@ internal class AskUserQuestionToolSource(
         private const val MAX_ARGUMENT_CHARACTERS = 32_768
         private const val MAX_QUESTION_CHARACTERS = 20_000
         private const val MAX_OPTION_CHARACTERS = 2_000
+        private const val MIN_SHARED_OPTION_PREFIX = 4
+        private val LETTERED_OPTION_LABELS = listOf("A", "B", "C")
+        private val NUMBERED_OPTION_LABELS = listOf("1", "2", "3")
+        private val CHOICE_LINE = Regex("""^([A-C]|[1-3])(?:\s*[.．)、:：]\s*|\s+)(.+)$""", RegexOption.IGNORE_CASE)
 
         private const val PARAMETERS_SCHEMA = """
             {
@@ -216,4 +271,7 @@ internal class AskUserQuestionToolSource(
             }
         """
     }
+
+    private data class EmbeddedChoice(val label: String, val text: String)
+
 }

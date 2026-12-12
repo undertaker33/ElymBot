@@ -1,5 +1,6 @@
 package com.elymbot.android
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Build
 import androidx.activity.compose.setContent
@@ -79,4 +80,63 @@ class ChatMarkdownUiTest {
             }
         }
     }
+
+    @Test
+    fun longPressCopiesOnlySelectedRenderedMarkdownWord() {
+        val source = "one **bold** two"
+        val expected = "bold"
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
+        clearClipboard(clipboard)
+        val copyLabels = setOf("Copy", "复制")
+        val copied = AtomicBoolean()
+        val toolbar = object : TextContextMenuProvider {
+            override suspend fun showTextContextMenu(dataProvider: TextContextMenuDataProvider) {
+                val copy = dataProvider.data().components.filterIsInstance<TextContextMenuItem>()
+                    .single { it.label in copyLabels }
+                copy.onClick(object : TextContextMenuSession {
+                    override fun close() {
+                        copied.set(true)
+                    }
+                })
+            }
+        }
+
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        ElymBotTheme(dark = false, reducedMotion = true) {
+                            CompositionLocalProvider(LocalTextContextMenuToolbarProvider provides toolbar) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    MessageBubble(ChatMessage("test", source), persona = "", onRetryDelivery = null)
+                                }
+                            }
+                        }
+                    }
+                }
+                val body = compose.onNodeWithText("one bold two", useUnmergedTree = true)
+                val rendered = body.fetchSemanticsNode().config[SemanticsProperties.Text].single()
+                assertTrue(
+                    rendered.spanStyles.any { style ->
+                        style.item.fontWeight == FontWeight.Bold &&
+                            rendered.text.substring(style.start, style.end) == expected
+                    },
+                )
+
+                body.performTouchInput { longClick() }
+                compose.waitUntil(5_000) { copied.get() }
+                val clip = clipboard.primaryClip
+                assertEquals(1, clip?.itemCount)
+                assertEquals(expected, clip?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.text?.toString())
+            }
+        } finally {
+            clearClipboard(clipboard)
+        }
+    }
+}
+
+private fun clearClipboard(clipboard: ClipboardManager) {
+    if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
+    else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
 }

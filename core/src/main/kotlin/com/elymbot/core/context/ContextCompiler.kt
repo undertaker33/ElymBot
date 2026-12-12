@@ -542,7 +542,15 @@ class ContextCompiler(
 
         if (estimated > budget.inputLimitTokens) throw ContextLimitExceededException()
         return CompiledContext(
-            messages = composeMessages(contextRequest, keptSummaries, keptTurns, keptBatches, keptToolBatchSummary, hostInstruction),
+            messages = composeMessages(
+                contextRequest,
+                keptSummaries,
+                keptTurns,
+                keptBatches,
+                keptToolBatchSummary,
+                hostInstruction,
+                toolDefinitions,
+            ),
             toolDefinitions = toolDefinitions,
             estimatedInputTokens = estimated,
             droppedToolBatchCount = droppedToolBatches,
@@ -689,7 +697,10 @@ class ContextCompiler(
         tools: List<ModelToolDefinition>,
         toolBatchSummary: String? = null,
         hostInstruction: String? = null,
-    ): Int = tokenCounter.estimate(composeMessages(request, summaries, turns, batches, toolBatchSummary, hostInstruction), tools)
+    ): Int = tokenCounter.estimate(
+        composeMessages(request, summaries, turns, batches, toolBatchSummary, hostInstruction, tools),
+        tools,
+    )
 
     private fun estimateTokens(
         messages: List<ModelMessage>,
@@ -715,9 +726,13 @@ class ContextCompiler(
         batches: List<List<ModelMessage>>,
         toolBatchSummary: String? = null,
         hostInstruction: String? = null,
+        toolDefinitions: List<ModelToolDefinition> = emptyList(),
     ): List<ModelMessage> {
         val systemContent = buildList {
             add(HOST_RULES)
+            if (toolDefinitions.any { it.name == ASK_USER_QUESTION_TOOL_NAME }) {
+                add(ASK_USER_QUESTION_INSTRUCTIONS)
+            }
             request.persona?.let { add("Active persona: ${it.name}\n${it.prompt}") }
             summaries.forEach { summary ->
                 add("Historical summary for turns ${summary.fromTurnInclusive}..${summary.toTurnInclusive}:\n${summary.text}")
@@ -1126,6 +1141,8 @@ class ContextCompiler(
         const val MAX_SUPPLEMENTAL_CONTEXT_LABEL_CHARS = 80
         const val MAX_SUPPLEMENTAL_CONTEXT_AUTHOR_CHARS = 80
         const val MAX_HOST_INSTRUCTION_CHARACTERS = 2_000
+        const val ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion"
+        const val ASK_USER_QUESTION_INSTRUCTIONS = "When AskUserQuestion is available, send needed context with `reply` first; it ends the remaining calls in its batch."
         const val TOOL_BATCH_SUMMARY_INSTRUCTIONS = "Summarize earlier completed tool interactions for continued assistant reasoning. " +
             "Preserve important facts, decisions, identifiers, results, and failures. Do not invent facts. Return only the summary text."
         const val COMPRESSION_SUMMARY_INSTRUCTIONS = "Summarize the supplied conversation for future assistant use. Preserve user constraints, " +

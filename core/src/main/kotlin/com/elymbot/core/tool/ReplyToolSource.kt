@@ -45,7 +45,9 @@ class ReplyToolSource(
         description = "Submit all user-visible reply text through this tool; never emit ordinary assistant text as a reply. " +
             "Queue messages without ending the turn. After all work and replies are complete, finish with STOP and no tool calls. " +
             "After a text batch is accepted, do not submit the same ordered text batch again in this turn, even with different delay suggestions. " +
-            "Prefer one complete message for a simple answer; split only when distinct semantic beats need separate delivery. " +
+            "Prefer one complete message for a simple answer; use separate messages only for distinct semantic beats, " +
+            "not just to split at every newline or paragraph. " +
+            "When a clarification needs context, send that context here before AskUserQuestion; keep the question direct. " +
             "Ordinary continuations should stay together or use no or a brief suggested pause; suggest a longer pause only for emphasis or a topic change. " +
             "The host adds a bounded text-length-based typing interval to later messages. " +
             "The first message should normally request no delay.",

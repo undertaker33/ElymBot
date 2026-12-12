@@ -79,7 +79,7 @@ class AskUserQuestionToolSourceTest {
     }
 
     @Test
-    fun formatsThreeRecommendationsIntoTheSingleReplyMessage() = runTest {
+    fun formatsThreeRecommendationsAsOneNumberedListInsideTheQuestionMessage() = runTest {
         var submitted: ReplySubmission? = null
         val registry = hostRegistry(ReplySubmitter { submission ->
             submitted = submission
@@ -98,10 +98,55 @@ class AskUserQuestionToolSourceTest {
 
         assertEquals(ToolResultStatus.SUCCESS, execution.materialization.modelResult.status)
         assertEquals(
-            "Pick a time\n\nSuggested options:\n1. Morning\n2. Afternoon\n3. Evening",
+            "Pick a time\n\n1. Morning\n2. Afternoon\n3. Evening",
             submitted?.messages?.single()?.text,
         )
         assertEquals("ask-message-2", execution.askUserSubmission!!.submissionMessageId)
+    }
+
+    @Test
+    fun keepsDetailedEmbeddedChoicesAndFollowingTextWithoutAddingAnotherList() = runTest {
+        val question = """选哪种安排？
+A. 出城短途（把路线和行程细节一起安排）
+B. 城市内休闲
+C. 暂不安排
+告诉我你更看重什么。"""
+        var submitted: ReplySubmission? = null
+        val registry = hostRegistry(ReplySubmitter { submission ->
+            submitted = submission
+            ReplySubmissionResult.Accepted(listOf("ask-message-embedded"))
+        })
+
+        val execution = registry.executeObserved(
+            call = askCall(
+                """{"question":${kotlinx.serialization.json.JsonPrimitive(question)},"options":["A 出城短途","B 城市内休闲","C 暂不安排"]}""",
+            ),
+            context = context(),
+            queryReceipts = emptySet(),
+            onExecutionState = {},
+            onProgress = {},
+        )
+
+        assertEquals(ToolResultStatus.SUCCESS, execution.materialization.modelResult.status)
+        val actualSubmission = submitted ?: error("AskUserQuestion did not use the ReplySubmitter.")
+        assertEquals(1, actualSubmission.messages.size)
+        assertEquals(question, actualSubmission.messages.single().text)
+        assertEquals(1, "A. 出城短途（把路线和行程细节一起安排）".toRegex().findAll(actualSubmission.messages.single().text).count())
+        assertFalse(actualSubmission.messages.single().text.contains("Suggested options"))
+        assertFalse(actualSubmission.messages.single().text.contains("1. 出城短途"))
+        assertEquals("ask-message-embedded", execution.askUserSubmission!!.submissionMessageId)
+    }
+
+    @Test
+    fun describesDirectQuestionAndSeparateContextDelivery() {
+        val description = AskUserQuestionToolSource(ReplySubmitter {
+            ReplySubmissionResult.Accepted(listOf("ask-message"))
+        }).definition.description
+
+        assertTrue(description.contains("concise, direct question"))
+        assertTrue(description.contains("separate reply sent before this tool call"))
+        assertTrue(description.contains("one ordinary message"))
+        assertTrue(description.contains("matching option list already present in question"))
     }
 
     @Test

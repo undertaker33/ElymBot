@@ -150,5 +150,43 @@
 
 - 首次离线打包因当前进程未设置 `ANDROID_HOME` 而失败，未生成插件包；确认已有 SDK 目录后，仅在重试进程临时设置该变量，未写入 `local.properties`。随后以 `scripts/package-plugin.ps1 -Offline` 成功完成 `packagePluginDex`，Gradle `BUILD SUCCESSFUL`。
 - 为仪器注入新生成的合成 RSA 测试密钥，使用身份 `synthetic.elymbot.tests` / `scheduled-tasks` / `0.0.1-probe` / `host-api-test-1` / `arm64-v8a`，入口 `com.elymbot.android.plugins.tasks.ScheduledTasksPluginEntrypoint`。测试私钥仅暂存于系统临时目录，打包完成后删除；只交付公钥 DER。
-- 产物位于 `build/outputs/t03a-baseline/`：`scheduled-tasks-probe.elymbot-plugin`（179,210 字节，SHA-256 `49F715472D57503F841AF808DE799B09779539C6EFC1CFB29F9A9749D46F2927`）与 `probe-publisher-public.der`（294 字节，SHA-256 `16CB74C7F3E366FE8B0FB18633E8FC470EEDE85DB50480BD410D09A3DF9A0044`）。已核对清单身份，并使用 DER 公钥验证包内签名通过；无临时 RSA 密钥目录残留。
+- 夹具 `scheduled-tasks-probe.elymbot-plugin`（179,210 字节，SHA-256 `49F715472D57503F841AF808DE799B09779539C6EFC1CFB29F9A9749D46F2927`）与 `probe-publisher-public.der`（294 字节，SHA-256 `16CB74C7F3E366FE8B0FB18633E8FC470EEDE85DB50480BD410D09A3DF9A0044`）已就绪。已核对清单身份，并使用 DER 公钥验证包内签名通过；无临时 RSA 密钥目录残留。
 - 本轮只构建并静态核对夹具，未执行 ADB 或设备安装。`runNowPersistsOnceAndWaitsForTheBusyMainSession` 的设备复验仍待总控执行；该测试夹具不是官方发布插件，不进入 Alpha/Stable。
+
+## 2026-12-12 · A2-07 至 A2-22 集成候选证据核对
+
+- 总控在 Android 16 隔离普通 Debug App 上执行本轮 AndroidJUnitRunner。App SHA-256：`FF83861AF2D2B4ED7E4DA0FB26DD1AD996D00E75C44BAB905A9C2A464EC1557A`；AndroidTest SHA-256：`802987D339F5844E39E04051B34908F2FB68842E2FBAC606C04EF8498747890D`。以下结论只覆盖列出的选择器，不代表真实 LLM、真实 QQ 或整包用户验收。
+- `controls` 组共 13 项：App 宿主暂停/恢复 1 项、Status 1 项、Compact 5 项、AskUser UI 4 项、积压重试 2 项；12 项通过、1 项失败。失败项 `AskUserChatUiTest#normalRunningStaysStopOnlyWhileAskUserShowsLeftStopRightSendAndBlankGuard` 未在预期 composer 节点发现 AskUser 问题文本；另外 3 项 AskUser UI 选择器通过。
+- `signed` 组 2 项中 1 项通过、1 项失败，均使用脚本模型：自然语言创建/修改/缺时追问选择器通过；`runNowPersistsOnceAndWaitsForTheBusyMainSession` 在测试模型断言时预期时区为空、实际得到 `Asia/Shanghai`，仍待修复和复验。
+- `delivery` 组 19 项中 18 项通过、1 项失败。`RoomReplySubmitterTest#newTurnHidesCancelledAppReceiptFromInterruptedPreviousTurnAndKeepsOtherStates` 期望的目标列表包含 `app:transcript`，实际列表未包含；回执复合项不关闭。
+- A2-09 同轮宿主选择器与既有 Core 控制回归合并看待；Core 的 Stop 优先、工具安全边界、未开始调用闭合等证据已记录并通过原 T03.02 A04/A05 Checklist，见 [W01 Feedback](W01-Core运行与上下文-feedback.md)。
+
+| Checklist | 结果 | 证据及缺口 |
+| --- | --- | --- |
+| A2-07 积压重试 | 通过，可勾选 | `ReplyHostIntegrationTest#missingTextModelPersistsThreeInputsAndOneRetryUsesEachOnce` 与 `#missingModelBacklogSurvivesSessionReopenAndNewInputCompletesThroughReply` 均通过；覆盖三条输入各保存一次、单次重试及重开后积压接续。 |
+| A2-08 独立队列 | 未验 | 本轮没有两个会话并发推进、其中一个挂起而另一个继续的选择器。 |
+| A2-09 暂停、恢复与 Steering 宿主 | 通过，可勾选 | `AppTurnControlIntegrationTest#appPauseResumeAndSteerStayOnOneTurnAndProjectSteerOnce` 通过；与已通过的 T03.02 Core 控制回归合并覆盖同一 Turn、取消优先和未开始调用闭合。此结论仅限宿主层。 |
+| A2-10 AskUser 问答 | 未验，含失败 | 三个 AskUser UI 选择器通过；`normalRunningStaysStopOnlyWhileAskUserShowsLeftStopRightSendAndBlankGuard` 失败，且本轮未闭合所有授权者/迟到答案条件。 |
+| A2-11 `/status` | 通过，可勾选 | `AppStatusCommandIntegrationTest#statusCommandUsesAppHostSnapshotAndDoesNotCallModelOrWriteHistory` 通过；覆盖空闲、运行、暂停、等待问答状态，确认不调用模型、不改写历史。 |
+| A2-12 `/compact` | 通过，可勾选 | `AppCompactCommandIntegrationTest` 五项均通过，覆盖严格降幅与 HistoryRead、无安全前缀/无降幅、运行态拒绝及用户取消/Stop 取消。 |
+| A2-13 工具查询熔断 | 未验 | 既有 A07 Core 回归覆盖通用工具失败/停滞熔断，但本轮未注入 ToolQuery 连续失败或无进展的专门选择器，不能据通用熔断关闭该项。 |
+| A2-14 只读文件 | 未验 | 本轮无正式只读工具路径授权、越界拒绝、分页或取消验证。 |
+| A2-15 大结果缓存 | 未验 | 本轮无大结果引用回读、活跃引用保护及闲置回收验证。 |
+| A2-16 回执 | 未验，含失败 | `delivery` 组 18/19 通过；回执目标列表失败项仍未修复，且失败/未知副作用/迟到回执各条件未形成完整闭环。 |
+| A2-17 后台运行 | 未验 | 本轮没有后台服务、锁屏恢复或停止后不自启验证；A2-01 电池设置页操作不替代后台运行验收。 |
+| A2-18 通知 | 未验 | 既有 `13a2259` 候选的通知生产者与冷/热路由选择器通过，但未覆盖本 Checklist 所需的通知显隐条件、合并及设备通知呈现，保持未勾选。 |
+| A2-19 本地预检 | 未验 | 既有诊断页候选覆盖检查项展示，但未从正式入口闭合无模型/离线、无模型调用及无聊天写入的完整条件。 |
+| A2-20 智能诊断 | 未验 | 既有诊断页候选以记录型模型网关验证点击触发和内联结果；未完整核对脱敏请求范围和聊天隔离，不能关闭复合项。 |
+| A2-21 诊断导出 | 未验 | 既有诊断页/导出服务候选覆盖预览、保存、分享、复制和 Issue 动作的一部分；未解包核验实际导出物的完整敏感信息排除条件。 |
+| A2-22 缓存底层 | 未验 | 本轮未并发覆盖工具、附件、日志/容器和诊断导出引用的缓存保护与回收。 |
+
+### A2-01 电池设置页补充证据
+
+- 总控在 `0a75461` 独立候选的 Android 设备隔离用户中，从「设置 → 后台运行与权限 → 电池优化」实际点击打开本应用详情，再点“允许后台使用”；系统页显示“优化/无限制”选项。该隔离用户未能成功切换到“无限制”，返回 App 后的状态刷新也未完成，故 A2-01 仍未关闭。
+
+## 2026-12-12 · AskUser、回执与 Markdown 复验证据
+
+- Android 16 / API 36 隔离用户、普通 Debug App 候选 SHA-256：`747E97EC00AAFE837E9DA25CEF1777794F79C36C2369FEA7BFC352AEDFEA3546`。`reply-int2.log` 使用 AndroidTest APK SHA-256 `89B275F5655F017FEF7C4434F4181A5B575055881DEDE078DC4464DAE7F1B442`，Runner `OK (3 tests)`：Room 回执此前失败选择器、AskUser UI 此前失败选择器、长按复制 Markdown 原文均通过。AskUser 的问题与选项在同一气泡；Room 回执断言复验通过。
+- `reply-int4.log` 使用 AndroidTest APK SHA-256 `71B425A7582B53B3BDC8B4A3DC43D3D98DB6EAFD7ECF79D6E4FBE3B5A69B4145`，`ChatMarkdownUiTest#longPressCopiesOnlySelectedRenderedMarkdownWord` 返回 `OK (1 test)`；选中的粗体词经标准 Copy 后仅复制 `bold`。不覆盖厂商菜单行为。
+- `signed-int4.log` 同为脚本模型，Runner `OK (2 tests)`：`ScheduledTaskHostIntegrationTest#appMainNaturalLanguageTaskDiscoveryCreateUpdateAndMissingTimePrerequisite` 与此前失败的 `#runNowPersistsOnceAndWaitsForTheBusyMainSession` 均通过。对应 AndroidTest APK SHA-256 为 `71B425A7582B53B3BDC8B4A3DC43D3D98DB6EAFD7ECF79D6E4FBE3B5A69B4145`；不代表真实 LLM 交互。
+- 上述轮次是普通 Debug App 的 Android 16 / API 36 仪器复验，使用脚本模型和合成夹具。首轮 `controls-int1.log`、`signed-int1.log` 与 `delivery-int1.log` 失败快照保留为历史，int2/int4 仅表明相关选择器后续通过；不代表正式聊天页全验、真实模型/QQ 验收或 Alpha 正式签名覆盖升级。A2-02/A2-03/A2-04/A2-05 的 Checklist 是否关闭仍以各自完整验收条件为准。

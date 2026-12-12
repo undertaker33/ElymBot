@@ -119,7 +119,11 @@ class AskUserChatUiTest {
         )
         compose.waitForIdle()
 
-        compose.onNodeWithText(askQuestion).assertIsDisplayed()
+        val askBubble = hasText("Which format should I use?", substring = true) and
+            hasText("1. Markdown", substring = true) and
+            hasText("2. Plain text", substring = true)
+        compose.onNode(askBubble).assertIsDisplayed()
+        compose.onAllNodes(askBubble).assertCountEquals(1)
         compose.onAllNodesWithText(label(R.string.elym_chat_typing)).assertCountEquals(0)
         stop.assertIsDisplayed().assertIsEnabled()
         send.assertIsDisplayed().assertIsNotEnabled()

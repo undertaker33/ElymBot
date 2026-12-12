@@ -74,7 +74,9 @@ class ReplyToolSourceTest {
         ).definition
 
         assertTrue(definition.description.contains("one complete message for a simple answer"))
-        assertTrue(definition.description.contains("distinct semantic beats need separate delivery"))
+        assertTrue(definition.description.contains("separate messages only for distinct semantic beats"))
+        assertTrue(definition.description.contains("not just to split at every newline or paragraph"))
+        assertTrue(definition.description.contains("send that context here before AskUserQuestion"))
         assertTrue(definition.description.contains("Ordinary continuations"))
         assertTrue(definition.description.contains("emphasis or a topic change"))
         assertTrue(definition.description.contains("first message should normally request no delay"))

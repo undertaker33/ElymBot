@@ -243,7 +243,7 @@ class ReplyHostIntegrationTest {
         assertMessageOrder(first, text)
         assertEquals("Delivery must not start another model request", 2, replyFixtureRule.server.receivedRequests)
         assertEquals(turn.sequence, replyFixtureRule.latestTurn(session.id).sequence)
-        assertEquals(1, replyFixtureRule.messages(session.id, turn.sequence).count { it.message.role == "USER" })
+        assertEquals(1, history.count { it.role == HistoryRole.USER })
     }
 
     @Test
