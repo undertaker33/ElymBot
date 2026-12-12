@@ -9,7 +9,6 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.StringReader
@@ -21,7 +20,11 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.PublicKey
 import java.security.Signature
 import java.util.Base64
@@ -175,6 +178,25 @@ internal class OfficialReleaseIndexProvider(
             }
             cached?.let { OfficialReleaseIndexResult(it.index, usingLastGood = true) }
         }
+    }
+
+    /**
+     * Runs a non-suspending action while the persisted index is stable and no refresh can replace it.
+     * A null directory means the matching configured fallback could not be proven.
+     */
+    internal suspend fun <T> withPersistedPluginDirectoryFallback(
+        expectedTrustedRootKey: PublicKey,
+        action: (ByteArray?) -> T,
+    ): T = stateMutex.withLock {
+        val configuredRootKey = trustedRootKey
+        if (inFlightRefresh != null || configuredRootKey == null ||
+            !configuredRootKey.encoded.contentEquals(expectedTrustedRootKey.encoded)
+        ) {
+            return@withLock action(null)
+        }
+
+        val persisted = readLastGoodIndex(existingIndexCacheFile())
+        action(persisted?.index?.pluginDirectoryJson?.takeIf(ByteArray::isNotEmpty))
     }
 
     private suspend fun fetchAndCache(): OfficialReleaseIndexResult {
@@ -494,11 +516,18 @@ internal class OfficialReleaseIndexProvider(
         }
     }
 
-    private fun readLastGoodIndex(): CachedIndex? {
-        val file = indexCacheFile() ?: return null
-        if (!file.isFile || Files.isSymbolicLink(file.toPath()) || file.length() !in 1..MAX_INDEX_CACHE_BYTES) return null
+    private fun readLastGoodIndex(): CachedIndex? = readLastGoodIndex(indexCacheFile())
+
+    private fun readLastGoodIndex(file: File?): CachedIndex? {
+        val path = file?.toPath() ?: return null
         return try {
-            DataInputStream(FileInputStream(file)).use { input ->
+            val attributes = try {
+                Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: NoSuchFileException) {
+                return null
+            }
+            if (!attributes.isRegularFile || attributes.isSymbolicLink || attributes.size() !in 1..MAX_INDEX_CACHE_BYTES) return null
+            DataInputStream(Files.newInputStream(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)).use { input ->
                 if (input.readInt() != INDEX_CACHE_MAGIC || input.readInt() != INDEX_FORMAT_VERSION) return null
                 val payloadLength = input.readInt()
                 val signatureLength = input.readInt()
@@ -515,6 +544,28 @@ internal class OfficialReleaseIndexProvider(
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun existingIndexCacheFile(): File? {
+        val parent = appContext.filesDir.canonicalFile.toPath()
+        val directory = parent.resolve(INDEX_CACHE_DIRECTORY)
+        val directoryAttributes = try {
+            Files.readAttributes(directory, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        }
+        if (!directoryAttributes.isDirectory || directoryAttributes.isSymbolicLink) return null
+        val canonicalDirectory = directory.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        if (!canonicalDirectory.startsWith(parent)) return null
+
+        val file = canonicalDirectory.resolve(INDEX_CACHE_FILE)
+        val attributes = try {
+            Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        }
+        if (!attributes.isRegularFile || attributes.isSymbolicLink) return null
+        return file.toFile()
     }
 
     private fun indexCacheFile(): File? = cacheDirectory()?.let { File(it, INDEX_CACHE_FILE) }

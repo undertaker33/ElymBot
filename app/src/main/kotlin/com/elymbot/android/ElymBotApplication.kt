@@ -266,6 +266,7 @@ class ElymBotApplication : Application() {
             toolResultFileStore = toolResultFileStore,
             registerAdditionalCacheOwners = {
                 ResumableArtifactTransfer.registerCacheOwner(applicationContext, cleanupCoordinator)
+                cleanupCoordinator.registerOwner(pluginDistributionRepository.directoryIndexCacheCleanupOwner())
                 cleanupCoordinator.registerOwner(repository.assetCacheCleanupOwner())
             },
         )
