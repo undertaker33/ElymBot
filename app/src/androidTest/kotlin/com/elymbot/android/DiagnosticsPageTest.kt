@@ -544,7 +544,7 @@ class DiagnosticsPageTest {
                     DiagnosticCheckId.BATTERY_OPTIMIZATION,
                     DiagnosticCheckState.NEEDS_ATTENTION,
                     DiagnosticRepairTarget.BackgroundSettings(
-                        BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST,
+                        BackgroundSettingsAction.OPEN_APP_BATTERY,
                     ),
                 ),
                 DiagnosticCheckResult(DiagnosticCheckId.APP_BACKGROUND_RESTRICTION, DiagnosticCheckState.OK),

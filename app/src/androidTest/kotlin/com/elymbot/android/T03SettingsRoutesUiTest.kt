@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import com.elymbot.android.runtime.background.APP_BATTERY_SETTINGS
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.Role
@@ -152,7 +153,8 @@ class T03SettingsRoutesUiTest {
             .performScrollTo()
             .performClick()
         assertEquals(1, launchedIntents.size)
-        assertEquals(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS, launchedIntents.single().action)
+        assertEquals(APP_BATTERY_SETTINGS, launchedIntents.single().action)
+        assertEquals("package:${BuildConfig.APPLICATION_ID}", launchedIntents.single().dataString)
 
         compose.onNodeWithContentDescription(label(R.string.elym_bg_wake_lock))
             .performScrollTo()
@@ -801,9 +803,9 @@ class T03SettingsRoutesUiTest {
             return when (action) {
                 BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION ->
                     BackgroundSettingsActionResult.RequestRuntimePermission(Manifest.permission.POST_NOTIFICATIONS)
-                BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST ->
+                BackgroundSettingsAction.OPEN_APP_BATTERY ->
                     BackgroundSettingsActionResult.OpenSystemSettings(
-                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                        Intent(APP_BATTERY_SETTINGS, Uri.parse("package:${BuildConfig.APPLICATION_ID}")),
                     )
                 BackgroundSettingsAction.OPEN_APP_DETAILS ->
                     BackgroundSettingsActionResult.OpenSystemSettings(

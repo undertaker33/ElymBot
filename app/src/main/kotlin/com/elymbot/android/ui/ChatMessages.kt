@@ -1,5 +1,7 @@
 package com.elymbot.android.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -17,6 +19,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.contextmenu.builder.item
+import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -286,7 +291,7 @@ internal fun MessageBubble(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             message.image?.let { Photo(it, Modifier.widthIn(max = 210.dp).heightIn(max = 175.dp).clip(RoundedCornerShape(10.dp))) }
-            if (message.text.isNotEmpty()) Text(message.text, color = Ink, fontSize = 15.sp, lineHeight = 24.sp)
+            if (message.text.isNotEmpty()) ChatMessageBody(message.text)
             else if (message.status == MessageStatus.Waiting) {
                 WaitingDots(Modifier.semanticsLabel(stringResource(R.string.elym_waiting)))
             }
@@ -303,6 +308,26 @@ internal fun MessageBubble(
             else -> null
         }
         if (status != null) Text(stringResource(status), Modifier.padding(horizontal = 4.dp, vertical = 5.dp), color = Muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+internal fun ChatMessageBody(source: String) {
+    val ink = Ink
+    val accent = Accent
+    val rendered = remember(source, ink, accent) { renderChatMarkdown(source, ink, accent) }
+    val context = LocalContext.current
+    val label = stringResource(R.string.elym_chat_copy_original)
+    SelectionContainer(
+        Modifier.appendTextContextMenuComponents {
+            item(R.string.elym_chat_copy_original, label) {
+                context.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText(label, source))
+                close()
+            }
+        },
+    ) {
+        Text(rendered, color = ink, fontSize = 15.sp, lineHeight = 24.sp)
     }
 }
 

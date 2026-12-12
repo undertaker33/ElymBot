@@ -274,4 +274,5 @@
     <string name="elym_chat_time_weekday">%1$s %2$s</string>
     <string name="elym_chat_time_month_day">%1$d月%2$d日 %3$s</string>
     <string name="elym_chat_time_year_month_day">%1$d年%2$d月%3$d日 %4$s</string>
+    <string name="elym_chat_copy_original">复制原文</string>
 </resources>

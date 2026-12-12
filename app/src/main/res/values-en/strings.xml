@@ -430,4 +430,5 @@
     <string name="elym_about_releases">Releases</string>
     <string name="elym_about_license">Open-source license</string>
     <string name="elym_about_browser_unavailable">No app available to open this link</string>
+    <string name="elym_chat_copy_original">Copy original</string>
 </resources>

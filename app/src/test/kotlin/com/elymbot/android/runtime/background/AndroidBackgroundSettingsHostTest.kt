@@ -186,16 +186,17 @@ class AndroidBackgroundSettingsHostTest {
     }
 
     @Test
-    fun batteryAndAppDetailsActionsUsePublicUserControlledDestinations() {
+    fun batteryAndAppDetailsActionsTargetThisApplication() {
         assertEquals(
             BackgroundSettingsActionPlan.Unavailable(BackgroundSettingsUnavailableReason.API_NOT_SUPPORTED),
-            plan(BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST, apiLevel = 22),
+            plan(BackgroundSettingsAction.OPEN_APP_BATTERY, apiLevel = 22),
         )
         val batterySettings = plan(
-            BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST,
+            BackgroundSettingsAction.OPEN_APP_BATTERY,
             apiLevel = 23,
         ) as BackgroundSettingsActionPlan.IntentSpec
-        assertEquals(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS, batterySettings.action)
+        assertEquals("android.settings.VIEW_ADVANCED_POWER_USAGE_DETAIL", batterySettings.action)
+        assertEquals("package:com.elymbot.android", batterySettings.packageUri)
         assertFalse(batterySettings.action == Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
 
         val appDetails = plan(BackgroundSettingsAction.OPEN_APP_DETAILS, apiLevel = 26)

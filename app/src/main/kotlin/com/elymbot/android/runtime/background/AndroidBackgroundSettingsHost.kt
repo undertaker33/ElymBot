@@ -42,12 +42,14 @@ internal data class AndroidBackgroundSettingsSnapshot(
     val wakeLockEnabled: Boolean?,
 )
 
+internal const val APP_BATTERY_SETTINGS = "android.settings.VIEW_ADVANCED_POWER_USAGE_DETAIL"
+
 internal enum class BackgroundSettingsAction {
     REQUEST_NOTIFICATION_PERMISSION,
     OPEN_APP_NOTIFICATIONS,
     OPEN_FOREGROUND_SERVICE_CHANNEL,
     OPEN_MESSAGE_NOTIFICATION_CHANNEL,
-    OPEN_BATTERY_OPTIMIZATION_LIST,
+    OPEN_APP_BATTERY,
     OPEN_APP_DETAILS,
     OPEN_VENDOR_AUTO_START,
     OPEN_GUEST_PROCESS_LIMITS,
@@ -199,6 +201,11 @@ internal class AndroidBackgroundSettingsHost(
                 }.getOrDefault(false)
                 if (resolvable) {
                     BackgroundSettingsActionResult.OpenSystemSettings(intent, usedFallback = plan.usedFallback)
+                } else if (action == BackgroundSettingsAction.OPEN_APP_BATTERY) {
+                    when (val fallback = resolveAction(BackgroundSettingsAction.OPEN_APP_DETAILS)) {
+                        is BackgroundSettingsActionResult.OpenSystemSettings -> fallback.copy(usedFallback = true)
+                        else -> fallback
+                    }
                 } else {
                     BackgroundSettingsActionResult.Unavailable(BackgroundSettingsUnavailableReason.NO_RESOLVABLE_ACTIVITY)
                 }
@@ -341,8 +348,8 @@ internal fun planBackgroundSettingsAction(
         )
         else -> appNotificationsIntentSpec(packageName, usedFallback = true)
     }
-    BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST -> if (apiLevel >= 23) {
-        BackgroundSettingsActionPlan.IntentSpec(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    BackgroundSettingsAction.OPEN_APP_BATTERY -> if (apiLevel >= 23) {
+        BackgroundSettingsActionPlan.IntentSpec(APP_BATTERY_SETTINGS, packageUri = "package:$packageName")
     } else {
         BackgroundSettingsActionPlan.Unavailable(BackgroundSettingsUnavailableReason.API_NOT_SUPPORTED)
     }

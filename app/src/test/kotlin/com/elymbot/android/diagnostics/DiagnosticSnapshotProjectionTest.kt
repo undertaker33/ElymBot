@@ -79,7 +79,7 @@ class DiagnosticSnapshotProjectionTest {
             snapshot.check(DiagnosticCheckId.NOTIFICATION_PERMISSION).repairTarget,
         )
         assertEquals(
-            DiagnosticRepairTarget.BackgroundSettings(BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST),
+            DiagnosticRepairTarget.BackgroundSettings(BackgroundSettingsAction.OPEN_APP_BATTERY),
             snapshot.check(DiagnosticCheckId.BATTERY_OPTIMIZATION).repairTarget,
         )
         assertEquals(

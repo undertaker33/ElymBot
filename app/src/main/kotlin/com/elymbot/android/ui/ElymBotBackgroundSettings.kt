@@ -506,7 +506,7 @@ internal fun BackgroundSettingsPage(
                         status = batteryOptimizationDisplay(snapshot.batteryOptimization),
                         enabled = current,
                         onClick = {
-                            if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST)
+                            if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_APP_BATTERY)
                         },
                     )
                 }
@@ -638,7 +638,7 @@ internal fun BackgroundPermissionsSetupStep(
                 status = batteryOptimizationDisplay(snapshot.batteryOptimization),
                 enabled = current,
                 onClick = {
-                    if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST)
+                    if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_APP_BATTERY)
                 },
             )
         }

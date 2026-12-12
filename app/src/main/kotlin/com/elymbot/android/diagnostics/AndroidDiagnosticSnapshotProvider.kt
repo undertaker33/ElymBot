@@ -114,7 +114,7 @@ internal fun projectDiagnosticSnapshot(
             status = backgroundSettings.batteryOptimization,
             attentionStatuses = setOf(BackgroundSystemStatus.BATTERY_OPTIMIZED),
             repairTarget = DiagnosticRepairTarget.BackgroundSettings(
-                BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST,
+                BackgroundSettingsAction.OPEN_APP_BATTERY,
             ),
         ),
         statusCheck(

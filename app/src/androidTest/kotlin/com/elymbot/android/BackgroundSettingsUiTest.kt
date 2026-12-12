@@ -3,7 +3,8 @@ package com.elymbot.android
 import android.Manifest
 import android.content.Intent
 import android.os.Looper
-import android.provider.Settings
+import android.net.Uri
+import com.elymbot.android.runtime.background.APP_BATTERY_SETTINGS
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -81,9 +82,9 @@ class BackgroundSettingsUiTest {
             actions = mapOf(
                 BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION to
                     BackgroundSettingsActionResult.RequestRuntimePermission(Manifest.permission.POST_NOTIFICATIONS),
-                BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST to
+                BackgroundSettingsAction.OPEN_APP_BATTERY to
                     BackgroundSettingsActionResult.OpenSystemSettings(
-                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                        Intent(APP_BATTERY_SETTINGS, Uri.parse("package:${BuildConfig.APPLICATION_ID}")),
                     ),
             ),
         )
@@ -152,7 +153,7 @@ class BackgroundSettingsUiTest {
             batteryNode.performScrollTo().assertIsDisplayed().performClick()
             compose.waitForIdle()
             assertEquals(
-                listOf(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                listOf(APP_BATTERY_SETTINGS),
                 launchedIntents.map { it.action },
             )
 
@@ -162,7 +163,7 @@ class BackgroundSettingsUiTest {
             assertEquals(
                 listOf(
                     BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
-                    BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST,
+                    BackgroundSettingsAction.OPEN_APP_BATTERY,
                 ),
                 port.resolvedActions,
             )
@@ -312,9 +313,9 @@ class BackgroundSettingsUiTest {
             actions = mapOf(
                 BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION to
                     BackgroundSettingsActionResult.RequestRuntimePermission(Manifest.permission.POST_NOTIFICATIONS),
-                BackgroundSettingsAction.OPEN_BATTERY_OPTIMIZATION_LIST to
+                BackgroundSettingsAction.OPEN_APP_BATTERY to
                     BackgroundSettingsActionResult.OpenSystemSettings(
-                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                        Intent(APP_BATTERY_SETTINGS, Uri.parse("package:${BuildConfig.APPLICATION_ID}")),
                     ),
             ),
         )
@@ -354,7 +355,7 @@ class BackgroundSettingsUiTest {
             ).performClick()
             compose.waitForIdle()
             assertEquals(
-                listOf(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                listOf(APP_BATTERY_SETTINGS),
                 launchedIntents.map { it.action },
             )
 
