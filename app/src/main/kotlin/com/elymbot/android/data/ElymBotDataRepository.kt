@@ -2,8 +2,12 @@ package com.elymbot.android.data
 
 import android.content.Context
 import androidx.room.withTransaction
+import com.elymbot.android.diagnostics.CacheCleanupOwner
+import com.elymbot.android.diagnostics.CacheCleanupResult
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.core.contract.ScheduledTaskRunOrigin
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.NonCancellable
@@ -593,43 +597,69 @@ class ElymBotDataRepository internal constructor(
     }
 
     suspend fun cleanupUnreferencedAssets() {
-        val assetSnapshot = assets.beginCleanupSnapshot()
-        val historyPaths = try {
-            historyStore.allAttachmentPaths()
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            return
-        }
-        val roomAttachmentPaths = database.attachmentDao().referencedPaths()
-        val inboundMediaPaths = database.platformRouteDao().referencedInboundMediaPaths()
-        val coverPaths = database.personaDao().getAll().mapNotNull { it.coverPath }
+        val snapshot = assetReferenceSnapshot() ?: return
         assets.removeUnreferenced(
-            referencedPaths = (roomAttachmentPaths + inboundMediaPaths + coverPaths + historyPaths).toSet(),
-            expectedGeneration = assetSnapshot,
+            referencedPaths = snapshot.referencedPaths,
+            expectedGeneration = snapshot.generation,
         )
     }
 
     suspend fun cleanupUnreferencedAssets(candidates: Collection<String>) {
         val candidatePaths = candidates.toSet()
         if (candidatePaths.isEmpty()) return
-        val assetSnapshot = assets.beginCleanupSnapshot()
+        val snapshot = assetReferenceSnapshot() ?: return
+        assets.removeUnreferenced(
+            referencedPaths = snapshot.referencedPaths,
+            candidatePaths = candidatePaths,
+            expectedGeneration = snapshot.generation,
+        )
+    }
+
+    internal fun assetCacheCleanupOwner(): CacheCleanupOwner = object : CacheCleanupOwner {
+        override val cleanupOwnerId: String = PrivateAssetStore.CACHE_OWNER_ID
+
+        override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage? {
+            val snapshot = assetReferenceSnapshot() ?: return null
+            return assets.inspectUnreferenced(
+                referencedPaths = snapshot.referencedPaths,
+                expectedGeneration = snapshot.generation,
+                protectedResourceIds = protectedResourceIds,
+            )
+        }
+
+        override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult {
+            val snapshot = assetReferenceSnapshot()
+                ?: throw IOException("Private media references are unavailable")
+            return assets.removeUnreferenced(
+                referencedPaths = snapshot.referencedPaths,
+                expectedGeneration = snapshot.generation,
+                protectedResourceIds = protectedResourceIds,
+            )
+        }
+    }
+
+    private suspend fun assetReferenceSnapshot(): AssetReferenceSnapshot? {
+        val generation = assets.beginCleanupSnapshot()
         val historyPaths = try {
             historyStore.allAttachmentPaths()
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return
+            return null
         }
         val roomAttachmentPaths = database.attachmentDao().referencedPaths()
         val inboundMediaPaths = database.platformRouteDao().referencedInboundMediaPaths()
         val coverPaths = database.personaDao().getAll().mapNotNull { it.coverPath }
-        assets.removeUnreferenced(
+        return AssetReferenceSnapshot(
             referencedPaths = (roomAttachmentPaths + inboundMediaPaths + coverPaths + historyPaths).toSet(),
-            candidatePaths = candidatePaths,
-            expectedGeneration = assetSnapshot,
+            generation = generation,
         )
     }
+
+    private data class AssetReferenceSnapshot(
+        val referencedPaths: Set<String>,
+        val generation: Long,
+    )
 
     private suspend fun ensureInitialCheckpoint(session: ConversationEntity) {
         val roomPoints = database.checkpointDao().getForSession(session.id)

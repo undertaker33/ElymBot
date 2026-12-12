@@ -4,12 +4,23 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.webkit.MimeTypeMap
+import com.elymbot.android.diagnostics.CacheCleanupResult
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.core.contract.PlatformMediaReadResult
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.file.DirectoryNotEmptyException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -164,25 +175,167 @@ class PrivateAssetStore(
 
     fun file(relativePath: String): File = resolve(relativePath)
 
-    suspend fun removeUnreferenced(
+    internal suspend fun removeUnreferenced(
         referencedPaths: Set<String>,
         candidatePaths: Set<String>? = null,
         expectedGeneration: Long? = null,
-    ) = withContext(Dispatchers.IO) {
+        protectedResourceIds: Set<String> = emptySet(),
+    ): CacheCleanupResult = withContext(Dispatchers.IO) {
+        val coroutineContext = currentCoroutineContext()
         assetLock.withLock {
-            if (expectedGeneration != null && expectedGeneration != cleanupGeneration) return@withLock
-            if (!root.exists()) return@withLock
-            root.walkTopDown()
-                .filter { it.isFile }
-                .forEach { file ->
-                    val relative = "media/${file.relativeTo(root).invariantSeparatorsPath}"
-                    if (relative !in referencedPaths && relative !in activePaths &&
-                        (candidatePaths == null || relative in candidatePaths)
-                    ) file.delete()
+            if (expectedGeneration != null && expectedGeneration != cleanupGeneration) {
+                return@withLock CacheCleanupResult()
+            }
+            val tree = scanAssetFiles(coroutineContext)
+            var removedItems = 0
+            var reclaimedBytes = 0L
+            var protectedItems = 0
+            for (candidate in tree.files) {
+                coroutineContext.ensureActive()
+                if (candidatePaths != null && candidate.relativePath !in candidatePaths) continue
+                if (isProtected(candidate, referencedPaths, protectedResourceIds)) {
+                    protectedItems += 1
+                    continue
                 }
-            root.walkBottomUp().filter { it.isDirectory && it != root }.forEach { it.delete() }
+                try {
+                    val attributes = Files.readAttributes(
+                        candidate.path,
+                        BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    )
+                    if (attributes.isRegularFile && !attributes.isSymbolicLink &&
+                        Files.deleteIfExists(candidate.path)
+                    ) {
+                        removedItems += 1
+                        reclaimedBytes = saturatingAdd(reclaimedBytes, attributes.size())
+                    }
+                } catch (_: NoSuchFileException) {
+                    // The candidate disappeared after the complete no-follow scan.
+                } catch (_: IOException) {
+                    // Existing cleanup treats an undeletable candidate as a safe skip.
+                }
+            }
+            deleteEmptyDirectories(tree, coroutineContext)
+            CacheCleanupResult(removedItems, reclaimedBytes, protectedItems)
         }
     }
+
+    internal suspend fun inspectUnreferenced(
+        referencedPaths: Set<String>,
+        expectedGeneration: Long,
+        protectedResourceIds: Set<String> = emptySet(),
+    ): CacheOwnerUsage? = withContext(Dispatchers.IO) {
+        val coroutineContext = currentCoroutineContext()
+        assetLock.withLock {
+            if (expectedGeneration != cleanupGeneration) return@withLock null
+            val tree = scanAssetFiles(coroutineContext)
+            var reclaimableItems = 0
+            var reclaimableBytes = 0L
+            var protectedItems = 0
+            var protectedBytes = 0L
+            for (candidate in tree.files) {
+                coroutineContext.ensureActive()
+                if (isProtected(candidate, referencedPaths, protectedResourceIds)) {
+                    protectedItems += 1
+                    protectedBytes = saturatingAdd(protectedBytes, candidate.sizeBytes)
+                } else {
+                    reclaimableItems += 1
+                    reclaimableBytes = saturatingAdd(reclaimableBytes, candidate.sizeBytes)
+                }
+            }
+            CacheOwnerUsage(reclaimableItems, reclaimableBytes, protectedItems, protectedBytes)
+        }
+    }
+
+    private fun scanAssetFiles(coroutineContext: kotlin.coroutines.CoroutineContext): AssetTreeSnapshot {
+        val rootPath = root.toPath().toAbsolutePath().normalize()
+        val rootAttributes = try {
+            Files.readAttributes(rootPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return AssetTreeSnapshot(rootPath, emptyList(), emptyList())
+        }
+        if (!rootAttributes.isDirectory || rootAttributes.isSymbolicLink) {
+            throw IOException("Private media root is unavailable or unsafe")
+        }
+
+        val files = mutableListOf<AssetFileCandidate>()
+        val directories = mutableListOf<Path>()
+        Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attributes: BasicFileAttributes): FileVisitResult {
+                coroutineContext.ensureActive()
+                if (!attributes.isDirectory || attributes.isSymbolicLink) {
+                    throw IOException("Private media directory is unsafe")
+                }
+                directories.add(dir)
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                coroutineContext.ensureActive()
+                if (attributes.isRegularFile && !attributes.isSymbolicLink) {
+                    val suffix = rootPath.relativize(file).joinToString("/") { it.toString() }
+                    files += AssetFileCandidate(
+                        path = file,
+                        relativePath = "media/$suffix",
+                        sizeBytes = attributes.size(),
+                    )
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFileFailed(file: Path, failure: IOException): FileVisitResult = throw failure
+
+            override fun postVisitDirectory(dir: Path, failure: IOException?): FileVisitResult {
+                coroutineContext.ensureActive()
+                if (failure != null) throw failure
+                return FileVisitResult.CONTINUE
+            }
+        })
+        return AssetTreeSnapshot(rootPath, files, directories)
+    }
+
+    private fun deleteEmptyDirectories(
+        tree: AssetTreeSnapshot,
+        coroutineContext: kotlin.coroutines.CoroutineContext,
+    ) {
+        for (directory in tree.directories.asReversed()) {
+            coroutineContext.ensureActive()
+            if (directory == tree.rootPath) continue
+            try {
+                val attributes = Files.readAttributes(
+                    directory,
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                if (attributes.isDirectory && !attributes.isSymbolicLink) Files.deleteIfExists(directory)
+            } catch (_: NoSuchFileException) {
+                // The directory disappeared after the no-follow scan.
+            } catch (_: DirectoryNotEmptyException) {
+                // Referenced files or preserved links still occupy this directory.
+            } catch (_: IOException) {
+                // Empty-directory cleanup is best effort; it does not affect file statistics.
+            }
+        }
+    }
+
+    private fun isProtected(
+        candidate: AssetFileCandidate,
+        referencedPaths: Set<String>,
+        protectedResourceIds: Set<String>,
+    ): Boolean = candidate.relativePath in referencedPaths ||
+        candidate.relativePath in activePaths ||
+        cacheResourceId(candidate.relativePath) in protectedResourceIds
+
+    private fun saturatingAdd(left: Long, right: Long): Long =
+        if (right > Long.MAX_VALUE - left) Long.MAX_VALUE else left + right
+
+    private data class AssetFileCandidate(val path: Path, val relativePath: String, val sizeBytes: Long)
+
+    private data class AssetTreeSnapshot(
+        val rootPath: Path,
+        val files: List<AssetFileCandidate>,
+        val directories: List<Path>,
+    )
 
     private fun acquireLease(relativePath: String): AssetReferenceLease {
         assetLock.withLock {
@@ -240,4 +393,16 @@ class PrivateAssetStore(
     }
 
     private class AssetLimitExceeded : IOException()
+
+    internal companion object {
+        const val CACHE_OWNER_ID = "media-assets"
+
+        fun cacheResourceId(relativePath: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(relativePath.toByteArray(Charsets.UTF_8))
+                .copyOf(24)
+                .joinToString("") { "%02x".format(it) }
+            return "media-$digest"
+        }
+    }
 }
