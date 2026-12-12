@@ -8,6 +8,7 @@ import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ToolResultFileStore
+import com.elymbot.android.data.TimeAwarenessPreferences
 import com.elymbot.android.data.readOnlyTextFileToolRegistrations
 import com.elymbot.android.diagnostics.AndroidCacheSettingsHost
 import com.elymbot.android.diagnostics.AndroidDiagnosticExportService
@@ -183,6 +184,7 @@ class ElymBotApplication : Application() {
     }
 
     private val appGraph: AppGraph by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val timeAwarenessPreferences = TimeAwarenessPreferences(applicationContext)
         val historyStore = JsonlSessionHistoryStore(File(applicationContext.filesDir, SESSION_HISTORY_DIRECTORY))
         val repository = ElymBotDataRepository(
             context = applicationContext,
@@ -242,9 +244,13 @@ class ElymBotApplication : Application() {
                     ToolRegistration(appHostManagementUiService.catalogTool) +
                     readOnlyTextFileRegistrations
             },
-            toolAccessPolicy = AppToolAccessPolicy(pluginRuntimeManager),
+            toolAccessPolicy = AppToolAccessPolicy(
+                pluginRuntimeManager = pluginRuntimeManager,
+                timeAwarenessEnabled = { timeAwarenessPreferences.enabled.value },
+            ),
             toolResultFileStore = toolResultFileStore,
             notificationEventSink = { event -> platformMessageNotificationHost.submit(event) },
+            timeAwarenessPreferences = timeAwarenessPreferences,
         )
         val backgroundSettingsHost = AndroidBackgroundSettingsHost(
             context = applicationContext,

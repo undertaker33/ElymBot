@@ -2,8 +2,11 @@ package com.elymbot.android.runtime.pluginpackage
 
 import android.content.Context
 import com.elymbot.core.contract.PluginHandle
+import com.elymbot.core.contract.PluginToolAvailability
+import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolRegistration
+import com.elymbot.core.contract.ToolScope
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -14,6 +17,8 @@ import java.util.Properties
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -47,6 +52,21 @@ internal data class PluginRuntimeStatus(
     val cleanupPending: Boolean = false,
 )
 
+internal data class PluginToolRuntimeSnapshot(
+    val definition: ToolDefinition,
+    val installationIdentity: ToolInstallationIdentity?,
+    val availability: PluginToolAvailability,
+)
+
+internal enum class PluginToolAccessState {
+    RESTORING,
+    ACTIVE,
+    DISABLED,
+    UNINSTALLED,
+    REPLACED,
+    UNAVAILABLE,
+}
+
 /** Host-owned install, activation and revocation boundary for verified plugin runtimes. */
 internal class PluginRuntimeManager(context: Context) {
     private val appContext = context.applicationContext
@@ -57,6 +77,7 @@ internal class PluginRuntimeManager(context: Context) {
     private val operationLocks = ConcurrentHashMap<String, Mutex>()
     private val installed = LinkedHashMap<String, InstalledPlugin>()
     private val active = LinkedHashMap<String, LoadedPluginRuntime>()
+    private val lastKnownToolDefinitions = LinkedHashMap<String, KnownToolDefinitions>()
 
     @Volatile
     var isRestorationComplete: Boolean = false
@@ -105,6 +126,20 @@ internal class PluginRuntimeManager(context: Context) {
                 installed.putAll(restoredInstalled)
                 active.clear()
                 active.putAll(restoredActive)
+                lastKnownToolDefinitions.clear()
+                restoredInstalled.forEach { (pluginId, record) ->
+                    val definitions = restoredActive[pluginId]
+                        ?.registrations
+                        ?.map { it.source.definition }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: record.toolDefinitions
+                    if (definitions.isNotEmpty()) {
+                        lastKnownToolDefinitions[pluginId] = KnownToolDefinitions(
+                            version = record.version,
+                            definitions = definitions,
+                        )
+                    }
+                }
                 isRestorationComplete = true
             }
             committed = true
@@ -162,6 +197,8 @@ internal class PluginRuntimeManager(context: Context) {
                     enabled = shouldEnable,
                     expectation = expectation,
                     manifest = staged.manifest,
+                    toolDefinitions = candidateRuntime?.registrations?.map { it.source.definition }
+                        ?: previous?.toolDefinitions.orEmpty(),
                 )
                 val readyRuntime = candidateRuntime
                 val previousRuntime = withContext(NonCancellable) {
@@ -171,8 +208,18 @@ internal class PluginRuntimeManager(context: Context) {
                         installed[pluginId] = next
                         if (readyRuntime != null) {
                             active[pluginId] = readyRuntime
+                            rememberToolDefinitions(
+                                pluginId,
+                                readyRuntime.manifest.version,
+                                readyRuntime.registrations.map { it.source.definition },
+                            )
                         } else {
                             active.remove(pluginId)
+                            if (shouldEnable) {
+                                lastKnownToolDefinitions.remove(pluginId)
+                            } else {
+                                rememberToolDefinitions(pluginId, next.version, next.toolDefinitions)
+                            }
                         }
                         previousRuntime
                     }
@@ -229,6 +276,7 @@ internal class PluginRuntimeManager(context: Context) {
                     enabled = true,
                     expectation = expectation,
                     manifest = verified.manifest,
+                    toolDefinitions = readyRuntime.registrations.map { it.source.definition },
                     cleanupPending = false,
                 )
                 val previousRuntime = withContext(NonCancellable) {
@@ -237,6 +285,7 @@ internal class PluginRuntimeManager(context: Context) {
                         val previousRuntime = active[pluginId]
                         installed[pluginId] = next
                         active[pluginId] = readyRuntime
+                        rememberToolDefinitions(pluginId, readyRuntime.manifest.version, next.toolDefinitions)
                         previousRuntime
                     }
                     candidateRuntime = null
@@ -262,13 +311,24 @@ internal class PluginRuntimeManager(context: Context) {
                 ?: throw PluginRuntimeManagerException("Plugin is not installed")
             if (!previous.enabled) return@withLock status(previous)
 
-            val disabled = previous.copy(enabled = false, cleanupPending = false)
+            val toolDefinitions = synchronized(stateLock) {
+                active[pluginId]?.registrations?.map { it.source.definition }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: previous.toolDefinitions
+            }
+            val disabled = previous.copy(
+                enabled = false,
+                toolDefinitions = toolDefinitions,
+                cleanupPending = false,
+            )
             currentCoroutineContext().ensureActive()
             val previousRuntime = withContext(NonCancellable) {
                 persistState(disabled)
                 synchronized(stateLock) {
                     installed[pluginId] = disabled
-                    active.remove(pluginId)
+                    val previousRuntime = active.remove(pluginId)
+                    rememberToolDefinitions(pluginId, disabled.version, disabled.toolDefinitions)
+                    previousRuntime
                 }
             }
             val cleanupPending = retirePrevious(previousRuntime, null)
@@ -322,6 +382,71 @@ internal class PluginRuntimeManager(context: Context) {
                 PluginInstanceAvailability.INVALIDATED
             active[identity.pluginId]?.installationIdentity == identity -> PluginInstanceAvailability.ACTIVE
             else -> PluginInstanceAvailability.UNAVAILABLE
+        }
+    }
+
+    /** Resolves exact plugin ownership and lifecycle state without consulting tool names. */
+    fun toolAccessState(identity: ToolInstallationIdentity): PluginToolAccessState = synchronized(stateLock) {
+        if (!isRestorationComplete) return@synchronized PluginToolAccessState.RESTORING
+        val record = installed[identity.pluginId] ?: return@synchronized PluginToolAccessState.UNINSTALLED
+        when {
+            record.installationIdentity != identity -> PluginToolAccessState.REPLACED
+            !record.enabled -> PluginToolAccessState.DISABLED
+            active[identity.pluginId]?.installationIdentity == identity -> PluginToolAccessState.ACTIVE
+            else -> PluginToolAccessState.UNAVAILABLE
+        }
+    }
+
+    /** Rebuilds an exact-name catalog from active host-verified sources and retained lifecycle metadata. */
+    fun pluginToolDiscoverySnapshot(): List<PluginToolRuntimeSnapshot> = synchronized(stateLock) {
+        if (!isRestorationComplete) return@synchronized emptyList()
+
+        buildList {
+            for (record in installed.values) {
+                val runtime = active[record.pluginId]
+                    ?.takeIf { it.installationIdentity == record.installationIdentity }
+                val known = runtime?.let {
+                    KnownToolDefinitions(
+                        version = it.manifest.version,
+                        definitions = it.registrations.map { registration -> registration.source.definition },
+                    )
+                } ?: lastKnownToolDefinitions[record.pluginId]
+                    ?.takeIf { !record.enabled || it.version == record.version }
+                    ?: record.toolDefinitions.takeIf { it.isNotEmpty() }
+                        ?.let { KnownToolDefinitions(record.version, it) }
+                    ?: continue
+                val definitions = known.definitions
+                if (definitions.isEmpty()) continue
+                val availability = when {
+                    known.version != record.version -> PluginToolAvailability.INSTALLATION_UNAVAILABLE
+                    !record.enabled -> PluginToolAvailability.DISABLED
+                    runtime != null -> PluginToolAvailability.AVAILABLE
+                    else -> PluginToolAvailability.INSTALLATION_UNAVAILABLE
+                }
+                definitions.forEach { definition ->
+                    add(
+                        PluginToolRuntimeSnapshot(
+                            definition = definition,
+                            installationIdentity = record.installationIdentity,
+                            availability = availability,
+                        ),
+                    )
+                }
+            }
+
+            val installedPluginIds = installed.keys
+            for ((pluginId, known) in lastKnownToolDefinitions) {
+                if (pluginId in installedPluginIds) continue
+                known.definitions.forEach { definition ->
+                    add(
+                        PluginToolRuntimeSnapshot(
+                            definition = definition,
+                            installationIdentity = null,
+                            availability = PluginToolAvailability.UNINSTALLED,
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -425,6 +550,8 @@ internal class PluginRuntimeManager(context: Context) {
                 setProperty("packageId", record.packageId)
                 setProperty("instanceId", record.installationIdentity.instanceId)
                 setProperty("enabled", record.enabled.toString())
+                val toolDefinitions = encodeToolDefinitions(record.toolDefinitions)
+                if (toolDefinitions.isNotEmpty()) setProperty("toolDefinitions", toolDefinitions)
             }
             try {
                 FileOutputStream(temporary).use { values.store(it, null) }
@@ -488,6 +615,7 @@ internal class PluginRuntimeManager(context: Context) {
                     enabled = enabled,
                     expectation = null,
                     manifest = null,
+                    toolDefinitions = decodeToolDefinitions(properties.getProperty("toolDefinitions")),
                 )
             } catch (_: Exception) {
                 null
@@ -577,6 +705,72 @@ internal class PluginRuntimeManager(context: Context) {
             expectation.publisherId == record.publisherId &&
             expectation.version == record.version
 
+    private fun rememberToolDefinitions(pluginId: String, version: String, definitions: List<ToolDefinition>) {
+        if (definitions.isEmpty()) {
+            lastKnownToolDefinitions.remove(pluginId)
+        } else {
+            lastKnownToolDefinitions[pluginId] = KnownToolDefinitions(version, definitions)
+        }
+    }
+
+    private fun encodeToolDefinitions(definitions: List<ToolDefinition>): String {
+        if (definitions.isEmpty() || definitions.size > MAX_DISCOVERY_TOOL_COUNT) return ""
+        val encoded = JSONArray().apply {
+            definitions.forEach { definition ->
+                put(
+                    JSONObject()
+                        .put("id", definition.id)
+                        .put("name", definition.name)
+                        .put("description", definition.description)
+                        .put("schema", definition.parametersJsonSchema)
+                        .put("scopes", JSONArray().apply {
+                            definition.scopes.forEach { scope -> put(scope.name) }
+                        }),
+                )
+            }
+        }.toString()
+        return encoded.takeIf {
+            it.toByteArray(Charsets.UTF_8).size <= MAX_DISCOVERY_METADATA_BYTES
+        }.orEmpty()
+    }
+
+    private fun decodeToolDefinitions(encoded: String?): List<ToolDefinition> {
+        if (encoded.isNullOrEmpty() ||
+            encoded.toByteArray(Charsets.UTF_8).size > MAX_DISCOVERY_METADATA_BYTES
+        ) {
+            return emptyList()
+        }
+        return runCatching {
+            val values = JSONArray(encoded)
+            if (values.length() !in 1..MAX_DISCOVERY_TOOL_COUNT) return emptyList()
+            buildList {
+                for (index in 0 until values.length()) {
+                    val value = values.getJSONObject(index)
+                    val scopesJson = value.getJSONArray("scopes")
+                    val scopes = buildSet {
+                        for (scopeIndex in 0 until scopesJson.length()) {
+                            add(ToolScope.valueOf(scopesJson.getString(scopeIndex)))
+                        }
+                    }
+                    val definition = ToolDefinition(
+                        id = value.getString("id"),
+                        name = value.getString("name"),
+                        description = value.getString("description"),
+                        parametersJsonSchema = value.getString("schema"),
+                        scopes = scopes,
+                    )
+                    require(definition.id.isNotBlank() && definition.name.isNotBlank() && scopes.isNotEmpty())
+                    require(definition.name.length <= MAX_TOOL_NAME_CHARACTERS)
+                    require(definition.description.length <= MAX_TOOL_DESCRIPTION_CHARACTERS)
+                    require(definition.parametersJsonSchema.length <= MAX_TOOL_SCHEMA_CHARACTERS)
+                    add(definition)
+                }
+            }.takeIf { definitions ->
+                definitions.map(ToolDefinition::id).distinct().size == definitions.size
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
     private fun operationLock(pluginId: String): Mutex = operationLocks.computeIfAbsent(pluginId) { Mutex() }
 
     private fun requireRestored() {
@@ -595,7 +789,13 @@ internal class PluginRuntimeManager(context: Context) {
         val enabled: Boolean,
         val expectation: PluginPackageExpectation?,
         val manifest: PluginPackageManifest?,
+        val toolDefinitions: List<ToolDefinition> = emptyList(),
         val cleanupPending: Boolean = false,
+    )
+
+    private data class KnownToolDefinitions(
+        val version: String,
+        val definitions: List<ToolDefinition>,
     )
 
     private companion object {
@@ -606,7 +806,12 @@ internal class PluginRuntimeManager(context: Context) {
         const val STATE_EXTENSION = ".properties"
         const val TEMP_EXTENSION = ".tmp"
         const val STATE_FORMAT_VERSION = 1
-        const val MAX_STATE_FILE_BYTES = 16 * 1024L
+        const val MAX_STATE_FILE_BYTES = 384 * 1024L
+        const val MAX_DISCOVERY_METADATA_BYTES = 48 * 1024
+        const val MAX_DISCOVERY_TOOL_COUNT = 64
+        const val MAX_TOOL_NAME_CHARACTERS = 128
+        const val MAX_TOOL_DESCRIPTION_CHARACTERS = 2_048
+        const val MAX_TOOL_SCHEMA_CHARACTERS = 16_384
         val PLUGIN_ID_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         val IDENTIFIER_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         val TOKEN_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._+-]{0,79}")

@@ -32,9 +32,6 @@ import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.CapabilityStatus
-import com.elymbot.core.contract.HistoryDirection
-import com.elymbot.core.contract.HistoryReadRequest
-import com.elymbot.core.contract.HistoryRole
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelContentPart
@@ -72,6 +69,7 @@ import com.elymbot.core.contract.ToolAccessDecision
 import com.elymbot.core.contract.ToolAccessDenial
 import com.elymbot.core.contract.ToolAccessPolicy
 import com.elymbot.core.contract.ToolDefinition
+import com.elymbot.core.contract.PluginToolAvailability
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolExecutionResult
 import com.elymbot.core.contract.ToolProgress
@@ -668,6 +666,412 @@ class ScheduledTaskHostIntegrationTest {
     }
 
     @Test
+    fun appMainNaturalLanguageTaskDiscoveryCreateUpdateAndMissingTimePrerequisite() = runBlocking {
+        assumeTrue(
+            "Run only when the root has injected the signed W05 probe fixture.",
+            InstrumentationRegistry.getArguments().getString("t02ScheduleProbe") == "true",
+        )
+        val baseContext = InstrumentationRegistry.getInstrumentation().targetContext
+        val isolatedFiles = File(baseContext.cacheDir, "t03-natural-task-host-${UUID.randomUUID()}")
+        check(isolatedFiles.mkdirs())
+        val context = IsolatedPluginContext(baseContext, isolatedFiles)
+        val artifactDirectory = File(baseContext.cacheDir, "t02-scheduled-probe")
+        val packageFile = File(artifactDirectory, "scheduled-tasks-probe.elymbot-plugin")
+        val publisherKeyFile = File(artifactDirectory, "probe-publisher-public.der")
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val timeAwarenessPreferences = TimeAwarenessPreferences(context)
+        val historyStore = JsonlSessionHistoryStore(File(isolatedFiles, "history"))
+        val assets = PrivateAssetStore(context, root = File(isolatedFiles, "media"))
+        val runtimeManager = PluginRuntimeManager(context)
+        val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val createInput = "Every day at 09:00 starting tomorrow, remind me to drink water."
+        val updateInput = "Move my daily drink water reminder to 10:30 local time."
+        val createStart = LocalDateTime.now().plusDays(1).withHour(9).withMinute(0).withSecond(0).withNano(0)
+        val updateStart = createStart.withHour(10).withMinute(30)
+        var scriptedStep = 0
+        var createdTaskId: String? = null
+        var service: ElymBotSessionService? = null
+        val modelGateway = object : ModelGateway {
+            override suspend fun listModels(serviceId: String): List<String> = listOf("scheduled-task-model")
+
+            override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
+                model = model,
+                availability = CapabilityStatus.SUPPORTED,
+                vision = CapabilityStatus.UNSUPPORTED,
+                structuredToolCalls = CapabilityStatus.SUPPORTED,
+            )
+
+            override suspend fun complete(request: ModelRequest): ModelResponse = when (scriptedStep++) {
+                0 -> {
+                    assertTrue(request.containsUserText(createInput))
+                    assertTrue(request.tools.any { it.name == "ToolQuery" })
+                    toolCall("create-query", "ToolQuery", "{}")
+                }
+                1 -> {
+                    val discovery = request.toolResultText("create-query")
+                    assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
+                    assertTrue(discovery.contains("\"status\":\"available\""))
+                    assertTrue(discovery.contains("\"description\""))
+                    assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                    assertTrue(request.tools.single { it.name == "ScheduledTasks" }.parametersJsonSchema
+                        .contains("startLocalDateTime"))
+                    toolCall("create-list", "ScheduledTasks", """{"action":"list"}""")
+                }
+                2 -> {
+                    val listing = JSONObject(request.toolResultText("create-list"))
+                    assertEquals(0, listing.getJSONArray("tasks").length())
+                    assertEquals(ZoneId.systemDefault().id, listing.getString("currentTimeZoneId"))
+                    val create = JSONObject()
+                        .put("action", "create")
+                        .put("title", "Drink water")
+                        .put("prompt", "Remind me to drink water.")
+                        .put("startLocalDateTime", createStart.toString())
+                        .put("timeZoneId", ZoneId.systemDefault().id)
+                        .put("repeatRule", JSONObject().put("kind", "DAILY"))
+                        .put("endCondition", JSONObject().put("kind", "NEVER"))
+                    toolCall("create-task", "ScheduledTasks", create.toString())
+                }
+                3 -> {
+                    val result = JSONObject(request.toolResultText("create-task"))
+                    assertEquals("SAVED", result.getString("status"))
+                    val task = result.getJSONObject("task")
+                    assertEquals("Drink water", task.getString("title"))
+                    assertEquals("Remind me to drink water.", task.getString("prompt"))
+                    assertEquals(createStart.toString(), task.getString("startLocalDateTime"))
+                    assertEquals(ZoneId.systemDefault().id, task.getString("timeZoneId"))
+                    createdTaskId = task.getString("id")
+                    toolCall("create-reply", "reply", """{"messages":[{"text":"Reminder created."}]}""")
+                }
+                4 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                5 -> {
+                    assertTrue(request.containsUserText(updateInput))
+                    assertTrue(request.tools.any { it.name == "ToolQuery" })
+                    toolCall("update-query", "ToolQuery", "{}")
+                }
+                6 -> {
+                    assertTrue(request.toolResultText("update-query").contains("\"status\":\"available\""))
+                    assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                    val snapshot = requireNotNull(service).scheduledTasksSnapshot("main", requireNotNull(createdTaskId))
+                        as ScheduledTaskSnapshotResult.Visible
+                    val task = snapshot.snapshot.tasks.single()
+                    val update = JSONObject()
+                        .put("action", "update")
+                        .put("taskId", task.id)
+                        .put("expectedRevision", task.revision)
+                        .put("title", task.title)
+                        .put("prompt", task.prompt)
+                        .put("startLocalDateTime", updateStart.toString())
+                        .put("timeZoneId", task.timeZoneId)
+                        .put("repeatRule", JSONObject().put("kind", "DAILY"))
+                        .put("endCondition", JSONObject().put("kind", "NEVER"))
+                    toolCall("update-task", "ScheduledTasks", update.toString())
+                }
+                7 -> {
+                    val result = JSONObject(request.toolResultText("update-task"))
+                    assertEquals("SAVED", result.getString("status"))
+                    val task = result.getJSONObject("task")
+                    assertEquals(requireNotNull(createdTaskId), task.getString("id"))
+                    assertEquals(2L, task.getLong("revision"))
+                    assertEquals("Drink water", task.getString("title"))
+                    assertEquals("Remind me to drink water.", task.getString("prompt"))
+                    assertEquals(updateStart.toString(), task.getString("startLocalDateTime"))
+                    toolCall("update-reply", "reply", """{"messages":[{"text":"Reminder updated."}]}""")
+                }
+                8 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                9 -> {
+                    assertTrue(request.tools.any { it.name == "ToolQuery" })
+                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                    toolCall("missing-time-query", "ToolQuery", "{}")
+                }
+                10 -> {
+                    val discovery = request.toolResultText("missing-time-query")
+                    assertTrue(discovery.contains("\"status\":\"precondition_missing\""))
+                    assertTrue(discovery.contains("time awareness", ignoreCase = true))
+                    assertFalse(discovery.contains("unknown_or_uninstalled"))
+                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                    toolCall("missing-time-reply", "reply", """{"messages":[{"text":"Enable time awareness first."}]}""")
+                }
+                11 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                12 -> {
+                    assertTrue(request.tools.any { it.name == "ToolQuery" })
+                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                    toolCall("disabled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
+                }
+                13 -> {
+                    val discovery = request.toolResultText("disabled-query")
+                    assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
+                    assertTrue(discovery.contains("\"status\":\"disabled\""))
+                    assertFalse(discovery.contains("\"description\""))
+                    assertFalse(discovery.contains("\"parametersJsonSchema\""))
+                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                    toolCall("disabled-reply", "reply", """{"messages":[{"text":"Scheduled Tasks is disabled."}]}""")
+                }
+                14 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                15 -> {
+                    assertTrue(request.tools.any { it.name == "ToolQuery" })
+                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                    toolCall("uninstalled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
+                }
+                16 -> {
+                    val discovery = request.toolResultText("uninstalled-query")
+                    assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
+                    assertTrue(discovery.contains("\"status\":\"uninstalled\""))
+                    assertFalse(discovery.contains("\"description\""))
+                    assertFalse(discovery.contains("\"parametersJsonSchema\""))
+                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                    toolCall("uninstalled-reply", "reply", """{"messages":[{"text":"Scheduled Tasks is uninstalled."}]}""")
+                }
+                17 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                else -> error("Unexpected scheduled task model request $scriptedStep")
+            }
+
+            private fun toolCall(callId: String, name: String, arguments: String) = ModelResponse(
+                text = "",
+                finishReason = ModelFinishReason.TOOL_CALLS,
+                toolCalls = listOf(ModelToolCall(callId, name, arguments)),
+            )
+        }
+
+        try {
+            assertTrue("Probe package is missing", packageFile.isFile)
+            assertTrue("Publisher public key is missing", publisherKeyFile.isFile)
+            runtimeManager.restore { null }
+            val publisherKey = KeyFactory.getInstance("RSA")
+                .generatePublic(X509EncodedKeySpec(publisherKeyFile.readBytes()))
+            val expectation = PluginPackageExpectation(
+                publisherId = "synthetic.elymbot.tests",
+                pluginId = "scheduled-tasks",
+                version = "0.0.1-probe",
+                hostApi = "host-api-test-1",
+                supportedAbis = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"),
+                trustedPublisherKey = publisherKey,
+            )
+            runtimeManager.install(packageFile, expectation)
+            val personaId = "natural-task-persona-${UUID.randomUUID()}"
+            database.personaDao().insert(
+                PersonaEntity(
+                    id = personaId,
+                    name = "Natural task integration persona",
+                    description = "",
+                    tagsValue = "",
+                    prompt = "",
+                    favorite = false,
+                    coverPath = null,
+                    atlasTile = 0,
+                    coverX = 0.5f,
+                    coverY = 0.5f,
+                    avatarX = 0.5f,
+                    avatarY = 0.5f,
+                    sortOrder = 0,
+                ),
+            )
+            val repository = ElymBotDataRepository(
+                context = context,
+                database = database,
+                assets = assets,
+                beforeInitialize = { runtimeManager.restore { null } },
+                historyStore = historyStore,
+            )
+            repository.initialize()
+            val main = requireNotNull(database.conversationDao().getMain())
+            database.modelConfigurationDao().upsertService(
+                ModelServiceEntity(
+                    id = "natural-task-model",
+                    provider = "integration-test",
+                    name = "Natural task test model",
+                    baseUrl = "https://unused.invalid/v1",
+                    modelId = "scheduled-task-model",
+                    catalogValue = "[]",
+                ),
+            )
+            database.modelConfigurationDao().upsertAssignment(
+                ModelAssignmentEntity(UiModelRole.Text.name, "natural-task-model", "scheduled-task-model"),
+            )
+            val scheduler = RecordingScheduler()
+            val scheduledTaskHost = ScheduledTaskHost(repository, runtimeManager, scheduler)
+            val appToolAccessPolicy = AppToolAccessPolicy(runtimeManager) {
+                timeAwarenessPreferences.enabled.value
+            }
+            val runtime = ReActAgentRuntime(
+                modelGateway = modelGateway,
+                contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway),
+                historyReader = historyStore,
+            )
+            service = ElymBotSessionService(
+                context = context,
+                repository = repository,
+                connectionProvider = RoomModelServiceConnectionProvider(repository),
+                modelGateway = modelGateway,
+                agentRuntime = runtime,
+                commandParser = DefaultSlashCommandParser(),
+                scope = serviceScope,
+                scheduledTaskHost = scheduledTaskHost,
+                pluginRuntimeManager = runtimeManager,
+                toolRegistrations = runtimeManager::activeRegistrations,
+                toolAccessPolicy = appToolAccessPolicy,
+                timeAwarenessPreferences = timeAwarenessPreferences,
+            )
+
+            withTimeout(5_000) { scheduler.startupKeepRecorded.await() }
+            assertTrue(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
+            service.send(main.id, createInput, null)
+            awaitCompletedTurn(database, main.id, 1L)
+            val created = (service.scheduledTasksSnapshot(main.id, requireNotNull(createdTaskId))
+                as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
+            assertEquals("Drink water", created.title)
+            assertEquals(createStart, created.startLocalDateTime)
+            assertEquals(1L, created.revision)
+            assertTrue(historyStore.messages(main.id).any {
+                it.scheduledTaskId == created.id && it.text == "Drink water"
+            })
+
+            service.send(main.id, updateInput, null)
+            awaitCompletedTurn(database, main.id, 2L)
+            val updated = (service.scheduledTasksSnapshot(main.id, created.id)
+                as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
+            assertEquals(2L, updated.revision)
+            assertEquals(updateStart, updated.startLocalDateTime)
+            assertEquals(created.title, updated.title)
+            assertEquals(created.prompt, updated.prompt)
+
+            service.setTimeAwarenessEnabled(false)
+            assertFalse(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
+            service.send(main.id, "Create a reminder tomorrow at noon.", null)
+            awaitCompletedTurn(database, main.id, 3L)
+            val afterMissingPrecondition = (service.scheduledTasksSnapshot(main.id, created.id)
+                as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
+            assertEquals(updated, afterMissingPrecondition)
+            assertFalse(historyStore.messages(main.id).any {
+                "precondition_missing" in it.text || "unknown_or_uninstalled" in it.text
+            })
+            assertEquals(12, scriptedStep)
+
+            val registration = runtimeManager.activeRegistrations().single {
+                it.source.definition.id == "elymbot.scheduled-tasks"
+            }
+            val identity = (registration.owner as ToolRegistrationOwner.Plugin).installation
+            val deniedRouteContext = ToolAccessContext(scope = ToolScope.MAIN_SESSION, sessionId = main.id)
+            val deniedDiscovery = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
+                it.definition.id == "elymbot.scheduled-tasks"
+            }
+            assertEquals(PluginToolAvailability.DENIED, deniedDiscovery.availability)
+            assertTrue(deniedDiscovery.preconditions.isEmpty())
+            assertEquals(
+                ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED),
+                appToolAccessPolicy.authorize(registration.source.definition, registration.owner, deniedRouteContext),
+            )
+
+            runtimeManager.disable("scheduled-tasks")
+            service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+            val disabled = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
+                it.definition.id == "elymbot.scheduled-tasks"
+            }
+            assertEquals(PluginToolAvailability.DISABLED, disabled.availability)
+            assertEquals(identity, disabled.installationIdentity)
+            assertEquals(
+                ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_DISABLED),
+                appToolAccessPolicy.authorize(
+                    disabled.definition,
+                    ToolRegistrationOwner.Plugin(identity),
+                    deniedRouteContext,
+                ),
+            )
+
+            val replacementWhileDisabled = runtimeManager.install(packageFile, expectation)
+            assertFalse(replacementWhileDisabled.enabled)
+            assertTrue(identity != replacementWhileDisabled.installationIdentity)
+            assertTrue(runtimeManager.activeRegistrations().isEmpty())
+            val disabledReplacementCatalog = runtimeManager.pluginToolDiscoverySnapshot().single {
+                it.definition.id == "elymbot.scheduled-tasks"
+            }
+            assertEquals(PluginToolAvailability.DISABLED, disabledReplacementCatalog.availability)
+            assertEquals(replacementWhileDisabled.installationIdentity, disabledReplacementCatalog.installationIdentity)
+            assertEquals("ScheduledTasks", disabledReplacementCatalog.definition.name)
+            assertEquals(
+                ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_REPLACED),
+                appToolAccessPolicy.authorize(
+                    disabledReplacementCatalog.definition,
+                    ToolRegistrationOwner.Plugin(identity),
+                    deniedRouteContext,
+                ),
+            )
+            assertEquals(
+                ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_DISABLED),
+                appToolAccessPolicy.authorize(
+                    disabledReplacementCatalog.definition,
+                    ToolRegistrationOwner.Plugin(replacementWhileDisabled.installationIdentity),
+                    deniedRouteContext,
+                ),
+            )
+
+            val restoredDisabledManager = PluginRuntimeManager(context)
+            restoredDisabledManager.restore { expectation }
+            assertTrue(restoredDisabledManager.activeRegistrations().isEmpty())
+            val restoredDisabled = restoredDisabledManager.pluginToolDiscoverySnapshot().single {
+                it.definition.id == "elymbot.scheduled-tasks"
+            }
+            assertEquals(PluginToolAvailability.DISABLED, restoredDisabled.availability)
+            assertEquals(replacementWhileDisabled.installationIdentity, restoredDisabled.installationIdentity)
+            service.send(main.id, "List my scheduled reminders.", null)
+            awaitCompletedTurn(database, main.id, 4L)
+            assertEquals(15, scriptedStep)
+
+            val reenabled = runtimeManager.enable("scheduled-tasks", expectation)
+            assertTrue(replacementWhileDisabled.installationIdentity != reenabled.installationIdentity)
+            val activeAfterEnable = runtimeManager.activeRegistrations().single {
+                it.source.definition.id == "elymbot.scheduled-tasks"
+            }
+            val refreshedCatalog = runtimeManager.pluginToolDiscoverySnapshot().single {
+                it.definition.id == "elymbot.scheduled-tasks"
+            }
+            assertEquals(PluginToolAvailability.AVAILABLE, refreshedCatalog.availability)
+            assertEquals(reenabled.installationIdentity, refreshedCatalog.installationIdentity)
+            assertEquals(activeAfterEnable.source.definition, refreshedCatalog.definition)
+            assertEquals(
+                ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_REPLACED),
+                appToolAccessPolicy.authorize(
+                    disabled.definition,
+                    ToolRegistrationOwner.Plugin(identity),
+                    deniedRouteContext,
+                ),
+            )
+            service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+            runtimeManager.uninstall("scheduled-tasks", deleteData = true)
+            service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+            val uninstalled = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
+                it.definition.id == "elymbot.scheduled-tasks"
+            }
+            assertEquals(PluginToolAvailability.UNINSTALLED, uninstalled.availability)
+            assertNull(uninstalled.installationIdentity)
+            assertEquals(
+                ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_UNINSTALLED),
+                appToolAccessPolicy.authorize(
+                    uninstalled.definition,
+                    ToolRegistrationOwner.Plugin(reenabled.installationIdentity),
+                    deniedRouteContext,
+                ),
+            )
+            service.send(main.id, "List my scheduled reminders.", null)
+            awaitCompletedTurn(database, main.id, 5L)
+            assertEquals(18, scriptedStep)
+            assertFalse(historyStore.messages(main.id).any {
+                "\"status\":\"uninstalled\"" in it.text
+            })
+
+            val newProcessManager = PluginRuntimeManager(context)
+            newProcessManager.restore { null }
+            assertTrue(newProcessManager.pluginToolDiscoverySnapshot().isEmpty())
+        } finally {
+            serviceScope.coroutineContext[Job]?.cancelAndJoin()
+            runCatching { runtimeManager.uninstall("scheduled-tasks", deleteData = true) }
+            database.close()
+            isolatedFiles.deleteRecursively()
+        }
+    }
+
+    @Test
     fun runNowPersistsOnceAndWaitsForTheBusyMainSession() = runBlocking {
         assumeTrue(
             "Run only when the root has injected the signed W05 probe fixture.",
@@ -919,6 +1323,12 @@ class ScheduledTaskHostIntegrationTest {
             )
             val baseToolAccessPolicy = AppToolAccessPolicy(runtimeManager)
             val observedToolAccessPolicy = object : ToolAccessPolicy {
+                override fun supportsPluginToolDiscovery(): Boolean =
+                    baseToolAccessPolicy.supportsPluginToolDiscovery()
+
+                override fun discoverPluginTools(context: ToolAccessContext) =
+                    baseToolAccessPolicy.discoverPluginTools(context)
+
                 override fun canAdvertise(
                     definition: ToolDefinition,
                     owner: ToolRegistrationOwner,
@@ -959,10 +1369,14 @@ class ScheduledTaskHostIntegrationTest {
                         val scheduledSource = registration.source as? ReadOnlyToolSource
                             ?: error("The scheduled task tool did not retain its read-only classification")
                         assertTrue(
-                            scheduledSource.isReadOnly(ModelToolCall("classification-list", "ScheduledTasks", """{"action":"list"}""")),
+                            scheduledSource.isReadOnly(
+                                ModelToolCall("classification-list", "ScheduledTasks", """{"action":"list"}"""),
+                            ),
                         )
                         assertFalse(
-                            scheduledSource.isReadOnly(ModelToolCall("classification-create", "ScheduledTasks", """{"action":"create"}""")),
+                            scheduledSource.isReadOnly(
+                                ModelToolCall("classification-create", "ScheduledTasks", """{"action":"create"}"""),
+                            ),
                         )
                         coreRuntime.run(request).collect { event -> emit(event) }
                     }
@@ -1053,10 +1467,14 @@ class ScheduledTaskHostIntegrationTest {
             )
             assertTrue(observedScheduledTaskOrigins.all { it == ScheduledTaskManagementOrigin.APP_MAIN.name })
             val savedTaskId = savedTaskIds.single()
-            val persistedCards = database.messageDao().forTurn(main.id, 1L).map { it.message }
-                .filter { it.scheduledTaskId == savedTaskId }
+            val persistedCards = repository.historyStore.messages(main.id)
+                .filter { it.turnSequence == 1L && it.scheduledTaskId == savedTaskId }
             assertEquals(1, persistedCards.size)
             assertEquals(savedTaskTitle, persistedCards.single().text)
+            assertEquals("SCHEDULED_TASK", persistedCards.single().category)
+            val cardAnchor = requireNotNull(database.messageDao().get(persistedCards.single().id))
+            assertEquals("POSITION_ANCHOR", cardAnchor.category)
+            assertNull(cardAnchor.scheduledTaskId)
             val projectedCards = withTimeout(5_000) {
                 requireNotNull(service).conversation(main.id).first { conversation ->
                     conversation.messages.any { it.scheduledTaskId == savedTaskId }
@@ -1067,11 +1485,10 @@ class ScheduledTaskHostIntegrationTest {
             val savedTaskSnapshot = service.scheduledTasksSnapshot(main.id, savedTaskId)
                 as ScheduledTaskSnapshotResult.Visible
             assertTrue(savedTaskSnapshot.snapshot.tasks.any { it.id == savedTaskId && it.title == savedTaskTitle })
-            service.setTimeAwarenessEnabled(false)
-            assertFalse(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
+            val savedTask = savedTaskSnapshot.snapshot.tasks.single { it.id == savedTaskId }
 
             val requestId = "run-probe-${UUID.randomUUID()}"
-            val runAction = ScheduledTaskAction.RunNow(created.task.id, created.task.revision)
+            val runAction = ScheduledTaskAction.RunNow(savedTask.id, savedTask.revision)
             val firstQueued = service.requestScheduledTaskAction(main.id, requestId, runAction)
                 as ScheduledTaskActionResult.RunQueued
             val replayed = service.requestScheduledTaskAction(main.id, requestId, runAction)
@@ -1089,6 +1506,8 @@ class ScheduledTaskHostIntegrationTest {
             assertEquals(ScheduledTaskScheduleMode.APPEND, pluginScheduler.modes.last())
             assertEquals(1, database.scheduledTaskRunInboxDao().queued().size)
 
+            service.setTimeAwarenessEnabled(false)
+            assertFalse(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
             releaseFirstTurn.complete(Unit)
             val scheduledRequest = withTimeout(10_000) { scheduledTurnEntered.await() }
             assertEquals("COMPLETED", database.turnDao().get(main.id, 1L)?.status)
@@ -1101,9 +1520,9 @@ class ScheduledTaskHostIntegrationTest {
             assertTrue(
                 manualModelInput.first().value.contains("user manually requested that an already saved scheduled task be run now"),
             )
-            assertEquals(created.task.prompt, manualModelInput.last().value)
+            assertEquals(savedTask.prompt, manualModelInput.last().value)
             assertEquals(
-                listOf(AgentMessageSegment.Text(created.task.prompt)),
+                listOf(AgentMessageSegment.Text(savedTask.prompt)),
                 scheduledRequest.inputMessage?.segments,
             )
 
@@ -1114,13 +1533,18 @@ class ScheduledTaskHostIntegrationTest {
             }
             val scheduledTurn = database.turnDao().get(main.id, 2L)
             assertEquals("COMPLETED", scheduledTurn?.status)
-            val scheduledMessages = database.messageDao().forTurn(main.id, 2L)
-            assertEquals(1, scheduledMessages.count { it.message.role == "USER" && it.message.text == created.task.prompt })
-            assertEquals(1, scheduledMessages.count { it.message.role == "ASSISTANT" && it.message.text == "finished-2" })
+            withTimeout(10_000) {
+                while (repository.historyStore.messages(main.id).none {
+                    it.turnSequence == 2L && it.role == "ASSISTANT" && it.text == "finished-2"
+                }) delay(20)
+            }
+            val scheduledMessages = repository.historyStore.messages(main.id).filter { it.turnSequence == 2L }
+            assertEquals(1, scheduledMessages.count { it.role == "USER" && it.text == savedTask.prompt })
+            assertEquals(1, scheduledMessages.count { it.role == "ASSISTANT" && it.text == "finished-2" })
             assertEquals(1, scheduledSnapshotContexts.count { it.turnSequence == 2L })
             val scheduledAssistantMessage = scheduledMessages.single {
-                it.message.role == "ASSISTANT" && it.message.text == "finished-2"
-            }.message
+                it.role == "ASSISTANT" && it.text == "finished-2"
+            }
             withTimeout(10_000) {
                 while (database.replyDeliveryDao().forMessage(scheduledAssistantMessage.id).none {
                     it.targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name &&
@@ -1165,22 +1589,18 @@ class ScheduledTaskHostIntegrationTest {
                         it.status == ReplyDeliveryStatus.DELIVERED.name
                 },
             )
-            val appHistory = RoomHistoryStore(database).read(
-                HistoryReadRequest(
-                    sessionId = main.id,
-                    upperBoundExclusive = Long.MAX_VALUE,
-                    direction = HistoryDirection.OLDEST_TO_NEWEST,
-                    pageSize = 20,
-                    tokenBudget = 2_000,
-                ),
-            )
+            awaitScheduledRunCompletion(database, firstQueued.run.runId, "SUCCEEDED")
+            val appHistory = repository.historyStore.messages(main.id)
             assertEquals(
                 1,
-                appHistory.records.count {
-                    it.turnSequence == 2L && it.role == HistoryRole.ASSISTANT
+                appHistory.count {
+                    it.turnSequence == 2L && it.role == "ASSISTANT" && it.text == "finished-2"
                 },
             )
-            val completedRuns = (service.scheduledTasksSnapshot(main.id, created.task.id) as ScheduledTaskSnapshotResult.Visible)
+            val assistantProjection = requireNotNull(database.messageDao().get(scheduledAssistantMessage.id))
+            assertEquals("PROJECTED_REPLY", assistantProjection.category)
+            assertEquals("finished-2", assistantProjection.text)
+            val completedRuns = (service.scheduledTasksSnapshot(main.id, savedTask.id) as ScheduledTaskSnapshotResult.Visible)
                 .snapshot.runs
             assertEquals(ScheduledTaskRunStatus.SUCCEEDED, completedRuns.single { it.runId == firstQueued.run.runId }.status)
             assertFalse(database.scheduledTaskRunInboxDao().get(firstQueued.run.runId)?.receiptPending ?: true)
@@ -1194,6 +1614,7 @@ class ScheduledTaskHostIntegrationTest {
             )
             runtimeManager.disable("scheduled-tasks")
             service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+            awaitScheduledRunCompletion(database, firstQueued.run.runId, "SUCCEEDED")
             val retiredReceipt = database.scheduledTaskRunInboxDao().get(firstQueued.run.runId)
             assertEquals("SUCCEEDED", retiredReceipt?.status)
             assertFalse(retiredReceipt?.receiptPending ?: true)
@@ -1232,7 +1653,7 @@ class ScheduledTaskHostIntegrationTest {
                         installationIdentity = enabledIdentity,
                     ),
                     requestId = "pending-after-enable-${UUID.randomUUID()}",
-                    action = ScheduledTaskAction.RunNow(created.task.id, created.task.revision),
+                    action = ScheduledTaskAction.RunNow(savedTask.id, savedTask.revision),
                 )
             } as? ScheduledTaskActionResult.RunQueued ?: error("Enabled task plugin did not queue the probe run")
             service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
@@ -1241,17 +1662,52 @@ class ScheduledTaskHostIntegrationTest {
                     database.turnDao().latest(main.id)?.status == "RUNNING"
                 ) delay(20)
             }
+            awaitScheduledRunCompletion(database, pendingAfterEnable.run.runId, "SUCCEEDED")
             assertEquals(3, agentRequests.size)
             assertEquals(
                 "SUCCEEDED",
                 database.scheduledTaskRunInboxDao().get(pendingAfterEnable.run.runId)?.status,
             )
+            runtimeManager.uninstall("scheduled-tasks", deleteData = true)
+            service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
         } finally {
             releaseFirstTurn.complete(Unit)
             serviceScope.coroutineContext[Job]?.cancelAndJoin()
             runCatching { runtimeManager.uninstall("scheduled-tasks", deleteData = true) }
             database.close()
             isolatedFiles.deleteRecursively()
+        }
+    }
+
+    private fun ModelRequest.containsUserText(text: String): Boolean = messages.any { message ->
+        message.role == ModelRole.USER && message.content.filterIsInstance<ModelContentPart.Text>()
+            .any { part -> text in part.value }
+    }
+
+    private suspend fun awaitCompletedTurn(database: ElymBotDatabase, sessionId: String, sequence: Long) {
+        withTimeout(10_000) {
+            while (true) {
+                val turn = database.turnDao().latest(sessionId)
+                if (turn?.sequence == sequence && turn.status != "RUNNING") {
+                    assertEquals("COMPLETED", turn.status)
+                    return@withTimeout
+                }
+                delay(20)
+            }
+        }
+    }
+
+    private suspend fun awaitScheduledRunCompletion(
+        database: ElymBotDatabase,
+        runId: String,
+        expectedStatus: String,
+    ) {
+        withTimeout(10_000) {
+            while (true) {
+                val run = database.scheduledTaskRunInboxDao().get(runId)
+                if (run?.status == expectedStatus && !run.receiptPending) return@withTimeout
+                delay(20)
+            }
         }
     }
 

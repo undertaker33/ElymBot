@@ -293,12 +293,12 @@ class ElymBotSessionService internal constructor(
     private val afterAppTranscriptStateCommitted: suspend () -> Unit = {},
     private val notificationEventSink: (PlatformMessageNotificationEvent) -> Unit = {},
     private val contextCompiler: ContextCompiler? = null,
+    private val timeAwarenessPreferences: TimeAwarenessPreferences = TimeAwarenessPreferences(context.applicationContext),
 ) : ElymBotUiService {
     override val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>>
         get() = agentExecutionSnapshots.asStateFlow()
 
     private val appContext = context.applicationContext
-    private val timeAwarenessPreferences = TimeAwarenessPreferences(appContext)
     private val prootGuestLauncher = ProotGuestLauncher(appContext)
     private val appGuidePreferences = AppGuidePreferences(appContext)
     private val modelConfigurationService = ElymBotModelConfigurationService(repository, connectionProvider, modelGateway)
