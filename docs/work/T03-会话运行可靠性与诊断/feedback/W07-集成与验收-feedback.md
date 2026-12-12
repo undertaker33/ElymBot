@@ -45,13 +45,13 @@
 ### Checklist 行级复核
 
 - **T03.01 A03/A04/A05** 保持未勾选：W01 有 Core JVM 来源/执行契约与控制测试，W02 A03 有合成 Room scope resolver 仪器测试，W02 A05 有 App Answer 会话范围与停止投影实测；这些仍未闭合两来源身份/批次和普通群不可接管的整条正式路径，也未证明 W02/W04 对同一平台契约的实际复用。新增 A04/A05 候选未覆盖这些条件，且待独立复核。
-- **T03.01 A07/A08/A10** 保持未勾选：现有反馈没有基础 App 与两种插件组合的构建/链接证据，也未完整验证可选能力缺失时的降级及命令、平台状态投影不泄漏凭据。
-- **T03.02 A04/A05** 保持未勾选：W01 已有 Core JVM 控制与精确 AskUser 投递测试，W02 A05 已实测 App Answer 会话范围/停止投影；新增设备候选覆盖 App 暂停/恢复/转向和已接受 Answer 恢复。失败或未知 Answer、工具执行中暂停、并发翻转/取消及无过期副作用的组合仍缺完整证据。
+- **T03.01 A07/A08/A10** 保持未勾选：基础 App、QQ 插件和定时任务插件的构建已通过（见下文）。`AppStatusCommandIntegrationTest` 的合成 CredentialVault 负测已通过四态/status 与无活动插件时的未安装 QQ 平台槽位投影检查；跨会话 storage 回归第三轮已通过。Core 纯 JVM 与活跃插件下的旧能力受控降级仍未完整覆盖，故不勾选。
+- **T03.02 A04/A05** 已勾选：W01 Core JVM 证据现覆盖 AskUser 提交拒绝/失败/未知、durable lookup 异常与 false 门控、模型和活动工具暂停恢复、并发 Stop/Steering、取消优先、无等待时不接受 Answer、未开始工具调用闭合及无过期工具副作用；本次 9 个定向 selector 全部通过。结合上文 Android 16 API 36 的同轮 App 控制与 durable Answer 投影结果，Checklist 冻结条件已闭合。设备候选仍待 Hydrogen 复核与集成；不据此声称跨进程恢复、Compose 或 QQ 验收。
 - **T03.02 A07** 已勾选：W01 既有 Core JVM 回归覆盖普通/重复失败、短周期无进展、3 次纠偏/5 次熔断、有效进展与 Steering 重置及唯一 Reply 收尾；本次新增虚拟时间回归补足累计长延迟仍持续推进的组合。
 - **T03.03 A01/A03** 保持未勾选：W01 的上下文投影和配对测试，加上隔离 A01 重试候选，尚未覆盖取消与离线输入的完整聚合路径、授权历史/实时语境下的图片与原图引用投影组合。
 - **T03.03 A07** 已勾选：W01 已验证大/小窗口、默认预算、ContextLimit 恢复、计数不可用、严格下降、无降幅及取消；本次新增 Core JVM 回归明确验证未知模型窗口回退到 256k/208k/96k。前述 W07 A07 Android 16 API 36 候选验证严格下降后提交、HistoryRead 回读原文及重复无降幅时保留既有边界；该设备候选仍待 Hydrogen 复核和集成。
 
-本次仅勾选 T03.02 A07 与 T03.03 A07；其他 T03.01–03 项状态不变。W07 Android 候选尚待独立审核与后续集成复核。
+此前已勾选 T03.02 A07 与 T03.03 A07；本次新增勾选 T03.02 A04/A05。其他 T03.01–03 项状态不变。W07 Android 候选尚待独立审核与后续集成复核。
 
 ## 2026-12-12 · A07 Core JVM 定向证据与 Checklist 勾选
 
@@ -60,6 +60,26 @@
 - **T03.03 A07 增补范围**：未知窗口模型的默认预算断言为 256,000 窗口、208,000 输入上限、96,000 压缩目标；不改变生产逻辑。
 - **测试源码基线与集成状态**：结果来自隔离 Core JVM 工作树基线 `597697899aec2a9c947e73084b493b188cb5d306` 上未提交的 W01 测试增补。对应 `ReActAgentRuntime.kt`、`ContextCompiler.kt`、`ContextBudget.kt` 及 `core/build.gradle.kts` 与主工作树 `030dcd185f28eca442d6ee661783cd50a7668dbe` 内容一致；隔离工作树另有其他 Worker 的命令解析/契约改动，未纳入本次 W07 证据范围。两个 selector 与 W01 Feedback 尚待集成，故没有链接到隔离文件。
 - **Android 设备证据**：上文 A07 候选在 Android 16 API 36 运行 `AppCompactCommandIntegrationTest#appCompactCommitsStrictReductionAndHistoryReadRetainsOriginalTurns` 返回 `OK (1 test)`，并记录了重复无降幅保留既有边界。它是单独的 Android 候选结果，不是上述虚拟时间 JVM 用例；Hydrogen 复核尚待配额，候选尚未集成，也不代表 Compose 或 QQ 验收。
+
+## 2026-12-12 · A04/A05 Core 回归与 App/插件构建候选
+
+- **Core JVM 定向回归**：未审隔离候选 `t03-session-integration` 的 9 个 selectors 全部通过：`ReActAgentRuntimeTest#askUserDeliveryLookupFailureFailsClosedAndKeepsPendingCheckpoint`、`#askUserDoesNotEnterWaitingUntilExactDeliveryCallbackAndThenContinuesSameTurn`、`#steerIsRejectedUntilAskUserDeliveryAndPauseResumeDoNotChangeTheFactGate`、`#stopWinsExactAskUserBackfillAndCallbackRace`、`#cancellationWhileWaitingForAskUserPropagatesAndRetiresOnlyThatExecution`、`#modelBoundaryPauseCanBeRebuiltWithoutResettingTheModelBudget`、`#pauseWaitsForActiveToolBoundaryAndResumeContinuesSameToolBatch`、`#stopOverridesQueuedSteerAtToolBoundaryAndClosesRemainingCalls`、`#stopQueuedDuringPauseCheckpointCommitSuppressesTheStalePauseSnapshot`。新加首项，其余复用既有测试；Gradle Wrapper 9.9.1，9/9、0 失败、0 错误、0 跳过。
+- 精确命令：
+
+```powershell
+.\gradlew.bat :core:test --tests com.elymbot.core.agent.ReActAgentRuntimeTest.askUserDeliveryLookupFailureFailsClosedAndKeepsPendingCheckpoint --tests com.elymbot.core.agent.ReActAgentRuntimeTest.askUserDoesNotEnterWaitingUntilExactDeliveryCallbackAndThenContinuesSameTurn --tests com.elymbot.core.agent.ReActAgentRuntimeTest.steerIsRejectedUntilAskUserDeliveryAndPauseResumeDoNotChangeTheFactGate --tests com.elymbot.core.agent.ReActAgentRuntimeTest.stopWinsExactAskUserBackfillAndCallbackRace --tests com.elymbot.core.agent.ReActAgentRuntimeTest.cancellationWhileWaitingForAskUserPropagatesAndRetiresOnlyThatExecution --tests com.elymbot.core.agent.ReActAgentRuntimeTest.modelBoundaryPauseCanBeRebuiltWithoutResettingTheModelBudget --tests com.elymbot.core.agent.ReActAgentRuntimeTest.pauseWaitsForActiveToolBoundaryAndResumeContinuesSameToolBatch --tests com.elymbot.core.agent.ReActAgentRuntimeTest.stopOverridesQueuedSteerAtToolBoundaryAndClosesRemainingCalls --tests com.elymbot.core.agent.ReActAgentRuntimeTest.stopQueuedDuringPauseCheckpointCommitSuppressesTheStalePauseSnapshot --offline --no-daemon --console=plain
+```
+
+- **测试源码基线与集成范围**：Core 测试在 `t03-session-integration` 未审隔离候选基线 `597697899aec2a9c947e73084b493b188cb5d306` 上执行；相关生产源 `ReActAgentRuntime.kt`、`AgentContracts.kt`、`AgentRuntimeControl.kt` 与主树基线 `da51c3686573aca4377544713630273a99fa90f2` 一致。新增测试与 W01 Feedback 尚待集成；本记录不写隔离文件链接。Core JVM 结果不代表 Android 运行行为。
+- **基础 App 与双插件构建**：主树基线 `da51c36`、Gradle Wrapper 9.9.1 执行 `:app:assembleDebug :plugins:qq:assembleDebug :plugins:scheduled-tasks:assembleDebug`，`BUILD SUCCESSFUL`，47 秒。该结果仅证明构建完成，不代表设备测试或纯 JVM/降级行为已验证。命令/平台凭据负测后续结果见下文第二轮；T03.01 A07/A08/A10 仍因其余条件未闭合而保持未勾选。
+- 本次未运行设备操作。上文 A04/A05 Android 16 API 36 selectors 是独立候选证据，仍待 Hydrogen 复核与集成；上述 Core JVM 与构建结果不扩大其证据范围。
+
+## 2026-12-12 · Android 16 API 36 多轮隔离候选复核
+
+- **第一轮**：Android 16 API 36，App SHA-256 `4D392A2D988F42DAFF455B568A027D5D3C9F9A05FA62C533F59B9E8A7552B671`，AndroidTest SHA-256 `A2B26093AEA550C54B6C8AC3778CDFE85B66DF08FFD7BAD783074EC9A51B9459`，24.792 秒，14 项中 13 项通过。通过项包含 `ReplyHostIntegrationTest` 的三项重试/新输入、`AppTurnControlIntegrationTest` 同轮控制、`RoomJsonlPositionLedgerTest` durable Answer 与 JSONL 分页、`AppCompactCommandIntegrationTest` 全 5 项、`AppStatusCommandIntegrationTest`、`ScheduledTaskHostIntegrationTest` canonical 路径。唯一失败为 `ElymBotStorageTest#parallelSessionsKeepCancellationAndUnreadStateIsolated` 的旧 Room 断言：测试在第 1490 行读取 first question 为空。
+- **第二轮**：复用同一 App SHA-256 `4D392A2D988F42DAFF455B568A027D5D3C9F9A05FA62C533F59B9E8A7552B671`，AndroidTest SHA-256 `07E2EFC4F9E5E55EC2120467B233DFD37985B55DF5713C41B6710074A90BA2E5`，6.492 秒，2 项中 1 项通过。`AppStatusCommandIntegrationTest` 使用真实 `CredentialVault` 与合成凭据，确认凭据没有出现在四态/status 输出；无活动插件时，未安装 QQ 平台槽位投影也不含凭据。`ElymBotStorageTest#parallelSessionsKeepCancellationAndUnreadStateIsolated` 的跨会话 JSONL 首条输入检查通过；完成后读取第二会话只见输入、未见 reply，失败断言位于第 1508 行，后由第三轮测试变更复验通过。
+- **第三轮复验**：同一 App SHA-256 `4D392A2D988F42DAFF455B568A027D5D3C9F9A05FA62C533F59B9E8A7552B671`，AndroidTest SHA-256 `3D5F8AF6D8473B7B7E1719401CBFFF1FB055464AF0E844DB41010EA8026439A4`，单独运行 `ElymBotStorageTest#parallelSessionsKeepCancellationAndUnreadStateIsolated`，5.902 秒，`OK (1 test)`。仅修改测试：以真实 `DELIVERED`、`historyVisibilityGate` 和 `PROJECTED_REPLY` 为条件验证 JSONL 与 App transcript、两会话消息顺序/次数及隔离、停止与完成状态、未读投影，全部通过；未改生产实现。
+- 三轮设备操作结束后均恢复原 Android 用户并删除 QA 临时用户。14 项选择器均有跨轮通过证据，但不是单次 14/14：第一轮 13/14，第二轮 1/2，第三轮单独复验前述 storage 用例通过。仍为未审隔离候选；CredentialVault 负测仅覆盖所列状态范围，T03.01 A07/A08/A10 因 Core 纯 JVM 与活跃插件下旧能力降级证据不足而保持未勾选。三轮设备结果不改变已勾选的 T03.02 A04/A05 范围，也不表示整包验收完成。
 
 ## 2026-12-12 · A01/A11 JSONL 尾部分页实测与 T03.04 闭合
 
