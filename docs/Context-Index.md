@@ -21,11 +21,11 @@
 | --- | --- | --- | --- |
 | T01 | [Core 和基础 App 重构](work/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `implemented_unarchived` | 2026-11-22 实体设备验收通过。[Checklist](work/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) · [交付回顾与补验边界](work/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭) |
 | T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `implemented_unarchived` | 2026-12-05 结项，PR #2、#3 先后合入。[验收汇总](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-final-checklist-2026-12-05) · [Stable 发行](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-stable-publication-2026-12-05) |
-| T03 | [会话运行可靠性与诊断](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `not_implemented` | 2026-12-13 [实施进度与证据](#t03-实施进度) |
+| T03 | [会话运行可靠性与诊断](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `not_implemented` | 2026-12-14 [实施进度与证据](#t03-实施进度) |
 
 ### T03 实施进度
 
-[Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 原范围 **7/36**，[Alpha.2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23**。签名候选 `v0.3.0-alpha.2` 已验证从 `v0.3.0-alpha.1` 覆盖并保留聊天。真实 QQ、后台自然唤醒、跨进程恢复、独立包级审核及整包用户验收仍待闭合。
+[T03 原始 Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 是唯一总进度口径：原范围 **6/36**。[A2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23** 仅作增量验证记录，不计入原始总数。Alpha.2 `versionCode=7` 已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.2) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.2) 发布，双源签名索引已核验一致；签名候选覆盖 Alpha.1 并保留聊天。真实 QQ、后台自然唤醒、跨进程恢复、独立包级审核及整包用户验收仍待闭合。
 
 [W07 集成与分批验收记录](work/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) · [Alpha.3 同轮控制界面复验](work/T03-会话运行可靠性与诊断/feedback/W06-A3-同轮控制-feedback.md)
 
@@ -34,6 +34,6 @@
 | 版本线 | 当前版本与状态 |
 | --- | --- |
 | Stable | [v0.2.0](../updates/stable/v0.2.0/CHANGELOG.md) 于 2026-12-05 双源发布，签名索引已核验。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-stable) |
-| Alpha | [v0.3.0-alpha.1](../updates/alpha/v0.3.0-alpha.1/CHANGELOG.md)（`versionCode=6`）已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.1) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.1) 发布。三项发行附件已全量下载并核对 HTTP 状态、大小与 SHA-256；双源签名索引两端内容一致并通过官方根验签。 |
+| Alpha | 当前为 [v0.3.0-alpha.2](../updates/alpha/v0.3.0-alpha.2/CHANGELOG.md)（`versionCode=7`），已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.2) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.2) 发布。双源签名索引已核验，两端内容一致。 |
 
 早期 `v0.2.0-alpha.1` 试制包沿用旧包名。安装与升级配对见[发布与签名规则](rules/发布与签名规则.md#app-内更新验收配对)。
