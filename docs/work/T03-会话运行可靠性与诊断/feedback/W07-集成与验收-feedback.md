@@ -211,3 +211,9 @@
 - **A2-16**：`16aea93` 修正目标列表断言后，`reply-int2.log` 的 `newTurnHidesCancelledAppReceiptFromInterruptedPreviousTurnAndKeepsOtherStates` 返回 `STATUS_CODE 0`。controls-receipts3 的迟到平台回执退役与重开恢复各一次选择器也均 `STATUS_CODE 0`；加上既有成功、失败和未知外部状态覆盖，Checklist 条件齐全。
 - **A2-04**：signed-int8 通过 Agent 的 ScheduledTasks 工具覆盖创建、修改、暂停、恢复、删除和对应 wake 更新；RunNow 测试仍从 `requestScheduledTaskAction` 直调 App 服务，没有走 ToolQuery→ScheduledTasks `run_now`。Checklist 明确写“通过工具立即执行”，此子项仍待真实宿主工具调用验收。
 - **A2-06**：Core 的 `ToolRegistryTest`/`ReActAgentRuntimeTest`（108 项）及授权详情保护回归（15 项），与 App 签名 int5/int8、production `AppToolAccessPolicy` 的拒绝授权断言和 fixture-free ToolQuery source-denied 集成结果组合，覆盖定义/Schema、查询门槛、来源拒绝、缺前提、停用、未安装、即时撤权、生命周期变化及历史不落发现结果。来源拒绝还没有一条同时使用签名插件、production AppToolAccessPolicy 和 ToolQuery 的组合设备用例；分层证据已验证 Checklist 所要求的各边界，本项通过并保留此验证粒度说明。
+
+## 2026-12-13 · A2-14/15 文件工具验收
+
+- **A2-14 只读文件**：Android 16 / API 36 真机运行 `FileToolSessionServiceIntegrationTest#mainSessionReadsWorkspaceAndReadsOversizedToolResultByReference`，AndroidJUnitRunner `OK (1 test)`。该脚本模型仪器用例经过实际 `ElymBotSessionService` 与 `ReActAgentRuntime`，从主会话读取合成 workspace 文件，并完成后续工具轮次。与既有 Core `ReadOnlyTextFileToolsTest` 17/17（授权、逃逸/敏感路径、符号链接、分页、限制、取消）及 App `AppReadOnlyTextFileRootResolverTest` 3/3 合并，覆盖 Checklist 正常与拒绝边界；A2-14 通过，可勾选。
+- **A2-15 大结果缓存**：同一真机 selector 生成超过 8 KiB 的合成工具结果，经真实 `ToolResultFileStore` 物化后用 `ToolResultRead` 按引用回读，校对引用、首个 2,048 字节页和总字节数。结合已提交 `f52905e` 的 `ToolResultFileStoreTest` 9/9（引用读取、活动会话/读租约保护、闲置回收和失效引用 `NOT_FOUND`）及 SessionService 活动执行持有/释放保护租约的静态接线核对，A2-15 通过，可勾选。
+- **粒度与缺口**：`FileToolSessionServiceIntegrationTest` 是一条 Android 端脚本模型端到端仪器选择器，不是外部模型或完整 App 冷启动验收；拒绝、取消、分页限制和缓存回收分别由既有 Core/App/Store JVM 测试覆盖。尚未证明进程重启后持久挂起引用的保护；该缺口不改变本次 Checklist 所要求的进程内挂起/活动读取和闲置回收证据。A2-22 其他缓存类别未覆盖且仍未勾选。
