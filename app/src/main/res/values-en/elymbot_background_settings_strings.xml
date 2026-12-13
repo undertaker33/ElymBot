@@ -6,10 +6,10 @@
     <string name="elym_bg_settings_refreshed">Status refreshed</string>
 
     <string name="elym_bg_section_runtime">Foreground runtime</string>
-    <string name="elym_bg_section_notifications">Notifications &amp; channels</string>
+    <string name="elym_bg_section_notifications">Notifications</string>
     <string name="elym_bg_section_system">System &amp; background limits</string>
 
-    <string name="elym_bg_foreground_service">Silent foreground service</string>
+    <string name="elym_bg_foreground_service">Platform keep-alive service</string>
     <string name="elym_bg_wake_lock">Background wake lock</string>
     <string name="elym_bg_message_notifications">New message notifications</string>
     <string name="elym_bg_notification_permission">Notification permission</string>

@@ -245,7 +245,7 @@ internal fun ensurePlatformMessageNotificationChannel(context: Context): Boolean
                 NotificationChannel(
                     PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID,
                     context.getString(R.string.platform_message_notification_channel_name),
-                    NotificationManager.IMPORTANCE_DEFAULT,
+                    NotificationManager.IMPORTANCE_HIGH,
                 ).apply {
                     description = context.getString(R.string.platform_message_notification_channel_description)
                     setSound(sound, attributes)

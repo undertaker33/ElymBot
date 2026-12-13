@@ -63,3 +63,19 @@
 - 总控报告 AndroidBackgroundSettingsHostTest `6/6`、DiagnosticSnapshotProjectionTest `4/4` 通过。Flyme Android 16 T03 隔离用户上的 Debug 仪器选择器 `BackgroundSettingsUiTest#rendersSnapshotFieldsLaunchesOnlyOnClickAndRefreshesOnResume`、`#unknownAndUnavailableReportTruthfullyAndSwitchesUpdateThroughPort`、`DiagnosticsPageTest#localChecksDefaultToIssuesOnlyExpandAllAndTriggerRepairTargets`、`T03SettingsRoutesUiTest#settingsBackgroundRouteOpensTogglesRefreshesAndReturnsPreservingSettingsSearch` 和 `#faqDiagnosticsRouteRestoresFaqStateHandlesAllRepairTargetsAndNeverAutoCallsModel` 共 `5/5` 通过。
 - 总控在同一 Flyme 设备的 T03 隔离用户安装新签名 Alpha 包。从「设置 → 后台运行与权限」核对通知权限、系统通知、新消息通知和新消息渠道入口仍可用，后续系统与后台限制分组正常。静默前台服务运行状态和唤醒锁仍保留；「关于」页显示 `v0.3.0` 与 `0.3.0-alpha.2 (7)`。后台运行与权限页面和诊断页面均不再提供静默服务渠道入口。
 - 两次设备操作后均切回机主并卸载测试包，保留 T03 隔离用户。本次没有重跑 Alpha.1 到 Alpha.2 覆盖升级，继续引用上方未受本轮后台和诊断入口改动影响的数据保留证据。未验证 OEM 对后台服务通知的静音策略，不据此声称修复 OEM 静音。
+
+## 2026-12-13 · Alpha.2 通知权限最终候选归档与旧开关复验
+
+### 最终候选归档
+
+- 源码基线为 `d0167af` 加本轮工作区修改。构建命令与前轮相同：`.\gradlew.bat :app:assembleRelease -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.3.0 -PelymbotAlphaSequence=2 -PelymbotAlphaVersionCode=7 --offline`。
+- 新签名 APK 为 `ElymBot-v0.3.0-alpha.2.apk`，包名 `com.elymbot.android.alpha`，版本 `0.3.0-alpha.2`，`versionCode=7`，14,274,597 字节，SHA-256 `8854B37EF0743FA2025D7BE1906457E867E02E228E214EE6DAD4A28997F45074`。`aapt`、Alpha `BuildConfig`、正式签名、包内公开目录根 DER 与仓库信任根、sidecar `-ValidateOnly` 身份核验均通过。
+- `scripts/create-app-release-sidecar.ps1` 生成的 sidecar SHA-256 为 `63CCB6461F7E55E681474BE721CFE6DE85D6979D72D440984EFE790866F35BA9`。归档 APK 摘要与 `elymbot-release.json`、`SHA256SUMS.txt` 一致。本次只交付 APK，双源 App 和插件版本沿用 Alpha.1，本次未改索引。
+
+### 通知权限与旧开关覆盖复验
+
+- 总控报告 `AndroidBackgroundSettingsHostTest` `8/8`。此前 Debug 候选上，完整 `BackgroundSettingsUiTest` 与 `T03SettingsRoutesUiTest#settingsBackgroundRouteOpensTogglesRefreshesAndReturnsPreservingSettingsSearch`、`#appSetupOptionalPermissionsSupportSkipFullSettingsRoundTripAndNeverGateCompletion` 共 `8/8` 通过；其后仅调整首次申请、手动入口及权限策略，最终正式签名包按下述场景复验。
+- Flyme Android 16 T03 隔离用户安装最终签名包。首次打开应用时请求一次通知权限，分别允许、拒绝或关闭提示后冷启动，均未再次自动弹出。拒绝或关闭后手动点权限入口会再次请求；选择始终拒绝后再点入口会打开系统通知设置。若系统权限提示尚未操作，即使 App 进程结束，系统仍可能保留原对话框，这不是 App 发起的新请求。
+- 设置页通知分组仅有“通知权限”一项。页面保留“平台保活服务”状态行，本轮未启动平台。Android 系统查询到通知渠道 importance 为 4，使用默认铃声，振动和角标开启；此项核验系统配置，不代表实际声响保证。
+- 覆盖前在正式页面关闭前一签名版 `1FBC2FC3…` 的旧通知总开关并核对状态为 `false`。覆盖安装新版 `8854B37E…` 后，设置页仅显示通知权限且初始状态为关闭。点击入口进入系统通知设置页面、不做更改返回后，页面显示已授权，冷启动后仍为已授权；「关于」页显示 `0.3.0-alpha.2 (7)`。
+- 本轮未重跑 Alpha.1 至 Alpha.2 的完整旧数据覆盖升级，仍引用上方未受本轮权限流程改动影响的数据保留证据。结束后已切回原用户、卸载隔离用户中的测试包并核对无残留。

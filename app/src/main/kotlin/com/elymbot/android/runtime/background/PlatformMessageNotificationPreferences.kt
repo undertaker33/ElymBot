@@ -13,6 +13,9 @@ internal interface PlatformMessageNotificationPreferenceStore {
 
     suspend fun setEnabled(enabled: Boolean): Boolean
 
+    /** Re-enables a legacy app-level switch only after the user chooses the notification permission action. */
+    fun enableForUserAction(): Boolean = true
+
     fun hasHandledEvent(eventKey: String): Boolean
 
     fun recordHandledEvents(eventKeys: Set<String>): Boolean
@@ -34,6 +37,11 @@ internal class SharedPreferencesPlatformMessageNotificationPreferenceStore(
 
     override suspend fun setEnabled(enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
         preferences.edit().putBoolean(NOTIFICATIONS_ENABLED_KEY, enabled).commit()
+    }
+
+    override fun enableForUserAction(): Boolean {
+        preferences.edit().putBoolean(NOTIFICATIONS_ENABLED_KEY, true).apply()
+        return true
     }
 
     override fun hasHandledEvent(eventKey: String): Boolean = synchronized(eventStoreLock) {

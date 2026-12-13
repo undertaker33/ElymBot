@@ -143,6 +143,11 @@ class T03SettingsRoutesUiTest {
         waitForHeading(R.string.elym_bg_settings_title)
         assertTrue(requestedPermissions.isEmpty())
         assertTrue(launchedIntents.isEmpty())
+        compose.onNodeWithText(label(R.string.elym_bg_section_notifications)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_bg_foreground_service)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_bg_message_notifications)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.elym_bg_app_notifications)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.elym_bg_message_channel)).assertDoesNotExist()
 
         compose.onNode(hasText(label(R.string.elym_bg_notification_permission)) and hasClickAction())
             .performScrollTo()
@@ -173,6 +178,13 @@ class T03SettingsRoutesUiTest {
         val backgroundRowMatcher = hasText(backgroundTitle) and hasClickAction() and !hasSetTextAction()
         openUnfilteredSettingsEntry(backgroundRowMatcher)
         waitForHeading(R.string.elym_bg_settings_title)
+        compose.onNode(hasText(label(R.string.elym_bg_notification_permission)) and hasClickAction())
+            .performScrollTo()
+            .performClick()
+        assertEquals(
+            listOf(APP_BATTERY_SETTINGS, Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+            launchedIntents.map { it.action },
+        )
         compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
         waitForSettingsAtTop(backgroundRowMatcher)
     }
@@ -210,6 +222,9 @@ class T03SettingsRoutesUiTest {
             .performScrollTo()
             .assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_bg_setup_skippable)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_bg_app_notifications)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.elym_bg_message_notifications)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.elym_bg_message_channel)).assertDoesNotExist()
 
         compose.onNode(hasText(label(R.string.elym_bg_notification_permission)) and hasClickAction())
             .performScrollTo()
@@ -776,7 +791,6 @@ class T03SettingsRoutesUiTest {
     ) : BackgroundSettingsPort {
         @Volatile var snapshot: AndroidBackgroundSettingsSnapshot = initial
         val wakeLockUpdates = CopyOnWriteArrayList<Boolean>()
-        val messageNotificationUpdates = CopyOnWriteArrayList<Boolean>()
 
         override fun refresh(): AndroidBackgroundSettingsSnapshot = snapshot
 
@@ -786,17 +800,17 @@ class T03SettingsRoutesUiTest {
             return true
         }
 
-        override suspend fun setMessageNotificationsEnabled(enabled: Boolean): Boolean {
-            messageNotificationUpdates += enabled
-            snapshot = snapshot.copy(messageNotificationsEnabled = enabled)
-            return true
-        }
-
         override fun resolveAction(action: BackgroundSettingsAction): BackgroundSettingsActionResult {
             actionOverrides[action]?.let { return it }
             return when (action) {
                 BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION ->
-                    BackgroundSettingsActionResult.RequestRuntimePermission(Manifest.permission.POST_NOTIFICATIONS)
+                    if (snapshot.notificationPermission == BackgroundSystemStatus.DISABLED) {
+                        BackgroundSettingsActionResult.RequestRuntimePermission(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        BackgroundSettingsActionResult.OpenSystemSettings(
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+                        )
+                    }
                 BackgroundSettingsAction.OPEN_APP_BATTERY ->
                     BackgroundSettingsActionResult.OpenSystemSettings(
                         Intent(APP_BATTERY_SETTINGS, Uri.parse("package:${BuildConfig.APPLICATION_ID}")),

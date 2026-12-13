@@ -91,9 +91,12 @@ class AndroidBackgroundSettingsHostTest {
     }
 
     @Test
-    fun notificationPermissionRequestIsOnlyProducedWhenRequiredAndDenied() {
+    fun notificationPermissionActionRequestsOrOpensSettingsFromSystemPermissionState() {
         assertEquals(
-            BackgroundSettingsActionPlan.NotNeeded,
+            BackgroundSettingsActionPlan.IntentSpec(
+                action = Settings.ACTION_APP_NOTIFICATION_SETTINGS,
+                extras = mapOf(Settings.EXTRA_APP_PACKAGE to "com.elymbot.android"),
+            ),
             plan(BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION, apiLevel = 32),
         )
         assertEquals(
@@ -105,7 +108,10 @@ class AndroidBackgroundSettingsHostTest {
             ),
         )
         assertEquals(
-            BackgroundSettingsActionPlan.NotNeeded,
+            BackgroundSettingsActionPlan.IntentSpec(
+                action = Settings.ACTION_APP_NOTIFICATION_SETTINGS,
+                extras = mapOf(Settings.EXTRA_APP_PACKAGE to "com.elymbot.android"),
+            ),
             plan(
                 BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
                 apiLevel = 33,
@@ -120,6 +126,45 @@ class AndroidBackgroundSettingsHostTest {
                 permissionGranted = null,
             ),
         )
+    }
+
+    @Test
+    fun manualFailureRoutesOnlyTheNextBlockedUserRequestToSettings() {
+        assertFalse(
+            shouldRouteManualNotificationPermissionToSettings(
+                permissionGranted = false,
+                manualRequestFailed = false,
+                shouldShowRationale = false,
+            ),
+        )
+        assertFalse(
+            shouldRouteManualNotificationPermissionToSettings(
+                permissionGranted = false,
+                manualRequestFailed = true,
+                shouldShowRationale = true,
+            ),
+        )
+        assertTrue(
+            shouldRouteManualNotificationPermissionToSettings(
+                permissionGranted = false,
+                manualRequestFailed = true,
+                shouldShowRationale = false,
+            ),
+        )
+        assertFalse(
+            shouldRouteManualNotificationPermissionToSettings(
+                permissionGranted = true,
+                manualRequestFailed = true,
+                shouldShowRationale = false,
+            ),
+        )
+    }
+
+    @Test
+    fun startupPermissionRequestCanOnlyBeginOnceOnAndroid13OrLater() {
+        assertFalse(shouldBeginStartupNotificationPermissionRequest(apiLevel = 32, attemptAlreadyHandled = false))
+        assertTrue(shouldBeginStartupNotificationPermissionRequest(apiLevel = 33, attemptAlreadyHandled = false))
+        assertFalse(shouldBeginStartupNotificationPermissionRequest(apiLevel = 33, attemptAlreadyHandled = true))
     }
 
     @Test

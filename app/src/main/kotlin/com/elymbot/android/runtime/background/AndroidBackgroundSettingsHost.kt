@@ -61,6 +61,17 @@ internal enum class BackgroundSettingsUnavailableReason {
     PERMISSION_STATE_UNKNOWN,
 }
 
+internal fun shouldRouteManualNotificationPermissionToSettings(
+    permissionGranted: Boolean,
+    manualRequestFailed: Boolean,
+    shouldShowRationale: Boolean,
+): Boolean = !permissionGranted && manualRequestFailed && !shouldShowRationale
+
+internal fun shouldBeginStartupNotificationPermissionRequest(
+    apiLevel: Int,
+    attemptAlreadyHandled: Boolean,
+): Boolean = apiLevel >= Build.VERSION_CODES.TIRAMISU && !attemptAlreadyHandled
+
 internal sealed interface BackgroundSettingsActionResult {
     data object NotNeeded : BackgroundSettingsActionResult
 
@@ -160,6 +171,13 @@ internal class AndroidBackgroundSettingsHost(
         messageNotificationPreferences.setEnabled(enabled)
 
     fun resolveAction(action: BackgroundSettingsAction): BackgroundSettingsActionResult {
+        if (action == BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION &&
+            !messageNotificationPreferences.enableForUserAction()
+        ) {
+            return BackgroundSettingsActionResult.Unavailable(
+                BackgroundSettingsUnavailableReason.PERMISSION_STATE_UNKNOWN,
+            )
+        }
         if (action == BackgroundSettingsAction.OPEN_MESSAGE_NOTIFICATION_CHANNEL && apiLevel >= Build.VERSION_CODES.O) {
             ensurePlatformMessageNotificationChannel(appContext)
         }
@@ -273,8 +291,9 @@ internal fun planBackgroundSettingsAction(
     messageNotificationChannelExists: Boolean? = null,
 ): BackgroundSettingsActionPlan = when (action) {
     BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION -> when {
-        apiLevel < 33 -> BackgroundSettingsActionPlan.NotNeeded
-        notificationPermissionGranted == true -> BackgroundSettingsActionPlan.NotNeeded
+        apiLevel < Build.VERSION_CODES.O -> BackgroundSettingsActionPlan.NotNeeded
+        apiLevel < Build.VERSION_CODES.TIRAMISU -> appNotificationsIntentSpec(packageName)
+        notificationPermissionGranted == true -> appNotificationsIntentSpec(packageName)
         notificationPermissionGranted == false -> BackgroundSettingsActionPlan.RequestRuntimePermission(
             Manifest.permission.POST_NOTIFICATIONS,
         )

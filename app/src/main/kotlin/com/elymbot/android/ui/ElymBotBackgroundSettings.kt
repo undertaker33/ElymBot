@@ -101,8 +101,6 @@ internal interface BackgroundSettingsPort {
 
     suspend fun setWakeLockEnabled(enabled: Boolean): Boolean
 
-    suspend fun setMessageNotificationsEnabled(enabled: Boolean): Boolean
-
     fun resolveAction(action: BackgroundSettingsAction): BackgroundSettingsActionResult
 }
 
@@ -113,9 +111,6 @@ internal fun AndroidBackgroundSettingsHost.asBackgroundSettingsPort(): Backgroun
 
         override suspend fun setWakeLockEnabled(enabled: Boolean): Boolean =
             this@asBackgroundSettingsPort.setWakeLockEnabled(enabled)
-
-        override suspend fun setMessageNotificationsEnabled(enabled: Boolean): Boolean =
-            this@asBackgroundSettingsPort.setMessageNotificationsEnabled(enabled)
 
         override fun resolveAction(action: BackgroundSettingsAction): BackgroundSettingsActionResult =
             this@asBackgroundSettingsPort.resolveAction(action)
@@ -195,9 +190,6 @@ internal class BackgroundSettingsUiController(
         private set
 
     var savingWakeLock by mutableStateOf(false)
-        private set
-
-    var savingMessageNotifications by mutableStateOf(false)
         private set
 
     var feedback by mutableStateOf<BackgroundSettingsFeedback?>(null)
@@ -295,28 +287,6 @@ internal class BackgroundSettingsUiController(
                 }
             } finally {
                 savingWakeLock = false
-            }
-        }
-    }
-
-    fun setMessageNotificationsEnabled(enabled: Boolean) {
-        if (savingMessageNotifications || snapshot.messageNotificationsEnabled == null) return
-        savingMessageNotifications = true
-        scope.launch {
-            try {
-                val saved = try {
-                    port.setMessageNotificationsEnabled(enabled)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    false
-                }
-                snapshot = port.refresh()
-                if (!saved) {
-                    postFeedback(R.string.elym_bg_message_notifications_save_failed, BackgroundStatusTone.Warning)
-                }
-            } finally {
-                savingMessageNotifications = false
             }
         }
     }
@@ -477,42 +447,13 @@ internal fun BackgroundSettingsPage(
                 }
 
                 Section(stringResource(R.string.elym_bg_section_notifications)) {
-                    BackgroundPreferenceRow(
-                        title = stringResource(R.string.elym_bg_message_notifications),
-                        checked = snapshot.messageNotificationsEnabled,
-                        enabled = current && !controller.savingMessageNotifications,
-                        onCheckedChange = { checked ->
-                            if (current) controller.setMessageNotificationsEnabled(checked)
-                        },
-                    )
-                    HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
                     BackgroundActionRow(
                         title = stringResource(R.string.elym_bg_notification_permission),
                         icon = R.drawable.elym_lock,
-                        status = notificationPermissionDisplay(snapshot.notificationPermission),
+                        status = notificationPermissionDisplay(snapshot),
                         enabled = current,
                         onClick = {
                             if (current) controller.invokeAction(BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION)
-                        },
-                    )
-                    HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
-                    BackgroundActionRow(
-                        title = stringResource(R.string.elym_bg_app_notifications),
-                        icon = R.drawable.elym_settings,
-                        status = appNotificationsDisplay(snapshot.appNotifications),
-                        enabled = current,
-                        onClick = {
-                            if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_APP_NOTIFICATIONS)
-                        },
-                    )
-                    HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
-                    BackgroundActionRow(
-                        title = stringResource(R.string.elym_bg_message_channel),
-                        icon = R.drawable.elym_chat,
-                        status = channelStatusDisplay(snapshot.messageNotificationChannel),
-                        enabled = current,
-                        onClick = {
-                            if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_MESSAGE_NOTIFICATION_CHANNEL)
                         },
                     )
                 }
@@ -599,8 +540,6 @@ internal fun BackgroundPermissionsSetupStep(
         BackgroundPermissionGuideStepState.PENDING ->
             BackgroundStatusDisplay(R.string.elym_bg_setup_skippable, BackgroundStatusTone.Accent)
     }
-    val showAppNotificationsRow = snapshot.appNotifications == BackgroundSystemStatus.DISABLED ||
-        snapshot.appNotifications == BackgroundSystemStatus.UNKNOWN
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -631,24 +570,12 @@ internal fun BackgroundPermissionsSetupStep(
             BackgroundActionRow(
                 title = stringResource(R.string.elym_bg_notification_permission),
                 icon = R.drawable.elym_lock,
-                status = notificationPermissionDisplay(snapshot.notificationPermission),
+                status = notificationPermissionDisplay(snapshot),
                 enabled = current,
                 onClick = {
                     if (current) controller.invokeAction(BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION)
                 },
             )
-            if (showAppNotificationsRow) {
-                HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
-                BackgroundActionRow(
-                    title = stringResource(R.string.elym_bg_app_notifications),
-                    icon = R.drawable.elym_settings,
-                    status = appNotificationsDisplay(snapshot.appNotifications),
-                    enabled = current,
-                    onClick = {
-                        if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_APP_NOTIFICATIONS)
-                    },
-                )
-            }
             HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
             BackgroundActionRow(
                 title = stringResource(R.string.elym_bg_battery_optimization),
@@ -1090,6 +1017,37 @@ internal fun ForegroundWakeLockObservation.toLabelRes(): Int = when (this) {
     ForegroundWakeLockObservation.UNKNOWN -> R.string.elym_bg_wakelock_unknown
 }
 
+internal fun notificationPermissionDisplay(
+    snapshot: AndroidBackgroundSettingsSnapshot,
+): BackgroundStatusDisplay = when {
+    snapshot.notificationPermission == BackgroundSystemStatus.DISABLED ->
+        notificationPermissionDisplay(BackgroundSystemStatus.DISABLED)
+    snapshot.appNotifications == BackgroundSystemStatus.DISABLED ->
+        BackgroundStatusDisplay(R.string.elym_bg_status_disabled, BackgroundStatusTone.Warning)
+    snapshot.notificationPermission == BackgroundSystemStatus.ENABLED -> when {
+        snapshot.messageNotificationsEnabled == false ||
+            snapshot.messageNotificationChannel == BackgroundSystemStatus.DISABLED ->
+            BackgroundStatusDisplay(R.string.elym_bg_status_disabled, BackgroundStatusTone.Warning)
+        snapshot.appNotifications == BackgroundSystemStatus.UNKNOWN ->
+            BackgroundStatusDisplay(R.string.elym_bg_status_unknown, BackgroundStatusTone.Warning)
+        else ->
+            notificationPermissionDisplay(BackgroundSystemStatus.ENABLED)
+    }
+    snapshot.notificationPermission == BackgroundSystemStatus.NOT_REQUIRED -> when {
+        snapshot.messageNotificationsEnabled == false ||
+            snapshot.messageNotificationChannel == BackgroundSystemStatus.DISABLED ->
+            BackgroundStatusDisplay(R.string.elym_bg_status_disabled, BackgroundStatusTone.Warning)
+        snapshot.appNotifications == BackgroundSystemStatus.ENABLED ->
+            BackgroundStatusDisplay(R.string.elym_bg_status_enabled, BackgroundStatusTone.Positive)
+        snapshot.appNotifications == BackgroundSystemStatus.NOT_REQUIRED ->
+            BackgroundStatusDisplay(R.string.elym_bg_status_not_required, BackgroundStatusTone.Positive)
+        snapshot.appNotifications == BackgroundSystemStatus.UNKNOWN ->
+            BackgroundStatusDisplay(R.string.elym_bg_status_unknown, BackgroundStatusTone.Warning)
+        else -> notificationPermissionDisplay(snapshot.appNotifications)
+    }
+    else -> notificationPermissionDisplay(snapshot.notificationPermission)
+}
+
 internal fun notificationPermissionDisplay(status: BackgroundSystemStatus): BackgroundStatusDisplay = when (status) {
     BackgroundSystemStatus.ENABLED ->
         BackgroundStatusDisplay(R.string.elym_bg_status_granted, BackgroundStatusTone.Positive)
@@ -1103,52 +1061,6 @@ internal fun notificationPermissionDisplay(status: BackgroundSystemStatus): Back
         BackgroundStatusDisplay(R.string.elym_bg_status_unavailable, BackgroundStatusTone.Neutral)
     BackgroundSystemStatus.NOT_CREATED ->
         BackgroundStatusDisplay(R.string.elym_bg_status_not_created, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.BATTERY_EXEMPT ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_battery_exempt, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.BATTERY_OPTIMIZED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_battery_optimized, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.BACKGROUND_UNRESTRICTED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_bg_unrestricted, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.BACKGROUND_RESTRICTED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_bg_restricted, BackgroundStatusTone.Warning)
-}
-
-internal fun appNotificationsDisplay(status: BackgroundSystemStatus): BackgroundStatusDisplay = when (status) {
-    BackgroundSystemStatus.ENABLED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_enabled, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.DISABLED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_disabled, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.NOT_REQUIRED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_not_required, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.UNKNOWN ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_unknown, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.UNAVAILABLE ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_unavailable, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.NOT_CREATED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_not_created, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.BATTERY_EXEMPT ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_battery_exempt, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.BATTERY_OPTIMIZED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_battery_optimized, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.BACKGROUND_UNRESTRICTED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_bg_unrestricted, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.BACKGROUND_RESTRICTED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_bg_restricted, BackgroundStatusTone.Warning)
-}
-
-internal fun channelStatusDisplay(status: BackgroundSystemStatus): BackgroundStatusDisplay = when (status) {
-    BackgroundSystemStatus.ENABLED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_enabled, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.DISABLED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_disabled, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.NOT_CREATED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_not_created, BackgroundStatusTone.Neutral)
-    BackgroundSystemStatus.NOT_REQUIRED ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_not_required, BackgroundStatusTone.Positive)
-    BackgroundSystemStatus.UNKNOWN ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_unknown, BackgroundStatusTone.Warning)
-    BackgroundSystemStatus.UNAVAILABLE ->
-        BackgroundStatusDisplay(R.string.elym_bg_status_unavailable, BackgroundStatusTone.Neutral)
     BackgroundSystemStatus.BATTERY_EXEMPT ->
         BackgroundStatusDisplay(R.string.elym_bg_status_battery_exempt, BackgroundStatusTone.Positive)
     BackgroundSystemStatus.BATTERY_OPTIMIZED ->

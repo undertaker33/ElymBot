@@ -6,10 +6,10 @@
     <string name="elym_bg_settings_refreshed">状态已刷新</string>
 
     <string name="elym_bg_section_runtime">前台运行与保活</string>
-    <string name="elym_bg_section_notifications">通知与渠道</string>
+    <string name="elym_bg_section_notifications">通知</string>
     <string name="elym_bg_section_system">系统与后台限制</string>
 
-    <string name="elym_bg_foreground_service">静默前台服务</string>
+    <string name="elym_bg_foreground_service">平台保活服务</string>
     <string name="elym_bg_wake_lock">后台唤醒锁</string>
     <string name="elym_bg_message_notifications">新消息通知</string>
     <string name="elym_bg_notification_permission">通知权限</string>

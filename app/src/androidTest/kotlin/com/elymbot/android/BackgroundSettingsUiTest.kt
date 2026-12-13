@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.os.Looper
 import android.net.Uri
+import android.provider.Settings
 import com.elymbot.android.runtime.background.APP_BATTERY_SETTINGS
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
@@ -95,6 +96,7 @@ class BackgroundSettingsUiTest {
 
             val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
             compose.onNode(hasText(label(R.string.elym_bg_settings_title)) and heading).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_bg_section_notifications)).assertIsDisplayed()
             compose.onNode(
                 hasText(label(R.string.elym_bg_foreground_service)) and
                     hasStateDescription(label(R.string.elym_bg_service_running)),
@@ -102,9 +104,9 @@ class BackgroundSettingsUiTest {
             compose.onNodeWithText(label(R.string.elym_bg_requirement_required)).assertIsDisplayed()
             compose.onNode(hasContentDescription(label(R.string.elym_bg_wake_lock)) and isToggleable()).assertIsOn()
             compose.onNodeWithText(label(R.string.elym_bg_wakelock_held)).assertIsDisplayed()
-            compose.onNode(
-                hasContentDescription(label(R.string.elym_bg_message_notifications)) and isToggleable(),
-            ).assertIsOn()
+            compose.onNodeWithText(label(R.string.elym_bg_message_notifications)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_app_notifications)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_message_channel)).assertDoesNotExist()
 
             val notifPermNode = compose.onNode(
                 hasText(label(R.string.elym_bg_notification_permission)) and
@@ -114,11 +116,6 @@ class BackgroundSettingsUiTest {
             compose.waitForIdle()
             assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), launchedPermissions)
             assertTrue(launchedIntents.isEmpty())
-
-            compose.onNode(
-                hasText(label(R.string.elym_bg_message_channel)) and
-                    hasStateDescription(label(R.string.elym_bg_status_not_created)),
-            ).performScrollTo().assertIsDisplayed()
 
             val batteryNode = compose.onNode(
                 hasText(label(R.string.elym_bg_battery_optimization)) and
@@ -146,18 +143,75 @@ class BackgroundSettingsUiTest {
                 notificationPermission = BackgroundSystemStatus.ENABLED,
                 batteryOptimization = BackgroundSystemStatus.BATTERY_EXEMPT,
             )
+            port.actions = port.actions + (
+                BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION to
+                    BackgroundSettingsActionResult.OpenSystemSettings(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+                    )
+                )
             checkNotNull(lifecycleOwner).setState(Lifecycle.State.STARTED)
             checkNotNull(lifecycleOwner).setState(Lifecycle.State.RESUMED)
             compose.waitForIdle()
 
             assertEquals(2, port.refreshCount)
-            compose.onNode(
+            val grantedNotifNode = compose.onNode(
                 hasText(label(R.string.elym_bg_notification_permission)) and
                     hasStateDescription(label(R.string.elym_bg_status_granted)),
-            ).performScrollTo().assertIsDisplayed()
+            )
+            grantedNotifNode.performScrollTo().assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), launchedPermissions)
+            assertEquals(
+                listOf(APP_BATTERY_SETTINGS, Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+                launchedIntents.map { it.action },
+            )
+            assertEquals(
+                listOf(
+                    BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
+                    BackgroundSettingsAction.OPEN_APP_BATTERY,
+                    BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
+                ),
+                port.resolvedActions,
+            )
             compose.onNode(
                 hasText(label(R.string.elym_bg_battery_optimization)) and
                     hasStateDescription(label(R.string.elym_bg_status_battery_exempt)),
+            ).performScrollTo().assertIsDisplayed()
+
+            port.snapshot = port.snapshot.copy(
+                notificationPermission = BackgroundSystemStatus.ENABLED,
+                appNotifications = BackgroundSystemStatus.ENABLED,
+                messageNotificationsEnabled = false,
+                messageNotificationChannel = BackgroundSystemStatus.ENABLED,
+            )
+            compose.onNodeWithContentDescription(label(R.string.elym_bg_settings_refresh)).performClick()
+            compose.waitForIdle()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_permission)) and
+                    hasStateDescription(label(R.string.elym_bg_status_disabled)),
+            ).performScrollTo().assertIsDisplayed()
+
+            port.snapshot = port.snapshot.copy(
+                messageNotificationsEnabled = true,
+                messageNotificationChannel = BackgroundSystemStatus.DISABLED,
+            )
+            compose.onNodeWithContentDescription(label(R.string.elym_bg_settings_refresh)).performClick()
+            compose.waitForIdle()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_permission)) and
+                    hasStateDescription(label(R.string.elym_bg_status_disabled)),
+            ).performScrollTo().assertIsDisplayed()
+
+            port.snapshot = port.snapshot.copy(
+                notificationPermission = BackgroundSystemStatus.DISABLED,
+                messageNotificationsEnabled = false,
+                messageNotificationChannel = BackgroundSystemStatus.DISABLED,
+            )
+            compose.onNodeWithContentDescription(label(R.string.elym_bg_settings_refresh)).performClick()
+            compose.waitForIdle()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_permission)) and
+                    hasStateDescription(label(R.string.elym_bg_status_not_granted)),
             ).performScrollTo().assertIsDisplayed()
         }
     }
@@ -288,6 +342,9 @@ class BackgroundSettingsUiTest {
             compose.waitForIdle()
             compose.onNodeWithText(label(R.string.elym_bg_unavailable_permission_unknown)).assertIsDisplayed()
 
+            compose.onNodeWithText(label(R.string.elym_bg_message_notifications)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_app_notifications)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_message_channel)).assertDoesNotExist()
             compose.onNodeWithText(label(R.string.elym_bg_background_restriction)).assertDoesNotExist()
             compose.onNodeWithText(label(R.string.elym_bg_vendor_autostart)).assertDoesNotExist()
             compose.onNodeWithText(label(R.string.elym_bg_guest_process_limit)).assertDoesNotExist()
@@ -306,17 +363,8 @@ class BackgroundSettingsUiTest {
             wakeLockSwitch.assertIsOff()
             assertEquals(listOf(false), port.wakeLockUpdates)
 
-            val messageSwitch = compose.onNode(
-                hasContentDescription(label(R.string.elym_bg_message_notifications)) and isToggleable(),
-            )
-            messageSwitch.performScrollTo().assertIsOff().performClick()
-            compose.waitForIdle()
-            messageSwitch.assertIsOn()
-            assertEquals(listOf(true), port.messageNotificationUpdates)
-
             port.snapshot = port.snapshot.copy(
                 wakeLockEnabled = null,
-                messageNotificationsEnabled = null,
             )
             compose.onNodeWithContentDescription(label(R.string.elym_bg_settings_refresh)).performClick()
             compose.waitForIdle()
@@ -325,13 +373,7 @@ class BackgroundSettingsUiTest {
                 hasText(label(R.string.elym_bg_wake_lock)) and hasStateDescription(unknownPreference),
             ).performScrollTo().assertIsDisplayed()
             compose.onNode(
-                hasText(label(R.string.elym_bg_message_notifications)) and hasStateDescription(unknownPreference),
-            ).performScrollTo().assertIsDisplayed()
-            compose.onNode(
                 hasContentDescription(label(R.string.elym_bg_wake_lock)) and isToggleable(),
-            ).assertDoesNotExist()
-            compose.onNode(
-                hasContentDescription(label(R.string.elym_bg_message_notifications)) and isToggleable(),
             ).assertDoesNotExist()
         }
     }
@@ -341,7 +383,7 @@ class BackgroundSettingsUiTest {
         val port = TestBackgroundSettingsPort(
             initial = AndroidBackgroundSettingsSnapshot(
                 notificationPermission = BackgroundSystemStatus.DISABLED,
-                appNotifications = BackgroundSystemStatus.ENABLED,
+                appNotifications = BackgroundSystemStatus.DISABLED,
                 messageNotificationChannel = BackgroundSystemStatus.NOT_CREATED,
                 messageNotificationsEnabled = true,
                 batteryOptimization = BackgroundSystemStatus.BATTERY_OPTIMIZED,
@@ -392,6 +434,13 @@ class BackgroundSettingsUiTest {
             val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
             compose.onNode(hasText(label(R.string.elym_bg_setup_step_title)) and heading).assertIsDisplayed()
             compose.onNodeWithText(label(R.string.elym_bg_setup_skippable)).assertIsDisplayed()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_permission)) and
+                    hasStateDescription(label(R.string.elym_bg_status_not_granted)),
+            ).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_bg_app_notifications)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_message_notifications)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_bg_message_channel)).assertDoesNotExist()
 
             compose.onNode(
                 hasText(label(R.string.elym_bg_battery_optimization)) and hasClickAction(),
@@ -413,12 +462,28 @@ class BackgroundSettingsUiTest {
 
             port.snapshot = port.snapshot.copy(
                 notificationPermission = BackgroundSystemStatus.ENABLED,
+                appNotifications = BackgroundSystemStatus.ENABLED,
                 batteryOptimization = BackgroundSystemStatus.BATTERY_EXEMPT,
             )
+            port.actions = port.actions + (
+                BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION to
+                    BackgroundSettingsActionResult.OpenSystemSettings(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+                    )
+                )
             checkNotNull(lifecycleOwner).setState(Lifecycle.State.STARTED)
             checkNotNull(lifecycleOwner).setState(Lifecycle.State.RESUMED)
             compose.waitForIdle()
             compose.onNodeWithText(label(R.string.elym_bg_setup_completed)).assertIsDisplayed()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_permission)) and
+                    hasStateDescription(label(R.string.elym_bg_status_granted)),
+            ).assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            assertEquals(
+                listOf(APP_BATTERY_SETTINGS, Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+                launchedIntents.map { it.action },
+            )
         }
     }
 
@@ -473,7 +538,6 @@ class BackgroundSettingsUiTest {
         val host = (context.applicationContext as ElymBotApplication).backgroundSettingsHost
         val initial = host.refresh()
         val initialWakeLock = initial.wakeLockEnabled
-        val initialMessages = initial.messageNotificationsEnabled
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 scenario.onActivity { activity ->
@@ -489,6 +553,12 @@ class BackgroundSettingsUiTest {
                     }
                 }
                 compose.waitForIdle()
+                compose.onNodeWithText(label(R.string.elym_bg_notification_permission))
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                compose.onNodeWithText(label(R.string.elym_bg_message_notifications)).assertDoesNotExist()
+                compose.onNodeWithText(label(R.string.elym_bg_app_notifications)).assertDoesNotExist()
+                compose.onNodeWithText(label(R.string.elym_bg_message_channel)).assertDoesNotExist()
                 if (initialWakeLock != null) {
                     val wakeSwitch = compose.onNode(
                         hasContentDescription(label(R.string.elym_bg_wake_lock)) and isToggleable(),
@@ -497,19 +567,10 @@ class BackgroundSettingsUiTest {
                     compose.waitUntil(5_000) { host.refresh().wakeLockEnabled == !initialWakeLock }
                     assertEquals(!initialWakeLock, host.refresh().wakeLockEnabled)
                 }
-                if (initialMessages != null) {
-                    val messageSwitch = compose.onNode(
-                        hasContentDescription(label(R.string.elym_bg_message_notifications)) and isToggleable(),
-                    )
-                    messageSwitch.performScrollTo().performClick()
-                    compose.waitUntil(5_000) { host.refresh().messageNotificationsEnabled == !initialMessages }
-                    assertEquals(!initialMessages, host.refresh().messageNotificationsEnabled)
-                }
             }
         } finally {
             runBlocking {
                 if (initialWakeLock != null) host.setWakeLockEnabled(initialWakeLock)
-                if (initialMessages != null) host.setMessageNotificationsEnabled(initialMessages)
             }
         }
     }
@@ -536,13 +597,12 @@ class BackgroundSettingsUiTest {
 
     private class TestBackgroundSettingsPort(
         initial: AndroidBackgroundSettingsSnapshot,
-        private val actions: Map<BackgroundSettingsAction, BackgroundSettingsActionResult> = emptyMap(),
+        var actions: Map<BackgroundSettingsAction, BackgroundSettingsActionResult> = emptyMap(),
     ) : BackgroundSettingsPort {
         var snapshot: AndroidBackgroundSettingsSnapshot = initial
         var refreshCount: Int = 0
             private set
         val wakeLockUpdates = mutableListOf<Boolean>()
-        val messageNotificationUpdates = mutableListOf<Boolean>()
         val resolvedActions = mutableListOf<BackgroundSettingsAction>()
 
         override fun refresh(): AndroidBackgroundSettingsSnapshot {
@@ -553,12 +613,6 @@ class BackgroundSettingsUiTest {
         override suspend fun setWakeLockEnabled(enabled: Boolean): Boolean {
             wakeLockUpdates += enabled
             snapshot = snapshot.copy(wakeLockEnabled = enabled)
-            return true
-        }
-
-        override suspend fun setMessageNotificationsEnabled(enabled: Boolean): Boolean {
-            messageNotificationUpdates += enabled
-            snapshot = snapshot.copy(messageNotificationsEnabled = enabled)
             return true
         }
 
