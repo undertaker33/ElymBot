@@ -1293,6 +1293,7 @@ class ScheduledTaskHostIntegrationTest {
             val connectionProvider = RoomModelServiceConnectionProvider(repository)
             val savedTaskTitle = "Created from the scheduled task tool"
             val savedTaskIds = CopyOnWriteArrayList<String>()
+            val modelQueuedRunIds = CopyOnWriteArrayList<String>()
             val observedScheduledTaskOrigins = CopyOnWriteArrayList<String>()
             var scriptedModelStep = 0
             var appRequest: AgentRequest? = null
@@ -1391,6 +1392,47 @@ class ScheduledTaskHostIntegrationTest {
                         savedTaskIds += savedTask.id
                         assertEquals(2, visible.snapshot.tasks.size)
                         assertEquals(refreshCountBeforeModelCreate + 1, pluginScheduler.modes.size)
+                        assertEquals(
+                            ScheduledTaskScheduleMode.REPLACE,
+                            pluginScheduler.modes[refreshCountBeforeModelCreate],
+                        )
+                        ModelResponse(
+                            text = "",
+                            finishReason = ModelFinishReason.TOOL_CALLS,
+                            toolCalls = listOf(
+                                ModelToolCall(
+                                    "run-now-call",
+                                    "ScheduledTasks",
+                                    JSONObject()
+                                        .put("action", "run_now")
+                                        .put("taskId", savedTask.id)
+                                        .put("expectedRevision", savedTask.revision)
+                                        .toString(),
+                                ),
+                            ),
+                        )
+                    }
+                    5 -> {
+                        val queuedResult = JSONObject(request.toolResultText("run-now-call"))
+                        assertEquals("RUN_QUEUED", queuedResult.getString("status"))
+                        val run = queuedResult.getJSONObject("run")
+                        assertEquals(requireNotNull(savedTaskIds.single()), run.getString("taskId"))
+                        assertEquals("MANUAL", run.getString("origin"))
+                        modelQueuedRunIds += run.getString("runId")
+                        assertEquals(refreshCountBeforeModelCreate + 3, pluginScheduler.modes.size)
+                        assertEquals(
+                            2,
+                            pluginScheduler.modes.drop(refreshCountBeforeModelCreate)
+                                .count { it == ScheduledTaskScheduleMode.REPLACE },
+                        )
+                        assertEquals(
+                            listOf(
+                                ScheduledTaskScheduleMode.REPLACE,
+                                ScheduledTaskScheduleMode.REPLACE,
+                                ScheduledTaskScheduleMode.KEEP,
+                            ),
+                            pluginScheduler.modes.drop(refreshCountBeforeModelCreate),
+                        )
                         firstTurnEntered.complete(requireNotNull(appRequest))
                         releaseFirstTurn.await()
                         ModelResponse(
@@ -1401,7 +1443,7 @@ class ScheduledTaskHostIntegrationTest {
                             ),
                         )
                     }
-                    5 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                    6 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
                     else -> error("Unexpected model request ${scriptedModelStep}")
                 }
             }
@@ -1548,9 +1590,8 @@ class ScheduledTaskHostIntegrationTest {
             ) as ScheduledTaskActionResult.Saved
             refreshCountBeforeModelCreate = pluginScheduler.modes.size
             appUiTaskId = created.task.id
-            service.send(main.id, "Hold the main session", null)
+            service.send(main.id, "Create the task and run it now, then process it after this main turn finishes.", null)
             withTimeout(10_000) { firstTurnEntered.await() }
-            assertEquals(refreshCountBeforeModelCreate + 1, pluginScheduler.modes.size)
             assertTrue(
                 "The real App host turn must stamp APP_MAIN through Core before tool execution",
                 observedScheduledTaskOrigins.contains(ScheduledTaskManagementOrigin.APP_MAIN.name),
@@ -1577,15 +1618,13 @@ class ScheduledTaskHostIntegrationTest {
             assertTrue(savedTaskSnapshot.snapshot.tasks.any { it.id == savedTaskId && it.title == savedTaskTitle })
             val savedTask = savedTaskSnapshot.snapshot.tasks.single { it.id == savedTaskId }
 
-            val requestId = "run-probe-${UUID.randomUUID()}"
-            val runAction = ScheduledTaskAction.RunNow(savedTask.id, savedTask.revision)
-            val firstQueued = service.requestScheduledTaskAction(main.id, requestId, runAction)
-                as ScheduledTaskActionResult.RunQueued
-            val replayed = service.requestScheduledTaskAction(main.id, requestId, runAction)
-                as ScheduledTaskActionResult.RunQueued
-            assertEquals(firstQueued.run.runId, replayed.run.runId)
+            val queuedRunId = modelQueuedRunIds.single()
+            val queuedRuns = (service.scheduledTasksSnapshot(main.id, savedTask.id)
+                as ScheduledTaskSnapshotResult.Visible).snapshot.runs
+            assertEquals(1, queuedRuns.size)
+            assertEquals(queuedRunId, queuedRuns.single().runId)
 
-            val inbox = database.scheduledTaskRunInboxDao().get(firstQueued.run.runId)
+            val inbox = database.scheduledTaskRunInboxDao().get(queuedRunId)
             assertNotNull(inbox)
             assertEquals("QUEUED", inbox?.status)
             assertEquals(ScheduledTaskRunOrigin.MANUAL.name, inbox?.origin)
@@ -1604,7 +1643,7 @@ class ScheduledTaskHostIntegrationTest {
             assertEquals(main.id, scheduledRequest.sessionId)
             assertNull(scheduledRequest.localTimeZoneId)
             assertEquals("scheduled-task", scheduledRequest.inputMessage?.origin?.channelId)
-            assertEquals(firstQueued.run.runId, scheduledRequest.inputMessage?.origin?.conversationId)
+            assertEquals(queuedRunId, scheduledRequest.inputMessage?.origin?.conversationId)
             assertEquals("scheduled-task", scheduledRequest.inputMessage?.origin?.actorId)
             val manualModelInput = scheduledRequest.currentInput.content.filterIsInstance<ModelContentPart.Text>()
             assertTrue(
@@ -1679,7 +1718,7 @@ class ScheduledTaskHostIntegrationTest {
                         it.status == ReplyDeliveryStatus.DELIVERED.name
                 },
             )
-            awaitScheduledRunCompletion(database, firstQueued.run.runId, "SUCCEEDED")
+            awaitScheduledRunCompletion(database, queuedRunId, "SUCCEEDED")
             val appHistory = repository.historyStore.messages(main.id)
             assertEquals(
                 1,
@@ -1692,20 +1731,20 @@ class ScheduledTaskHostIntegrationTest {
             assertEquals("finished-2", assistantProjection.text)
             val completedRuns = (service.scheduledTasksSnapshot(main.id, savedTask.id) as ScheduledTaskSnapshotResult.Visible)
                 .snapshot.runs
-            assertEquals(ScheduledTaskRunStatus.SUCCEEDED, completedRuns.single { it.runId == firstQueued.run.runId }.status)
-            assertFalse(database.scheduledTaskRunInboxDao().get(firstQueued.run.runId)?.receiptPending ?: true)
+            assertEquals(ScheduledTaskRunStatus.SUCCEEDED, completedRuns.single { it.runId == queuedRunId }.status)
+            assertFalse(database.scheduledTaskRunInboxDao().get(queuedRunId)?.receiptPending ?: true)
             assertEquals(2, agentRequests.size)
 
             val originalIdentity = requireNotNull(runtimeManager.statusSnapshot().singleOrNull()).installationIdentity
             val beforeDisable = pluginScheduler.modes.size
             database.openHelper.writableDatabase.execSQL(
                 "UPDATE scheduled_task_run_inbox SET receiptPending = 1 WHERE runId = ?",
-                arrayOf(firstQueued.run.runId),
+                arrayOf(queuedRunId),
             )
             runtimeManager.disable("scheduled-tasks")
             service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
-            awaitScheduledRunCompletion(database, firstQueued.run.runId, "SUCCEEDED")
-            val retiredReceipt = database.scheduledTaskRunInboxDao().get(firstQueued.run.runId)
+            awaitScheduledRunCompletion(database, queuedRunId, "SUCCEEDED")
+            val retiredReceipt = database.scheduledTaskRunInboxDao().get(queuedRunId)
             assertEquals("SUCCEEDED", retiredReceipt?.status)
             assertFalse(retiredReceipt?.receiptPending ?: true)
             assertTrue(

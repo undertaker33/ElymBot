@@ -214,6 +214,13 @@
 - **A2-04**：signed-int8 通过 Agent 的 ScheduledTasks 工具覆盖创建、修改、暂停、恢复、删除和对应 wake 更新；RunNow 测试仍从 `requestScheduledTaskAction` 直调 App 服务，没有走 ToolQuery→ScheduledTasks `run_now`。Checklist 明确写“通过工具立即执行”，此子项仍待真实宿主工具调用验收。
 - **A2-06**：Core 的 `ToolRegistryTest`/`ReActAgentRuntimeTest`（108 项）及授权详情保护回归（15 项），与 App 签名 int5/int8、production `AppToolAccessPolicy` 的拒绝授权断言和 fixture-free ToolQuery source-denied 集成结果组合，覆盖定义/Schema、查询门槛、来源拒绝、缺前提、停用、未安装、即时撤权、生命周期变化及历史不落发现结果。来源拒绝还没有一条同时使用签名插件、production AppToolAccessPolicy 和 ToolQuery 的组合设备用例；分层证据已验证 Checklist 所要求的各边界，本项通过并保留此验证粒度说明。
 
+## 2026-12-13 · A2-04/05 定时任务补验
+
+- **A2-04 App 主会话立即运行**：Android 16 / API 36 真机运行 `ScheduledTaskHostIntegrationTest#runNowPersistsOnceAndWaitsForTheBusyMainSession`，AndroidJUnitRunner `OK (1 test)`。签名测试插件与脚本 `ModelGateway` 驱动真实 App 主会话 `ReActAgentRuntime`：先 `ToolQuery`，再由模型工具调用创建任务并调用 `ScheduledTasks.run_now`。测试核对工具结果的 `runId` 与任务快照、Room inbox 一致，只有一条手动 RunNow；主会话 Turn 忙时保持排队，期间再次 `processScheduledTaskWake` 收集同一 pending run 仍只留一条 inbox 项；释放主 Turn 后仅执行一个定时任务 Turn，终态 `SUCCEEDED`，App 回复投影和投递回执断言通过。
+- **来源、幂等与失败语义**：生产 `AppToolAccessPolicy` 仅允许带宿主印章的 canonical App MAIN 来源调用 ScheduledTasks；插件 source 还要求 MAIN_SESSION 与有效安装身份。集成用例核对当前工具调用均为 `APP_MAIN`，已有主会话来源拒绝回归覆盖非主会话拒绝。插件按执行/尝试/工具序号与 call ID 派生请求键，重放同一 request ID 返回同一 RunNow 记录；本轮集成还实际覆盖同一 pending run 的重复收集与 Room `insertIfAbsent` 去重。生产包装只对成功、身份仍有效的 `run_now` 收集；提交成功后的调度刷新/队列转交失败不会把已提交操作改报工具失败，持久 pending run 留待后续收集。队列转交故障未做故障注入。手动任务 UI 确认代码未在本轮差异中改动；未重跑该 UI 交互选择器。
+- **A2-05 自然语言创建、修改与缺时追问**：真实 DeepSeek `LiveTaskDiscoveryTest#createsAndUpdatesReminderWithLiveModel` 的 live4 结果为 9 次上游 HTTP 200；同一 task ID 持久化到 revision 2、目标时间 16:00，记录型调度器也更新到 16:00。缺时间选择器 `LiveTaskDiscoveryTest#asksForMissingTimeBeforeCreatingReminderWithLiveModel` 在 Android 16 / API 36 真机使用真实 DeepSeek 返回 `OK (1 test)`、2 次上游 HTTP 200。旧 liveMissing5 等待 history store 的 5 秒谓词未找到提问；现改为等待正式 `Conversation` 投影的助手追问，并同时检查该轮可见 JSONL。liveMissing6 核对投影明确询问提醒时间、无 create/update/pause/resume/delete/run_now 调用、没有持久化任务，因此没有触发提醒执行或外部投递。
+- **验收结论与边界**：结合 signed-int8 已通过的 `ToolQuery → ScheduledTasks` 创建、修改、暂停、恢复、删除与时间感知前置条件选择器，Checklist A2-04/05 条件闭合，可勾选。RunNow 和缺时选择器使用脚本模型 / 真实模型分别验证；liveMissing6 没有记录最终落在 AskUser 等待还是普通完成回复分支，两种结果均满足本项追问要求。手动任务 UI 的既有确认只做了未受本次差异影响的静态核对。
+
 ## 2026-12-13 · A2-14/15 文件工具验收
 
 - **A2-14 只读文件**：Android 16 / API 36 真机运行 `FileToolSessionServiceIntegrationTest#mainSessionReadsWorkspaceAndReadsOversizedToolResultByReference`，AndroidJUnitRunner `OK (1 test)`。该脚本模型仪器用例经过实际 `ElymBotSessionService` 与 `ReActAgentRuntime`，从主会话读取合成 workspace 文件，并完成后续工具轮次。与既有 Core `ReadOnlyTextFileToolsTest` 17/17（授权、逃逸/敏感路径、符号链接、分页、限制、取消）及 App `AppReadOnlyTextFileRootResolverTest` 3/3 合并，覆盖 Checklist 正常与拒绝边界；A2-14 通过，可勾选。

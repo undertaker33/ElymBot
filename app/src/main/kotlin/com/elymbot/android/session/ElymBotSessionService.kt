@@ -6652,6 +6652,8 @@ class ElymBotSessionService internal constructor(
                             call.scheduledTaskAction()?.let { it != SCHEDULED_TASK_LIST_ACTION } == true &&
                             context.installationIdentity == owner &&
                             manager.isActive(owner)
+                        val collectTaskRuns = refreshTaskSchedule &&
+                            call.scheduledTaskAction() == SCHEDULED_TASK_RUN_NOW_ACTION
                         if (persistCreatedTaskCard || refreshTaskSchedule) {
                             withContext(NonCancellable) {
                                 if (persistCreatedTaskCard && manager.isActive(owner)) {
@@ -6666,6 +6668,19 @@ class ElymBotSessionService internal constructor(
                                         host.refreshSchedule()
                                     } catch (_: Exception) {
                                         // A committed action cannot be turned into a tool failure by a wake refresh.
+                                    }
+                                }
+                                if (collectTaskRuns && manager.isActive(owner)) {
+                                    try {
+                                        when (val collection = host.collectPendingRuns()) {
+                                            ScheduledRunCollection.Deferred -> Unit
+                                            is ScheduledRunCollection.Ready -> {
+                                                flushPendingScheduledTaskReceipts()
+                                                enqueueScheduledTaskRuns(collection.requests)
+                                            }
+                                        }
+                                    } catch (_: Exception) {
+                                        // Keep the committed run pending for the next scheduled wake if transfer fails.
                                     }
                                 }
                             }
@@ -6947,6 +6962,7 @@ class ElymBotSessionService internal constructor(
         const val SCHEDULED_TASK_TOOL_NAME = "ScheduledTasks"
         const val SCHEDULED_TASK_LIST_ACTION = "list"
         const val SCHEDULED_TASK_CREATE_ACTION = "create"
+        const val SCHEDULED_TASK_RUN_NOW_ACTION = "run_now"
         const val SCHEDULED_TASK_SAVED_STATUS = "SAVED"
         const val MAX_SCHEDULED_TASK_TOOL_JSON_CHARS = 32_768
         const val MAX_SCHEDULED_TASK_ID_CHARS = 128

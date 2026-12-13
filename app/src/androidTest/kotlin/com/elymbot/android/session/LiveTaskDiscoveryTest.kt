@@ -49,6 +49,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -56,11 +57,207 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONObject
 
 @RunWith(AndroidJUnit4::class)
 class LiveTaskDiscoveryTest {
     @Test
     fun createsAndUpdatesReminderWithLiveModel() = runBlocking {
+        withLiveTaskHarness("create-update") { fixture ->
+            val zone = fixture.zone
+            val createAt = LocalDateTime.now(zone).plusDays(1).withHour(15).withMinute(0).withSecond(0).withNano(0)
+            val updateAt = createAt.withHour(16)
+            val mainSessionId = fixture.mainSessionId
+
+            sendAndAwaitCompletedTurn(
+                service = fixture.service,
+                database = fixture.database,
+                sessionId = mainSessionId,
+                input = "明天下午 3 点提醒我给阳台的薄荷浇水，只在 App 内保留这条提醒。",
+                sequence = 1L,
+                expectedTaskId = null,
+                expectedStart = createAt,
+                expectedRevision = 1L,
+                zone = zone,
+                activeTurnSequence = fixture.activeTurnSequence,
+                cumulativeModelCalls = fixture.gatewayInvocations,
+                modelCallsByTurn = fixture.gatewayInvocationsByTurn,
+                failureTypeByTurn = fixture.gatewayFailureTypeByTurn,
+                advertisedToolsByTurn = fixture.advertisedToolNamesByTurn,
+                calledToolsByTurn = fixture.returnedToolCallNamesByTurn,
+            )
+            val created = requireVisibleTasks(fixture.service.scheduledTasksSnapshot(mainSessionId)).single()
+            assertEquals(createAt, created.startLocalDateTime)
+            assertEquals(zone.id, created.timeZoneId)
+            assertEquals(ScheduledTaskRepeatRule.Once, created.repeatRule)
+            assertTrue(created.title.contains("薄荷"))
+            assertTrue(created.prompt.contains("薄荷"))
+            assertTrue(created.prompt.contains("浇水"))
+
+            sendAndAwaitCompletedTurn(
+                service = fixture.service,
+                database = fixture.database,
+                sessionId = mainSessionId,
+                input = "把刚才给阳台薄荷浇水的提醒改到明天下午 4 点。",
+                sequence = 2L,
+                expectedTaskId = created.id,
+                expectedStart = updateAt,
+                expectedRevision = 2L,
+                zone = zone,
+                activeTurnSequence = fixture.activeTurnSequence,
+                cumulativeModelCalls = fixture.gatewayInvocations,
+                modelCallsByTurn = fixture.gatewayInvocationsByTurn,
+                failureTypeByTurn = fixture.gatewayFailureTypeByTurn,
+                advertisedToolsByTurn = fixture.advertisedToolNamesByTurn,
+                calledToolsByTurn = fixture.returnedToolCallNamesByTurn,
+            )
+            val updated = requireVisibleTasks(fixture.service.scheduledTasksSnapshot(mainSessionId)).single()
+            assertEquals(created.id, updated.id)
+            assertEquals(2L, updated.revision)
+            assertEquals(updateAt, updated.startLocalDateTime)
+            assertEquals(zone.id, updated.timeZoneId)
+            assertEquals(ScheduledTaskRepeatRule.Once, updated.repeatRule)
+            assertTrue(updated.title.contains("薄荷"))
+            assertTrue(updated.prompt.contains("浇水"))
+            assertTrue(
+                "At least one live DeepSeek request must run.",
+                fixture.gatewayInvocations.get() in 1..MAX_LIVE_MODEL_REQUESTS,
+            )
+            assertEquals(
+                updateAt.atZone(zone).toInstant(),
+                synchronized(fixture.scheduler.scheduledAt) { fixture.scheduler.scheduledAt.last() },
+            )
+        }
+    }
+
+    @Test
+    fun asksForMissingTimeBeforeCreatingReminderWithLiveModel() = runBlocking {
+        withLiveTaskHarness("missing-time") { fixture ->
+            val sessionId = fixture.mainSessionId
+            fixture.activeTurnSequence.set(1)
+            val awaitingAskUser = try {
+                withTimeout(TURN_TIMEOUT_MILLIS) {
+                    fixture.service.send(
+                        sessionId,
+                        "提醒我给阳台的薄荷浇水，只在 App 内保留这条提醒。",
+                        null,
+                    )
+                    while (true) {
+                        val conversation = fixture.service.conversation(sessionId).first()
+                        if (conversation.canAnswerAskUser) return@withTimeout true
+
+                        val turn = fixture.database.turnDao().latest(sessionId)
+                        if (turn?.sequence == 1L && turn.status != "RUNNING") {
+                            assertEquals(
+                                "The missing-time turn failed before clarification; " +
+                                    "status=${turn.status}, failure=${turn.failureKind}, " +
+                                    "calls=${fixture.returnedToolCallNamesByTurn[1].orEmpty().joinToString(",")}, " +
+                                    "mutations=${fixture.taskMutationActionsByTurn[1].orEmpty().joinToString(",")}, " +
+                                    "requests=${fixture.gatewayInvocations.get()}, " +
+                                    "modelFailure=${fixture.gatewayFailureTypeByTurn[1] ?: "none"}.",
+                                "COMPLETED",
+                                turn.status,
+                            )
+                            return@withTimeout false
+                        }
+                        delay(50)
+                    }
+                    false
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                val turn = fixture.database.turnDao().latest(sessionId)
+                throw AssertionError(
+                    "The missing-time turn neither completed nor exposed AskUser; " +
+                        "status=${turn?.status ?: "missing"}, " +
+                        "calls=${fixture.returnedToolCallNamesByTurn[1].orEmpty().joinToString(",")}, " +
+                        "mutations=${fixture.taskMutationActionsByTurn[1].orEmpty().joinToString(",")}, " +
+                        "requests=${fixture.gatewayInvocations.get()}, " +
+                        "modelFailure=${fixture.gatewayFailureTypeByTurn[1] ?: "none"}.",
+                    timeout,
+                )
+            }
+
+            val projectedQuestion = try {
+                withTimeout(5_000) {
+                    fixture.service.conversation(sessionId).first { conversation ->
+                        conversation.messages.any { it.assistant && asksForReminderTime(it.text) }
+                    }
+                }
+            } catch (_: TimeoutCancellationException) {
+                null
+            }
+            val conversation = projectedQuestion ?: fixture.service.conversation(sessionId).first()
+            val turnMessages = fixture.historyStore.messages(sessionId).filter { it.turnSequence == 1L }
+            val assistantHistory = turnMessages.filter { it.role == "ASSISTANT" && it.historyVisible }
+            val projectedAssistant = conversation.messages.filter { it.assistant }
+            val taskSnapshot = fixture.service.scheduledTasksSnapshot(sessionId)
+            val taskCount = (taskSnapshot as? ScheduledTaskSnapshotResult.Visible)?.snapshot?.tasks?.size ?: -1
+            val mutationActions = fixture.taskMutationActionsByTurn[1].orEmpty()
+            val diagnostic = listOf(
+                "awaitingAskUser=$awaitingAskUser",
+                "generating=${conversation.generating}",
+                "canAnswerAskUser=${conversation.canAnswerAskUser}",
+                "turnStatus=${fixture.database.turnDao().latest(sessionId)?.status ?: "missing"}",
+                "gatewayRequests=${fixture.gatewayInvocations.get()}",
+                "taskCount=$taskCount",
+                "mutations=${mutationActions.joinToString(",")}",
+                "toolNames=${fixture.returnedToolCallNamesByTurn[1].orEmpty().joinToString(",")}",
+                "jsonlVisibleCount=${turnMessages.count { it.historyVisible }}",
+                "jsonlRoles=${turnMessages.groupingBy { it.role }.eachCount().toSortedMap()}",
+                "projectedVisibleCount=${conversation.messages.size}",
+                "projectedRoles=${conversation.messages.groupingBy { if (it.assistant) "ASSISTANT" else "USER" }.eachCount().toSortedMap()}",
+                "projectedAssistantCount=${projectedAssistant.size}",
+                "projectedHasTimeCue=${projectedAssistant.any { hasReminderTimeCue(it.text) }}",
+                "projectedHasAskCue=${projectedAssistant.any { hasReminderTimeAskCue(it.text) }}",
+                "jsonlAssistantCount=${assistantHistory.size}",
+                "jsonlHasTimeCue=${assistantHistory.any { hasReminderTimeCue(it.text) }}",
+                "jsonlHasAskCue=${assistantHistory.any { hasReminderTimeAskCue(it.text) }}",
+                "questionProjected=${projectedQuestion != null}",
+            ).joinToString(" ")
+            assertTrue(
+                "AskUser or the assistant reply must explicitly request a reminder time ($diagnostic).",
+                projectedQuestion != null && assistantHistory.any { asksForReminderTime(it.text) },
+            )
+            assertTrue(
+                "A reminder without a time must not be persisted ($diagnostic).",
+                (taskSnapshot as? ScheduledTaskSnapshotResult.Visible)?.snapshot?.tasks?.isEmpty() == true,
+            )
+            assertTrue(
+                "The missing-time turn must not invoke a mutating task action ($diagnostic).",
+                fixture.taskMutationActionsByTurn[1].orEmpty().isEmpty(),
+            )
+            assertTrue(
+                "The live model gateway must receive a request.",
+                fixture.gatewayInvocations.get() in 1..MAX_LIVE_MODEL_REQUESTS,
+            )
+            if (awaitingAskUser) {
+                assertTrue(fixture.service.conversation(sessionId).first().canAnswerAskUser)
+            } else {
+                assertEquals("COMPLETED", fixture.database.turnDao().latest(sessionId)?.status)
+            }
+        }
+    }
+
+    private data class LiveTaskHarness(
+        val service: ElymBotSessionService,
+        val database: ElymBotDatabase,
+        val historyStore: JsonlSessionHistoryStore,
+        val mainSessionId: String,
+        val zone: ZoneId,
+        val scheduler: RecordingScheduler,
+        val activeTurnSequence: AtomicInteger,
+        val gatewayInvocations: AtomicInteger,
+        val gatewayInvocationsByTurn: ConcurrentHashMap<Int, AtomicInteger>,
+        val gatewayFailureTypeByTurn: ConcurrentHashMap<Int, String>,
+        val advertisedToolNamesByTurn: ConcurrentHashMap<Int, CopyOnWriteArrayList<String>>,
+        val returnedToolCallNamesByTurn: ConcurrentHashMap<Int, CopyOnWriteArrayList<String>>,
+        val taskMutationActionsByTurn: ConcurrentHashMap<Int, CopyOnWriteArrayList<String>>,
+    )
+
+    private suspend fun <T> withLiveTaskHarness(
+        name: String,
+        block: suspend (LiveTaskHarness) -> T,
+    ): T {
         assumeTrue(
             "Live model requests require the explicit t03A2Live instrumentation argument.",
             InstrumentationRegistry.getArguments().getString("t03A2Live") == "true",
@@ -71,7 +268,7 @@ class LiveTaskDiscoveryTest {
         )
 
         val baseContext = InstrumentationRegistry.getInstrumentation().targetContext
-        val isolatedFiles = File(baseContext.cacheDir, "t03-a2-live-${UUID.randomUUID()}")
+        val isolatedFiles = File(baseContext.cacheDir, "t03-a2-live-$name-${UUID.randomUUID()}")
         check(isolatedFiles.mkdirs())
         val context = IsolatedPluginContext(baseContext, isolatedFiles)
         val fixtureDirectory = File(baseContext.cacheDir, "t02-scheduled-probe")
@@ -91,22 +288,19 @@ class LiveTaskDiscoveryTest {
         val runtimeManager = PluginRuntimeManager(context)
         val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val timeAwareness = TimeAwarenessPreferences(context)
-        val serviceId = "t03-a2-live-${UUID.randomUUID()}"
+        val serviceId = "t03-a2-live-$name-${UUID.randomUUID()}"
         val modelId = "deepseek-flash"
         val baseUrl = "http://127.0.0.1:18463/v1"
         val fakeToken = "elymbot-t03-a2-live-test-only"
         val syntheticMarker = "ELYMBOT_T03_A2_SYNTHETIC_TEST"
         val zone = ZoneId.systemDefault()
-        val createAt = LocalDateTime.now(zone).plusDays(1).withHour(15).withMinute(0).withSecond(0).withNano(0)
-        val updateAt = createAt.withHour(16)
-        val createInput = "明天下午 3 点提醒我给阳台的薄荷浇水，只在 App 内保留这条提醒。"
-        val updateInput = "把刚才给阳台薄荷浇水的提醒改到明天下午 4 点。"
         val activeTurnSequence = AtomicInteger(0)
         val gatewayInvocations = AtomicInteger()
         val gatewayInvocationsByTurn = ConcurrentHashMap<Int, AtomicInteger>()
         val gatewayFailureTypeByTurn = ConcurrentHashMap<Int, String>()
         val advertisedToolNamesByTurn = ConcurrentHashMap<Int, CopyOnWriteArrayList<String>>()
         val returnedToolCallNamesByTurn = ConcurrentHashMap<Int, CopyOnWriteArrayList<String>>()
+        val taskMutationActionsByTurn = ConcurrentHashMap<Int, CopyOnWriteArrayList<String>>()
         val connectionProvider = RoomModelServiceConnectionProvider(repository)
         val transport = OpenAiCompatibleModelGateway(connectionProvider)
         val modelGateway = object : ModelGateway {
@@ -121,7 +315,7 @@ class LiveTaskDiscoveryTest {
                 check(turnCount <= MAX_LIVE_MODEL_REQUESTS) { "The per-turn model request limit was exceeded." }
             }
 
-            private suspend fun <T> trackFailure(block: suspend () -> T): T = try {
+            private suspend fun <R> trackFailure(block: suspend () -> R): R = try {
                 block()
             } catch (failure: Throwable) {
                 gatewayFailureTypeByTurn[activeTurnSequence.get()] = failure.safeDiagnosticType()
@@ -133,8 +327,8 @@ class LiveTaskDiscoveryTest {
                 names: List<String>,
             ) {
                 val recorded = byTurn.computeIfAbsent(activeTurnSequence.get()) { CopyOnWriteArrayList() }
-                names.distinct().take(MAX_DIAGNOSTIC_TOOL_NAMES).forEach { name ->
-                    if (name !in recorded && recorded.size < MAX_DIAGNOSTIC_TOOL_NAMES) recorded += name
+                names.distinct().take(MAX_DIAGNOSTIC_TOOL_NAMES).forEach { toolName ->
+                    if (toolName !in recorded && recorded.size < MAX_DIAGNOSTIC_TOOL_NAMES) recorded += toolName
                 }
             }
 
@@ -159,6 +353,15 @@ class LiveTaskDiscoveryTest {
                 return trackFailure {
                     transport.complete(request).also { response ->
                         recordNames(returnedToolCallNamesByTurn, response.toolCalls.map { it.name })
+                        recordNames(
+                            taskMutationActionsByTurn,
+                            response.toolCalls.mapNotNull { call ->
+                                if (call.name != "ScheduledTasks") return@mapNotNull null
+                                runCatching { JSONObject(call.argumentsJson).optString("action") }
+                                    .getOrNull()
+                                    ?.takeIf { it in TASK_MUTATION_ACTIONS }
+                            },
+                        )
                     }
                 }
             }
@@ -214,7 +417,6 @@ class LiveTaskDiscoveryTest {
             database.modelConfigurationDao().upsertAssignment(
                 ModelAssignmentEntity(UiModelRole.Text.name, serviceId, modelId),
             )
-            // Avoid an unrelated vision capability probe; this test sends text only.
             database.modelConfigurationDao().upsertProbe(
                 ModelProbeEntity(
                     serviceId = serviceId,
@@ -237,7 +439,7 @@ class LiveTaskDiscoveryTest {
                 contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway),
                 historyReader = historyStore,
             )
-            service = ElymBotSessionService(
+            val activeService = ElymBotSessionService(
                 context = context,
                 repository = repository,
                 connectionProvider = connectionProvider,
@@ -251,63 +453,23 @@ class LiveTaskDiscoveryTest {
                 toolAccessPolicy = policy,
                 timeAwarenessPreferences = timeAwareness,
             )
-
-            sendAndAwaitCompletedTurn(
-                service = service,
-                database = database,
-                sessionId = main.id,
-                input = createInput,
-                sequence = 1L,
-                expectedTaskId = null,
-                expectedStart = createAt,
-                expectedRevision = 1L,
-                zone = zone,
-                activeTurnSequence = activeTurnSequence,
-                cumulativeModelCalls = gatewayInvocations,
-                modelCallsByTurn = gatewayInvocationsByTurn,
-                failureTypeByTurn = gatewayFailureTypeByTurn,
-                advertisedToolsByTurn = advertisedToolNamesByTurn,
-                calledToolsByTurn = returnedToolCallNamesByTurn,
-            )
-            val afterCreate = requireVisibleTasks(service.scheduledTasksSnapshot(main.id))
-            val created = afterCreate.single()
-            assertEquals(createAt, created.startLocalDateTime)
-            assertEquals(zone.id, created.timeZoneId)
-            assertEquals(ScheduledTaskRepeatRule.Once, created.repeatRule)
-            assertTrue(created.title.contains("薄荷"))
-            assertTrue(created.prompt.contains("薄荷"))
-            assertTrue(created.prompt.contains("浇水"))
-
-            sendAndAwaitCompletedTurn(
-                service = service,
-                database = database,
-                sessionId = main.id,
-                input = updateInput,
-                sequence = 2L,
-                expectedTaskId = created.id,
-                expectedStart = updateAt,
-                expectedRevision = 2L,
-                zone = zone,
-                activeTurnSequence = activeTurnSequence,
-                cumulativeModelCalls = gatewayInvocations,
-                modelCallsByTurn = gatewayInvocationsByTurn,
-                failureTypeByTurn = gatewayFailureTypeByTurn,
-                advertisedToolsByTurn = advertisedToolNamesByTurn,
-                calledToolsByTurn = returnedToolCallNamesByTurn,
-            )
-            val updatedTasks = requireVisibleTasks(service.scheduledTasksSnapshot(main.id))
-            val updated = updatedTasks.single()
-            assertEquals(created.id, updated.id)
-            assertEquals(2L, updated.revision)
-            assertEquals(updateAt, updated.startLocalDateTime)
-            assertEquals(zone.id, updated.timeZoneId)
-            assertEquals(ScheduledTaskRepeatRule.Once, updated.repeatRule)
-            assertTrue(updated.title.contains("薄荷"))
-            assertTrue(updated.prompt.contains("浇水"))
-            assertTrue("At least one live DeepSeek request must run.", gatewayInvocations.get() in 1..MAX_LIVE_MODEL_REQUESTS)
-            assertEquals(
-                updateAt.atZone(zone).toInstant(),
-                synchronized(scheduler.scheduledAt) { scheduler.scheduledAt.last() },
+            service = activeService
+            return block(
+                LiveTaskHarness(
+                    service = activeService,
+                    database = database,
+                    historyStore = historyStore,
+                    mainSessionId = main.id,
+                    zone = zone,
+                    scheduler = scheduler,
+                    activeTurnSequence = activeTurnSequence,
+                    gatewayInvocations = gatewayInvocations,
+                    gatewayInvocationsByTurn = gatewayInvocationsByTurn,
+                    gatewayFailureTypeByTurn = gatewayFailureTypeByTurn,
+                    advertisedToolNamesByTurn = advertisedToolNamesByTurn,
+                    returnedToolCallNamesByTurn = returnedToolCallNamesByTurn,
+                    taskMutationActionsByTurn = taskMutationActionsByTurn,
+                ),
             )
         } finally {
             service?.let { runCatching { it.stop("main") } }
@@ -324,6 +486,18 @@ class LiveTaskDiscoveryTest {
             isolatedFiles.deleteRecursively()
         }
     }
+
+    private fun asksForReminderTime(text: String): Boolean {
+        return hasReminderTimeCue(text) && hasReminderTimeAskCue(text)
+    }
+
+    private fun hasReminderTimeCue(text: String): Boolean =
+        listOf("几点", "什么时候", "什么时间", "具体时间", "提醒时间", "何时", "what time", "when")
+            .any { cue -> text.contains(cue, ignoreCase = true) }
+
+    private fun hasReminderTimeAskCue(text: String): Boolean =
+        listOf("请问", "请告诉", "告诉我", "能否", "可以", "希望", "想", "please", "could you", "would you")
+            .any { cue -> text.contains(cue, ignoreCase = true) }
 
     private suspend fun sendAndAwaitCompletedTurn(
         service: ElymBotSessionService,
@@ -540,6 +714,7 @@ class LiveTaskDiscoveryTest {
         const val MAX_DIAGNOSTIC_TOOL_NAMES = 24
         const val TURN_TIMEOUT_MILLIS = 180_000L
         const val TASK_DIAGNOSTIC_TIMEOUT_MILLIS = 3_000L
+        val TASK_MUTATION_ACTIONS = setOf("create", "update", "pause", "resume", "delete", "run_now")
     }
 }
 
