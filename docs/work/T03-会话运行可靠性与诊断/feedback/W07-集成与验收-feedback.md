@@ -168,7 +168,7 @@
 | A2-07 积压重试 | 通过，可勾选 | `ReplyHostIntegrationTest#missingTextModelPersistsThreeInputsAndOneRetryUsesEachOnce` 与 `#missingModelBacklogSurvivesSessionReopenAndNewInputCompletesThroughReply` 均通过；覆盖三条输入各保存一次、单次重试及重开后积压接续。 |
 | A2-08 独立队列 | 通过，可勾选 | `AppTurnControlIntegrationTest#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 在 controls4 Android 16 API 36 真机 `OK (1 test)`；B 在 A 等待 AskUser 时独立完成，同会话重入被拒绝，A 的 Turn 保持等待并完成。 |
 | A2-09 暂停、恢复与 Steering 宿主 | 通过，可勾选 | `AppTurnControlIntegrationTest#appPauseResumeAndSteerStayOnOneTurnAndProjectSteerOnce` 通过；与已通过的 T03.02 Core 控制回归合并覆盖同一 Turn、取消优先和未开始调用闭合。此结论仅限宿主层。 |
-| A2-10 AskUser 问答 | 通过，可勾选 | controls4 的 `#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 验证多选项与自由文本回答到达同一原 Turn、答案落入 JSONL，A/B 历史隔离；controls-receipts3 的 `#appLateAnswerAfterStopDoesNotResumeTheStoppedTurn` 返回 `STATUS_CODE 0`，停止后的迟到文本仅进入新 Turn。AskUser UI 展示与按钮由既有 `reply-int2.log` 选择器复验通过。 |
+| A2-10 AskUser 问答 | 通过（App 宿主范围），可勾选 | controls4 的 `#appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost` 验证多选项与自由文本回答到同一原 Turn、答案落入 JSONL，A/B 历史隔离；controls-receipts3 的 `#appLateAnswerAfterStopDoesNotResumeTheStoppedTurn` 返回 `STATUS_CODE 0`，停止后的迟到文本仅进入新 Turn。AskUser UI 展示与按钮由既有 `reply-int2.log` 选择器复验通过。本项实测限 App；OneBot 同会话跨发送者代答和转向未验证，仍属原 T03.01/T03.06 A04/A05 待验边界。 |
 | A2-11 `/status` | 通过，可勾选 | `AppStatusCommandIntegrationTest#statusCommandUsesAppHostSnapshotAndDoesNotCallModelOrWriteHistory` 通过；覆盖空闲、运行、暂停、等待问答状态，确认不调用模型、不改写历史。 |
 | A2-12 `/compact` | 通过，可勾选 | `AppCompactCommandIntegrationTest` 五项均通过，覆盖严格降幅与 HistoryRead、无安全前缀/无降幅、运行态拒绝及用户取消/Stop 取消。 |
 | A2-13 工具查询熔断 | 当时未验，现由下文补充证据更新 | 该表记录此前验收快照：当时未注入 ToolQuery 连续失败或无进展的专门选择器；2026-12-12 的专门 Core Runtime 测试见下文。 |
@@ -181,7 +181,7 @@
 | A2-20 智能诊断 | 通过，可勾选 | `DiagnosticsPageTest#smartDiagnosisCallsModelOnlyOnExplicitButtonClickAndRendersInlineResult` 在记录网关下验证只有点击才请求且结果留在诊断页；`DiagnosticPipelineTest#smartDiagnosisUsesOneRedactedToolFreeTextRequestAndBoundsConclusion` 验证单次脱敏、无工具请求和有界结论。诊断服务与会话历史隔离；无模型状态由前述页面选择器覆盖。此处使用记录网关，不是外部真实模型验收。 |
 | A2-21 诊断导出 | 通过，可勾选 | Android 16 / API 36 真机预览 ZIP 为 799 B，含 `diagnostics.md` 882 B 与 `runtime.log` 0 B；解包 CRC 正常，敏感信息筛查仅见时间戳。SAF 实际保存文件为 799 B，完成核对后删除。`DiagnosticsPageTest#missingModelDisablesSmartDiagnosisWhileExportActionsAndHandleLifecycleWork` 覆盖保存、复制 Markdown、Issue 预填和分享入口；`AndroidDiagnosticExportServiceTest#sharedExportSurvivesHandleReleaseAndCleanupForDelayedProviderRead` 覆盖分享 URI/句柄生命周期。页面动作使用记录适配器；Issue 和分享仅验证入口，没有外发或提交。 |
 | A2-22 缓存底层 | 未验 | 本轮未并发覆盖工具、附件、日志/容器和诊断导出引用的缓存保护与回收。 |
-| A2-23 正式覆盖升级 | 部分通过，待更新说明复核 | 签名 Alpha.2 覆盖 Alpha.1 后，版本、聊天、设置、定时任务及插件数据复核通过；更新说明与最终制品的一致性待最后同步和复核，暂不关闭。详见 [W07 A2 覆盖升级复验 Feedback](W07-A2-覆盖升级-feedback.md)。 |
+| A2-23 正式覆盖升级 | 通过，可勾选 | Android 15 / API 35 MuMu 隔离用户使用 Alpha.1 正式签名 `versionCode=6` 覆盖安装归档 Alpha.2 `versionCode=7`；聊天、人格、唤醒锁设置、定时插件和未来单次任务均按预期保留。归档 APK SHA、sidecar 和更新说明已对齐；完整证据见 [W07 A2 覆盖升级复验 Feedback](W07-A2-覆盖升级-feedback.md)。 |
 
 ### A2-01 电池设置页补充证据
 
@@ -245,3 +245,12 @@
 - 候选生产代码基线 `8f6a6d6`；官方 Alpha 签名 App `0.3.0-alpha.2`（versionCode `7`），SHA-256 `E56F1F379DD9FE366CB63DBF406B958EB067BB9ABF1F8883B0D5061FB1AB96AC`。使用 Flyme Android 16 隔离用户及市场 QQ 插件 `0.2.0-alpha.1`；未登录 QQ。设备操作结束后已切回原用户，仅卸载 T03 隔离用户中的三个测试包；原用户和隔离用户均无 Debug、AndroidTest 或 Alpha 包，长期 QA 用户保留。
 - **A2-17**：两轮从正式平台入口启动至等待扫码。首轮 Home、熄屏锁屏 10 秒期间静默服务 `103` 和 guest 进程树仍在，解锁后恢复等待扫码。两轮一键停止后系统服务消失，按 UID 检查只剩宿主 App 主进程，`libproot.so`、`bash`、`Xvfb`、`qq` 均退出；第一轮停止后手动重启成功。第二轮停止后观察超过 60 秒，服务没有重启，UID 进程列表仍只有宿主；观察期间未再次手动启动。A2-17 通过，可勾选；临时目录租约释放由 W05 的 JVM 测试覆盖，正式包未读取 App 私有目录。
 - **A2-23**：从 Alpha.1 以同签名覆盖安装该 Alpha.2 候选；版本与聊天、设置、定时任务和已安装插件数据均通过核对。覆盖升级的具体操作、前后状态和制品证据见 [W07 A2 覆盖升级复验 Feedback](W07-A2-覆盖升级-feedback.md)。更新说明尚待最终同步并与候选核对，因此 A2-23 仍未关闭；该设备验证不代表发布或用户验收。
+
+## 2026-12-13 · A2-23 最终签名归档升级验收
+
+- **候选与归档一致性**：修复后源码基线 `1c03818`。正式签名参数与首轮一致，证书 DER 渠道复核通过。归档 APK 为 14,277,101 字节，SHA-256 `90339B1DC72D300F53601FC7BC8DC6C9E94579E80FD95FCCA063C5B307CF1647`；实际 APK、`SHA256SUMS.txt` 与 `elymbot-release.json` 哈希一致，包名 `com.elymbot.android.alpha`、`0.3.0-alpha.2`、`versionCode=7` 对齐。归档 `CHANGELOG.md` 的版本和候选一致。
+- **Android 15 / API 35 MuMu 临时用户覆盖升级**：起点为 Alpha.1 正式签名版 `versionCode=6`，SHA-256 `8ECC1376DEAFFDB7F82381193B552F747DA725CC2E8F2B8E9F733C309D242C94`。正式入口合成人格并激活；无模型时连续发送三条输入；启用市场定时任务插件 `0.2.0-alpha.1` 并建立未来单次任务；关闭后台唤醒锁。停止 App 后在同一用户以 `adb install -r --user <isolated-user>` 覆盖安装最终 Alpha.2。
+- 包信息与「关于」页分别核对 `versionCode=7` 和 `v0.3.0 / 0.3.0-alpha.2 (7)`。合成人格激活状态、三条原文顺序、尾部单个失败块及重试入口、后台唤醒锁关闭状态、定时插件版本与启用状态均保留。任务名称、提示、启用状态、`2028-12-15 10:47 Asia/Shanghai` 单次计划及下次运行时间均保留，未在验收时触发。
+- 更新说明按用户后续确认记录为“助手先行说明与待回答问题分开显示；AskUser 问题和选项在同一条消息中呈现”，问题与选项构成独立消息，前置铺垫另行显示。
+- **失败轮压缩收口**：聚合重试只关联实际送入成功回复上下文的失败轮；未答轮仍阻止摘要越过；摘要候选必须保留问题与对应回复的边界。实现和 Android 16 / API 36、MuMu 等分层复验分别见 [W03 A2 重试后压缩 Feedback](W03-A2-重试后压缩-feedback.md) 与 [W03 A2 失败轮压缩修复 Feedback](W03-A2-失败轮压缩修复-feedback.md)。
+- **边界与结论**：测试后切回原用户并删除 MuMu 临时用户，核对仅原用户保留且无 Alpha 包。本轮未登录 QQ；覆盖升级不代表发布或用户验收。A2-23 归档身份、更新说明和数据保留条件已闭合，通过并更新 Checklist 勾选。A2-10 证据仍限 App 宿主；OneBot 同会话跨发送者代答/转向和原 T03.01/T03.06 A04/A05 条件未验证，保持待验。
