@@ -1847,7 +1847,6 @@ private fun buildDiagnosticCheckItems(
         val checksById = snapshot.checks.associateBy { it.id }
         val orderedIds = listOf(
             DiagnosticCheckId.NOTIFICATION_PERMISSION,
-            DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL,
             DiagnosticCheckId.BATTERY_OPTIMIZATION,
             DiagnosticCheckId.APP_BACKGROUND_RESTRICTION,
             DiagnosticCheckId.VENDOR_AUTO_START,
@@ -1909,17 +1908,6 @@ private fun mapDiagnosticCheckToUiItem(
                     DiagnosticCheckState.NEEDS_ATTENTION -> R.string.elym_diag_check_notif_attention
                     DiagnosticCheckState.OK -> R.string.elym_diag_check_notif_ok
                     DiagnosticCheckState.UNKNOWN -> R.string.elym_diag_check_notif_unknown
-                },
-            )
-            tone = defaultTone(check.state)
-        }
-        DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL -> {
-            subtitle = null
-            title = stringResource(
-                when (check.state) {
-                    DiagnosticCheckState.NEEDS_ATTENTION -> R.string.elym_diag_check_fgs_channel_attention
-                    DiagnosticCheckState.OK -> R.string.elym_diag_check_fgs_channel_ok
-                    DiagnosticCheckState.UNKNOWN -> R.string.elym_diag_check_fgs_channel_unknown
                 },
             )
             tone = defaultTone(check.state)

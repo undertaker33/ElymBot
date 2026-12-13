@@ -15,7 +15,6 @@
     <string name="elym_bg_notification_permission">Notification permission</string>
     <string name="elym_bg_app_notifications">App notifications</string>
     <string name="elym_bg_message_channel">Message notification channel</string>
-    <string name="elym_bg_foreground_channel">Silent service channel</string>
     <string name="elym_bg_battery_optimization">Battery optimization</string>
     <string name="elym_bg_background_restriction">Background restriction</string>
     <string name="elym_bg_vendor_autostart">Vendor auto-start</string>

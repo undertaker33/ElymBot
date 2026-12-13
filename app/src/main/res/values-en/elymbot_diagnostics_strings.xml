@@ -19,9 +19,6 @@
     <string name="elym_diag_check_notif_attention">Notifications disabled</string>
     <string name="elym_diag_check_notif_ok">Notifications enabled</string>
     <string name="elym_diag_check_notif_unknown">Notification status unknown</string>
-    <string name="elym_diag_check_fgs_channel_attention">Foreground channel disabled</string>
-    <string name="elym_diag_check_fgs_channel_ok">Foreground channel normal</string>
-    <string name="elym_diag_check_fgs_channel_unknown">Foreground channel unknown</string>
     <string name="elym_diag_check_battery_attention">Battery optimization active</string>
     <string name="elym_diag_check_battery_ok">Battery optimization exempt</string>
     <string name="elym_diag_check_battery_unknown">Battery status unknown</string>

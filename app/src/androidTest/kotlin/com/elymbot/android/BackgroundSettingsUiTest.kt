@@ -119,10 +119,6 @@ class BackgroundSettingsUiTest {
                 hasText(label(R.string.elym_bg_message_channel)) and
                     hasStateDescription(label(R.string.elym_bg_status_not_created)),
             ).performScrollTo().assertIsDisplayed()
-            compose.onNode(
-                hasText(label(R.string.elym_bg_foreground_channel)) and
-                    hasStateDescription(label(R.string.elym_bg_status_enabled)),
-            ).performScrollTo().assertIsDisplayed()
 
             val batteryNode = compose.onNode(
                 hasText(label(R.string.elym_bg_battery_optimization)) and
@@ -216,7 +212,6 @@ class BackgroundSettingsUiTest {
         initial = AndroidBackgroundSettingsSnapshot(
             notificationPermission = BackgroundSystemStatus.DISABLED,
             appNotifications = BackgroundSystemStatus.ENABLED,
-            foregroundServiceChannel = BackgroundSystemStatus.ENABLED,
             messageNotificationChannel = BackgroundSystemStatus.NOT_CREATED,
             messageNotificationsEnabled = true,
             batteryOptimization = BackgroundSystemStatus.BATTERY_OPTIMIZED,
@@ -244,7 +239,6 @@ class BackgroundSettingsUiTest {
             initial = AndroidBackgroundSettingsSnapshot(
                 notificationPermission = BackgroundSystemStatus.UNKNOWN,
                 appNotifications = BackgroundSystemStatus.UNKNOWN,
-                foregroundServiceChannel = BackgroundSystemStatus.UNKNOWN,
                 messageNotificationChannel = BackgroundSystemStatus.UNKNOWN,
                 messageNotificationsEnabled = false,
                 batteryOptimization = BackgroundSystemStatus.UNKNOWN,
@@ -348,7 +342,6 @@ class BackgroundSettingsUiTest {
             initial = AndroidBackgroundSettingsSnapshot(
                 notificationPermission = BackgroundSystemStatus.DISABLED,
                 appNotifications = BackgroundSystemStatus.ENABLED,
-                foregroundServiceChannel = BackgroundSystemStatus.NOT_CREATED,
                 messageNotificationChannel = BackgroundSystemStatus.NOT_CREATED,
                 messageNotificationsEnabled = true,
                 batteryOptimization = BackgroundSystemStatus.BATTERY_OPTIMIZED,

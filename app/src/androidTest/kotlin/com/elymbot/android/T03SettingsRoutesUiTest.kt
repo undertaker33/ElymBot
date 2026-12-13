@@ -295,10 +295,6 @@ class T03SettingsRoutesUiTest {
                         ),
                     ),
                     DiagnosticCheckResult(
-                        DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL,
-                        DiagnosticCheckState.OK,
-                    ),
-                    DiagnosticCheckResult(
                         DiagnosticCheckId.BATTERY_OPTIMIZATION,
                         DiagnosticCheckState.OK,
                     ),
@@ -711,7 +707,6 @@ class T03SettingsRoutesUiTest {
     ): AndroidBackgroundSettingsSnapshot = AndroidBackgroundSettingsSnapshot(
         notificationPermission = BackgroundSystemStatus.DISABLED,
         appNotifications = BackgroundSystemStatus.ENABLED,
-        foregroundServiceChannel = BackgroundSystemStatus.ENABLED,
         messageNotificationChannel = BackgroundSystemStatus.ENABLED,
         messageNotificationsEnabled = messageNotificationsEnabled,
         batteryOptimization = BackgroundSystemStatus.BATTERY_OPTIMIZED,
@@ -730,7 +725,6 @@ class T03SettingsRoutesUiTest {
     ): AndroidBackgroundSettingsSnapshot = AndroidBackgroundSettingsSnapshot(
         notificationPermission = BackgroundSystemStatus.ENABLED,
         appNotifications = BackgroundSystemStatus.ENABLED,
-        foregroundServiceChannel = BackgroundSystemStatus.ENABLED,
         messageNotificationChannel = BackgroundSystemStatus.ENABLED,
         messageNotificationsEnabled = messageNotificationsEnabled,
         batteryOptimization = BackgroundSystemStatus.BATTERY_EXEMPT,
@@ -812,7 +806,6 @@ class T03SettingsRoutesUiTest {
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS),
                     )
                 BackgroundSettingsAction.OPEN_APP_NOTIFICATIONS,
-                BackgroundSettingsAction.OPEN_FOREGROUND_SERVICE_CHANNEL,
                 BackgroundSettingsAction.OPEN_MESSAGE_NOTIFICATION_CHANNEL,
                 -> BackgroundSettingsActionResult.OpenSystemSettings(
                     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS),

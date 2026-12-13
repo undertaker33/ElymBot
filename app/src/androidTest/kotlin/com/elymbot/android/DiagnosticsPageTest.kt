@@ -89,13 +89,6 @@ class DiagnosticsPageTest {
                     ),
                 ),
                 DiagnosticCheckResult(
-                    DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL,
-                    DiagnosticCheckState.NEEDS_ATTENTION,
-                    DiagnosticRepairTarget.BackgroundSettings(
-                        BackgroundSettingsAction.OPEN_FOREGROUND_SERVICE_CHANNEL,
-                    ),
-                ),
-                DiagnosticCheckResult(
                     DiagnosticCheckId.BATTERY_OPTIMIZATION,
                     DiagnosticCheckState.OK,
                 ),
@@ -182,7 +175,6 @@ class DiagnosticsPageTest {
 
         val modelMissing = label(R.string.elym_diag_check_model_missing)
         val notifDisabled = label(R.string.elym_diag_check_notif_attention)
-        val fgsChannelDisabled = label(R.string.elym_diag_check_fgs_channel_attention)
         val bgRestricted = label(R.string.elym_diag_check_bg_restriction_attention)
         val platformFailed = label(R.string.elym_diag_check_platform_failed)
         val sessionAttention = label(R.string.elym_diag_check_session_attention)
@@ -195,7 +187,7 @@ class DiagnosticsPageTest {
         val configureAction = label(R.string.elym_diag_action_configure)
         val settingsAction = label(R.string.elym_diag_action_settings)
         val openAction = label(R.string.elym_diag_action_open)
-        val viewAll = label(R.string.elym_diag_view_all, 10)
+        val viewAll = label(R.string.elym_diag_view_all, 9)
         val collapse = label(R.string.elym_diag_collapse)
 
         compose.waitUntil(5_000) {
@@ -203,7 +195,6 @@ class DiagnosticsPageTest {
         }
         compose.onNodeWithText(modelMissing).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(notifDisabled).performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(fgsChannelDisabled).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(bgRestricted).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(platformFailed).performScrollTo().assertIsDisplayed()
         compose.onNode(hasText(platformStopping, substring = true)).performScrollTo().assertIsDisplayed()
@@ -218,8 +209,8 @@ class DiagnosticsPageTest {
         assertEquals(1, configureModelClicks.get())
 
         val settingsButtons = compose.onAllNodes(hasText(settingsAction) and hasClickAction())
-        settingsButtons.assertCountEquals(3)
-        repeat(3) { index ->
+        settingsButtons.assertCountEquals(2)
+        repeat(2) { index ->
             settingsButtons[index].performScrollTo().performClick()
         }
         val openButtons = compose.onAllNodes(hasText(openAction) and hasClickAction())
@@ -231,9 +222,6 @@ class DiagnosticsPageTest {
             listOf(
                 DiagnosticRepairTarget.BackgroundSettings(
                     BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
-                ),
-                DiagnosticRepairTarget.BackgroundSettings(
-                    BackgroundSettingsAction.OPEN_FOREGROUND_SERVICE_CHANNEL,
                 ),
                 DiagnosticRepairTarget.BackgroundSettings(
                     BackgroundSettingsAction.OPEN_APP_DETAILS,
@@ -285,9 +273,8 @@ class DiagnosticsPageTest {
 
         val allOk = label(R.string.elym_diag_all_ok)
         val modelOk = label(R.string.elym_diag_check_model_ok)
-        val fgsChannelOk = label(R.string.elym_diag_check_fgs_channel_ok)
         val bgRestrictionOk = label(R.string.elym_diag_check_bg_restriction_ok)
-        val viewAll = label(R.string.elym_diag_view_all, 10)
+        val viewAll = label(R.string.elym_diag_view_all, 9)
         val collapse = label(R.string.elym_diag_collapse)
 
         compose.waitUntil(5_000) {
@@ -298,7 +285,6 @@ class DiagnosticsPageTest {
 
         compose.onNodeWithText(viewAll).performScrollTo().performClick()
         compose.onNodeWithText(modelOk).performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(fgsChannelOk).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(bgRestrictionOk).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(collapse).performScrollTo().performClick()
         compose.onNodeWithText(allOk).performScrollTo().assertIsDisplayed()
@@ -311,7 +297,6 @@ class DiagnosticsPageTest {
         val snapshot = sampleSnapshot(
             checks = listOf(
                 DiagnosticCheckResult(DiagnosticCheckId.NOTIFICATION_PERMISSION, DiagnosticCheckState.OK),
-                DiagnosticCheckResult(DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL, DiagnosticCheckState.OK),
                 DiagnosticCheckResult(DiagnosticCheckId.BATTERY_OPTIMIZATION, DiagnosticCheckState.OK),
                 DiagnosticCheckResult(DiagnosticCheckId.APP_BACKGROUND_RESTRICTION, DiagnosticCheckState.OK),
                 DiagnosticCheckResult(DiagnosticCheckId.VENDOR_AUTO_START, DiagnosticCheckState.UNKNOWN),
@@ -370,9 +355,9 @@ class DiagnosticsPageTest {
         val allOk = label(R.string.elym_diag_all_ok)
         val noIssues = label(R.string.elym_diag_no_issues)
         val statusUnknown = label(R.string.elym_diag_status_unknown)
-        val checkedCount = compose.activity.resources.getQuantityString(R.plurals.elym_diag_checked_count, 10, 10)
+        val checkedCount = compose.activity.resources.getQuantityString(R.plurals.elym_diag_checked_count, 9, 9)
         val checkedWithUnknown = label(R.string.elym_diag_checked_with_unknown, checkedCount, 4)
-        val viewAll = label(R.string.elym_diag_view_all, 10)
+        val viewAll = label(R.string.elym_diag_view_all, 9)
         val vendorUnknown = label(R.string.elym_diag_check_vendor_autostart_unknown)
         val guestUnknown = label(R.string.elym_diag_check_guest_process_unknown)
         val platformUnknown = label(R.string.elym_diag_check_platform_unknown)
@@ -539,7 +524,6 @@ class DiagnosticsPageTest {
         val snapshot = sampleSnapshot(
             checks = listOf(
                 DiagnosticCheckResult(DiagnosticCheckId.NOTIFICATION_PERMISSION, DiagnosticCheckState.OK),
-                DiagnosticCheckResult(DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL, DiagnosticCheckState.OK),
                 DiagnosticCheckResult(
                     DiagnosticCheckId.BATTERY_OPTIMIZATION,
                     DiagnosticCheckState.NEEDS_ATTENTION,
@@ -983,7 +967,6 @@ class DiagnosticsPageTest {
 
     private fun allOkChecks(): List<DiagnosticCheckResult> = listOf(
         DiagnosticCheckResult(DiagnosticCheckId.NOTIFICATION_PERMISSION, DiagnosticCheckState.OK),
-        DiagnosticCheckResult(DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL, DiagnosticCheckState.OK),
         DiagnosticCheckResult(DiagnosticCheckId.BATTERY_OPTIMIZATION, DiagnosticCheckState.OK),
         DiagnosticCheckResult(DiagnosticCheckId.APP_BACKGROUND_RESTRICTION, DiagnosticCheckState.OK),
         DiagnosticCheckResult(DiagnosticCheckId.VENDOR_AUTO_START, DiagnosticCheckState.OK),

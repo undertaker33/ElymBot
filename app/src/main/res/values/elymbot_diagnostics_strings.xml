@@ -19,9 +19,6 @@
     <string name="elym_diag_check_notif_attention">通知权限未开启</string>
     <string name="elym_diag_check_notif_ok">通知权限正常</string>
     <string name="elym_diag_check_notif_unknown">通知权限状态未知</string>
-    <string name="elym_diag_check_fgs_channel_attention">前台服务通知渠道已关闭</string>
-    <string name="elym_diag_check_fgs_channel_ok">前台服务通知渠道正常</string>
-    <string name="elym_diag_check_fgs_channel_unknown">前台服务通知渠道状态未知</string>
     <string name="elym_diag_check_battery_attention">电池优化未忽略</string>
     <string name="elym_diag_check_battery_ok">电池优化已忽略</string>
     <string name="elym_diag_check_battery_unknown">电池优化状态未知</string>

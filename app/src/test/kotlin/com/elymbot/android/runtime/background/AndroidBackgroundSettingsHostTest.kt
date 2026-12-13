@@ -19,8 +19,6 @@ class AndroidBackgroundSettingsHostTest {
             apiLevel = 27,
             notificationPermissionGranted = null,
             appNotificationsEnabled = true,
-            foregroundServiceChannelExists = true,
-            foregroundServiceChannelEnabled = true,
             messageNotificationChannelExists = true,
             messageNotificationChannelEnabled = true,
             messageNotificationsEnabled = true,
@@ -32,7 +30,6 @@ class AndroidBackgroundSettingsHostTest {
 
         assertEquals(BackgroundSystemStatus.NOT_REQUIRED, oldAndroid.notificationPermission)
         assertEquals(BackgroundSystemStatus.ENABLED, oldAndroid.appNotifications)
-        assertEquals(BackgroundSystemStatus.ENABLED, oldAndroid.foregroundServiceChannel)
         assertEquals(BackgroundSystemStatus.ENABLED, oldAndroid.messageNotificationChannel)
         assertEquals(true, oldAndroid.messageNotificationsEnabled)
         assertEquals(BackgroundSystemStatus.BATTERY_EXEMPT, oldAndroid.batteryOptimization)
@@ -45,8 +42,6 @@ class AndroidBackgroundSettingsHostTest {
             apiLevel = 37,
             notificationPermissionGranted = false,
             appNotificationsEnabled = false,
-            foregroundServiceChannelExists = false,
-            foregroundServiceChannelEnabled = null,
             messageNotificationChannelExists = true,
             messageNotificationChannelEnabled = false,
             messageNotificationsEnabled = false,
@@ -61,7 +56,6 @@ class AndroidBackgroundSettingsHostTest {
 
         assertEquals(BackgroundSystemStatus.DISABLED, restrictedAndroid.notificationPermission)
         assertEquals(BackgroundSystemStatus.DISABLED, restrictedAndroid.appNotifications)
-        assertEquals(BackgroundSystemStatus.NOT_CREATED, restrictedAndroid.foregroundServiceChannel)
         assertEquals(BackgroundSystemStatus.DISABLED, restrictedAndroid.messageNotificationChannel)
         assertEquals(false, restrictedAndroid.messageNotificationsEnabled)
         assertEquals(BackgroundSystemStatus.BATTERY_OPTIMIZED, restrictedAndroid.batteryOptimization)
@@ -77,8 +71,6 @@ class AndroidBackgroundSettingsHostTest {
             apiLevel = 37,
             notificationPermissionGranted = null,
             appNotificationsEnabled = null,
-            foregroundServiceChannelExists = null,
-            foregroundServiceChannelEnabled = null,
             batteryOptimizationIgnored = null,
             appBackgroundRestricted = null,
             runtimeObservation = ForegroundRuntimeObservation(
@@ -91,7 +83,6 @@ class AndroidBackgroundSettingsHostTest {
 
         assertEquals(BackgroundSystemStatus.UNKNOWN, snapshot.notificationPermission)
         assertEquals(BackgroundSystemStatus.UNKNOWN, snapshot.appNotifications)
-        assertEquals(BackgroundSystemStatus.UNKNOWN, snapshot.foregroundServiceChannel)
         assertEquals(BackgroundSystemStatus.UNKNOWN, snapshot.messageNotificationChannel)
         assertEquals(null, snapshot.messageNotificationsEnabled)
         assertEquals(BackgroundSystemStatus.UNKNOWN, snapshot.batteryOptimization)
@@ -132,39 +123,11 @@ class AndroidBackgroundSettingsHostTest {
     }
 
     @Test
-    fun notificationSettingsUseTheExistingAppAndForegroundChannel() {
+    fun notificationSettingsUseTheExistingAppAndMessageChannel() {
         val appSettings = plan(BackgroundSettingsAction.OPEN_APP_NOTIFICATIONS, apiLevel = 26)
             as BackgroundSettingsActionPlan.IntentSpec
         assertEquals(Settings.ACTION_APP_NOTIFICATION_SETTINGS, appSettings.action)
         assertEquals("com.elymbot.android", appSettings.extras[Settings.EXTRA_APP_PACKAGE])
-
-        val channelSettings = plan(
-            BackgroundSettingsAction.OPEN_FOREGROUND_SERVICE_CHANNEL,
-            apiLevel = 26,
-            channelExists = true,
-        ) as BackgroundSettingsActionPlan.IntentSpec
-        assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, channelSettings.action)
-        assertEquals("com.elymbot.android", channelSettings.extras[Settings.EXTRA_APP_PACKAGE])
-        assertEquals(
-            PLATFORM_FOREGROUND_NOTIFICATION_CHANNEL_ID,
-            channelSettings.extras[Settings.EXTRA_CHANNEL_ID],
-        )
-
-        val fallback = plan(
-            BackgroundSettingsAction.OPEN_FOREGROUND_SERVICE_CHANNEL,
-            apiLevel = 26,
-            channelExists = false,
-        ) as BackgroundSettingsActionPlan.IntentSpec
-        assertEquals(Settings.ACTION_APP_NOTIFICATION_SETTINGS, fallback.action)
-        assertTrue(fallback.usedFallback)
-        assertEquals(
-            BackgroundSettingsActionPlan.Unavailable(BackgroundSettingsUnavailableReason.CHANNEL_STATE_UNKNOWN),
-            plan(
-                BackgroundSettingsAction.OPEN_FOREGROUND_SERVICE_CHANNEL,
-                apiLevel = 26,
-                channelExists = null,
-            ),
-        )
 
         val messageChannel = plan(
             BackgroundSettingsAction.OPEN_MESSAGE_NOTIFICATION_CHANNEL,
@@ -172,6 +135,7 @@ class AndroidBackgroundSettingsHostTest {
             messageChannelExists = true,
         ) as BackgroundSettingsActionPlan.IntentSpec
         assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, messageChannel.action)
+        assertEquals("com.elymbot.android", messageChannel.extras[Settings.EXTRA_APP_PACKAGE])
         assertEquals(
             PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID,
             messageChannel.extras[Settings.EXTRA_CHANNEL_ID],
@@ -183,6 +147,14 @@ class AndroidBackgroundSettingsHostTest {
         ) as BackgroundSettingsActionPlan.IntentSpec
         assertEquals(Settings.ACTION_APP_NOTIFICATION_SETTINGS, messageFallback.action)
         assertTrue(messageFallback.usedFallback)
+        assertEquals(
+            BackgroundSettingsActionPlan.Unavailable(BackgroundSettingsUnavailableReason.CHANNEL_STATE_UNKNOWN),
+            plan(
+                BackgroundSettingsAction.OPEN_MESSAGE_NOTIFICATION_CHANNEL,
+                apiLevel = 26,
+                messageChannelExists = null,
+            ),
+        )
     }
 
     @Test
@@ -220,14 +192,12 @@ class AndroidBackgroundSettingsHostTest {
     private fun plan(
         action: BackgroundSettingsAction,
         apiLevel: Int,
-        channelExists: Boolean? = false,
         permissionGranted: Boolean? = null,
         messageChannelExists: Boolean? = null,
     ) = planBackgroundSettingsAction(
         action = action,
         apiLevel = apiLevel,
         packageName = "com.elymbot.android",
-        foregroundServiceChannelExists = channelExists,
         notificationPermissionGranted = permissionGranted,
         messageNotificationChannelExists = messageChannelExists,
     )

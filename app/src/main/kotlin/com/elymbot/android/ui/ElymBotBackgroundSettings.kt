@@ -515,16 +515,6 @@ internal fun BackgroundSettingsPage(
                             if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_MESSAGE_NOTIFICATION_CHANNEL)
                         },
                     )
-                    HorizontalDivider(Modifier.padding(start = 57.dp, end = 12.dp), color = Line)
-                    BackgroundActionRow(
-                        title = stringResource(R.string.elym_bg_foreground_channel),
-                        icon = R.drawable.elym_platform,
-                        status = channelStatusDisplay(snapshot.foregroundServiceChannel),
-                        enabled = current,
-                        onClick = {
-                            if (current) controller.invokeAction(BackgroundSettingsAction.OPEN_FOREGROUND_SERVICE_CHANNEL)
-                        },
-                    )
                 }
 
                 Section(stringResource(R.string.elym_bg_section_system)) {

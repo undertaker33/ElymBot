@@ -4,7 +4,6 @@ import com.elymbot.android.runtime.background.BackgroundSettingsAction
 
 internal enum class DiagnosticCheckId {
     NOTIFICATION_PERMISSION,
-    FOREGROUND_SERVICE_CHANNEL,
     BATTERY_OPTIMIZATION,
     APP_BACKGROUND_RESTRICTION,
     VENDOR_AUTO_START,
@@ -227,7 +226,6 @@ internal object DiagnosticReportBuilder {
 
     private fun DiagnosticCheckId.reportLabel(): String = when (this) {
         DiagnosticCheckId.NOTIFICATION_PERMISSION -> "通知权限"
-        DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL -> "前台服务通知渠道"
         DiagnosticCheckId.BATTERY_OPTIMIZATION -> "电池优化"
         DiagnosticCheckId.APP_BACKGROUND_RESTRICTION -> "后台运行限制"
         DiagnosticCheckId.VENDOR_AUTO_START -> "厂商自启动"

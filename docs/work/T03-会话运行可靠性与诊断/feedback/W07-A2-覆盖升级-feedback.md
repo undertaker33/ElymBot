@@ -49,3 +49,17 @@
 
 - 归档身份、更新说明和正式安装包已对应最终签名候选；Android 15 / API 35 隔离用户覆盖升级与要求的数据保留项通过。首轮 Flyme Android 16 结果仍保留在上方，作为独立历史记录。
 - A2-23 正式覆盖升级通过，可在 Checklist 勾选。该结果为总控执行的内部候选验证，不代表 Alpha.2 已发布或用户验收完成；真实 QQ 登录和消息收发不在本轮范围。
+
+## 2026-12-13 · Alpha.2 候选归档与后台/诊断入口复验
+
+### 最终候选归档
+
+- 源码分支为 `T03-会话运行可靠性与诊断`，HEAD `2df7a89`，构建包含本轮 `app/src/main` 修改。命令：`.\gradlew.bat :app:assembleRelease -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.3.0 -PelymbotAlphaSequence=2 -PelymbotAlphaVersionCode=7 --offline`。
+- 新签名 APK 为 `ElymBot-v0.3.0-alpha.2.apk`，包名 `com.elymbot.android.alpha`，版本 `0.3.0-alpha.2`，`versionCode=7`，14,273,777 字节，SHA-256 `1FBC2FC31F6544F52EE9DCC9EA28606D188FB5C8F2FD24A5282CF2A09BE08004`。`aapt`、Alpha `BuildConfig`、正式签名、包内公开目录根 DER 与仓库信任根、sidecar `-ValidateOnly` 身份核验均通过。
+- `scripts/create-app-release-sidecar.ps1` 按正式签名 Alpha 渠道生成 sidecar，SHA-256 为 `A068D0757FF4647590F5E18BB20E78DB63FA8DEC56028BECC70570D8A305DF65`。归档 APK、`elymbot-release.json` 和 `SHA256SUMS.txt` 的摘要一致。更新日志与归档版本一致，本次资产仅含 APK。双源仍为 Alpha.1（`versionCode=6`），QQ 和定时任务插件仍为 `0.2.0-alpha.1`，本次未改索引。
+
+### 后台与诊断入口复验
+
+- 总控报告 AndroidBackgroundSettingsHostTest `6/6`、DiagnosticSnapshotProjectionTest `4/4` 通过。Flyme Android 16 T03 隔离用户上的 Debug 仪器选择器 `BackgroundSettingsUiTest#rendersSnapshotFieldsLaunchesOnlyOnClickAndRefreshesOnResume`、`#unknownAndUnavailableReportTruthfullyAndSwitchesUpdateThroughPort`、`DiagnosticsPageTest#localChecksDefaultToIssuesOnlyExpandAllAndTriggerRepairTargets`、`T03SettingsRoutesUiTest#settingsBackgroundRouteOpensTogglesRefreshesAndReturnsPreservingSettingsSearch` 和 `#faqDiagnosticsRouteRestoresFaqStateHandlesAllRepairTargetsAndNeverAutoCallsModel` 共 `5/5` 通过。
+- 总控在同一 Flyme 设备的 T03 隔离用户安装新签名 Alpha 包。从「设置 → 后台运行与权限」核对通知权限、系统通知、新消息通知和新消息渠道入口仍可用，后续系统与后台限制分组正常。静默前台服务运行状态和唤醒锁仍保留；「关于」页显示 `v0.3.0` 与 `0.3.0-alpha.2 (7)`。后台运行与权限页面和诊断页面均不再提供静默服务渠道入口。
+- 两次设备操作后均切回机主并卸载测试包，保留 T03 隔离用户。本次没有重跑 Alpha.1 到 Alpha.2 覆盖升级，继续引用上方未受本轮后台和诊断入口改动影响的数据保留证据。未验证 OEM 对后台服务通知的静音策略，不据此声称修复 OEM 静音。

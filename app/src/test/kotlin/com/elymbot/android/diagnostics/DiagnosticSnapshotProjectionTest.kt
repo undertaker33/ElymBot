@@ -100,7 +100,6 @@ class DiagnosticSnapshotProjectionTest {
             background = backgroundSettings(
                 notificationPermission = BackgroundSystemStatus.UNKNOWN,
                 appNotifications = BackgroundSystemStatus.UNKNOWN,
-                foregroundServiceChannel = BackgroundSystemStatus.NOT_CREATED,
                 batteryOptimization = BackgroundSystemStatus.UNKNOWN,
                 appBackgroundRestriction = BackgroundSystemStatus.UNKNOWN,
             ),
@@ -188,7 +187,6 @@ class DiagnosticSnapshotProjectionTest {
     private fun backgroundSettings(
         notificationPermission: BackgroundSystemStatus = BackgroundSystemStatus.ENABLED,
         appNotifications: BackgroundSystemStatus = BackgroundSystemStatus.ENABLED,
-        foregroundServiceChannel: BackgroundSystemStatus = BackgroundSystemStatus.ENABLED,
         messageNotificationChannel: BackgroundSystemStatus = BackgroundSystemStatus.ENABLED,
         messageNotificationsEnabled: Boolean? = true,
         batteryOptimization: BackgroundSystemStatus = BackgroundSystemStatus.BATTERY_EXEMPT,
@@ -196,7 +194,6 @@ class DiagnosticSnapshotProjectionTest {
     ) = AndroidBackgroundSettingsSnapshot(
         notificationPermission = notificationPermission,
         appNotifications = appNotifications,
-        foregroundServiceChannel = foregroundServiceChannel,
         messageNotificationChannel = messageNotificationChannel,
         messageNotificationsEnabled = messageNotificationsEnabled,
         batteryOptimization = batteryOptimization,

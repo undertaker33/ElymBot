@@ -15,7 +15,6 @@
     <string name="elym_bg_notification_permission">通知权限</string>
     <string name="elym_bg_app_notifications">系统通知</string>
     <string name="elym_bg_message_channel">新消息渠道</string>
-    <string name="elym_bg_foreground_channel">静默服务渠道</string>
     <string name="elym_bg_battery_optimization">电池优化</string>
     <string name="elym_bg_background_restriction">后台运行限制</string>
     <string name="elym_bg_vendor_autostart">厂商自启动</string>

@@ -102,14 +102,6 @@ internal fun projectDiagnosticSnapshot(
     val checks = listOf(
         notificationPermissionCheck(backgroundSettings),
         statusCheck(
-            id = DiagnosticCheckId.FOREGROUND_SERVICE_CHANNEL,
-            status = backgroundSettings.foregroundServiceChannel,
-            attentionStatuses = setOf(BackgroundSystemStatus.DISABLED),
-            repairTarget = DiagnosticRepairTarget.BackgroundSettings(
-                BackgroundSettingsAction.OPEN_FOREGROUND_SERVICE_CHANNEL,
-            ),
-        ),
-        statusCheck(
             id = DiagnosticCheckId.BATTERY_OPTIMIZATION,
             status = backgroundSettings.batteryOptimization,
             attentionStatuses = setOf(BackgroundSystemStatus.BATTERY_OPTIMIZED),
