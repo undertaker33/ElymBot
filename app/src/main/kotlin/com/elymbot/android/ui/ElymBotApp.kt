@@ -57,6 +57,7 @@ import com.elymbot.android.data.MotionMode
 import com.elymbot.android.diagnostics.AndroidDiagnosticService
 import com.elymbot.android.diagnostics.DiagnosticRepairTarget
 import com.elymbot.android.runtime.background.AndroidBackgroundSettingsSnapshot
+import com.elymbot.android.runtime.background.BackgroundSettingsAction
 import com.elymbot.android.runtime.background.BackgroundSettingsActionResult
 import com.elymbot.android.runtime.background.BackgroundSystemStatus
 import com.elymbot.android.runtime.background.ForegroundServiceObservation
@@ -728,6 +729,24 @@ internal fun ElymBotApp(
                             }
                             Page.Diagnostics -> stateHolder.SaveableStateProvider(screen.key) {
                                 val activeDiagnosticService = diagnosticService ?: rememberDiagnosticService()
+                                var pendingBatteryRepairIntent by remember(screen.key) { mutableStateOf<Intent?>(null) }
+                                LaunchedEffect(current) {
+                                    if (!current) {
+                                        pendingBatteryRepairIntent = null
+                                    }
+                                }
+                                fun launchDiagnosticSettingsIntent(intent: Intent): Boolean = try {
+                                    val override = latestLaunchBackgroundSettingsIntent
+                                    if (override != null) override(intent)
+                                    else diagnosticSettingsLauncher.launch(intent)
+                                    true
+                                } catch (_: ActivityNotFoundException) {
+                                    false
+                                } catch (_: SecurityException) {
+                                    false
+                                } catch (_: IllegalStateException) {
+                                    false
+                                }
                                 SideEffect {
                                     if (current) {
                                         diagnosticRepairRefreshRef.value = {
@@ -770,17 +789,13 @@ internal fun ElymBotApp(
                                                     } catch (_: IllegalStateException) {
                                                         false
                                                     }
-                                                    is BackgroundSettingsActionResult.OpenSystemSettings -> try {
-                                                        val override = latestLaunchBackgroundSettingsIntent
-                                                        if (override != null) override(result.intent)
-                                                        else diagnosticSettingsLauncher.launch(result.intent)
-                                                        true
-                                                    } catch (_: ActivityNotFoundException) {
-                                                        false
-                                                    } catch (_: SecurityException) {
-                                                        false
-                                                    } catch (_: IllegalStateException) {
-                                                        false
+                                                    is BackgroundSettingsActionResult.OpenSystemSettings -> {
+                                                        if (target.action == BackgroundSettingsAction.OPEN_APP_BATTERY) {
+                                                            pendingBatteryRepairIntent = result.intent
+                                                            true
+                                                        } else {
+                                                            launchDiagnosticSettingsIntent(result.intent)
+                                                        }
                                                     }
                                                     is BackgroundSettingsActionResult.Unavailable -> false
                                                 }
@@ -853,6 +868,24 @@ internal fun ElymBotApp(
                                     current = current,
                                     platformActions = diagnosticPlatformActions,
                                 )
+                                if (current && pendingBatteryRepairIntent != null) {
+                                    BackgroundSettingsPromptDialog(
+                                        kind = BackgroundSettingsPromptKind.BATTERY,
+                                        onDismiss = { pendingBatteryRepairIntent = null },
+                                        onConfirm = {
+                                            val intent = pendingBatteryRepairIntent ?: return@BackgroundSettingsPromptDialog
+                                            pendingBatteryRepairIntent = null
+                                            if (!launchDiagnosticSettingsIntent(intent) && destination.key == screen.key) {
+                                                navigate(
+                                                    Destination(
+                                                        Page.BackgroundSettings,
+                                                        backPages = screen.backPages + Page.Diagnostics,
+                                                    ),
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
                             }
                             Page.AppSetup -> stateHolder.SaveableStateProvider(screen.key) {
                                 AppSetupPage(

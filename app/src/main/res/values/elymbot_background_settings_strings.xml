@@ -60,6 +60,9 @@
     <string name="elym_bg_notification_settings_prompt_title">通知提醒</string>
     <string name="elym_bg_notification_settings_prompt_message">如需完整提醒，请开启锁屏通知、横幅、铃声和振动，并关闭静默通知。</string>
     <string name="elym_bg_notification_settings_prompt_confirm">前往设置</string>
+    <string name="elym_bg_battery_settings_prompt_title">电池优化</string>
+    <string name="elym_bg_battery_settings_prompt_message">请在应用详情中打开“耗电管理”，选择“完全允许后台行为”。</string>
+    <string name="elym_bg_battery_settings_prompt_confirm">前往设置</string>
 
     <string name="elym_bg_setup_step_title">通知与后台权限</string>
     <string name="elym_bg_setup_skippable">可跳过</string>

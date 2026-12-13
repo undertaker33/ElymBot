@@ -180,6 +180,17 @@ internal data class BackgroundSettingsFeedback(
     val tone: BackgroundStatusTone,
 )
 
+internal enum class BackgroundSettingsPromptKind {
+    NOTIFICATION,
+    BATTERY,
+}
+
+internal data class PendingBackgroundSettingsPrompt(
+    val kind: BackgroundSettingsPromptKind,
+    val action: BackgroundSettingsAction,
+    val intent: Intent,
+)
+
 @Stable
 internal class BackgroundSettingsUiController(
     private val port: BackgroundSettingsPort,
@@ -197,7 +208,7 @@ internal class BackgroundSettingsUiController(
     var feedback by mutableStateOf<BackgroundSettingsFeedback?>(null)
         private set
 
-    var pendingNotificationSettingsIntent by mutableStateOf<Intent?>(null)
+    var pendingSettingsPrompt by mutableStateOf<PendingBackgroundSettingsPrompt?>(null)
         private set
 
     var refreshTick by mutableIntStateOf(0)
@@ -208,6 +219,18 @@ internal class BackgroundSettingsUiController(
     private enum class BatteryReturn { IDLE, WAITING_FOR_BLUR, WAITING_FOR_FOCUS }
 
     private var batteryReturn = BatteryReturn.IDLE
+
+    fun onHostPaused() {
+        if (batteryReturn == BatteryReturn.WAITING_FOR_BLUR) {
+            batteryReturn = BatteryReturn.WAITING_FOR_FOCUS
+        }
+    }
+
+    fun onHostResumed(windowFocused: Boolean) {
+        if (windowFocused && batteryReturn == BatteryReturn.WAITING_FOR_FOCUS) {
+            batteryReturn = BatteryReturn.IDLE
+        }
+    }
 
     fun onWindowFocusChanged(focused: Boolean, current: Boolean) {
         // Some settings activities deliver the result and resume before the window returns.
@@ -258,8 +281,19 @@ internal class BackgroundSettingsUiController(
                 }
             }
             is BackgroundSettingsActionResult.OpenSystemSettings -> {
-                if (action == BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION) {
-                    pendingNotificationSettingsIntent = result.intent
+                val promptKind = when (action) {
+                    BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION ->
+                        BackgroundSettingsPromptKind.NOTIFICATION
+                    BackgroundSettingsAction.OPEN_APP_BATTERY ->
+                        BackgroundSettingsPromptKind.BATTERY
+                    else -> null
+                }
+                if (promptKind != null) {
+                    pendingSettingsPrompt = PendingBackgroundSettingsPrompt(
+                        kind = promptKind,
+                        action = action,
+                        intent = result.intent,
+                    )
                     return
                 }
                 launchSystemSettings(action, result.intent)
@@ -270,14 +304,14 @@ internal class BackgroundSettingsUiController(
         }
     }
 
-    fun confirmNotificationSettingsPrompt() {
-        val intent = pendingNotificationSettingsIntent ?: return
-        pendingNotificationSettingsIntent = null
-        launchSystemSettings(BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION, intent)
+    fun confirmSettingsPrompt() {
+        val prompt = pendingSettingsPrompt ?: return
+        pendingSettingsPrompt = null
+        launchSystemSettings(prompt.action, prompt.intent)
     }
 
-    fun dismissNotificationSettingsPrompt() {
-        pendingNotificationSettingsIntent = null
+    fun dismissSettingsPrompt() {
+        pendingSettingsPrompt = null
     }
 
     fun setWakeLockEnabled(enabled: Boolean) {
@@ -309,12 +343,20 @@ internal class BackgroundSettingsUiController(
     private fun promptNotificationSettingsFallback() {
         val notificationSettings = port.resolveAction(BackgroundSettingsAction.OPEN_APP_NOTIFICATIONS)
         if (notificationSettings is BackgroundSettingsActionResult.OpenSystemSettings) {
-            pendingNotificationSettingsIntent = notificationSettings.intent
+            pendingSettingsPrompt = PendingBackgroundSettingsPrompt(
+                kind = BackgroundSettingsPromptKind.NOTIFICATION,
+                action = BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
+                intent = notificationSettings.intent,
+            )
             return
         }
         val appDetails = port.resolveAction(BackgroundSettingsAction.OPEN_APP_DETAILS)
         if (appDetails is BackgroundSettingsActionResult.OpenSystemSettings) {
-            pendingNotificationSettingsIntent = appDetails.intent
+            pendingSettingsPrompt = PendingBackgroundSettingsPrompt(
+                kind = BackgroundSettingsPromptKind.NOTIFICATION,
+                action = BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION,
+                intent = appDetails.intent,
+            )
             return
         }
         val unavailable = (appDetails as? BackgroundSettingsActionResult.Unavailable)
@@ -393,11 +435,12 @@ internal fun rememberBackgroundSettingsController(
 
     LaunchedEffect(controller, current) {
         if (!current) {
-            controller.dismissNotificationSettingsPrompt()
+            controller.dismissSettingsPrompt()
         }
     }
 
     val window = LocalWindowInfo.current
+    val latestWindow by rememberUpdatedState(window)
     LaunchedEffect(window, controller, current) {
         snapshotFlow { window.isWindowFocused }.collect { focused ->
             controller.onWindowFocusChanged(focused, current)
@@ -409,10 +452,12 @@ internal fun rememberBackgroundSettingsController(
         if (current && hasPaused) {
             hasPaused = false
             controller.refresh(notifyUser = false)
+            controller.onHostResumed(latestWindow.isWindowFocused)
         }
         onPauseOrDispose {
             if (current) {
                 hasPaused = true
+                controller.onHostPaused()
             }
         }
     }
@@ -561,11 +606,14 @@ internal fun BackgroundSettingsPage(
             }
         }
     }
-    if (current && controller.pendingNotificationSettingsIntent != null) {
-        NotificationSettingsReminderDialog(
-            onDismiss = controller::dismissNotificationSettingsPrompt,
-            onConfirm = controller::confirmNotificationSettingsPrompt,
-        )
+    if (current) {
+        controller.pendingSettingsPrompt?.let { prompt ->
+            BackgroundSettingsPromptDialog(
+                kind = prompt.kind,
+                onDismiss = controller::dismissSettingsPrompt,
+                onConfirm = controller::confirmSettingsPrompt,
+            )
+        }
     }
 }
 
@@ -687,25 +735,44 @@ internal fun BackgroundPermissionsSetupStep(
             )
         }
     }
-    if (current && controller.pendingNotificationSettingsIntent != null) {
-        NotificationSettingsReminderDialog(
-            onDismiss = controller::dismissNotificationSettingsPrompt,
-            onConfirm = controller::confirmNotificationSettingsPrompt,
-        )
+    if (current) {
+        controller.pendingSettingsPrompt?.let { prompt ->
+            BackgroundSettingsPromptDialog(
+                kind = prompt.kind,
+                onDismiss = controller::dismissSettingsPrompt,
+                onConfirm = controller::confirmSettingsPrompt,
+            )
+        }
     }
 }
 
 @Composable
-private fun NotificationSettingsReminderDialog(
+internal fun BackgroundSettingsPromptDialog(
+    kind: BackgroundSettingsPromptKind,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
+    val titleRes: Int
+    val messageRes: Int
+    val confirmRes: Int
+    when (kind) {
+        BackgroundSettingsPromptKind.NOTIFICATION -> {
+            titleRes = R.string.elym_bg_notification_settings_prompt_title
+            messageRes = R.string.elym_bg_notification_settings_prompt_message
+            confirmRes = R.string.elym_bg_notification_settings_prompt_confirm
+        }
+        BackgroundSettingsPromptKind.BATTERY -> {
+            titleRes = R.string.elym_bg_battery_settings_prompt_title
+            messageRes = R.string.elym_bg_battery_settings_prompt_message
+            confirmRes = R.string.elym_bg_battery_settings_prompt_confirm
+        }
+    }
     ElymDialog(
         onDismissRequest = onDismiss,
-        title = stringResource(R.string.elym_bg_notification_settings_prompt_title),
-        message = stringResource(R.string.elym_bg_notification_settings_prompt_message),
+        title = stringResource(titleRes),
+        message = stringResource(messageRes),
         dismissLabel = stringResource(R.string.elym_cancel),
-        confirmLabel = stringResource(R.string.elym_bg_notification_settings_prompt_confirm),
+        confirmLabel = stringResource(confirmRes),
         onConfirm = onConfirm,
     )
 }

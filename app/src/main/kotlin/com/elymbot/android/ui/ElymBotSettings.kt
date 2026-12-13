@@ -217,7 +217,12 @@ internal fun SettingsPage(
     }
     if (current && editing) {
         val edited = remember(names) { mutableStateMapOf<ChatCommand, String>().apply { ChatCommand.entries.forEach { put(it, names[it] ?: it.defaultName) } } }
-        Sheet(stringResource(R.string.elym_command_names), { editing = false }) {
+        Sheet(
+            stringResource(R.string.elym_command_names),
+            { editing = false },
+            maxContentHeightFraction = 0.8f,
+            deliberateSwipe = true,
+        ) {
             ChatCommand.entries.forEach { command ->
                 val label = when (command) {
                     ChatCommand.Help -> R.string.elym_command_help

@@ -93,3 +93,22 @@
 - MuMu Android 15 / API 35 T03 隔离用户首次安装正式签名包。首次打开仅出现 Android 系统通知权限请求。允许后，从「设置 → 后台运行与权限 → 通知权限」打开居中提示；选择取消不跳转。再次进入并确认“前往设置”后，进入本应用系统通知设置页，返回后不重复弹出提示。「关于」页显示 `v0.3.0` 与 `0.3.0-alpha.2 (7)`。
 - 同一模拟器的 Debug 预授权候选上，`BackgroundSettingsUiTest` 全类及 `T03SettingsRoutesUiTest` 中后台页面、首次配置权限两条用例共 `10/10` 通过。此组为 Debug 测试结果，独立于上述正式签名包手动复验。
 - 测试后已切回原用户、删除临时用户，确认无测试包残留并关闭模拟器。本轮未重跑旧数据覆盖升级，不涉及存储迁移。通知设置说明不含正文预览，不做逐 OEM 适配；真实息屏通知行为仍待验证。
+
+## 2026-12-13 · Alpha.2 电池优化确认与弹层修复最终签名复验
+
+### 最终候选归档身份
+
+- 源码基线为 `2c74220` 加本轮 App 生产差异。构建命令：`.\gradlew.bat :app:assembleRelease -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.3.0 -PelymbotAlphaSequence=2 -PelymbotAlphaVersionCode=7 --offline`。
+- 最终候选 APK `ElymBot-v0.3.0-alpha.2.apk` 为 14,284,081 字节，SHA-256 `7283B881D34DB4E9322C1090C01E89342961DD72DF212067A3D71B2469BFB48E`；sidecar SHA-256 `EB5CDB67850D7B02472D15F06347A1EEE7B21E4400862F352833D79FC5F60069`。`aapt`、正式签名、Alpha `BuildConfig` 渠道、包内公开 DER 与仓库信任根、sidecar `-ValidateOnly` 均通过；APK、sidecar 与 `SHA256SUMS.txt` 摘要一致。双源仍为 Alpha.1，QQ 与定时任务插件仍为 `0.2.0-alpha.1`，未更新索引。
+
+### JVM 与 Debug 回归
+
+- 总控报告 `AndroidBackgroundSettingsHostTest` `8/8` 与 `DiagnosticSnapshotProjectionTest` `4/4` 通过。
+- Flyme Android 16 T03 隔离 Debug 用户首轮 13 项中有 1 项失败，定位为提示弹窗焦点变化使 App 先返回前台并过早刷新。修复后重跑 `BackgroundSettingsUiTest` 全类与 `T03SettingsRoutesUiTest` 的后台页、首次配置、诊断修复和 FAQ 选择器，共 `13/13` 通过。
+- 首轮签名候选的电池优化确认操作进入 `com.android.settings/.applications.InstalledAppDetails`，显示 ElymBot-α；返回后状态刷新。指令名称 Sheet 使用 `0.8 deliberateSwipe` 快速上滑 4 次，标题位置稳定，末项 `compact` 可见，保存入口可达，连续 6 帧文字位置一致。
+
+### 最终签名包魅族实机复验
+
+- 总控在 Flyme Android 16 T03 隔离用户安装最终签名包。首次启动仅出现系统通知权限请求。点击「电池优化」并确认后，系统打开 `com.android.settings/.applications.InstalledAppDetails` 中的 ElymBot-α 应用详情；返回后电池状态正常刷新，没有再次弹出提示。
+- 指令名称 Sheet 连续上滑 3 次后标题位置稳定，末项 `compact` 和保存入口仍可见。「关于」页显示 `v0.3.0` 与 `0.3.0-alpha.2 (7)`。模拟器中断后无法重启，最终签名包的实机复验改在魅族完成。
+- 本轮未修改系统开关，未在 ColorOS 设备复验；真实息屏通知仍待验证。结束后已切回原用户、卸载隔离测试包并核对无残留，保留 T03 用户。本轮不是全量旧数据覆盖升级验证。

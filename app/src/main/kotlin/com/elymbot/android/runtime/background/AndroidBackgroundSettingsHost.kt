@@ -41,8 +41,6 @@ internal data class AndroidBackgroundSettingsSnapshot(
     val wakeLockEnabled: Boolean?,
 )
 
-internal const val APP_BATTERY_SETTINGS = "android.settings.VIEW_ADVANCED_POWER_USAGE_DETAIL"
-
 internal enum class BackgroundSettingsAction {
     REQUEST_NOTIFICATION_PERMISSION,
     OPEN_APP_NOTIFICATIONS,
@@ -203,11 +201,6 @@ internal class AndroidBackgroundSettingsHost(
                 }.getOrDefault(false)
                 if (resolvable) {
                     BackgroundSettingsActionResult.OpenSystemSettings(intent, usedFallback = plan.usedFallback)
-                } else if (action == BackgroundSettingsAction.OPEN_APP_BATTERY) {
-                    when (val fallback = resolveAction(BackgroundSettingsAction.OPEN_APP_DETAILS)) {
-                        is BackgroundSettingsActionResult.OpenSystemSettings -> fallback.copy(usedFallback = true)
-                        else -> fallback
-                    }
                 } else {
                     BackgroundSettingsActionResult.Unavailable(BackgroundSettingsUnavailableReason.NO_RESOLVABLE_ACTIVITY)
                 }
@@ -319,7 +312,10 @@ internal fun planBackgroundSettingsAction(
         else -> appNotificationsIntentSpec(packageName, usedFallback = true)
     }
     BackgroundSettingsAction.OPEN_APP_BATTERY -> if (apiLevel >= 23) {
-        BackgroundSettingsActionPlan.IntentSpec(APP_BATTERY_SETTINGS, packageUri = "package:$packageName")
+        BackgroundSettingsActionPlan.IntentSpec(
+            action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            packageUri = "package:$packageName",
+        )
     } else {
         BackgroundSettingsActionPlan.Unavailable(BackgroundSettingsUnavailableReason.API_NOT_SUPPORTED)
     }

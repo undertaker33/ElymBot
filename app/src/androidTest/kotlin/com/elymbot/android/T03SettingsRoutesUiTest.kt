@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
-import com.elymbot.android.runtime.background.APP_BATTERY_SETTINGS
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.Role
@@ -158,8 +157,24 @@ class T03SettingsRoutesUiTest {
         compose.onNode(hasText(label(R.string.elym_bg_battery_optimization)) and hasClickAction())
             .performScrollTo()
             .performClick()
+        compose.onNode(
+            hasText(label(R.string.elym_bg_battery_settings_prompt_title)) and !hasClickAction(),
+        ).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_bg_battery_settings_prompt_message)).assertIsDisplayed()
+        assertTrue(launchedIntents.isEmpty())
+        compose.onNode(hasText(label(R.string.elym_cancel)) and hasClickAction()).performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_battery_settings_prompt_message)).assertDoesNotExist()
+        assertTrue(launchedIntents.isEmpty())
+
+        compose.onNode(hasText(label(R.string.elym_bg_battery_optimization)) and hasClickAction())
+            .performScrollTo()
+            .performClick()
+        compose.onNode(
+            hasText(label(R.string.elym_bg_battery_settings_prompt_confirm)) and hasClickAction(),
+        ).performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_battery_settings_prompt_message)).assertDoesNotExist()
         assertEquals(1, launchedIntents.size)
-        assertEquals(APP_BATTERY_SETTINGS, launchedIntents.single().action)
+        assertEquals(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, launchedIntents.single().action)
         assertEquals("package:${BuildConfig.APPLICATION_ID}", launchedIntents.single().dataString)
 
         compose.onNodeWithContentDescription(label(R.string.elym_bg_wake_lock))
@@ -184,10 +199,10 @@ class T03SettingsRoutesUiTest {
             .performClick()
         compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_message)).assertIsDisplayed()
-        assertEquals(listOf(APP_BATTERY_SETTINGS), launchedIntents.map { it.action })
+        assertEquals(listOf(Settings.ACTION_APPLICATION_DETAILS_SETTINGS), launchedIntents.map { it.action })
         compose.onNode(hasText(label(R.string.elym_cancel)) and hasClickAction()).performClick()
         compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
-        assertEquals(listOf(APP_BATTERY_SETTINGS), launchedIntents.map { it.action })
+        assertEquals(listOf(Settings.ACTION_APPLICATION_DETAILS_SETTINGS), launchedIntents.map { it.action })
 
         compose.onNode(hasText(label(R.string.elym_bg_notification_permission)) and hasClickAction())
             .performScrollTo()
@@ -197,7 +212,7 @@ class T03SettingsRoutesUiTest {
         ).performClick()
         compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
         assertEquals(
-            listOf(APP_BATTERY_SETTINGS, Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+            listOf(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Settings.ACTION_APP_NOTIFICATION_SETTINGS),
             launchedIntents.map { it.action },
         )
         compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
@@ -491,6 +506,72 @@ class T03SettingsRoutesUiTest {
             .performClick()
         waitForHeading(R.string.elym_platform)
         assertEquals(0, gateway.requests.size)
+    }
+
+    @Test
+    fun diagnosticsBatteryRepairShowsPromptBeforeOpeningAppDetails() {
+        val backgroundPort = FakeBackgroundSettingsPort(attentionBackgroundSnapshot())
+        val launchedIntents = CopyOnWriteArrayList<Intent>()
+        val exports = FakeDiagnosticExportOperations(
+            sampleDiagnosticSnapshot(
+                checks = listOf(
+                    DiagnosticCheckResult(
+                        DiagnosticCheckId.BATTERY_OPTIMIZATION,
+                        DiagnosticCheckState.NEEDS_ATTENTION,
+                        DiagnosticRepairTarget.BackgroundSettings(
+                            BackgroundSettingsAction.OPEN_APP_BATTERY,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val diagnosticService = AndroidDiagnosticService(
+            exports = exports,
+            textModelProvider = DiagnosticTextModelProvider { null },
+            modelGateway = RecordingModelGateway(),
+        )
+        val faqRowMatcher = hasText(label(R.string.elym_faq)) and hasClickAction() and !hasSetTextAction()
+
+        setAppContent(
+            service = createSyntheticUiService(
+                appGuide = MutableStateFlow(AppGuideState(AppGuideStatus.Ready, ProbeStatus.Supported)),
+            ),
+            motionMode = MotionMode.REDUCED,
+            backgroundPort = backgroundPort,
+            diagnosticService = diagnosticService,
+            onLaunchBackgroundSettingsIntent = { launchedIntents += it },
+        )
+
+        compose.onNode(tabMatcher() and hasText(label(R.string.elym_settings))).performClick()
+        waitForHeading(R.string.elym_settings)
+        openUnfilteredSettingsEntry(faqRowMatcher)
+        waitForHeading(R.string.elym_faq)
+        compose.onNode(hasText(label(R.string.elym_diag_title)) and hasClickAction()).performClick()
+        waitForHeading(R.string.elym_diag_title)
+
+        val settingsAction = hasText(label(R.string.elym_diag_action_settings)) and hasClickAction()
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(settingsAction).fetchSemanticsNodes().isNotEmpty()
+        }
+
+        compose.onNode(settingsAction).performScrollTo().performClick()
+        compose.onNode(
+            hasText(label(R.string.elym_bg_battery_settings_prompt_title)) and !hasClickAction(),
+        ).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_bg_battery_settings_prompt_message)).assertIsDisplayed()
+        assertTrue(launchedIntents.isEmpty())
+
+        compose.onNode(hasText(label(R.string.elym_cancel)) and hasClickAction()).performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_battery_settings_prompt_message)).assertDoesNotExist()
+        assertTrue(launchedIntents.isEmpty())
+
+        compose.onNode(settingsAction).performScrollTo().performClick()
+        compose.onNode(
+            hasText(label(R.string.elym_bg_battery_settings_prompt_confirm)) and hasClickAction(),
+        ).performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_battery_settings_prompt_message)).assertDoesNotExist()
+        assertEquals(listOf(Settings.ACTION_APPLICATION_DETAILS_SETTINGS), launchedIntents.map { it.action })
+        assertEquals("package:${BuildConfig.APPLICATION_ID}", launchedIntents.single().dataString)
     }
 
     @Test
@@ -829,7 +910,10 @@ class T03SettingsRoutesUiTest {
                     }
                 BackgroundSettingsAction.OPEN_APP_BATTERY ->
                     BackgroundSettingsActionResult.OpenSystemSettings(
-                        Intent(APP_BATTERY_SETTINGS, Uri.parse("package:${BuildConfig.APPLICATION_ID}")),
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${BuildConfig.APPLICATION_ID}"),
+                        ),
                     )
                 BackgroundSettingsAction.OPEN_APP_DETAILS ->
                     BackgroundSettingsActionResult.OpenSystemSettings(

@@ -60,6 +60,9 @@
     <string name="elym_bg_notification_settings_prompt_title">Notification alerts</string>
     <string name="elym_bg_notification_settings_prompt_message">For full alerts, enable lock screen notifications, banners, sound, and vibration, and turn off silent notifications.</string>
     <string name="elym_bg_notification_settings_prompt_confirm">Open settings</string>
+    <string name="elym_bg_battery_settings_prompt_title">Battery optimization</string>
+    <string name="elym_bg_battery_settings_prompt_message">In App info, open “Battery management” and select “Allow full background activity”.</string>
+    <string name="elym_bg_battery_settings_prompt_confirm">Open settings</string>
 
     <string name="elym_bg_setup_step_title">Notifications &amp; background permissions</string>
     <string name="elym_bg_setup_skippable">Optional</string>
