@@ -227,6 +227,12 @@
 - **A2-15 大结果缓存**：同一真机 selector 生成超过 8 KiB 的合成工具结果，经真实 `ToolResultFileStore` 物化后用 `ToolResultRead` 按引用回读，校对引用、首个 2,048 字节页和总字节数。结合已提交 `f52905e` 的 `ToolResultFileStoreTest` 9/9（引用读取、活动会话/读租约保护、闲置回收和失效引用 `NOT_FOUND`）及 SessionService 活动执行持有/释放保护租约的静态接线核对，A2-15 通过，可勾选。
 - **粒度与缺口**：`FileToolSessionServiceIntegrationTest` 是一条 Android 端脚本模型端到端仪器选择器，不是外部模型或完整 App 冷启动验收；拒绝、取消、分页限制和缓存回收分别由既有 Core/App/Store JVM 测试覆盖。尚未证明进程重启后持久挂起引用的保护；该缺口不改变本次 Checklist 所要求的进程内挂起/活动读取和闲置回收证据。A2-22 其他缓存类别未覆盖且仍未勾选。
 
+## 2026-12-13 · A2-22 综合缓存底层复验
+
+- `CompositeCacheCleanupIntegrationTest` 在基线 `af9b87c` 加该选择器改动上构建并运行。构建命令：`.\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest --offline`。Flyme Android 16 / API 36 隔离用户通过 AndroidJUnitRunner `-e class com.elymbot.android.diagnostics.CompositeCacheCleanupIntegrationTest`，返回 `STATUS_CODE 0`、`OK (1 test)`，无跳过。
+- App APK SHA-256：`0079AA959022679E1CDE5CEB4DF6BFD02B384BF89C3C7F8819086B0D13E589E4`；AndroidTest APK SHA-256：`160F96B1D95B92BE892EB0B7E12101487B29190DB52F97AE0A1FF5ED12F15EAF`。详细构造、断言与失败修正历史见 [W05 A2-22 综合缓存验收 Feedback](W05-A2-综合缓存验收-feedback.md)。
+- 综合夹具同时检查工具结果读/挂起引用、轮转日志、活动容器 producer、正在导出的诊断包、活动 PRoot 目录和 Room 用户附件；核对清理只回收闲置项，受保护资源及内容仍可用，并在释放引用后再次回收。该合成输入设备仪器证据满足 A2-22 底层缓存验收；不代表并行真实 App 操作、进程恢复或用户验收。Checklist A2-22 已勾选。
+
 ## 2026-12-13 · A2-02/03 聊天回放与 Markdown
 
 - Android 16 / API 36 Flyme 隔离用户运行 `ReplyHostIntegrationTest#detailedMultiMessageReplyAndEmbeddedAskUserSurviveReopeningTheChat`，`OK (1 test)`，无跳过。由正式 `MainActivity` 输入，经 App `uiService`、`RoomReplySubmitter` 和 JSONL，脚本模型依次产生两段独立 Markdown 回复及 AskUser。Room/JSONL 内容、消息 ID 和顺序在离开并重开会话后稳定；详细 A/B/C 问题没有重复选项或 `Suggested options`，仍可回答。与 W01/W02/W06 分层证据合并后，A2-02 通过，可勾选。
