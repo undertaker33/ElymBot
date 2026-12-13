@@ -254,3 +254,72 @@
 - 更新说明按用户后续确认记录为“助手先行说明与待回答问题分开显示；AskUser 问题和选项在同一条消息中呈现”，问题与选项构成独立消息，前置铺垫另行显示。
 - **失败轮压缩收口**：聚合重试只关联实际送入成功回复上下文的失败轮；未答轮仍阻止摘要越过；摘要候选必须保留问题与对应回复的边界。实现和 Android 16 / API 36、MuMu 等分层复验分别见 [W03 A2 重试后压缩 Feedback](W03-A2-重试后压缩-feedback.md) 与 [W03 A2 失败轮压缩修复 Feedback](W03-A2-失败轮压缩修复-feedback.md)。
 - **边界与结论**：测试后切回原用户并删除 MuMu 临时用户，核对仅原用户保留且无 Alpha 包。本轮未登录 QQ；覆盖升级不代表发布或用户验收。A2-23 归档身份、更新说明和数据保留条件已闭合，通过并更新 Checklist 勾选。A2-10 证据仍限 App 宿主；OneBot 同会话跨发送者代答/转向和原 T03.01/T03.06 A04/A05 条件未验证，保持待验。
+
+## 2026-12-13 · Alpha.3 范围复核（源码 `f6cfcf8`）
+
+- 复核基线为当前 `f6cfcf8`（本次读取时为分支与 origin 同一 HEAD，工作区干净）。下表按原 Checklist 01–36 顺序对照该提交源码、仓库现有测试和各负责人最新 Feedback；复用已记录的执行结果，不把历史候选运行结果写成 `f6cfcf8` 的新构建或复验。本次只读核对，没有运行构建、测试、ADB 或设备操作。
+- 状态说明：**实现**表示现有代码与记录证据覆盖该行所述范围；**部分**表示仅通过条目子集或局部层级；**缺失**表示交付路径或要求的验证尚不存在；**待核实**表示当前源码/测试/Feedback 不足以确认。证据层级均按实际标注；“设备”不等于用户验收，“合成/假宿主/脚本模型”不等于真实 QQ 或真实模型。
+- 当前 Checklist 中 A2-01 至 A2-23 均已勾选。较早的“未验”快照由本 Feedback 后续复验替代；A2-09 的通过范围仍只到 App/Core 宿主暂停、恢复与 Steering，不包含 UI 或跨进程恢复。A2-18 的既有范围验证了无正文合成事件合并、可见会话抑制、路由和锁屏通知；不覆盖正文合并及正文隐私策略，见下方 P0。
+
+| 原 Checklist | 状态 | `f6cfcf8` 源码、现有验证及其层级 | 尚缺条件与去向 |
+| --- | --- | --- | --- |
+| 01 · T03.01 来源、执行身份、批次与历史/实时区分 | 部分 | `core/.../PlatformPluginContracts.kt`、`app/.../ElymBotSessionService.kt`；Core JVM 契约与 W02 合成 Room/App 测试，见 [W01](W01-Core运行与上下文-feedback.md)、[W02](W02-Android会话与持久化-feedback.md) 及本 Feedback 的 T03.01 复核。 | 多来源身份、批次、actor 权限与历史/实时区分须先在 Alpha.3 用合成来源走通正式宿主；Stable 只补真实 QQ/群消息与在线行为。 |
+| 02 · T03.01 Core 隔离、旧能力降级及凭据投影 | 部分 | Core JVM；App 与 QQ/定时插件构建记录；`AppStatusCommandIntegrationTest` 凭据负测，见本 Feedback T03.01 复核。 | Core 纯 JVM 与活跃插件旧能力缺失时的组合降级尚未闭合；用本地插件组合完成 Alpha.3 定向验证。 |
+| 03 · T03.02 暂停、恢复、问答门禁、竞态与取消 | 实现 | `ReActAgentRuntimeTest`、`AgentControlCoordinatorTest` Core JVM；`AppTurnControlIntegrationTest#appPauseResumeAndSteerStayOnOneTurnAndProjectSteerOnce` AndroidTest；见 [W01](W01-Core运行与上下文-feedback.md) 及本 Feedback T03.02 复核。 | 已证明 Core/App 宿主同轮语义；跨进程 Pause→Steer 仍单列 P0 Alpha.3，不能由本行宿主证据替代。 |
+| 04 · T03.02 熔断和有限 Reply 收尾 | 实现 | Core JVM `ReActAgentRuntimeTest` 覆盖普通/重复失败、停滞、进展、转向重置、长延迟和单次 Reply；原 Checklist 已勾选，见 [W01](W01-Core运行与上下文-feedback.md)。 | 无独立于真实 QQ 的实现阻塞；整包复验留在 Alpha.3。 |
+| 05 · T03.03 失败/取消/离线聚合、图片授权及成对工具结果 | 部分 | `core/.../ContextCompiler.kt`、`ContextCompilerTest`；有积压及工具批次 JVM/AndroidTest 证据。 | 完整离线/取消聚合与获准历史/实时图片及原图引用投影组合未覆盖；使用本地夹具补 Alpha.3。 |
+| 06 · T03.03 预算收紧、严格下降、取消及 HistoryRead | 实现 | Core JVM `ContextCompilerTest`；`compactHistoryCommitsOnlyAStrictlySmallerSummaryAndKeepsRawRecords`、预算回退、失败和取消选择器；A2-12 AndroidTest；见 [W01](W01-Core运行与上下文-feedback.md)。 | 已有分层验证，无真实 QQ 依赖；纳入 Alpha.3 整包回归。 |
+| 07 · T03.04 v10 迁移与 JSONL 幂等/尾部修复 | 实现 | `Room10To11MigrationTest`、`Room11To12MigrationTest`、`JsonlSessionHistoryStoreTest`；W02 迁移与重开复验，见 [W02](W02-Android会话与持久化-feedback.md)。 | 迁移与 JSONL 基础证据已记；Alpha.3 候选需复用并核对当前制品，不需真实 QQ。 |
+| 08 · T03.04 分页、稳定身份、未读与时间投影 | 实现 | `RoomJsonlPositionLedgerTest` AndroidTest；A01/A11 尾部分页真机复验，原 Checklist 已勾选，见本 Feedback T03.04 记录与 [W02](W02-Android会话与持久化-feedback.md)。 | 已有合成数据设备证据；整包覆盖升级另按 Alpha.3 候选核对。 |
+| 09 · T03.05 先持久化输入、积压重试及同轮转向 | 部分 | `ReplyHostIntegrationTest#missingTextModelPersistsThreeInputsAndOneRetryUsesEachOnce`、`#missingModelBacklogSurvivesSessionReopenAndNewInputCompletesThroughReply` AndroidTest；A2-07 通过，见本 Feedback A2-07。 | 缺失模型重试/重开已覆盖；与来源身份绑定的排队、转向和其他会话正式入口仍未全覆盖，合成路径可在 Alpha.3 补齐。 |
+| 10 · T03.05 副作用边界、重启恢复和回执一致性 | 部分 | `PlatformCommandReceiptStorageTest`、`RoomJsonlPositionLedgerTest`、`JsonlAttachmentCleanupTest` 等 JVM/AndroidTest；A2-16 迟到回执、退役和重开只释放一次通过，见本 Feedback A2-16。 | 所列发送前/未知/送达后/物理截断的整组进程重启序列及压缩/附件一致性未形成一条正式 App 整体验收；可用本地夹具列入 Alpha.3。 |
+| 11 · T03.05 通知只消费确认送达事件一次 | 部分 | `PlatformMessageNotificationProducerTest#notificationProducerAppliesLiveInboundGatesAndProjectsDeliveredRepliesOnce` AndroidTest；A2-18 通知宿主设备验证，见 [W05 A2 Feedback](W05-A2-后台通知验收-feedback.md)。 | 已有已送达事件与通知消费证据；“未知外部副作用不得作为已送达通知”的端到端反例尚未独立闭合，Alpha.3 用受控注入补验。 |
+| 12 · T03.06 入站过滤、图片转述与历史/实时合并 | 部分 | `app/.../PlatformInboundMediaReader.kt`、`ExternalConversationTimeline.kt`，W02/W04 合成入站测试与 App 投影证据，见 [W02](W02-Android会话与持久化-feedback.md)、[W04](W04-QQ登录与离线恢复-feedback.md)。 | W02/W04 合成来源、50 条与附件引用链及实际宿主接线属 Alpha.3；真实 NapCat 回包/图片和账号消息语义留 Stable。 |
+| 13 · T03.06 发起者隔离、跨进程挂起与本人继续接管 | 部分 | Core continuation Store/Runtime JVM 覆盖模型边界 Pause 和 AskUser checkpoint 重建；App Answer 持久化 AndroidTest；A2-09 只证明宿主同轮控制，见 [W01](W01-Core运行与上下文-feedback.md)、[W02](W02-Android会话与持久化-feedback.md)。 | App 尚未接入跨进程 continuation/inbox；`WAITING_FOR_ANSWER` 恢复、平台来源 AskUser、合成私聊 actor 校验/接管与 Pause→Steer 跨进程闭环均属 Alpha.3 P0。真实 QQ 消息送达和在线控制属 Stable。 |
+| 14 · T03.06 `/status`、`/compact` 与平台恢复投影 | 部分 | `AppStatusCommandIntegrationTest`、`AppCompactCommandIntegrationTest` AndroidTest（A2-11/12 已通过）；W06 自动登录 UI 使用假宿主测试，见 [W06](W06-Android界面与交互-feedback.md)。 | 状态/压缩 App 路径已验证；恢复后插件投影、合成登录态/回调和平台冷暖启动需在 Alpha.3 补齐；真实账号登录状态留 Stable。 |
+| 15 · T03.07 多来源权限、ToolQuery 与恢复后复校 | 部分 | `core/.../ToolRegistry.kt`、`app/.../AppToolAccessPolicy.kt`；A2-06 Core/App/signed 插件证据覆盖 ToolQuery、未装/停用、来源拒绝、即时撤权及插件启停刷新，见本 Feedback A2-06。 | 当前宿主接入尚不能证明专属会话、合成本人私聊/群/他聊和 scheduled 来源四类权限完整落到 `AppToolAccessPolicy`；用户收紧策略、挂起恢复后按当前插件身份复查，也缺组合验收。以上均可在 Alpha.3 用合成来源完成；Stable 只补真实账号消息。 |
+| 16 · T03.07 Schema 拒绝、唯一注册、脱敏进度及回执类别 | 部分 | Core `ToolRegistryTest`、`ReActAgentRuntimeTest` 与 A2-13/A2-16；W01 记录 Runtime 进度尚未形成统一脱敏 `AgentEvent` 投影，见 [W01](W01-Core运行与上下文-feedback.md)。 | Schema/熔断/回执各有测试；脱敏进度投影和真实调用组合需 Alpha.3 完成并验收。 |
+| 17 · T03.08 会话/工作区授权、路径边界与读取限制 | 部分 | `ReadOnlyTextFileToolsTest` 17 项、`AppReadOnlyTextFileRootResolverTest` 3 项及 `FileToolSessionServiceIntegrationTest#mainSessionReadsWorkspaceAndReadsOversizedToolResultByReference` AndroidTest；A2-14 通过，见本 Feedback A2-14/15。 | JVM 路径/逃逸/凭据/取消/分页边界及 App MAIN workspace 与工具结果根已测；`AppReadOnlyTextFileRootResolverTest` 明确普通 `PERSONA_SESSION` 的 `sessionTextRoot == null`。绑定/专属/外部会话所需文本根和整组域权限在当前宿主未接入，列 Alpha.3；不要写成真实 QQ 登录阻塞。 |
+| 18 · T03.08 大结果配额、引用、回收及并发保护 | 部分 | `ToolResultFileStoreTest` 与 `CompositeCacheCleanupIntegrationTest#cleanupPreservesConcurrentReferencesAcrossOwnersAndReclaimsIdleItems` AndroidTest；A2-15/A2-22 覆盖配额、闲置回收、当前执行/读取租约及合成清理并发，见本 Feedback。 | 引用保护目前是进程内 session/read lease；跨进程挂起引用未持久保护。回退清理只清附件，不处理工具产物引用；不得据当前进程内测试闭合原 Checklist 的回退/挂起边界。两项均纳入 Alpha.3。 |
+| 19 · T03.09 本人 QQ 与 App 主会话的任务管理权限 | 部分 | `ScheduledTasksHandleTest#authorizedAppAndBoundOwnerActionsApplyImmediatelyWithIdempotencyAndRevisions`、`#authorizedRunNowReplayReturnsTheSameQueuedRun`、`#staleRevisionCannotApplyAndPausedTaskStillSupportsImmediateRun` JVM 覆盖授权调用、重复请求幂等、修订冲突拒绝；`ScheduledTaskChatEntry` 与任务详情入口已在 App 源码中，A2-04 App MAIN 工具管理/RunNow AndroidTest 通过。 | 当前 `AppToolAccessPolicy` 尚未接入绑定 QQ 私聊及完整专属/定时来源权限；Alpha.3 需用合成本人私聊接入并验证权限收紧、拒绝时无任务副作用、回执和查看入口端到端。真实 QQ 消息与在线投递留 Stable。 |
+| 20 · T03.09 调度、队列、回执、下一次计划及旧任务 | 部分 | `ScheduledTaskSchedulerTest`、`ScheduledTaskHostIntegrationTest#runNowPersistsOnceAndWaitsForTheBusyMainSession` AndroidTest；A2-04/05 通过。 | RunNow 队列和持久状态有脚本模型设备验证；自然到点唤醒主会话是 P0 Alpha.3，真实 QQ 目标投递与旧线上账号结果留 Stable。 |
+| 21 · T03.10 自动登录、手动登录、过期扫码、退出/账号变更 | 部分 | `QqPlatformSettingsStoreTest`、`QqAutoLoginSettingsTest`、`QqPlatformPluginHandleRetryTest` JVM；`QqPlatformUiTest` AndroidTest + 假宿主，见 [W04](W04-QQ登录与离线恢复-feedback.md)、[W06](W06-Android界面与交互-feedback.md)。 | 设置持久化已测但跨插件恢复、过期/退出后的合成状态分支和手动启动接线仍缺；全部无需登录路径及退出后手动一键启动属 Alpha.3。真实 QQ 登录凭据续用与真实过期扫码属 Stable。 |
+| 22 · T03.10 心跳、切网、锁屏、guest 退出/重试与制品身份 | 部分 | `QqPlatformRuntimeMonitorTest`、`QqPlatformPluginHandleRetryTest` JVM；A2-17 签名 Alpha.2 等待扫码设备运行/停止复验，见 [W04](W04-QQ登录与离线恢复-feedback.md)、[W07 A2 Feedback](W07-A2-覆盖升级-feedback.md)。 | 网络回调、退避熔断/手动重试、guest 停止与无需登录的启动资产签验/负载须在 Alpha.3 用合成或未登录插件完成；真息屏也是 Alpha.3 P0。仅已登录 WebSocket 的心跳、收发及在线恢复属 Stable。 |
+| 23 · T03.11 NapCat 私聊/群历史样本与 50 条边界 | 部分 | `plugins/qq` 历史适配及 W04 合成测试存在；当前 Feedback 未见经批准账号/消息的真实历史样本。 | 50 条硬限、顺序、最后本人回复截断应先由合成回包+真实插件宿主在 Alpha.3 验证；经批准的实际私聊/群消息样本与真实接口差异留 Stable。 |
+| 24 · T03.11 历史补拉重叠、重连去重和无副作用 | 部分 | W02/W04 入站和 timeline 合成回归；`plugins/qq` 补拉适配源码，见 [W04](W04-QQ登录与离线恢复-feedback.md)。 | Alpha.3 用合成历史/实时重叠及重连重放接正式宿主，证明不触发 Agent、命令、通知或控制；真实 NapCat 在线样本和真实图片回包留 Stable。 |
+| 25 · T03.12 权限、服务释放、息屏、唤醒锁及容器目录 | 部分 | `PlatformForegroundServiceLifecycleTest`、`PlatformForegroundRuntimeTest`；A2-17 签名包设备验证等待扫码时锁屏、停止和不自启，见 [W05 A2 Feedback](W05-A2-后台通知验收-feedback.md)。 | 未登录平台的运行启停已测；真实屏幕关闭与无人格保活状态仍未知，列 Alpha.3 P0。`PlatformForegroundRuntimeController` 记录前台服务启动拒绝到诊断日志，但没有证明受限启动后的用户可见反馈/恢复操作；App 级网络恢复回调也未接到该 controller。二者以合成平台验证归 Alpha.3；真实 QQ 在线续连归 Stable。 |
+| 26 · T03.12 通知合并、显隐、去抖和冷/热目标路由 | 部分 | `A2BackgroundNotificationDeviceTest`、`PlatformNotificationActivityRouteTest`；A2-18 真机与系统路由通过，见 [W05 A2 Feedback](W05-A2-后台通知验收-feedback.md)。 | 既有通知测试用无正文事件；合并正文与系统锁屏隐私策略未验，是 P0 Alpha.3。按 Android 系统通知可见性处理隐私，不新增 App 隐私开关。真实 QQ 消息驱动闭环留 Stable。 |
+| 27 · T03.13 离线预检、智能诊断、导出/SAF/分享 | 实现 | `DiagnosticPipelineTest`、`DiagnosticsPageTest`、`AndroidDiagnosticExportServiceTest` AndroidTest；诊断入口、SAF ZIP 和四项动作设备检查，见本 Feedback A2-19/21。 | 页面与 pipeline 以本地状态/记录网关验证，不是外部诊断模型调用；无登录依赖，Alpha.3 可复用现有证据并补正式候选回归。 |
+| 28 · T03.13 敏感信息脱敏、限额及清理并发保护 | 部分 | `DiagnosticPipelineTest` 覆盖合成脱敏输入、报告/Issue/ZIP、日志轮转与 lease 并发；`CompositeCacheCleanupIntegrationTest` AndroidTest、A2-22 覆盖合成清理，见本 Feedback。 | 未找到生产 `PROCESS_CRASH_RECORDED` 写入入口，现有代码只保留/统计此事件；`AndroidCacheSettingsHost` 由 Application 暴露，但当前 UI 无缓存设置入口调用。以上接线和崩溃记录闭环列 Alpha.3。 |
+| 29 · T03.14 空闲/运行/暂停/问答/压缩 UI 状态矩阵 | 部分 | `ElymBotChat` 使用 `generating`、`canAnswerAskUser`、`canPauseTurn` 等分散布尔状态；A2-02/03 覆盖消息回放、AskUser 展示与 Markdown 选择，见 [W06](W06-Android界面与交互-feedback.md)、本 Feedback A2-02/03。 | UI 尚无五态输入胶囊/穷尽状态投影；`ElymBotChat` 仍保留 `pendingConfirmations` / `confirmationId` 的旧等待确认条路径（A2-04 agent 工具不再产生确认，手动任务既有确认保留）。消息分页只有标签组件/合成页合并证据，没有 `loadOlderMessages`/`hasOlderMessages` 宿主接口或真实上拉加载接线。A2-02/03 不能替代完整矩阵；三项均纳入 Alpha.3。 |
+| 30 · T03.14 工具分组/权限/轨迹/状态卡/压缩 UI | 部分 | A2-06 ToolQuery、A2-11 `/status`、A2-12 `/compact` 的 Core/App 宿主验证通过；`Conversation` 当前只暴露 `toolProgressActive` 布尔值，`ChatMessage` 为文本/状态字段，见本 Feedback 相关 A2 记录及 [W06](W06-Android界面与交互-feedback.md)。 | 配置页无工具策略分组/范围调节，也无有效窗口/自动压缩阈值快照；工具轨迹无四态步骤模型、历史投影或大结果回读卡片；`/status` 尚无结构化状态卡与纯文字互切。上述是 UI/投影缺口，不是真 QQ 登录依赖，归 Alpha.3。 |
+| 31 · T03.14 A11 日期标签与分页合并 | 部分 | `ChatTimestampGroupingTest` AndroidTest 的 7 项及 W07 Android 16 真机 A11 复验覆盖日期标签规则和合成列表插页去重，见 [W06](W06-Android界面与交互-feedback.md) 与本 Feedback T03.04/A11。 | 标签组件证据仍有效；真实历史页加载入口目前缺 `loadOlderMessages`/`hasOlderMessages` 接线，当前 Checklist 勾选只覆盖组件/合成页行为，实际分页连通需 Alpha.3 补验。 |
+| 32 · T03.15 设置、诊断区块、首次权限和版本入口 | 部分 | `T03SettingsRoutesUiTest`、`BackgroundSettingsUiTest`、`DiagnosticsPageTest` AndroidTest；Alpha.2 签名候选后台/诊断/通知权限入口复核，见 [W06](W06-Android界面与交互-feedback.md)、[W07 A2 Feedback](W07-A2-覆盖升级-feedback.md)。 | 已验若干正式页面与操作；Checklist 复合项的各区块、缺模型、三个导出动作及最终 Alpha.3/Stable 版本显示仍需一次整合回归。 |
+| 33 · T03.15 A12/A13 语言、主题、字号与动效 | 实现 | W07 已记录 A12/A13 英文资源、字号/深浅主题与 Android 16 导航动效复核；原 Checklist 已勾选，见本 Feedback 2026-12-12 A12/A13 记录及 [W06](W06-Android界面与交互-feedback.md)。 | 证据为所列页面与操作范围，不外推逐页像素一致；Alpha.3 复用。 |
+| 34 · T03.16 基础 APK/正式插件/真实入口端到端 | 部分 | 已有基础 App/插件构建、签名插件 AndroidTest、A2 覆盖升级和若干 Android 16 真机记录；`f6cfcf8` 的源码核对不构成当前候选运行。 | 尚无覆盖 Alpha.3 全部实现的固定候选及全链路复验。无需真实登录的入口在 Alpha.3 完成；实际登录/消息闭环在 Stable。 |
+| 35 · T03.16 候选身份、签名/ABI/哈希及更新说明 | 部分 | A2-23 正式 Alpha.1→Alpha.2 覆盖升级已核对版本、签名、哈希、更新说明并通过，见 [W07 A2 Feedback](W07-A2-覆盖升级-feedback.md)。 | 该证据只属于 Alpha.2；Alpha.3 候选身份与变更说明、受影响插件/兼容门槛需另建证据。 |
+| 36 · T03.17 W08 独立包级审核与闭环 | 缺失 | 当前有 W08 Prompt；本包文件列表中无 W08 Feedback/基于 `f6cfcf8` 的独立审核结果。 | W07 集成和证据完成后由 W08 独立审核，修复后复验，再纳入 Stable 整包收尾。 |
+
+### Alpha.3 与 Stable 剩余任务分界
+
+以下由本轮用户确认优先级的 P0 均可在未真实登录 QQ 的条件下独立实施和验收，纳入 Alpha.3；不得因 Core/合成用例通过而提前标为完成。
+
+| P0 | 关联 Checklist | Alpha.3 完成条件 |
+| --- | --- | --- |
+| 通知正文合并与隐私 | 11、26 | 以有正文的多事件覆盖合并内容；遵循 Android 系统锁屏通知可见性/预览策略，验证系统允许与隐藏预览两种状态；不新增 App 隐私开关。 |
+| 真息屏 | 22、25 | 使用屏幕实际关闭而非仅 Home/锁屏界面，验证运行、恢复、停止与资源释放。真实登录中的 QQ 心跳另属 Stable。 |
+| 无人格时的保活 | 25 | 核实无活动人格时平台/服务/容器的实际要求与投影，确认应保活或释放并记录设备观察。 |
+| 明确退出后的手动一键启动 | 21、25 | 平台显式停止/退出后，从正式 App 入口再次启动一次；确认状态、服务/容器、二维码或既有登录态以及不被旧恢复任务抢启。可在未登录 QQ 的等待登录路径完成。 |
+| 暂停后转向的跨进程恢复 | 13 | 把 Core checkpoint、App 持久存储、控制 inbox、actor 校验和 UI/宿主接线连起来；覆盖 `WAITING_FOR_ANSWER` / AskUser 恢复和平台来源 AskUser。进程重建后由合成原发起者 Pause→Steer 继续同一 Turn，不重放已执行工具，取消优先。 |
+| 定时任务自然唤醒 | 20 | 以正式 App 主会话建立未来任务，等待真实调度触发并验证主会话入队、自然唤醒、唯一执行、状态/回复回执及后续计划；不要求 QQ 登录。 |
+
+其它无需真实 QQ 的 Alpha.3 工作按上表未闭合项推进：完整本地恢复故障序列；两来源/附件/权限的合成正式宿主组合；Runtime 进度脱敏；原型要求的聊天及设置状态矩阵；以 Alpha.3 正式候选复验基础 APK、更新升级、通知/诊断导出及缓存清理。只处理受影响条件，复用已有效的 A2 与既有设备证据。
+
+真实 QQ 依赖集中在 Stable 在线验收：成功扫码登录并持久化/自动登录、过期与退出回扫码、QQ 私聊/群消息与已送达回复、真实 OneBot 历史和实时重叠/去重/图片、本人绑定来源控制与定时任务投递、已登录连接下网络恢复/guest 重启/心跳及真实事件通知。登录前可验证的设置 UI、等待扫码、服务启停和合成协议不替代这些在线结果。Stable 同时包括 Alpha.3 后剩余缺陷、W08 独立复核、整包候选身份与版本/签名/更新说明核对及项目收尾。
+
+表内缩写源码路径对应：
+
+- `core/.../PlatformPluginContracts.kt` → `core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt`；`app/.../ElymBotSessionService.kt` → `app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt`。
+- `core/.../ContextCompiler.kt` → `core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt`；`core/.../ToolRegistry.kt` → `core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt`。
+- `app/.../PlatformInboundMediaReader.kt` → `app/src/main/kotlin/com/elymbot/android/session/PlatformInboundMediaReader.kt`；`ExternalConversationTimeline.kt` 在同一 `app/src/main/kotlin/com/elymbot/android/session/` 目录。
+- `app/.../AppToolAccessPolicy.kt` → `app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt`。
