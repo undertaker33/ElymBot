@@ -7,7 +7,7 @@
 
 ## 综合用例
 
-- 新增 [CompositeCacheCleanupIntegrationTest](../../../app/src/androidTest/kotlin/com/elymbot/android/diagnostics/CompositeCacheCleanupIntegrationTest.kt)，通过一个真实 `CacheCleanupCoordinator` 注册 `ToolResultFileStore`、`RuntimeDiagnosticLogStore`、`BoundedRedactedContainerLogStore`、`DiagnosticExportCacheOwner`、`ProotTemporaryDirectoryCacheOwner` 与 `ElymBotDataRepository.assetCacheCleanupOwner()`。
+- 新增 [CompositeCacheCleanupIntegrationTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/diagnostics/CompositeCacheCleanupIntegrationTest.kt)，通过一个真实 `CacheCleanupCoordinator` 注册 `ToolResultFileStore`、`RuntimeDiagnosticLogStore`、`BoundedRedactedContainerLogStore`、`DiagnosticExportCacheOwner`、`ProotTemporaryDirectoryCacheOwner` 与 `ElymBotDataRepository.assetCacheCleanupOwner()`。
 - 同一轮统计/清理时同时保留工具结果精确读 lease、工具会话保护 lease、运行日志与容器日志读 lease、活动容器 producer、真实 `DiagnosticExportTransaction` 写 lease、活动 PRoot OS lease 和 Room 附件引用。各类别同时准备可回收结果、轮转日志、闲置导出、孤儿媒体及已退出的 PRoot 目录。
 - 断言 inspect/clean 分类一致、各 owner 删除计数正确，闲置工具结果回读为 `NOT_FOUND`；受保护结果、日志、活动容器、导出 ZIP、活动 PRoot 内容和用户附件仍可读取。逐项释放 lease 后再次清理，确认工具结果、轮转日志/容器、闲置导出和 PRoot 目录转为可回收。
 - PRoot owner 在存在活动 OS lease 时按当前实现返回 `usage = null, failed = false`，不作可能影响活动 guest 的文件锁探测；用例照此断言，并通过 `cleanAll()` 验证活动目录保留、stale 目录删除。

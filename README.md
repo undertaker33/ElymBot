@@ -94,7 +94,9 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 
 ## 构建与测试
 
-以下示例使用 `./gradlew`，在 Windows PowerShell 中替换为 `.\gradlew.bat`：
+设备测试先按[隔离与清理规则](AGENTS.md#验证与交付)确认临时 Android 用户和安装目标。若无法确认测试在该用户下运行，请勿直接执行下方设备命令。结束后恢复原用户和原应用版本，清除临时数据。
+
+以下示例使用 `./gradlew`，在 Windows PowerShell 中替换为 `.\gradlew.bat`。
 
 ```sh
 # 构建基础 App 调试包
@@ -106,7 +108,7 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 # 构建 Android 仪器测试 APK
 ./gradlew :app:assembleDebugAndroidTest
 
-# 连接设备或模拟器后运行仪器测试
+# 仅在已确认隔离的设备或模拟器上运行仪器测试
 ./gradlew :app:connectedDebugAndroidTest
 
 # 单独构建可选插件模块 AAR

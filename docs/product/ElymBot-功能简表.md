@@ -4,7 +4,7 @@
 
 ## 已公开发行
 
-当前公开版本为 Stable `v0.2.0` 和 Alpha `v0.3.0-alpha.1`。两条版本线的具体差异以各自的[Stable v0.2.0 更新日志](../../updates/stable/v0.2.0/CHANGELOG.md)和[Alpha v0.3.0-alpha.1 更新日志](../../updates/alpha/v0.3.0-alpha.1/CHANGELOG.md)为准。Alpha.1 包含部分 T03 会话、状态和压缩能力，T03 整包仍在实施和验收中。
+[当前发布](../Context-Index.md#当前发布)列出 Stable 和 Alpha 各自的版本、更新日志与下载入口。
 
 - App 支持人格管理、主会话与人格专属会话、检查点、图片对话、模型服务和模型用途配置，以及帮助、人格、检查点、重置和建点等可改名指令。
 - Core 执行宿主 Agent 和顺序工具循环；支持上下文预算、摘要压缩、历史回读和时间查询。
@@ -14,11 +14,11 @@
 
 ## T03 在研及待验范围
 
-T03「会话运行可靠性与诊断」仍处于内部实施和验证阶段，整包验收尚未完成。Alpha.1 已公开部分 T03 能力；已完成的单项实现或检查不等于整包验收通过，Checklist 尚有未闭合项，QQ 实际登录、消息收发和相关页面操作仍待验收。具体范围见 [Alpha.1 更新说明](../../updates/alpha/v0.3.0-alpha.1/CHANGELOG.md) 和 [T03 Checklist](../work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md)。
+[T03 实施进度](../Context-Index.md#t03-实施进度)区分原范围与各批增量。下列能力按实际交付范围说明。
 
-- Alpha.1 已公开 `/status` 状态查看、FAQ 中的问题诊断、设置中的语言选择和聊天时间分组等部分能力；页面交互及相关未验范围见 Alpha.1 更新说明，不能据此认定 T03 整包验收完成。
+- `v0.3.0-alpha.1` 已提供 `/status`、FAQ 中的问题诊断、设置中的语言选择和聊天时间分组。具体限制见[更新说明](../../updates/alpha/v0.3.0-alpha.1/CHANGELOG.md)。
 - JSONL 存储是当前分支的会话历史来源，支持尾部分页读取；Room 保存配置和会话状态。当前 App 会话投影仍收集完整消息列表，聊天界面尚未接入分页加载。见 [ElymBotSessionService](../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) 与 [JsonlSessionHistoryStore](../../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt)。
-- QQ 和定时任务插件源码包含在研改动；宿主接线、组合运行及用户验收尚未闭合，因此不将新增插件行为列为当前可用能力。
+- App 主会话定时任务工具已在候选中验证授权后免二次确认。本人 QQ 私聊管理仍待接入，真实 QQ 登录及收发须在 T03 重新验收。
 
 ## 后续计划或待定
 
