@@ -1,0 +1,33 @@
+# W05 A2-17/18 后台与通知验收反馈
+
+日期：2026-12-13
+
+## 既有证据与无 QQ 登录路径
+
+- `PlatformForegroundServiceLifecycleTest` 已覆盖真实 Android `PlatformForegroundService` 的 promotion、停止及重试，使用合成运行态，不需要 QQ 登录。它没有验证正式平台状态投影、后台/锁屏持续运行或通知抽屉呈现。
+- 生产运行态投影把 `WAITING_FOR_LOGIN` 也视为需要前台服务。设备验收可在隔离 Android 临时用户中安装候选 App 和 QQ 平台插件，从正式平台页启动插件，在等待登录时停止，不扫描二维码或完成登录；先在正式「后台运行与权限」页面记录平台、容器和前台服务状态，再从 App 切到后台并锁屏观察，解锁返回 App 后复查状态，最后从正式平台页停止插件，确认服务停止且等待至少 6 秒未自行重启。若插件未进入 `WAITING_FOR_LOGIN`，记录实际状态并保持待验，不用手工合成状态替代该流程。
+- W07 记录的既有通知事实生产及冷/热 Activity 路由选择器结果仍有效。本次最小缺口是：A2-17 的正式平台到后台服务设备流程；A2-18 的 Android 通知实际发布/合并、目标会话显隐及锁屏呈现。仅冷/热路由通过不证明通知已在系统中显示。
+
+## 本次新增独立 AndroidTest
+
+新增 `A2BackgroundNotificationDeviceTest`，只调用生产 `PlatformForegroundService` 与生产 `PlatformMessageNotificationHost`；通知输入和平台运行态均为合成内容，不登录 QQ、不写入平台容器或消息数据库。
+
+| Checklist 项 | 选择器 | 覆盖 | 证据边界 |
+| --- | --- | --- | --- |
+| A2-17 | `com.elymbot.android.runtime.background.A2BackgroundNotificationDeviceTest#syntheticPlatformForegroundServiceSurvivesOptionalObservationThenStopsWithoutRestart` | 在真实 Android 服务上发布合成 REQUIRED 状态，读取系统服务前台状态；可选停留供人工切后台/锁屏观察；随后发布 NOT_REQUIRED，确认服务停止并观察 6 秒不重启。 | 不覆盖插件注册、正式平台状态投影、QQ/容器状态或系统后台策略下的真实平台运行。 |
+| A2-18 | `com.elymbot.android.runtime.background.A2BackgroundNotificationDeviceTest#realNotificationHostPostsMergedEventsAndRespectsVisibleSession` | 用生产通知宿主、内存偏好和合成无正文事件；读取 Android `NotificationManager` 活跃通知，验证同会话合并、目标会话前台且解锁时抑制、其他会话可合并发布。可选保留通知供人工观察。 | 不触发真实 W02 平台事件生产器或冷/热点击导航；活跃通知断言不等同锁屏视觉验收。既有 W02 生产器与 Activity 路由证据需结合使用。 |
+
+## 设备运行参数与前置条件
+
+- 两个观察窗口默认关闭，不增加等待。需要人工检查时，通过 instrumentation 参数分别传入 `a2_foreground_observe_seconds=1..180` 或 `a2_notification_observe_seconds=1..180`；测试在目标状态就绪时输出不含会话或消息数据的 `A2_FOREGROUND_OBSERVATION_READY` / `A2_NOTIFICATION_OBSERVATION_READY` 标记，然后停留指定秒数。前者可在窗口内将 App 切后台并锁屏；后者保留合成通知供系统通知抽屉/锁屏观察。
+- 使用隔离 Android 临时用户和匹配的 App/AndroidTest 候选。通知选择器要求该用户已授予 `POST_NOTIFICATIONS`，且 App 通知与 `platform_messages` 渠道均启用；目标会话抑制断言要求观察窗口后设备已解锁。测试不请求权限、不改变系统权限或锁屏状态。
+- 通知测试在窗口结束后撤销自己发布的通知；若测试前不存在 `platform_messages` 渠道，则清理本次新建渠道。测试偏好和事件去重键只保存在内存。
+
+## 当前结果
+
+### A2-18 通知与路由
+
+- Flyme Android 16 / API 36 隔离用户中，锁屏选择器 `A2BackgroundNotificationDeviceTest#lockedDevicePostsNotificationForVisibleSessionWhenOptedIn` 以 `-e a2_locked_notification_opt_in true` 运行通过：锁定后系统 `platform_messages` 显示通知；点亮但未解锁时显示一个应用标题和一组消息；解锁后 AndroidJUnitRunner 返回 `STATUS_CODE 0`、`OK (1 test)`。该选择器先设置 `isAppVisible=true, visibleSessionId=A`，最多等 60 秒锁定，再投递 A 的两条合成事件并断言 `number=2`，发出通知后最多等 180 秒解锁。
+- `realNotificationHostPostsMergedEventsAndRespectsVisibleSession` 的 45 秒观察窗口中，人工确认后台和锁屏各显示两组通知。B 阶段首次读数 `expected=2, actual=1` 对应仍在系统中的旧通知；修正为等待读取新计数后，后续正常路径运行 `OK (1 test)`、无跳过，B 阶段读到 `number=2` 后断言成功。前台查看目标会话时其通知被抑制，查看 A 时 B 的两条事件合并发布。测试结束后已恢复原通知权限状态。
+- AndroidTest 参数 `a2_notification_observe_seconds=0` 按范围校验失败，是非法参数负向核对，不计为验收通过。
+- `PlatformNotificationActivityRouteTest` 三项在同一 Android 16 / API 36 隔离用户全部 `STATUS_CODE 0`；冷启动与热 PendingIntent 均进入对应的唯一合成会话聊天界面，URI 不匹配的非法 Intent 不创建或消费路由。锁屏、路由和计数复验的候选标识及细节见[独立 A2-18 通知与路由复验反馈](W05-A2-通知路由复验-feedback.md)。

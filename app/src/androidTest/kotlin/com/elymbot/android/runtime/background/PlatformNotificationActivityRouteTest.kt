@@ -4,7 +4,10 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.SystemClock
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleCallback
@@ -24,24 +27,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.rules.RuleChain
 import org.junit.rules.TestRule
 
 @RunWith(AndroidJUnit4::class)
 class PlatformNotificationActivityRouteTest {
     private val fixtureRule = AndroidTestAppFixtureRule()
+    private val composeRule = createEmptyComposeRule()
 
     @get:Rule
-    val rule: TestRule = fixtureRule
+    val rule: TestRule = RuleChain.outerRule(fixtureRule).around(composeRule)
 
     @Test
     fun coldStartFromLegalNotificationIntentConsumesRealRoomSessionRoute() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val sessionId = createTestSession(context)
+        val sessionTitle = syntheticSessionTitle("cold")
+        val sessionId = createTestSession(context, sessionTitle)
         val intent = notificationIntent(context, sessionId)
 
         val activity = launchResumedActivity(intent)
         try {
             awaitRouteConsumption(activity)
+            awaitChatSessionDisplayed(sessionTitle)
             onMain {
                 assertNull(activity.platformNotificationRouteState.pending.value)
                 assertEquals(1, activity.platformNotificationRouteState.consumedRequestIds().size)
@@ -56,7 +63,8 @@ class PlatformNotificationActivityRouteTest {
     @Test
     fun warmNotificationPendingIntentReachesExistingActivityThroughOnNewIntent() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val sessionId = createTestSession(context)
+        val sessionTitle = syntheticSessionTitle("warm")
+        val sessionId = createTestSession(context, sessionTitle)
         val activity = launchResumedActivity(Intent(context, MainActivity::class.java))
         try {
             onMain {
@@ -66,6 +74,7 @@ class PlatformNotificationActivityRouteTest {
 
             notificationPendingIntent(context, sessionId).send()
             awaitRouteConsumption(activity)
+            awaitChatSessionDisplayed(sessionTitle)
 
             onMain {
                 assertEquals(Stage.RESUMED, lifecycleMonitor().getLifecycleStageOf(activity))
@@ -81,7 +90,7 @@ class PlatformNotificationActivityRouteTest {
     @Test
     fun malformedNotificationIntentDoesNotCreateOrConsumeANavigationRoute() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val sessionId = createTestSession(context)
+        val sessionId = createTestSession(context, syntheticSessionTitle("malformed"))
         val invalidIntent = notificationIntent(context, sessionId).apply {
             data = Uri.parse("elymbot://open-session/${sessionId}-different")
         }
@@ -99,11 +108,21 @@ class PlatformNotificationActivityRouteTest {
         }
     }
 
-    private fun createTestSession(context: Context): String {
+    private fun createTestSession(context: Context, title: String): String {
         val app = context.applicationContext as ElymBotApplication
         val sessionId = runBlocking { app.uiService.newSession(fixtureRule.fixture.personaId) }
         assertEquals(fixtureRule.fixture.personaId, runBlocking { app.uiService.resolveSessionOwner(sessionId) })
+        runBlocking { app.uiService.renameSession(sessionId, title) }
         return sessionId
+    }
+
+    private fun syntheticSessionTitle(prefix: String): String = "notification-route-$prefix-${java.util.UUID.randomUUID()}"
+
+    private fun awaitChatSessionDisplayed(sessionTitle: String) {
+        composeRule.waitUntil(timeoutMillis = ROUTE_CONSUMPTION_TIMEOUT_MILLIS) {
+            composeRule.onAllNodesWithText(sessionTitle).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText(sessionTitle).assertIsDisplayed()
     }
 
     private fun notificationPendingIntent(context: Context, sessionId: String): PendingIntent =
@@ -153,18 +172,15 @@ class PlatformNotificationActivityRouteTest {
     }
 
     private fun awaitRouteConsumption(activity: MainActivity) {
-        val deadline = SystemClock.elapsedRealtime() + ROUTE_CONSUMPTION_TIMEOUT_MILLIS
-        do {
+        composeRule.waitUntil(timeoutMillis = ROUTE_CONSUMPTION_TIMEOUT_MILLIS) {
             var consumed = false
             onMain {
                 consumed = activity.platformNotificationRouteState.pending.value == null &&
                     activity.platformNotificationRouteState.consumedRequestIds().isNotEmpty() &&
                     activity.intent.action == null && activity.intent.data == null
             }
-            if (consumed) return
-            SystemClock.sleep(ROUTE_POLL_INTERVAL_MILLIS)
-        } while (SystemClock.elapsedRealtime() < deadline)
-        throw AssertionError("Activity did not consume the valid notification route in time")
+            consumed
+        }
     }
 
     private fun finishAndAwaitDestroyed(activity: MainActivity) {
@@ -191,7 +207,6 @@ class PlatformNotificationActivityRouteTest {
 
     private companion object {
         const val ROUTE_CONSUMPTION_TIMEOUT_MILLIS = 10_000L
-        const val ROUTE_POLL_INTERVAL_MILLIS = 50L
         const val ACTIVITY_LIFECYCLE_TIMEOUT_SECONDS = 10L
     }
 }
