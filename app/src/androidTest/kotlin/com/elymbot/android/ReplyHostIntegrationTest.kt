@@ -54,6 +54,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -244,6 +245,110 @@ class ReplyHostIntegrationTest {
         assertEquals("Delivery must not start another model request", 2, replyFixtureRule.server.receivedRequests)
         assertEquals(turn.sequence, replyFixtureRule.latestTurn(session.id).sequence)
         assertEquals(1, history.count { it.role == HistoryRole.USER })
+    }
+
+    @Test
+    fun detailedMultiMessageReplyAndEmbeddedAskUserSurviveReopeningTheChat() {
+        val firstReply = """## 行程方案
+
+我会先核对出发地、可用时间和同行者。
+
+- 比较交通路线与行程长度
+- 为休息和临时调整留出时间
+
+参考：[路线信息](https://example.org/route)"""
+        val secondReply = "后续会把路线和每日安排放在一起比较。\n\n```kotlin\nval route = compare(options)\n```"
+        val askQuestion = """选哪种安排？
+A. 出城短途（把路线和行程细节一起安排）
+B. 城市内休闲
+C. 暂不安排
+告诉我你更看重什么。"""
+        replyFixtureRule.server.prepareAskUserAfterReply(
+            items = listOf(ReplyItem(firstReply, 0), ReplyItem(secondReply, 0)),
+            question = askQuestion,
+            options = listOf("A 出城短途", "B 城市内休闲", "C 暂不安排"),
+        )
+
+        val prompt = "安排一次周末出行-${UUID.randomUUID().toString().take(8)}"
+        sendPromptThroughMainActivity(prompt)
+
+        val session = replyFixtureRule.awaitSession(prompt)
+        val initialRequest = replyFixtureRule.awaitInitialRequest(session.id)
+        assertTrue(initialRequest.contains("\"name\":\"reply\""))
+        val askRequest = replyFixtureRule.server.awaitFollowUpRequest()
+        assertTrue(
+            "The follow-up must contain the durable delivery result",
+            askRequest.contains("Reply accepted for durable delivery"),
+        )
+        val turn = replyFixtureRule.awaitTurnStarted(session.id)
+        replyFixtureRule.awaitDeliveryStatusForText(session.id, turn.sequence, askQuestion, "DELIVERED")
+
+        val service = (activityRule.activity.application as ElymBotApplication).uiService
+        runBlocking {
+            withTimeout(20_000) {
+                service.conversation(session.id).first { it.canAnswerAskUser }
+            }
+        }
+        waitForText(activityRule, "行程方案")
+        waitForText(activityRule, "交通路线与行程长度")
+        waitForText(activityRule, "https://example.org/route")
+        waitForText(activityRule, "val route = compare(options)")
+        waitForText(activityRule, "选哪种安排？")
+        waitForText(activityRule, "A. 出城短途")
+        waitForText(activityRule, "B. 城市内休闲")
+        waitForText(activityRule, "C. 暂不安排")
+        assertMessageOrder("行程方案", "后续会把路线")
+        assertMessageOrder("后续会把路线", "选哪种安排？")
+
+        val initialRows = replyFixtureRule.messages(session.id, replyFixtureRule.latestTurn(session.id).sequence)
+            .filter { it.message.role == "ASSISTANT" }
+            .map { it.message }
+        assertEquals(listOf(firstReply, secondReply, askQuestion), initialRows.map { it.text })
+        val initialHistory = replyFixtureRule.history(session.id, replyFixtureRule.latestTurn(session.id).sequence)
+        assertEquals(
+            listOf(firstReply, secondReply, askQuestion),
+            initialHistory.filter { it.role == HistoryRole.ASSISTANT }.map { it.text },
+        )
+        assertEquals(1, Regex(Regex.escape("A. 出城短途（把路线和行程细节一起安排）"))
+            .findAll(initialHistory.single { it.role == HistoryRole.ASSISTANT && it.text == askQuestion }.text).count())
+        assertFalse(initialHistory.any { it.text.contains("Suggested options") })
+        assertFalse(initialHistory.any { it.text.contains("1. 出城短途") })
+        assertEquals(1, activityRule.onAllNodesWithText("选哪种安排？", substring = true).fetchSemanticsNodes().size)
+        assertNoText(activityRule, "Suggested options")
+
+        activityRule.runOnUiThread { activityRule.activity.onBackPressedDispatcher.onBackPressed() }
+        waitForText(activityRule, activityRule.activity.getString(R.string.elym_sessions))
+        val sessionTitle = requireNotNull(session.title)
+        waitForText(activityRule, sessionTitle)
+        activityRule.onNodeWithText(sessionTitle).performClick()
+
+        waitForText(activityRule, "行程方案")
+        waitForText(activityRule, "val route = compare(options)")
+        waitForText(activityRule, "选哪种安排？")
+        val reopenedRows = replyFixtureRule.messages(session.id, replyFixtureRule.latestTurn(session.id).sequence)
+            .filter { it.message.role == "ASSISTANT" }
+            .map { it.message }
+        assertEquals(initialRows.map { it.id }, reopenedRows.map { it.id })
+        assertEquals(initialRows.map { it.text }, reopenedRows.map { it.text })
+        assertEquals(1, activityRule.onAllNodesWithText("选哪种安排？", substring = true).fetchSemanticsNodes().size)
+        assertMessageOrder("行程方案", "后续会把路线")
+        assertMessageOrder("后续会把路线", "选哪种安排？")
+        assertNoText(activityRule, "Suggested options")
+        assertEquals(
+            initialHistory.map { it.messageId },
+            replyFixtureRule.history(session.id, replyFixtureRule.latestTurn(session.id).sequence).map { it.messageId },
+        )
+        assertEquals(
+            1,
+            replyFixtureRule.history(session.id, replyFixtureRule.latestTurn(session.id).sequence)
+                .count { it.role == HistoryRole.USER && it.text == prompt },
+        )
+        runBlocking {
+            withTimeout(20_000) {
+                service.conversation(session.id).first { it.canAnswerAskUser }
+            }
+        }
+        assertEquals(2, replyFixtureRule.server.receivedRequests)
     }
 
     @Test
@@ -904,6 +1009,18 @@ internal class LocalCompleteReplyServer : AutoCloseable {
         return prepare(items, failFirstRequest = false)
     }
 
+    fun prepareAskUserAfterReply(items: List<ReplyItem>, question: String, options: List<String>): Int {
+        require(items.isNotEmpty())
+        val id = nextPlanId.getAndIncrement()
+        plans += ReplyPlan(
+            id = id,
+            items = items,
+            failFirstRequest = false,
+            followUpAskUser = FollowUpAskUser(question, options),
+        )
+        return id
+    }
+
     fun prepareFailFirstRequest(items: List<ReplyItem>): Int = prepare(items, failFirstRequest = true)
 
     private fun prepare(items: List<ReplyItem>, failFirstRequest: Boolean): Int {
@@ -1004,8 +1121,15 @@ internal class LocalCompleteReplyServer : AutoCloseable {
                 RequestStage.FOLLOW_UP -> {
                     followUpRequestBodies.computeIfAbsent(turnIndex) { AtomicReference<String?>(null) }.set(body)
                     followUpRequestReceived.computeIfAbsent(turnIndex) { CountDownLatch(1) }.countDown()
-                    check(routed.plan.allowFinalResponse.await(30, TimeUnit.SECONDS)) { "The final completion was not released." }
-                    writeResponse(socket, emptyStopCompletion())
+                    val askUser = routed.plan.followUpAskUser
+                    if (askUser == null) {
+                        check(routed.plan.allowFinalResponse.await(30, TimeUnit.SECONDS)) {
+                            "The final completion was not released."
+                        }
+                        writeResponse(socket, emptyStopCompletion())
+                    } else {
+                        writeResponse(socket, askUserCompletion(askUser))
+                    }
                     synchronized(routeLock) {
                         if (activePlan === routed.plan) activePlan = null
                     }
@@ -1081,6 +1205,27 @@ internal class LocalCompleteReplyServer : AutoCloseable {
             .toString()
     }
 
+    private fun askUserCompletion(prompt: FollowUpAskUser): String {
+        val arguments = JSONObject()
+            .put("question", prompt.question)
+            .put("options", JSONArray().apply { prompt.options.forEach { put(it) } })
+            .toString()
+        val call = JSONObject()
+            .put("id", "ask-user-call-1")
+            .put("type", "function")
+            .put("function", JSONObject().put("name", "AskUserQuestion").put("arguments", arguments))
+        val choice = JSONObject()
+            .put("index", 0)
+            .put("message", JSONObject().put("role", "assistant").put("content", JSONObject.NULL)
+                .put("tool_calls", JSONArray().put(call)))
+            .put("finish_reason", "tool_calls")
+        return JSONObject()
+            .put("id", "ask-user-completion-1")
+            .put("object", "chat.completion")
+            .put("choices", JSONArray().put(choice))
+            .toString()
+    }
+
     private fun writeResponse(socket: Socket, body: String, statusCode: Int = 200) {
         val bytes = body.toByteArray(UTF_8)
         val reason = if (statusCode == 200) "OK" else "Service Unavailable"
@@ -1118,10 +1263,13 @@ internal class LocalCompleteReplyServer : AutoCloseable {
 
     private data class RoutedRequest(val plan: ReplyPlan, val stage: RequestStage)
 
+    private data class FollowUpAskUser(val question: String, val options: List<String>)
+
     private data class ReplyPlan(
         val id: Int,
         val items: List<ReplyItem>,
         val failFirstRequest: Boolean,
+        val followUpAskUser: FollowUpAskUser? = null,
         val allowFinalResponse: CountDownLatch = CountDownLatch(1),
     ) {
         var firstFailureSent = false

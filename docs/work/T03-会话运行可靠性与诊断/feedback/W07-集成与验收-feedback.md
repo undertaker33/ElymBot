@@ -226,3 +226,9 @@
 - **A2-14 只读文件**：Android 16 / API 36 真机运行 `FileToolSessionServiceIntegrationTest#mainSessionReadsWorkspaceAndReadsOversizedToolResultByReference`，AndroidJUnitRunner `OK (1 test)`。该脚本模型仪器用例经过实际 `ElymBotSessionService` 与 `ReActAgentRuntime`，从主会话读取合成 workspace 文件，并完成后续工具轮次。与既有 Core `ReadOnlyTextFileToolsTest` 17/17（授权、逃逸/敏感路径、符号链接、分页、限制、取消）及 App `AppReadOnlyTextFileRootResolverTest` 3/3 合并，覆盖 Checklist 正常与拒绝边界；A2-14 通过，可勾选。
 - **A2-15 大结果缓存**：同一真机 selector 生成超过 8 KiB 的合成工具结果，经真实 `ToolResultFileStore` 物化后用 `ToolResultRead` 按引用回读，校对引用、首个 2,048 字节页和总字节数。结合已提交 `f52905e` 的 `ToolResultFileStoreTest` 9/9（引用读取、活动会话/读租约保护、闲置回收和失效引用 `NOT_FOUND`）及 SessionService 活动执行持有/释放保护租约的静态接线核对，A2-15 通过，可勾选。
 - **粒度与缺口**：`FileToolSessionServiceIntegrationTest` 是一条 Android 端脚本模型端到端仪器选择器，不是外部模型或完整 App 冷启动验收；拒绝、取消、分页限制和缓存回收分别由既有 Core/App/Store JVM 测试覆盖。尚未证明进程重启后持久挂起引用的保护；该缺口不改变本次 Checklist 所要求的进程内挂起/活动读取和闲置回收证据。A2-22 其他缓存类别未覆盖且仍未勾选。
+
+## 2026-12-13 · A2-02/03 聊天回放与 Markdown
+
+- Android 16 / API 36 Flyme 隔离用户运行 `ReplyHostIntegrationTest#detailedMultiMessageReplyAndEmbeddedAskUserSurviveReopeningTheChat`，`OK (1 test)`，无跳过。由正式 `MainActivity` 输入，经 App `uiService`、`RoomReplySubmitter` 和 JSONL，脚本模型依次产生两段独立 Markdown 回复及 AskUser。Room/JSONL 内容、消息 ID 和顺序在离开并重开会话后稳定；详细 A/B/C 问题没有重复选项或 `Suggested options`，仍可回答。与 W01/W02/W06 分层证据合并后，A2-02 通过，可勾选。
+- 同一正式页面回放核对 Markdown 标题、列表、链接地址、代码块及顺序；W06 Android 16 / API 36 `ChatMarkdownUiTest#longPressCopiesOnlySelectedRenderedMarkdownWord`（reply-int4）已验证生产 `MessageBubble` 的真实文字选择和标准 Copy 仅得所选 `bold`。结合完整原文复制选择器，A2-03 通过，可勾选。局部选区测试直接以生产气泡组件组成 UI，未走完整聊天页面手势；厂商原生文本菜单布局未验证。测试使用脚本模型，不是真实 LLM；本轮候选 APK 哈希未记录。
+- 具体断言和证据粒度见 [W03 A2-02/03 聊天回放 Feedback](W03-A2-聊天回放-feedback.md)、[W01 多段回复与 AskUser Feedback](W01-A2-多段回复-feedback.md)、[W02 追问状态投影 Feedback](W02-A05-追问状态投影-feedback.md) 与 [W06 Markdown 选区 Feedback](W06-A2-聊天渲染-feedback.md)。
