@@ -210,6 +210,54 @@ class ContextCompilerTest {
     }
 
     @Test
+    fun compactHistoryStopsBeforeInterleavedCoverageWhoseReplyIsRecent() = kotlinx.coroutines.runBlocking {
+        val records = listOf(
+            HistoryRecord(
+                "u-1",
+                1,
+                0,
+                HistoryRole.USER,
+                "Input one was answered in turn 3.",
+                HistoryMessageStatus.COMPLETE,
+                answeredByReplyTurnSequence = 3,
+            ),
+            HistoryRecord(
+                "u-2",
+                2,
+                0,
+                HistoryRole.USER,
+                "Input two still needs its reply in recent turn 4.",
+                HistoryMessageStatus.COMPLETE,
+                answeredByReplyTurnSequence = 4,
+            ),
+            HistoryRecord("u-3", 3, 0, HistoryRole.USER, "Input three", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-3", 3, 1, HistoryRole.ASSISTANT, "Reply to input one", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("u-4", 4, 0, HistoryRole.USER, "Recent input four", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-4", 4, 1, HistoryRole.ASSISTANT, "Recent reply four", HistoryMessageStatus.COMPLETE),
+        )
+        val reader = FakeHistoryReader(records)
+        val summaries = FakeSummaryStore()
+        val gateway = FakeGateway { ModelResponse("Short summary.", ModelFinishReason.STOP) }
+        val compiler = ContextCompiler(
+            reader,
+            summaries,
+            gateway,
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)),
+            CharacterTokenCounter(),
+        )
+
+        val result = compiler.compactHistory(operationRequest())
+
+        assertEquals(
+            ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.NO_SAFE_PREFIX),
+            result,
+        )
+        assertEquals("An interleaved missing reply must stop the whole prefix group", 0, gateway.calls)
+        assertTrue(summaries.candidates.isEmpty())
+        assertEquals(records, reader.records)
+    }
+
+    @Test
     fun compactHistoryDoesNotCommitWhenItsCandidateDoesNotReduceTheProjection() = kotlinx.coroutines.runBlocking {
         val summaries = FakeSummaryStore()
         val compiler = ContextCompiler(

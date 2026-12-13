@@ -51,6 +51,8 @@ data class HistoryRecord(
     val truncated: Boolean = false,
     /** Host supplied marker for a successfully completed silent turn's user input. */
     val successfulSilence: Boolean = false,
+    /** Reply turn that explicitly covered this failed input during a successful aggregate retry. */
+    val answeredByReplyTurnSequence: Long? = null,
 )
 
 data class HistoryReadPage(

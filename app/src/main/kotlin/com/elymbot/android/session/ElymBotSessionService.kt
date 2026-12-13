@@ -4802,6 +4802,13 @@ class ElymBotSessionService internal constructor(
                 }
                 if (event is AgentEvent.Finished) {
                     finished = event
+                    execution.answeredHistoryInputTurnSequences = if (
+                        event.status == AgentTerminalStatus.COMPLETED && !event.successfulSilence
+                    ) {
+                        event.answeredHistoryInputTurnSequences
+                    } else {
+                        emptySet()
+                    }
                     false
                 } else {
                     true
@@ -5021,6 +5028,9 @@ class ElymBotSessionService internal constructor(
                 turnSequence = execution.turnSequence,
                 status = status,
                 successfulSilence = successfulSilence,
+                answeredInputTurnSequences = execution.answeredHistoryInputTurnSequences.takeIf {
+                    status == TURN_STATUS_COMPLETED && !successfulSilence
+                }.orEmpty(),
             )
         }
         if (finished && issue != null && activeExecutions[execution.sessionId] === execution) {
@@ -6930,6 +6940,7 @@ class ElymBotSessionService internal constructor(
         val turnInitiator: AgentTurnInitiator? = null,
         val toolResultSessionProtection: ToolResultSessionProtectionLease,
     ) {
+        @Volatile var answeredHistoryInputTurnSequences: Set<Long> = emptySet()
         @Volatile var stopRequested = false
         val startupLock = Any()
         @Volatile var runBodyEntered = false

@@ -427,6 +427,7 @@ C. 暂不安排
             sendPromptThroughMainActivity(prompts.first())
             val session = replyFixtureRule.awaitSession(prompts.first())
             var failedTurn = replyFixtureRule.awaitFinished(session.id)
+            val failedTurnSequences = mutableListOf(failedTurn.sequence)
             assertEquals("FAILED", failedTurn.status)
             assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
             assertTrue(failedTurn.retryable)
@@ -447,6 +448,8 @@ C. 暂不安排
                     activityRule.activity.getString(R.string.elym_send),
                 ).performClick()
                 failedTurn = replyFixtureRule.awaitFinished(session.id, failedTurn.sequence)
+                assertTrue("Each new input must start a distinct later turn", failedTurn.sequence > failedTurnSequences.last())
+                failedTurnSequences += failedTurn.sequence
                 assertEquals("FAILED", failedTurn.status)
                 assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
                 assertTrue(failedTurn.retryable)
@@ -468,6 +471,12 @@ C. 暂不安排
             val failedUsers = replyFixtureRule.history(session.id, failedTurn.sequence)
                 .filter { it.role == HistoryRole.USER }
             assertEquals(prompts, failedUsers.map { it.text })
+            assertEquals(
+                "Each backlog input must belong to its own failed turn",
+                failedTurnSequences,
+                failedUsers.map { it.turnSequence },
+            )
+            assertTrue(failedUsers.all { it.answeredByReplyTurnSequence == null })
             val failedUserIds = failedUsers.map { it.messageId }
             assertEquals(3, failedUserIds.toSet().size)
 
@@ -514,7 +523,20 @@ C. 暂不安排
             val completedUsers = replyFixtureRule.history(session.id, completedTurn.sequence)
                 .filter { it.role == HistoryRole.USER }
             assertEquals(prompts, completedUsers.map { it.text })
+            assertEquals(
+                "Retry must retain the original turn boundaries",
+                failedTurnSequences,
+                completedUsers.map { it.turnSequence },
+            )
             assertEquals(failedUserIds, completedUsers.map { it.messageId })
+            failedTurnSequences.dropLast(1).forEach { coveredSequence ->
+                val coveredUser = completedUsers.single { it.turnSequence == coveredSequence }
+                assertEquals(completedTurn.sequence, coveredUser.answeredByReplyTurnSequence)
+                assertFalse("Coverage must not rewrite successful-silence state", coveredUser.successfulSilence)
+            }
+            assertTrue(
+                completedUsers.single { it.turnSequence == completedTurn.sequence }.answeredByReplyTurnSequence == null,
+            )
         } finally {
             runBlocking {
                 withContext(Dispatchers.IO) {
@@ -546,6 +568,7 @@ C. 暂不安排
 
             val session = replyFixtureRule.awaitSession(previousPrompts.first())
             var failedTurn = replyFixtureRule.awaitFinished(session.id)
+            val failedTurnSequences = mutableListOf(failedTurn.sequence)
             assertEquals("FAILED", failedTurn.status)
             assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
             assertTrue(failedTurn.retryable)
@@ -560,6 +583,8 @@ C. 暂不安排
                     activityRule.activity.getString(R.string.elym_send),
                 ).performClick()
                 failedTurn = replyFixtureRule.awaitFinished(session.id, failedTurn.sequence)
+                assertTrue("Each new input must start a distinct later turn", failedTurn.sequence > failedTurnSequences.last())
+                failedTurnSequences += failedTurn.sequence
                 assertEquals("FAILED", failedTurn.status)
                 assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
                 assertTrue(failedTurn.retryable)
@@ -570,6 +595,12 @@ C. 暂不安排
             val beforeReopen = replyFixtureRule.history(session.id, failedTurn.sequence)
                 .filter { it.role == HistoryRole.USER }
             assertEquals(previousPrompts, beforeReopen.map { it.text })
+            assertEquals(
+                "The reopened backlog must preserve its failed turn boundaries",
+                failedTurnSequences,
+                beforeReopen.map { it.turnSequence },
+            )
+            assertTrue(beforeReopen.all { it.answeredByReplyTurnSequence == null })
             val previousMessageIds = beforeReopen.map { it.messageId }
             assertEquals(previousPrompts.size, previousMessageIds.toSet().size)
 
@@ -581,7 +612,16 @@ C. 暂不安排
             val reopenedUsers = replyFixtureRule.history(session.id, failedTurn.sequence)
                 .filter { it.role == HistoryRole.USER }
             assertEquals(previousPrompts, reopenedUsers.map { it.text })
-            assertEquals("Reopening the session must preserve the JSONL message IDs", previousMessageIds, reopenedUsers.map { it.messageId })
+            assertEquals(
+                "Reopening must preserve each failed turn sequence",
+                failedTurnSequences,
+                reopenedUsers.map { it.turnSequence },
+            )
+            assertEquals(
+                "Reopening the session must preserve the JSONL message IDs",
+                previousMessageIds,
+                reopenedUsers.map { it.messageId },
+            )
 
             runBlocking {
                 withContext(Dispatchers.IO) {
@@ -615,14 +655,32 @@ C. 暂不安排
             replyFixtureRule.server.releaseFinalResponse()
             val completedTurn = replyFixtureRule.awaitCompleted(session.id)
             assertTrue("The new input must complete in a later turn", completedTurn.sequence > failedTurn.sequence)
+            assertEquals(
+                "The recovery reply must land after every failed turn",
+                failedTurnSequences.last() + 1,
+                completedTurn.sequence,
+            )
             assertEquals("COMPLETED", completedTurn.status)
 
             waitForText(activityRule, reply)
             val completedHistory = replyFixtureRule.history(session.id, completedTurn.sequence)
             val completedUsers = completedHistory.filter { it.role == HistoryRole.USER }
             assertEquals(expectedInputs, completedUsers.map { it.text })
+            assertEquals(
+                "Recovery must preserve historical turn boundaries",
+                failedTurnSequences + completedTurn.sequence,
+                completedUsers.map { it.turnSequence },
+            )
             assertEquals(previousMessageIds, completedUsers.take(previousPrompts.size).map { it.messageId })
             assertEquals(completedUsers.size, completedUsers.map { it.messageId }.toSet().size)
+            failedTurnSequences.forEach { coveredSequence ->
+                val coveredUser = completedUsers.single { it.turnSequence == coveredSequence }
+                assertEquals(completedTurn.sequence, coveredUser.answeredByReplyTurnSequence)
+                assertFalse("Coverage must not rewrite successful-silence state", coveredUser.successfulSilence)
+            }
+            assertTrue(
+                completedUsers.single { it.turnSequence == completedTurn.sequence }.answeredByReplyTurnSequence == null,
+            )
             val completedReplies = completedHistory.filter { it.role == HistoryRole.ASSISTANT }
             assertEquals(1, completedReplies.size)
             assertEquals(reply, completedReplies.single().text)

@@ -216,6 +216,7 @@ class ReActAgentRuntime(
         var toolCallCount = restoredCheckpoint?.toolCallCount ?: 0
         var activeToolCall = false
         var terminalPhase: AgentExecutionPhase? = null
+        val answeredHistoryInputTurnSequences = linkedSetOf<Long>()
         suspend fun emitSnapshot(phase: AgentExecutionPhase, failureKind: AgentFailureKind? = null) {
             if (phase != AgentExecutionPhase.RUNNING) activeToolCall = false
             send(
@@ -259,6 +260,9 @@ class ReActAgentRuntime(
                     settledStatus,
                     settledFailure,
                     successfulSilence = successfulSilence && settledStatus == AgentTerminalStatus.COMPLETED,
+                    answeredHistoryInputTurnSequences = answeredHistoryInputTurnSequences
+                        .takeIf { settledStatus == AgentTerminalStatus.COMPLETED && !successfulSilence }
+                        .orEmpty(),
                 ),
             )
         }
@@ -277,6 +281,7 @@ class ReActAgentRuntime(
                     emitSnapshot(AgentExecutionPhase.RUNNING)
                 },
                 emitPhaseSnapshot = { phase -> emitSnapshot(phase) },
+                answeredHistoryInputTurnSequences = answeredHistoryInputTurnSequences,
             )
             finishRun(AgentTerminalStatus.COMPLETED, successfulSilence = successfullySilent)
         } catch (timeout: TimeoutCancellationException) {
@@ -329,6 +334,7 @@ class ReActAgentRuntime(
         emitEvent: suspend (AgentEvent) -> Unit,
         emitProgressSnapshot: suspend (modelCalls: Int, toolCalls: Int, activeToolCall: Boolean) -> Unit,
         emitPhaseSnapshot: suspend (phase: AgentExecutionPhase) -> Unit,
+        answeredHistoryInputTurnSequences: MutableSet<Long>,
     ): Boolean {
         val localTimeInstruction = localTimeInstruction(originalRequest)
         var request = originalRequest
@@ -812,6 +818,7 @@ class ReActAgentRuntime(
                     if (controlMessage != null) appendControlMessage(controlMessage)
                     continue
                 }
+                answeredHistoryInputTurnSequences += compiled.includedUnansweredUserInputTurnSequences
                 checkpointBoundaryAvailable = false
                 val initialControl = try {
                     applyControlsAtSafeBoundary()
@@ -900,6 +907,7 @@ class ReActAgentRuntime(
                     if (controlMessage != null) appendControlMessage(controlMessage)
                     continue
                 }
+                answeredHistoryInputTurnSequences += compiled.includedUnansweredUserInputTurnSequences
                 checkpointBoundaryAvailable = false
                 val recoveredControl = try {
                     applyControlsAtSafeBoundary()
@@ -1806,7 +1814,15 @@ class ReActAgentRuntime(
         status: AgentTerminalStatus,
         failure: AgentFailure? = null,
         successfulSilence: Boolean = false,
-    ) = AgentEvent.Finished(request.executionId, request.attemptId, status, failure, successfulSilence)
+        answeredHistoryInputTurnSequences: Set<Long> = emptySet(),
+    ) = AgentEvent.Finished(
+        executionId = request.executionId,
+        attemptId = request.attemptId,
+        status = status,
+        failure = failure,
+        successfulSilence = successfulSilence,
+        answeredHistoryInputTurnSequences = answeredHistoryInputTurnSequences,
+    )
 
     private fun phaseFor(status: AgentTerminalStatus): AgentExecutionPhase = when (status) {
         AgentTerminalStatus.COMPLETED -> AgentExecutionPhase.COMPLETED

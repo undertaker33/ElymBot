@@ -100,11 +100,32 @@ internal class JsonlSessionHistoryStore(
         turnSequence: Long,
         status: String,
         successfulSilence: Boolean = false,
+        answeredInputTurnSequences: Set<Long> = emptySet(),
     ): Boolean = withSession(sessionId) { path ->
         require(turnSequence >= 0)
         require(status.isNotBlank())
         val state = readState(path, sessionId)
-        val value = TurnState(turnSequence, status, successfulSilence)
+        val previous = state.turnStates[turnSequence]
+        val requestedCoverage = if (status == TURN_STATUS_COMPLETED && !successfulSilence) {
+            answeredInputTurnSequences.filterTo(sortedSetOf<Long>()) { inputSequence ->
+                inputSequence >= 0L && inputSequence < turnSequence &&
+                    state.turnStates[inputSequence]?.status?.let { it in COVERABLE_INPUT_TURN_STATUSES } == true &&
+                    state.messagesByPosition.values.any { message ->
+                        message.turnSequence == inputSequence && message.category == CATEGORY_HISTORY &&
+                            message.role == ROLE_USER && message.historyVisible
+                    }
+            }
+        } else {
+            emptySet()
+        }
+        val coverage = if (requestedCoverage.isEmpty() && status == TURN_STATUS_COMPLETED && !successfulSilence &&
+            previous?.status == TURN_STATUS_COMPLETED && !previous.successfulSilence
+        ) {
+            previous.answeredInputTurnSequences
+        } else {
+            requestedCoverage
+        }
+        val value = TurnState(turnSequence, status, successfulSilence, coverage)
         if (state.turnStates[turnSequence] == value) return@withSession false
         appendEvent(
             path,
@@ -115,6 +136,9 @@ internal class JsonlSessionHistoryStore(
                 put("turnSequence", turnSequence)
                 put("status", status)
                 put("successfulSilence", successfulSilence)
+                if (coverage.isNotEmpty()) {
+                    put("answeredInputTurnSequences", JsonArray(coverage.map(::JsonPrimitive)))
+                }
                 put("updatedAtEpochMillis", now())
             },
         )
@@ -286,6 +310,8 @@ internal class JsonlSessionHistoryStore(
         if (request.upperBoundExclusive <= 0) return@withSession HistoryReadPage(emptyList(), null, false)
 
         val state = readState(path, request.sessionId)
+        val answeredByReplyTurnSequence = validAnsweredInputReplies(state)
+            .filterValues { it < request.upperBoundExclusive }
         val cursor = request.cursor
         val range = request.turnRange
         val all = state.messagesByPosition.values
@@ -318,7 +344,13 @@ internal class JsonlSessionHistoryStore(
             val tokens = estimateTokens(message.text)
             if (tokens <= tokensRemaining) {
                 selected += message
-                records += message.toHistoryRecord(state.turnStates[message.turnSequence])
+                records += message.toHistoryRecord(state.turnStates[message.turnSequence]).copy(
+                    answeredByReplyTurnSequence = if (message.role == ROLE_USER) {
+                        answeredByReplyTurnSequence[message.turnSequence]
+                    } else {
+                        null
+                    },
+                )
                 tokensRemaining -= tokens
                 nextIndex = index + 1
                 continue
@@ -328,6 +360,11 @@ internal class JsonlSessionHistoryStore(
                 records += message.toHistoryRecord(state.turnStates[message.turnSequence]).copy(
                     text = message.text.takeCodePoints(tokensRemaining * CHARS_PER_TOKEN),
                     truncated = true,
+                    answeredByReplyTurnSequence = if (message.role == ROLE_USER) {
+                        answeredByReplyTurnSequence[message.turnSequence]
+                    } else {
+                        null
+                    },
                 )
                 nextIndex = index + 1
             }
@@ -368,10 +405,16 @@ internal class JsonlSessionHistoryStore(
             val coveredTurns = state.turnStates.values.filter {
                 it.turnSequence in candidate.fromTurnInclusive..candidate.toTurnInclusive
             }.sortedBy(TurnState::turnSequence)
+            val answeredByReplyTurnSequence = validAnsweredInputReplies(state)
             if (coveredTurns.isEmpty() ||
                 coveredTurns.first().turnSequence != candidate.fromTurnInclusive ||
                 coveredTurns.last().turnSequence != candidate.toTurnInclusive ||
-                coveredTurns.any { it.status != TURN_STATUS_COMPLETED }
+                coveredTurns.any { turn ->
+                    turn.status != TURN_STATUS_COMPLETED &&
+                        answeredByReplyTurnSequence[turn.turnSequence]?.let { replySequence ->
+                            replySequence !in candidate.fromTurnInclusive..candidate.toTurnInclusive
+                        } != false
+                }
             ) {
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
             }
@@ -587,6 +630,14 @@ internal class JsonlSessionHistoryStore(
                         turnSequence = sequence,
                         status = value.string("status"),
                         successfulSilence = value.boolean("successfulSilence"),
+                        answeredInputTurnSequences = value["answeredInputTurnSequences"]?.let { element ->
+                            val values = element as? JsonArray
+                                ?: throw IOException("Session history has an invalid answered input turn list.")
+                            values.mapTo(sortedSetOf<Long>()) { value ->
+                                (value as? JsonPrimitive)?.longOrNull
+                                    ?: throw IOException("Session history has an invalid answered input turn sequence.")
+                            }
+                        }.orEmpty(),
                     ),
                 )
             }
@@ -805,6 +856,38 @@ internal class JsonlSessionHistoryStore(
         )
     }
 
+    private fun validAnsweredInputReplies(state: SessionState): Map<Long, Long> {
+        val historyMessages = state.messagesByPosition.values.filter {
+            it.category == CATEGORY_HISTORY && it.historyVisible
+        }
+        val visibleUserTurns = historyMessages.asSequence()
+            .filter { it.role == ROLE_USER }
+            .mapTo(hashSetOf(), SessionHistoryMessage::turnSequence)
+        val replyTurnsWithHistory = historyMessages.asSequence()
+            .filter {
+                it.role == ROLE_ASSISTANT && it.text.isNotBlank() &&
+                    (it.status == null || it.status == TURN_STATUS_COMPLETED)
+            }
+            .mapTo(hashSetOf(), SessionHistoryMessage::turnSequence)
+        val result = linkedMapOf<Long, Long>()
+        state.turnStates.values
+            .asSequence()
+            .filter { it.status == TURN_STATUS_COMPLETED && !it.successfulSilence }
+            .filter { it.turnSequence in replyTurnsWithHistory }
+            .sortedBy(TurnState::turnSequence)
+            .forEach { reply ->
+                reply.answeredInputTurnSequences
+                    .asSequence()
+                    .filter { inputSequence ->
+                        inputSequence < reply.turnSequence &&
+                            inputSequence in visibleUserTurns &&
+                            state.turnStates[inputSequence]?.status?.let { it in COVERABLE_INPUT_TURN_STATUSES } == true
+                    }
+                    .forEach { inputSequence -> result.putIfAbsent(inputSequence, reply.turnSequence) }
+            }
+        return result
+    }
+
     private fun HistoryCursor.position() = SessionHistoryPosition(turnSequence, messageIndex)
 
     private fun estimateTokens(text: String): Int =
@@ -820,6 +903,7 @@ internal class JsonlSessionHistoryStore(
         val turnSequence: Long,
         val status: String,
         val successfulSilence: Boolean,
+        val answeredInputTurnSequences: Set<Long> = emptySet(),
     )
 
     private data class SessionState(
@@ -861,6 +945,14 @@ internal class JsonlSessionHistoryStore(
         const val TURN_STATUS_TIMED_OUT = "TIMED_OUT"
         const val TURN_STATUS_CONTEXT_LIMIT = "CONTEXT_LIMIT"
         const val TURN_STATUS_OUTPUT_LIMIT = "OUTPUT_LIMIT"
+        val COVERABLE_INPUT_TURN_STATUSES = setOf(
+            TURN_STATUS_INTERRUPTED,
+            TURN_STATUS_FAILED,
+            TURN_STATUS_TIMED_OUT,
+            TURN_STATUS_CONTEXT_LIMIT,
+            TURN_STATUS_OUTPUT_LIMIT,
+            TURN_STATUS_STOPPED,
+        )
         val sessionLocks = ConcurrentHashMap<String, Mutex>()
 
     }

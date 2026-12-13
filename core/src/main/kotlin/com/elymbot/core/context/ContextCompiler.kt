@@ -120,6 +120,8 @@ data class CompiledContext(
     val droppedToolBatchCount: Int,
     /** Bounded, in-memory summary for tool batches omitted earlier in the current turn. */
     val toolBatchSummary: String? = null,
+    /** Unanswered historical inputs that are present in this exact compiled model request. */
+    val includedUnansweredUserInputTurnSequences: Set<Long> = emptySet(),
 )
 
 class ContextLimitExceededException : IllegalStateException("Required model context exceeds the configured input budget.")
@@ -555,6 +557,9 @@ class ContextCompiler(
             estimatedInputTokens = estimated,
             droppedToolBatchCount = droppedToolBatches,
             toolBatchSummary = keptToolBatchSummary,
+            includedUnansweredUserInputTurnSequences = keptTurns
+                .filter(HistoryTurn::hasUnansweredUserInput)
+                .mapTo(linkedSetOf()) { it.sequence },
         )
     }
 
@@ -911,15 +916,16 @@ class ContextCompiler(
     ): CompressionSelection? {
         val recent = turns.takeLast(budget.recentCompleteTurnsToKeep).mapTo(hashSetOf()) { it.sequence }
         val firstBarrier = (protectedSequences + recent).minOrNull()
-        val items = buildList {
+        val turnsEligibleForCompression = turns.filterNot {
+            it.sequence in recent || it.hasUnansweredUserInput || it.records.any(HistoryRecord::truncated) ||
+                (firstBarrier != null && it.sequence >= firstBarrier)
+        }
+        val initialItems = buildList {
             summaries.filter { firstBarrier == null || it.toTurnInclusive < firstBarrier }
                 .forEach { add(CompressionItem.Summary(it)) }
-            turns.filterNot {
-                it.sequence in recent || it.hasUnansweredUserInput || it.records.any(HistoryRecord::truncated) ||
-                    (firstBarrier != null && it.sequence >= firstBarrier)
-            }
-                .forEach { add(CompressionItem.Turn(it)) }
+            turnsEligibleForCompression.forEach { add(CompressionItem.Turn(it)) }
         }.sortedBy { it.fromTurn }
+        val items = initialItems
         if (items.isEmpty()) return null
         val instructionCost = estimateTokens(listOf(systemMessage(COMPRESSION_SUMMARY_INSTRUCTIONS)), emptyList(), validateTokenEstimates)
         val emptyUserMessage = ModelMessage(ModelRole.USER, listOf(Text("")))
@@ -930,8 +936,30 @@ class ContextCompiler(
         )
         if (sourceLimit <= 0) return null
         val selected = mutableListOf<CompressionItem>()
-        for (item in items) {
-            val candidateItems = selected + item
+        var itemIndex = 0
+        while (itemIndex < items.size) {
+            var groupEndIndex = itemIndex
+            var groupHasMissingReply = false
+            while (true) {
+                val coveredReplyItemIndices = (itemIndex..groupEndIndex)
+                    .asSequence()
+                    .mapNotNull { index -> (items[index] as? CompressionItem.Turn)?.turn }
+                    .flatMap { it.coveredReplySequences.asSequence() }
+                    .map { replySequence ->
+                        items.indexOfFirst { replySequence in it.fromTurn..it.toTurn }
+                    }
+                    .toList()
+                if (coveredReplyItemIndices.any { it < itemIndex }) {
+                    groupHasMissingReply = true
+                    break
+                }
+                val expandedGroupEndIndex = maxOf(groupEndIndex, coveredReplyItemIndices.maxOrNull() ?: groupEndIndex)
+                if (expandedGroupEndIndex == groupEndIndex) break
+                groupEndIndex = expandedGroupEndIndex
+            }
+            if (groupHasMissingReply) break
+            val group = items.subList(itemIndex, groupEndIndex + 1)
+            val candidateItems = selected + group
             val candidate = CompressionSelection(
                 summaries = candidateItems.filterIsInstance<CompressionItem.Summary>().map { it.summary },
                 turns = candidateItems.filterIsInstance<CompressionItem.Turn>().map { it.turn },
@@ -945,7 +973,8 @@ class ContextCompiler(
             if (sourceTokens > sourceLimit || instructionCost + materialMessageCost > budget.inputLimitTokens) {
                 break
             }
-            selected += item
+            selected += group
+            itemIndex = groupEndIndex + 1
         }
         if (selected.isEmpty()) return null
         return CompressionSelection(
@@ -1063,6 +1092,9 @@ class ContextCompiler(
     }
 
     private data class HistoryTurn(val sequence: Long, val records: List<HistoryRecord>) {
+        val coveredReplySequences: Set<Long>
+            get() = records.mapNotNullTo(linkedSetOf(), HistoryRecord::answeredByReplyTurnSequence)
+
         val hasUnansweredUserInput: Boolean
             get() {
                 val lastAssistantIndex = records
@@ -1070,6 +1102,7 @@ class ContextCompiler(
                     .maxOfOrNull(HistoryRecord::messageIndex) ?: Int.MIN_VALUE
                 return records.any { record ->
                     record.role == HistoryRole.USER && !record.successfulSilence &&
+                        record.answeredByReplyTurnSequence == null &&
                         record.messageIndex > lastAssistantIndex
                 }
             }

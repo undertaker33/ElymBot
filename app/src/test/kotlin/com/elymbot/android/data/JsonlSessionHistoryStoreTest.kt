@@ -4,7 +4,21 @@ import com.elymbot.core.contract.HistoryDirection
 import com.elymbot.core.contract.HistoryReadRequest
 import com.elymbot.core.contract.HistorySummaryCandidate
 import com.elymbot.core.contract.HistoryTurnRange
+import com.elymbot.core.contract.CapabilityStatus
+import com.elymbot.core.contract.ModelCapabilityReport
+import com.elymbot.core.contract.ModelFinishReason
+import com.elymbot.core.contract.ModelGateway
+import com.elymbot.core.contract.ModelReference
+import com.elymbot.core.contract.ModelRequest
+import com.elymbot.core.contract.ModelResponse
+import com.elymbot.core.contract.PersonaPrompt
 import com.elymbot.core.contract.SummaryCommitResult
+import com.elymbot.core.context.ContextBudget
+import com.elymbot.core.context.ContextCompactionNoChangeReason
+import com.elymbot.core.context.ContextCompactionResult
+import com.elymbot.core.context.ContextCompiler
+import com.elymbot.core.context.ContextOperationRequest
+import com.elymbot.core.context.DefaultModelContextBudgetProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -148,6 +162,261 @@ class JsonlSessionHistoryStoreTest {
         assertTrue(
             store.commit(candidate.copy(fromTurnInclusive = 2)) is SummaryCommitResult.RejectedStaleCoverage,
         )
+    }
+
+    @Test
+    fun retryCoverageAllowsCompactionThroughAnsweredFailedTurnsAndStopsAtUncoveredTurn() = runBlocking {
+        val root = temporaryFolder.newFolder("retry-coverage-compaction")
+        val store = store(root)
+        val inputOne = "failed input one " + "a".repeat(180)
+        val inputTwo = "failed input two " + "b".repeat(180)
+        val retryInput = "retry input three " + "c".repeat(180)
+        val retryReply = "retry reply " + "d".repeat(2_400)
+        val unansweredInput = "unretried failed input four"
+
+        store.appendTurnState("main", 1, "FAILED")
+        store.appendMessage(message("u1", 1, 0, "USER", inputOne))
+        store.appendTurnState("main", 2, "FAILED")
+        store.appendMessage(message("u2", 2, 0, "USER", inputTwo))
+        store.appendMessage(message("u3", 3, 0, "USER", retryInput))
+        store.appendMessage(message("a3", 3, 1, "ASSISTANT", retryReply))
+        store.appendTurnState(
+            "main",
+            3,
+            "COMPLETED",
+            answeredInputTurnSequences = setOf(1L, 2L),
+        )
+        store.appendTurnState("main", 4, "FAILED")
+        store.appendMessage(message("u4", 4, 0, "USER", unansweredInput))
+        val originalMessages = store.messages("main")
+
+        val linkedHistory = store.read(
+            HistoryReadRequest(
+                sessionId = "main",
+                upperBoundExclusive = 5,
+                direction = HistoryDirection.OLDEST_TO_NEWEST,
+                pageSize = 32,
+                tokenBudget = 4_000,
+            ),
+        ).records
+        assertEquals(3L, linkedHistory.single { it.messageId == "u1" }.answeredByReplyTurnSequence)
+        assertEquals(3L, linkedHistory.single { it.messageId == "u2" }.answeredByReplyTurnSequence)
+        assertTrue(linkedHistory.single { it.messageId == "u4" }.answeredByReplyTurnSequence == null)
+
+        assertEquals(
+            SummaryCommitResult.RejectedStaleCoverage,
+            store.commit(HistorySummaryCandidate("main", 1, 2, "candidate without its reply")),
+        )
+        assertEquals(
+            SummaryCommitResult.RejectedStaleCoverage,
+            store.commit(HistorySummaryCandidate("main", 1, 4, "candidate crosses unretried failure")),
+        )
+
+        val operationRequest = ContextOperationRequest(
+            sessionId = "main",
+            historyUpperBoundExclusive = 5,
+            model = ModelReference("test-service", "test-model"),
+            persona = PersonaPrompt("test-persona", "Test persona", ""),
+        )
+        var limitedBudgetCalls = 0
+        val limitedBudgetGateway = object : ModelGateway {
+            override suspend fun listModels(serviceId: String): List<String> = emptyList()
+
+            override suspend fun probe(model: ModelReference): ModelCapabilityReport = ModelCapabilityReport(
+                model = model,
+                availability = CapabilityStatus.UNKNOWN,
+                vision = CapabilityStatus.UNKNOWN,
+                structuredToolCalls = CapabilityStatus.UNKNOWN,
+            )
+
+            override suspend fun complete(request: ModelRequest): ModelResponse {
+                limitedBudgetCalls += 1
+                return ModelResponse("This linked group should not fit.", ModelFinishReason.STOP)
+            }
+        }
+        val limitedBudgetResult = ContextCompiler(
+            historyReader = store,
+            summaryStore = store,
+            modelGateway = limitedBudgetGateway,
+            budgetProvider = DefaultModelContextBudgetProvider(
+                ContextBudget(
+                    contextWindowTokens = 1_200,
+                    outputReserveTokens = 300,
+                    safetyMarginTokens = 300,
+                    recentCompleteTurnsToKeep = 0,
+                ),
+            ),
+        ).compactHistory(operationRequest)
+        assertEquals(
+            ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.NO_SAFE_PREFIX),
+            limitedBudgetResult,
+        )
+        assertEquals("An oversized reply-linked group must not be split before summary creation", 0, limitedBudgetCalls)
+        assertTrue(store.read("main", 5).isEmpty())
+
+        val summaryRequests = mutableListOf<ModelRequest>()
+        val gateway = object : ModelGateway {
+            override suspend fun listModels(serviceId: String): List<String> = emptyList()
+
+            override suspend fun probe(model: ModelReference): ModelCapabilityReport = ModelCapabilityReport(
+                model = model,
+                availability = CapabilityStatus.UNKNOWN,
+                vision = CapabilityStatus.UNKNOWN,
+                structuredToolCalls = CapabilityStatus.UNKNOWN,
+            )
+
+            override suspend fun complete(request: ModelRequest): ModelResponse {
+                summaryRequests += request
+                return ModelResponse("Earlier failed inputs and their successful retry reply.", ModelFinishReason.STOP)
+            }
+        }
+        val compiler = ContextCompiler(
+            historyReader = store,
+            summaryStore = store,
+            modelGateway = gateway,
+            budgetProvider = DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 0)),
+        )
+        val result = compiler.compactHistory(operationRequest)
+
+        assertTrue(result is ContextCompactionResult.Compacted)
+        val compacted = result as ContextCompactionResult.Compacted
+        assertEquals(1L, compacted.fromTurnInclusive)
+        assertEquals(3L, compacted.toTurnInclusive)
+        assertEquals(1, summaryRequests.size)
+        val summaryInput = summaryRequests.single().messages
+            .flatMap { it.content }
+            .filterIsInstance<com.elymbot.core.contract.ModelContentPart.Text>()
+            .joinToString("\n") { it.value }
+        assertTrue(summaryInput.contains(inputOne))
+        assertTrue(summaryInput.contains(inputTwo))
+        assertTrue(summaryInput.contains(retryReply))
+        assertFalse(summaryInput.contains(unansweredInput))
+        assertEquals(originalMessages, store.messages("main"))
+        assertEquals(listOf("u1", "u2", "u3", "a3", "u4"), store.messages("main").map { it.id })
+        assertEquals(1, store.read("main", 5).size)
+        assertEquals(1L, store.read("main", 5).single().fromTurnInclusive)
+        assertEquals(3L, store.read("main", 5).single().toTurnInclusive)
+
+        val turnStateEvents = root.listFiles().orEmpty().single().readLines()
+            .filter { it.contains("\"type\":\"turn_state\"") }
+        assertEquals(1, turnStateEvents.count { it.contains("\"turnSequence\":1") && it.contains("\"status\":\"FAILED\"") })
+        assertEquals(1, turnStateEvents.count { it.contains("\"turnSequence\":2") && it.contains("\"status\":\"FAILED\"") })
+    }
+
+    @Test
+    fun retryCoverageRequiresCompletedNonSilentAssistantReplyAndStaysSessionScoped() = runBlocking {
+        val store = store(temporaryFolder.newFolder("retry-coverage-scope"))
+        store.appendTurnState("main", 1, "FAILED")
+        store.appendMessage(message("main-u1", 1, 0, "USER", "main failed input"))
+        store.appendTurnState("main", 2, "COMPLETED")
+        store.appendMessage(message("main-u2", 2, 0, "USER", "ordinary later input"))
+        store.appendMessage(message("main-a2", 2, 1, "ASSISTANT", "ordinary later reply"))
+        store.appendTurnState("main", 3, "FAILED")
+        store.appendMessage(message("main-u3", 3, 0, "USER", "failed retry input"))
+        store.appendTurnState("main", 4, "COMPLETED", successfulSilence = true)
+        store.appendMessage(message("main-u4", 4, 0, "USER", "successful silent input"))
+
+        store.appendTurnState("other", 1, "FAILED")
+        store.appendMessage(message("other-u1", 1, 0, "USER", "other session failed input", "other"))
+        store.appendMessage(message("other-u2", 2, 0, "USER", "other session retry input", "other"))
+        store.appendMessage(message("other-a2", 2, 1, "ASSISTANT", "other session retry reply", "other"))
+        store.appendTurnState("other", 2, "COMPLETED", answeredInputTurnSequences = setOf(1L))
+
+        store.appendTurnState("no-reply", 1, "FAILED")
+        store.appendMessage(message("no-reply-u1", 1, 0, "USER", "source with no reply", "no-reply"))
+        store.appendMessage(message("no-reply-u2", 2, 0, "USER", "completion without assistant", "no-reply"))
+        store.appendTurnState("no-reply", 2, "COMPLETED", answeredInputTurnSequences = setOf(1L))
+
+        val mainHistory = store.read(
+            HistoryReadRequest("main", 5, direction = HistoryDirection.OLDEST_TO_NEWEST, pageSize = 16, tokenBudget = 1_000),
+        ).records
+        val otherHistory = store.read(
+            HistoryReadRequest("other", 3, direction = HistoryDirection.OLDEST_TO_NEWEST, pageSize = 16, tokenBudget = 1_000),
+        ).records
+        val noReplyHistory = store.read(
+            HistoryReadRequest("no-reply", 3, direction = HistoryDirection.OLDEST_TO_NEWEST, pageSize = 16, tokenBudget = 1_000),
+        ).records
+        assertTrue(mainHistory.single { it.messageId == "main-u1" }.answeredByReplyTurnSequence == null)
+        assertTrue(mainHistory.single { it.messageId == "main-u3" }.answeredByReplyTurnSequence == null)
+        assertTrue(mainHistory.single { it.messageId == "main-u4" }.answeredByReplyTurnSequence == null)
+        assertTrue(mainHistory.single { it.messageId == "main-u4" }.successfulSilence)
+        assertEquals(2L, otherHistory.single { it.messageId == "other-u1" }.answeredByReplyTurnSequence)
+        assertTrue(noReplyHistory.single { it.messageId == "no-reply-u1" }.answeredByReplyTurnSequence == null)
+    }
+
+    @Test
+    fun stoppedInputRemainsStoppedWhileAnExplicitSuccessfulReplyMakesItCompactable() = runBlocking {
+        val root = temporaryFolder.newFolder("stopped-input-coverage")
+        val store = store(root)
+        val stoppedInput = "stopped input was included in a later successful model request " + "s".repeat(200)
+        val replyText = "successful reply to the stopped input " + "r".repeat(200)
+        val uncoveredStoppedInput = "a stopped input without a later reply"
+
+        store.appendTurnState("main", 1, "STOPPED")
+        store.appendMessage(message("u1", 1, 0, "USER", stoppedInput))
+        store.appendMessage(message("u2", 2, 0, "USER", "replying turn input"))
+        store.appendMessage(message("a2", 2, 1, "ASSISTANT", replyText))
+        store.appendTurnState("main", 2, "COMPLETED", answeredInputTurnSequences = setOf(1L))
+        store.appendTurnState("main", 3, "STOPPED")
+        store.appendMessage(message("u3", 3, 0, "USER", uncoveredStoppedInput))
+        val originalMessages = store.messages("main")
+
+        val linkedHistory = store.read(
+            HistoryReadRequest(
+                sessionId = "main",
+                upperBoundExclusive = 4,
+                direction = HistoryDirection.OLDEST_TO_NEWEST,
+                pageSize = 16,
+                tokenBudget = 2_000,
+            ),
+        ).records
+        assertEquals(2L, linkedHistory.single { it.messageId == "u1" }.answeredByReplyTurnSequence)
+        assertTrue(linkedHistory.single { it.messageId == "u1" }.status == com.elymbot.core.contract.HistoryMessageStatus.COMPLETE)
+        assertTrue(linkedHistory.single { it.messageId == "u3" }.answeredByReplyTurnSequence == null)
+
+        val gateway = object : ModelGateway {
+            override suspend fun listModels(serviceId: String): List<String> = emptyList()
+
+            override suspend fun probe(model: ModelReference): ModelCapabilityReport = ModelCapabilityReport(
+                model = model,
+                availability = CapabilityStatus.UNKNOWN,
+                vision = CapabilityStatus.UNKNOWN,
+                structuredToolCalls = CapabilityStatus.UNKNOWN,
+            )
+
+            override suspend fun complete(request: ModelRequest): ModelResponse =
+                ModelResponse("A stopped input with its successful reply.", ModelFinishReason.STOP)
+        }
+        val result = ContextCompiler(
+            historyReader = store,
+            summaryStore = store,
+            modelGateway = gateway,
+            budgetProvider = DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 0)),
+        ).compactHistory(
+            ContextOperationRequest(
+                sessionId = "main",
+                historyUpperBoundExclusive = 4,
+                model = ModelReference("test-service", "test-model"),
+                persona = PersonaPrompt("test-persona", "Test persona", ""),
+            ),
+        )
+
+        assertTrue(result is ContextCompactionResult.Compacted)
+        val compacted = result as ContextCompactionResult.Compacted
+        assertEquals(1L, compacted.fromTurnInclusive)
+        assertEquals(2L, compacted.toTurnInclusive)
+        assertEquals(originalMessages, store.messages("main"))
+        assertEquals(1L, store.read("main", 4).single().fromTurnInclusive)
+        assertEquals(2L, store.read("main", 4).single().toTurnInclusive)
+        assertTrue(
+            store.commit(HistorySummaryCandidate("main", 3, 3, "uncovered stopped input")) is
+                SummaryCommitResult.RejectedStaleCoverage,
+        )
+
+        val turnStateEvents = root.listFiles().orEmpty().single().readLines()
+            .filter { it.contains("\"type\":\"turn_state\"") }
+        assertEquals(1, turnStateEvents.count { it.contains("\"turnSequence\":1") && it.contains("\"status\":\"STOPPED\"") })
+        assertEquals(1, turnStateEvents.count { it.contains("\"turnSequence\":3") && it.contains("\"status\":\"STOPPED\"") })
     }
 
     @Test

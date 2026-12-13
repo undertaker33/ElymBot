@@ -179,6 +179,8 @@ sealed interface AgentEvent {
         val failure: AgentFailure? = null,
         /** True only when an opted-in turn completed permitted empty STOP without a Reply attempt. */
         val successfulSilence: Boolean = false,
+        /** Historical unanswered inputs actually included in a completed, non-silent reply request. */
+        val answeredHistoryInputTurnSequences: Set<Long> = emptySet(),
     ) : AgentEvent
 }
 
