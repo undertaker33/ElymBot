@@ -175,12 +175,13 @@
 | A2-14 只读文件 | 未验 | 本轮无正式只读工具路径授权、越界拒绝、分页或取消验证。 |
 | A2-15 大结果缓存 | 未验 | 本轮无大结果引用回读、活跃引用保护及闲置回收验证。 |
 | A2-16 回执 | 通过，可勾选 | 既有 `delivery` 组覆盖成功送达、失败和未知外部状态；目标列表失败项修正后 `reply-int2.log` 的 `#newTurnHidesCancelledAppReceiptFromInterruptedPreviousTurnAndKeepsOtherStates` 返回 `STATUS_CODE 0`。`controls-receipts3` 的 `#lateDeliveryCallbackAfterCheckpointRollbackAndReopenCannotReviveRetiredReply` 与 `#reopenedServiceDrainsRecoveredPendingAppTranscriptExactlyOnce` 均返回 `STATUS_CODE 0`，补齐迟到回执不可复活和重开后只释放一次。细节见 [W03 A2-16 回执 Feedback](W03-A2-回执反馈.md)。 |
-| A2-17 后台运行 | 未验 | 本轮没有后台服务、锁屏恢复或停止后不自启验证；A2-01 电池设置页操作不替代后台运行验收。 |
+| A2-17 后台运行 | 通过，可勾选 | Flyme Android 16 / API 36 隔离用户中签名 Alpha.2 候选两轮从正式入口启动市场 QQ 插件至等待扫码；锁屏恢复、两轮停止后服务和进程树退出均通过。首轮停止后手动重启成功；第二轮停止后观察超过 60 秒未自行恢复，期间未再次手动启动。具体过程见 [W05 A2-17 后台运行复验](W05-A2-后台通知验收-feedback.md)。 |
 | A2-18 通知 | 通过，可勾选 | Flyme Android 16 / API 36 隔离用户中，`A2BackgroundNotificationDeviceTest#realNotificationHostPostsMergedEventsAndRespectsVisibleSession` 验证 Android 活跃通知合并、前台查看目标会话时抑制、查看 A 时 B 的两条事件合并发布；45 秒观察窗口确认后台及锁屏各显示两组通知。独立锁屏选择器设置 `isAppVisible=true, visibleSessionId=A`，锁屏时投递 A 两条并断言 `number=2`，点亮未解锁时系统显示一组消息。`PlatformNotificationActivityRouteTest` 三项均通过，冷启动和热 PendingIntent 实际进入对应合成会话聊天界面，非法 URI 不创建路由。计数修正和候选证据见 [W05 A2-18 通知与路由复验 Feedback](W05-A2-通知路由复验-feedback.md)。 |
 | A2-19 本地预检 | 通过，可勾选 | Android 16 / API 36 真机从「设置 → 常见问题 → 问题诊断」进入，无模型时显示模型、通知权限和电池三项待处理及配置入口。`DiagnosticPipelineTest#localRefreshAndExportDoNotCallTheModel` 与诊断快照/会话隔离代码核对支持本地预检不请求模型、不写聊天历史；`DiagnosticsPageTest#missingModelDisablesSmartDiagnosisWhileExportActionsAndHandleLifecycleWork` 复验无模型禁用状态。 |
 | A2-20 智能诊断 | 通过，可勾选 | `DiagnosticsPageTest#smartDiagnosisCallsModelOnlyOnExplicitButtonClickAndRendersInlineResult` 在记录网关下验证只有点击才请求且结果留在诊断页；`DiagnosticPipelineTest#smartDiagnosisUsesOneRedactedToolFreeTextRequestAndBoundsConclusion` 验证单次脱敏、无工具请求和有界结论。诊断服务与会话历史隔离；无模型状态由前述页面选择器覆盖。此处使用记录网关，不是外部真实模型验收。 |
 | A2-21 诊断导出 | 通过，可勾选 | Android 16 / API 36 真机预览 ZIP 为 799 B，含 `diagnostics.md` 882 B 与 `runtime.log` 0 B；解包 CRC 正常，敏感信息筛查仅见时间戳。SAF 实际保存文件为 799 B，完成核对后删除。`DiagnosticsPageTest#missingModelDisablesSmartDiagnosisWhileExportActionsAndHandleLifecycleWork` 覆盖保存、复制 Markdown、Issue 预填和分享入口；`AndroidDiagnosticExportServiceTest#sharedExportSurvivesHandleReleaseAndCleanupForDelayedProviderRead` 覆盖分享 URI/句柄生命周期。页面动作使用记录适配器；Issue 和分享仅验证入口，没有外发或提交。 |
 | A2-22 缓存底层 | 未验 | 本轮未并发覆盖工具、附件、日志/容器和诊断导出引用的缓存保护与回收。 |
+| A2-23 正式覆盖升级 | 部分通过，待更新说明复核 | 签名 Alpha.2 覆盖 Alpha.1 后，版本、聊天、设置、定时任务及插件数据复核通过；更新说明与最终制品的一致性待最后同步和复核，暂不关闭。详见 [W07 A2 覆盖升级复验 Feedback](W07-A2-覆盖升级-feedback.md)。 |
 
 ### A2-01 电池设置页补充证据
 
@@ -238,3 +239,9 @@
 - Android 16 / API 36 Flyme 隔离用户运行 `ReplyHostIntegrationTest#detailedMultiMessageReplyAndEmbeddedAskUserSurviveReopeningTheChat`，`OK (1 test)`，无跳过。由正式 `MainActivity` 输入，经 App `uiService`、`RoomReplySubmitter` 和 JSONL，脚本模型依次产生两段独立 Markdown 回复及 AskUser。Room/JSONL 内容、消息 ID 和顺序在离开并重开会话后稳定；详细 A/B/C 问题没有重复选项或 `Suggested options`，仍可回答。与 W01/W02/W06 分层证据合并后，A2-02 通过，可勾选。
 - 同一正式页面回放核对 Markdown 标题、列表、链接地址、代码块及顺序；W06 Android 16 / API 36 `ChatMarkdownUiTest#longPressCopiesOnlySelectedRenderedMarkdownWord`（reply-int4）已验证生产 `MessageBubble` 的真实文字选择和标准 Copy 仅得所选 `bold`。结合完整原文复制选择器，A2-03 通过，可勾选。局部选区测试直接以生产气泡组件组成 UI，未走完整聊天页面手势；厂商原生文本菜单布局未验证。测试使用脚本模型，不是真实 LLM；本轮候选 APK 哈希未记录。
 - 具体断言和证据粒度见 [W03 A2-02/03 聊天回放 Feedback](W03-A2-聊天回放-feedback.md)、[W01 多段回复与 AskUser Feedback](W01-A2-多段回复-feedback.md)、[W02 追问状态投影 Feedback](W02-A05-追问状态投影-feedback.md) 与 [W06 Markdown 选区 Feedback](W06-A2-聊天渲染-feedback.md)。
+
+## 2026-12-13 · A2-17/A2-23 签名候选设备复验
+
+- 候选生产代码基线 `8f6a6d6`；官方 Alpha 签名 App `0.3.0-alpha.2`（versionCode `7`），SHA-256 `E56F1F379DD9FE366CB63DBF406B958EB067BB9ABF1F8883B0D5061FB1AB96AC`。使用 Flyme Android 16 隔离用户及市场 QQ 插件 `0.2.0-alpha.1`；未登录 QQ。设备操作结束后已切回原用户，仅卸载 T03 隔离用户中的三个测试包；原用户和隔离用户均无 Debug、AndroidTest 或 Alpha 包，长期 QA 用户保留。
+- **A2-17**：两轮从正式平台入口启动至等待扫码。首轮 Home、熄屏锁屏 10 秒期间静默服务 `103` 和 guest 进程树仍在，解锁后恢复等待扫码。两轮一键停止后系统服务消失，按 UID 检查只剩宿主 App 主进程，`libproot.so`、`bash`、`Xvfb`、`qq` 均退出；第一轮停止后手动重启成功。第二轮停止后观察超过 60 秒，服务没有重启，UID 进程列表仍只有宿主；观察期间未再次手动启动。A2-17 通过，可勾选；临时目录租约释放由 W05 的 JVM 测试覆盖，正式包未读取 App 私有目录。
+- **A2-23**：从 Alpha.1 以同签名覆盖安装该 Alpha.2 候选；版本与聊天、设置、定时任务和已安装插件数据均通过核对。覆盖升级的具体操作、前后状态和制品证据见 [W07 A2 覆盖升级复验 Feedback](W07-A2-覆盖升级-feedback.md)。更新说明尚待最终同步并与候选核对，因此 A2-23 仍未关闭；该设备验证不代表发布或用户验收。

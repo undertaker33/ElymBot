@@ -40,3 +40,11 @@
 - JVM 定向检查：总控运行 `:app:testDebugUnitTest --tests com.elymbot.android.runtime.container.ProotGuestProcessTest --offline`，7/7 通过、无跳过。覆盖退出清理、精确 PID 信号、`SIGQUIT` 到 `SIGKILL` 升级、身份不符时不发信号且不释放租约，以及 `/proc/<pid>/stat` 含右括号进程名时的 starttime 解析。该结果是宿主 JVM 合成进程检查，不证明 Android 设备上的 Linux 信号行为。
 - AndroidTest：`A2BackgroundNotificationDeviceTest#syntheticPlatformForegroundServiceSurvivesOptionalObservationThenStopsWithoutRestart` 经 `notify3` 在 Flyme Android 16 / API 36 隔离用户运行，`STATUS_CODE 0`。此用例使用合成平台运行投影，只证明真实 Android 前台服务的状态转换，不覆盖正式插件状态投影、PRoot 容器停止或 Android 进程树。
 - A2-17 真机关闭项待复验：使用包含此修复的候选，从正式平台入口启动市场 QQ 插件并停留在等待扫码状态；确认一键停止后前台服务、平台和容器状态一致，目标 PID 及其 guest 进程均已退出，临时目录租约释放，且等待期间不自行恢复。未完成该设备复验前不以合成前台服务结果关闭 A2-17。
+
+#### 修复后签名候选设备复验（2026-12-13）
+
+- 候选身份：生产代码基线 `8f6a6d6`，官方 Alpha 签名 App `0.3.0-alpha.2`（versionCode `7`），SHA-256 `E56F1F379DD9FE366CB63DBF406B958EB067BB9ABF1F8883B0D5061FB1AB96AC`；市场 QQ 插件 `0.2.0-alpha.1`。在 Flyme Android 16 隔离用户从 Alpha.1 同签名覆盖安装。
+- 正式平台入口两轮启动均到达等待扫码。首轮回到 Home、熄屏并锁屏 10 秒时，平台仍为运行态，静默前台服务 `103` 存在，guest 进程树仍活；解锁后正式页面恢复等待扫码状态。
+- 两轮均从正式入口一键停止：页面显示停止、系统前台服务消失；按 App UID 检查时仅剩宿主 App 主进程，`libproot.so`、`bash`、`Xvfb` 和 `qq` 均已退出。第一轮停止后手动再次启动成功，并再次到达等待扫码。
+- 第二轮停止后连续观察超过 60 秒，系统未重新启动前台服务，按 UID 检查仍仅有宿主进程；未自行恢复。观察期间没有再次手动启动。A2-17 设备验收通过。
+- 临时目录租约释放由 `ProotGuestProcessTest` JVM 测试覆盖；正式包本轮不读取 App 私有目录。复验结束后已切回原用户，仅卸载 T03 隔离用户中的三个测试包；原用户和隔离用户均无 Debug、AndroidTest 或 Alpha 包，长期 QA 用户保留。
