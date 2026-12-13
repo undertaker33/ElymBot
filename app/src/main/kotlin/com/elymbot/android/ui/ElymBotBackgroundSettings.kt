@@ -55,12 +55,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -206,6 +208,22 @@ internal class BackgroundSettingsUiController(
 
     private var nextFeedbackId by mutableLongStateOf(1L)
 
+    private enum class BatteryReturn { IDLE, WAITING_FOR_BLUR, WAITING_FOR_FOCUS }
+
+    private var batteryReturn = BatteryReturn.IDLE
+
+    fun onWindowFocusChanged(focused: Boolean, current: Boolean) {
+        // Some settings activities deliver the result and resume before the window returns.
+        if (!current) {
+            batteryReturn = BatteryReturn.IDLE
+        } else if (!focused && batteryReturn == BatteryReturn.WAITING_FOR_BLUR) {
+            batteryReturn = BatteryReturn.WAITING_FOR_FOCUS
+        } else if (focused && batteryReturn == BatteryReturn.WAITING_FOR_FOCUS) {
+            batteryReturn = BatteryReturn.IDLE
+            refresh()
+        }
+    }
+
     fun refresh(notifyUser: Boolean = false) {
         snapshot = port.refresh()
         if (notifyUser) {
@@ -238,6 +256,9 @@ internal class BackgroundSettingsUiController(
             is BackgroundSettingsActionResult.OpenSystemSettings -> {
                 val launched = try {
                     launchSettingsIntent(result.intent)
+                    if (action == BackgroundSettingsAction.OPEN_APP_BATTERY) {
+                        batteryReturn = BatteryReturn.WAITING_FOR_BLUR
+                    }
                     true
                 } catch (_: ActivityNotFoundException) {
                     false
@@ -344,6 +365,13 @@ internal fun rememberBackgroundSettingsController(
     }
     SideEffect {
         refreshRef.value = { controller.refresh(notifyUser = false) }
+    }
+
+    val window = LocalWindowInfo.current
+    LaunchedEffect(window, controller, current) {
+        snapshotFlow { window.isWindowFocused }.collect { focused ->
+            controller.onWindowFocusChanged(focused, current)
+        }
     }
 
     var hasPaused by remember(port) { mutableStateOf(false) }

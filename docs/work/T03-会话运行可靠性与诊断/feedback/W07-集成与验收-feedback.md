@@ -184,7 +184,9 @@
 
 ### A2-01 电池设置页补充证据
 
-- 总控在 `0a75461` 独立候选的 Android 设备隔离用户中，从「设置 → 后台运行与权限 → 电池优化」实际点击打开本应用详情，再点“允许后台使用”；系统页显示“优化/无限制”选项。该隔离用户未能成功切换到“无限制”，返回 App 后的状态刷新也未完成，故 A2-01 仍未关闭。
+- 较早一轮总控在 Android 隔离用户中从「设置 → 后台运行与权限 → 电池优化」进入本应用详情；该用户的系统单选项点按未改变状态，返回刷新未完成，因此当时尚未关闭 A2-01。后续双向复验如下。
+- 2026-12-13，Android 16 / API 36 真机从正式 App 同一入口打开本应用系统详情；停留约 8 秒后将调试包加入 Device Idle 白名单并返回，页面自动显示已忽略电池优化；再次打开、停留约 6 秒后移除白名单，返回自动显示仍受电池优化限制。两个方向均不需手动刷新，结束后恢复测试前状态。隔离用户的系统单选按钮仍无法点动，系统状态通过 ADB 改变；验证覆盖 App 入口、系统状态读取和返回刷新，不覆盖用户手动点选系统单选项。
+- `BackgroundSettingsUiTest#rendersSnapshotFieldsLaunchesOnlyOnClickAndRefreshesOnResume` 与 `#batteryReturnRefreshesOnceWhenFocusReturnsAfterEarlyResume` 在 `focus2` 仪器轮次通过。后者验证早期 lifecycle resume 不提前消耗等待状态、窗口重新获焦后只补一次静默刷新、后续无关焦点变化不重复刷新。实现无正式环境探针或轮询；页面离开/取消路径由代码在 `current=false` 时清除等待状态，未单独做真机取消验证。详见 [W06 A2-01 电池入口 Feedback](W06-A2-电池入口-feedback.md)。
 
 ## 2026-12-12 · AskUser、回执与 Markdown 复验证据
 

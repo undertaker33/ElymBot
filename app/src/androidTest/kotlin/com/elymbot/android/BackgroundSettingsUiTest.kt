@@ -8,6 +8,8 @@ import com.elymbot.android.runtime.background.APP_BATTERY_SETTINGS
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
@@ -63,31 +65,7 @@ class BackgroundSettingsUiTest {
 
     @Test
     fun rendersSnapshotFieldsLaunchesOnlyOnClickAndRefreshesOnResume() {
-        val port = TestBackgroundSettingsPort(
-            initial = AndroidBackgroundSettingsSnapshot(
-                notificationPermission = BackgroundSystemStatus.DISABLED,
-                appNotifications = BackgroundSystemStatus.ENABLED,
-                foregroundServiceChannel = BackgroundSystemStatus.ENABLED,
-                messageNotificationChannel = BackgroundSystemStatus.NOT_CREATED,
-                messageNotificationsEnabled = true,
-                batteryOptimization = BackgroundSystemStatus.BATTERY_OPTIMIZED,
-                appBackgroundRestriction = BackgroundSystemStatus.BACKGROUND_RESTRICTED,
-                vendorAutoStart = BackgroundSystemStatus.UNAVAILABLE,
-                guestProcessLimit = BackgroundSystemStatus.UNAVAILABLE,
-                foregroundRuntimeRequirement = ForegroundRuntimeRequirement.REQUIRED,
-                foregroundService = ForegroundServiceObservation.RUNNING,
-                wakeLock = ForegroundWakeLockObservation.HELD,
-                wakeLockEnabled = true,
-            ),
-            actions = mapOf(
-                BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION to
-                    BackgroundSettingsActionResult.RequestRuntimePermission(Manifest.permission.POST_NOTIFICATIONS),
-                BackgroundSettingsAction.OPEN_APP_BATTERY to
-                    BackgroundSettingsActionResult.OpenSystemSettings(
-                        Intent(APP_BATTERY_SETTINGS, Uri.parse("package:${BuildConfig.APPLICATION_ID}")),
-                    ),
-            ),
-        )
+        val port = batterySettingsPort()
         val launchedPermissions = mutableListOf<String>()
         val launchedIntents = mutableListOf<Intent>()
         var lifecycleOwner: TestLifecycleOwner? = null
@@ -187,6 +165,78 @@ class BackgroundSettingsUiTest {
             ).performScrollTo().assertIsDisplayed()
         }
     }
+
+    @Test
+    fun batteryReturnRefreshesOnceWhenFocusReturnsAfterEarlyResume() {
+        val port = batterySettingsPort()
+        val focused = mutableStateOf(true)
+        lateinit var owner: TestLifecycleOwner
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                owner = TestLifecycleOwner(Lifecycle.State.RESUMED)
+                activity.setContent {
+                    ElymBotTheme(dark = false, reducedMotion = true) {
+                        val window = LocalWindowInfo.current
+                        val testWindow = object : WindowInfo by window {
+                            override val isWindowFocused: Boolean get() = focused.value
+                        }
+                        CompositionLocalProvider(
+                            LocalLifecycleOwner provides owner,
+                            LocalWindowInfo provides testWindow,
+                        ) {
+                            BackgroundSettingsPage(back = {}, port = port, onLaunchSettingsIntent = {})
+                        }
+                    }
+                }
+            }
+            compose.onNodeWithText(label(R.string.elym_bg_battery_optimization))
+                .performScrollTo().performClick()
+            compose.runOnIdle { focused.value = false }
+            compose.waitForIdle()
+            owner.setState(Lifecycle.State.STARTED)
+            owner.setState(Lifecycle.State.RESUMED)
+            compose.waitForIdle()
+            assertEquals(2, port.refreshCount)
+            compose.runOnIdle {
+                port.snapshot = port.snapshot.copy(batteryOptimization = BackgroundSystemStatus.BATTERY_EXEMPT)
+                focused.value = true
+            }
+            compose.onNode(
+                hasText(label(R.string.elym_bg_battery_optimization)) and
+                    hasStateDescription(label(R.string.elym_bg_status_battery_exempt)),
+            ).performScrollTo().assertIsDisplayed()
+            compose.runOnIdle { focused.value = false }
+            compose.runOnIdle { focused.value = true }
+            compose.waitForIdle()
+            assertEquals(3, port.refreshCount)
+        }
+    }
+
+    private fun batterySettingsPort() = TestBackgroundSettingsPort(
+        initial = AndroidBackgroundSettingsSnapshot(
+            notificationPermission = BackgroundSystemStatus.DISABLED,
+            appNotifications = BackgroundSystemStatus.ENABLED,
+            foregroundServiceChannel = BackgroundSystemStatus.ENABLED,
+            messageNotificationChannel = BackgroundSystemStatus.NOT_CREATED,
+            messageNotificationsEnabled = true,
+            batteryOptimization = BackgroundSystemStatus.BATTERY_OPTIMIZED,
+            appBackgroundRestriction = BackgroundSystemStatus.BACKGROUND_RESTRICTED,
+            vendorAutoStart = BackgroundSystemStatus.UNAVAILABLE,
+            guestProcessLimit = BackgroundSystemStatus.UNAVAILABLE,
+            foregroundRuntimeRequirement = ForegroundRuntimeRequirement.REQUIRED,
+            foregroundService = ForegroundServiceObservation.RUNNING,
+            wakeLock = ForegroundWakeLockObservation.HELD,
+            wakeLockEnabled = true,
+        ),
+        actions = mapOf(
+            BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION to
+                BackgroundSettingsActionResult.RequestRuntimePermission(Manifest.permission.POST_NOTIFICATIONS),
+            BackgroundSettingsAction.OPEN_APP_BATTERY to
+                BackgroundSettingsActionResult.OpenSystemSettings(
+                    Intent(APP_BATTERY_SETTINGS, Uri.parse("package:${BuildConfig.APPLICATION_ID}")),
+                ),
+        ),
+    )
 
     @Test
     fun unknownAndUnavailableReportTruthfullyAndSwitchesUpdateThroughPort() {
