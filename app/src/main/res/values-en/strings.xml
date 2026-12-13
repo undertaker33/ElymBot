@@ -431,4 +431,12 @@
     <string name="elym_about_license">Open-source license</string>
     <string name="elym_about_browser_unavailable">No app available to open this link</string>
     <string name="elym_chat_copy_original">Copy original</string>
+    <string name="elym_pause_turn">Pause</string>
+    <string name="elym_resume_turn">Resume</string>
+    <string name="elym_steer_send">Steer turn</string>
+    <string name="elym_steer_resume_send">Resume and steer</string>
+    <string name="elym_cancel_compaction">Cancel compaction</string>
+    <string name="elym_chat_paused">Paused</string>
+    <string name="elym_chat_waiting_answer">Waiting for answer</string>
+    <string name="elym_chat_compacting">Compacting context</string>
 </resources>

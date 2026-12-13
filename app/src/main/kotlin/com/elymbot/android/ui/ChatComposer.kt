@@ -2,10 +2,19 @@ package com.elymbot.android.ui
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -19,7 +28,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -219,5 +233,304 @@ internal fun ChatComposer(
                 sendAction()
             }
         }
+    }
+}
+
+internal enum class ChatTurnMode {
+    Idle,
+    Running,
+    Paused,
+    WaitingAnswer,
+    Compacting,
+}
+
+internal enum class ChatComposerActionKind {
+    SendMessage,
+    SendAskUserAnswer,
+    SendStatusCommand,
+    StopTurn,
+    StopDelivery,
+    PauseTurn,
+    ResumeTurn,
+    SteerTurn,
+    ResumeAndSteerTurn,
+    CancelCompaction,
+}
+
+internal data class ChatComposerAction(
+    val kind: ChatComposerActionKind,
+    val enabled: Boolean,
+    val primary: Boolean,
+    val soft: Boolean = false,
+)
+
+internal data class ChatComposerControlState(
+    val mode: ChatTurnMode,
+    val attachmentsEnabled: Boolean,
+    val leftAction: ChatComposerAction?,
+    val rightAction: ChatComposerAction?,
+    val imeSubmitAction: ChatComposerActionKind?,
+) {
+    val activeTurn: Boolean
+        get() = mode == ChatTurnMode.Running || mode == ChatTurnMode.Paused || mode == ChatTurnMode.WaitingAnswer
+
+    val blocksSessionMutation: Boolean
+        get() = activeTurn || mode == ChatTurnMode.Compacting
+}
+
+internal fun isExactStatusSlashCommand(
+    trimmedText: String,
+    commandNames: Map<ChatCommand, String>,
+): Boolean {
+    val statusName = commandNames[ChatCommand.Status]?.takeIf { it.isNotBlank() } ?: return false
+    return trimmedText == "/$statusName"
+}
+
+internal fun resolveChatComposerControlState(
+    conversation: Conversation,
+    isWritableConversation: Boolean,
+    writable: Boolean,
+    hasActiveDelivery: Boolean,
+    draftText: String,
+    hasImage: Boolean,
+    commandNames: Map<ChatCommand, String>,
+    submitting: Boolean,
+    controlling: Boolean,
+    stopping: Boolean,
+): ChatComposerControlState {
+    val trimmedText = draftText.trim()
+    val hasText = trimmedText.isNotEmpty()
+    val statusCommand = hasText && isExactStatusSlashCommand(trimmedText, commandNames)
+    val canMutateControl = writable && !submitting && !controlling && !stopping
+    val canStop = writable && !stopping
+
+    if (!isWritableConversation) {
+        return ChatComposerControlState(
+            mode = ChatTurnMode.Idle,
+            attachmentsEnabled = true,
+            leftAction = null,
+            rightAction = ChatComposerAction(
+                kind = ChatComposerActionKind.SendMessage,
+                enabled = false,
+                primary = true,
+            ),
+            imeSubmitAction = null,
+        )
+    }
+
+    if (conversation.compacting) {
+        return ChatComposerControlState(
+            mode = ChatTurnMode.Compacting,
+            attachmentsEnabled = false,
+            leftAction = null,
+            rightAction = ChatComposerAction(
+                kind = ChatComposerActionKind.CancelCompaction,
+                enabled = canStop && conversation.canStopCompaction,
+                primary = false,
+                soft = true,
+            ),
+            imeSubmitAction = null,
+        )
+    }
+
+    if (conversation.canAnswerAskUser) {
+        val canSendAnswer = canMutateControl && hasText
+        return ChatComposerControlState(
+            mode = ChatTurnMode.WaitingAnswer,
+            attachmentsEnabled = false,
+            leftAction = ChatComposerAction(
+                kind = ChatComposerActionKind.StopTurn,
+                enabled = canStop,
+                primary = false,
+                soft = true,
+            ),
+            rightAction = ChatComposerAction(
+                kind = ChatComposerActionKind.SendAskUserAnswer,
+                enabled = canSendAnswer,
+                primary = true,
+            ),
+            imeSubmitAction = if (canSendAnswer) ChatComposerActionKind.SendAskUserAnswer else null,
+        )
+    }
+
+    if (conversation.canResumeTurn) {
+        val rightKind = when {
+            statusCommand -> ChatComposerActionKind.SendStatusCommand
+            hasText && conversation.canSteerTurn -> ChatComposerActionKind.ResumeAndSteerTurn
+            else -> ChatComposerActionKind.ResumeTurn
+        }
+        val imeAction = when (rightKind) {
+            ChatComposerActionKind.SendStatusCommand,
+            ChatComposerActionKind.ResumeAndSteerTurn,
+            -> if (canMutateControl) rightKind else null
+            else -> null
+        }
+        return ChatComposerControlState(
+            mode = ChatTurnMode.Paused,
+            attachmentsEnabled = false,
+            leftAction = ChatComposerAction(
+                kind = ChatComposerActionKind.StopTurn,
+                enabled = canStop,
+                primary = false,
+                soft = true,
+            ),
+            rightAction = ChatComposerAction(
+                kind = rightKind,
+                enabled = canMutateControl,
+                primary = true,
+            ),
+            imeSubmitAction = imeAction,
+        )
+    }
+
+    if (conversation.generating || conversation.canPauseTurn || conversation.canSteerTurn) {
+        val rightKind = when {
+            statusCommand -> ChatComposerActionKind.SendStatusCommand
+            hasText && conversation.canSteerTurn -> ChatComposerActionKind.SteerTurn
+            conversation.canPauseTurn -> ChatComposerActionKind.PauseTurn
+            else -> null
+        }
+        val imeAction = when (rightKind) {
+            ChatComposerActionKind.SendStatusCommand,
+            ChatComposerActionKind.SteerTurn,
+            -> if (canMutateControl) rightKind else null
+            else -> null
+        }
+        return ChatComposerControlState(
+            mode = ChatTurnMode.Running,
+            attachmentsEnabled = false,
+            leftAction = ChatComposerAction(
+                kind = ChatComposerActionKind.StopTurn,
+                enabled = canStop,
+                primary = rightKind == null,
+                soft = rightKind != null,
+            ),
+            rightAction = rightKind?.let { kind ->
+                ChatComposerAction(
+                    kind = kind,
+                    enabled = canMutateControl,
+                    primary = true,
+                )
+            },
+            imeSubmitAction = imeAction,
+        )
+    }
+
+    val canSendIdle = canMutateControl && (hasText || hasImage)
+    return ChatComposerControlState(
+        mode = ChatTurnMode.Idle,
+        attachmentsEnabled = true,
+        leftAction = if (hasActiveDelivery) {
+            ChatComposerAction(
+                kind = ChatComposerActionKind.StopDelivery,
+                enabled = canStop,
+                primary = false,
+                soft = true,
+            )
+        } else {
+            null
+        },
+        rightAction = ChatComposerAction(
+            kind = ChatComposerActionKind.SendMessage,
+            enabled = canSendIdle,
+            primary = true,
+        ),
+        imeSubmitAction = if (canSendIdle) ChatComposerActionKind.SendMessage else null,
+    )
+}
+
+@Composable
+internal fun ComposerTurnActionButton(
+    action: ChatComposerAction,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val label = stringResource(
+        when (action.kind) {
+            ChatComposerActionKind.SendMessage,
+            ChatComposerActionKind.SendAskUserAnswer,
+            ChatComposerActionKind.SendStatusCommand,
+            -> R.string.elym_send
+            ChatComposerActionKind.StopTurn -> R.string.elym_stop
+            ChatComposerActionKind.StopDelivery -> R.string.elym_stop_delivery
+            ChatComposerActionKind.PauseTurn -> R.string.elym_pause_turn
+            ChatComposerActionKind.ResumeTurn -> R.string.elym_resume_turn
+            ChatComposerActionKind.SteerTurn -> R.string.elym_steer_send
+            ChatComposerActionKind.ResumeAndSteerTurn -> R.string.elym_steer_resume_send
+            ChatComposerActionKind.CancelCompaction -> R.string.elym_cancel_compaction
+        },
+    )
+    val reduced = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale = animateFloatAsState(
+        targetValue = if (pressed && action.enabled && !reduced) 0.88f else 1f,
+        animationSpec = if (reduced) snap() else tween(560, easing = ElymBotMotion.SpringBouncyEasing),
+        label = "ComposerAction press",
+    )
+    val tint = when {
+        !action.enabled -> if (action.primary) AccentInk.copy(alpha = 0.5f) else Muted.copy(alpha = 0.5f)
+        action.primary -> AccentInk
+        action.soft -> Accent
+        else -> Ink
+    }
+    Box(
+        modifier
+            .graphicsLayer { val s = scale.value; scaleX = s; scaleY = s }
+            .size(48.dp)
+            .clip(CircleShape)
+            .then(
+                when {
+                    action.primary -> Modifier.background(Accent)
+                    action.soft -> Modifier.background(Soft)
+                    else -> Modifier
+                },
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(bounded = true),
+                enabled = action.enabled,
+                onClickLabel = label,
+                onClick = onClick,
+            )
+            .semanticsLabel(label),
+        contentAlignment = Alignment.Center,
+    ) {
+        when (action.kind) {
+            ChatComposerActionKind.PauseTurn -> PauseGlyph(color = tint)
+            ChatComposerActionKind.ResumeTurn -> Glyph(R.drawable.elym_play, color = tint)
+            ChatComposerActionKind.StopTurn,
+            ChatComposerActionKind.StopDelivery,
+            -> Glyph(R.drawable.elym_stop, color = tint)
+            ChatComposerActionKind.CancelCompaction -> Glyph(R.drawable.elym_close, color = tint)
+            ChatComposerActionKind.SendMessage,
+            ChatComposerActionKind.SendAskUserAnswer,
+            ChatComposerActionKind.SendStatusCommand,
+            ChatComposerActionKind.SteerTurn,
+            ChatComposerActionKind.ResumeAndSteerTurn,
+            -> Glyph(R.drawable.elym_arrow_up, color = tint)
+        }
+    }
+}
+
+@Composable
+private fun PauseGlyph(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(22.dp)) {
+        val scaleX = size.width / 24f
+        val scaleY = size.height / 24f
+        val cornerRadius = CornerRadius(1.2f * scaleX, 1.2f * scaleY)
+        val barSize = Size(3.5f * scaleX, 12f * scaleY)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(7f * scaleX, 6f * scaleY),
+            size = barSize,
+            cornerRadius = cornerRadius,
+        )
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(13.5f * scaleX, 6f * scaleY),
+            size = barSize,
+            cornerRadius = cornerRadius,
+        )
     }
 }

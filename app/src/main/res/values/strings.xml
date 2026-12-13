@@ -275,4 +275,12 @@
     <string name="elym_chat_time_month_day">%1$d月%2$d日 %3$s</string>
     <string name="elym_chat_time_year_month_day">%1$d年%2$d月%3$d日 %4$s</string>
     <string name="elym_chat_copy_original">复制原文</string>
+    <string name="elym_pause_turn">暂停</string>
+    <string name="elym_resume_turn">继续</string>
+    <string name="elym_steer_send">同轮转向</string>
+    <string name="elym_steer_resume_send">恢复并同轮转向</string>
+    <string name="elym_cancel_compaction">取消压缩</string>
+    <string name="elym_chat_paused">已暂停</string>
+    <string name="elym_chat_waiting_answer">等待回答</string>
+    <string name="elym_chat_compacting">正在压缩上下文</string>
 </resources>
