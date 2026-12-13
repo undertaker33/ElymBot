@@ -31,3 +31,12 @@
 - `realNotificationHostPostsMergedEventsAndRespectsVisibleSession` 的 45 秒观察窗口中，人工确认后台和锁屏各显示两组通知。B 阶段首次读数 `expected=2, actual=1` 对应仍在系统中的旧通知；修正为等待读取新计数后，后续正常路径运行 `OK (1 test)`、无跳过，B 阶段读到 `number=2` 后断言成功。前台查看目标会话时其通知被抑制，查看 A 时 B 的两条事件合并发布。测试结束后已恢复原通知权限状态。
 - AndroidTest 参数 `a2_notification_observe_seconds=0` 按范围校验失败，是非法参数负向核对，不计为验收通过。
 - `PlatformNotificationActivityRouteTest` 三项在同一 Android 16 / API 36 隔离用户全部 `STATUS_CODE 0`；冷启动与热 PendingIntent 均进入对应的唯一合成会话聊天界面，URI 不匹配的非法 Intent 不创建或消费路由。锁屏、路由和计数复验的候选标识及细节见[独立 A2-18 通知与路由复验反馈](W05-A2-通知路由复验-feedback.md)。
+
+### A2-17 容器停止修复
+
+- 设备复现：Flyme Android 16 / API 36 隔离用户安装 App Alpha.1 (6) 与市场 QQ 插件 0.2.0-alpha.1。在等待扫码时切后台并锁屏 10 秒，静默前台服务仍在运行且容器仍活；唤醒锁状态为 `DISABLED`。返回后仍等待扫码。一键停止后页面、服务和锁均显示已停止/释放，但 `libproot.so`、`bash`、`Xvfb` 与 `qq` 的父子进程树两分钟后仍存活，冷启动后再次复现。进程树与 zygote 共享进程组，因此停止实现不按进程名或进程组发送信号。
+- 根因：Android 36.1 的 `java.lang.Process.destroyForcibly()` 在当前运行时仅委托 `destroy()`，没有升级到 `SIGKILL`；宿主原流程忽略 `stop()` 的 `false`，并继续让插件清空运行句柄及状态。
+- 修复：启动时由 `/system/bin/sh` 包装器写出自身 PID 并等待宿主确认；宿主读取并复核 `/proc/<pid>/stat` 的 PID、父 PID 和 starttime 后才放行 `exec` 到 PRoot。停止时每次发信号前复核同一身份，只向单一 PID 发送 `SIGQUIT`，超时后再次复核再发送 `SIGKILL`；不使用进程名或进程组。未确认进程退出时返回失败并保留临时目录租约；`close()` 和 App 宿主停止入口均显式传播失败。
+- JVM 定向检查：总控运行 `:app:testDebugUnitTest --tests com.elymbot.android.runtime.container.ProotGuestProcessTest --offline`，7/7 通过、无跳过。覆盖退出清理、精确 PID 信号、`SIGQUIT` 到 `SIGKILL` 升级、身份不符时不发信号且不释放租约，以及 `/proc/<pid>/stat` 含右括号进程名时的 starttime 解析。该结果是宿主 JVM 合成进程检查，不证明 Android 设备上的 Linux 信号行为。
+- AndroidTest：`A2BackgroundNotificationDeviceTest#syntheticPlatformForegroundServiceSurvivesOptionalObservationThenStopsWithoutRestart` 经 `notify3` 在 Flyme Android 16 / API 36 隔离用户运行，`STATUS_CODE 0`。此用例使用合成平台运行投影，只证明真实 Android 前台服务的状态转换，不覆盖正式插件状态投影、PRoot 容器停止或 Android 进程树。
+- A2-17 真机关闭项待复验：使用包含此修复的候选，从正式平台入口启动市场 QQ 插件并停留在等待扫码状态；确认一键停止后前台服务、平台和容器状态一致，目标 PID 及其 guest 进程均已退出，临时目录租约释放，且等待期间不自行恢复。未完成该设备复验前不以合成前台服务结果关闭 A2-17。

@@ -36,7 +36,13 @@ class ProotGuestProcessTest {
         val containerLog = BoundedRedactedContainerLogStore(File(cacheDirectory, "diagnostics/container"))
         val eventLog = RuntimeDiagnosticLogStore(File(cacheDirectory, "diagnostics/events"))
         val process = ControlledProcess()
-        val guest = ProotGuestProcess(process, temporaryLease, containerLog, eventLog)
+        val guest = ProotGuestProcess(
+            process = process,
+            processIdentity = ProotProcessIdentity(pid = 123, parentPid = 456, startTimeTicks = 789),
+            temporaryLease = temporaryLease,
+            logStore = containerLog,
+            eventLogStore = eventLog,
+        )
 
         process.writeError("api_key=guest-secret-marker\naddress: 123 Oak Street\n")
         process.exit(17)
@@ -53,6 +59,124 @@ class ProotGuestProcessTest {
         assertFalse(log.contains("guest-secret-marker"))
         assertFalse(log.contains("Oak Street"))
         assertTrue(log.contains("[REDACTED CREDENTIAL]"))
+    }
+
+    @Test
+    fun stopSignalsOnlyVerifiedPidAndCleansAfterGuestExit() {
+        val cacheDirectory = temporaryFolder.newFolder("proot-stop-quit")
+        val temporaryLease = ProotTemporaryDirectoryLease.create(cacheDirectory)
+        val temporaryDirectory = temporaryLease.directory
+        val identity = ProotProcessIdentity(pid = 321, parentPid = 654, startTimeTicks = 987)
+        val process = ControlledProcess()
+        val containerLog = BoundedRedactedContainerLogStore(File(cacheDirectory, "diagnostics/container"))
+        val eventLog = RuntimeDiagnosticLogStore(File(cacheDirectory, "diagnostics/events"))
+        val signals = mutableListOf<Pair<Int, ProotProcessSignal>>()
+        val guest = ProotGuestProcess(
+            process = process,
+            processIdentity = identity,
+            temporaryLease = temporaryLease,
+            logStore = containerLog,
+            eventLogStore = eventLog,
+            identityMatches = { it == identity },
+            signalProcess = { pid, signal ->
+                signals += pid to signal
+                process.exit(0)
+            },
+            stopTimeoutMillis = 0,
+        )
+
+        assertTrue(guest.stop())
+
+        assertEquals(listOf(identity.pid to ProotProcessSignal.QUIT), signals)
+        assertFalse(temporaryDirectory.exists())
+        assertTrue(eventLog.readRecent().any { it.event == DiagnosticEventCode.GUEST_EXITED })
+    }
+
+    @Test
+    fun stopEscalatesFromQuitToKillForTheSameVerifiedPid() {
+        val cacheDirectory = temporaryFolder.newFolder("proot-stop-kill")
+        val temporaryLease = ProotTemporaryDirectoryLease.create(cacheDirectory)
+        val temporaryDirectory = temporaryLease.directory
+        val identity = ProotProcessIdentity(pid = 322, parentPid = 654, startTimeTicks = 988)
+        val process = ControlledProcess()
+        val containerLog = BoundedRedactedContainerLogStore(File(cacheDirectory, "diagnostics/container"))
+        val eventLog = RuntimeDiagnosticLogStore(File(cacheDirectory, "diagnostics/events"))
+        val signals = mutableListOf<Pair<Int, ProotProcessSignal>>()
+        val guest = ProotGuestProcess(
+            process = process,
+            processIdentity = identity,
+            temporaryLease = temporaryLease,
+            logStore = containerLog,
+            eventLogStore = eventLog,
+            identityMatches = { it == identity },
+            signalProcess = { pid, signal ->
+                signals += pid to signal
+                if (signal == ProotProcessSignal.KILL) process.exit(137)
+            },
+            stopTimeoutMillis = 0,
+        )
+
+        assertTrue(guest.stop())
+
+        assertEquals(
+            listOf(identity.pid to ProotProcessSignal.QUIT, identity.pid to ProotProcessSignal.KILL),
+            signals,
+        )
+        assertFalse(temporaryDirectory.exists())
+    }
+
+    @Test
+    fun mismatchedIdentityDoesNotSignalOrReleaseGuestLease() {
+        val cacheDirectory = temporaryFolder.newFolder("proot-stop-identity-mismatch")
+        val temporaryLease = ProotTemporaryDirectoryLease.create(cacheDirectory)
+        val temporaryDirectory = temporaryLease.directory
+        val identity = ProotProcessIdentity(pid = 323, parentPid = 654, startTimeTicks = 989)
+        val process = ControlledProcess()
+        val containerLog = BoundedRedactedContainerLogStore(File(cacheDirectory, "diagnostics/container"))
+        val eventLog = RuntimeDiagnosticLogStore(File(cacheDirectory, "diagnostics/events"))
+        val signals = mutableListOf<Pair<Int, ProotProcessSignal>>()
+        val guest = ProotGuestProcess(
+            process = process,
+            processIdentity = identity,
+            temporaryLease = temporaryLease,
+            logStore = containerLog,
+            eventLogStore = eventLog,
+            identityMatches = { false },
+            signalProcess = { pid, signal -> signals += pid to signal },
+            stopTimeoutMillis = 0,
+        )
+
+        assertFalse(guest.stop())
+
+        assertTrue(signals.isEmpty())
+        assertTrue(temporaryDirectory.exists())
+        assertNull(ProotTemporaryDirectoryLease.tryAcquire(temporaryDirectory))
+        var closeFailed = false
+        try {
+            guest.close()
+        } catch (_: IllegalStateException) {
+            closeFailed = true
+        }
+        assertTrue(closeFailed)
+        assertTrue(temporaryDirectory.exists())
+
+        process.exit(0)
+        assertEquals(0, guest.awaitExit(1_000))
+        assertFalse(temporaryDirectory.exists())
+    }
+
+    @Test
+    fun processStatParsingUsesLastClosingParenAndStartTimeField() {
+        val fields = MutableList(20) { "0" }
+        fields[0] = "S"
+        fields[1] = "456"
+        fields[19] = "9876"
+
+        assertEquals(
+            ProotProcessIdentity(pid = 123, parentPid = 456, startTimeTicks = 9876),
+            ProotProcessIdentity.parse(123, "123 (libproot (guest)) ${fields.joinToString(" ")}"),
+        )
+        assertNull(ProotProcessIdentity.parse(124, "123 (libproot) ${fields.joinToString(" ")}"))
     }
 
     @Test

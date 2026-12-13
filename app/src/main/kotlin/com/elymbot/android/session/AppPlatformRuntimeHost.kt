@@ -8,6 +8,7 @@ import com.elymbot.core.contract.PlatformHistoryScopeSnapshot
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicReference
@@ -104,6 +105,10 @@ private class AppPlatformGuestProcess(
     }
 
     override suspend fun stop() {
-        withContext(NonCancellable + Dispatchers.IO) { delegate.close() }
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (!delegate.stop()) {
+                throw IOException("Platform guest process is still alive; its resources remain leased")
+            }
+        }
     }
 }
