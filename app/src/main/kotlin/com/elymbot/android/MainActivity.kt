@@ -128,6 +128,7 @@ class MainActivity : AppCompatActivity() {
                 pendingNotificationRoute = platformNotificationRouteState.pending,
                 onConsumeNotificationRoute = ::consumePlatformNotificationRoute,
                 onLaunchBackgroundPermission = ::launchBackgroundPermission,
+                shouldRouteBackgroundPermissionToSettings = ::shouldOpenNotificationSettings,
             )
         }
     }
@@ -198,7 +199,7 @@ class MainActivity : AppCompatActivity() {
         manualNotificationPermissionLauncher.launch(permission)
     }
 
-    private fun shouldOpenNotificationSettings(permission: String): Boolean {
+    internal fun shouldOpenNotificationSettings(permission: String): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         val manualRequestFailed = getSharedPreferences(
             NOTIFICATION_PERMISSION_PREFERENCES,

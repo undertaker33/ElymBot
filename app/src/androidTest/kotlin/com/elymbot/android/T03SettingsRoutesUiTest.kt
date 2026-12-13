@@ -152,6 +152,7 @@ class T03SettingsRoutesUiTest {
         compose.onNode(hasText(label(R.string.elym_bg_notification_permission)) and hasClickAction())
             .performScrollTo()
             .performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
         assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), requestedPermissions.toList())
 
         compose.onNode(hasText(label(R.string.elym_bg_battery_optimization)) and hasClickAction())
@@ -181,6 +182,20 @@ class T03SettingsRoutesUiTest {
         compose.onNode(hasText(label(R.string.elym_bg_notification_permission)) and hasClickAction())
             .performScrollTo()
             .performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_message)).assertIsDisplayed()
+        assertEquals(listOf(APP_BATTERY_SETTINGS), launchedIntents.map { it.action })
+        compose.onNode(hasText(label(R.string.elym_cancel)) and hasClickAction()).performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+        assertEquals(listOf(APP_BATTERY_SETTINGS), launchedIntents.map { it.action })
+
+        compose.onNode(hasText(label(R.string.elym_bg_notification_permission)) and hasClickAction())
+            .performScrollTo()
+            .performClick()
+        compose.onNode(
+            hasText(label(R.string.elym_bg_notification_settings_prompt_confirm)) and hasClickAction(),
+        ).performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
         assertEquals(
             listOf(APP_BATTERY_SETTINGS, Settings.ACTION_APP_NOTIFICATION_SETTINGS),
             launchedIntents.map { it.action },
@@ -229,6 +244,7 @@ class T03SettingsRoutesUiTest {
         compose.onNode(hasText(label(R.string.elym_bg_notification_permission)) and hasClickAction())
             .performScrollTo()
             .performClick()
+        compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
         assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), requestedPermissions.toList())
 
         compose.onNode(hasText(label(R.string.elym_bg_setup_skip_action)) and hasClickAction())

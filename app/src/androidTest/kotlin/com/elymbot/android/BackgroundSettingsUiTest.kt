@@ -2,9 +2,10 @@ package com.elymbot.android
 
 import android.Manifest
 import android.content.Intent
-import android.os.Looper
 import android.net.Uri
+import android.os.Looper
 import android.provider.Settings
+import android.view.KeyEvent
 import com.elymbot.android.runtime.background.APP_BATTERY_SETTINGS
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
@@ -114,6 +115,7 @@ class BackgroundSettingsUiTest {
             )
             notifPermNode.performScrollTo().assertIsDisplayed().performClick()
             compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
             assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), launchedPermissions)
             assertTrue(launchedIntents.isEmpty())
 
@@ -123,6 +125,7 @@ class BackgroundSettingsUiTest {
             )
             batteryNode.performScrollTo().assertIsDisplayed().performClick()
             compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
             assertEquals(
                 listOf(APP_BATTERY_SETTINGS),
                 launchedIntents.map { it.action },
@@ -160,6 +163,14 @@ class BackgroundSettingsUiTest {
             )
             grantedNotifNode.performScrollTo().assertIsDisplayed().performClick()
             compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_message)).assertIsDisplayed()
+            assertEquals(listOf(APP_BATTERY_SETTINGS), launchedIntents.map { it.action })
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_settings_prompt_confirm)) and hasClickAction(),
+            ).assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
             assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), launchedPermissions)
             assertEquals(
                 listOf(APP_BATTERY_SETTINGS, Settings.ACTION_APP_NOTIFICATION_SETTINGS),
@@ -480,8 +491,204 @@ class BackgroundSettingsUiTest {
                     hasStateDescription(label(R.string.elym_bg_status_granted)),
             ).assertIsDisplayed().performClick()
             compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_message)).assertIsDisplayed()
+            assertEquals(listOf(APP_BATTERY_SETTINGS), launchedIntents.map { it.action })
+            compose.onNode(hasText(label(R.string.elym_cancel)) and hasClickAction()).assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+            assertEquals(listOf(APP_BATTERY_SETTINGS), launchedIntents.map { it.action })
+
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_permission)) and
+                    hasStateDescription(label(R.string.elym_bg_status_granted)),
+            ).assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_settings_prompt_confirm)) and hasClickAction(),
+            ).assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
             assertEquals(
                 listOf(APP_BATTERY_SETTINGS, Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+                launchedIntents.map { it.action },
+            )
+            checkNotNull(lifecycleOwner).setState(Lifecycle.State.STARTED)
+            checkNotNull(lifecycleOwner).setState(Lifecycle.State.RESUMED)
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun notificationSettingsPromptGuardsGrantedEntryAcrossCancelBackConfirmAndResume() {
+        val port = batterySettingsPort().apply {
+            snapshot = snapshot.copy(notificationPermission = BackgroundSystemStatus.ENABLED)
+            actions = actions + (
+                BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION to
+                    BackgroundSettingsActionResult.OpenSystemSettings(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+                    )
+                )
+        }
+        val launchedIntents = mutableListOf<Intent>()
+        var lifecycleOwner: TestLifecycleOwner? = null
+
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val activityLifecycleOwner = TestLifecycleOwner(Lifecycle.State.RESUMED)
+                lifecycleOwner = activityLifecycleOwner
+                activity.setContent {
+                    ElymBotTheme(dark = false, reducedMotion = true) {
+                        CompositionLocalProvider(LocalLifecycleOwner provides activityLifecycleOwner) {
+                            BackgroundSettingsPage(
+                                back = {},
+                                port = port,
+                                onLaunchPermission = {},
+                                onLaunchSettingsIntent = { launchedIntents += it },
+                            )
+                        }
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            val notifRow = compose.onNode(
+                hasText(label(R.string.elym_bg_notification_permission)) and
+                    hasStateDescription(label(R.string.elym_bg_status_granted)),
+            )
+
+            notifRow.performScrollTo().assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_message)).assertIsDisplayed()
+            assertTrue(launchedIntents.isEmpty())
+
+            compose.onNode(hasText(label(R.string.elym_cancel)) and hasClickAction()).assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+            assertTrue(launchedIntents.isEmpty())
+
+            notifRow.performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertIsDisplayed()
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+            assertTrue(launchedIntents.isEmpty())
+
+            notifRow.performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_settings_prompt_confirm)) and hasClickAction(),
+            ).assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+            assertEquals(listOf(Settings.ACTION_APP_NOTIFICATION_SETTINGS), launchedIntents.map { it.action })
+
+            checkNotNull(lifecycleOwner).setState(Lifecycle.State.STARTED)
+            checkNotNull(lifecycleOwner).setState(Lifecycle.State.RESUMED)
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+            assertEquals(listOf(Settings.ACTION_APP_NOTIFICATION_SETTINGS), launchedIntents.map { it.action })
+        }
+    }
+
+    @Test
+    fun notificationPermissionManualFallbackPromptsBeforeOpeningSettingsAndFallsBackToAppDetails() {
+        val port = batterySettingsPort().apply {
+            actions = actions + mapOf(
+                BackgroundSettingsAction.OPEN_APP_NOTIFICATIONS to
+                    BackgroundSettingsActionResult.OpenSystemSettings(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+                    ),
+                BackgroundSettingsAction.OPEN_APP_DETAILS to
+                    BackgroundSettingsActionResult.OpenSystemSettings(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS),
+                    ),
+            )
+        }
+        val routeToSettings = mutableStateOf(false)
+        val launchedPermissions = mutableListOf<String>()
+        val launchedIntents = mutableListOf<Intent>()
+        var lifecycleOwner: TestLifecycleOwner? = null
+
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val activityLifecycleOwner = TestLifecycleOwner(Lifecycle.State.RESUMED)
+                lifecycleOwner = activityLifecycleOwner
+                activity.setContent {
+                    ElymBotTheme(dark = false, reducedMotion = true) {
+                        CompositionLocalProvider(LocalLifecycleOwner provides activityLifecycleOwner) {
+                            BackgroundSettingsPage(
+                                back = {},
+                                port = port,
+                                onLaunchPermission = { launchedPermissions += it },
+                                onLaunchSettingsIntent = { launchedIntents += it },
+                                shouldRouteNotificationPermissionToSettings = { routeToSettings.value },
+                            )
+                        }
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            val notifRow = compose.onNode(
+                hasText(label(R.string.elym_bg_notification_permission)) and
+                    hasStateDescription(label(R.string.elym_bg_status_not_granted)),
+            )
+
+            notifRow.performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+            assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), launchedPermissions)
+            assertTrue(launchedIntents.isEmpty())
+
+            compose.runOnIdle { routeToSettings.value = true }
+            notifRow.performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_message)).assertIsDisplayed()
+            assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), launchedPermissions)
+            assertTrue(launchedIntents.isEmpty())
+
+            compose.onNode(hasText(label(R.string.elym_cancel)) and hasClickAction()).performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+            assertTrue(launchedIntents.isEmpty())
+
+            notifRow.performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_settings_prompt_confirm)) and hasClickAction(),
+            ).performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+            assertEquals(listOf(Settings.ACTION_APP_NOTIFICATION_SETTINGS), launchedIntents.map { it.action })
+
+            checkNotNull(lifecycleOwner).setState(Lifecycle.State.STARTED)
+            checkNotNull(lifecycleOwner).setState(Lifecycle.State.RESUMED)
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
+
+            port.actions = port.actions + (
+                BackgroundSettingsAction.OPEN_APP_NOTIFICATIONS to
+                    BackgroundSettingsActionResult.Unavailable(
+                        BackgroundSettingsUnavailableReason.NO_RESOLVABLE_ACTIVITY,
+                    )
+                )
+            notifRow.performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertIsDisplayed()
+            compose.onNode(
+                hasText(label(R.string.elym_bg_notification_settings_prompt_confirm)) and hasClickAction(),
+            ).performClick()
+            compose.waitForIdle()
+            assertEquals(
+                listOf(
+                    Settings.ACTION_APP_NOTIFICATION_SETTINGS,
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                ),
                 launchedIntents.map { it.action },
             )
         }

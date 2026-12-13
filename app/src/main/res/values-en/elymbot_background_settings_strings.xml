@@ -57,6 +57,9 @@
     <string name="elym_bg_unavailable_no_activity">No compatible system settings screen found</string>
     <string name="elym_bg_unavailable_permission_unknown">Unable to verify notification permission status</string>
     <string name="elym_bg_action_launch_failed">Unable to open system settings</string>
+    <string name="elym_bg_notification_settings_prompt_title">Notification alerts</string>
+    <string name="elym_bg_notification_settings_prompt_message">For full alerts, enable lock screen notifications, banners, sound, and vibration, and turn off silent notifications.</string>
+    <string name="elym_bg_notification_settings_prompt_confirm">Open settings</string>
 
     <string name="elym_bg_setup_step_title">Notifications &amp; background permissions</string>
     <string name="elym_bg_setup_skippable">Optional</string>

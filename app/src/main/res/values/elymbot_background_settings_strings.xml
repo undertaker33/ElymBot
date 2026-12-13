@@ -57,6 +57,9 @@
     <string name="elym_bg_unavailable_no_activity">未找到可用的系统设置页面</string>
     <string name="elym_bg_unavailable_permission_unknown">暂时无法确认通知权限状态</string>
     <string name="elym_bg_action_launch_failed">无法打开系统设置页面</string>
+    <string name="elym_bg_notification_settings_prompt_title">通知提醒</string>
+    <string name="elym_bg_notification_settings_prompt_message">如需完整提醒，请开启锁屏通知、横幅、铃声和振动，并关闭静默通知。</string>
+    <string name="elym_bg_notification_settings_prompt_confirm">前往设置</string>
 
     <string name="elym_bg_setup_step_title">通知与后台权限</string>
     <string name="elym_bg_setup_skippable">可跳过</string>

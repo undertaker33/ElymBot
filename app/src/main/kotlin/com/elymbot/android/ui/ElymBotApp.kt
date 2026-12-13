@@ -311,6 +311,7 @@ internal fun ElymBotApp(
     diagnosticService: AndroidDiagnosticService? = null,
     onLaunchBackgroundPermission: ((String) -> Unit)? = null,
     onLaunchBackgroundSettingsIntent: ((Intent) -> Unit)? = null,
+    shouldRouteBackgroundPermissionToSettings: ((String) -> Boolean)? = null,
     diagnosticPlatformActions: DiagnosticPlatformActions? = null,
 ) {
     val model: ElymBotViewModel = viewModel { ElymBotViewModel(service) }
@@ -668,6 +669,7 @@ internal fun ElymBotApp(
                                 port = activeBackgroundPort,
                                 onLaunchPermission = onLaunchBackgroundPermission,
                                 onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
+                                shouldRouteNotificationPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
                             )
                             Page.About -> AboutPage(
                                 backFromScreen, appUpdate,
@@ -882,6 +884,7 @@ internal fun ElymBotApp(
                                     },
                                     onLaunchBackgroundPermission = onLaunchBackgroundPermission,
                                     onLaunchBackgroundSettingsIntent = onLaunchBackgroundSettingsIntent,
+                                    shouldRouteBackgroundPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
                                 )
                             }
                             Page.Plugins -> stateHolder.SaveableStateProvider(screen.key) {

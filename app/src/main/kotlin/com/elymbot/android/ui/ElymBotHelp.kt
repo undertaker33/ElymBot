@@ -178,6 +178,7 @@ internal fun AppSetupPage(
     onOpenBackgroundSettings: (() -> Unit)? = null,
     onLaunchBackgroundPermission: ((String) -> Unit)? = null,
     onLaunchBackgroundSettingsIntent: ((Intent) -> Unit)? = null,
+    shouldRouteBackgroundPermissionToSettings: ((String) -> Boolean)? = null,
 ) {
     val serviceReady = config.services.isNotEmpty()
     val modelReady = toolStatus == ProbeStatus.Supported
@@ -300,6 +301,7 @@ internal fun AppSetupPage(
                 onOpenFullSettings = onOpenBackgroundSettings,
                 onLaunchPermission = onLaunchBackgroundPermission,
                 onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
+                shouldRouteNotificationPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
             )
         }
         HorizontalDivider(color = Line)

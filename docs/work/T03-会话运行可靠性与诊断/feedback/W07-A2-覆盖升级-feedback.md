@@ -79,3 +79,17 @@
 - 设置页通知分组仅有“通知权限”一项。页面保留“平台保活服务”状态行，本轮未启动平台。Android 系统查询到通知渠道 importance 为 4，使用默认铃声，振动和角标开启；此项核验系统配置，不代表实际声响保证。
 - 覆盖前在正式页面关闭前一签名版 `1FBC2FC3…` 的旧通知总开关并核对状态为 `false`。覆盖安装新版 `8854B37E…` 后，设置页仅显示通知权限且初始状态为关闭。点击入口进入系统通知设置页面、不做更改返回后，页面显示已授权，冷启动后仍为已授权；「关于」页显示 `0.3.0-alpha.2 (7)`。
 - 本轮未重跑 Alpha.1 至 Alpha.2 的完整旧数据覆盖升级，仍引用上方未受本轮权限流程改动影响的数据保留证据。结束后已切回原用户、卸载隔离用户中的测试包并核对无残留。
+
+## 2026-12-13 · Alpha.2 通知设置提示签名候选复验
+
+### 候选归档与身份
+
+- 构建基线为 `30587b9` 加本轮 App 生产差异。构建命令：`.\gradlew.bat :app:assembleRelease -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.3.0 -PelymbotAlphaSequence=2 -PelymbotAlphaVersionCode=7 --offline`。
+- 当前归档 APK `ElymBot-v0.3.0-alpha.2.apk` 为 14,279,073 字节，SHA-256 `60104A08D8E6A5EF0DCA5E701291C972E8C888E51DD70AB9DCBB6732BACF60CD`；sidecar SHA-256 `AB40344D1340FDD2938F66A6A5A6AF467EF3C25DF591A12389AEB4F7220BED6D`。`aapt`、`apksigner`、Alpha `BuildConfig` 渠道、包内目录根 DER 与仓库公开根、`create-app-release-sidecar.ps1 -ValidateOnly` 均通过。APK、sidecar 与 `SHA256SUMS.txt` 摘要一致。
+- 总控确认双源 Alpha App 仍为 Alpha.1，QQ 与定时任务插件仍为 `0.2.0-alpha.1`，本次未更新索引。
+
+### 通知权限提示设备复验
+
+- MuMu Android 15 / API 35 T03 隔离用户首次安装正式签名包。首次打开仅出现 Android 系统通知权限请求。允许后，从「设置 → 后台运行与权限 → 通知权限」打开居中提示；选择取消不跳转。再次进入并确认“前往设置”后，进入本应用系统通知设置页，返回后不重复弹出提示。「关于」页显示 `v0.3.0` 与 `0.3.0-alpha.2 (7)`。
+- 同一模拟器的 Debug 预授权候选上，`BackgroundSettingsUiTest` 全类及 `T03SettingsRoutesUiTest` 中后台页面、首次配置权限两条用例共 `10/10` 通过。此组为 Debug 测试结果，独立于上述正式签名包手动复验。
+- 测试后已切回原用户、删除临时用户，确认无测试包残留并关闭模拟器。本轮未重跑旧数据覆盖升级，不涉及存储迁移。通知设置说明不含正文预览，不做逐 OEM 适配；真实息屏通知行为仍待验证。

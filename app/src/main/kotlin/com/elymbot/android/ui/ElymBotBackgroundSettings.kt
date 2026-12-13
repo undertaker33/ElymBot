@@ -1,5 +1,6 @@
 package com.elymbot.android.ui
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -185,6 +186,7 @@ internal class BackgroundSettingsUiController(
     private val scope: CoroutineScope,
     private val launchPermission: (String) -> Unit,
     private val launchSettingsIntent: (Intent) -> Unit,
+    private val shouldRouteNotificationPermissionToSettings: (String) -> Boolean = { false },
 ) {
     var snapshot by mutableStateOf(port.refresh())
         private set
@@ -193,6 +195,9 @@ internal class BackgroundSettingsUiController(
         private set
 
     var feedback by mutableStateOf<BackgroundSettingsFeedback?>(null)
+        private set
+
+    var pendingNotificationSettingsIntent by mutableStateOf<Intent?>(null)
         private set
 
     var refreshTick by mutableIntStateOf(0)
@@ -231,6 +236,13 @@ internal class BackgroundSettingsUiController(
                 postFeedback(R.string.elym_bg_action_not_needed, BackgroundStatusTone.Neutral)
             }
             is BackgroundSettingsActionResult.RequestRuntimePermission -> {
+                if (action == BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION &&
+                    result.permission == Manifest.permission.POST_NOTIFICATIONS &&
+                    shouldRouteNotificationPermissionToSettings(result.permission)
+                ) {
+                    promptNotificationSettingsFallback()
+                    return
+                }
                 val launched = try {
                     launchPermission(result.permission)
                     true
@@ -246,27 +258,26 @@ internal class BackgroundSettingsUiController(
                 }
             }
             is BackgroundSettingsActionResult.OpenSystemSettings -> {
-                val launched = try {
-                    launchSettingsIntent(result.intent)
-                    if (action == BackgroundSettingsAction.OPEN_APP_BATTERY) {
-                        batteryReturn = BatteryReturn.WAITING_FOR_BLUR
-                    }
-                    true
-                } catch (_: ActivityNotFoundException) {
-                    false
-                } catch (_: SecurityException) {
-                    false
-                } catch (_: IllegalStateException) {
-                    false
+                if (action == BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION) {
+                    pendingNotificationSettingsIntent = result.intent
+                    return
                 }
-                if (!launched) {
-                    postFeedback(R.string.elym_bg_action_launch_failed, BackgroundStatusTone.Warning)
-                }
+                launchSystemSettings(action, result.intent)
             }
             is BackgroundSettingsActionResult.Unavailable -> {
                 postFeedback(result.reason.toMessageRes(), BackgroundStatusTone.Warning)
             }
         }
+    }
+
+    fun confirmNotificationSettingsPrompt() {
+        val intent = pendingNotificationSettingsIntent ?: return
+        pendingNotificationSettingsIntent = null
+        launchSystemSettings(BackgroundSettingsAction.REQUEST_NOTIFICATION_PERMISSION, intent)
+    }
+
+    fun dismissNotificationSettingsPrompt() {
+        pendingNotificationSettingsIntent = null
     }
 
     fun setWakeLockEnabled(enabled: Boolean) {
@@ -295,6 +306,44 @@ internal class BackgroundSettingsUiController(
         feedback = null
     }
 
+    private fun promptNotificationSettingsFallback() {
+        val notificationSettings = port.resolveAction(BackgroundSettingsAction.OPEN_APP_NOTIFICATIONS)
+        if (notificationSettings is BackgroundSettingsActionResult.OpenSystemSettings) {
+            pendingNotificationSettingsIntent = notificationSettings.intent
+            return
+        }
+        val appDetails = port.resolveAction(BackgroundSettingsAction.OPEN_APP_DETAILS)
+        if (appDetails is BackgroundSettingsActionResult.OpenSystemSettings) {
+            pendingNotificationSettingsIntent = appDetails.intent
+            return
+        }
+        val unavailable = (appDetails as? BackgroundSettingsActionResult.Unavailable)
+            ?: (notificationSettings as? BackgroundSettingsActionResult.Unavailable)
+        postFeedback(
+            unavailable?.reason?.toMessageRes() ?: R.string.elym_bg_action_launch_failed,
+            BackgroundStatusTone.Warning,
+        )
+    }
+
+    private fun launchSystemSettings(action: BackgroundSettingsAction, intent: Intent) {
+        val launched = try {
+            launchSettingsIntent(intent)
+            if (action == BackgroundSettingsAction.OPEN_APP_BATTERY) {
+                batteryReturn = BatteryReturn.WAITING_FOR_BLUR
+            }
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        }
+        if (!launched) {
+            postFeedback(R.string.elym_bg_action_launch_failed, BackgroundStatusTone.Warning)
+        }
+    }
+
     private fun postFeedback(@StringRes messageRes: Int, tone: BackgroundStatusTone) {
         val id = nextFeedbackId
         nextFeedbackId = id + 1L
@@ -308,10 +357,12 @@ internal fun rememberBackgroundSettingsController(
     current: Boolean = true,
     onLaunchPermission: ((String) -> Unit)? = null,
     onLaunchSettingsIntent: ((Intent) -> Unit)? = null,
+    shouldRouteNotificationPermissionToSettings: ((String) -> Boolean)? = null,
 ): BackgroundSettingsUiController {
     val scope = rememberCoroutineScope()
     val latestPermissionOverride by rememberUpdatedState(onLaunchPermission)
     val latestSettingsOverride by rememberUpdatedState(onLaunchSettingsIntent)
+    val latestShouldRouteToSettings by rememberUpdatedState(shouldRouteNotificationPermissionToSettings)
     val refreshRef = remember { mutableStateOf<(() -> Unit)?>(null) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         refreshRef.value?.invoke()
@@ -331,10 +382,19 @@ internal fun rememberBackgroundSettingsController(
                 val override = latestSettingsOverride
                 if (override != null) override(intent) else settingsLauncher.launch(intent)
             },
+            shouldRouteNotificationPermissionToSettings = { permission ->
+                latestShouldRouteToSettings?.invoke(permission) == true
+            },
         )
     }
     SideEffect {
         refreshRef.value = { controller.refresh(notifyUser = false) }
+    }
+
+    LaunchedEffect(controller, current) {
+        if (!current) {
+            controller.dismissNotificationSettingsPrompt()
+        }
     }
 
     val window = LocalWindowInfo.current
@@ -376,12 +436,14 @@ internal fun BackgroundSettingsPage(
     port: BackgroundSettingsPort = rememberBackgroundSettingsPort(),
     onLaunchPermission: ((String) -> Unit)? = null,
     onLaunchSettingsIntent: ((Intent) -> Unit)? = null,
+    shouldRouteNotificationPermissionToSettings: ((String) -> Boolean)? = null,
 ) {
     val controller = rememberBackgroundSettingsController(
         port = port,
         current = current,
         onLaunchPermission = onLaunchPermission,
         onLaunchSettingsIntent = onLaunchSettingsIntent,
+        shouldRouteNotificationPermissionToSettings = shouldRouteNotificationPermissionToSettings,
     )
     val snapshot = controller.snapshot
     val reduced = LocalReducedMotion.current
@@ -499,6 +561,12 @@ internal fun BackgroundSettingsPage(
             }
         }
     }
+    if (current && controller.pendingNotificationSettingsIntent != null) {
+        NotificationSettingsReminderDialog(
+            onDismiss = controller::dismissNotificationSettingsPrompt,
+            onConfirm = controller::confirmNotificationSettingsPrompt,
+        )
+    }
 }
 
 /**
@@ -518,12 +586,14 @@ internal fun BackgroundPermissionsSetupStep(
     onOpenFullSettings: (() -> Unit)? = null,
     onLaunchPermission: ((String) -> Unit)? = null,
     onLaunchSettingsIntent: ((Intent) -> Unit)? = null,
+    shouldRouteNotificationPermissionToSettings: ((String) -> Boolean)? = null,
 ) {
     val controller = rememberBackgroundSettingsController(
         port = port,
         current = current,
         onLaunchPermission = onLaunchPermission,
         onLaunchSettingsIntent = onLaunchSettingsIntent,
+        shouldRouteNotificationPermissionToSettings = shouldRouteNotificationPermissionToSettings,
     )
     val snapshot = controller.snapshot
     val latestSnapshotChanged by rememberUpdatedState(onSnapshotChanged)
@@ -617,6 +687,27 @@ internal fun BackgroundPermissionsSetupStep(
             )
         }
     }
+    if (current && controller.pendingNotificationSettingsIntent != null) {
+        NotificationSettingsReminderDialog(
+            onDismiss = controller::dismissNotificationSettingsPrompt,
+            onConfirm = controller::confirmNotificationSettingsPrompt,
+        )
+    }
+}
+
+@Composable
+private fun NotificationSettingsReminderDialog(
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    ElymDialog(
+        onDismissRequest = onDismiss,
+        title = stringResource(R.string.elym_bg_notification_settings_prompt_title),
+        message = stringResource(R.string.elym_bg_notification_settings_prompt_message),
+        dismissLabel = stringResource(R.string.elym_cancel),
+        confirmLabel = stringResource(R.string.elym_bg_notification_settings_prompt_confirm),
+        onConfirm = onConfirm,
+    )
 }
 
 @Composable
