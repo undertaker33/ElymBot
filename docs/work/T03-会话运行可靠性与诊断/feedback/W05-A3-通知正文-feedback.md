@@ -41,3 +41,37 @@
 | 测试用户清理 | 测试后切回原用户、卸载测试包并核验原用户及 QA 用户无残留。 | 已完成；长期用户保留。 | 总控 2026-12-14 设备复验。 |
 
 以上总控复验关闭本轮新增 producer、通知宿主和息屏选择器。真实 QQ 收发及 OEM 锁屏最终绘制仍未验证。
+
+## 2026-12-14 · A08 完整通知矩阵补验
+
+### 改动
+
+- `PlatformNotificationProducerDeviceFixture` 使用真实 Room、`ElymBotSessionService.HostPlatformInboundSink` 和宿主通知事件回调。A 使用 App 主会话的主人绑定合成入站与已确认送达回复；B 只生产正式入站事件以建立可点击的第二会话通知。
+- 新增 `A08NotificationMatrixDeviceTest#roomProducedEventsRespectBackgroundLockedAndForegroundSessionVisibility`。每个矩阵阶段均对 A 通过真实 Room 生产一条已提交入站和一条确认送达回复，并检查 Android 活跃通知的单会话合并计数。后台、息屏锁屏、前台另一会话和前台当前会话分别检查实际发布或抑制。
+- 测试通过 `ElymBotApplication.platformMessageNotificationHost` 将 producer 事件送入 AppGraph 中的真实通知宿主；矩阵不创建或关闭第二个通知宿主，也不另建 Activity 可见性 tracker 或通知偏好。
+- A/B 会话切换通过已发布通知的真实 `contentIntent` 驱动，随后读取 App `viewedConversation`，并在主线程确认 `MainActivity` 为 `RESUMED` 后才开始对应阶段。通知点击后按 Android `AUTO_CANCEL` 行为移除该会话通知。
+- 当前 A 事件对等待超过通知去抖窗口后断言无活跃通知，再重放相同事件身份并等待，确认去重不会重新显示通知。各可见阶段的同会话通知分别从系统活动列表清除后断言新计数为 `2`。
+- `PlatformNotificationActivityRouteTest` 的冷启动和热启动路径改为点击生产通知实际发布的 `contentIntent`，并在目标聊天界面断言会话标题；非法路由用例保持原边界。
+
+### 最短设备选择器与前置
+
+- 矩阵选择器：`A08NotificationMatrixDeviceTest#roomProducedEventsRespectBackgroundLockedAndForegroundSessionVisibility`，参数 `a2_notification_matrix_lock_opt_in=true`。
+- 冷启动目标路由：`PlatformNotificationActivityRouteTest#coldStartFromLegalNotificationIntentConsumesRealRoomSessionRoute`。
+- 热启动目标路由：`PlatformNotificationActivityRouteTest#warmNotificationPendingIntentReachesExistingActivityThroughOnNewIntent`。
+- 使用同一候选 App 与 AndroidTest APK 安装到独立 Android 临时用户；在该用户中启用应用通知和 `platform_messages` 通知渠道，并授予 Android 通知权限。
+- 启动矩阵选择器时保持设备亮屏、解锁。首个后台阶段完成后按提示锁屏并熄屏；锁屏阶段完成后唤醒并解锁，选择器继续验证前台会话 B 与返回 A。
+- 锁屏等待最多 60 秒，解锁续跑最多 180 秒。矩阵使用 `AndroidTestAppFixtureRule` 建立和清理会话，测试结束取消本次通知。
+
+### 当前结果与边界
+
+- 总控报告：更新后的 `PlatformNotificationActivityRouteTest` 冷启动、热启动及非法路由共 3 项通过，AndroidJUnitRunner 原始退出状态为 0。冷/热路由都点击生产通知实际发布的 `contentIntent` 并确认目标聊天会话。
+- 总控在 Android 16 / API 36 Debug 隔离用户运行矩阵选择器，参数为 `a2_notification_matrix_lock_opt_in=true`；用户按提示锁屏并熄屏，通知发布时观测到 `Dozing` 与 `showing` 均为 true，唤醒解锁后完成剩余行。AndroidJUnitRunner 原始退出状态为 0，`OK (1 test)`。
+- 四行设备断言通过：后台、息屏锁屏、前台另一会话各显示同会话 `number=2` 的单条通知；前台当前会话在超过去抖窗口后不显示通知，同一事件身份重放也未使通知复现。A/B 的会话变化由真实 `contentIntent` 驱动并以 App `viewedConversation` 确认；点击后按 `AUTO_CANCEL` 清除系统通知。
+- 首轮矩阵曾对平台专属只读会话调用 `send()`，收到 `UiServiceException: requireWritableConversation`。修正后 A 使用可写主会话和真实主人绑定入站；B 只生产正式入站通知用于目标路由。另一次设备执行曾因 `ActivityScenario.close()` 在锁屏暂停态等待 `DESTROYED` 而停在 `PAUSED`；已改用 Activity lifecycle monitor 获取、结束 Activity，并把 lifecycle state 查询放到主线程，之后矩阵通过。
+- 本轮未改 Checklist。设备事件使用 Room 与正式 App 通知宿主链路合成生产，不代表真实 QQ 网络收发；此前冷/热路由通过也不单独代表矩阵完成。
+
+## 2026-12-14 · 独立复审与设备清理确认
+
+- 总控独立复审确认原始第 26 项 A08 证据和实现通过；矩阵 selector 在 Android 16 / API 36 Debug 隔离用户为 `OK (1 test)`，AndroidJUnitRunner 原始退出状态为 0。
+- 复验结束后已切回原用户、卸载本轮测试包、移除全部临时 Android 用户并核实清理完成；未保留设备标识。
+- 按总控复审授权，Checklist 原始第 26 项已勾选，`Context-Index.md` 总进度更新为 9/36。真实 QQ 收发及整包验收仍属其他未闭合范围。

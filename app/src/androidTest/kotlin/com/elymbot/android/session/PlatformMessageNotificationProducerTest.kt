@@ -10,6 +10,8 @@ import com.elymbot.android.R
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.JsonlSessionHistoryStore
+import com.elymbot.android.data.CheckpointEntity
+import com.elymbot.android.data.ConversationEntity
 import com.elymbot.android.data.ModelAssignmentEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
@@ -662,7 +664,7 @@ class PlatformMessageNotificationProducerTest {
         sortOrder = 0,
     )
 
-    private object FixtureModelGateway : ModelGateway {
+    internal object FixtureModelGateway : ModelGateway {
         override suspend fun listModels(serviceId: String): List<String> = emptyList()
 
         override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
@@ -675,7 +677,7 @@ class PlatformMessageNotificationProducerTest {
         override suspend fun complete(request: ModelRequest) = ModelResponse("", ModelFinishReason.STOP)
     }
 
-    private class FakePlatformInboundRuntimeAccess(
+    internal class FakePlatformInboundRuntimeAccess(
         private val identity: ToolInstallationIdentity,
         private val handle: PlatformPluginHandle,
     ) : PlatformInboundRuntimeAccess {
@@ -687,7 +689,7 @@ class PlatformMessageNotificationProducerTest {
         ): Result? = if (isActive(identity)) action(handle) else null
     }
 
-    private class FakeQqPlatformHandle(
+    internal class FakeQqPlatformHandle(
         settings: QqPlatformSettings,
         private val mediaContents: Map<String, ByteArray> = emptyMap(),
     ) : PlatformPluginHandle, QqPlatformSettingsHandle {
@@ -733,5 +735,249 @@ class PlatformMessageNotificationProducerTest {
         }
 
         override fun close() = Unit
+    }
+}
+
+/** Real Room and SessionService notification producer shared by device-level notification tests. */
+internal class PlatformNotificationProducerDeviceFixture private constructor(
+    private val context: Context,
+    private val database: ElymBotDatabase,
+    private val repository: ElymBotDataRepository,
+    private val service: ElymBotSessionService,
+    private val serviceJob: kotlinx.coroutines.Job,
+    private val historyRoot: File,
+    private val assetsRoot: File,
+    private val inboundSink: PlatformInboundSink,
+    val sessionId: String,
+    val events: MutableStateFlow<List<PlatformMessageNotificationEvent>>,
+) {
+    suspend fun acceptLiveInbound(messageId: String, body: String): PlatformMessageNotificationEvent {
+        val before = events.value.size
+        val accepted = inboundSink.accept(liveEnvelope(messageId, body))
+        assertEquals(PlatformInboundResult.Accepted, accepted)
+        return withTimeout(5_000L) {
+            events.first { list ->
+                list.drop(before).any { event ->
+                    event.origin == PlatformNotificationEventOrigin.LIVE_INBOUND &&
+                        event.sessionId == sessionId && event.content?.body == body
+                }
+            }.drop(before).first { event ->
+                event.origin == PlatformNotificationEventOrigin.LIVE_INBOUND &&
+                    event.sessionId == sessionId && event.content?.body == body
+            }
+        }
+    }
+
+    suspend fun sendAndAwaitConfirmedReply(requestText: String): PlatformMessageNotificationEvent {
+        val previousCount = events.value.count { event ->
+            event.origin == PlatformNotificationEventOrigin.REPLY_DELIVERY && event.sessionId == sessionId
+        }
+        service.send(sessionId, requestText, null)
+        return withTimeout(15_000L) {
+            events.first { list ->
+                list.count { event ->
+                    event.origin == PlatformNotificationEventOrigin.REPLY_DELIVERY &&
+                        event.sessionId == sessionId && event.state == PlatformNotificationEventState.DELIVERED
+                } > previousCount
+            }.last { event ->
+                event.origin == PlatformNotificationEventOrigin.REPLY_DELIVERY &&
+                    event.sessionId == sessionId && event.state == PlatformNotificationEventState.DELIVERED
+            }
+        }
+    }
+
+    suspend fun close() {
+        serviceJob.cancelAndJoin()
+        database.close()
+        historyRoot.deleteRecursively()
+        assetsRoot.deleteRecursively()
+    }
+
+    companion object {
+        suspend fun create(
+            context: Context,
+            personaId: String,
+            sessionId: String,
+            notificationEventSink: (PlatformMessageNotificationEvent) -> Unit,
+        ): PlatformNotificationProducerDeviceFixture {
+            val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+                .allowMainThreadQueries()
+                .build()
+            val token = UUID.randomUUID().toString()
+            val historyRoot = File(context.cacheDir, "notification-device-history-$token")
+            val assetsRoot = File(context.cacheDir, "notification-device-assets-$token")
+            val serviceJob = SupervisorJob()
+            val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
+            val events = MutableStateFlow<List<PlatformMessageNotificationEvent>>(emptyList())
+            val identity = ToolInstallationIdentity("qq", "notification-device-$token")
+            val handle = PlatformMessageNotificationProducerTest.FakeQqPlatformHandle(
+                QqPlatformSettings(whitelistEnabled = false),
+            )
+            val runtimeAccess = PlatformMessageNotificationProducerTest.FakePlatformInboundRuntimeAccess(identity, handle)
+            lateinit var repository: ElymBotDataRepository
+            lateinit var service: ElymBotSessionService
+            try {
+                database.personaDao().insert(
+                    PersonaEntity(
+                        id = personaId,
+                        name = "Notification device fixture",
+                        description = "",
+                        tagsValue = "",
+                        prompt = "",
+                        favorite = false,
+                        coverPath = null,
+                        atlasTile = 0,
+                        coverX = 0.5f,
+                        coverY = 0.5f,
+                        avatarX = 0.5f,
+                        avatarY = 0.5f,
+                        sortOrder = 0,
+                    ),
+                )
+                repository = ElymBotDataRepository(
+                    context = context,
+                    database = database,
+                    assets = PrivateAssetStore(context, root = assetsRoot),
+                    historyStore = JsonlSessionHistoryStore(historyRoot),
+                )
+                repository.initialize()
+                val now = System.currentTimeMillis()
+                if (sessionId == MAIN_SESSION_ID) {
+                    database.platformRouteDao().upsertOwnerBinding(
+                        PlatformOwnerBindingEntity(
+                            pluginId = "qq",
+                            installationInstanceId = identity.instanceId,
+                            channelId = "qq",
+                            accountId = "bot-account",
+                            conversationId = "private:owner",
+                            actorId = "owner",
+                            ownerBound = true,
+                            autoGrantedPrivatePermission = false,
+                            updatedAtEpochMillis = now,
+                        ),
+                    )
+                } else {
+                    val checkpointId = "empty:$sessionId"
+                    database.conversationDao().insert(
+                        ConversationEntity(
+                            id = sessionId,
+                            kind = "DEDICATED",
+                            personaId = personaId,
+                            title = null,
+                            mainKey = null,
+                            currentCheckpointId = checkpointId,
+                            nextTurnSequence = 1,
+                            unread = false,
+                            createdAt = now,
+                            lastActivityAt = now,
+                        ),
+                    )
+                    database.checkpointDao().insert(
+                        CheckpointEntity(checkpointId, sessionId, 1, 0, 1, now),
+                    )
+                    database.platformRouteDao().insertBinding(
+                        PlatformConversationBindingEntity(
+                            pluginId = "qq",
+                            installationInstanceId = identity.instanceId,
+                            channelId = "qq",
+                            accountId = "bot-account",
+                            conversationId = "private:owner",
+                            actorId = "owner",
+                            sessionId = sessionId,
+                            historyVisibility = PlatformHistoryVisibility.PRIVATE.name,
+                            createdAtEpochMillis = now,
+                            updatedAtEpochMillis = now,
+                        ),
+                    )
+                }
+                database.modelConfigurationDao().upsertService(
+                    ModelServiceEntity(
+                        id = "notification-device-model-service",
+                        provider = "fixture",
+                        name = "Notification device fixture",
+                        baseUrl = "http://127.0.0.1:1",
+                        modelId = "notification-device-fixture",
+                        catalogValue = "",
+                    ),
+                )
+                database.modelConfigurationDao().upsertAssignment(
+                    ModelAssignmentEntity(
+                        ModelRole.Text.name,
+                        "notification-device-model-service",
+                        "notification-device-fixture",
+                    ),
+                )
+                val replyOrdinal = AtomicInteger()
+                val runtime = AgentRuntime { request ->
+                    flow {
+                        val ordinal = replyOrdinal.incrementAndGet()
+                        val result = request.replySubmitter.submit(
+                            ReplySubmission(
+                                context = ReplySubmissionContext(
+                                    sessionId = request.sessionId,
+                                    executionId = request.executionId,
+                                    attemptId = request.attemptId,
+                                    turnSequence = request.turnSequence,
+                                    toolStepOrdinal = 0,
+                                    toolCallOrdinal = 0,
+                                    toolCallId = "notification-device-reply-$ordinal",
+                                ),
+                                messages = listOf(
+                                    ReplyMessage("Confirmed reply $ordinal", suggestedDelayMillis = 0),
+                                ),
+                            ),
+                        )
+                        check(result is ReplySubmissionResult.Accepted)
+                        emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                    }
+                }
+                service = ElymBotSessionService(
+                    context = context,
+                    repository = repository,
+                    connectionProvider = RoomModelServiceConnectionProvider(repository),
+                    modelGateway = PlatformMessageNotificationProducerTest.FixtureModelGateway,
+                    agentRuntime = runtime,
+                    commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+                    scope = serviceScope,
+                    platformInboundRuntimeAccess = runtimeAccess,
+                    notificationEventSink = { event ->
+                        events.update { it + event }
+                        notificationEventSink(event)
+                    },
+                )
+                val inboundSink = service.HostPlatformInboundSink(identity, handle.platformId, handle.state)
+                return PlatformNotificationProducerDeviceFixture(
+                    context = context,
+                    database = database,
+                    repository = repository,
+                    service = service,
+                    serviceJob = serviceJob,
+                    historyRoot = historyRoot,
+                    assetsRoot = assetsRoot,
+                    inboundSink = inboundSink,
+                    sessionId = sessionId,
+                    events = events,
+                )
+            } catch (failure: Throwable) {
+                serviceJob.cancel()
+                database.close()
+                historyRoot.deleteRecursively()
+                assetsRoot.deleteRecursively()
+                throw failure
+            }
+        }
+
+        private fun liveEnvelope(messageId: String, body: String) = PlatformInboundEnvelope(
+            message = AgentMessage(
+                messageId = messageId,
+                origin = MessageRoute("qq", "private:owner", "bot-account", "owner"),
+                target = MessageRoute("qq", "private:owner", "bot-account", "owner"),
+                segments = listOf(AgentMessageSegment.Text(body)),
+            ),
+            processing = PlatformInboundProcessing.TRIGGER_AGENT,
+            historyVisibility = PlatformHistoryVisibility.PRIVATE,
+        )
+
+        private const val MAIN_SESSION_ID = "main"
     }
 }

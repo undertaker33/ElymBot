@@ -1,9 +1,15 @@
 package com.elymbot.android.runtime.background
 
 import android.app.PendingIntent
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -16,6 +22,8 @@ import androidx.test.runner.lifecycle.Stage
 import com.elymbot.android.AndroidTestAppFixtureRule
 import com.elymbot.android.ElymBotApplication
 import com.elymbot.android.MainActivity
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -29,6 +37,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.rules.RuleChain
 import org.junit.rules.TestRule
+import org.junit.Assume.assumeTrue
 
 @RunWith(AndroidJUnit4::class)
 class PlatformNotificationActivityRouteTest {
@@ -43,9 +52,9 @@ class PlatformNotificationActivityRouteTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val sessionTitle = syntheticSessionTitle("cold")
         val sessionId = createTestSession(context, sessionTitle)
-        val intent = notificationIntent(context, sessionId)
+        val posted = postNotificationForSession(context, sessionId)
 
-        val activity = launchResumedActivity(intent)
+        val activity = launchFromNotificationContentIntent(posted.notification.contentIntent)
         try {
             awaitRouteConsumption(activity)
             awaitChatSessionDisplayed(sessionTitle)
@@ -57,6 +66,7 @@ class PlatformNotificationActivityRouteTest {
             }
         } finally {
             finishAndAwaitDestroyed(activity)
+            posted.close()
         }
     }
 
@@ -65,6 +75,7 @@ class PlatformNotificationActivityRouteTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val sessionTitle = syntheticSessionTitle("warm")
         val sessionId = createTestSession(context, sessionTitle)
+        val posted = postNotificationForSession(context, sessionId)
         val activity = launchResumedActivity(Intent(context, MainActivity::class.java))
         try {
             onMain {
@@ -72,7 +83,7 @@ class PlatformNotificationActivityRouteTest {
                 assertEquals(Stage.RESUMED, lifecycleMonitor().getLifecycleStageOf(activity))
             }
 
-            notificationPendingIntent(context, sessionId).send()
+            requireNotNull(posted.notification.contentIntent).send()
             awaitRouteConsumption(activity)
             awaitChatSessionDisplayed(sessionTitle)
 
@@ -84,6 +95,7 @@ class PlatformNotificationActivityRouteTest {
             }
         } finally {
             finishAndAwaitDestroyed(activity)
+            posted.close()
         }
     }
 
@@ -125,14 +137,6 @@ class PlatformNotificationActivityRouteTest {
         composeRule.onNodeWithText(sessionTitle).assertIsDisplayed()
     }
 
-    private fun notificationPendingIntent(context: Context, sessionId: String): PendingIntent =
-        PendingIntent.getActivity(
-            context,
-            sessionId.hashCode(),
-            notificationIntent(context, sessionId),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
     private fun notificationIntent(context: Context, sessionId: String): Intent {
         val navigation = requireNotNull(platformMessageNotificationNavigationSpec(sessionId))
         return Intent(context, MainActivity::class.java).apply {
@@ -144,6 +148,21 @@ class PlatformNotificationActivityRouteTest {
     }
 
     private fun launchResumedActivity(intent: Intent): MainActivity {
+        return startAndAwaitResumedActivity {
+            InstrumentationRegistry.getInstrumentation().startActivitySync(
+                Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
+    }
+
+    private fun launchFromNotificationContentIntent(contentIntent: PendingIntent?): MainActivity {
+        val realContentIntent = requireNotNull(contentIntent) {
+            "A notification posted by the production host must expose contentIntent"
+        }
+        return startAndAwaitResumedActivity { realContentIntent.send() }
+    }
+
+    private fun startAndAwaitResumedActivity(start: () -> Unit): MainActivity {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val monitor = lifecycleMonitor()
         val resumed = CountDownLatch(1)
@@ -156,18 +175,122 @@ class PlatformNotificationActivityRouteTest {
         }
         monitor.addLifecycleCallback(callback)
         try {
-            val startedActivity = instrumentation.startActivitySync(
-                Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            ) as MainActivity
+            start()
             assertTrue(
                 "MainActivity did not reach RESUMED",
                 resumed.await(ACTIVITY_LIFECYCLE_TIMEOUT_SECONDS, TimeUnit.SECONDS),
             )
+            val startedActivity = requireNotNull(resumedActivity.get())
             assertSame(startedActivity, resumedActivity.get())
             onMain { assertEquals(Stage.RESUMED, monitor.getLifecycleStageOf(startedActivity)) }
             return startedActivity
         } finally {
             monitor.removeLifecycleCallback(callback)
+        }
+    }
+
+    private fun postNotificationForSession(context: Context, sessionId: String): PostedNotification {
+        assumeTrue("Android notification channels require API 26 or newer", Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+        assumeTrue("Active notification inspection requires API 23 or newer", Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        assumeTrue("Android NotificationManager is unavailable", manager != null)
+        val notificationManager = requireNotNull(manager)
+        assumeTrue("App notifications must be enabled for notification-route verification", notificationManager.areNotificationsEnabled())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            assumeTrue(
+                "POST_NOTIFICATIONS must be granted in the isolated Android user",
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED,
+            )
+        }
+        val hadChannel = notificationManager.getNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID) != null
+        assumeTrue("The production notification channel must be available", ensurePlatformMessageNotificationChannel(context) == true)
+        assumeTrue(
+            "The production notification channel must be enabled",
+            notificationManager.getNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+                ?.importance?.let { it != NotificationManager.IMPORTANCE_NONE } == true,
+        )
+
+        val host = PlatformMessageNotificationHost(context, RouteInMemoryNotificationPreferenceStore())
+        val tag = notificationTag(sessionId)
+        val eventId = "route-${UUID.randomUUID()}"
+        try {
+            assertEquals(
+                PlatformNotificationSubmissionResult.QUEUED,
+                host.submit(
+                    PlatformMessageNotificationEvent(
+                        eventId = eventId,
+                        sessionId = sessionId,
+                        origin = PlatformNotificationEventOrigin.LIVE_INBOUND,
+                        state = PlatformNotificationEventState.COMMITTED,
+                        content = PlatformMessageNotificationContent(
+                            personaName = "Route persona",
+                            conversationName = "Route conversation",
+                            senderName = "Route sender",
+                            body = "Route notification body",
+                            createdAtEpochMillis = System.currentTimeMillis(),
+                        ),
+                    ),
+                ),
+            )
+            var notification: Notification? = null
+            composeRule.waitUntil(timeoutMillis = ROUTE_CONSUMPTION_TIMEOUT_MILLIS) {
+                notification = notificationManager.activeNotifications.firstOrNull { active ->
+                    active.tag == tag && active.id == SESSION_NOTIFICATION_ID
+                }?.notification
+                notification?.contentIntent != null
+            }
+            val posted = requireNotNull(notification) { "The real system notification was not posted" }
+            return PostedNotification(host, notificationManager, tag, hadChannel, posted)
+        } catch (failure: Throwable) {
+            host.close()
+            notificationManager.cancel(tag, SESSION_NOTIFICATION_ID)
+            if (!hadChannel) notificationManager.deleteNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+            throw failure
+        }
+    }
+
+    private fun notificationTag(sessionId: String): String = "$NOTIFICATION_TAG_PREFIX$sessionId"
+
+    private data class PostedNotification(
+        val host: PlatformMessageNotificationHost,
+        val manager: NotificationManager,
+        val tag: String,
+        val hadChannel: Boolean,
+        val notification: Notification,
+    ) : AutoCloseable {
+        override fun close() {
+            host.close()
+            manager.cancel(tag, SESSION_NOTIFICATION_ID)
+            if (!hadChannel) manager.deleteNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+        }
+    }
+
+    private class RouteInMemoryNotificationPreferenceStore : PlatformMessageNotificationPreferenceStore {
+        private val handledEventKeys = mutableSetOf<String>()
+        private val listeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
+        @Volatile private var enabled = true
+
+        override fun areEnabled(): Boolean = enabled
+
+        override suspend fun setEnabled(enabled: Boolean): Boolean {
+            this.enabled = enabled
+            listeners.forEach { listener -> listener(enabled) }
+            return true
+        }
+
+        override fun hasHandledEvent(eventKey: String): Boolean = synchronized(handledEventKeys) {
+            eventKey in handledEventKeys
+        }
+
+        override fun recordHandledEvents(eventKeys: Set<String>): Boolean = synchronized(handledEventKeys) {
+            handledEventKeys.addAll(eventKeys)
+            true
+        }
+
+        override fun addListener(listener: (Boolean) -> Unit): AutoCloseable {
+            listeners += listener
+            return AutoCloseable { listeners -= listener }
         }
     }
 
@@ -206,6 +329,8 @@ class PlatformNotificationActivityRouteTest {
     private fun lifecycleMonitor() = ActivityLifecycleMonitorRegistry.getInstance()
 
     private companion object {
+        const val SESSION_NOTIFICATION_ID = 201
+        const val NOTIFICATION_TAG_PREFIX = "session:"
         const val ROUTE_CONSUMPTION_TIMEOUT_MILLIS = 10_000L
         const val ACTIVITY_LIFECYCLE_TIMEOUT_SECONDS = 10L
     }

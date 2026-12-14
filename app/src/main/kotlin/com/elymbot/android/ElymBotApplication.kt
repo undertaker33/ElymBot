@@ -308,6 +308,10 @@ class ElymBotApplication : Application() {
     /** Exposes typed cache inspection and cleanup results to the Settings UI. */
     internal val cacheSettingsHost: AndroidCacheSettingsHost get() = appGraph.cacheSettingsHost
 
+    /** The production notification consumer used by Android host integration tests. */
+    internal val platformMessageNotificationHost: PlatformMessageNotificationHost
+        get() = appGraph.platformMessageNotificationHost
+
     internal suspend fun processScheduledTaskWake(): Boolean =
         (uiService as? ElymBotSessionService)?.processScheduledTaskWake() ?: false
 

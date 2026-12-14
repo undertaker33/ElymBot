@@ -5,6 +5,7 @@ import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,10 +18,19 @@ import androidx.core.content.ContextCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleCallback
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import com.elymbot.android.AndroidTestAppFixtureRule
 import com.elymbot.android.ElymBotApplication
 import com.elymbot.android.MainActivity
+import com.elymbot.android.session.ElymBotSessionService
+import com.elymbot.android.session.PlatformNotificationProducerDeviceFixture
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -31,7 +41,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import org.junit.Rule
 import org.junit.runner.RunWith
+import org.junit.rules.TestRule
 
 @RunWith(AndroidJUnit4::class)
 class A2BackgroundNotificationDeviceTest {
@@ -532,5 +544,333 @@ class A2BackgroundNotificationDeviceTest {
         const val LOCKED_MESSAGE_CONTENT_OPT_IN_ARGUMENT = "a2_locked_message_content_opt_in"
         const val KEYCODE_WAKEUP = 224
         const val KEYCODE_SLEEP = 223
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+class A08NotificationMatrixDeviceTest {
+    private val appFixtureRule = AndroidTestAppFixtureRule()
+
+    @get:Rule
+    val fixtureRule: TestRule = appFixtureRule
+
+    @Test
+    fun roomProducedEventsRespectBackgroundLockedAndForegroundSessionVisibility() = runBlocking<Unit> {
+        assumeTrue(
+            "Pass -e $LOCKED_NOTIFICATION_MATRIX_OPT_IN_ARGUMENT true; keep the device unlocked until the test asks to lock it",
+            InstrumentationRegistry.getArguments().getString(LOCKED_NOTIFICATION_MATRIX_OPT_IN_ARGUMENT) == "true",
+        )
+
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue("A notification channel is required", Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        assumeTrue("Android NotificationManager is unavailable", notificationManager != null)
+        val manager = requireNotNull(notificationManager)
+        assumeTrue("App notifications must be enabled for this device check", manager.areNotificationsEnabled())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            assumeTrue(
+                "POST_NOTIFICATIONS must be granted in the isolated Android user",
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED,
+            )
+        }
+        val powerManager = context.getSystemService(PowerManager::class.java)
+        assumeTrue("PowerManager is unavailable", powerManager != null)
+        val power = requireNotNull(powerManager)
+        assumeTrue("Start the selector with the display on", power.isInteractive)
+        val keyguardManager = context.getSystemService(KeyguardManager::class.java)
+        assumeTrue("Keyguard state must be observable", keyguardManager != null)
+        val keyguard = requireNotNull(keyguardManager)
+        assumeFalse("Unlock the device before starting this selector", keyguard.isKeyguardLocked)
+
+        val hadChannel = manager.getNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID) != null
+        assumeTrue("The platform message notification channel must be enabled", ensurePlatformMessageNotificationChannel(context) == true)
+        val channel = manager.getNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+        assumeTrue(
+            "The platform message channel must exist and be enabled",
+            channel?.importance?.let { it != NotificationManager.IMPORTANCE_NONE } == true,
+        )
+
+        val application = context.applicationContext as ElymBotApplication
+        val appService = application.uiService as ElymBotSessionService
+        val host = application.platformMessageNotificationHost
+        val sessionId = withTimeout(15_000L) { appService.mainSession.first()?.id }
+            ?: throw AssertionError("The App main conversation must exist in the isolated fixture")
+        val otherSessionId = application.uiService.newSession(appFixtureRule.fixture.personaId)
+        val token = UUID.randomUUID().toString()
+        var activity: MainActivity? = null
+        var producerA: PlatformNotificationProducerDeviceFixture? = null
+        var producerB: PlatformNotificationProducerDeviceFixture? = null
+        val ownedTags = setOf(notificationTag(sessionId), notificationTag(otherSessionId))
+
+        try {
+            ownedTags.forEach { tag -> manager.cancel(tag, SESSION_NOTIFICATION_ID) }
+            assumeTrue(
+                "Start this selector with MainActivity stopped so the first row exercises background delivery",
+                mainActivityAtStage(Stage.STARTED) == null && mainActivityAtStage(Stage.RESUMED) == null,
+            )
+            assertTrue("MainActivity must clear the viewed conversation after stopping", awaitCondition {
+                appService.viewedConversation.value == null
+            })
+
+            val activeProducerA = PlatformNotificationProducerDeviceFixture.create(
+                context = context,
+                personaId = appFixtureRule.fixture.personaId,
+                sessionId = sessionId,
+                notificationEventSink = { event -> host.submit(event) },
+            )
+            producerA = activeProducerA
+            val activeProducerB = PlatformNotificationProducerDeviceFixture.create(
+                context = context,
+                personaId = appFixtureRule.fixture.personaId,
+                sessionId = otherSessionId,
+                notificationEventSink = { event -> host.submit(event) },
+            )
+            producerB = activeProducerB
+
+            val background = sendEventPair(activeProducerA, token, "background")
+            assertMatrixEvents(background, sessionId, "background")
+            assertEquals(2, awaitNotification(context, sessionId, expectedNumber = 2)?.number)
+            assertSingleSessionNotification(manager, sessionId)
+            Log.i(OBSERVATION_LOG_TAG, BACKGROUND_READY_MARKER)
+
+            activity = startActivityFromNotificationContentIntent(context, manager, sessionId)
+            assertVisibleSession(appService, sessionId, "The posted notification must open target session A")
+            assertTrue(
+                "Lock the device and turn the display off within 60 seconds",
+                awaitCondition(LOCKED_NOTIFICATION_LOCK_WAIT_MILLIS) { keyguard.isKeyguardLocked && !power.isInteractive },
+            )
+            val locked = sendEventPair(activeProducerA, token, "locked")
+            assertMatrixEvents(locked, sessionId, "locked")
+            val lockedNotification = awaitNotification(context, sessionId, expectedNumber = 2)
+                ?: throw AssertionError("Room-produced notifications were not merged while the device was locked")
+            assertTrue("The notification was posted while the device remained locked", keyguard.isKeyguardLocked)
+            assertEquals(Notification.VISIBILITY_PRIVATE, lockedNotification.visibility)
+            assertSingleSessionNotification(manager, sessionId)
+            Log.i(OBSERVATION_LOG_TAG, LOCKED_MATRIX_READY_MARKER)
+            assertTrue(
+                "Unlock the device within 180 seconds to continue the foreground rows",
+                awaitCondition(LOCKED_NOTIFICATION_UNLOCK_WAIT_MILLIS) { !keyguard.isKeyguardLocked },
+            )
+
+            assertVisibleSession(appService, sessionId, "Unlocking must return to session A")
+            val otherSeed = activeProducerB.acceptLiveInbound(
+                "notification-matrix-foreground-other-route-$token",
+                "foreground other route inbound $token",
+            )
+            assertEquals(PlatformNotificationEventOrigin.LIVE_INBOUND, otherSeed.origin)
+            assertEquals(PlatformNotificationEventState.COMMITTED, otherSeed.state)
+            assertEquals(otherSessionId, otherSeed.sessionId)
+            assertEquals(1, awaitNotification(context, otherSessionId, expectedNumber = 1)?.number)
+            clickNotificationContentIntent(context, manager, otherSessionId)
+            assertVisibleSession(appService, otherSessionId, "The posted notification must open target session B")
+
+            manager.cancel(notificationTag(sessionId), SESSION_NOTIFICATION_ID)
+            val other = sendEventPair(activeProducerA, token, "foreground-other")
+            assertMatrixEvents(other, sessionId, "foreground-other")
+            assertEquals(2, awaitNotification(context, sessionId, expectedNumber = 2)?.number)
+            assertSingleSessionNotification(manager, sessionId)
+            Log.i(OBSERVATION_LOG_TAG, FOREGROUND_OTHER_READY_MARKER)
+
+            clickNotificationContentIntent(context, manager, sessionId)
+            assertVisibleSession(appService, sessionId, "The posted notification must return to session A")
+            val current = sendEventPair(activeProducerA, token, "foreground-current")
+            assertMatrixEvents(current, sessionId, "foreground-current")
+            SystemClock.sleep(NOTIFICATION_DEBOUNCE_OBSERVATION_MILLIS)
+            assertTrue(
+                "Inbound and delivered events for the currently visible session must suppress its notification after debounce",
+                activeNotification(context, sessionId) == null,
+            )
+            assertEquals(PlatformNotificationSubmissionResult.QUEUED, host.submit(current[0]))
+            assertEquals(PlatformNotificationSubmissionResult.QUEUED, host.submit(current[1]))
+            SystemClock.sleep(NOTIFICATION_DEBOUNCE_OBSERVATION_MILLIS)
+            assertTrue("Replaying handled event IDs must not revive the notification", activeNotification(context, sessionId) == null)
+            Log.i(OBSERVATION_LOG_TAG, FOREGROUND_CURRENT_READY_MARKER)
+        } finally {
+            val activeActivity = activity
+            if (activeActivity != null) {
+                if (keyguard.isKeyguardLocked) {
+                    InstrumentationRegistry.getInstrumentation().runOnMainSync { activeActivity.finish() }
+                } else {
+                    finishAndAwaitDestroyed(activeActivity)
+                }
+            }
+            producerA?.close()
+            producerB?.close()
+            ownedTags.forEach { tag -> manager.cancel(tag, SESSION_NOTIFICATION_ID) }
+            if (!hadChannel && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.deleteNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+            }
+        }
+    }
+
+    private suspend fun sendEventPair(
+        producer: PlatformNotificationProducerDeviceFixture,
+        token: String,
+        phase: String,
+    ): List<com.elymbot.android.runtime.background.PlatformMessageNotificationEvent> {
+        val inboundBody = "$phase inbound $token"
+        val inbound = producer.acceptLiveInbound("notification-matrix-$phase-$token", inboundBody)
+        val delivered = producer.sendAndAwaitConfirmedReply("notification matrix $phase $token")
+        return listOf(inbound, delivered)
+    }
+
+    private fun assertMatrixEvents(
+        events: List<com.elymbot.android.runtime.background.PlatformMessageNotificationEvent>,
+        sessionId: String,
+        phase: String,
+    ) {
+        assertEquals("$phase must produce live inbound and delivered reply events", 2, events.size)
+        val inbound = events.single { it.origin == PlatformNotificationEventOrigin.LIVE_INBOUND }
+        val delivered = events.single { it.origin == PlatformNotificationEventOrigin.REPLY_DELIVERY }
+        assertEquals(sessionId, inbound.sessionId)
+        assertEquals(PlatformNotificationEventState.COMMITTED, inbound.state)
+        assertTrue(inbound.content?.body.orEmpty().contains("$phase inbound"))
+        assertEquals(sessionId, delivered.sessionId)
+        assertEquals(PlatformNotificationEventState.DELIVERED, delivered.state)
+    }
+
+    private fun clickNotificationContentIntent(context: Context, manager: NotificationManager, sessionId: String) {
+        val notification = activeNotification(context, sessionId)
+            ?: throw AssertionError("Expected a posted notification for $sessionId before clicking it")
+        val contentIntent = notification.contentIntent
+            ?: throw AssertionError("The posted notification must carry its real contentIntent")
+        contentIntent.send()
+        manager.cancel(notificationTag(sessionId), SESSION_NOTIFICATION_ID)
+    }
+
+    private fun startActivityFromNotificationContentIntent(
+        context: Context,
+        manager: NotificationManager,
+        sessionId: String,
+    ): MainActivity {
+        val notification = activeNotification(context, sessionId)
+            ?: throw AssertionError("Expected a posted notification for $sessionId before clicking it")
+        val contentIntent = notification.contentIntent
+            ?: throw AssertionError("The posted notification must carry its real contentIntent")
+        return startAndAwaitResumedActivity {
+            contentIntent.send()
+            manager.cancel(notificationTag(sessionId), SESSION_NOTIFICATION_ID)
+        }
+    }
+
+    private fun startAndAwaitResumedActivity(start: () -> Unit): MainActivity {
+        val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+        val resumed = CountDownLatch(1)
+        val resumedActivity = AtomicReference<MainActivity?>()
+        val callback = ActivityLifecycleCallback { candidate, stage ->
+            if (candidate is MainActivity && stage == Stage.RESUMED) {
+                resumedActivity.set(candidate)
+                resumed.countDown()
+            }
+        }
+        monitor.addLifecycleCallback(callback)
+        try {
+            start()
+            assertTrue("MainActivity did not reach RESUMED", resumed.await(ACTIVITY_LIFECYCLE_TIMEOUT_SECONDS, TimeUnit.SECONDS))
+            val activity = requireNotNull(resumedActivity.get())
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                assertEquals(Stage.RESUMED, monitor.getLifecycleStageOf(activity))
+            }
+            return activity
+        } finally {
+            monitor.removeLifecycleCallback(callback)
+        }
+    }
+
+    private fun finishAndAwaitDestroyed(activity: MainActivity) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+        val destroyed = CountDownLatch(1)
+        val callback = ActivityLifecycleCallback { candidate, stage ->
+            if (candidate === activity && stage == Stage.DESTROYED) destroyed.countDown()
+        }
+        monitor.addLifecycleCallback(callback)
+        try {
+            instrumentation.runOnMainSync { activity.finish() }
+            assertTrue(
+                "MainActivity did not reach DESTROYED",
+                destroyed.await(ACTIVITY_LIFECYCLE_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+            )
+        } finally {
+            monitor.removeLifecycleCallback(callback)
+        }
+    }
+
+    private fun mainActivityAtStage(stage: Stage): MainActivity? {
+        var mainActivity: MainActivity? = null
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            mainActivity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(stage)
+                .filterIsInstance<MainActivity>()
+                .firstOrNull()
+        }
+        return mainActivity
+    }
+
+    private fun assertVisibleSession(
+        service: ElymBotSessionService,
+        sessionId: String,
+        message: String,
+    ) {
+        assertTrue(
+            message,
+            awaitCondition {
+                mainActivityAtStage(Stage.RESUMED) != null && service.viewedConversation.value == sessionId
+            },
+        )
+    }
+
+    private fun assertSingleSessionNotification(manager: NotificationManager, sessionId: String) {
+        val matches = manager.activeNotifications.filter { notification ->
+            notification.tag == notificationTag(sessionId) && notification.id == SESSION_NOTIFICATION_ID
+        }
+        assertEquals("A session must have one merged Android notification", 1, matches.size)
+    }
+
+    private fun notificationTag(sessionId: String): String = "$NOTIFICATION_TAG_PREFIX$sessionId"
+
+    private fun activeNotification(context: Context, sessionId: String): Notification? {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+        return manager.activeNotifications.firstOrNull { active ->
+            active.tag == notificationTag(sessionId) && active.id == SESSION_NOTIFICATION_ID
+        }?.notification
+    }
+
+    private fun awaitNotification(context: Context, sessionId: String, expectedNumber: Int): Notification? {
+        var notification: Notification? = null
+        assertTrue(
+            "Expected a real Android notification with event count $expectedNumber",
+            awaitCondition {
+                notification = activeNotification(context, sessionId)
+                notification?.number == expectedNumber
+            },
+        )
+        return notification
+    }
+
+    private fun awaitCondition(timeoutMillis: Long = CONDITION_TIMEOUT_MILLIS, condition: () -> Boolean): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMillis
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (condition()) return true
+            SystemClock.sleep(CONDITION_POLL_INTERVAL_MILLIS)
+        }
+        return condition()
+    }
+
+    private companion object {
+        const val SESSION_NOTIFICATION_ID = 201
+        const val NOTIFICATION_TAG_PREFIX = "session:"
+        const val CONDITION_TIMEOUT_MILLIS = 10_000L
+        const val CONDITION_POLL_INTERVAL_MILLIS = 25L
+        const val LOCKED_NOTIFICATION_MATRIX_OPT_IN_ARGUMENT = "a2_notification_matrix_lock_opt_in"
+        const val LOCKED_NOTIFICATION_LOCK_WAIT_MILLIS = 60_000L
+        const val LOCKED_NOTIFICATION_UNLOCK_WAIT_MILLIS = 180_000L
+        const val ACTIVITY_LIFECYCLE_TIMEOUT_SECONDS = 10L
+        const val NOTIFICATION_DEBOUNCE_OBSERVATION_MILLIS = 1_000L
+        const val OBSERVATION_LOG_TAG = "A2DeviceEvidence"
+        const val BACKGROUND_READY_MARKER = "A2_REAL_NOTIFICATION_MATRIX_BACKGROUND_READY"
+        const val LOCKED_MATRIX_READY_MARKER = "A2_REAL_NOTIFICATION_MATRIX_LOCKED_READY"
+        const val FOREGROUND_OTHER_READY_MARKER = "A2_REAL_NOTIFICATION_MATRIX_FOREGROUND_OTHER_READY"
+        const val FOREGROUND_CURRENT_READY_MARKER = "A2_REAL_NOTIFICATION_MATRIX_FOREGROUND_CURRENT_READY"
     }
 }

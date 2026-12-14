@@ -25,7 +25,7 @@
 
 ### T03 实施进度
 
-[T03 原始 Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 是唯一总进度口径：原范围 **8/36**。[A2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23** 仅作增量验证记录，不计入原始总数。Alpha.2 `versionCode=7` 已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.2) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.2) 发布，双源签名索引已核验一致；签名候选覆盖 Alpha.1 并保留聊天。真实 QQ、后台自然唤醒、跨进程恢复、独立包级审核及整包用户验收仍待闭合。
+[T03 原始 Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 是唯一总进度口径：原范围 **9/36**。[A2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23** 仅作增量验证记录，不计入原始总数。Alpha.2 `versionCode=7` 已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.2) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.2) 发布，双源签名索引已核验一致；签名候选覆盖 Alpha.1 并保留聊天。真实 QQ、后台自然唤醒、跨进程恢复、独立包级审核及整包用户验收仍待闭合。
 
 [W07 集成与分批验收记录](work/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) · [Alpha.3 同轮控制界面复验](work/T03-会话运行可靠性与诊断/feedback/W06-A3-同轮控制-feedback.md)
 
