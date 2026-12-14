@@ -1,10 +1,12 @@
 package com.elymbot.android.session
 
+import android.content.Context
 import com.elymbot.android.runtime.container.ProotGuestLauncher
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.PlatformHistoryScopeProvider
 import com.elymbot.core.contract.PlatformHistoryScopeSnapshot
+import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
@@ -15,6 +17,8 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
@@ -24,9 +28,15 @@ internal class AppPlatformRuntimeHost(
     private val pluginRuntimeManager: PluginRuntimeManager,
     private val guestLauncher: ProotGuestLauncher,
     private val historyScopeProvider: PlatformHistoryScopeProvider? = null,
-) : PlatformRuntimeHost, PlatformHistoryScopeProvider {
+    networkRecoveryContext: Context? = null,
+) : PlatformRuntimeHost, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider {
+    private val networkRecoveryEvents = networkRecoveryContext?.let(::AppPlatformNetworkRecoveryEvents)
+
     override suspend fun historyScopeSnapshot(): PlatformHistoryScopeSnapshot =
         historyScopeProvider?.historyScopeSnapshot() ?: CLOSED_HISTORY_SCOPE_SNAPSHOT
+
+    override fun networkRestoredEvents(): Flow<Unit> =
+        networkRecoveryEvents?.networkRestoredEvents() ?: emptyFlow()
 
     override suspend fun launchGuest(
         rootfsRelativePath: String,

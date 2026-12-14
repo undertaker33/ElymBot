@@ -7,6 +7,7 @@ import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.PlatformInboundSink
 import com.elymbot.core.contract.PlatformHistoryScopeProvider
 import com.elymbot.core.contract.PlatformMediaReadResult
+import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
 import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.PlatformRuntimeFailure
@@ -37,6 +38,7 @@ import com.elymbot.core.contract.MessageReference
 import java.io.IOException
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -52,6 +54,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -147,6 +150,14 @@ private data class QqLoginObservationSnapshot(
     val observationRevision: Long,
 )
 
+private data class QqNetworkRecoverySignal(
+    val attempt: Long,
+    val host: PlatformRuntimeHost,
+    val server: QqOneBotReverseWebSocketServer?,
+    val connectionRevision: Long?,
+    val connected: Boolean,
+)
+
 private data class QqAutomaticRecoveryRequest(
     val generation: Long,
     val failureCount: Int,
@@ -209,6 +220,7 @@ internal class QqPlatformPluginHandleImpl(
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val replayWakeups = Channel<Unit>(Channel.CONFLATED)
     private val monitorWakeups = Channel<Unit>(Channel.CONFLATED)
+    private val pendingNetworkRecoverySignal = AtomicReference<QqNetworkRecoverySignal?>(null)
     private val qrChallengeLock = Any()
     private val startupStateLock = Any()
     private val historyBackfillLock = Any()
@@ -248,6 +260,9 @@ internal class QqPlatformPluginHandleImpl(
     private var monitorJob: Job? = null
 
     @Volatile
+    private var networkRecoveryJob: Job? = null
+
+    @Volatile
     private var automaticRecoveryJob: Job? = null
 
     @Volatile
@@ -277,7 +292,12 @@ internal class QqPlatformPluginHandleImpl(
             check(!closed.get()) { "QQ plugin installation is closed" }
             this.runtimeHost = runtimeHost
             this.activeInboundSink = inboundSink
-            if (guestProcess?.isAlive == true) return@withLock
+            if (guestProcess?.isAlive == true) {
+                startupProgress.currentAttempt()?.let { attempt ->
+                    startNetworkRecoveryMonitor(attempt, runtimeHost)
+                }
+                return@withLock
+            }
             if (automaticRecoveryJob?.isActive == true) {
                 if (mutableState.value.phase != PlatformRuntimePhase.FAILED) return@withLock
                 invalidateAutomaticRecovery(suppress = false)
@@ -665,6 +685,8 @@ internal class QqPlatformPluginHandleImpl(
             operationMutex.withLock {
                 monitorJob?.cancelAndJoin()
                 monitorJob = null
+                networkRecoveryJob?.cancelAndJoin()
+                networkRecoveryJob = null
                 stashReplayJob?.cancelAndJoin()
                 stashReplayJob = null
                 oneBotServer?.close()
@@ -742,6 +764,7 @@ internal class QqPlatformPluginHandleImpl(
         launchGuest(host)
         currentCoroutineContext().ensureActive()
         startMonitor(attempt)
+        startNetworkRecoveryMonitor(attempt, host)
         startStashReplay()
         wakeStashReplayIfPending()
     }
@@ -846,6 +869,51 @@ internal class QqPlatformPluginHandleImpl(
             }
         }
     }
+
+    private suspend fun startNetworkRecoveryMonitor(attempt: Long, host: PlatformRuntimeHost) {
+        networkRecoveryJob?.cancelAndJoin()
+        networkRecoveryJob = null
+        pendingNetworkRecoverySignal.set(null)
+        val provider = host as? PlatformNetworkRecoveryProvider ?: return
+        networkRecoveryJob = runtimeScope.launch {
+            try {
+                provider.networkRestoredEvents().collect {
+                    val signal = captureNetworkRecoverySignal(attempt, host) ?: return@collect
+                    pendingNetworkRecoverySignal.set(signal)
+                    monitorWakeups.trySend(Unit)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Network observation is optional; the existing monitor remains active without it.
+            }
+        }
+    }
+
+    private fun captureNetworkRecoverySignal(
+        attempt: Long,
+        host: PlatformRuntimeHost,
+    ): QqNetworkRecoverySignal? = synchronized(startupStateLock) {
+        if (closed.get() || !startupProgress.isCurrent(attempt) || runtimeHost !== host ||
+            guestProcess?.isAlive != true
+        ) return@synchronized null
+        val server = oneBotServer
+        QqNetworkRecoverySignal(
+            attempt = attempt,
+            host = host,
+            server = server,
+            connectionRevision = server?.connectionRevision,
+            connected = server?.isConnected == true,
+        )
+    }
+
+    private fun isCurrentNetworkRecoverySignal(signal: QqNetworkRecoverySignal): Boolean =
+        synchronized(startupStateLock) {
+            !closed.get() && startupProgress.isCurrent(signal.attempt) && runtimeHost === signal.host &&
+                guestProcess?.isAlive == true && oneBotServer === signal.server &&
+                signal.server?.connectionRevision == signal.connectionRevision &&
+                (signal.server?.isConnected == true) == signal.connected
+        }
 
     private suspend fun monitorGuestProcessExit(attempt: Long, process: PlatformGuestProcess) {
         while (currentCoroutineContext().isActive && !closed.get() &&
@@ -996,6 +1064,17 @@ internal class QqPlatformPluginHandleImpl(
             }
             if (!startupProgress.isCurrent(attempt)) return
 
+            val networkRecoverySignal = pendingNetworkRecoverySignal.getAndSet(null)
+            if (networkRecoverySignal != null && isCurrentNetworkRecoverySignal(networkRecoverySignal)) {
+                recheckMonitoredLoginState(
+                    attempt = attempt,
+                    allowVerifiedAccount = true,
+                    readProgress = false,
+                )
+                if (mutableState.value.phase == PlatformRuntimePhase.CONNECTED) reachedConnected = true
+                continue
+            }
+
             val stateAfterSignal = mutableState.value
             val latestHealth = currentOneBotTransportHealth(attempt)
             val loginPollingEpisodeAfterWake = isLoginPollingEpisode(attempt)
@@ -1095,6 +1174,9 @@ internal class QqPlatformPluginHandleImpl(
                 }
             }
             previousRecoveryJob?.cancel()
+            networkRecoveryJob?.cancelAndJoin()
+            networkRecoveryJob = null
+            pendingNetworkRecoverySignal.set(null)
             cancelHistoryBackfill()
             stashReplayJob?.cancelAndJoin()
             stashReplayJob = null
@@ -1507,6 +1589,9 @@ internal class QqPlatformPluginHandleImpl(
             inboundAdapter.clearStashes()
             monitorJob?.cancelAndJoin()
             monitorJob = null
+            networkRecoveryJob?.cancelAndJoin()
+            networkRecoveryJob = null
+            pendingNetworkRecoverySignal.set(null)
             stashReplayJob?.cancelAndJoin()
             stashReplayJob = null
             oneBotServer?.close()

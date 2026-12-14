@@ -2319,7 +2319,12 @@ class ElymBotSessionService internal constructor(
                     runtimeState = handle.state
                     if (handle.state.value.phase !in PLATFORM_START_IN_PROGRESS_PHASES) {
                         handle.start(
-                            runtimeHost = AppPlatformRuntimeHost(identity, manager, prootGuestLauncher),
+                            runtimeHost = AppPlatformRuntimeHost(
+                                identity,
+                                manager,
+                                prootGuestLauncher,
+                                networkRecoveryContext = appContext,
+                            ),
                             inboundSink = HostPlatformInboundSink(identity, handle.platformId, handle.state),
                         )
                     }

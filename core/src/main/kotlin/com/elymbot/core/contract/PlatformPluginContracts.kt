@@ -3,6 +3,7 @@ package com.elymbot.core.contract
 import java.io.OutputStream
 import java.util.ArrayList
 import java.util.Collections
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /** A plugin that owns one host-managed messaging platform connection. */
@@ -40,6 +41,16 @@ interface PlatformRuntimeHost {
         rootfsRelativePath: String,
         guestEntry: String,
     ): PlatformGuestProcess
+}
+
+/** Optional per-start host signal for recovery from an unavailable default network. */
+interface PlatformNetworkRecoveryProvider {
+    /**
+     * A cold flow that emits only when the default network changes from unavailable to available.
+     * Collecting it must observe no initial availability event, and cancellation must unregister
+     * any platform listener owned by that collection.
+     */
+    fun networkRestoredEvents(): Flow<Unit>
 }
 
 /** Host-owned process control without exposing Android or java.lang.Process types to a plugin. */

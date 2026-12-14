@@ -3,6 +3,7 @@ package com.elymbot.android.plugins.qq
 import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSink
+import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PluginHostContext
@@ -27,6 +28,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -48,11 +50,79 @@ import org.junit.Test
 
 class QqPlatformRuntimeMonitorTest {
     @Test
+    fun networkRecoveryTriggersOneLoginAndAccountRecheckAndStopsWithRuntime() = runBlocking {
+        val directory = Files.createTempDirectory("qq-network-recovery-monitor").toFile()
+        val port = freeLoopbackPort()
+        val host = TestRuntimeHost()
+        val statusCalls = AtomicInteger()
+        val loginInfoCalls = AtomicInteger()
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(
+                installationIdentity = ToolInstallationIdentity("qq", "network-recovery-monitor"),
+                dataDirectory = directory,
+            ),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = loginApi(directory, statusCalls),
+            oneBotPortOverride = port,
+        )
+        var client: TestWebSocketClient? = null
+        var actionResponder: Job? = null
+        try {
+            handle.start(host, acceptingSink())
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(1) }
+            val activeClient = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = activeClient
+            actionResponder = launch(Dispatchers.IO) {
+                answerLoginInfoActions(activeClient, loginInfoCalls = loginInfoCalls)
+            }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            delay(150)
+
+            val baselineStatusCalls = statusCalls.get()
+            val baselineLoginInfoCalls = loginInfoCalls.get()
+            assertTrue(host.emitNetworkRestored())
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                while (statusCalls.get() == baselineStatusCalls) delay(10)
+                while (loginInfoCalls.get() == baselineLoginInfoCalls) delay(10)
+            }
+            assertEquals(baselineStatusCalls + 1, statusCalls.get())
+            assertEquals(baselineLoginInfoCalls + 1, loginInfoCalls.get())
+            assertEquals(PlatformRuntimePhase.CONNECTED, handle.state.value.phase)
+            assertEquals(TEST_ACCOUNT_ID, handle.state.value.accountId)
+
+            val stableStatusCalls = statusCalls.get()
+            val stableLoginInfoCalls = loginInfoCalls.get()
+            delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
+            assertEquals(stableStatusCalls, statusCalls.get())
+            assertEquals(stableLoginInfoCalls, loginInfoCalls.get())
+
+            handle.stop()
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(0) }
+            val stoppedStatusCalls = statusCalls.get()
+            val stoppedLoginInfoCalls = loginInfoCalls.get()
+            assertTrue(host.emitNetworkRestored())
+            delay(150)
+            assertEquals(stoppedStatusCalls, statusCalls.get())
+            assertEquals(stoppedLoginInfoCalls, loginInfoCalls.get())
+        } finally {
+            client?.close()
+            actionResponder?.cancelAndJoin()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun connectedMonitorUsesHeartbeatDisconnectAndGuestExitEventsInsteadOfLoginPolling() = runBlocking {
         val directory = Files.createTempDirectory("qq-runtime-monitor").toFile()
         val port = freeLoopbackPort()
         val host = TestRuntimeHost()
         val statusCalls = AtomicInteger()
+        val recoveryDelayReached = CompletableDeferred<Long>()
+        val releaseRecoveryDelay = CompletableDeferred<Unit>()
         val loginApi = loginApi(directory, statusCalls)
         val handle = QqPlatformPluginHandleImpl(
             context = PluginHostContext(
@@ -63,6 +133,10 @@ class QqPlatformRuntimeMonitorTest {
             oneBotServerStartOverride = null,
             loginApiOverride = loginApi,
             oneBotPortOverride = port,
+            recoveryDelayOverride = { delayMillis ->
+                recoveryDelayReached.complete(delayMillis)
+                releaseRecoveryDelay.await()
+            },
         )
         var client: TestWebSocketClient? = null
         var actionResponder: Job? = null
@@ -113,10 +187,38 @@ class QqPlatformRuntimeMonitorTest {
             assertEquals("a WS disconnect causes one recheck", disconnectedStatusCalls, statusCalls.get())
 
             host.processes.single().exit(17)
-            withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.FAILED } }
-            assertNullProgress(handle)
+            assertFalse(host.processes.single().isAlive)
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(0) }
             awaitListenerClosed(port)
+            assertEquals(1_000L, withTimeout(TEST_TIMEOUT_MILLIS) { recoveryDelayReached.await() })
+            assertEquals("the first recovery waits before launching a replacement", 1, host.processes.size)
+            assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
+            assertNullProgress(handle)
+
+            releaseRecoveryDelay.complete(Unit)
+            val recoveredClient = withTimeout(TEST_TIMEOUT_MILLIS) {
+                while (true) {
+                    val candidate = runCatching {
+                        withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+                    }.getOrNull()
+                    if (candidate != null) return@withTimeout candidate
+                    delay(25)
+                }
+                error("OneBot listener did not restart")
+            }
+            client = recoveredClient
+            actionResponder?.cancelAndJoin()
+            actionResponder = launch(Dispatchers.IO) { answerLoginInfoActions(recoveredClient) }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(1) }
+            assertEquals("one guest is relaunched after the exit", 2, host.processes.size)
+            assertTrue(host.processes[1].isAlive)
+            delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
+            assertEquals("a stable replacement is not launched again", 2, host.processes.size)
         } finally {
+            releaseRecoveryDelay.complete(Unit)
             client?.close()
             actionResponder?.cancelAndJoin()
             handle.stop()
@@ -361,6 +463,7 @@ class QqPlatformRuntimeMonitorTest {
     private suspend fun answerLoginInfoActions(
         client: TestWebSocketClient,
         holdNextLoginInfo: AtomicReference<LoginInfoGate?> = AtomicReference(null),
+        loginInfoCalls: AtomicInteger? = null,
     ) {
         while (currentCoroutineContext().isActive) {
             val requestText = withContext(Dispatchers.IO) {
@@ -368,6 +471,7 @@ class QqPlatformRuntimeMonitorTest {
             } ?: return
             val request = runCatching { Json.parseToJsonElement(requestText).jsonObject }.getOrNull() ?: continue
             if (request["action"]?.jsonPrimitive?.contentOrNull != "get_login_info") continue
+            loginInfoCalls?.incrementAndGet()
             val echo = request["echo"]?.jsonPrimitive?.contentOrNull ?: continue
             holdNextLoginInfo.getAndSet(null)?.let { gate ->
                 gate.entered.complete(Unit)
@@ -454,8 +558,17 @@ class QqPlatformRuntimeMonitorTest {
 
     private class TestRuntimeHost(
         private val beforeLaunch: suspend (Int) -> Unit = {},
-    ) : PlatformRuntimeHost {
+    ) : PlatformRuntimeHost, PlatformNetworkRecoveryProvider {
+        private val networkRestored = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
         val processes = mutableListOf<TestGuestProcess>()
+
+        override fun networkRestoredEvents() = networkRestored
+
+        fun emitNetworkRestored(): Boolean = networkRestored.tryEmit(Unit)
+
+        suspend fun awaitNetworkListeners(expectedCount: Int) {
+            networkRestored.subscriptionCount.first { it == expectedCount }
+        }
 
         override suspend fun launchGuest(rootfsRelativePath: String, guestEntry: String): PlatformGuestProcess {
             beforeLaunch(processes.size + 1)
