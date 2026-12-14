@@ -29,3 +29,9 @@
 - ReAct 事件先给每个已进入调用步骤的工具发 active；成功、拒绝和失败结果以匹配的 inactive 回执结束。异常时尽力发未知结果回执后原异常继续传播；调用方取消继续取消，已关闭的事件收集器不强制补发。
 - 最终定向复验：`:core:test --tests *ToolRegistryTest --tests *ReActAgentRuntimeTest --tests *ReplyRuntimeMockWebServerTest --tests *ToolResultMaterializerTest --offline`；分别 15、89、17、6 项，共 127/127 通过，无失败、错误或跳过。App Debug 与 AndroidTest 组装通过。
 - 最终独立审核通过。基于 Core/JVM 定向测试、App 组装和独立审核，原始第 16 项 T03.07 A07 勾选；此证据不等于设备或整包用户验收。
+
+### 2026-12-14 · AskUser 回执调用修正
+
+- `dc43645` 的测试后编辑把 `AskUserSubmissionMetadata` 误链到 `.coordinator`，导致 Core 编译失败。已改为局部 `submission` 校验后，单独调用当前执行的 `coordinator.expectAskUserReplyDelivery(submission.submissionMessageId)`；Hydrogen 独立复审通过，总控核对源码哈希未变。
+- 总控复验 `:core:test --tests *ToolRegistryTest --tests *ReActAgentRuntimeTest --tests *ReplyRuntimeMockWebServerTest --tests *ToolResultMaterializerTest`，127/127 通过；App Debug 与 AndroidTest 正常组装。
+- 同轮另一个独立 QQ monitor selector 有 1 项失败，不属于本 Worker 范围；以上结果仅报告 Core 定向测试与 App 组装，不代表整批通过。

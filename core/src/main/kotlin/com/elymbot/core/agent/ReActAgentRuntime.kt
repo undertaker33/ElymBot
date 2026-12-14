@@ -1215,14 +1215,15 @@ class ReActAgentRuntime(
                                 ) {
                                     newlyQueriedReceipts = newlyQueriedReceipts + execution.queryReceipts
                                 }
-                                if (execution.askUserSubmission != null) {
-                                    if (execution.askUserSubmission.executionKey != request.executionKey ||
+                                val submission = execution.askUserSubmission
+                                if (submission != null) {
+                                    if (submission.executionKey != request.executionKey ||
                                         modelResult.status != ToolResultStatus.SUCCESS
                                     ) {
                                         throw protocolFailure()
                                     }
-                                    askUserSubmission = execution.askUserSubmission
-                                        .coordinator.expectAskUserReplyDelivery(askUserSubmission.submissionMessageId)
+                                    askUserSubmission = submission
+                                    coordinator.expectAskUserReplyDelivery(submission.submissionMessageId)
                                 }
                                 modelResult
                             }
