@@ -20,13 +20,18 @@ internal enum class PlatformNotificationEventState {
     UNKNOWN,
 }
 
-/** Carries delivery identity and routing only; message bodies and model output are intentionally absent. */
+/** Carries deduplication identity and transient display data for confirmed user-facing events. */
 internal data class PlatformMessageNotificationEvent(
     val eventId: String,
     val sessionId: String,
     val origin: PlatformNotificationEventOrigin,
     val state: PlatformNotificationEventState,
-)
+    /** Transient display data. It is never written to the notification preference store. */
+    val content: PlatformMessageNotificationContent? = null,
+) {
+    override fun toString(): String =
+        "PlatformMessageNotificationEvent(origin=$origin, state=$state, hasContent=${content != null})"
+}
 
 internal enum class PlatformNotificationSubmissionResult {
     QUEUED,
@@ -110,8 +115,12 @@ internal fun notificationSuppressionReason(
 internal data class PlatformMessageNotificationBatch(
     val sessionId: String,
     val eventKeys: Set<String>,
+    val messages: List<PlatformMessageNotificationEntry> = emptyList(),
 ) {
     val eventCount: Int get() = eventKeys.size
+
+    override fun toString(): String =
+        "PlatformMessageNotificationBatch(eventCount=$eventCount, messageCount=${messages.size})"
 }
 
 internal fun interface PlatformNotificationCancellable {
@@ -134,23 +143,29 @@ internal class PlatformMessageNotificationDebouncer(
     private data class PendingBatch(
         val firstEventAtMillis: Long,
         val eventKeys: Set<String>,
+        val messages: List<PlatformMessageNotificationEntry>,
         var scheduled: PlatformNotificationCancellable,
     )
 
     private val pending = LinkedHashMap<String, PendingBatch>()
 
-    fun offer(sessionId: String, eventKey: String): Boolean {
+    fun offer(
+        sessionId: String,
+        eventKey: String,
+        message: PlatformMessageNotificationEntry? = null,
+    ): Boolean {
         val now = scheduler.nowMillis()
         val current = pending[sessionId]
         if (current?.eventKeys?.contains(eventKey) == true) return false
         if ((current?.eventKeys?.size ?: 0) >= MAX_NOTIFICATION_EVENTS_PER_BATCH) return false
         val firstEventAt = current?.firstEventAtMillis ?: now
         val eventKeys = LinkedHashSet(current?.eventKeys.orEmpty()).apply { add(eventKey) }
+        val messages = current?.messages.orEmpty() + listOfNotNull(message)
         current?.scheduled?.cancel()
         val dueAt = minOf(now + quietPeriodMillis, firstEventAt + maxBatchDelayMillis)
         val delay = (dueAt - now).coerceAtLeast(0L)
         val scheduled = scheduler.schedule(delay) { flush(sessionId) }
-        pending[sessionId] = PendingBatch(firstEventAt, eventKeys, scheduled)
+        pending[sessionId] = PendingBatch(firstEventAt, eventKeys, messages, scheduled)
         return true
     }
 
@@ -161,7 +176,7 @@ internal class PlatformMessageNotificationDebouncer(
 
     private fun flush(sessionId: String) {
         val batch = pending.remove(sessionId) ?: return
-        dispatch(PlatformMessageNotificationBatch(sessionId, batch.eventKeys))
+        dispatch(PlatformMessageNotificationBatch(sessionId, batch.eventKeys, batch.messages))
     }
 
     private companion object {

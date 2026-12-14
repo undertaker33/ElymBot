@@ -332,3 +332,30 @@
 - **T03.13 A09 保持未勾选。** 既有 A2-19/20/21 证据覆盖了若干条件：`localRefreshAndExportDoNotCallTheModel` 用 JVM FakeGateway 验证预检/导出不请求模型；`smartDiagnosisUsesOneRedactedToolFreeTextRequestAndBoundsConclusion` 捕获 AndroidDiagnosticService 组装的单次请求并核对工具为空、敏感症状不泄漏且结论有界；Android 16 诊断页选择器通过记录型导出适配器覆盖保存、复制 Markdown、Issue 预填和分享入口；设备检查实际预览并以 SAF 保存过诊断 ZIP，另有 Provider 延迟读取租约 AndroidTest。复合原项仍缺当前正式 App 诊断入口下，将本地预检、无模型四项动作、模型显式调用/请求快照与症状范围、会话无写入及导出清单/总大小/SAF/分享结果一并核对的闭环证据。记录型适配器和分散的快照/导出证据不替代此复合验收；未要求或声称真实模型服务商验收。
 - **T03.14 A04/A05/A07 页面实现状态补充。** 页面实现提交 `9f82854` 已包含在当前分支基线 `b0388ff` 中；[W06 Alpha.3 同轮控制 Feedback](W06-A3-同轮控制-feedback.md) 记录了五态状态解析、空闲/运行/暂停/等待问答/压缩的按钮与顶栏投影，以及暂停、恢复、转向、停止和压缩取消的 Compose 接线。`ChatTurnControlUiTest` 4 个选择器使用合成 `ElymBotUiService`；其中首轮一个选择器无 Compose hierarchy，授予测试用户通知权限后定向重跑 `OK (1 test)`，其余三项首轮通过。该合成 UI 结果与既有真实 App 宿主控制测试分层，尚未在真实 App/SessionService/Room/JSONL 入口做合并后的状态矩阵复验；图片普通消息投影也不在该 UI 测试范围。因此原始第 29 项仍未勾选。该页面实现不改变 A2-09 仅覆盖宿主层的范围结论，也不证明跨进程恢复。
 - **Alpha.2 当前发行状态（2026-12-14）**：按总控已核验结果，正式 `v0.3.0-alpha.2`（`versionCode=7`）已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.2) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.2) 发布；两端签名索引已核验且内容一致。此前 2026-12-13 记录的 Alpha.1 双源状态与“Alpha.2 尚为归档候选”均为当时快照，不再代表当前发行状态。A2-23 的覆盖升级证据仍指向 [A2 覆盖升级 Feedback](W07-A2-覆盖升级-feedback.md)；发布事实不代替 Alpha.3 或 Stable 验收。
+
+## 2026-12-14 · 原始第 11 项 A08 通知补验与 A2 对照
+
+- **原始第 11 项（T03.05 A08）已满足原文条件。** 本轮以 `ebd38fe` 加通知正文增量为候选输入，离线 Gradle Wrapper 的 `:app:assembleDebug`、`:app:assembleDebugAndroidTest`、`PlatformMessageNotificationTest` 定向 JVM 检查成功，JVM 为 8/8。Android 16 / API 36 隔离用户中，producer 的两项选择器及 `A2BackgroundNotificationDeviceTest#realNotificationHostPostsMergedEventsAndRespectsVisibleSession` 同组 `OK (3 tests)`；`Dozing` 且 `showing=true` 时运行 `A2BackgroundNotificationDeviceTest#screenOffNotificationKeepsPrivateMessageQueryableAfterWake` 为 `OK (1 test)`，各次 instrumentation raw `STATUS_CODE 0`。UNKNOWN 反例实际经过 `RoomReplySubmitter → markSending → resolveAttempt(UNKNOWN) → projectDeliveredHistoryMessageWithNotification(false)`；事件回调未触发，消息仍在 `OUTBOX`，没有新增通知事件。结合 [W02 A08](W02-A08-通知事件生产-feedback.md) 中首次确认送达事件仅生产一次、重复投影不再产事件和消费去重，以及 [W05 通知正文复验](W05-A3-通知正文-feedback.md) 的 Android 通知宿主证据，覆盖原项的正向一次消费与未知副作用不冒充送达两面。测试后已卸载隔离包并恢复原用户。
+- **范围限制：** 此记录只关闭原始第 11 项；3 项组与独立息屏 selector 的通过不代表整个 AndroidTest 类、T03.12 通知完整矩阵或整包验收通过。此前另一昵称 selector 的等待错误已修复并在上方最新 3 项组合中通过。
+
+### A2-01 至 A2-23 与原始 36 项序号对照
+
+以下序号按原始 Checklist 的 36 个勾选项从 1 起算；映射只表示验证覆盖关联，不代表原项组合条件已满足。
+
+| A2 项 | 原始序号 | A2 项 | 原始序号 |
+| --- | --- | --- | --- |
+| A2-01 | 25、32 | A2-13 | 4、16 |
+| A2-02 | 13、29 | A2-14 | 17 |
+| A2-03 | 29（聊天表面关联） | A2-15 | 18 |
+| A2-04 | 19、20 | A2-16 | 10、11 |
+| A2-05 | 19、20 | A2-17 | 22、25 |
+| A2-06 | 15、16、30 | A2-18 | 11、26 |
+| A2-07 | 9 | A2-19 | 27 |
+| A2-08 | 9、13 | A2-20 | 27 |
+| A2-09 | 3、9、13 | A2-21 | 27 |
+| A2-10 | 3、13、29 | A2-22 | 18、28 |
+| A2-11 | 14、30 | A2-23 | 7、34、35 |
+| A2-12 | 14、30 |  |  |
+
+- **仍未满足的组合条件：** 原始第 9 项的 A2-07/08/09 证据不足以证明多发送者入队及原发送者转向；原始第 26 项的 A2-18 与新增设备证据未覆盖后台、锁屏、当前/其他前台会话下消息及已送达回复的完整显隐、去抖和冷/热通知点击矩阵；原始第 27 项的 A2-19/20/21 分项记录尚未组成正式诊断入口下的本地预检、四项导出、模型请求内容和无会话写入闭环。三项原始条目继续保持未勾选。
+- **Alpha.3 待验估计：** 原始第 21–24、34、36 项共 6 项预计依赖真实 QQ 与最终整包收尾；第 35 项仅在 Alpha.3 候选及交付材料核对全部完成后计入。该估计不改变 Checklist 勾选状态。

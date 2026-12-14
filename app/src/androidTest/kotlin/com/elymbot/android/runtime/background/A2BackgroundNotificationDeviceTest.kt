@@ -9,8 +9,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -144,9 +146,28 @@ class A2BackgroundNotificationDeviceTest {
             submit(host, sessionB, "inbound-b-other-session-merged")
             assertEquals(
                 "Viewing another session must not suppress this session's merged notification",
-                2,
-                awaitNotification(context, sessionB, expectedNumber = 2)?.number,
+                3,
+                awaitNotification(context, sessionB, expectedNumber = 3)?.number,
             )
+
+            host.updateForegroundVisibility(
+                PlatformNotificationForegroundVisibility(isAppVisible = false, visibleSessionId = null),
+            )
+            submit(
+                host,
+                sessionA,
+                "inbound-a-after-clear",
+                PlatformMessageNotificationContent(
+                    personaName = "Synthetic persona",
+                    conversationName = "Synthetic contact",
+                    senderName = "Synthetic contact",
+                    body = "New after clear",
+                    createdAtEpochMillis = System.currentTimeMillis(),
+                ),
+            )
+            val restartedSessionNotification = awaitNotification(context, sessionA, expectedNumber = 1)
+            assertTrue("Cleared messages must not return in a later notification", notificationText(restartedSessionNotification).contains("New after clear"))
+            assertFalse("A later notification must not revive cleared private content", notificationText(restartedSessionNotification).contains("Synthetic message"))
         } finally {
             host.close()
             ownedTags.forEach { tag -> manager.cancel(tag, SESSION_NOTIFICATION_ID) }
@@ -222,6 +243,111 @@ class A2BackgroundNotificationDeviceTest {
         }
     }
 
+    @Test
+    fun screenOffNotificationKeepsPrivateMessageQueryableAfterWake() {
+        assumeTrue(
+            "Pass -e $LOCKED_MESSAGE_CONTENT_OPT_IN_ARGUMENT true to run the locked-display notification check",
+            InstrumentationRegistry.getArguments().getString(LOCKED_MESSAGE_CONTENT_OPT_IN_ARGUMENT) == "true",
+        )
+
+        val context = targetContext()
+        assumeTrue("A notification channel is required", Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        assumeTrue("Android NotificationManager is unavailable", notificationManager != null)
+        val manager = requireNotNull(notificationManager)
+        assumeTrue("App notifications must be enabled for this device check", manager.areNotificationsEnabled())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            assumeTrue(
+                "POST_NOTIFICATIONS must be granted in the isolated Android user",
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED,
+            )
+        }
+
+        val powerManager = context.getSystemService(PowerManager::class.java)
+        assumeTrue("PowerManager is unavailable", powerManager != null)
+        val power = requireNotNull(powerManager)
+        assumeFalse("Turn the display off with adb shell input keyevent 26 before this selector", power.isInteractive)
+        val keyguardManager = context.getSystemService(KeyguardManager::class.java)
+        assumeTrue("Keyguard state must be observable", keyguardManager != null)
+        val keyguard = requireNotNull(keyguardManager)
+        assumeTrue("Lock the device before this selector", keyguard.isKeyguardLocked)
+
+        val hadChannel = manager.getNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID) != null
+        ensurePlatformMessageNotificationChannel(context)
+        val channel = manager.getNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+        assumeTrue(
+            "The platform message channel must exist and be enabled",
+            channel?.importance?.let { it != NotificationManager.IMPORTANCE_NONE } == true,
+        )
+
+        val store = InMemoryNotificationPreferenceStore()
+        val host = PlatformMessageNotificationHost(context, store)
+        val token = UUID.randomUUID().toString()
+        val sessionId = "a2-locked-content-$token"
+        val body = "Private body $token"
+        val contactName = "Private contact $token"
+        val personaName = "Private persona $token"
+        val eventId = "private-event-$token"
+        val ownedTag = notificationTag(sessionId)
+        val wasInteractive = power.isInteractive
+
+        try {
+            host.updateForegroundVisibility(
+                PlatformNotificationForegroundVisibility(isAppVisible = true, visibleSessionId = sessionId),
+            )
+            assertFalse("The display must remain non-interactive while the message is posted", power.isInteractive)
+            submit(
+                host = host,
+                sessionId = sessionId,
+                eventId = eventId,
+                content = PlatformMessageNotificationContent(
+                    personaName = personaName,
+                    conversationName = contactName,
+                    senderName = contactName,
+                    body = body,
+                    createdAtEpochMillis = 0L,
+                ),
+            )
+
+            val lockedNotification = awaitNotification(context, sessionId, expectedNumber = 1)
+                ?: throw AssertionError("The synthetic notification was not posted")
+            assertFalse("Posting the notification must not wake the display", power.isInteractive)
+            assertTrue("The notification should be visible only after device authentication", keyguard.isKeyguardLocked)
+            assertEquals(Notification.VISIBILITY_PRIVATE, lockedNotification.visibility)
+            val privateContent = notificationText(lockedNotification)
+            assertTrue("The private notification should contain the real message preview", privateContent.contains(body))
+            assertTrue("The private notification should identify its contact", privateContent.contains(contactName))
+            assertTrue("The private notification should identify its persona", privateContent.contains(personaName))
+
+            val publicVersion = lockedNotification.publicVersion
+                ?: throw AssertionError("A sanitized public notification version is required")
+            val publicContent = notificationText(publicVersion)
+            assertFalse("The public version must not expose the message body", publicContent.contains(body))
+            assertFalse("The public version must not expose the contact name", publicContent.contains(contactName))
+            assertFalse("The public version must not expose the persona name", publicContent.contains(personaName))
+            assertFalse("The public version must not expose the event identity", publicContent.contains(eventId))
+
+            sendKeyEvent(KEYCODE_WAKEUP)
+            assertTrue("The device should wake to the still locked screen", awaitCondition { power.isInteractive })
+            assertTrue("Waking must not unlock the device", keyguard.isKeyguardLocked)
+            val awakeNotification = activeNotification(context, sessionId)
+                ?: throw AssertionError("The notification should remain queryable after waking")
+            assertTrue("The real message should remain available to the authenticated notification view", notificationText(awakeNotification).contains(body))
+            assertFalse("The public version must remain redacted after waking", notificationText(awakeNotification.publicVersion).contains(body))
+        } finally {
+            host.close()
+            manager.cancel(ownedTag, SESSION_NOTIFICATION_ID)
+            if (!hadChannel && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.deleteNotificationChannel(PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+            }
+            if (!wasInteractive && power.isInteractive) {
+                sendKeyEvent(KEYCODE_SLEEP)
+                awaitCondition { !power.isInteractive }
+            }
+        }
+    }
+
     private suspend fun awaitProjectedRequirement(context: Context): ForegroundRuntimeRequirement {
         val application = context.applicationContext as ElymBotApplication
         val session = withTimeout(15_000L) { application.uiService.mainSession.first() }
@@ -240,7 +366,18 @@ class A2BackgroundNotificationDeviceTest {
         return projected
     }
 
-    private fun submit(host: PlatformMessageNotificationHost, sessionId: String, eventId: String) {
+    private fun submit(
+        host: PlatformMessageNotificationHost,
+        sessionId: String,
+        eventId: String,
+        content: PlatformMessageNotificationContent = PlatformMessageNotificationContent(
+            personaName = "Synthetic persona",
+            conversationName = "Synthetic contact",
+            senderName = "Synthetic contact",
+            body = "Synthetic message",
+            createdAtEpochMillis = System.currentTimeMillis(),
+        ),
+    ) {
         assertEquals(
             PlatformNotificationSubmissionResult.QUEUED,
             host.submit(
@@ -249,9 +386,25 @@ class A2BackgroundNotificationDeviceTest {
                     sessionId = sessionId,
                     origin = PlatformNotificationEventOrigin.LIVE_INBOUND,
                     state = PlatformNotificationEventState.COMMITTED,
+                    content = content,
                 ),
             ),
         )
+    }
+
+    private fun notificationText(notification: Notification?): String {
+        if (notification == null) return ""
+        return listOf(
+            notification.extras.getCharSequence(Notification.EXTRA_TITLE),
+            notification.extras.getCharSequence(Notification.EXTRA_TEXT),
+            notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT),
+        ).filterNotNull().joinToString(separator = " ")
+    }
+
+    private fun sendKeyEvent(keyCode: Int) {
+        val output = InstrumentationRegistry.getInstrumentation().uiAutomation
+            .executeShellCommand("input keyevent $keyCode")
+        ParcelFileDescriptor.AutoCloseInputStream(output).use { it.readBytes() }
     }
 
     private fun awaitNotification(
@@ -376,5 +529,8 @@ class A2BackgroundNotificationDeviceTest {
         const val LOCKED_NOTIFICATION_READY_MARKER = "A2_LOCKED_NOTIFICATION_READY"
         const val LOCKED_NOTIFICATION_UNLOCKED_MARKER = "A2_LOCKED_NOTIFICATION_UNLOCKED"
         const val LOCKED_NOTIFICATION_TIMEOUT_MARKER = "A2_LOCKED_NOTIFICATION_UNLOCK_TIMEOUT"
+        const val LOCKED_MESSAGE_CONTENT_OPT_IN_ARGUMENT = "a2_locked_message_content_opt_in"
+        const val KEYCODE_WAKEUP = 224
+        const val KEYCODE_SLEEP = 223
     }
 }

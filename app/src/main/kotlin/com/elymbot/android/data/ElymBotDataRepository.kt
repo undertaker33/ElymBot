@@ -376,7 +376,7 @@ class ElymBotDataRepository internal constructor(
     internal suspend fun projectDeliveredHistoryMessageWithNotification(
         sessionId: String,
         messageId: String,
-        onNewProjection: (NewlyProjectedDeliveredHistoryMessage) -> Unit,
+        onNewProjection: suspend (NewlyProjectedDeliveredHistoryMessage) -> Unit,
     ): Boolean {
         return withHistoryProjectionLock(sessionId) {
             projectDeliveredHistoryMessageLocked(sessionId, messageId, onNewProjection)
@@ -386,12 +386,17 @@ class ElymBotDataRepository internal constructor(
     private suspend fun projectDeliveredHistoryMessageLocked(
         sessionId: String,
         messageId: String,
-        onNewProjection: ((NewlyProjectedDeliveredHistoryMessage) -> Unit)? = null,
+        onNewProjection: (suspend (NewlyProjectedDeliveredHistoryMessage) -> Unit)? = null,
     ): Boolean {
         val delivered = database.replyDeliveryDao()
             .deliveredHistoryVisibilityMessage(sessionId, messageId) ?: return false
         val scheduledRun = if (onNewProjection != null) {
             database.scheduledTaskRunInboxDao().getForTurn(delivered.sessionId, delivered.turnSequence)
+        } else {
+            null
+        }
+        val platformTurnRoute = if (onNewProjection != null) {
+            database.platformRouteDao().getTurnRoute(delivered.sessionId, delivered.turnSequence)
         } else {
             null
         }
@@ -439,6 +444,11 @@ class ElymBotDataRepository internal constructor(
                             sessionId = delivered.sessionId,
                             messageId = delivered.messageId,
                             isScheduledResult = isScheduledResult,
+                            text = delivered.text,
+                            author = delivered.author,
+                            deliveredAtEpochMillis = delivered.deliveredAtEpochMillis,
+                            scheduledTaskName = scheduledRun?.title?.takeIf(String::isNotBlank),
+                            platformTurnRoute = platformTurnRoute,
                         ),
                     )
                 } catch (_: Exception) {
@@ -741,7 +751,15 @@ internal data class NewlyProjectedDeliveredHistoryMessage(
     val sessionId: String,
     val messageId: String,
     val isScheduledResult: Boolean,
-)
+    val text: String,
+    val author: String?,
+    val deliveredAtEpochMillis: Long,
+    val scheduledTaskName: String?,
+    val platformTurnRoute: PlatformTurnRouteEntity?,
+) {
+    override fun toString(): String =
+        "NewlyProjectedDeliveredHistoryMessage(isScheduledResult=$isScheduledResult, hasText=${text.isNotEmpty()})"
+}
 
 private fun List<ConversationEntity>.plusNotNull(item: ConversationEntity?): List<ConversationEntity> =
     if (item == null) this else this + item

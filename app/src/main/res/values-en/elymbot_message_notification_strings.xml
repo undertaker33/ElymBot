@@ -3,6 +3,17 @@
     <string name="platform_message_notification_channel_name">Messages and updates</string>
     <string name="platform_message_notification_channel_description">New activity from conversations and scheduled tasks.</string>
     <string name="platform_message_notification_title">ElymBot</string>
+    <string name="platform_message_notification_conversation_title">%1$s · %2$s</string>
+    <string name="platform_message_notification_contact">Contact</string>
+    <string name="platform_message_notification_group">Group chat</string>
+    <string name="platform_message_notification_group_sender">Group member</string>
+    <string name="platform_message_notification_scheduled_result">Scheduled task result</string>
+    <string name="platform_message_notification_message_text">%1$s: %2$s</string>
+    <string name="platform_message_notification_new_message">New message</string>
+    <string name="platform_message_notification_attachment_image">Image</string>
+    <string name="platform_message_notification_attachment_audio">Audio</string>
+    <string name="platform_message_notification_attachment_video">Video</string>
+    <string name="platform_message_notification_attachment_file">File</string>
     <plurals name="platform_message_notification_count">
         <item quantity="one">%d new update</item>
         <item quantity="other">%d new updates</item>

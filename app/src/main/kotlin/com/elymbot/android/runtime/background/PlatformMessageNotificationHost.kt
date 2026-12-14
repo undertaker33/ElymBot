@@ -18,12 +18,13 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import com.elymbot.android.MainActivity
 import com.elymbot.android.R
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Receives committed host facts and emits privacy-safe, per-session merged Android notifications. */
+/** Receives committed host facts and keeps bounded message previews in memory for active notifications. */
 internal class PlatformMessageNotificationHost(
     context: Context,
     private val preferences: PlatformMessageNotificationPreferenceStore =
@@ -35,6 +36,7 @@ internal class PlatformMessageNotificationHost(
     private val closed = AtomicBoolean(false)
     private val pendingEventKeys = LinkedHashSet<String>()
     private val recentlyHandledEventKeys = LinkedHashSet<String>()
+    private val retainedNotifications = LinkedHashMap<String, RetainedNotification>()
 
     @Volatile
     private var foregroundVisibility = PlatformNotificationForegroundVisibility(
@@ -63,7 +65,7 @@ internal class PlatformMessageNotificationHost(
         foregroundVisibility = visibility
     }
 
-    /** Accepts source-qualified committed facts only; no body, sender, model output, or credential is carried. */
+    /** Accepts source-qualified facts and transient message previews; only event identities reach preferences. */
     fun submit(event: PlatformMessageNotificationEvent): PlatformNotificationSubmissionResult {
         validatePlatformNotificationEvent(event)?.let { return it }
         if (closed.get()) return PlatformNotificationSubmissionResult.HOST_CLOSED
@@ -76,7 +78,8 @@ internal class PlatformMessageNotificationHost(
                 return@post
             }
             if (pendingEventKeys.size >= MAX_PENDING_NOTIFICATION_EVENT_IDS) return@post
-            if (debouncer.offer(event.sessionId, eventKey)) pendingEventKeys += eventKey
+            val message = event.content?.let { PlatformMessageNotificationEntry(event.origin, it) }
+            if (debouncer.offer(event.sessionId, eventKey, message)) pendingEventKeys += eventKey
         }
         return if (posted) PlatformNotificationSubmissionResult.QUEUED else PlatformNotificationSubmissionResult.HOST_CLOSED
     }
@@ -87,6 +90,7 @@ internal class PlatformMessageNotificationHost(
         worker.post {
             debouncer.clear()
             pendingEventKeys.clear()
+            retainedNotifications.clear()
             workerThread.quitSafely()
         }
     }
@@ -103,8 +107,10 @@ internal class PlatformMessageNotificationHost(
                 PlatformNotificationSuppressionReason.APP_NOTIFICATIONS_DISABLED,
                 PlatformNotificationSuppressionReason.CHANNEL_UNAVAILABLE,
                 PlatformNotificationSuppressionReason.CHANNEL_DISABLED -> cancelMessageNotifications()
-                PlatformNotificationSuppressionReason.TARGET_SESSION_VISIBLE ->
+                PlatformNotificationSuppressionReason.TARGET_SESSION_VISIBLE -> {
                     notificationManager.cancel(notificationTag(batch.sessionId), SESSION_NOTIFICATION_ID)
+                    retainedNotifications.remove(batch.sessionId)
+                }
                 else -> Unit
             }
             if (suppression != PlatformNotificationSuppressionReason.PLATFORM_STATE_UNKNOWN &&
@@ -115,12 +121,19 @@ internal class PlatformMessageNotificationHost(
             return
         }
         val navigation = platformMessageNotificationNavigationSpec(batch.sessionId) ?: return
-        val notification = buildNotification(batch, navigation)
+        val hasPreviousNotification = hasActiveNotification(batch.sessionId)
+        val previous = retainedNotifications.remove(batch.sessionId).takeIf { hasPreviousNotification }
+        val mergedMessages = (previous?.messages.orEmpty() + batch.messages).takeLast(MAX_NOTIFICATION_MESSAGES)
+        val mergedCount = ((previous?.eventCount ?: 0) + batch.eventCount).coerceAtMost(MAX_NOTIFICATION_NUMBER)
+        val notification = buildNotification(navigation, mergedMessages, mergedCount)
         val posted = runCatching {
             notificationManager.notify(notificationTag(batch.sessionId), SESSION_NOTIFICATION_ID, notification)
             true
         }.getOrDefault(false)
-        if (posted) rememberHandledEvents(batch.eventKeys)
+        if (posted) {
+            retainNotification(batch.sessionId, RetainedNotification(mergedMessages, mergedCount))
+            rememberHandledEvents(batch.eventKeys)
+        }
     }
 
     private fun rememberHandledEvents(eventKeys: Set<String>) {
@@ -163,8 +176,9 @@ internal class PlatformMessageNotificationHost(
     }
 
     private fun buildNotification(
-        batch: PlatformMessageNotificationBatch,
         navigation: PlatformMessageNotificationNavigationSpec,
+        messages: List<PlatformMessageNotificationEntry>,
+        eventCount: Int,
     ): Notification {
         val contentIntent = PendingIntent.getActivity(
             appContext,
@@ -177,27 +191,111 @@ internal class PlatformMessageNotificationHost(
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(appContext, PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+        val latest = messages.lastOrNull()
+        val personaName = latest?.content?.personaName
+            ?: appContext.getString(R.string.platform_message_notification_title)
+        val conversationName = latest?.content?.let { content ->
+            when {
+                content.conversationName != null -> content.conversationName
+                content.isGroupConversation -> appContext.getString(R.string.platform_message_notification_group)
+                latest.origin == PlatformNotificationEventOrigin.LIVE_INBOUND ->
+                    appContext.getString(R.string.platform_message_notification_contact)
+                latest.origin == PlatformNotificationEventOrigin.SCHEDULED_RESULT ->
+                    content.scheduledTaskName
+                else -> null
+            }
+        }
+        val title = conversationName?.let {
+            appContext.getString(R.string.platform_message_notification_conversation_title, personaName, it)
+        } ?: personaName
+        val visibleCount = appContext.resources.getQuantityString(
+            R.plurals.platform_message_notification_count,
+            eventCount,
+            eventCount,
+        )
+        val style = latest?.let {
+            NotificationCompat.MessagingStyle(Person.Builder().setName(personaName).build())
+        }
+        if (style != null && latest != null) {
+            style.setConversationTitle(title)
+            style.setGroupConversation(latest.content.isGroupConversation)
+            messages.forEach { entry ->
+                style.addMessage(
+                    entry.content.body.ifBlank {
+                        appContext.getString(R.string.platform_message_notification_new_message)
+                    },
+                    entry.content.createdAtEpochMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    Person.Builder().setName(notificationSenderName(entry)).build(),
+                )
+            }
+        }
+        val latestPreview = latest?.let { entry ->
+            appContext.getString(
+                R.string.platform_message_notification_message_text,
+                notificationSenderName(entry),
+                entry.content.body.ifBlank { appContext.getString(R.string.platform_message_notification_new_message) },
+            )
+        } ?: visibleCount
+        val publicVersion = NotificationCompat.Builder(appContext, PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.mipmap.icon)
             .setContentTitle(appContext.getString(R.string.platform_message_notification_title))
-            .setContentText(
-                appContext.resources.getQuantityString(
-                    R.plurals.platform_message_notification_count,
-                    batch.eventCount,
-                    batch.eventCount,
-                ),
-            )
-            .setNumber(batch.eventCount)
+            .setContentText(visibleCount)
+            .setNumber(eventCount)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+
+        return NotificationCompat.Builder(appContext, PLATFORM_MESSAGE_NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.icon)
+            .setContentTitle(title)
+            .setContentText(latestPreview)
+            .setNumber(eventCount)
             .setContentIntent(contentIntent)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
+            .apply { if (style != null) setStyle(style) }
             .setAutoCancel(true)
             .build()
+    }
+
+    private fun notificationSenderName(entry: PlatformMessageNotificationEntry): String {
+        val content = entry.content
+        val personaName = content.personaName
+            ?: appContext.getString(R.string.platform_message_notification_title)
+        return when (entry.origin) {
+            PlatformNotificationEventOrigin.LIVE_INBOUND -> content.senderName
+                ?: if (content.isGroupConversation) {
+                    appContext.getString(R.string.platform_message_notification_group_sender)
+                } else {
+                    content.conversationName ?: appContext.getString(R.string.platform_message_notification_contact)
+                }
+            PlatformNotificationEventOrigin.SCHEDULED_RESULT -> content.scheduledTaskName
+                ?: appContext.getString(R.string.platform_message_notification_scheduled_result)
+            else -> content.senderName ?: personaName
+        }
+    }
+
+    private fun hasActiveNotification(sessionId: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return retainedNotifications.containsKey(sessionId)
+        return runCatching {
+            appContext.getSystemService(NotificationManager::class.java)?.activeNotifications
+                ?.any { it.tag == notificationTag(sessionId) && it.id == SESSION_NOTIFICATION_ID } == true
+        }.getOrDefault(false)
+    }
+
+    private fun retainNotification(sessionId: String, notification: RetainedNotification) {
+        retainedNotifications.remove(sessionId)
+        retainedNotifications[sessionId] = notification
+        while (retainedNotifications.size > MAX_RETAINED_NOTIFICATION_SESSIONS) {
+            retainedNotifications.remove(retainedNotifications.keys.first())
+        }
     }
 
     private fun notificationTag(sessionId: String): String = "$PLATFORM_MESSAGE_NOTIFICATION_TAG_PREFIX$sessionId"
 
     private fun cancelMessageNotifications() {
+        retainedNotifications.clear()
         runCatching {
             val manager = appContext.getSystemService(NotificationManager::class.java) ?: return@runCatching
             manager.activeNotifications
@@ -220,6 +318,11 @@ internal class PlatformMessageNotificationHost(
         }
     }
 
+    private data class RetainedNotification(
+        val messages: List<PlatformMessageNotificationEntry>,
+        val eventCount: Int,
+    )
+
     private companion object {
         const val PLATFORM_MESSAGE_NOTIFICATION_THREAD_NAME = "platform-message-notifications"
         const val PLATFORM_MESSAGE_NOTIFICATION_TAG_PREFIX = "session:"
@@ -227,6 +330,9 @@ internal class PlatformMessageNotificationHost(
         const val SESSION_NOTIFICATION_REQUEST_CODE = 201
         const val MAX_PENDING_NOTIFICATION_EVENT_IDS = 2_048
         const val MAX_RECENT_NOTIFICATION_EVENT_IDS = 512
+        const val MAX_NOTIFICATION_MESSAGES = 25
+        const val MAX_NOTIFICATION_NUMBER = 9_999
+        const val MAX_RETAINED_NOTIFICATION_SESSIONS = 32
     }
 }
 

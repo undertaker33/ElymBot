@@ -76,6 +76,47 @@ class PlatformMessageNotificationTest {
     }
 
     @Test
+    fun notificationMessagePreviewIncludesAttachmentsAndRedactsDiagnosticStrings() {
+        assertEquals(
+            "Here is the report · Image · File",
+            platformNotificationBodyText(
+                text = "Here is the report\n",
+                attachmentLabels = listOf("Image", "File"),
+                fallback = "New message",
+            ),
+        )
+        assertEquals(
+            "Image",
+            platformNotificationBodyText("", listOf("Image"), "New message"),
+        )
+        assertEquals(
+            "New message",
+            platformNotificationBodyText("\u0000", emptyList(), "New message"),
+        )
+        val longPreview = platformNotificationBodyText(
+            text = "message body ".repeat(80),
+            attachmentLabels = listOf("Image", "Image", "File"),
+            fallback = "New message",
+        )
+        assertTrue(longPreview.endsWith(" · Image · File"))
+        assertTrue(longPreview.codePointCount(0, longPreview.length) <= 240)
+
+        val privateBody = "private body from session"
+        val content = PlatformMessageNotificationContent(
+            personaName = "private persona",
+            conversationName = "private contact",
+            senderName = "private sender",
+            body = privateBody,
+            createdAtEpochMillis = 1L,
+        )
+        val event = event(eventId = "internal-event-id", sessionId = "internal-session-id").copy(content = content)
+        assertFalse(content.toString().contains(privateBody))
+        assertFalse(event.toString().contains(privateBody))
+        assertFalse(event.toString().contains("internal-event-id"))
+        assertFalse(event.toString().contains("internal-session-id"))
+    }
+
+    @Test
     fun notificationsAreSuppressedByPermissionSwitchChannelAndUnlockedVisibleTarget() {
         val allowed = eligibility()
         assertNull(notificationSuppressionReason("session-1", allowed))

@@ -1,9 +1,12 @@
 package com.elymbot.android.session
 
 import android.content.Context
+import android.graphics.Bitmap
+import java.io.ByteArrayOutputStream
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.elymbot.android.R
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.JsonlSessionHistoryStore
@@ -12,9 +15,13 @@ import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PlatformConversationBindingEntity
 import com.elymbot.android.data.PlatformInboundInboxEntity
+import com.elymbot.android.data.PlatformOwnerBindingEntity
 import com.elymbot.android.data.PrivateAssetStore
+import com.elymbot.android.data.QqObservedCandidateEntity
+import com.elymbot.android.data.ReplyDeliveryStatus
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ScheduledTaskRunInboxEntity
+import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.runtime.background.PlatformMessageNotificationEvent
 import com.elymbot.android.runtime.background.PlatformNotificationEventOrigin
 import com.elymbot.android.runtime.background.PlatformNotificationEventState
@@ -33,6 +40,7 @@ import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.MediaResourceReference
 import com.elymbot.core.contract.PlatformHistoryVisibility
 import com.elymbot.core.contract.PlatformDeliveryResult
 import com.elymbot.core.contract.PlatformInboundEnvelope
@@ -97,6 +105,7 @@ class PlatformMessageNotificationProducerTest {
         val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
         val events = MutableStateFlow<List<PlatformMessageNotificationEvent>>(emptyList())
         val liveMessageId = "notification-live-$token"
+        val scheduledRunId = "notification-scheduled-$token"
         val platformIdentity = ToolInstallationIdentity("qq", "notification-instance-$token")
         val inboundHandle = FakeQqPlatformHandle(
             QqPlatformSettings(
@@ -142,7 +151,7 @@ class PlatformMessageNotificationProducerTest {
                         val now = System.currentTimeMillis()
                         database.scheduledTaskRunInboxDao().insertIfAbsent(
                             ScheduledTaskRunInboxEntity(
-                                runId = "notification-scheduled-$token",
+                                runId = scheduledRunId,
                                 taskId = "notification-task-$token",
                                 occurrenceId = null,
                                 scheduleRevision = 1,
@@ -154,11 +163,20 @@ class PlatformMessageNotificationProducerTest {
                                 origin = ScheduledTaskRunOrigin.SCHEDULED.name,
                                 installationPluginId = "scheduled",
                                 installationInstanceId = "scheduled-instance",
-                                status = ScheduledTaskRunStatus.SUCCEEDED.name,
+                                status = ScheduledTaskRunStatus.RUNNING.name,
                                 sessionId = request.sessionId,
                                 turnSequence = request.turnSequence,
                                 updatedAtEpochMillis = now,
                             ),
+                        )
+                        check(
+                            database.scheduledTaskRunInboxDao().finish(
+                                runId = scheduledRunId,
+                                status = ScheduledTaskRunStatus.SUCCEEDED.name,
+                                failureKind = null,
+                                receiptPending = false,
+                                now = now,
+                            ) == 1,
                         )
                     }
                     val submitted = request.replySubmitter.submit(
@@ -236,6 +254,8 @@ class PlatformMessageNotificationProducerTest {
             val committedEvent = events.value.single()
             assertEquals(PlatformNotificationEventOrigin.LIVE_INBOUND, committedEvent.origin)
             assertEquals(PlatformNotificationEventState.COMMITTED, committedEvent.state)
+            assertEquals("hello", committedEvent.content?.body)
+            assertEquals("Notification fixture", committedEvent.content?.personaName)
             assertEquals(persistedInbound.id, committedEvent.eventId)
             assertEquals(persistedInbound.sessionId, committedEvent.sessionId)
             assertEquals("DEDICATED", database.conversationDao().get(persistedInbound.sessionId)?.kind)
@@ -317,6 +337,13 @@ class PlatformMessageNotificationProducerTest {
             assertEquals(PlatformNotificationEventState.DELIVERED, afterFirst.state)
             assertEquals(PlatformNotificationEventOrigin.SCHEDULED_RESULT, deliveredEvents.last().origin)
             assertEquals(PlatformNotificationEventState.DELIVERED, deliveredEvents.last().state)
+            assertEquals(listOf("notification reply 1", "notification reply 2"), deliveredEvents.map { it.content?.body })
+            assertEquals(
+                context.getString(R.string.platform_message_notification_scheduled_result),
+                deliveredEvents.last().content?.scheduledTaskName,
+            )
+            assertEquals("", database.scheduledTaskRunInboxDao().get(scheduledRunId)?.title)
+            assertTrue(deliveredEvents.all { it.content?.personaName == "Notification fixture" })
             assertTrue(deliveredEvents.all { it.sessionId == session.id })
             val projectedReplies = history.messages(session.id).filter { message ->
                 message.role == "ASSISTANT" && message.text.startsWith("notification reply ")
@@ -334,6 +361,84 @@ class PlatformMessageNotificationProducerTest {
             assertTrue("Repeated projection must not emit a second notification", repeatedProjectionCallbacks.isEmpty())
             assertEquals("The sink keeps the live admission and two newly projected replies", 3, events.value.size)
             assertFalse(deliveredEvents.any { event -> event.toString().contains("notification reply") })
+
+            val currentMain = requireNotNull(database.conversationDao().get(session.id))
+            val unknownTurnSequence = currentMain.nextTurnSequence
+            val unknownExecutionId = "notification-unknown-execution-$token"
+            val unknownAttemptId = "notification-unknown-attempt-$token"
+            val now = System.currentTimeMillis()
+            database.turnDao().insert(
+                TurnEntity(
+                    sessionId = session.id,
+                    sequence = unknownTurnSequence,
+                    executionId = unknownExecutionId,
+                    attemptId = unknownAttemptId,
+                    status = "RUNNING",
+                    startedAt = now,
+                    finishedAt = null,
+                    personaId = currentMain.personaId,
+                    personaName = "Notification fixture",
+                    personaPrompt = "",
+                    primaryServiceId = null,
+                    primaryModelId = null,
+                    visionServiceId = null,
+                    visionModelId = null,
+                    failureKind = null,
+                    retryable = false,
+                ),
+            )
+            val unknownSubmitter = RoomReplySubmitter(
+                database = database,
+                targetSnapshotProvider = ReplyTargetSnapshotProvider {
+                    ReplyTargetSnapshot(
+                        targets = listOf(
+                            ReplyDeliveryTarget(
+                                targetKey = "qq:owner",
+                                kind = com.elymbot.android.data.ReplyDeliveryTargetKind.PLATFORM,
+                                route = MessageRoute("qq", "private:owner", "bot-account", "owner"),
+                                installationIdentity = platformIdentity,
+                            ),
+                        ),
+                        historyVisibilityTargetKey = "qq:owner",
+                    )
+                },
+            )
+            val unknownSubmission = unknownSubmitter.submit(
+                ReplySubmission(
+                    context = ReplySubmissionContext(
+                        sessionId = session.id,
+                        executionId = unknownExecutionId,
+                        attemptId = unknownAttemptId,
+                        turnSequence = unknownTurnSequence,
+                        toolStepOrdinal = 0,
+                        toolCallOrdinal = 0,
+                        toolCallId = "notification-unknown-$token",
+                    ),
+                    messages = listOf(ReplyMessage("unknown external body", suggestedDelayMillis = 0)),
+                ),
+            )
+            val unknownMessageId = (unknownSubmission as ReplySubmissionResult.Accepted).messageIds.single()
+            val unknownDelivery = database.replyDeliveryDao().forMessage(unknownMessageId).single()
+            assertEquals(1, database.replyDeliveryDao().markSending(unknownDelivery.id, now))
+            assertEquals(
+                1,
+                database.replyDeliveryDao().resolveAttempt(
+                    id = unknownDelivery.id,
+                    status = ReplyDeliveryStatus.UNKNOWN.name,
+                    remoteMessageId = null,
+                    failureCode = "timeout-after-send",
+                    now = now + 1,
+                ),
+            )
+            var unknownProjectionCallback = false
+            val projectedUnknown = repository.projectDeliveredHistoryMessageWithNotification(
+                session.id,
+                unknownMessageId,
+            ) { unknownProjectionCallback = true }
+            assertFalse("An unknown external effect is not a delivered transcript projection", projectedUnknown)
+            assertFalse("Unknown external delivery must not emit a notification callback", unknownProjectionCallback)
+            assertEquals("OUTBOX", database.messageDao().get(unknownMessageId)?.category)
+            assertEquals("Unknown delivery must not add a notification event", 3, events.value.size)
         } finally {
             serviceJob.cancelAndJoin()
             database.close()
@@ -341,6 +446,182 @@ class PlatformMessageNotificationProducerTest {
             assetsRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun ownerAndGroupInboundNotificationsUseScopedDisplayNamesAndKeepAttachmentLabels() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val token = UUID.randomUUID().toString()
+        val historyRoot = File(context.cacheDir, "notification-identity-history-$token")
+        val assetsRoot = File(context.cacheDir, "notification-identity-assets-$token")
+        val serviceJob = SupervisorJob()
+        val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
+        val events = MutableStateFlow<List<PlatformMessageNotificationEvent>>(emptyList())
+        val identity = ToolInstallationIdentity("qq", "notification-identity-instance-$token")
+        val imageBytes = ByteArrayOutputStream().use { output ->
+            val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+            try {
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+            } finally {
+                bitmap.recycle()
+            }
+            output.toByteArray()
+        }
+        val inboundHandle = FakeQqPlatformHandle(
+            settings = QqPlatformSettings(whitelistEnabled = false),
+            mediaContents = mapOf("private-resource-id" to imageBytes),
+        )
+        val repository = ElymBotDataRepository(
+            context = context,
+            database = database,
+            assets = PrivateAssetStore(context, root = assetsRoot),
+            historyStore = JsonlSessionHistoryStore(historyRoot),
+        )
+
+        try {
+            database.personaDao().insert(testPersona())
+            repository.initialize()
+            val mainSession = requireNotNull(database.conversationDao().getMain())
+            database.modelConfigurationDao().upsertService(
+                ModelServiceEntity(
+                    id = "notification-identity-model-service",
+                    provider = "fixture",
+                    name = "Notification identity fixture",
+                    baseUrl = "http://127.0.0.1:1",
+                    modelId = "notification-identity-fixture",
+                    catalogValue = "",
+                ),
+            )
+            database.modelConfigurationDao().upsertAssignment(
+                ModelAssignmentEntity(ModelRole.Text.name, "notification-identity-model-service", "notification-identity-fixture"),
+            )
+            database.platformRouteDao().upsertOwnerBinding(
+                PlatformOwnerBindingEntity(
+                    pluginId = "qq",
+                    installationInstanceId = identity.instanceId,
+                    channelId = "qq",
+                    accountId = "bot-account",
+                    conversationId = "private:owner",
+                    actorId = "owner",
+                    updatedAtEpochMillis = System.currentTimeMillis(),
+                ),
+            )
+            database.qqObservedCandidateDao().insertIfMissing(
+                observedQqCandidate(identity, "PRIVATE", "", "owner", "Owner display name"),
+            )
+            database.qqObservedCandidateDao().insertIfMissing(
+                observedQqCandidate(identity, "GROUP", "", "group-1", "Group display name"),
+            )
+            database.qqObservedCandidateDao().insertIfMissing(
+                observedQqCandidate(identity, "GROUP_MEMBER", "group-1", "member-1", "Group member name"),
+            )
+
+            val service = ElymBotSessionService(
+                context = context,
+                repository = repository,
+                connectionProvider = RoomModelServiceConnectionProvider(repository),
+                modelGateway = FixtureModelGateway,
+                agentRuntime = AgentRuntime { request ->
+                    flow {
+                        emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                    }
+                },
+                commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+                scope = serviceScope,
+                platformInboundRuntimeAccess = FakePlatformInboundRuntimeAccess(identity, inboundHandle),
+                notificationEventSink = { event -> events.update { it + event } },
+            )
+            val sink = service.HostPlatformInboundSink(identity, inboundHandle.platformId, inboundHandle.state)
+            val ownerMessageId = "notification-owner-$token"
+            val ownerEnvelope = liveEnvelope(ownerMessageId, listOf(AgentMessageSegment.Text("owner private body")))
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(ownerEnvelope))
+            val ownerEventBatch = withTimeout(5_000L) {
+                events.first { list -> list.any { it.origin == PlatformNotificationEventOrigin.LIVE_INBOUND && it.content?.body == "owner private body" } }
+            }
+            val ownerEvent = ownerEventBatch.single { it.origin == PlatformNotificationEventOrigin.LIVE_INBOUND && it.content?.body == "owner private body" }
+            assertEquals(mainSession.id, ownerEvent.sessionId)
+            assertEquals("Notification fixture", ownerEvent.content?.personaName)
+            assertEquals("Owner display name", ownerEvent.content?.conversationName)
+            assertEquals("Owner display name", ownerEvent.content?.senderName)
+            assertEquals("owner private body", ownerEvent.content?.body)
+
+            val groupMessageId = "notification-group-$token"
+            val groupEnvelope = PlatformInboundEnvelope(
+                message = AgentMessage(
+                    messageId = groupMessageId,
+                    origin = MessageRoute("qq", "group:group-1:member:member-1", "bot-account", "member-1"),
+                    target = MessageRoute("qq", "group:group-1", "bot-account", "member-1"),
+                    segments = listOf(
+                        AgentMessageSegment.Text("group message body ".repeat(40)),
+                        AgentMessageSegment.Image(
+                            MediaResourceReference("private-resource-id", "image/png", "private-original-name.png", 12L),
+                        ),
+                        AgentMessageSegment.File(
+                            MediaResourceReference("private-file-resource", "application/pdf", "private-report.pdf", 24L),
+                        ),
+                    ),
+                ),
+                processing = PlatformInboundProcessing.TRIGGER_AGENT,
+                historyVisibility = PlatformHistoryVisibility.GROUP_MEMBER,
+            )
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(groupEnvelope))
+            val groupEventBatch = withTimeout(5_000L) {
+                events.first { list -> list.any { it.origin == PlatformNotificationEventOrigin.LIVE_INBOUND && it.content?.senderName == "Group member name" } }
+            }
+            val groupEvent = groupEventBatch.single { it.origin == PlatformNotificationEventOrigin.LIVE_INBOUND && it.content?.senderName == "Group member name" }
+            val persistedGroupInbound = requireNotNull(
+                database.platformRouteDao().getInbound(
+                    pluginId = "qq",
+                    channelId = "qq",
+                    accountId = "bot-account",
+                    conversationId = "group:group-1:member:member-1",
+                    messageId = groupMessageId,
+                ),
+            )
+            assertEquals(persistedGroupInbound.id, groupEvent.eventId)
+            assertEquals(persistedGroupInbound.sessionId, groupEvent.sessionId)
+            assertEquals("Group display name", groupEvent.content?.conversationName)
+            assertEquals("Group member name", groupEvent.content?.senderName)
+            assertTrue(groupEvent.content?.isGroupConversation == true)
+            val groupBinding = requireNotNull(database.platformRouteDao().getForSession(groupEvent.sessionId))
+            assertEquals("group:group-1:member:member-1", groupBinding.conversationId)
+            assertEquals("member-1", groupBinding.actorId)
+            val persistedSegments = database.platformRouteDao().inboundSegments(persistedGroupInbound.id)
+            assertEquals(listOf("TEXT", "IMAGE", "FILE"), persistedSegments.map { it.kind })
+            assertTrue(persistedSegments.single { it.kind == "IMAGE" }.privatePath != null)
+            assertEquals("IMAGE_READY", persistedSegments.single { it.kind == "IMAGE" }.projectionStatus)
+            val expectedAttachmentLabels = listOf(
+                context.getString(R.string.platform_message_notification_attachment_image),
+                context.getString(R.string.platform_message_notification_attachment_file),
+            ).joinToString(separator = " · ")
+            assertTrue(groupEvent.content?.body?.endsWith(" · $expectedAttachmentLabels") == true)
+            assertFalse(groupEvent.content?.body.orEmpty().contains("private-original-name.png"))
+            assertFalse(groupEvent.content?.body.orEmpty().contains("private-report.pdf"))
+        } finally {
+            serviceJob.cancelAndJoin()
+            database.close()
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    private fun observedQqCandidate(
+        identity: ToolInstallationIdentity,
+        kind: String,
+        scopeId: String,
+        candidateId: String,
+        displayName: String,
+    ) = QqObservedCandidateEntity(
+        pluginId = "qq",
+        channelId = "qq",
+        accountId = "bot-account",
+        installationInstanceId = identity.instanceId,
+        candidateKind = kind,
+        scopeId = scopeId,
+        candidateId = candidateId,
+        displayName = displayName,
+    )
 
     private fun liveEnvelope(messageId: String, segments: List<AgentMessageSegment>) = PlatformInboundEnvelope(
         message = AgentMessage(
@@ -408,6 +689,7 @@ class PlatformMessageNotificationProducerTest {
 
     private class FakeQqPlatformHandle(
         settings: QqPlatformSettings,
+        private val mediaContents: Map<String, ByteArray> = emptyMap(),
     ) : PlatformPluginHandle, QqPlatformSettingsHandle {
         override val platformId: String = "qq"
         private val mutableState = MutableStateFlow(
@@ -428,7 +710,16 @@ class PlatformMessageNotificationProducerTest {
             reference: com.elymbot.core.contract.MediaResourceReference,
             destination: OutputStream,
             maxBytes: Long,
-        ) = PlatformMediaReadResult.NotFound
+        ): PlatformMediaReadResult {
+            val bytes = mediaContents[reference.resourceId] ?: return PlatformMediaReadResult.NotFound
+            if (bytes.size.toLong() > maxBytes) return PlatformMediaReadResult.TooLarge
+            destination.write(bytes)
+            return PlatformMediaReadResult.Copied(
+                contentType = reference.mediaType,
+                sizeBytes = bytes.size.toLong(),
+                displayName = reference.displayName,
+            )
+        }
 
         override suspend fun updateSettings(
             expectedRevision: Long,

@@ -65,6 +65,8 @@ import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.android.runtime.background.PlatformMessageNotificationEvent
+import com.elymbot.android.runtime.background.PlatformMessageNotificationContent
+import com.elymbot.android.runtime.background.platformNotificationBodyText
 import com.elymbot.android.runtime.background.PlatformNotificationEventOrigin
 import com.elymbot.android.runtime.background.PlatformNotificationEventState
 import com.elymbot.android.runtime.container.ProotGuestLauncher
@@ -3053,6 +3055,7 @@ class ElymBotSessionService internal constructor(
             )
         }
         emitCommittedLiveInboundNotification(
+            identity = identity,
             result = result.result,
             sessionId = result.sessionId,
             inboxId = result.inboxId,
@@ -3119,7 +3122,8 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    private fun committedLiveInboundNotificationEvent(
+    private suspend fun committedLiveInboundNotificationEvent(
+        identity: ToolInstallationIdentity,
         result: PlatformInboundResult,
         sessionId: String?,
         inboxId: String?,
@@ -3142,20 +3146,30 @@ class ElymBotSessionService internal constructor(
                 .trimStart()
                 .startsWith('/')
         if (pureTextCommand) return null
+        val sourceRoute = message.origin.toPlatformNotificationSourceRoute(identity) ?: return null
+        val content = platformNotificationContent(
+            sessionId = resolvedSessionId,
+            body = platformNotificationBody(message.segments),
+            sourceRoute = sourceRoute,
+            createdAtEpochMillis = message.createdAtEpochMillis ?: System.currentTimeMillis(),
+        )
         return PlatformMessageNotificationEvent(
             eventId = resolvedInboxId,
             sessionId = resolvedSessionId,
             origin = PlatformNotificationEventOrigin.LIVE_INBOUND,
             state = PlatformNotificationEventState.COMMITTED,
+            content = content,
         )
     }
 
-    private fun emitCommittedLiveInboundNotification(
+    private suspend fun emitCommittedLiveInboundNotification(
+        identity: ToolInstallationIdentity,
         result: PlatformInboundResult,
         sessionId: String?,
         inboxId: String?,
         envelope: PlatformInboundEnvelope,
     ): PlatformMessageNotificationEvent? = committedLiveInboundNotificationEvent(
+        identity = identity,
         result = result,
         sessionId = sessionId,
         inboxId = inboxId,
@@ -5617,20 +5631,220 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    private fun emitDeliveredReplyNotification(projection: NewlyProjectedDeliveredHistoryMessage) {
+    private suspend fun emitDeliveredReplyNotification(projection: NewlyProjectedDeliveredHistoryMessage) {
+        val sourceRoute = projection.platformTurnRoute?.toPlatformNotificationSourceRoute()
+        val identity = platformNotificationIdentity(projection.sessionId, sourceRoute)
+        val origin = if (projection.isScheduledResult) {
+            PlatformNotificationEventOrigin.SCHEDULED_RESULT
+        } else {
+            PlatformNotificationEventOrigin.REPLY_DELIVERY
+        }
         emitNotificationEvent(
             PlatformMessageNotificationEvent(
                 eventId = projection.messageId,
                 sessionId = projection.sessionId,
-                origin = if (projection.isScheduledResult) {
-                    PlatformNotificationEventOrigin.SCHEDULED_RESULT
-                } else {
-                    PlatformNotificationEventOrigin.REPLY_DELIVERY
-                },
+                origin = origin,
                 state = PlatformNotificationEventState.DELIVERED,
+                content = PlatformMessageNotificationContent(
+                    personaName = identity.personaName,
+                    conversationName = identity.conversationName,
+                    senderName = projection.author ?: identity.personaName,
+                    body = projection.text,
+                    createdAtEpochMillis = projection.deliveredAtEpochMillis,
+                    isGroupConversation = identity.isGroupConversation,
+                    scheduledTaskName = if (projection.isScheduledResult) {
+                        appContext.getString(R.string.platform_message_notification_scheduled_result)
+                    } else {
+                        projection.scheduledTaskName
+                    },
+                ),
             ),
         )
     }
+
+    private suspend fun platformNotificationContent(
+        sessionId: String,
+        body: String,
+        sourceRoute: PlatformNotificationSourceRoute,
+        createdAtEpochMillis: Long,
+    ): PlatformMessageNotificationContent {
+        val identity = try {
+            platformNotificationIdentity(sessionId, sourceRoute, includeInboundSenderName = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            PlatformNotificationConversationIdentity(null, null, null, false)
+        }
+        return PlatformMessageNotificationContent(
+            personaName = identity.personaName,
+            conversationName = identity.conversationName,
+            senderName = identity.senderName,
+            body = body,
+            createdAtEpochMillis = createdAtEpochMillis,
+            isGroupConversation = identity.isGroupConversation,
+        )
+    }
+
+    private suspend fun platformNotificationIdentity(
+        sessionId: String,
+        sourceRoute: PlatformNotificationSourceRoute?,
+        includeInboundSenderName: Boolean = false,
+    ): PlatformNotificationConversationIdentity {
+        val database = repository.database
+        val conversation = database.conversationDao().get(sessionId)
+        val personaName = conversation?.let { database.personaDao().get(it.personaId)?.name }
+        val platformRoutes = database.platformRouteDao()
+        val target = if (sessionId == MAIN_SESSION_ID) {
+            val source = sourceRoute ?: return PlatformNotificationConversationIdentity(personaName, null, null, false)
+            if (source.pluginId != QQ_PLATFORM_ID || source.channelId != QQ_PLATFORM_ID) {
+                return PlatformNotificationConversationIdentity(personaName, null, null, false)
+            }
+            val owner = platformRoutes.getOwnerBinding(QQ_PLATFORM_ID)
+                ?.takeIf {
+                    it.ownerBound && it.pluginId == source.pluginId &&
+                        it.installationInstanceId == source.installationInstanceId &&
+                        it.channelId == source.channelId && it.accountId == source.accountId &&
+                        it.conversationId == source.conversationId && it.actorId == source.actorId
+                }
+                ?: return PlatformNotificationConversationIdentity(personaName, null, null, false)
+            PlatformNotificationTargetIdentity(
+                accountId = owner.accountId,
+                installationInstanceId = owner.installationInstanceId,
+                conversationId = owner.conversationId,
+                actorId = owner.actorId,
+            )
+        } else {
+            val binding = platformRoutes.getForSession(sessionId)
+                ?.takeIf { binding ->
+                    binding.pluginId == QQ_PLATFORM_ID && binding.channelId == QQ_PLATFORM_ID &&
+                        (sourceRoute == null || binding.matchesNotificationSource(sourceRoute))
+                }
+                ?: return PlatformNotificationConversationIdentity(personaName, null, null, false)
+            PlatformNotificationTargetIdentity(
+                accountId = binding.accountId,
+                installationInstanceId = binding.installationInstanceId,
+                conversationId = binding.conversationId,
+                actorId = sourceRoute?.actorId ?: binding.actorId,
+            )
+        }
+        val groupId = target.conversationId.takeIf { it.startsWith("group:") }
+            ?.removePrefix("group:")
+            ?.substringBefore(":member:")
+            ?.takeIf(String::isNotBlank)
+        val isGroup = groupId != null
+        val candidates = database.qqObservedCandidateDao()
+        val conversationName = if (isGroup) {
+            candidates.observed(
+                pluginId = QQ_PLATFORM_ID,
+                channelId = QQ_PLATFORM_ID,
+                accountId = target.accountId,
+                installationInstanceId = target.installationInstanceId,
+                candidateKind = QQ_CANDIDATE_GROUP,
+                scopeId = EMPTY_QQ_CANDIDATE_SCOPE,
+            ).firstOrNull { it.candidateId == groupId }?.displayName
+        } else {
+            candidates.observed(
+                pluginId = QQ_PLATFORM_ID,
+                channelId = QQ_PLATFORM_ID,
+                accountId = target.accountId,
+                installationInstanceId = target.installationInstanceId,
+                candidateKind = QQ_CANDIDATE_PRIVATE,
+                scopeId = EMPTY_QQ_CANDIDATE_SCOPE,
+            ).firstOrNull { it.candidateId == target.actorId }?.displayName
+        }
+        val senderName = target.actorId.takeIf { includeInboundSenderName && sourceRoute != null }?.let { actorId ->
+            val kind = if (isGroup) QQ_CANDIDATE_GROUP_MEMBER else QQ_CANDIDATE_PRIVATE
+            val scope = groupId ?: EMPTY_QQ_CANDIDATE_SCOPE
+            candidates.observed(
+                pluginId = QQ_PLATFORM_ID,
+                channelId = QQ_PLATFORM_ID,
+                accountId = target.accountId,
+                installationInstanceId = target.installationInstanceId,
+                candidateKind = kind,
+                scopeId = scope,
+            ).firstOrNull { it.candidateId == actorId }?.displayName
+        }
+        return PlatformNotificationConversationIdentity(
+            personaName = personaName,
+            conversationName = conversationName,
+            senderName = senderName,
+            isGroupConversation = isGroup,
+        )
+    }
+
+    private data class PlatformNotificationSourceRoute(
+        val pluginId: String,
+        val installationInstanceId: String,
+        val channelId: String,
+        val accountId: String,
+        val conversationId: String,
+        val actorId: String,
+    )
+
+    private data class PlatformNotificationTargetIdentity(
+        val accountId: String,
+        val installationInstanceId: String,
+        val conversationId: String,
+        val actorId: String,
+    )
+
+    private fun MessageRoute.toPlatformNotificationSourceRoute(
+        identity: ToolInstallationIdentity,
+    ): PlatformNotificationSourceRoute? {
+        val resolvedAccountId = accountId ?: return null
+        val resolvedActorId = actorId ?: return null
+        return PlatformNotificationSourceRoute(
+            pluginId = identity.pluginId,
+            installationInstanceId = identity.instanceId,
+            channelId = channelId,
+            accountId = resolvedAccountId,
+            conversationId = conversationId,
+            actorId = resolvedActorId,
+        )
+    }
+
+    private fun PlatformTurnRouteEntity.toPlatformNotificationSourceRoute(): PlatformNotificationSourceRoute =
+        PlatformNotificationSourceRoute(
+            pluginId = pluginId,
+            installationInstanceId = installationInstanceId,
+            channelId = channelId,
+            accountId = accountId,
+            conversationId = conversationId,
+            actorId = actorId,
+        )
+
+    private fun PlatformConversationBindingEntity.matchesNotificationSource(
+        source: PlatformNotificationSourceRoute,
+    ): Boolean = pluginId == source.pluginId && installationInstanceId == source.installationInstanceId &&
+        channelId == source.channelId && accountId == source.accountId &&
+        conversationId == source.conversationId && actorId == source.actorId
+
+    private fun platformNotificationBody(segments: List<AgentMessageSegment>): String {
+        val text = segments.filterIsInstance<AgentMessageSegment.Text>()
+            .joinToString(separator = "") { it.value }
+            .trim()
+        val attachments = segments.mapNotNull { segment ->
+            when (segment) {
+                is AgentMessageSegment.Text -> null
+                is AgentMessageSegment.Image -> appContext.getString(R.string.platform_message_notification_attachment_image)
+                is AgentMessageSegment.Audio -> appContext.getString(R.string.platform_message_notification_attachment_audio)
+                is AgentMessageSegment.Video -> appContext.getString(R.string.platform_message_notification_attachment_video)
+                is AgentMessageSegment.File -> appContext.getString(R.string.platform_message_notification_attachment_file)
+            }
+        }
+        return platformNotificationBodyText(
+            text = text,
+            attachmentLabels = attachments,
+            fallback = appContext.getString(R.string.platform_message_notification_new_message),
+        )
+    }
+
+    private data class PlatformNotificationConversationIdentity(
+        val personaName: String?,
+        val conversationName: String?,
+        val senderName: String?,
+        val isGroupConversation: Boolean,
+    )
 
     private suspend fun isPlatformDeliveryStillAuthorized(
         item: PendingPlatformDelivery,
