@@ -24,7 +24,11 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -447,6 +451,35 @@ internal fun ChatPage(
                 )
                 val currentMessageIds = remember(conversation.messages) { conversation.messages.map(ChatMessage::id) }
                 val scrollState = remember(id) { ChatScrollAnchorState() }
+                val paginationState = remember(id) { ChatHistoryPaginationState() }
+                var userDragging by remember(id) { mutableStateOf(false) }
+                var anchorRestorePending by remember(id) { mutableStateOf(false) }
+                var loadingOlderMessages by remember(id) { mutableStateOf(false) }
+                var topOverscrollSignal by remember(id) { mutableIntStateOf(0) }
+                val currentState = rememberUpdatedState(current)
+                val hasOlderMessagesState = rememberUpdatedState(conversation.hasOlderMessages)
+                val oldestMessageIdState = rememberUpdatedState(currentMessageIds.firstOrNull())
+                val hasPendingSendScrollState = rememberUpdatedState(pendingSendScroll != null)
+                val topOverscrollConnection = remember(id) {
+                    object : NestedScrollConnection {
+                        override fun onPostScroll(
+                            consumed: Offset,
+                            available: Offset,
+                            source: NestedScrollSource,
+                        ): Offset {
+                            if (
+                                source == NestedScrollSource.UserInput &&
+                                available.y > 0f &&
+                                currentState.value &&
+                                hasOlderMessagesState.value &&
+                                !loadingOlderMessages
+                            ) {
+                                topOverscrollSignal += 1
+                            }
+                            return Offset.Zero
+                        }
+                    }
+                }
                 SideEffect {
                     scrollState.onMessagesCommitted(
                         currentIds = currentMessageIds,
@@ -456,6 +489,7 @@ internal fun ChatPage(
                             }
                         },
                     )
+                    anchorRestorePending = scrollState.pendingAnchor != null
                 }
                 LaunchedEffect(list) {
                     snapshotFlow { list.isScrollInProgress to !list.canScrollForward }.collect { (scrolling, atEnd) ->
@@ -470,43 +504,85 @@ internal fun ChatPage(
                                 is DragInteraction.Start -> {
                                     activeDrags += interaction
                                     scrollState.onUserDragStarted()
+                                    userDragging = true
+                                    anchorRestorePending = false
                                 }
                                 is DragInteraction.Stop -> {
                                     activeDrags -= interaction.start
-                                    if (activeDrags.isEmpty()) scrollState.onUserDragEnded()
+                                    if (activeDrags.isEmpty()) {
+                                        scrollState.onUserDragEnded()
+                                        userDragging = false
+                                    }
                                 }
                                 is DragInteraction.Cancel -> {
                                     activeDrags -= interaction.start
-                                    if (activeDrags.isEmpty()) scrollState.onUserDragEnded()
+                                    if (activeDrags.isEmpty()) {
+                                        scrollState.onUserDragEnded()
+                                        userDragging = false
+                                    }
                                 }
                             }
                         }
                     } finally {
                         scrollState.onUserDragEnded()
+                        userDragging = false
                     }
                 }
                 LaunchedEffect(current, currentMessageIds, last?.id, last?.text, tailItemCount, revealedSend, bottomPadding) {
                     if (!current) return@LaunchedEffect
                     val hasRevealedSend = revealedSend != null && pendingSendScroll == revealedSend
-                    executeChatScrollAction(
-                        scrollState = scrollState,
-                        currentIds = currentMessageIds,
-                        itemCount = itemCount,
-                        follow = follow,
-                        hasRevealedSend = hasRevealedSend,
-                        onConsumeRevealedSend = { pendingSendScroll = null },
-                        onFollowChanged = { follow = it },
-                        scrollToAnchor = { index, offset ->
-                            list.scrollToItem(index, offset)
-                            list.canScrollForward
-                        },
-                        requestScrollToBottom = { index ->
-                            list.requestScrollToItem(index)
-                        },
-                    )
+                    try {
+                        executeChatScrollAction(
+                            scrollState = scrollState,
+                            currentIds = currentMessageIds,
+                            itemCount = itemCount,
+                            follow = follow,
+                            hasRevealedSend = hasRevealedSend,
+                            onConsumeRevealedSend = { pendingSendScroll = null },
+                            onFollowChanged = { follow = it },
+                            scrollToAnchor = { index, offset ->
+                                list.scrollToItem(index, offset)
+                                list.canScrollForward
+                            },
+                            requestScrollToBottom = { index ->
+                                list.requestScrollToItem(index)
+                            },
+                        )
+                    } finally {
+                        anchorRestorePending = scrollState.pendingAnchor != null
+                    }
+                }
+                LaunchedEffect(id, list, paginationState) {
+                    snapshotFlow {
+                        ChatPaginationObservation(
+                            current = currentState.value,
+                            hasOlderMessages = hasOlderMessagesState.value,
+                            oldestMessageId = oldestMessageIdState.value,
+                            firstLaidOutVisibleIndex = list.layoutInfo.visibleItemsInfo.firstOrNull()?.index,
+                            canScrollBackward = list.canScrollBackward,
+                            isScrollInProgress = list.isScrollInProgress,
+                            isUserDragging = userDragging,
+                            hasPendingAnchor = anchorRestorePending,
+                            hasPendingSendScroll = hasPendingSendScrollState.value,
+                            isLoading = loadingOlderMessages,
+                            topOverscrollSignal = topOverscrollSignal,
+                        )
+                    }.collect { observation ->
+                        if (!paginationState.shouldTriggerLoadOlder(observation)) return@collect
+                        loadingOlderMessages = true
+                        try {
+                            service.loadOlderMessages(id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Keep pagination idle until the user scrolls or pulls at top again.
+                        } finally {
+                            loadingOlderMessages = false
+                        }
+                    }
                 }
                 LazyColumn(
-                    Modifier.fillMaxSize(), state = list,
+                    Modifier.fillMaxSize().nestedScroll(topOverscrollConnection), state = list,
                     contentPadding = PaddingValues(start = 17.dp, end = 17.dp, top = 19.dp, bottom = bottomPadding),
                     verticalArrangement = Arrangement.spacedBy(15.dp),
                 ) {
@@ -993,6 +1069,93 @@ internal fun classifyChatTimelineUpdate(
         )
     } else {
         ChatTimelineUpdate.Appended(tailAppendedCount = tailAppendedCount)
+    }
+}
+
+internal data class ChatPaginationObservation(
+    val current: Boolean,
+    val hasOlderMessages: Boolean,
+    val oldestMessageId: String?,
+    val firstLaidOutVisibleIndex: Int?,
+    val canScrollBackward: Boolean,
+    val isScrollInProgress: Boolean,
+    val isUserDragging: Boolean,
+    val hasPendingAnchor: Boolean,
+    val hasPendingSendScroll: Boolean,
+    val isLoading: Boolean,
+    val topOverscrollSignal: Int,
+)
+
+internal class ChatHistoryPaginationState {
+    var seenIndexAboveZero: Boolean = false
+        private set
+    var seenScrollableBackward: Boolean = false
+        private set
+    var hasPendingTopPull: Boolean = false
+        private set
+    var blockedOldestMessageId: String? = null
+        private set
+    private var lastConsumedTopOverscrollSignal: Int = 0
+
+    fun shouldTriggerLoadOlder(observation: ChatPaginationObservation): Boolean {
+        if (observation.topOverscrollSignal != lastConsumedTopOverscrollSignal) {
+            lastConsumedTopOverscrollSignal = observation.topOverscrollSignal
+            hasPendingTopPull = true
+            blockedOldestMessageId = null
+        }
+
+        if (!observation.hasOlderMessages || observation.oldestMessageId == null) {
+            seenIndexAboveZero = false
+            seenScrollableBackward = false
+            hasPendingTopPull = false
+            blockedOldestMessageId = null
+            return false
+        }
+
+        if (blockedOldestMessageId != null && observation.oldestMessageId != blockedOldestMessageId) {
+            blockedOldestMessageId = null
+        }
+
+        val firstVisibleIndex = observation.firstLaidOutVisibleIndex ?: return false
+        if (firstVisibleIndex > 0) {
+            seenIndexAboveZero = true
+            seenScrollableBackward = true
+            hasPendingTopPull = false
+            blockedOldestMessageId = null
+            return false
+        }
+
+        if (observation.canScrollBackward) {
+            seenScrollableBackward = true
+        }
+
+        if (
+            !observation.current ||
+            observation.isLoading ||
+            observation.isUserDragging ||
+            observation.isScrollInProgress ||
+            observation.hasPendingAnchor ||
+            observation.hasPendingSendScroll
+        ) {
+            return false
+        }
+
+        if (blockedOldestMessageId == observation.oldestMessageId) {
+            return false
+        }
+
+        val reachedTop = seenIndexAboveZero ||
+            (seenScrollableBackward && !observation.canScrollBackward) ||
+            (hasPendingTopPull && !observation.canScrollBackward)
+        if (!reachedTop) {
+            return false
+        }
+
+        seenIndexAboveZero = false
+        seenScrollableBackward = false
+        hasPendingTopPull = false
+        blockedOldestMessageId = observation.oldestMessageId
+        return true
     }
 }
 

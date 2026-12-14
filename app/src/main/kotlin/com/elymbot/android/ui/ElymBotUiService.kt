@@ -36,6 +36,8 @@ interface ElymBotUiService {
 
     fun sessions(personaId: String): Flow<List<ConversationSummary>>
     fun conversation(sessionId: String): Flow<Conversation>
+
+    suspend fun loadOlderMessages(sessionId: String) = Unit
     fun checkpoints(sessionId: String): Flow<List<ChatCheckpoint>>
     suspend fun saveCheckpoint(sessionId: String)
     suspend fun restoreCheckpoint(sessionId: String, displayNumber: Int, expectedCheckpointId: String)
@@ -192,6 +194,7 @@ data class Conversation(
     val canSteerTurn: Boolean = false,
     val compacting: Boolean = false,
     val canStopCompaction: Boolean = false,
+    val hasOlderMessages: Boolean = false,
 )
 
 enum class ExternalConversationKind { PRIVATE, GROUP }

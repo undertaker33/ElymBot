@@ -9,12 +9,15 @@ import com.elymbot.android.data.ConversationEntity
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.JsonlSessionHistoryStore
+import com.elymbot.android.data.MessageEntity
 import com.elymbot.android.data.ModelAssignmentEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PlatformConversationBindingEntity
 import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.android.data.PrivateAssetStore
+import com.elymbot.android.data.ReplyDeliveryEntity
+import com.elymbot.android.data.ReplySubmissionEntity
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ScheduledTaskRunInboxEntity
 import com.elymbot.android.data.SessionControlIntentEntity
@@ -26,10 +29,12 @@ import com.elymbot.android.data.SESSION_CONTROL_STATUS_REJECTED
 import com.elymbot.android.data.SESSION_CONTROL_STATUS_UNKNOWN
 import com.elymbot.android.data.SessionHistoryMessage
 import com.elymbot.android.data.TurnEntity
+import com.elymbot.android.ui.ChatMessage
 import com.elymbot.android.ui.ModelRole
 import com.elymbot.android.ui.UiIssue
 import com.elymbot.android.ui.UiServiceException
 import com.elymbot.core.contract.CommandParseResult
+import com.elymbot.core.contract.CommandAction
 import com.elymbot.core.contract.SlashCommandParser
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentControlAction
@@ -369,6 +374,275 @@ class RoomJsonlPositionLedgerTest {
                 }
             }
             assertFalse(viewedSecondSummary?.unread ?: true)
+        } finally {
+            scope.cancel()
+            database.close()
+            context.deleteDatabase(databaseName)
+            historyRoot.deleteRecursively()
+            assetsRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appConversationUsesJsonlTailPagesKeepsStableAnchorForNewMessagesAndRecoversAfterRollback() = runBlocking {
+        val token = UUID.randomUUID().toString()
+        val databaseName = "conversation-tail-page-$token.db"
+        val historyRoot = File(context.cacheDir, "conversation-tail-page-history-$token")
+        val assetsRoot = File(context.cacheDir, "conversation-tail-page-assets-$token")
+        context.deleteDatabase(databaseName)
+        val database = ElymBotDatabase.open(context, databaseName)
+        val history = JsonlSessionHistoryStore(historyRoot)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        try {
+            val persona = testPersona()
+            database.personaDao().insert(persona)
+            val repository = repository(database, history, assetsRoot)
+            repository.initialize()
+            val session = requireNotNull(database.conversationDao().getMain())
+            val baseCount = 115
+            for (index in 0 until baseCount) {
+                val message = SessionHistoryMessage(
+                    id = "tail-message-${index.toString().padStart(3, '0')}",
+                    sessionId = session.id,
+                    turnSequence = index + 1L,
+                    messageIndex = 0,
+                    role = if (index % 2 == 0) "USER" else "ASSISTANT",
+                    category = if (index % 13 == 0) "FEEDBACK" else "HISTORY",
+                    text = "history $index",
+                    createdAtEpochMillis = index + 1L,
+                )
+                history.appendMessage(message)
+            }
+            listOf(30L, 80L).forEachIndexed { offset, turnSequence ->
+                history.appendMessage(
+                    SessionHistoryMessage(
+                        id = "hidden-scheduled-user-$offset",
+                        sessionId = session.id,
+                        turnSequence = turnSequence,
+                        messageIndex = 1,
+                        role = "USER",
+                        category = "SCHEDULED_TASK",
+                        text = "scheduled trigger $offset",
+                        createdAtEpochMillis = turnSequence,
+                    ),
+                )
+            }
+            listOf(65L, 115L).distinct().forEach { turnSequence ->
+                database.turnDao().insert(
+                    testTurn(session.id, persona, turnSequence, turnSequence)
+                        .copy(status = "COMPLETED", finishedAt = turnSequence + 1L),
+                )
+            }
+            suspend fun insertPendingReply(
+                messageId: String,
+                turnSequence: Long,
+                messageIndex: Int,
+                status: String,
+            ) {
+                val ordinal = messageIndex
+                database.messageDao().insert(
+                    MessageEntity(
+                        id = messageId,
+                        sessionId = session.id,
+                        turnSequence = turnSequence,
+                        messageIndex = messageIndex,
+                        role = "ASSISTANT",
+                        text = "pending $status",
+                        category = "OUTBOX",
+                        status = null,
+                        author = persona.name,
+                    ),
+                )
+                database.replySubmissionDao().insert(
+                    ReplySubmissionEntity(
+                        messageId = messageId,
+                        sessionId = session.id,
+                        turnSequence = turnSequence,
+                        executionId = "execution-$turnSequence",
+                        attemptId = "attempt-$turnSequence",
+                        toolStepOrdinal = 0,
+                        toolCallOrdinal = ordinal,
+                        messageOrdinal = ordinal,
+                        toolCallId = "pending-call-$messageId",
+                        suggestedDelayMillis = 0L,
+                        historyVisibilityTargetKey = APP_TRANSCRIPT_TARGET_KEY,
+                        acceptedAtEpochMillis = turnSequence,
+                    ),
+                )
+                database.replyDeliveryDao().insert(
+                    ReplyDeliveryEntity(
+                        id = "delivery-$messageId",
+                        messageId = messageId,
+                        targetKey = "platform-target-$messageId",
+                        targetKind = "PLATFORM",
+                        channelId = "qq",
+                        conversationId = "private:page-test",
+                        accountId = "account-page-test",
+                        actorId = "owner-page-test",
+                        pluginId = "qq",
+                        installationInstanceId = "qq-instance-page-test",
+                        status = status,
+                        historyVisibilityGate = true,
+                        availableAtEpochMillis = turnSequence,
+                        remoteMessageId = null,
+                        failureCode = null,
+                        updatedAtEpochMillis = turnSequence,
+                    ),
+                )
+            }
+            insertPendingReply("old-failed-reply", 65L, 1, "FAILED")
+            insertPendingReply("old-unknown-reply", 65L, 2, "UNKNOWN")
+            insertPendingReply("old-cancelled-reply", 65L, 3, "CANCELLED")
+            insertPendingReply("current-pending-reply", 115L, 1, "PENDING")
+            val service = ElymBotSessionService(
+                context = context,
+                repository = repository,
+                connectionProvider = RoomModelServiceConnectionProvider(repository),
+                modelGateway = FixtureModelGateway,
+                agentRuntime = AgentRuntime { flow { } },
+                commandParser = SlashCommandParser { input, _ ->
+                    if (input == "/help") CommandParseResult.Action(CommandAction.Help)
+                    else CommandParseResult.NotCommand
+                },
+                scope = scope,
+            )
+            suspend fun awaitTranscriptPhase(
+                phase: String,
+                expectedFirstId: String,
+                expectedLastId: String,
+                expectedCount: Int,
+            ) = withTimeoutOrNull(15_000L) {
+                service.conversation(session.id).first { conversation ->
+                    val historyMessages = conversation.messages.filter { it.id.startsWith("tail-message-") }
+                    historyMessages.firstOrNull()?.id == expectedFirstId &&
+                        historyMessages.lastOrNull()?.id == expectedLastId &&
+                        historyMessages.size == expectedCount
+                }
+            } ?: run {
+                val actual = withTimeoutOrNull(2_000L) { service.conversation(session.id).first() }
+                val actualState = actual?.let { conversation ->
+                    val historyMessages = conversation.messages.filter { it.id.startsWith("tail-message-") }
+                    "first=${historyMessages.firstOrNull()?.id}, " +
+                        "last=${historyMessages.lastOrNull()?.id}, " +
+                        "historyCount=${historyMessages.size}, totalCount=${conversation.messages.size}, " +
+                        "hasOlder=${conversation.hasOlderMessages}, " +
+                        "sample=${conversation.messages.take(3).map { it.id }}"
+                } ?: "no Conversation projection emitted"
+                throw AssertionError(
+                    "$phase timed out; expected first=$expectedFirstId, last=$expectedLastId, " +
+                        "count=$expectedCount; actual $actualState",
+                )
+            }
+
+            service.setViewedConversation(session.id)
+            service.send(session.id, "/help", null)
+            val initial = awaitTranscriptPhase("initial tail page", "tail-message-065", "tail-message-114", 50)
+            assertEquals(50, initial.messages.size)
+            assertEquals("tail-message-065", initial.messages.first().id)
+            assertEquals("tail-message-114", initial.messages.last().id)
+            assertTrue(initial.hasOlderMessages)
+            assertTrue(initial.messages.any { it.id == "tail-message-104" })
+            assertFalse(initial.messages.any { it.id.startsWith("hidden-scheduled-user-") })
+            assertFalse(initial.messages.any(ChatMessage::localReceipt))
+            assertEquals(listOf("current-pending-reply"), initial.pendingDeliveries.map { it.messageId })
+
+            val newMessage = SessionHistoryMessage(
+                id = "tail-message-115",
+                sessionId = session.id,
+                turnSequence = baseCount + 1L,
+                messageIndex = 0,
+                role = "USER",
+                category = "HISTORY",
+                text = "new live message",
+                createdAtEpochMillis = baseCount + 1L,
+            )
+            history.appendMessage(newMessage)
+            val afterNewMessage = awaitTranscriptPhase(
+                "new message while viewed",
+                "tail-message-065",
+                "tail-message-115",
+                51,
+            )
+            assertEquals("tail-message-065", afterNewMessage.messages.first().id)
+            assertEquals(51, afterNewMessage.messages.size)
+
+            service.loadOlderMessages(session.id)
+            val afterFirstPage = awaitTranscriptPhase(
+                "first older page",
+                "tail-message-015",
+                "tail-message-115",
+                101,
+            )
+            assertEquals("tail-message-115", afterFirstPage.messages.last().id)
+            assertEquals(afterFirstPage.messages.size, afterFirstPage.messages.map { it.id }.toSet().size)
+            assertTrue(afterFirstPage.hasOlderMessages)
+
+            service.loadOlderMessages(session.id)
+            val fullyLoaded = awaitTranscriptPhase(
+                "second older page",
+                "tail-message-000",
+                "tail-message-115",
+                116,
+            )
+            assertEquals("tail-message-115", fullyLoaded.messages.last().id)
+            val fullyLoadedHistory = fullyLoaded.messages.filter { it.id.startsWith("tail-message-") }
+            assertEquals(116, fullyLoadedHistory.size)
+            assertEquals(118, fullyLoaded.messages.size)
+            assertEquals(fullyLoaded.messages.size, fullyLoaded.messages.map { it.id }.toSet().size)
+            assertFalse(fullyLoaded.hasOlderMessages)
+            assertTrue(fullyLoaded.messages.any(ChatMessage::localReceipt))
+
+            service.setViewedConversation(session.id)
+            val sameViewRetainsLoadedPages = awaitTranscriptPhase(
+                "same viewed session retains loaded pages",
+                "tail-message-000",
+                "tail-message-115",
+                116,
+            )
+            assertFalse(sameViewRetainsLoadedPages.hasOlderMessages)
+
+            service.setViewedConversation(null)
+            service.setViewedConversation(session.id)
+            val resetToTail = awaitTranscriptPhase(
+                "view reset to tail",
+                "tail-message-066",
+                "tail-message-115",
+                50,
+            )
+            assertEquals(50, resetToTail.messages.size)
+            assertEquals("tail-message-066", resetToTail.messages.first().id)
+            assertTrue(resetToTail.hasOlderMessages)
+
+            history.truncateAfter(session.id, 60L)
+            val recoveredAfterRollback = awaitTranscriptPhase(
+                "checkpoint rollback invalidates anchor",
+                "tail-message-010",
+                "tail-message-059",
+                50,
+            )
+            assertEquals("tail-message-059", recoveredAfterRollback.messages.last().id)
+            assertEquals(50, recoveredAfterRollback.messages.size)
+            assertTrue(recoveredAfterRollback.hasOlderMessages)
+            assertEquals(
+                recoveredAfterRollback.messages.size,
+                recoveredAfterRollback.messages.map { it.id }.toSet().size,
+            )
+
+            val restoredSession = requireNotNull(database.conversationDao().get(session.id))
+            database.conversationDao().update(restoredSession.copy(nextTurnSequence = 120L))
+            service.send(session.id, "/help", null)
+            val commandAfterTurnGap = withTimeout(15_000L) {
+                service.conversation(session.id).first { conversation ->
+                    conversation.messages.count(ChatMessage::localReceipt) == 1
+                }
+            }
+            assertEquals(
+                listOf("tail-message-010", "tail-message-059"),
+                commandAfterTurnGap.messages.filter { it.id.startsWith("tail-message-") }
+                    .let { listOf(it.first().id, it.last().id) },
+            )
+            assertEquals(1, commandAfterTurnGap.messages.count(ChatMessage::localReceipt))
         } finally {
             scope.cancel()
             database.close()

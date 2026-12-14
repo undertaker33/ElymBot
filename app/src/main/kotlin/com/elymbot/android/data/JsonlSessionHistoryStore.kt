@@ -25,6 +25,8 @@ import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
+import java.util.NavigableMap
+import java.util.TreeMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
@@ -194,6 +196,66 @@ internal class JsonlSessionHistoryStore(
     suspend fun messages(sessionId: String): List<SessionHistoryMessage> = withSession(sessionId) { path ->
         readState(path, sessionId).messagesByPosition.values.toList()
     }
+
+    /** Reads only the latest transcript page for the App chat window. */
+    suspend fun tailTranscriptPage(sessionId: String, pageSize: Int): SessionHistoryTranscriptPage =
+        withSession(sessionId) { path ->
+            require(pageSize > 0)
+            tailTranscriptPage(readState(path, sessionId), pageSize)
+        }
+
+    /** Reads the previous page before a stable transcript message ID. */
+    suspend fun transcriptPageBefore(
+        sessionId: String,
+        beforeMessageId: String,
+        pageSize: Int,
+    ): SessionHistoryTranscriptPage = withSession(sessionId) { path ->
+        require(pageSize > 0)
+        val state = readState(path, sessionId)
+        val anchor = state.messagesById[beforeMessageId]
+            ?.takeIf { it.isTranscriptMessage() }
+            ?: return@withSession SessionHistoryTranscriptPage(emptyList(), hasMore = false, anchorFound = false)
+        val older = state.messagesByPosition.headMap(anchor.position, false).descendingMap().values.asSequence()
+            .filter { it.isTranscriptMessage() }
+            .take(pageSize + 1)
+            .toList()
+        SessionHistoryTranscriptPage(
+            messages = older.take(pageSize).asReversed(),
+            hasMore = older.size > pageSize,
+        )
+    }
+
+    /** Reads the live transcript suffix beginning at a stable message ID. */
+    suspend fun transcriptFrom(
+        sessionId: String,
+        firstMessageId: String,
+        fallbackPageSize: Int,
+    ): SessionHistoryTranscriptPage =
+        withSession(sessionId) { path ->
+            val state = readState(path, sessionId)
+            require(fallbackPageSize > 0)
+            val anchor = state.messagesById[firstMessageId]
+                ?.takeIf { it.isTranscriptMessage() }
+                ?: return@withSession tailTranscriptPage(state, fallbackPageSize).copy(anchorFound = false)
+            val messages = state.messagesByPosition.tailMap(anchor.position, true)
+                .values.asSequence()
+                .filter { it.isTranscriptMessage() }
+                .toList()
+            val hasOlder = state.messagesByPosition.headMap(anchor.position, false)
+                .values.any { it.isTranscriptMessage() }
+            SessionHistoryTranscriptPage(messages, hasMore = hasOlder)
+        }
+
+    fun observeTailTranscriptPage(sessionId: String, pageSize: Int): Flow<SessionHistoryTranscriptPage> =
+        revisionFor(sessionId).map { tailTranscriptPage(sessionId, pageSize) }.distinctUntilChanged()
+
+    fun observeTranscriptFrom(
+        sessionId: String,
+        firstMessageId: String,
+        fallbackPageSize: Int,
+    ): Flow<SessionHistoryTranscriptPage> = revisionFor(sessionId)
+        .map { transcriptFrom(sessionId, firstMessageId, fallbackPageSize) }
+        .distinctUntilChanged()
 
     suspend fun message(sessionId: String, messageId: String): SessionHistoryMessage? = withSession(sessionId) { path ->
         readState(path, sessionId).messagesById[messageId]
@@ -527,7 +589,7 @@ internal class JsonlSessionHistoryStore(
 
         val events = readEvents(path, sessionId)
         val messagesById = linkedMapOf<String, SessionHistoryMessage>()
-        val messagesByPosition = sortedMapOf<SessionHistoryPosition, SessionHistoryMessage>()
+        val messagesByPosition = TreeMap<SessionHistoryPosition, SessionHistoryMessage>()
         val turns = linkedMapOf<Long, TurnState>()
         val summaries = linkedMapOf<String, HistorySummary>()
         val checkpoints = linkedMapOf<String, SessionHistoryCheckpoint>()
@@ -888,6 +950,20 @@ internal class JsonlSessionHistoryStore(
         return result
     }
 
+    private fun SessionHistoryMessage.isTranscriptMessage(): Boolean =
+        historyVisible && !(category == CATEGORY_SCHEDULED_TASK && role == ROLE_USER)
+
+    private fun tailTranscriptPage(state: SessionState, pageSize: Int): SessionHistoryTranscriptPage {
+        val tail = state.messagesByPosition.descendingMap().values.asSequence()
+            .filter { it.isTranscriptMessage() }
+            .take(pageSize + 1)
+            .toList()
+        return SessionHistoryTranscriptPage(
+            messages = tail.take(pageSize).asReversed(),
+            hasMore = tail.size > pageSize,
+        )
+    }
+
     private fun HistoryCursor.position() = SessionHistoryPosition(turnSequence, messageIndex)
 
     private fun estimateTokens(text: String): Int =
@@ -908,7 +984,7 @@ internal class JsonlSessionHistoryStore(
 
     private data class SessionState(
         val messagesById: MutableMap<String, SessionHistoryMessage>,
-        val messagesByPosition: MutableMap<SessionHistoryPosition, SessionHistoryMessage>,
+        val messagesByPosition: NavigableMap<SessionHistoryPosition, SessionHistoryMessage>,
         val turnStates: MutableMap<Long, TurnState>,
         val summaries: MutableMap<String, HistorySummary>,
         val checkpoints: MutableMap<String, SessionHistoryCheckpoint>,
@@ -936,6 +1012,7 @@ internal class JsonlSessionHistoryStore(
         const val LINE_FEED: Byte = 0x0a
         const val CHARS_PER_TOKEN = 4
         const val CATEGORY_HISTORY = "HISTORY"
+        const val CATEGORY_SCHEDULED_TASK = "SCHEDULED_TASK"
         const val ROLE_USER = "USER"
         const val ROLE_ASSISTANT = "ASSISTANT"
         const val TURN_STATUS_COMPLETED = "COMPLETED"
@@ -995,6 +1072,12 @@ internal data class SessionHistoryPosition(val turnSequence: Long, val messageIn
     override fun compareTo(other: SessionHistoryPosition): Int =
         compareValuesBy(this, other, SessionHistoryPosition::turnSequence, SessionHistoryPosition::messageIndex)
 }
+
+internal data class SessionHistoryTranscriptPage(
+    val messages: List<SessionHistoryMessage>,
+    val hasMore: Boolean,
+    val anchorFound: Boolean = true,
+)
 
 internal data class SessionHistoryAttachment(
     val id: String,

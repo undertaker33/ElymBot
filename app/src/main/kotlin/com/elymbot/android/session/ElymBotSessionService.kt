@@ -51,6 +51,7 @@ import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.SessionHistoryCheckpoint
 import com.elymbot.android.data.SessionHistoryAttachment
 import com.elymbot.android.data.SessionHistoryMessage
+import com.elymbot.android.data.SessionHistoryTranscriptPage
 import com.elymbot.android.data.SessionControlIntentEntity
 import com.elymbot.android.data.SESSION_CONTROL_ACTION_ANSWER
 import com.elymbot.android.data.SESSION_CONTROL_ACTION_PAUSE
@@ -312,6 +313,7 @@ class ElymBotSessionService internal constructor(
     internal val viewedConversation: StateFlow<String?> = viewedSessionId.asStateFlow()
     private val viewedConversationGeneration = AtomicLong(0L)
     private val viewedConversationLock = Any()
+    private val viewedTranscriptWindow = MutableStateFlow<ViewedTranscriptWindow?>(null)
     private val liveExecutions = MutableStateFlow<Map<String, LiveExecutionState>>(emptyMap())
     private val agentExecutionSnapshots = MutableStateFlow<Map<String, AgentExecutionSnapshot>>(emptyMap())
     private val commandMessages = MutableStateFlow<Map<String, List<CommandMessageGroup>>>(emptyMap())
@@ -321,6 +323,7 @@ class ElymBotSessionService internal constructor(
     private val activeCompactions = MutableStateFlow<Map<String, ActiveCompaction>>(emptyMap())
     private val inboundAssetLeases = ConcurrentHashMap<String, AssetReferenceLease>()
     private val sessionLocks = ConcurrentHashMap<String, Mutex>()
+    private val transcriptWindowLock = Mutex()
     private val platformRouteLocks = ConcurrentHashMap<String, Mutex>()
     private val platformOperationLocks = ConcurrentHashMap<String, Mutex>()
     private val platformAccountObservers = ConcurrentHashMap<String, Job>()
@@ -530,13 +533,13 @@ class ElymBotSessionService internal constructor(
             PlatformConversationState(binding, contextMessages, triggerTimes)
         }
         val transcriptSource = combine(
-            historyStore.observeMessages(sessionId),
+            observeConversationHistory(sessionId),
             repository.database.turnDao().observeForSession(sessionId),
             deliveryState,
             liveExecutions,
             commandMessages,
-        ) { messages, turns, delivery, live, commands ->
-            ConversationTranscriptSource(messages, turns, delivery, live, commands)
+        ) { history, turns, delivery, live, commands ->
+            ConversationTranscriptSource(history, turns, delivery, live, commands)
         }
         val transcript = combine(
             transcriptSource,
@@ -545,11 +548,16 @@ class ElymBotSessionService internal constructor(
             repository.database.sessionControlIntentDao().observeForSession(sessionId),
             activeCompactions,
         ) { source, routeState, executionSnapshots, controlIntents, compactions ->
-            val messages = source.messages
+            val messages = source.history.messages
             val turns = source.turns
             val delivery = source.delivery
             val live = source.live
-            val commands = source.commands
+            val firstHistoryTurn = source.history.firstTurnSequence
+            val commands = source.commands[sessionId].orEmpty().filter { group ->
+                (firstHistoryTurn == null || group.beforeTurnSequence >= firstHistoryTurn) &&
+                    !(group.beforeTurnSequence == firstHistoryTurn &&
+                        (source.history.firstMessageIndex ?: 0) > 0)
+            }
             val latestTurn = turns.lastOrNull()
             val active = live[sessionId]
             val activeExecution = activeExecutions[sessionId]
@@ -558,7 +566,7 @@ class ElymBotSessionService internal constructor(
                 (message.category != MESSAGE_CATEGORY_SCHEDULED_TASK || message.role != MESSAGE_ROLE_USER) &&
                     message.isVisibleInTranscript(deliveriesByMessage[message.id].orEmpty())
             }
-            val displayed = mergeCommandMessages(visibleMessages, commands[sessionId].orEmpty()).map { message ->
+            val displayed = mergeCommandMessages(visibleMessages, commands).map { message ->
                 message.copy(
                     deliveryTargets = deliveriesByMessage[message.id].orEmpty().map { it.delivery.toChatDeliveryTarget() },
                 )
@@ -580,11 +588,13 @@ class ElymBotSessionService internal constructor(
                 storedMessages = messages,
                 turns = turns,
                 delivery = delivery,
-                commandGroups = commands[sessionId].orEmpty(),
+                commandGroups = commands,
                 triggerTimes = routeState.triggerTimes,
             )
+            val pageStart = formalTimeline.minOfOrNull(ExternalConversationTimelineItem::occurredAtEpochMillis)
             val groupPublicTimeline = if (externalKind == ExternalConversationKind.GROUP) {
-                routeState.groupMessages.mapIndexed { index, item ->
+                routeState.groupMessages.mapIndexedNotNull { index, item ->
+                    if (pageStart != null && item.receivedAtEpochMillis < pageStart) return@mapIndexedNotNull null
                     ExternalConversationTimelineItem(
                         message = ChatMessage(
                             id = "platform-context:${item.id}",
@@ -603,12 +613,26 @@ class ElymBotSessionService internal constructor(
             } else {
                 emptyList()
             }
+            val pendingDeliveries = mutableListOf<ChatPendingDelivery>()
+            for (item in delivery.deliveries) {
+                if (item.delivery.messageId in displayedIds ||
+                    item.delivery.status == ReplyDeliveryStatus.DELIVERED.name ||
+                    (item.delivery.targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name &&
+                        item.delivery.status == ReplyDeliveryStatus.CANCELLED.name)
+                ) {
+                    continue
+                }
+                if (isDeliveryWithinConversationWindow(item, source.history)) {
+                    pendingDeliveries += item.delivery.toChatPendingDelivery()
+                }
+            }
             Conversation(
                 messages = if (externalKind == ExternalConversationKind.GROUP) {
                     mergeExternalConversationTimeline(formalTimeline, groupPublicTimeline)
                 } else {
                     displayed
                 },
+                hasOlderMessages = source.history.hasOlderMessages,
                 generating = active?.running == true || latestTurn?.status == TURN_STATUS_RUNNING,
                 issue = active?.issue ?: latestTurn?.let(::turnIssue),
                 canRetry = latestTurn?.let { turn ->
@@ -617,15 +641,7 @@ class ElymBotSessionService internal constructor(
                 } == true && binding == null,
                 toolProgressActive = active?.toolProgressActive == true,
                 detachedDeliveryReceipts = delivery.receipts.map { it.toChatDetachedDeliveryReceipt() },
-                pendingDeliveries = delivery.deliveries.asSequence()
-                    .filter { item ->
-                        item.delivery.messageId !in displayedIds &&
-                            item.delivery.status != ReplyDeliveryStatus.DELIVERED.name &&
-                            (item.delivery.targetKind != ReplyDeliveryTargetKind.APP_TRANSCRIPT.name ||
-                                item.delivery.status != ReplyDeliveryStatus.CANCELLED.name)
-                    }
-                    .map { it.delivery.toChatPendingDelivery() }
-                    .toList(),
+                pendingDeliveries = pendingDeliveries,
                 readOnly = binding != null,
                 canAnswerAskUser = activeExecution?.let { execution ->
                     execution.canAnswerAskUser(
@@ -720,6 +736,18 @@ class ElymBotSessionService internal constructor(
         if (!isCurrentViewedConversation(generation, sessionId)) return
         ensureSessionHistoryReady(sessionId)
         if (!isCurrentViewedConversation(generation, sessionId)) return
+        if (viewedTranscriptWindowFor(generation, sessionId) == null) {
+            val initialPage = historyStore.tailTranscriptPage(sessionId, CHAT_HISTORY_PAGE_SIZE)
+            updateViewedTranscriptWindow(
+                generation = generation,
+                sessionId = sessionId,
+                expected = null,
+                next = ViewedTranscriptWindow(
+                    firstMessageId = initialPage.messages.firstOrNull()?.id,
+                    hasOlderMessages = initialPage.hasMore,
+                ),
+            )
+        }
         repository.database.withTransaction {
             if (isCurrentViewedConversation(generation, sessionId) &&
                 repository.database.conversationDao().get(sessionId) != null &&
@@ -730,10 +758,143 @@ class ElymBotSessionService internal constructor(
         }
     }
 
+    override suspend fun loadOlderMessages(sessionId: String) {
+        val generation = viewedConversationGenerationFor(sessionId) ?: return
+        repository.initialize()
+        ensureSessionHistoryReady(sessionId)
+        transcriptWindowLock.withLock {
+            if (!isCurrentViewedConversation(generation, sessionId)) return@withLock
+            val window = viewedTranscriptWindowFor(generation, sessionId) ?: run {
+                val tail = historyStore.tailTranscriptPage(sessionId, CHAT_HISTORY_PAGE_SIZE)
+                val initialWindow = ViewedTranscriptWindow(
+                    firstMessageId = tail.messages.firstOrNull()?.id,
+                    hasOlderMessages = tail.hasMore,
+                )
+                if (!updateViewedTranscriptWindow(generation, sessionId, expected = null, next = initialWindow)) {
+                    return@withLock
+                }
+                initialWindow
+            }
+            if (!window.hasOlderMessages) return@withLock
+            val anchorId = window.firstMessageId
+            if (anchorId == null) {
+                updateViewedTranscriptWindow(
+                    generation = generation,
+                    sessionId = sessionId,
+                    expected = window,
+                    next = window.copy(hasOlderMessages = false),
+                )
+                return@withLock
+            }
+
+            val older = historyStore.transcriptPageBefore(
+                sessionId = sessionId,
+                beforeMessageId = anchorId,
+                pageSize = CHAT_HISTORY_PAGE_SIZE,
+            )
+            if (!isCurrentViewedConversation(generation, sessionId)) return@withLock
+            if (!older.anchorFound) {
+                val tail = historyStore.tailTranscriptPage(sessionId, CHAT_HISTORY_PAGE_SIZE)
+                updateViewedTranscriptWindow(
+                    generation = generation,
+                    sessionId = sessionId,
+                    expected = window,
+                    next = ViewedTranscriptWindow(
+                        firstMessageId = tail.messages.firstOrNull()?.id,
+                        hasOlderMessages = tail.hasMore,
+                    ),
+                )
+                return@withLock
+            }
+            val firstOlderId = older.messages.firstOrNull()?.id
+            if (firstOlderId == null || firstOlderId == anchorId) {
+                updateViewedTranscriptWindow(
+                    generation = generation,
+                    sessionId = sessionId,
+                    expected = window,
+                    next = window.copy(hasOlderMessages = false),
+                )
+                return@withLock
+            }
+            updateViewedTranscriptWindow(
+                generation = generation,
+                sessionId = sessionId,
+                expected = window,
+                next = ViewedTranscriptWindow(
+                    firstMessageId = firstOlderId,
+                    hasOlderMessages = older.hasMore,
+                ),
+            )
+        }
+    }
+
+    private fun observeConversationHistory(sessionId: String): Flow<ConversationHistoryWindow> = flow {
+        emitAll(
+            combine(viewedSessionId, viewedTranscriptWindow) { _, _ -> viewedTranscriptSnapshot() }
+                .map { state -> state.takeIf { it.sessionId == sessionId } }
+                .distinctUntilChanged()
+                .flatMapLatest { state ->
+                    val window = state?.window
+                    if (window?.firstMessageId == null) {
+                        historyStore.observeTailTranscriptPage(sessionId, CHAT_HISTORY_PAGE_SIZE).map { page ->
+                            if (state != null && page.messages.isNotEmpty()) {
+                                updateViewedTranscriptWindow(
+                                    generation = state.generation,
+                                    sessionId = sessionId,
+                                    expected = window,
+                                    next = ViewedTranscriptWindow(
+                                        firstMessageId = page.messages.first().id,
+                                        hasOlderMessages = page.hasMore,
+                                    ),
+                                )
+                            }
+                            page.toConversationHistoryWindow(allowPaging = state != null)
+                        }
+                    } else {
+                        historyStore.observeTranscriptFrom(
+                            sessionId,
+                            window.firstMessageId,
+                            CHAT_HISTORY_PAGE_SIZE,
+                        ).map { page ->
+                            if (page.anchorFound) {
+                                if (state != null && window.hasOlderMessages != page.hasMore) {
+                                    updateViewedTranscriptWindow(
+                                        generation = state.generation,
+                                        sessionId = sessionId,
+                                        expected = window,
+                                        next = window.copy(hasOlderMessages = page.hasMore),
+                                    )
+                                }
+                                page.toConversationHistoryWindow()
+                            } else {
+                                val repairedWindow = ViewedTranscriptWindow(
+                                    firstMessageId = page.messages.firstOrNull()?.id,
+                                    hasOlderMessages = page.hasMore,
+                                )
+                                if (state != null) {
+                                    updateViewedTranscriptWindow(
+                                        generation = state.generation,
+                                        sessionId = sessionId,
+                                        expected = window,
+                                        next = repairedWindow,
+                                    )
+                                }
+                                page.toConversationHistoryWindow(allowPaging = state != null)
+                            }
+                        }
+                    }
+                },
+        )
+    }
+
     private fun publishViewedConversation(sessionId: String?): Long {
         return synchronized(viewedConversationLock) {
+            if (viewedSessionId.value == sessionId) {
+                return@synchronized viewedConversationGeneration.get()
+            }
             val generation = viewedConversationGeneration.incrementAndGet()
             viewedSessionId.value = sessionId
+            viewedTranscriptWindow.value = null
             generation
         }
     }
@@ -743,12 +904,59 @@ class ElymBotSessionService internal constructor(
             if (viewedSessionId.value in sessionIds) {
                 viewedConversationGeneration.incrementAndGet()
                 viewedSessionId.value = null
+                viewedTranscriptWindow.value = null
             }
         }
     }
 
     private fun isCurrentViewedConversation(generation: Long, sessionId: String): Boolean =
-        viewedConversationGeneration.get() == generation && viewedSessionId.value == sessionId
+        synchronized(viewedConversationLock) {
+            viewedConversationGeneration.get() == generation && viewedSessionId.value == sessionId
+        }
+
+    private fun viewedConversationGenerationFor(sessionId: String): Long? = synchronized(viewedConversationLock) {
+        viewedConversationGeneration.get().takeIf { viewedSessionId.value == sessionId }
+    }
+
+    private fun viewedTranscriptWindowFor(generation: Long, sessionId: String): ViewedTranscriptWindow? =
+        synchronized(viewedConversationLock) {
+            if (viewedConversationGeneration.get() == generation && viewedSessionId.value == sessionId) {
+                viewedTranscriptWindow.value
+            } else {
+                null
+            }
+        }
+
+    private fun viewedTranscriptSnapshot(): ViewedTranscriptState = synchronized(viewedConversationLock) {
+        ViewedTranscriptState(
+            sessionId = viewedSessionId.value,
+            generation = viewedConversationGeneration.get(),
+            window = viewedTranscriptWindow.value,
+        )
+    }
+
+    private fun updateViewedTranscriptWindow(
+        generation: Long,
+        sessionId: String,
+        expected: ViewedTranscriptWindow?,
+        next: ViewedTranscriptWindow?,
+    ): Boolean = synchronized(viewedConversationLock) {
+        val current = ViewedTranscriptState(
+            sessionId = viewedSessionId.value,
+            generation = viewedConversationGeneration.get(),
+            window = viewedTranscriptWindow.value,
+        )
+        val sameWindow = if (expected == null) {
+            current.window == null
+        } else {
+            current.window?.firstMessageId == expected.firstMessageId
+        }
+        if (current.generation != generation || current.sessionId != sessionId || !sameWindow) {
+            return@synchronized false
+        }
+        viewedTranscriptWindow.value = next
+        true
+    }
 
     override suspend fun newSession(personaId: String): String {
         repository.initialize()
@@ -6463,6 +6671,21 @@ class ElymBotSessionService internal constructor(
         releasesChatMessage = targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name || historyVisibilityGate,
     )
 
+    private suspend fun isDeliveryWithinConversationWindow(
+        item: ReplyDeliveryWithSubmission,
+        window: ConversationHistoryWindow,
+    ): Boolean {
+        val firstTurnSequence = window.firstTurnSequence ?: return true
+        if (item.turnSequence < firstTurnSequence) return false
+        if (item.turnSequence > firstTurnSequence) return true
+
+        val firstMessageIndex = window.firstMessageIndex ?: return false
+        val message = repository.database.messageDao().get(item.delivery.messageId) ?: return false
+        if (message.sessionId != item.sessionId) return false
+        return message.turnSequence > firstTurnSequence ||
+            (message.turnSequence == firstTurnSequence && message.messageIndex >= firstMessageIndex)
+    }
+
     private fun ReplyDeliveryWithSubmission.blocksWholeTurnRetry(): Boolean = when (delivery.targetKind) {
         ReplyDeliveryTargetKind.APP_TRANSCRIPT.name -> delivery.status == ReplyDeliveryStatus.DELIVERED.name
         ReplyDeliveryTargetKind.PLATFORM.name -> delivery.status in setOf(
@@ -7155,12 +7378,40 @@ class ElymBotSessionService internal constructor(
     )
 
     private data class ConversationTranscriptSource(
-        val messages: List<SessionHistoryMessage>,
+        val history: ConversationHistoryWindow,
         val turns: List<TurnEntity>,
         val delivery: SessionDeliveryState,
         val live: Map<String, LiveExecutionState>,
         val commands: Map<String, List<CommandMessageGroup>>,
     )
+
+    private data class ConversationHistoryWindow(
+        val messages: List<SessionHistoryMessage>,
+        val hasOlderMessages: Boolean,
+        val firstTurnSequence: Long?,
+        val firstMessageIndex: Int?,
+        val lastTurnSequence: Long?,
+    )
+
+    private data class ViewedTranscriptWindow(
+        val firstMessageId: String?,
+        val hasOlderMessages: Boolean,
+    )
+
+    private data class ViewedTranscriptState(
+        val sessionId: String?,
+        val generation: Long,
+        val window: ViewedTranscriptWindow?,
+    )
+
+    private fun SessionHistoryTranscriptPage.toConversationHistoryWindow(allowPaging: Boolean = true) =
+        ConversationHistoryWindow(
+            messages = messages,
+            hasOlderMessages = allowPaging && hasMore,
+            firstTurnSequence = messages.firstOrNull()?.turnSequence,
+            firstMessageIndex = messages.firstOrNull()?.messageIndex,
+            lastTurnSequence = messages.lastOrNull()?.turnSequence,
+        )
 
     private data class PlatformConnectionProjection(
         val pluginId: String,
@@ -7243,6 +7494,7 @@ class ElymBotSessionService internal constructor(
         const val MAX_PLATFORM_TOTAL_IMAGE_BYTES = 24L * 1024 * 1024
         const val MAX_PLATFORM_UNPROJECTED_MEDIA_BYTES = 16L * 1024 * 1024
         const val MAX_SHARED_GROUP_CONTEXT_MESSAGES = 20
+        const val CHAT_HISTORY_PAGE_SIZE = 50
         const val OWNER_GRANT_COMPENSATION_ATTEMPTS = 3
         const val INBOUND_STATUS_QUEUED = "QUEUED"
         const val INBOUND_STATUS_RUNNING = "RUNNING"
