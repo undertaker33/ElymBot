@@ -22,7 +22,6 @@ import com.elymbot.android.diagnostics.DiagnosticTextModelProvider
 import com.elymbot.android.diagnostics.RuntimeDiagnosticLogStores
 import com.elymbot.android.diagnostics.selectedDiagnosticTextModel
 import com.elymbot.android.runtime.background.AndroidBackgroundSettingsHost
-import com.elymbot.android.runtime.background.ForegroundRuntimeRequirement
 import com.elymbot.android.runtime.background.PlatformForegroundRuntimeController
 import com.elymbot.android.runtime.background.PlatformMessageNotificationHost
 import com.elymbot.android.runtime.background.PlatformNotificationActivityVisibilityTracker
@@ -53,9 +52,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -97,17 +94,8 @@ class ElymBotApplication : Application() {
             }
         })
         applicationScope.launch {
-            uiService.mainSession
-                .map { it?.id }
-                .distinctUntilChanged()
-                .flatMapLatest { sessionId ->
-                    if (sessionId == null) {
-                        flowOf(ForegroundRuntimeRequirement.UNKNOWN)
-                    } else {
-                        uiService.platformConnections(sessionId)
-                            .map { it.foregroundRuntimeRequirement() }
-                    }
-                }
+            observePlatformRuntime()
+                .map { it.foregroundRuntimeRequirement() }
                 .distinctUntilChanged()
                 .collect { requirement ->
                     controller.update(requirement)
@@ -311,6 +299,9 @@ class ElymBotApplication : Application() {
     /** The production notification consumer used by Android host integration tests. */
     internal val platformMessageNotificationHost: PlatformMessageNotificationHost
         get() = appGraph.platformMessageNotificationHost
+
+    /** Internal process observation for service lifecycle and diagnostics, independent of UI access. */
+    internal fun observePlatformRuntime() = appGraph.sessionService.observePlatformRuntime()
 
     internal suspend fun processScheduledTaskWake(): Boolean =
         (uiService as? ElymBotSessionService)?.processScheduledTaskWake() ?: false

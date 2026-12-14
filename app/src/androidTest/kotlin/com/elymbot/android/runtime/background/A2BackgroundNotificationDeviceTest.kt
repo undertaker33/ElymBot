@@ -362,14 +362,10 @@ class A2BackgroundNotificationDeviceTest {
 
     private suspend fun awaitProjectedRequirement(context: Context): ForegroundRuntimeRequirement {
         val application = context.applicationContext as ElymBotApplication
-        val session = withTimeout(15_000L) { application.uiService.mainSession.first() }
-        val projected = if (session == null) {
-            ForegroundRuntimeRequirement.UNKNOWN
-        } else {
-            val connections = withTimeout(15_000L) {
-                application.uiService.platformConnections(session.id).first()
-            }
-            connections.foregroundRuntimeRequirement()
+        val projected = withTimeout(15_000L) {
+            application.observePlatformRuntime()
+                .first { observation -> observation.restorationComplete }
+                .foregroundRuntimeRequirement()
         }
         assertTrue(
             "Application foreground projection should settle before the synthetic state is published",

@@ -7,6 +7,8 @@ import com.elymbot.android.diagnostics.DiagnosticComponent
 import com.elymbot.android.diagnostics.DiagnosticEventCode
 import com.elymbot.android.diagnostics.DiagnosticSeverity
 import com.elymbot.android.diagnostics.RuntimeDiagnosticLogStore
+import com.elymbot.android.ui.PlatformAvailability
+import com.elymbot.android.ui.PlatformConnectionState
 import com.elymbot.android.ui.PlatformConnectionsState
 import com.elymbot.core.contract.PlatformRuntimePhase
 import kotlinx.coroutines.CancellationException
@@ -43,6 +45,12 @@ internal data class ForegroundRuntimeObservation(
     val wakeLock: ForegroundWakeLockObservation,
 )
 
+/** Internal platform lifecycle facts, independent of the main-session UI authorization. */
+internal data class PlatformRuntimeObservationSnapshot(
+    val restorationComplete: Boolean,
+    val connections: List<PlatformConnectionState> = emptyList(),
+)
+
 private val foregroundActivePhases = setOf(
     PlatformRuntimePhase.PREPARING,
     PlatformRuntimePhase.STARTING,
@@ -54,12 +62,24 @@ private val foregroundActivePhases = setOf(
 
 /** Projects the actual platform lifecycle; STOPPING remains active until the host confirms STOPPED. */
 internal fun PlatformConnectionsState.foregroundRuntimeRequirement(): ForegroundRuntimeRequirement {
-    if (!authorized || !restorationComplete) return ForegroundRuntimeRequirement.UNKNOWN
-    return if (connections.any { connection -> connection.runtime?.phase?.let(foregroundActivePhases::contains) == true }) {
-        ForegroundRuntimeRequirement.REQUIRED
-    } else {
-        ForegroundRuntimeRequirement.NOT_REQUIRED
+    return PlatformRuntimeObservationSnapshot(
+        restorationComplete = authorized && restorationComplete,
+        connections = connections,
+    ).foregroundRuntimeRequirement()
+}
+
+/** Uses the same phase projection for the service and diagnostics without exposing UI operations. */
+internal fun PlatformRuntimeObservationSnapshot.foregroundRuntimeRequirement(): ForegroundRuntimeRequirement {
+    if (!restorationComplete) return ForegroundRuntimeRequirement.UNKNOWN
+    if (connections.any { connection -> connection.runtime?.phase?.let(foregroundActivePhases::contains) == true }) {
+        return ForegroundRuntimeRequirement.REQUIRED
     }
+    if (connections.any { connection ->
+            connection.availability in setOf(PlatformAvailability.Restoring, PlatformAvailability.Unavailable) ||
+                (connection.availability == PlatformAvailability.Active && connection.runtime == null)
+        }
+    ) return ForegroundRuntimeRequirement.UNKNOWN
+    return ForegroundRuntimeRequirement.NOT_REQUIRED
 }
 
 /** Serializes desired runtime state with start requests, promotion, and stops. */

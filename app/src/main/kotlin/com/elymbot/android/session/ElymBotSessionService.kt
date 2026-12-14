@@ -64,6 +64,7 @@ import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
+import com.elymbot.android.runtime.background.PlatformRuntimeObservationSnapshot
 import com.elymbot.android.runtime.background.PlatformMessageNotificationEvent
 import com.elymbot.android.runtime.background.PlatformMessageNotificationContent
 import com.elymbot.android.runtime.background.platformNotificationBodyText
@@ -1630,69 +1631,93 @@ class ElymBotSessionService internal constructor(
                     if (!isAuthorizedMainSession(sessionId)) {
                         flowOf(PlatformConnectionsState(authorized = false, restorationComplete = state.restorationComplete))
                     } else {
-                        val installed = state.installed.associateBy { it.pluginId }
-                        val statuses = pluginRuntimeManager?.statusSnapshot().orEmpty().associateBy { it.pluginId }
-                        val projections = buildList<PlatformConnectionProjection> {
-                            for (pluginId in platformConnectionPluginIds(state).sorted()) {
-                                val plugin = installed[pluginId]
-                                val status = statuses[pluginId]
-                                val identity = status?.takeIf {
-                                    it.enabled && it.availability == PluginInstanceAvailability.ACTIVE
-                                }?.installationIdentity
-                                val runtimeState = identity?.let { activePlatformState(it) }
-                                val availability = when {
-                                    plugin == null -> PlatformAvailability.NotInstalled
-                                    !plugin.enabled -> PlatformAvailability.Disabled
-                                    !state.restorationComplete -> PlatformAvailability.Restoring
-                                    plugin.availability == com.elymbot.android.ui.PluginRuntimeAvailability.Active &&
-                                        runtimeState != null -> PlatformAvailability.Active
-                                    else -> PlatformAvailability.Unavailable
-                                }
-                                val ownerUi = if (pluginId == QQ_PLATFORM_ID) {
-                                    binding?.let { owner ->
-                                        owner.toQqOwnerBinding(
-                                            active = identity != null && owner.installationInstanceId == identity.instanceId,
-                                        )
-                                    }
-                                } else {
-                                    null
-                                }
-                                add(
-                                    PlatformConnectionProjection(
-                                        pluginId = pluginId,
-                                        enabled = plugin?.enabled == true,
-                                        availability = availability,
-                                        runtime = runtimeState ?: flowOf(PlatformRuntimeState(PlatformRuntimePhase.STOPPED)),
-                                        ownerBinding = ownerUi,
-                                    ),
-                                )
-                            }
-                        }
-                        val runtimeFlows = projections.map(PlatformConnectionProjection::runtime)
-                        val runtimeUpdates = if (runtimeFlows.isEmpty()) {
-                            flowOf(emptyList())
-                        } else {
-                            combine(runtimeFlows) { runtimes -> runtimes.toList() }
-                        }
-                        runtimeUpdates.map { runtimes ->
+                        observePlatformRuntimeProjection(state, binding).map { snapshot ->
                             PlatformConnectionsState(
                                 authorized = true,
-                                restorationComplete = state.restorationComplete,
-                                connections = projections.mapIndexed { index, projection ->
-                                    PlatformConnectionState(
-                                        pluginId = projection.pluginId,
-                                        enabled = projection.enabled,
-                                        availability = projection.availability,
-                                        runtime = runtimes[index],
-                                        ownerBinding = projection.ownerBinding,
-                                    )
-                                },
+                                restorationComplete = snapshot.restorationComplete,
+                                connections = snapshot.connections,
                             )
                         }
                     }
                 },
         )
     }.flowOn(Dispatchers.IO)
+
+    /** Process-owned platform lifecycle facts for service and diagnostic observers. */
+    internal fun observePlatformRuntime(): Flow<PlatformRuntimeObservationSnapshot> = flow {
+        awaitScheduledServiceReady()
+        repository.initialize()
+        emitAll(
+            combine(pluginManagement, platformChangeVersion) { state, _ -> state }
+                .flatMapLatest { state ->
+                    observePlatformRuntimeProjection(state, ownerBinding = null)
+                },
+        )
+    }.flowOn(Dispatchers.IO)
+
+    private suspend fun observePlatformRuntimeProjection(
+        state: PluginManagementState,
+        ownerBinding: PlatformOwnerBindingEntity?,
+    ): Flow<PlatformRuntimeObservationSnapshot> {
+        val installed = state.installed.associateBy { it.pluginId }
+        val statuses = pluginRuntimeManager?.statusSnapshot().orEmpty().associateBy { it.pluginId }
+        val projections = buildList<PlatformConnectionProjection> {
+            for (pluginId in platformConnectionPluginIds(state).sorted()) {
+                val plugin = installed[pluginId]
+                val status = statuses[pluginId]
+                val identity = status?.takeIf {
+                    it.enabled && it.availability == PluginInstanceAvailability.ACTIVE
+                }?.installationIdentity
+                val runtimeState = identity?.let { activePlatformState(it) }
+                val availability = when {
+                    plugin == null -> PlatformAvailability.NotInstalled
+                    !plugin.enabled -> PlatformAvailability.Disabled
+                    !state.restorationComplete -> PlatformAvailability.Restoring
+                    plugin.availability == com.elymbot.android.ui.PluginRuntimeAvailability.Active &&
+                        runtimeState != null -> PlatformAvailability.Active
+                    else -> PlatformAvailability.Unavailable
+                }
+                val ownerUi = if (pluginId == QQ_PLATFORM_ID) {
+                    ownerBinding?.let { owner ->
+                        owner.toQqOwnerBinding(
+                            active = identity != null && owner.installationInstanceId == identity.instanceId,
+                        )
+                    }
+                } else {
+                    null
+                }
+                add(
+                    PlatformConnectionProjection(
+                        pluginId = pluginId,
+                        enabled = plugin?.enabled == true,
+                        availability = availability,
+                        runtime = runtimeState ?: flowOf(PlatformRuntimeState(PlatformRuntimePhase.STOPPED)),
+                        ownerBinding = ownerUi,
+                    ),
+                )
+            }
+        }
+        val runtimeFlows = projections.map(PlatformConnectionProjection::runtime)
+        val runtimeUpdates = if (runtimeFlows.isEmpty()) {
+            flowOf(emptyList())
+        } else {
+            combine(runtimeFlows) { runtimes -> runtimes.toList() }
+        }
+        return runtimeUpdates.map { runtimes ->
+            PlatformRuntimeObservationSnapshot(
+                restorationComplete = state.restorationComplete,
+                connections = projections.mapIndexed { index, projection ->
+                    PlatformConnectionState(
+                        pluginId = projection.pluginId,
+                        enabled = projection.enabled,
+                        availability = projection.availability,
+                        runtime = runtimes[index],
+                        ownerBinding = projection.ownerBinding,
+                    )
+                },
+            )
+        }
+    }
 
     override fun qqPlatformSettings(sessionId: String): Flow<QqPlatformSettingsUiState> = flow {
         awaitScheduledServiceReady()

@@ -6,12 +6,12 @@ import com.elymbot.android.runtime.background.BackgroundSystemStatus
 import com.elymbot.android.runtime.background.ForegroundRuntimeRequirement
 import com.elymbot.android.runtime.background.ForegroundServiceObservation
 import com.elymbot.android.runtime.background.ForegroundWakeLockObservation
+import com.elymbot.android.runtime.background.PlatformRuntimeObservationSnapshot
 import com.elymbot.android.ui.ModelChoice
 import com.elymbot.android.ui.ModelConfiguration
 import com.elymbot.android.ui.ModelServiceItem
 import com.elymbot.android.ui.PlatformAvailability
 import com.elymbot.android.ui.PlatformConnectionState
-import com.elymbot.android.ui.PlatformConnectionsState
 import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentExecutionSnapshot
@@ -39,8 +39,7 @@ class DiagnosticSnapshotProjectionTest {
                 "session-3" to execution("session-3", AgentExecutionPhase.WAITING_FOR_ANSWER),
                 "session-4" to execution("session-4", AgentExecutionPhase.FAILED),
             ),
-            platforms = PlatformConnectionsState(
-                authorized = true,
+            platforms = PlatformRuntimeObservationSnapshot(
                 restorationComplete = true,
                 connections = listOf(
                     connection("connected", PlatformRuntimePhase.CONNECTED),
@@ -126,6 +125,37 @@ class DiagnosticSnapshotProjectionTest {
     }
 
     @Test
+    fun restoredEmptyProcessObservationIsKnownStoppedWithoutMainSessionUiState() {
+        val snapshot = snapshot(
+            executions = emptyMap(),
+            platforms = PlatformRuntimeObservationSnapshot(restorationComplete = true),
+        )
+
+        assertEquals(0, snapshot.platforms.connectedCount)
+        assertEquals(0, snapshot.platforms.stoppedCount)
+        assertEquals(DiagnosticCheckState.OK, snapshot.check(DiagnosticCheckId.PLATFORM_RUNTIME).state)
+    }
+
+    @Test
+    fun unavailablePlatformKeepsProcessDiagnosticUnknownAfterRestoration() {
+        val snapshot = snapshot(
+            platforms = PlatformRuntimeObservationSnapshot(
+                restorationComplete = true,
+                connections = listOf(
+                    PlatformConnectionState(
+                        pluginId = "unavailable-platform",
+                        enabled = true,
+                        availability = PlatformAvailability.Unavailable,
+                    ),
+                ),
+            ),
+        )
+
+        assertNull(snapshot.platforms.stoppedCount)
+        assertEquals(DiagnosticCheckState.UNKNOWN, snapshot.check(DiagnosticCheckId.PLATFORM_RUNTIME).state)
+    }
+
+    @Test
     fun recordedCacheEventsAreCountedWithoutRunningDestructiveCleanup() {
         val events = listOf(
             RuntimeDiagnosticRecord(100, DiagnosticSeverity.INFO, DiagnosticComponent.APP, DiagnosticEventCode.APP_STARTED),
@@ -170,7 +200,7 @@ class DiagnosticSnapshotProjectionTest {
         channel: String = "alpha",
         background: AndroidBackgroundSettingsSnapshot = backgroundSettings(),
         executions: Map<String, AgentExecutionSnapshot> = emptyMap(),
-        platforms: PlatformConnectionsState? = PlatformConnectionsState(authorized = true, restorationComplete = true),
+        platforms: PlatformRuntimeObservationSnapshot? = PlatformRuntimeObservationSnapshot(restorationComplete = true),
         events: List<RuntimeDiagnosticRecord>? = emptyList(),
     ) = projectDiagnosticSnapshot(
         generatedAtEpochMillis = 50,

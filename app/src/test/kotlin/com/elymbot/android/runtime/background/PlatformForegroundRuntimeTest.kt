@@ -56,6 +56,56 @@ class PlatformForegroundRuntimeTest {
     }
 
     @Test
+    fun processObservationResolvesNoPlatformsAfterRestorationWithoutUiAuthorization() {
+        assertEquals(
+            ForegroundRuntimeRequirement.UNKNOWN,
+            PlatformRuntimeObservationSnapshot(restorationComplete = false).foregroundRuntimeRequirement(),
+        )
+        assertEquals(
+            ForegroundRuntimeRequirement.NOT_REQUIRED,
+            PlatformRuntimeObservationSnapshot(restorationComplete = true).foregroundRuntimeRequirement(),
+        )
+    }
+
+    @Test
+    fun processObservationRequiresTheServiceForRealActivePhasesAndKeepsUnknownUnavailable() {
+        assertEquals(
+            ForegroundRuntimeRequirement.REQUIRED,
+            PlatformRuntimeObservationSnapshot(
+                restorationComplete = true,
+                connections = listOf(connection(PlatformAvailability.Active, PlatformRuntimePhase.CONNECTED)),
+            ).foregroundRuntimeRequirement(),
+        )
+        assertEquals(
+            ForegroundRuntimeRequirement.UNKNOWN,
+            PlatformRuntimeObservationSnapshot(
+                restorationComplete = true,
+                connections = listOf(
+                    PlatformConnectionState(
+                        pluginId = "example-platform",
+                        enabled = true,
+                        availability = PlatformAvailability.Unavailable,
+                    ),
+                ),
+            ).foregroundRuntimeRequirement(),
+        )
+        assertEquals(
+            ForegroundRuntimeRequirement.REQUIRED,
+            PlatformRuntimeObservationSnapshot(
+                restorationComplete = true,
+                connections = listOf(
+                    connection(PlatformAvailability.Active, PlatformRuntimePhase.CONNECTED),
+                    PlatformConnectionState(
+                        pluginId = "unavailable-platform",
+                        enabled = true,
+                        availability = PlatformAvailability.Unavailable,
+                    ),
+                ),
+            ).foregroundRuntimeRequirement(),
+        )
+    }
+
+    @Test
     fun queuedActivityRetryUsesTheNewestStoppedStateAndCannotRestartService() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val runtimeState = PlatformForegroundRuntimeState()
@@ -287,4 +337,12 @@ class PlatformForegroundRuntimeTest {
             ),
         ),
     )
+
+    private fun connection(availability: PlatformAvailability, phase: PlatformRuntimePhase) =
+        PlatformConnectionState(
+            pluginId = "example-platform",
+            enabled = true,
+            availability = availability,
+            runtime = PlatformRuntimeState(phase),
+        )
 }

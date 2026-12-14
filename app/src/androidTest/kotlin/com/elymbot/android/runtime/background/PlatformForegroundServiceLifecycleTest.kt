@@ -13,8 +13,10 @@ import com.elymbot.android.MainActivity
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
 import org.junit.Test
@@ -22,6 +24,44 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PlatformForegroundServiceLifecycleTest {
+    @Test
+    fun firstLaunchWithoutPersonaSettlesToStoppedWithoutStartingForegroundService() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val context = targetContext()
+            val application = context.applicationContext as ElymBotApplication
+            val observation = runBlocking {
+                withTimeout(15_000L) {
+                    application.observePlatformRuntime().first { snapshot ->
+                        snapshot.restorationComplete &&
+                            snapshot.foregroundRuntimeRequirement() == ForegroundRuntimeRequirement.NOT_REQUIRED
+                    }
+                }
+            }
+            val personas = runBlocking { application.uiService.personas.first() }
+            val mainSession = runBlocking { application.uiService.mainSession.first() }
+
+            assertTrue("a clean first launch should not seed a persona", personas.isEmpty())
+            assertNull("a clean first launch should not create a main session", mainSession)
+            assertTrue(observation.restorationComplete)
+            assertTrue(
+                "the real Application projection should settle to a stopped service",
+                awaitCondition {
+                    platformForegroundRuntimeState.current() == ForegroundRuntimeRequirement.NOT_REQUIRED &&
+                        platformForegroundRuntimeState.observation().service == ForegroundServiceObservation.STOPPED
+                },
+            )
+            assertEquals(
+                ForegroundRuntimeRequirement.NOT_REQUIRED,
+                platformForegroundRuntimeState.current(),
+            )
+            assertEquals(
+                ForegroundServiceObservation.STOPPED,
+                platformForegroundRuntimeState.observation().service,
+            )
+            assertFalse("the real Application should not start a foreground service without platforms", isServiceRunning(context))
+        }
+    }
+
     @Test
     fun servicePromotesBeforeStoppingWhenRequirementExpiresBeforeOnStartDecision() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -174,16 +214,12 @@ class PlatformForegroundServiceLifecycleTest {
 
     private fun awaitProjectedRequirement(context: Context): ForegroundRuntimeRequirement {
         val application = context.applicationContext as ElymBotApplication
-        val session = runBlocking {
-            withTimeout(15_000L) { application.uiService.mainSession.first() }
-        }
-        val projected = if (session == null) {
-            ForegroundRuntimeRequirement.UNKNOWN
-        } else {
-            val connections = runBlocking {
-                withTimeout(15_000L) { application.uiService.platformConnections(session.id).first() }
+        val projected = runBlocking {
+            withTimeout(15_000L) {
+                application.observePlatformRuntime()
+                    .first { observation -> observation.restorationComplete }
+                    .foregroundRuntimeRequirement()
             }
-            connections.foregroundRuntimeRequirement()
         }
         assertTrue(
             "Application foreground projection should settle before synthetic state is published",

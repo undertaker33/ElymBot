@@ -4,13 +4,13 @@ import android.os.Build
 import com.elymbot.android.BuildConfig
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.runtime.background.AndroidBackgroundSettingsHost
+import com.elymbot.android.runtime.background.PlatformRuntimeObservationSnapshot
 import com.elymbot.android.runtime.background.BackgroundSettingsAction
 import com.elymbot.android.runtime.background.BackgroundSystemStatus
 import com.elymbot.android.runtime.background.AndroidBackgroundSettingsSnapshot
 import com.elymbot.android.session.ElymBotSessionService
 import com.elymbot.android.ui.ModelConfiguration
 import com.elymbot.android.ui.PlatformAvailability
-import com.elymbot.android.ui.PlatformConnectionsState
 import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentExecutionSnapshot
 import com.elymbot.core.contract.ModelReference
@@ -31,8 +31,7 @@ internal class AndroidDiagnosticSnapshotProvider(
     suspend fun collect(): DiagnosticSnapshot {
         repository.initialize()
 
-        val mainSessionId = repository.database.conversationDao().getMain()?.id
-        val platformState = mainSessionId?.let { sessionService.platformConnections(it).first() }
+        val platformState = sessionService.observePlatformRuntime().first()
         val executionSnapshots = sessionService.executionSnapshots.first()
         val settings = backgroundSettingsHost.refresh()
         val recentEvents = cleanupCoordinator.withLease(
@@ -73,7 +72,7 @@ internal fun projectDiagnosticSnapshot(
     androidApiLevel: Int,
     backgroundSettings: AndroidBackgroundSettingsSnapshot,
     executionSnapshots: Map<String, AgentExecutionSnapshot>,
-    platformConnections: PlatformConnectionsState?,
+    platformConnections: PlatformRuntimeObservationSnapshot?,
     recentEvents: List<RuntimeDiagnosticRecord>?,
 ): DiagnosticSnapshot {
     val sessions = SessionDiagnosticSummary(
@@ -137,8 +136,8 @@ internal fun projectDiagnosticSnapshot(
     )
 }
 
-private fun summarizePlatforms(state: PlatformConnectionsState?): PlatformDiagnosticSummary {
-    if (state == null || !state.authorized || !state.restorationComplete) return unknownPlatformSummary()
+private fun summarizePlatforms(state: PlatformRuntimeObservationSnapshot?): PlatformDiagnosticSummary {
+    if (state == null || !state.restorationComplete) return unknownPlatformSummary()
 
     var stopped = 0
     var connecting = 0
@@ -226,8 +225,8 @@ private fun statusCheck(
     else -> DiagnosticCheckResult(id, DiagnosticCheckState.UNKNOWN)
 }
 
-private fun platformRuntimeCheck(state: PlatformConnectionsState?): DiagnosticCheckResult {
-    if (state == null || !state.authorized || !state.restorationComplete) {
+private fun platformRuntimeCheck(state: PlatformRuntimeObservationSnapshot?): DiagnosticCheckResult {
+    if (state == null || !state.restorationComplete) {
         return DiagnosticCheckResult(DiagnosticCheckId.PLATFORM_RUNTIME, DiagnosticCheckState.UNKNOWN)
     }
     val phases = state.connections.mapNotNull { connection ->
