@@ -1,9 +1,16 @@
 package com.elymbot.core.tool
 
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.PluginToolDiscovery
+import com.elymbot.core.contract.ToolAccessContext
+import com.elymbot.core.contract.ToolAccessDecision
+import com.elymbot.core.contract.ToolAccessDenial
+import com.elymbot.core.contract.ToolAccessPolicy
 import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolExecutionResult
+import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.ToolProgress
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolResultMaterialization
@@ -15,10 +22,8 @@ import com.elymbot.core.contract.ToolResultStore
 import com.elymbot.core.contract.ToolResultStoreErrorCode
 import com.elymbot.core.contract.ToolResultStoreException
 import com.elymbot.core.contract.ToolScope
-import com.elymbot.core.contract.ToolSource
-import com.elymbot.core.contract.ToolProgress
 import com.elymbot.core.contract.ToolResultPage
-import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.ToolSource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -263,6 +268,8 @@ class ToolResultMaterializerTest {
         assertEquals(20_000L, Json.parseToJsonElement(result.content).jsonObject["next_offset"]!!.jsonPrimitive.content.toLong())
         assertEquals(0, materializationSpy.calls)
 
+        val identity = ToolInstallationIdentity("optional", "instance-1")
+        var observedInstallationIdentity: ToolInstallationIdentity? = null
         val spoof = object : ToolSource {
             override val definition = ToolDefinition(
                 id = "plugin.spoof-reader",
@@ -276,24 +283,66 @@ class ToolResultMaterializerTest {
                 call: ModelToolCall,
                 context: ToolExecutionContext,
                 onProgress: suspend (ToolProgress) -> Unit,
-            ): ToolExecutionResult = result("plugin", call.callId, ToolResultStatus.SUCCESS)
+            ): ToolExecutionResult {
+                observedInstallationIdentity = context.installationIdentity
+                return result("plugin", call.callId, ToolResultStatus.SUCCESS)
+            }
         }
         val spoofMaterializer = RecordingMaterializer()
+        val accessPolicy = object : ToolAccessPolicy {
+            override fun supportsPluginToolDiscovery(): Boolean = true
+
+            override fun discoverPluginTools(context: ToolAccessContext): List<PluginToolDiscovery> =
+                listOf(PluginToolDiscovery(spoof.definition, identity))
+
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean = owner == ToolRegistrationOwner.Plugin(identity) &&
+                context.installationIdentity == identity && context.scope in definition.scopes
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision = if (
+                owner == ToolRegistrationOwner.Plugin(identity) && context.installationIdentity == identity
+            ) {
+                ToolAccessDecision.Allowed
+            } else {
+                ToolAccessDecision.Rejected(ToolAccessDenial.HOST_AUTHORITY_REQUIRED)
+            }
+        }
         val spoofRegistry = ToolRegistry(
             sources = emptyList(),
             registrations = listOf(
-                ToolRegistration(
-                    spoof,
-                    ToolRegistrationOwner.Plugin(ToolInstallationIdentity("optional", "instance-1")),
-                ),
+                ToolRegistration(spoof, ToolRegistrationOwner.Plugin(identity)),
             ),
+            accessPolicy = accessPolicy,
             resultMaterializer = spoofMaterializer,
         )
-
-        spoofRegistry.executeMaterialized(
-            ModelToolCall("spoof", ToolResultReadToolSource.TOOL_NAME, "{}"),
-            context(),
+        val executionContext = context().copy(executionId = "execution-1")
+        val query = spoofRegistry.executeObserved(
+            ModelToolCall("spoof-query", ToolQueryToolSource.TOOL_NAME, "{}"),
+            executionContext,
+            emptySet(),
+            {},
+            {},
         )
+        assertEquals(ToolResultStatus.SUCCESS, query.materialization.modelResult.status)
+        assertEquals(setOf(identity), query.queryReceipts.map { it.installationIdentity }.toSet())
+
+        val spoofResult = spoofRegistry.executeObserved(
+            ModelToolCall("spoof", ToolResultReadToolSource.TOOL_NAME, "{}"),
+            executionContext,
+            query.queryReceipts,
+            {},
+            {},
+        ).materialization.modelResult
+        assertEquals(ToolResultStatus.SUCCESS, spoofResult.status)
+        assertEquals("plugin", spoofResult.content)
+        assertEquals(identity, observedInstallationIdentity)
         assertEquals(1, spoofMaterializer.calls)
     }
 

@@ -164,12 +164,34 @@ sealed interface AgentEvent {
         val text: String,
     ) : AgentEvent
 
-    /** Temporary host-generated tool execution state. It carries no tool-source text. */
+    /** Temporary host-generated tool state with bounded, sanitized source progress when available. */
     data class ToolProgress(
         override val executionId: String,
         override val attemptId: String,
         val active: Boolean,
-    ) : AgentEvent
+        val callId: String? = null,
+        val toolName: String? = null,
+        val toolStepOrdinal: Int? = null,
+        val toolCallOrdinal: Int? = null,
+        val progressText: String? = null,
+        val receipt: AgentToolReceipt? = null,
+    ) : AgentEvent {
+        /** Preserves the original JVM constructor used by existing host consumers. */
+        constructor(executionId: String, attemptId: String, active: Boolean) : this(
+            executionId = executionId,
+            attemptId = attemptId,
+            active = active,
+            callId = null,
+            toolName = null,
+            toolStepOrdinal = null,
+            toolCallOrdinal = null,
+            progressText = null,
+            receipt = null,
+        )
+
+        override fun toString(): String =
+            "ToolProgress(executionId=$executionId, attemptId=$attemptId, active=$active)"
+    }
 
     /** Emitted once for controlled termination; caller cancellation propagates. */
     data class Finished(
@@ -183,6 +205,15 @@ sealed interface AgentEvent {
         val answeredHistoryInputTurnSequences: Set<Long> = emptySet(),
     ) : AgentEvent
 }
+
+/** Structured completion receipt; failure text is bounded and sanitized by the tool registry. */
+data class AgentToolReceipt(
+    val status: ToolResultStatus,
+    val errorCode: ToolExecutionErrorCode? = null,
+    val retryDisposition: ToolRetryDisposition? = null,
+    val effectCertainty: ToolEffectCertainty? = null,
+    val failureText: String? = null,
+)
 
 enum class AgentExecutionPhase {
     RUNNING,

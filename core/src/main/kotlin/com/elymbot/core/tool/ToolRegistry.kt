@@ -341,7 +341,7 @@ class ToolRegistry(
         } catch (_: Exception) {
             ToolResultMaterialization(
                 modelResult = resultForMaterializer.copy(
-                    content = "The tool result could not be stored. The action may have taken effect; check its state before repeating it.",
+                    content = RESULT_STORAGE_FAILURE_MESSAGE,
                 ),
                 persistenceStatus = ToolResultPersistenceStatus.FAILED,
                 failureCode = ToolResultStoreErrorCode.STORAGE_UNAVAILABLE,
@@ -356,10 +356,23 @@ class ToolRegistry(
             )
             else -> executionResult.executionError
         }
-        return if (storedError == null) {
-            materialization
+        val boundedMaterialization = if (materialization.persistenceStatus == ToolResultPersistenceStatus.FAILED) {
+            materialization.copy(
+                modelResult = if (executionResult.status == ToolResultStatus.SUCCESS) {
+                    resultForMaterializer.copy(content = RESULT_STORAGE_FAILURE_MESSAGE)
+                } else {
+                    resultForMaterializer
+                },
+            )
         } else {
-            materialization.copy(modelResult = materialization.modelResult.withExecutionError(storedError))
+            materialization
+        }
+        return if (storedError == null) {
+            boundedMaterialization
+        } else {
+            boundedMaterialization.copy(
+                modelResult = boundedMaterialization.modelResult.withExecutionError(storedError),
+            )
         }
     }
 
@@ -1105,6 +1118,8 @@ class ToolRegistry(
         private const val MAX_PROGRESS_TEXT_CHARACTERS = 240
         private const val MAX_TOOL_FAILURE_INPUT_CHARACTERS = 4_096
         private const val MAX_TOOL_FAILURE_CHARACTERS = 512
+        private const val RESULT_STORAGE_FAILURE_MESSAGE =
+            "The tool result could not be stored. The action may have taken effect; check its state before repeating it."
         private val MULTIPLE_WHITESPACE = Regex("\\s+")
         private val UNSUPPORTED_REGEX_CONSTRUCTS = Regex("\\(\\?[=!<]|\\\\[1-9]|\\\\k<")
         private val NESTED_QUANTIFIER_GROUP = Regex("\\([^)]*(?:\\*|\\+|\\{[0-9]+(?:,[0-9]*)?\\})[^)]*\\)(?:\\*|\\+|\\{)")

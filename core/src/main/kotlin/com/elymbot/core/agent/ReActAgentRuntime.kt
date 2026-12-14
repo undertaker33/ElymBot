@@ -4,6 +4,7 @@ import com.elymbot.core.context.CompiledContext
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ContextLimitExceededException
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentToolReceipt
 import com.elymbot.core.contract.AgentControlRejection
 import com.elymbot.core.contract.AgentControlRequest
 import com.elymbot.core.contract.AgentControlResult
@@ -44,6 +45,7 @@ import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ToolAccessContext
 import com.elymbot.core.contract.ToolEffectCertainty
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolExecutionError
 import com.elymbot.core.contract.ToolExecutionResult
 import com.elymbot.core.contract.ToolExecutionErrorCode
 import com.elymbot.core.contract.ToolRegistration
@@ -1124,63 +1126,136 @@ class ReActAgentRuntime(
                         }
                         val callFingerprint = operationFingerprint(call)
                         val replyTextSequence = call.replyTextSequenceOrNull()
-                        val result = if (replyTextSequence != null &&
-                            replyTextSequence in acceptedReplyTextSequences
-                        ) {
-                            ToolExecutionResult(
-                                call.callId,
-                                ToolResultStatus.SUCCESS,
-                                "Reply text batch was already accepted in this turn; no messages were submitted again.",
-                            )
-                        } else if (callFingerprint in unknownEffectCallFingerprints) {
-                            ToolExecutionResult(
-                                call.callId,
-                                ToolResultStatus.REJECTED,
-                                "This operation was not repeated because its previous outcome is unknown or may have been applied; verify the current state first.",
-                            )
-                        } else {
-                            val execution = registry.executeObserved(
-                                call = call,
-                                context = ToolExecutionContext(
-                                    sessionId = request.sessionId,
-                                    turnSequence = request.turnSequence,
-                                    attemptId = request.attemptId,
-                                    historyUpperBoundExclusive = request.historyUpperBoundExclusive,
-                                    scope = request.toolScope,
-                                    executionId = request.executionId,
-                                    inputMessage = request.inputMessage,
+                        var completionAttempted = false
+                        suspend fun emitCompletion(result: ToolExecutionResult) {
+                            if (completionAttempted) return
+                            completionAttempted = true
+                            emitEvent(
+                                toolProgressEvent(
+                                    request = request,
+                                    call = call,
                                     toolStepOrdinal = currentToolStepOrdinal,
                                     toolCallOrdinal = toolCallOrdinal,
-                                ).withTurnInitiator(request.turnInitiator),
-                                queryReceipts = receiptsForModelBatch,
-                                onExecutionState = { active ->
-                                    emitEvent(AgentEvent.ToolProgress(request.executionId, request.attemptId, active))
-                                    emitProgressSnapshot(modelCalls, toolCalls, active)
-                                },
-                                onProgress = {},
+                                    active = false,
+                                    result = result,
+                                ),
                             )
-                            if (execution.materialization.modelResult.executionError?.effectCertainty in setOf(
-                                    ToolEffectCertainty.UNKNOWN,
-                                    ToolEffectCertainty.APPLIED,
+                        }
+                        val result = try {
+                            emitEvent(
+                                toolProgressEvent(
+                                    request = request,
+                                    call = call,
+                                    toolStepOrdinal = currentToolStepOrdinal,
+                                    toolCallOrdinal = toolCallOrdinal,
+                                    active = true,
+                                ),
+                            )
+                            val toolResult = if (replyTextSequence != null &&
+                                replyTextSequence in acceptedReplyTextSequences
+                            ) {
+                                ToolExecutionResult(
+                                    call.callId,
+                                    ToolResultStatus.SUCCESS,
+                                    "Reply text batch was already accepted in this turn; no messages were submitted again.",
                                 )
-                            ) {
-                                unknownEffectCallFingerprints += callFingerprint
-                            }
-                            if (call.name == ToolQueryToolSource.TOOL_NAME &&
-                                execution.materialization.modelResult.status == ToolResultStatus.SUCCESS
-                            ) {
-                                newlyQueriedReceipts = newlyQueriedReceipts + execution.queryReceipts
-                            }
-                            if (execution.askUserSubmission != null) {
-                                if (execution.askUserSubmission.executionKey != request.executionKey ||
-                                    execution.materialization.modelResult.status != ToolResultStatus.SUCCESS
+                            } else if (callFingerprint in unknownEffectCallFingerprints) {
+                                ToolExecutionResult(
+                                    call.callId,
+                                    ToolResultStatus.REJECTED,
+                                    "This operation was not repeated because its previous outcome is unknown or may have been applied; verify the current state first.",
+                                ).withExecutionError(
+                                    ToolExecutionError(
+                                        code = ToolExecutionErrorCode.OPERATION_OUTCOME_UNKNOWN,
+                                        retryDisposition = ToolRetryDisposition.DO_NOT_RETRY,
+                                        effectCertainty = ToolEffectCertainty.UNKNOWN,
+                                    ),
+                                )
+                            } else {
+                                val execution = registry.executeObserved(
+                                    call = call,
+                                    context = ToolExecutionContext(
+                                        sessionId = request.sessionId,
+                                        turnSequence = request.turnSequence,
+                                        attemptId = request.attemptId,
+                                        historyUpperBoundExclusive = request.historyUpperBoundExclusive,
+                                        scope = request.toolScope,
+                                        executionId = request.executionId,
+                                        inputMessage = request.inputMessage,
+                                        toolStepOrdinal = currentToolStepOrdinal,
+                                        toolCallOrdinal = toolCallOrdinal,
+                                    ).withTurnInitiator(request.turnInitiator),
+                                    queryReceipts = receiptsForModelBatch,
+                                    onExecutionState = { active ->
+                                        emitProgressSnapshot(modelCalls, toolCalls, active)
+                                    },
+                                    onProgress = { progress ->
+                                        emitEvent(
+                                            toolProgressEvent(
+                                                request = request,
+                                                call = call,
+                                                toolStepOrdinal = currentToolStepOrdinal,
+                                                toolCallOrdinal = toolCallOrdinal,
+                                                active = true,
+                                                progressText = progress.text,
+                                            ),
+                                        )
+                                    },
+                                )
+                                val modelResult = execution.materialization.modelResult
+                                if (modelResult.executionError?.effectCertainty in setOf(
+                                        ToolEffectCertainty.UNKNOWN,
+                                        ToolEffectCertainty.APPLIED,
+                                    )
                                 ) {
-                                    throw protocolFailure()
+                                    unknownEffectCallFingerprints += callFingerprint
                                 }
-                                askUserSubmission = execution.askUserSubmission
-                                    coordinator.expectAskUserReplyDelivery(askUserSubmission.submissionMessageId)
+                                if (call.name == ToolQueryToolSource.TOOL_NAME &&
+                                    modelResult.status == ToolResultStatus.SUCCESS
+                                ) {
+                                    newlyQueriedReceipts = newlyQueriedReceipts + execution.queryReceipts
+                                }
+                                if (execution.askUserSubmission != null) {
+                                    if (execution.askUserSubmission.executionKey != request.executionKey ||
+                                        modelResult.status != ToolResultStatus.SUCCESS
+                                    ) {
+                                        throw protocolFailure()
+                                    }
+                                    askUserSubmission = execution.askUserSubmission
+                                        .coordinator.expectAskUserReplyDelivery(askUserSubmission.submissionMessageId)
+                                }
+                                modelResult
                             }
-                            execution.materialization.modelResult
+                            emitCompletion(toolResult)
+                            toolResult
+                        } catch (failure: Throwable) {
+                            if (!completionAttempted) {
+                                val unresolvedResult = ToolExecutionResult(
+                                    callId = call.callId,
+                                    status = ToolResultStatus.FAILED,
+                                    content = "Tool execution ended before a result was available; verify the current state before repeating it.",
+                                ).withExecutionError(
+                                    ToolExecutionError(
+                                        code = ToolExecutionErrorCode.OPERATION_OUTCOME_UNKNOWN,
+                                        retryDisposition = ToolRetryDisposition.VERIFY_BEFORE_RETRY,
+                                        effectCertainty = ToolEffectCertainty.UNKNOWN,
+                                    ),
+                                )
+                                try {
+                                    emitCompletion(unresolvedResult)
+                                } catch (completionFailure: Throwable) {
+                                    when {
+                                        failure is CancellationException -> failure.addSuppressed(completionFailure)
+                                        completionFailure is CancellationException -> {
+                                            completionFailure.addSuppressed(failure)
+                                            throw completionFailure
+                                        }
+
+                                        completionFailure !== failure -> failure.addSuppressed(completionFailure)
+                                    }
+                                }
+                            }
+                            throw failure
                         }
                         executedBatchCalls += call
                         executedBatchResults += result
@@ -1848,6 +1923,46 @@ class ReActAgentRuntime(
         data object Control : ActiveStepRaceResult<Nothing>
     }
 
+    private fun toolProgressEvent(
+        request: AgentRequest,
+        call: ModelToolCall,
+        toolStepOrdinal: Int,
+        toolCallOrdinal: Int,
+        active: Boolean,
+        progressText: String? = null,
+        result: ToolExecutionResult? = null,
+    ): AgentEvent.ToolProgress {
+        val receipt = result?.let { toolResult ->
+            val error = toolResult.executionError
+            AgentToolReceipt(
+                status = toolResult.status,
+                errorCode = error?.code,
+                retryDisposition = error?.retryDisposition,
+                effectCertainty = error?.effectCertainty,
+                failureText = error?.let { sanitizeReceiptFailureText(toolResult.content) },
+            )
+        }
+        return AgentEvent.ToolProgress(
+            executionId = request.executionId,
+            attemptId = request.attemptId,
+            active = active,
+            callId = safeToolTraceIdentifier(call.callId),
+            toolName = safeToolTraceIdentifier(call.name),
+            toolStepOrdinal = toolStepOrdinal,
+            toolCallOrdinal = toolCallOrdinal,
+            progressText = progressText,
+            receipt = receipt,
+        )
+    }
+
+    private fun sanitizeReceiptFailureText(raw: String): String? = raw
+        .replace(Regex("[\\r\\n\\t]+"), " ")
+        .filterNot(Char::isISOControl)
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(MAX_TOOL_RECEIPT_FAILURE_CHARACTERS)
+        .takeIf(String::isNotEmpty)
+
     companion object {
         const val DEFAULT_MAX_MODEL_CALLS = 8
         const val DEFAULT_MAX_TOOL_CALLS = 16
@@ -1859,6 +1974,7 @@ class ReActAgentRuntime(
         private const val TOOL_FUSE_STOP_THRESHOLD = 5
         private const val SHORT_CYCLE_WINDOW_SIZE = 2
         private const val MAX_STAGNATION_RESULT_CHARACTERS = 16_384
+        private const val MAX_TOOL_RECEIPT_FAILURE_CHARACTERS = 240
         private const val UNSENT_REPLY_CORRECTION =
             "The previous model turn returned ordinary assistant text instead of using the `reply` tool. " +
                 "That text was withheld and was not delivered. Use the original user request and the user's language " +
@@ -1879,5 +1995,15 @@ class ReActAgentRuntime(
         private const val FINAL_REPLY_ONLY_CLOSEOUT =
             "This is the single reserved final response step. Use only the advertised `reply` tool once, or return ordinary " +
                 "text for the host's normal reply fallback. Do not request or repeat any other operation."
+    }
+}
+
+private fun safeToolTraceIdentifier(value: String): String? {
+    if (value.isEmpty() || value.length > 128) return null
+    return value.takeIf { identifier ->
+        identifier.all { character ->
+            character in 'a'..'z' || character in 'A'..'Z' || character in '0'..'9' ||
+                character == '_' || character == '-' || character == '.' || character == ':'
+        }
     }
 }

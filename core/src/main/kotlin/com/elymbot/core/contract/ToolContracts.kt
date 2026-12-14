@@ -259,7 +259,7 @@ internal data class AskUserSubmissionMetadata(
     }
 }
 
-internal enum class ToolExecutionErrorCode {
+enum class ToolExecutionErrorCode {
     UNKNOWN_TOOL,
     MISSING_CALL_ID,
     HOST_AUTHORITY_REQUIRED,
@@ -279,19 +279,20 @@ internal enum class ToolExecutionErrorCode {
     EXECUTION_FAILED,
     SOURCE_REJECTED,
     RESULT_STORAGE_FAILED,
+    OPERATION_OUTCOME_UNKNOWN,
     ASK_USER_SUBMISSION_ID_INVALID,
     REPLY_INVALID_REQUEST,
     REPLY_REJECTED,
     REPLY_OUTCOME_UNKNOWN,
 }
 
-internal enum class ToolRetryDisposition {
+enum class ToolRetryDisposition {
     SAFE_TO_RETRY,
     DO_NOT_RETRY,
     VERIFY_BEFORE_RETRY,
 }
 
-internal enum class ToolEffectCertainty {
+enum class ToolEffectCertainty {
     NO_EFFECT,
     APPLIED,
     UNKNOWN,

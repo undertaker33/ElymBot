@@ -69,6 +69,8 @@ import com.elymbot.core.contract.ToolRetryDisposition
 import com.elymbot.core.contract.ToolResultPage
 import com.elymbot.core.contract.ToolResultReference
 import com.elymbot.core.contract.ToolResultStore
+import com.elymbot.core.contract.ToolResultStoreErrorCode
+import com.elymbot.core.contract.ToolResultStoreException
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
 import com.elymbot.core.tool.ReplyToolSource
@@ -627,7 +629,7 @@ class ReActAgentRuntimeTest {
         assertEquals(listOf("id-a", "id-b"), resultMessages.map { it.toolCallId })
         assertEquals(listOf("result:alpha", "result:beta"), resultMessages.map { (it.content.single() as ModelContentPart.Text).value })
         assertEquals(
-            listOf(true, false, true, false, true, false),
+            listOf(true, true, false, true, true, false, true, false),
             events.filterIsInstance<AgentEvent.ToolProgress>().map { it.active },
         )
         assertTrue(events.none { it is AgentEvent.AssistantFeedback && it.text.startsWith("Started ") })
@@ -1951,7 +1953,217 @@ class ReActAgentRuntimeTest {
 
         assertEquals(listOf("unknown-effect", "applied-effect"), executions)
         assertTrue(pairedToolIds.containsAll(listOf("unknown-first", "unknown-repeat", "applied-first", "applied-repeat")))
+        val unknownRepeatReceipt = events.filterIsInstance<AgentEvent.ToolProgress>()
+            .single { it.callId == "unknown-repeat" && it.receipt != null }
+            .receipt!!
+        assertEquals(ToolResultStatus.REJECTED, unknownRepeatReceipt.status)
+        assertEquals(ToolExecutionErrorCode.OPERATION_OUTCOME_UNKNOWN, unknownRepeatReceipt.errorCode)
+        assertEquals(ToolRetryDisposition.DO_NOT_RETRY, unknownRepeatReceipt.retryDisposition)
+        assertEquals(ToolEffectCertainty.UNKNOWN, unknownRepeatReceipt.effectCertainty)
+        assertTrue(unknownRepeatReceipt.failureText.orEmpty().contains("verify the current state"))
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun runtimeBridgesBoundedProgressAndStructuredFailureReceipt() = runTest {
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("progress-call-1", "progress_receipt", "{}")),
+                        ),
+                    )
+                }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val progressSource = object : ToolSource {
+            override val definition = agentTestTool("progress_receipt")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                onProgress(ToolProgress("Reading current data"))
+                return ToolExecutionResult(
+                    callId = call.callId,
+                    status = ToolResultStatus.FAILED,
+                    content = "Operation failed for password=tool-secret-value",
+                ).withExecutionError(
+                    ToolExecutionError(
+                        code = ToolExecutionErrorCode.EXECUTION_FAILED,
+                        retryDisposition = ToolRetryDisposition.VERIFY_BEFORE_RETRY,
+                        effectCertainty = ToolEffectCertainty.UNKNOWN,
+                    ),
+                )
+            }
+        }
+
+        val events = runtime(gateway).run(request(toolSources = listOf(progressSource))).toList()
+        val toolEvents = events.filterIsInstance<AgentEvent.ToolProgress>()
+        val progressEvent = toolEvents.single { it.progressText != null }
+        val completionEvent = toolEvents.single { it.receipt != null }
+        val receipt = completionEvent.receipt!!
+
+        assertEquals("execution-1", progressEvent.executionId)
+        assertEquals("attempt-1", progressEvent.attemptId)
+        assertEquals("progress-call-1", progressEvent.callId)
+        assertEquals("progress_receipt", progressEvent.toolName)
+        assertEquals(0, progressEvent.toolStepOrdinal)
+        assertEquals(0, progressEvent.toolCallOrdinal)
+        assertTrue(progressEvent.active)
+        assertEquals("Reading current data", progressEvent.progressText)
+        assertFalse(progressEvent.toString().contains("Reading current data"))
+        assertEquals(false, completionEvent.active)
+        assertEquals("progress-call-1", completionEvent.callId)
+        assertEquals(ToolResultStatus.FAILED, receipt.status)
+        assertEquals(ToolExecutionErrorCode.EXECUTION_FAILED, receipt.errorCode)
+        assertEquals(ToolRetryDisposition.VERIFY_BEFORE_RETRY, receipt.retryDisposition)
+        assertEquals(ToolEffectCertainty.UNKNOWN, receipt.effectCertainty)
+        assertFalse(receipt.failureText.orEmpty().contains("tool-secret-value"))
+        assertTrue(receipt.failureText.orEmpty().contains("[redacted]"))
+        assertTrue(receipt.failureText.orEmpty().length <= 240)
+    }
+
+    @Test
+    fun storageFailurePreviewIsRemovedFromModelErrorAndToolReceipt() = runTest {
+        val marker = "STORAGE_PREVIEW_SECRET_MARKER"
+        var persistedContent: String? = null
+        val failingStore = object : ToolResultStore {
+            override suspend fun persist(sessionId: String, content: String): ToolResultReference {
+                persistedContent = content
+                throw ToolResultStoreException(ToolResultStoreErrorCode.STORAGE_UNAVAILABLE)
+            }
+
+            override suspend fun readPage(sessionId: String, ref: String, offset: Long, limitBytes: Int): ToolResultPage =
+                error("No result was stored")
+        }
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) {
+                modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("large-result-call", "large_result", "{}")),
+                        ),
+                    )
+                }
+            } else {
+                modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val largeResultTool = object : ToolSource {
+            override val definition = agentTestTool("large_result")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ) = ToolExecutionResult(
+                callId = call.callId,
+                status = ToolResultStatus.SUCCESS,
+                content = "$marker ${"result ".repeat(2_000)}",
+            )
+        }
+
+        val events = runtime(gateway).run(
+            request(toolSources = listOf(largeResultTool)).copy(toolResultStore = failingStore),
+        ).toList()
+        val completion = events.filterIsInstance<AgentEvent.ToolProgress>()
+            .single { it.callId == "large-result-call" && it.receipt != null }
+        val receipt = completion.receipt!!
+        val toolResultText = gateway.requests[1].messages
+            .single { it.role == ModelRole.TOOL && it.toolCallId == "large-result-call" }
+            .content.filterIsInstance<ModelContentPart.Text>()
+            .single().value
+
+        assertTrue(persistedContent.orEmpty().contains(marker))
+        assertEquals(ToolResultStatus.SUCCESS, receipt.status)
+        assertEquals(ToolExecutionErrorCode.RESULT_STORAGE_FAILED, receipt.errorCode)
+        assertEquals(ToolRetryDisposition.VERIFY_BEFORE_RETRY, receipt.retryDisposition)
+        assertEquals(ToolEffectCertainty.UNKNOWN, receipt.effectCertainty)
+        assertFalse(toolResultText.contains(marker))
+        assertFalse(receipt.failureText.orEmpty().contains(marker))
+        assertFalse(completion.toString().contains(marker))
+        assertTrue(toolResultText.contains("check its state before repeating it"))
+        assertTrue(toolResultText.length <= 240)
+    }
+
+    @Test
+    fun runtimeCallsEnforceConstPatternAndOneOfSchemas() = runTest {
+        val calls = listOf(
+            ModelToolCall("schema-const-valid", "schema_choice", """{"fixed":"only"}"""),
+            ModelToolCall("schema-const-invalid", "schema_choice", """{"fixed":"wrong"}"""),
+            ModelToolCall("schema-pattern-valid", "schema_choice", """{"code":"ABCD"}"""),
+            ModelToolCall("schema-pattern-invalid", "schema_choice", """{"code":"lowercase"}"""),
+            ModelToolCall("schema-oneof-valid", "schema_choice", """{"choice":"red"}"""),
+            ModelToolCall("schema-oneof-invalid", "schema_choice", """{"choice":"green"}"""),
+        )
+        val gateway = FakeGateway { call, _ ->
+            calls.getOrNull(call - 1)?.let { requested ->
+                modelResponse {
+                    emit(ModelResponsePart.Terminal(ModelFinishReason.TOOL_CALLS, listOf(requested)))
+                }
+            } ?: modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+        }
+        var executed = 0
+        val source = object : ToolSource {
+            override val definition = ToolDefinition(
+                id = "schema-choice",
+                name = "schema_choice",
+                description = "schema validation test",
+                parametersJsonSchema = """
+                    {
+                      "type":"object",
+                      "properties":{
+                        "fixed":{"const":"only"},
+                        "code":{"type":"string","pattern":"^[A-Z]{2,5}$"},
+                        "choice":{"oneOf":[{"const":"red"},{"const":"blue"}]}
+                      },
+                      "additionalProperties":false
+                    }
+                """.trimIndent(),
+                scopes = setOf(ToolScope.PERSONA_SESSION, ToolScope.MAIN_SESSION),
+            )
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                executed += 1
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "accepted")
+            }
+        }
+
+        val events = runtime(gateway).run(request(toolSources = listOf(source))).toList()
+        val receipts = events.filterIsInstance<AgentEvent.ToolProgress>()
+            .mapNotNull { event -> event.receipt?.let { event.callId to it } }
+            .toMap()
+        val finalMessages = gateway.requests.last().messages.filter { it.role == ModelRole.TOOL }
+        val invalidCalls = listOf("schema-const-invalid", "schema-pattern-invalid", "schema-oneof-invalid")
+
+        assertEquals(3, executed)
+        assertTrue(finalMessages.mapNotNull { it.toolCallId }.containsAll(invalidCalls))
+        assertEquals(
+            listOf(true, false),
+            events.filterIsInstance<AgentEvent.ToolProgress>()
+                .filter { it.callId == "schema-const-invalid" }
+                .map { it.active },
+        )
+        invalidCalls.forEach { callId ->
+            assertEquals(ToolResultStatus.REJECTED, receipts.getValue(callId).status)
+            assertEquals(ToolExecutionErrorCode.INVALID_ARGUMENTS, receipts.getValue(callId).errorCode)
+            assertEquals(ToolRetryDisposition.SAFE_TO_RETRY, receipts.getValue(callId).retryDisposition)
+            assertEquals(ToolEffectCertainty.NO_EFFECT, receipts.getValue(callId).effectCertainty)
+        }
+        assertTrue(receipts.getValue("schema-const-invalid").failureText.orEmpty().contains("arguments.fixed"))
+        assertTrue(receipts.getValue("schema-pattern-invalid").failureText.orEmpty().contains("arguments.code"))
+        assertTrue(receipts.getValue("schema-oneof-invalid").failureText.orEmpty().contains("exactly one allowed schema"))
     }
 
     @Test
@@ -3287,6 +3499,58 @@ class ReActAgentRuntimeTest {
         assertEquals(listOf("started-call"), order)
         assertEquals(1, gateway.requests.size)
         assertEquals(AgentTerminalStatus.INTERRUPTED, (events.last() as AgentEvent.Finished).status)
+        val startedCallEvents = events.filterIsInstance<AgentEvent.ToolProgress>()
+            .filter { it.callId == "started-call" }
+        assertEquals(listOf(true, false), startedCallEvents.map { it.active })
+        assertEquals(ToolResultStatus.SUCCESS, startedCallEvents.last().receipt?.status)
+        assertFalse(events.filterIsInstance<AgentEvent.ToolProgress>().any {
+            it.callId == "unstarted-call-a" || it.callId == "unstarted-call-b"
+        })
+    }
+
+    @Test
+    fun callerCancellationDuringToolKeepsCancellationAndDoesNotForceCompletionEvent() = runTest {
+        val toolStarted = CompletableDeferred<Unit>()
+        val gateway = FakeGateway { _, _ ->
+            modelResponse {
+                emit(
+                    ModelResponsePart.Terminal(
+                        ModelFinishReason.TOOL_CALLS,
+                        listOf(ModelToolCall("cancelled-call", "blocking-cancel", "{}")),
+                    ),
+                )
+            }
+        }
+        val blockingTool = object : ToolSource {
+            override val definition = agentTestTool("blocking-cancel")
+
+            override suspend fun execute(
+                call: ModelToolCall,
+                context: ToolExecutionContext,
+                onProgress: suspend (ToolProgress) -> Unit,
+            ): ToolExecutionResult {
+                toolStarted.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        val events = mutableListOf<AgentEvent>()
+        val job = launch {
+            runtime(gateway).run(request(toolSources = listOf(blockingTool))).collect(events::add)
+        }
+
+        runCurrent()
+        toolStarted.await()
+        assertEquals(
+            listOf(true),
+            events.filterIsInstance<AgentEvent.ToolProgress>().map { it.active },
+        )
+        assertEquals("cancelled-call", events.filterIsInstance<AgentEvent.ToolProgress>().single().callId)
+
+        job.cancelAndJoin()
+
+        assertTrue(job.isCancelled)
+        assertEquals(listOf(true), events.filterIsInstance<AgentEvent.ToolProgress>().map { it.active })
+        assertFalse(events.any { it is AgentEvent.Finished })
     }
 
     @Test
@@ -3325,6 +3589,12 @@ class ReActAgentRuntimeTest {
             message.role == ModelRole.TOOL && message.toolCallId == "blocking-id" &&
                 message.content.filterIsInstance<ModelContentPart.Text>().any { it.value.contains("timed out") }
         })
+        val toolEvents = events.filterIsInstance<AgentEvent.ToolProgress>()
+            .filter { it.callId == "blocking-id" }
+        assertEquals(listOf(true, false), toolEvents.map { it.active })
+        assertEquals(ToolResultStatus.FAILED, toolEvents.last().receipt?.status)
+        assertEquals(ToolExecutionErrorCode.EXECUTION_TIMED_OUT, toolEvents.last().receipt?.errorCode)
+        assertEquals(ToolEffectCertainty.UNKNOWN, toolEvents.last().receipt?.effectCertainty)
         assertEquals(AgentTerminalStatus.OUTPUT_LIMIT, (events.last() as AgentEvent.Finished).status)
     }
 

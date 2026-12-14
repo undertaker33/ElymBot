@@ -755,6 +755,15 @@ class ToolRegistryTest {
         } catch (_: IllegalArgumentException) {
             // Duplicate names are rejected at registration time.
         }
+        try {
+            ToolRegistry(
+                sources = listOf(source),
+                registrations = listOf(ToolRegistration(EchoTool("echo", setOf(ToolScope.MAIN_SESSION), "duplicate"))),
+            )
+            throw AssertionError("The legacy and trusted registration paths must share one name registry")
+        } catch (_: IllegalArgumentException) {
+            // Legacy and trusted registrations are normalized into the same unique-name registry.
+        }
 
         val registry = ToolRegistry(listOf(source))
         assertTrue(registry.definitionsFor(ToolScope.PERSONA_SESSION).isEmpty())
