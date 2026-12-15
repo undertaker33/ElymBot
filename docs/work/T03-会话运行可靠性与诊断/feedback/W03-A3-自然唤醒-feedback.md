@@ -39,3 +39,16 @@
 - Hydrogen 独立审查通过。误填合法格式的 runId 或对应状态文件不存在时，cleanup 也会返回已清理，仍须核实设备上的实际残留。
 - 总控使用 Wrapper 离线执行 `:app:assembleDebug :app:assembleDebugAndroidTest`，构建通过。同一组 Debug 与 AndroidTest APK 在 AOSP API 35 x86_64 新临时用户中明确指定同一 ID，setup 复现无兼容签名插件；连续两次 cleanup 均返回 `OK (1 test)`。
 - 总控已切回原用户并删除临时用户，确认无包残留。setup 的兼容插件要求、自然唤醒证据及 Checklist 判定保持不变，第 20 项未勾选。
+
+## 2026-12-15 · Android 15 Google APIs arm64 息屏对照
+
+- 总控使用 Android 15 / API 35 Google APIs arm64 兼容模拟器的独立新临时用户。制品来自 `f3439ed` 附近工作树内部构建，Stable Debug APK SHA256 为 `1C73F8EF5E085B3832C0BD0AA54B710E972794097248237110D92C44375357A3`，测试 APK SHA256 为 `710730613A24904740144590706FE6C83608000BC609D16D1FD518C720211C00`。
+- 首次 setup 因 WorkManager 未初始化而失败，cleanup 通过。随后正式冷启 MainActivity 并退到 HOME，重新 setup 和 prepare（delay=90 秒）均通过。
+- 北京时间 11:27:15.125 确认进程已退出且屏幕息屏，任务于 11:29:00 到期，检查截止为 11:40:07.184。截止前未见目标进程，模型服务仅收到 setup 的两次请求。系统 Job 状态为 ACTIVE、ready=true、Restricted none，check 中精确 WorkInfo 为 RUNNING，未达到 SUCCEEDED。未强制运行 Job。
+- cleanup 通过。总控撤销 reverse 转发、切回用户 0 并删除临时用户，核实清理完成。息屏自然唤醒未通过，第 20 项保持未勾选。亮屏对照尚未完成。
+
+## 2026-12-15 · Android 15 Google APIs 亮屏对照
+
+- 总控在 API 35 Google APIs 兼容模拟器的独立临时用户中测试。Debug APK SHA256 为 `918EF1C0A892EA6A47F1B2AE2F8C2A303DA9AC9EC9E4D672D031E0AEC0EBDD84`，AndroidTest APK SHA256 为 `3BED0D2FBB2F9D88E34D5C96480C073234A37EA50519C55621808CBBB214A87B`。setup 和 prepare 均返回 OK。
+- 北京时间 16:04:49.964 确认目标进程已退出，桌面亮屏。任务于 16:07:00 到期，本机无凭据模型在 16:07:12.922 和 16:07:13.154 新增两次 HTTP 200 请求。
+- 16:18:25 取证时模拟器已离线，未获取截止时刻的设备证据、WorkInfo、回执或次日计划，未执行 check。模型服务已停止。模拟器恢复后，api35b 的 cleanup 返回 OK（1/1），reverse 已清空，已切回用户 0 并删除本轮两个模拟器临时用户，核实清理完成；临时 AVD 和脚本均已移除。模型请求不足以证明完整自然唤醒验收，第 20 项保持未勾选。
