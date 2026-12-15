@@ -34,3 +34,14 @@
 - 登录双核验成功后结束本次快登尝试。关闭自动登录后，当前 guest 后续进入扫码等待不会自行快登。普通回复及管理回复均仅向已核验账号对应的连接代次发送，连接更换或身份未确认时拒绝发送，未知结果不重发。
 - Windows JVM 定向复验 `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqPlatformRuntimeMonitorTest' --tests '*QqPlatformPluginHandleRetryTest' --tests '*QqOneBotReverseWebSocketServerTest'`，23/23 通过。真实自有 JVM 子进程异常退出后驱动生产监控退避恢复，结合合成 NapCat/OneBot 确认原账号只快登一次。另覆盖连接更换时拒发、管理回复、关闭交错及停止失败重试。该结果不证明 Android PRoot 信号与真实 QQ 恢复。
 - 最终定向复验 `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqPlatformRuntimeMonitorTest.outboundRequiresTheVerifiedConnectionForRepliesAndManagement' --tests '*QqPlatformPluginHandleRetryTest.stopFailureRetainsGuestAndPreventsDuplicateStartUntilStopSucceeds'`，2/2 通过。新连接核验后，之前未知或拒发的请求未自动重放，新的显式发送成功；停止失败后再次启动先清理旧句柄，清理成功才启动新 guest。
+
+## 宿主插件退休边界
+
+- 发现插件替换、禁用与卸载先移除活动实例，随后异步关闭 QQ，停止失败时宿主可能丢失重试入口并继续删除数据。宿主现在在提交变更前等待平台停止并核对状态，失败保留原安装身份和数据。
+- 退休期间暂拒该实例的新调用，等待已有调用退出后执行停止。排空与停止等待可取消，提交前检查取消状态，仅持久化提交不可取消。停止失败或等待取消时解除临时门禁，保留原身份、数据和重试入口。未启动的平台无需重复停止，旧版非平台插件沿用原关闭流程。
+- `./gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 构建成功。新增 AndroidTest `PluginPackageStagerTest#platformStopMustSucceedBeforeReplacementDisableOrUninstall`，覆盖停止抛错、返回失败、阻塞时取消卸载、保留旧身份与数据、并发调用拒绝以及成功禁用。设备执行待总控在隔离用户完成。
+
+## 宿主退休失败与取消复验
+
+- 宿主在替换、禁用和卸载前等待平台停止。停止失败时保留原实例身份、数据与重试入口。等待已有调用或停止时可取消，取消后解除临时门禁。
+- 旧版非平台 DEX 的关闭失败保留原安装，重试可继续；恢复仍核对原签名和版本。宿主实现及隔离验证见 [W08 反馈](W08-独立包级审核-feedback.md)。
