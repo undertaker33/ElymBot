@@ -1,0 +1,25 @@
+<resources>
+    <string name="cache_title">存储与缓存</string>
+    <string name="cache_total">可清理运行缓存</string>
+    <string name="cache_busy">处理中…</string>
+    <string name="cache_unavailable">无法统计</string>
+    <string name="cache_partial">已统计 %1$s</string>
+    <string name="cache_clean">一键清理</string>
+    <string name="cache_clean_failed">清理失败</string>
+    <string name="cache_done">已释放 %1$s</string>
+    <string name="cache_some_failed">部分清理失败，已释放 %1$s</string>
+    <string name="cache_retry">重新统计</string>
+    <string name="cache_details">可清理明细</string>
+    <string name="cache_measure_failed">统计失败</string>
+    <string name="cache_protected">受保护资源</string>
+    <string name="cache_count">%1$d · %2$s</string>
+    <string name="cache_container">容器日志</string>
+    <string name="cache_directory">插件目录索引</string>
+    <string name="cache_temp">容器临时文件</string>
+    <string name="cache_downloads">下载缓存</string>
+    <string name="cache_tools">工具结果</string>
+    <string name="cache_events">运行日志</string>
+    <string name="cache_media">媒体缓存</string>
+    <string name="cache_exports">诊断导出</string>
+    <string name="cache_other">其他缓存</string>
+</resources>

@@ -47,6 +47,7 @@ internal fun SettingsPage(
     onBackgroundSettings: (() -> Unit)? = null,
     backgroundStatusLabel: String? = null,
     backgroundNeedsAttention: Boolean = false,
+    onCacheSettings: (() -> Unit)? = null,
 ) {
     var editing by remember { mutableStateOf(false) }
     var appearanceOpen by remember { mutableStateOf(false) }
@@ -96,6 +97,16 @@ internal fun SettingsPage(
                 ),
             ),
             buildList {
+                if (onCacheSettings != null) {
+                    add(
+                        SettingsEntry(
+                            title = stringResource(R.string.cache_title),
+                            icon = R.drawable.elym_box,
+                            valueLabel = cacheSummaryLabel(current),
+                            onClick = onCacheSettings,
+                        ),
+                    )
+                }
                 if (onBackgroundSettings != null) {
                     add(
                         SettingsEntry(

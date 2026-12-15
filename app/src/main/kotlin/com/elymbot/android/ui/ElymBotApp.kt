@@ -103,6 +103,7 @@ internal enum class Page(val title: Int, val icon: Int) {
     Plugins(R.string.elym_plugins, R.drawable.elym_plugin),
     PluginDetail(R.string.elym_plugins, R.drawable.elym_plugin),
     Settings(R.string.elym_settings, R.drawable.elym_settings),
+    CacheSettings(R.string.cache_title, R.drawable.elym_box),
     BackgroundSettings(R.string.elym_bg_settings_title, R.drawable.elym_lock),
     About(R.string.elym_about, R.drawable.elym_settings),
     Faq(R.string.elym_faq, R.drawable.elym_info),
@@ -173,7 +174,7 @@ internal data class Destination(
             return when (page) {
                 Page.Chat -> if (sessionId == null) 1 else sessionsDepth + 1
                 Page.Sessions -> sessionsDepth
-                Page.About, Page.Faq -> 1
+                Page.CacheSettings, Page.About, Page.Faq -> 1
                 Page.BackgroundSettings -> 1 + backPages.size
                 Page.Diagnostics -> if (backPages.isEmpty()) 2 else 1 + backPages.size
                 Page.Models, Page.Plugins -> if (backPages.isEmpty()) 0 else 1 + backPages.size
@@ -201,7 +202,7 @@ internal data class Destination(
         else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
             Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
             Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
-            Page.About, Page.Faq, Page.BackgroundSettings -> Destination(Page.Settings)
+            Page.CacheSettings, Page.About, Page.Faq, Page.BackgroundSettings -> Destination(Page.Settings)
             Page.Diagnostics -> Destination(Page.Faq)
             Page.Qq -> Destination(Page.Platform)
             Page.ScheduledTasks -> Destination(Page.Chat, mainId = mainId)
@@ -657,6 +658,7 @@ internal fun ElymBotApp(
                                     motionMode = motionMode,
                                     onMotionModeChange = onMotionModeChange,
                                     hasAppUpdate = availableUpdate != null,
+                                    onCacheSettings = { if (current) navigate(Destination(Page.CacheSettings)) },
                                     onBackgroundSettings = {
                                         if (current) navigate(Destination(Page.BackgroundSettings))
                                     },
@@ -672,6 +674,7 @@ internal fun ElymBotApp(
                                 onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
                                 shouldRouteNotificationPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
                             )
+                            Page.CacheSettings -> CacheSettingsPage(backFromScreen)
                             Page.About -> AboutPage(
                                 backFromScreen, appUpdate,
                                 onCheckForUpdate = {
@@ -1066,7 +1069,7 @@ internal fun ElymBotApp(
             var selectedRoot by remember {
                 mutableStateOf(
                     destination.page.takeIf { destination.depth == 0 } ?: when (destination.page) {
-                        Page.About, Page.Faq, Page.Diagnostics -> Page.Settings
+                        Page.CacheSettings, Page.About, Page.Faq, Page.Diagnostics -> Page.Settings
                         Page.BackgroundSettings -> when (destination.backPages.firstOrNull()) {
                             Page.AppSetup -> Page.Gallery
                             else -> Page.Settings
