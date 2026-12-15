@@ -54,6 +54,7 @@ internal data class CacheOwnerInspectionResult(
 internal class CacheCleanupCoordinator {
     private val mutex = Mutex()
     private val owners = linkedMapOf<String, CacheCleanupOwner>()
+    private val resourceLock = Any()
     private val activeResources = linkedMapOf<Pair<String, String>, Int>()
 
     suspend fun registerOwner(owner: CacheCleanupOwner) = mutex.withLock {
@@ -66,13 +67,22 @@ internal class CacheCleanupCoordinator {
         require(ownerId in owners) { "Cache cleanup owner is not registered" }
         require(SAFE_ID.matches(resourceId))
         val key = ownerId to resourceId
-        activeResources[key] = (activeResources[key] ?: 0) + 1
+        synchronized(resourceLock) { activeResources[key] = (activeResources[key] ?: 0) + 1 }
         CacheResourceLease {
             mutex.withLock {
-                val references = activeResources[key] ?: return@withLock
-                if (references == 1) activeResources.remove(key) else activeResources[key] = references - 1
+                synchronized(resourceLock) {
+                    val references = activeResources[key] ?: return@synchronized
+                    if (references == 1) activeResources.remove(key) else activeResources[key] = references - 1
+                }
             }
         }
+    }
+
+    /** Atomically retires an unleased resource. The callback must only detach it from live storage. */
+    fun retireIfUnleased(ownerId: String, resourceId: String, retire: () -> Unit): Boolean = synchronized(resourceLock) {
+        if ((activeResources[ownerId to resourceId] ?: 0) > 0) return@synchronized false
+        retire()
+        true
     }
 
     suspend fun <T> withLease(ownerId: String, resourceId: String, block: suspend () -> T): T {
@@ -116,11 +126,12 @@ internal class CacheCleanupCoordinator {
         }
     }
 
-    private fun protectedResourceIds(ownerId: String): Set<String> = activeResources.keys
-        .asSequence()
-        .filter { (id, _) -> id == ownerId }
-        .map { (_, resourceId) -> resourceId }
-        .toSet()
+    private fun protectedResourceIds(ownerId: String): Set<String> = synchronized(resourceLock) {
+        activeResources.keys.asSequence()
+            .filter { (id, _) -> id == ownerId }
+            .map { (_, resourceId) -> resourceId }
+            .toSet()
+    }
 
     private companion object {
         val SAFE_ID = Regex("[A-Za-z0-9._-]{1,96}")

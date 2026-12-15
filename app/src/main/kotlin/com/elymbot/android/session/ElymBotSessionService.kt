@@ -48,6 +48,8 @@ import com.elymbot.android.data.MESSAGE_CATEGORY_PROJECTION_OUTBOX
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PersonaTagEntity
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
+import com.elymbot.android.data.SessionContinuationInput
+import com.elymbot.android.data.SessionContinuationSummary
 import com.elymbot.android.data.SessionHistoryCheckpoint
 import com.elymbot.android.data.SessionHistoryAttachment
 import com.elymbot.android.data.SessionHistoryMessage
@@ -140,6 +142,8 @@ import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
+import com.elymbot.core.contract.AgentRuntimeContinuation
+import com.elymbot.core.contract.AgentContinuationSuspension
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.PlatformDeliveryFailure
 import com.elymbot.core.contract.PlatformDeliveryResult
@@ -287,10 +291,7 @@ class ElymBotSessionService internal constructor(
     private val platformInboundRuntimeAccess: PlatformInboundRuntimeAccess? = null,
     private val toolRegistrations: () -> List<ToolRegistration> = { emptyList() },
     private val toolAccessPolicy: ToolAccessPolicy = BuiltInOnlyToolAccessPolicy,
-    private val toolResultFileStore: ToolResultFileStore = ToolResultFileStore(
-        rootDirectory = context.applicationContext.filesDir,
-        sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
-    ),
+    private val toolResultFileStore: ToolResultFileStore = repository.toolResultFileStore,
     private val historyStore: JsonlSessionHistoryStore = repository.historyStore,
     private val afterCheckpointRestoreIntentCommitted: suspend () -> Unit = {},
     private val afterAppTranscriptStateCommitted: suspend () -> Unit = {},
@@ -317,6 +318,7 @@ class ElymBotSessionService internal constructor(
     private val commandMessages = MutableStateFlow<Map<String, List<CommandMessageGroup>>>(emptyMap())
     private val platformChangeVersion = MutableStateFlow(0L)
     private val activeExecutions = ConcurrentHashMap<String, ActiveExecution>()
+    private val suspendedSessionProtections = ConcurrentHashMap<String, ToolResultSessionProtectionLease>()
     private val compactionRegistrationLock = Any()
     private val activeCompactions = MutableStateFlow<Map<String, ActiveCompaction>>(emptyMap())
     private val inboundAssetLeases = ConcurrentHashMap<String, AssetReferenceLease>()
@@ -344,6 +346,15 @@ class ElymBotSessionService internal constructor(
                 repository.database.platformRouteDao().recoverRunningAsUnknown(System.currentTimeMillis())
                 repository.database.platformRouteDao().recoverSendingCommandReceiptsAsUnknown(System.currentTimeMillis())
                 initializePlatformRunIntent(appContext, platformRuntimePreferences)
+                for (slot in repository.continuationStore.summaries()) {
+                    sessionLock(slot.executionKey.sessionId).withLock {
+                        if (repository.continuationStore.summary(slot.executionKey.sessionId) == slot) {
+                            suspendedSessionProtections[slot.executionKey.sessionId] =
+                                toolResultFileStore.acquireSessionProtection(slot.executionKey.sessionId)
+                        }
+                        restoreContinuationLocked(slot)
+                    }
+                }
                 scheduledServiceReady.complete(Unit)
                 scope.launch { startEnabledPlatformsIfRequested() }
                 scope.launch { drainAllPlatformInboundQueues() }
@@ -1449,6 +1460,9 @@ class ElymBotSessionService internal constructor(
                     val current = activeExecutions[sessionId]
                     if (current == null) {
                         withContext(NonCancellable) {
+                            repository.continuationStore.summary(sessionId)?.let {
+                                retireContinuationLocked(it, stopped = true)
+                            }
                             repository.database.withTransaction {
                                 val now = System.currentTimeMillis()
                                 repository.database.replyDeliveryDao().cancelPendingForSession(sessionId, now)
@@ -1479,6 +1493,11 @@ class ElymBotSessionService internal constructor(
         }
         job?.join()
         withContext(NonCancellable) {
+            sessionLock(sessionId).withLock {
+                repository.continuationStore.summary(sessionId)?.takeIf {
+                    it.executionKey == execution.executionKey()
+                }?.let { retireContinuationLocked(it, stopped = true) }
+            }
             repository.database.withTransaction {
                 repository.database.replyDeliveryDao().cancelPendingForAttempt(
                     sessionId = execution.sessionId,
@@ -1595,17 +1614,20 @@ class ElymBotSessionService internal constructor(
                     repository.database.turnDao().update(retryTurn)
                     val localMessage = repository.database.messageDao().get(userMessage.id)
                     val main = repository.database.conversationDao().getMain()
-                    val isLocalMainInput = sessionId == MAIN_SESSION_ID &&
-                        session.kind == SESSION_KIND_MAIN && session.mainKey == MAIN_SESSION_ID &&
-                        main != null && main.id == sessionId && main.kind == SESSION_KIND_MAIN &&
-                        repository.database.conversationDao().countMain() == 1 &&
+                    val isLocalInput = (session.kind == SESSION_KIND_DEDICATED ||
+                        sessionId == MAIN_SESSION_ID && session.kind == SESSION_KIND_MAIN &&
+                        session.mainKey == MAIN_SESSION_ID && main != null && main.id == sessionId &&
+                        main.kind == SESSION_KIND_MAIN && repository.database.conversationDao().countMain() == 1) &&
                         localMessage != null && localMessage.sessionId == sessionId && localMessage.turnSequence == turn.sequence &&
                         (localMessage.role == MESSAGE_ROLE_USER && localMessage.category == MESSAGE_CATEGORY_HISTORY ||
                             localMessage.role == "ANCHOR" && localMessage.category == "POSITION_ANCHOR") &&
                         userMessage.author == null && userMessage.scheduledTaskId == null &&
                         repository.database.platformRouteDao().getTurnRoute(sessionId, turn.sequence) == null
-                    val initiator = if (isLocalMainInput) {
+                    val initiator = if (isLocalInput) {
                         AgentTurnInitiator(MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID), userMessage.id)
+                            .withHostScheduledTaskManagementOrigin(
+                                ScheduledTaskManagementOrigin.APP_MAIN.takeIf { session.kind == SESSION_KIND_MAIN },
+                            )
                     } else {
                         null
                     }
@@ -2448,6 +2470,7 @@ class ElymBotSessionService internal constructor(
                 enqueueScheduledTaskRuns(collection.requests)
             }
         }
+        drainScheduledTaskRuns()
     }
 
     private suspend fun enqueueScheduledTaskRuns(requests: List<ScheduledTaskRunRequest>) {
@@ -2485,6 +2508,8 @@ class ElymBotSessionService internal constructor(
             val dao = repository.database.scheduledTaskRunInboxDao()
             val now = System.currentTimeMillis()
             for (item in dao.running()) {
+                val slot = item.sessionId?.let { repository.continuationStore.summary(it) }
+                if (slot != null && slot.executionKey.turnSequence == item.turnSequence) continue
                 dao.finish(
                     runId = item.runId,
                     status = SCHEDULED_RUN_STATUS_FAILED,
@@ -2857,6 +2882,9 @@ class ElymBotSessionService internal constructor(
     private suspend fun drainScheduledTaskRuns() {
         awaitScheduledServiceReady()
         val host = scheduledTaskHost ?: return
+        repository.continuationStore.summary(MAIN_SESSION_ID)?.let { slot ->
+            sessionLock(MAIN_SESSION_ID).withLock { restoreContinuationLocked(slot) }
+        }
         ensureSessionHistoryReady(MAIN_SESSION_ID)
         sessionLock(MAIN_SESSION_ID).withLock {
             if (isCompactionActive(MAIN_SESSION_ID)) return
@@ -3807,6 +3835,9 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun drainAllPlatformInboundQueues() {
         repository.initialize()
+        for (slot in repository.continuationStore.summaries().filter { it.platformInboxId != null }) {
+            sessionLock(slot.executionKey.sessionId).withLock { restoreContinuationLocked(slot) }
+        }
         val routes = repository.database.platformRouteDao()
         var before = routes.queuedInboundIds().toSet()
         // Each repeat requires at least one previously queued item to have left the queue.
@@ -5140,6 +5171,173 @@ class ElymBotSessionService internal constructor(
         sessionId == key.sessionId && sequence == key.turnSequence &&
             executionId == key.executionId && attemptId == key.attemptId && status == TURN_STATUS_RUNNING
 
+    /** Rebuilds a suspended execution only from its exact durable turn and source records. */
+    private suspend fun restoreContinuationLocked(slot: SessionContinuationSummary) {
+        val key = slot.executionKey
+        if (activeExecutions.containsKey(key.sessionId) ||
+            repository.continuationStore.summary(key.sessionId) != slot
+        ) return
+        try {
+            check(agentRuntime is AgentRuntimeContinuation)
+            check(slot.suspension in setOf(
+                AgentContinuationSuspension.PAUSED,
+                AgentContinuationSuspension.WAITING_FOR_ANSWER,
+                AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING,
+            ))
+            val turn = repository.database.turnDao().get(key.sessionId, key.turnSequence)
+            check(turn?.matches(key) == true)
+            val currentTurn = requireNotNull(turn)
+            check(currentTurn.primaryServiceId != null && currentTurn.primaryModelId != null)
+            val session = requireNotNull(repository.database.conversationDao().get(key.sessionId))
+            val checkpoint = requireNotNull(repository.continuationStore.read(key))
+            val input = requireNotNull(repository.continuationStore.readInput(key, slot.checkpointId))
+            val persona = PersonaPrompt(currentTurn.personaId, currentTurn.personaName, currentTurn.personaPrompt)
+            check(input.persona == persona && input.historyUpperBoundExclusive == key.turnSequence)
+            check(input.toolScope == if (session.kind == SESSION_KIND_MAIN) ToolScope.MAIN_SESSION else ToolScope.PERSONA_SESSION)
+            check((input.visionModel != null) == (currentTurn.visionServiceId != null && currentTurn.visionModelId != null))
+            val message = requireNotNull(input.inputMessage)
+            val userId = requireNotNull(message.messageId)
+            val user = requireNotNull(historyStore.message(key.sessionId, userId))
+            check(user.turnSequence == key.turnSequence && user.role == MESSAGE_ROLE_USER)
+            check(input.inputParts.filterIsInstance<com.elymbot.android.data.SessionContinuationInputPart.Image>()
+                .map { it.resourceId } == user.attachments.map { it.privatePath })
+            val scheduled = repository.database.scheduledTaskRunInboxDao().getForTurn(key.sessionId, key.turnSequence)
+            var scheduledRun: ScheduledTaskRunRequest? = null
+            val initiator: AgentTurnInitiator?
+            if (slot.platformInboxId != null) {
+                check(scheduled == null)
+                val routes = repository.database.platformRouteDao()
+                val inbound = requireNotNull(routes.inboundById(slot.platformInboxId))
+                val route = requireNotNull(routes.getTurnRoute(key.sessionId, key.turnSequence))
+                check(inbound.sessionId == key.sessionId && inbound.turnSequence == key.turnSequence &&
+                    inbound.status == INBOUND_STATUS_RUNNING && inbound.processing == "TRIGGER_AGENT" &&
+                    inbound.pluginId == route.pluginId && inbound.installationInstanceId == route.installationInstanceId &&
+                    inbound.channelId == route.channelId && inbound.accountId == route.accountId &&
+                    inbound.conversationId == route.conversationId && inbound.actorId == route.actorId &&
+                    userId == stableHistoryMessageId("platform-inbound:${inbound.id}"))
+                val expected = AgentTurnInitiator(route.toOriginRoute(), inbound.messageId)
+                check(checkpoint.turnInitiator == expected && message.origin == expected.route &&
+                    message.target == route.toPlatformTargetRoute() && message.reference == route.toPlatformReplyReference())
+                val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
+                when (pluginRuntimeManager?.instanceAvailability(identity) ?: PluginInstanceAvailability.ACTIVE) {
+                    PluginInstanceAvailability.RESTORING, PluginInstanceAvailability.UNAVAILABLE -> return
+                    PluginInstanceAvailability.INVALIDATED -> error("Platform installation is unavailable")
+                    PluginInstanceAvailability.ACTIVE -> Unit
+                }
+                if (!isInboundPlatformInstanceActive(identity)) return
+                val allowed = withActiveInboundPlatformHandle(identity) { handle ->
+                    val settings = (handle as? QqPlatformSettingsHandle)?.settings?.value
+                        ?: return@withActiveInboundPlatformHandle false
+                    when (platformAccountGate(handle.state.value.accountId, inbound.accountId)) {
+                        PlatformAccountGate.WAITING_FOR_ACCOUNT -> null
+                        PlatformAccountGate.ACCOUNT_CHANGED -> false
+                        PlatformAccountGate.MATCH -> {
+                            val bound = if (key.sessionId == MAIN_SESSION_ID) {
+                                val owner = routes.getOwnerBinding(QQ_PLATFORM_ID)
+                                owner != null && owner.ownerBound && owner.installationInstanceId == identity.instanceId &&
+                                    owner.accountId == inbound.accountId && owner.conversationId == inbound.conversationId &&
+                                    owner.actorId == inbound.actorId
+                            } else {
+                                val conversation = routes.getForSession(key.sessionId)
+                                conversation != null && conversation.pluginId == identity.pluginId &&
+                                    conversation.installationInstanceId == identity.instanceId &&
+                                    conversation.channelId == inbound.channelId && conversation.accountId == inbound.accountId &&
+                                    conversation.conversationId == inbound.conversationId &&
+                                    conversation.historyVisibility == inbound.historyVisibility &&
+                                    (inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name || conversation.actorId == inbound.actorId)
+                            }
+                            handle.platformId == QQ_PLATFORM_ID && settings.revision == inbound.policyRevision &&
+                                inboundPolicyAllows(inbound, settings.settings) && bound
+                        }
+                    }
+                } ?: return
+                check(allowed)
+                if (input.supplementalContext.isNotEmpty()) {
+                    val authorizedLabels = authorizedGroupContext(route).map { it.sourceLabel }.toSet()
+                    check(input.supplementalContext.all { it.sourceLabel in authorizedLabels })
+                }
+                initiator = expected
+            } else if (scheduled != null) {
+                check(scheduled.status == SCHEDULED_RUN_STATUS_RUNNING &&
+                    userId == stableHistoryMessageId("scheduled:${scheduled.runId}") &&
+                    checkpoint.turnInitiator == null &&
+                    message.origin == MessageRoute(SCHEDULED_TASK_CHANNEL_ID, scheduled.runId, actorId = SCHEDULED_TASK_ACTOR_ID))
+                val host = requireNotNull(scheduledTaskHost)
+                scheduledRun = scheduled.toRunRequest()
+                when (host.resumeClaimedRun(scheduledRun)) {
+                    ScheduledRunClaimResult.Deferred -> return
+                    ScheduledRunClaimResult.Claimed -> Unit
+                    else -> error("Scheduled task installation is unavailable")
+                }
+                initiator = null
+            } else {
+                val expected = AgentTurnInitiator(MessageRoute(APP_CHANNEL_ID, key.sessionId, actorId = APP_USER_ID), userId)
+                check(checkpoint.turnInitiator == expected && message.origin == expected.route &&
+                    message.target == null && message.reference == null && input.supplementalContext.isEmpty())
+                val main = repository.database.conversationDao().getMain()
+                val trustedMain = repository.database.conversationDao().countMain() == 1 &&
+                    key.sessionId == MAIN_SESSION_ID && session.kind == SESSION_KIND_MAIN && session.mainKey == MAIN_SESSION_ID &&
+                    main != null && main.id == session.id && main.kind == SESSION_KIND_MAIN && main.mainKey == MAIN_SESSION_ID
+                initiator = expected.withHostScheduledTaskManagementOrigin(
+                    ScheduledTaskManagementOrigin.APP_MAIN.takeIf { trustedMain },
+                )
+            }
+            val snapshot = runSnapshot(session, currentTurn, input)
+            try {
+                launchExecution(
+                    session, currentTurn, userId, snapshot, persona, session.kind,
+                    scheduledRun, slot.platformInboxId, initiator, input,
+                )
+            } catch (failure: Throwable) {
+                snapshot.close()
+                throw failure
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            retireContinuationLocked(slot, stopped = false)
+        }
+    }
+
+    private suspend fun retireContinuationLocked(slot: SessionContinuationSummary, stopped: Boolean) {
+        val key = slot.executionKey
+        val retired = repository.database.withTransaction {
+            val turn = repository.database.turnDao().get(key.sessionId, key.turnSequence)
+            if (turn?.matches(key) == true &&
+                repository.continuationStore.discard(key, slot.checkpointId)
+            ) {
+                val now = System.currentTimeMillis()
+                repository.database.replyDeliveryDao().cancelPendingForAttempt(key.sessionId, key.executionId, key.attemptId, now)
+                repository.database.turnDao().update(requireNotNull(turn).copy(
+                    status = if (stopped) TURN_STATUS_STOPPED else TURN_STATUS_INTERRUPTED,
+                    finishedAt = now, failureKind = if (stopped) null else AgentFailureKind.STREAM_INTERRUPTED.name,
+                    retryable = !stopped,
+                ))
+                slot.platformInboxId?.let {
+                    repository.database.platformRouteDao().updateInboundStatus(
+                        it, if (stopped) INBOUND_STATUS_STOPPED else INBOUND_STATUS_FAILED_UNKNOWN, now,
+                    )
+                }
+                repository.database.scheduledTaskRunInboxDao().getForTurn(key.sessionId, key.turnSequence)?.let {
+                    repository.database.scheduledTaskRunInboxDao().finish(
+                        it.runId, if (stopped) SCHEDULED_RUN_STATUS_CANCELLED else SCHEDULED_RUN_STATUS_FAILED,
+                        if (stopped) ScheduledTaskRunFailureKind.USER_CANCELLED.name else ScheduledTaskRunFailureKind.UNKNOWN.name,
+                        receiptPending = true, now = now,
+                    )
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if (retired) {
+            suspendedSessionProtections.remove(key.sessionId)?.release()
+            historyStore.appendTurnState(
+                key.sessionId, key.turnSequence, if (stopped) TURN_STATUS_STOPPED else TURN_STATUS_INTERRUPTED,
+            )
+        }
+    }
+
     private suspend fun launchExecution(
         session: ConversationEntity,
         turn: TurnEntity,
@@ -5150,8 +5348,10 @@ class ElymBotSessionService internal constructor(
         scheduledRun: ScheduledTaskRunRequest? = null,
         platformInboxId: String? = null,
         turnInitiator: AgentTurnInitiator? = null,
+        restoredInput: SessionContinuationInput? = null,
     ) {
         val sessionProtection = toolResultFileStore.acquireSessionProtection(session.id)
+        suspendedSessionProtections.remove(session.id)?.release()
         try {
             val execution = ActiveExecution(
                 sessionId = session.id,
@@ -5165,34 +5365,11 @@ class ElymBotSessionService internal constructor(
                 scheduledRun = scheduledRun,
                 platformInboxId = platformInboxId,
                 turnInitiator = turnInitiator,
+                restoredInput = restoredInput,
                 toolResultSessionProtection = sessionProtection,
             )
-            execution.job = scope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    val shouldRun = synchronized(execution.startupLock) {
-                        if (execution.stopRequested) false
-                        else {
-                            execution.runBodyEntered = true
-                            true
-                        }
-                    }
-                    if (shouldRun) runTurn(execution)
-                } finally {
-                    if (!execution.finalizationStarted.get()) {
-                        val stopped = execution.stopRequested
-                        withContext(NonCancellable) {
-                            finalizeExecution(
-                                execution = execution,
-                                status = if (stopped) TURN_STATUS_STOPPED else TURN_STATUS_INTERRUPTED,
-                                failureKind = if (stopped) null else AgentFailureKind.STREAM_INTERRUPTED.name,
-                                retryable = !stopped,
-                                issue = if (stopped) null else UiIssue.Connection,
-                            )
-                        }
-                    }
-                }
-            }
-            val started = synchronized(execution.startupLock) {
+            val startup = TurnStartup()
+            synchronized(execution.startupLock) {
                 activeExecutions[session.id] = execution
                 publishLive(
                     session.id,
@@ -5203,25 +5380,62 @@ class ElymBotSessionService internal constructor(
                         running = true,
                     ),
                 )
-                execution.job?.start() == true
+                execution.job = startup.launch(
+                    scope = scope,
+                    run = {
+                        val shouldRun = synchronized(execution.startupLock) {
+                            if (execution.stopRequested) false
+                            else {
+                                execution.runBodyEntered = true
+                                true
+                            }
+                        }
+                        if (shouldRun) runTurn(execution)
+                    },
+                    onExit = {
+                        if (!execution.finalizationStarted.get()) {
+                            finalizeFailedStartup(execution, sessionLockHeld = false)
+                        }
+                    },
+                )
             }
-            if (!started) {
-                withContext(NonCancellable) {
-                    finalizeExecution(
-                        execution = execution,
-                        status = TURN_STATUS_INTERRUPTED,
-                        failureKind = AgentFailureKind.STREAM_INTERRUPTED.name,
-                        retryable = true,
-                        issue = UiIssue.Connection,
-                        sessionLockHeld = true,
-                    )
-                }
-            }
+            if (execution.job == null) finalizeFailedStartup(execution, sessionLockHeld = true)
+            else startup.start()
         } catch (failure: Throwable) {
             sessionProtection.release()
             throw failure
         }
     }
+
+    private suspend fun finalizeFailedStartup(execution: ActiveExecution, sessionLockHeld: Boolean) {
+        withContext(NonCancellable) {
+            val suspended = execution.restoredInput != null && hasSuspendedContinuation(execution)
+            val stopped = execution.stopRequested
+            val interrupted = !stopped && !suspended
+            finalizeExecution(
+                execution = execution,
+                status = when {
+                    stopped -> TURN_STATUS_STOPPED
+                    suspended -> null
+                    else -> TURN_STATUS_INTERRUPTED
+                },
+                failureKind = if (interrupted) AgentFailureKind.STREAM_INTERRUPTED.name else null,
+                retryable = interrupted,
+                issue = if (interrupted) UiIssue.Connection else null,
+                sessionLockHeld = sessionLockHeld,
+                preserveContinuation = suspended && !stopped,
+            )
+        }
+    }
+
+    private suspend fun hasSuspendedContinuation(execution: ActiveExecution): Boolean =
+        repository.continuationStore.summary(execution.sessionId)?.let {
+            it.executionKey == execution.executionKey() && it.suspension in setOf(
+                AgentContinuationSuspension.PAUSED,
+                AgentContinuationSuspension.WAITING_FOR_ANSWER,
+                AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING,
+            )
+        } == true
 
     private suspend fun runTurn(execution: ActiveExecution) {
         var terminalStatus: String? = null
@@ -5229,6 +5443,7 @@ class ElymBotSessionService internal constructor(
         var retryable = false
         var successfulSilence = false
         var uiIssue: UiIssue? = null
+        var cancelledWithoutStop = false
         try {
             ensureSessionHistoryReady(execution.sessionId)
             execution.platformInboxId?.let { inboxId ->
@@ -5241,7 +5456,7 @@ class ElymBotSessionService internal constructor(
             if (user.attachments.any { !it.mediaType.startsWith("image/") }) {
                 throw IllegalArgumentException("Unsupported attachment type")
             }
-            val (primary, vision) = if (user.attachments.isEmpty()) {
+            val (primary, vision) = if (execution.restoredInput != null || user.attachments.isEmpty()) {
                 execution.snapshot.primary to execution.snapshot.vision
             } else {
                 resolveVisionModels(execution)
@@ -5281,14 +5496,16 @@ class ElymBotSessionService internal constructor(
                 persona = execution.persona,
                 primaryModel = primary.selection,
                 visionModel = vision?.selection,
-                currentInput = execution.scheduledRun?.let { scheduledRun ->
+                currentInput = execution.restoredInput?.restoreCurrentInput { path ->
+                    repository.assets.file(path).readBytes()
+                } ?: execution.scheduledRun?.let { scheduledRun ->
                     scheduledTaskCurrentInput(scheduledRun.origin, content)
                 } ?: ModelMessage(ModelRole.USER, content),
                 toolScope = if (execution.sessionKind == SESSION_KIND_MAIN) ToolScope.MAIN_SESSION else ToolScope.PERSONA_SESSION,
                 toolSources = toolSources(),
                 toolRegistrations = requestToolRegistrations,
                 toolAccessPolicy = toolAccessPolicy,
-                inputMessage = AgentMessage(
+                inputMessage = execution.restoredInput?.inputMessage ?: AgentMessage(
                     messageId = user.id,
                     origin = platformRoute?.let { it.toOriginRoute() } ?: MessageRoute(
                         channelId = if (execution.scheduledRun == null) APP_CHANNEL_ID else SCHEDULED_TASK_CHANNEL_ID,
@@ -5322,13 +5539,22 @@ class ElymBotSessionService internal constructor(
                     isScheduledTurn = execution.scheduledRun != null,
                     isPlatformTurn = execution.platformInboxId != null,
                 ),
-                supplementalContext = supplementalContext,
-                localTimeZoneId = if (timeAwarenessForTurn) ZoneId.systemDefault().id else null,
+                supplementalContext = execution.restoredInput?.supplementalContext ?: supplementalContext,
+                localTimeZoneId = if (execution.restoredInput != null) execution.restoredInput.localTimeZoneId
+                    else if (timeAwarenessForTurn) ZoneId.systemDefault().id else null,
                 toolResultStore = toolResultFileStore,
                 turnInitiator = execution.turnInitiator,
             )
             var finished: AgentEvent.Finished? = null
-            agentRuntime.run(request).takeWhile { event ->
+            val imagePaths = execution.restoredInput?.inputParts
+                ?.filterIsInstance<com.elymbot.android.data.SessionContinuationInputPart.Image>()
+                ?.map { it.resourceId } ?: user.attachments.map { it.privatePath }
+            repository.continuationStore.register(request, imagePaths, execution.platformInboxId)
+            val events = if (execution.restoredInput != null) {
+                (agentRuntime as? AgentRuntimeContinuation)?.resume(request)
+                    ?: throw IllegalStateException("Continuation runtime is unavailable")
+            } else agentRuntime.run(request)
+            events.takeWhile { event ->
                 if (!event.belongsTo(execution)) {
                     return@takeWhile true
                 }
@@ -5373,6 +5599,7 @@ class ElymBotSessionService internal constructor(
                 terminalStatus = TURN_STATUS_STOPPED
                 retryable = false
             } else {
+                cancelledWithoutStop = true
                 terminalStatus = TURN_STATUS_INTERRUPTED
                 failureKind = AgentFailureKind.STREAM_INTERRUPTED.name
                 retryable = true
@@ -5392,13 +5619,16 @@ class ElymBotSessionService internal constructor(
             uiIssue = failure.toUiIssue()
         } finally {
             withContext(NonCancellable) {
+                val preserve = cancelledWithoutStop && !execution.stopRequested && hasSuspendedContinuation(execution)
+                repository.continuationStore.unregister(execution.executionKey())
                 finalizeExecution(
                     execution = execution,
-                    status = terminalStatus,
+                    status = if (preserve) null else terminalStatus,
                     failureKind = failureKind,
                     retryable = retryable,
                     issue = uiIssue,
                     successfulSilence = successfulSilence,
+                    preserveContinuation = preserve,
                 )
             }
         }
@@ -5520,6 +5750,9 @@ class ElymBotSessionService internal constructor(
             if (turn.status != TURN_STATUS_RUNNING || turn.executionId != execution.executionId || turn.attemptId != execution.attemptId) {
                 return@withTransaction false
             }
+            repository.continuationStore.summary(execution.sessionId)?.takeIf {
+                it.executionKey == execution.executionKey()
+            }?.let { repository.continuationStore.discard(it.executionKey, it.checkpointId) }
             repository.database.turnDao().update(
                 turn.copy(
                     status = status,
@@ -5586,6 +5819,7 @@ class ElymBotSessionService internal constructor(
         issue: UiIssue?,
         sessionLockHeld: Boolean = false,
         successfulSilence: Boolean = false,
+        preserveContinuation: Boolean = false,
     ) {
         if (!execution.finalizationStarted.compareAndSet(false, true)) return
         var finishFailure: Throwable? = null
@@ -5607,7 +5841,7 @@ class ElymBotSessionService internal constructor(
                     }
                 }
             }
-            if (execution.scheduledRun != null) {
+            if (!preserveContinuation && execution.scheduledRun != null) {
                 try {
                     finishScheduledRun(execution)
                 } catch (failure: Throwable) {
@@ -5620,17 +5854,21 @@ class ElymBotSessionService internal constructor(
             } finally {
                 activeExecutions.remove(execution.sessionId, execution)
                 try {
-                    execution.toolResultSessionProtection.release()
+                    if (preserveContinuation) {
+                        suspendedSessionProtections[execution.sessionId] = execution.toolResultSessionProtection
+                    } else {
+                        execution.toolResultSessionProtection.release()
+                    }
                 } finally {
                     clearExecutionSnapshot(execution)
                     liveExecutions.update { current ->
                         val state = current[execution.sessionId]
                         if (state?.belongsTo(execution) == true) current - execution.sessionId else current
                     }
-                    if (execution.sessionId == MAIN_SESSION_ID) {
+                    if (!preserveContinuation && execution.sessionId == MAIN_SESSION_ID) {
                         scope.launch { drainScheduledTaskRuns() }
                     }
-                    if (execution.platformInboxId != null) {
+                    if (!preserveContinuation && execution.platformInboxId != null) {
                         scope.launch { drainAllPlatformInboundQueues() }
                     }
                 }
@@ -6505,7 +6743,11 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    private suspend fun runSnapshot(session: ConversationEntity, retry: TurnEntity? = null): RunSnapshot {
+    private suspend fun runSnapshot(
+        session: ConversationEntity,
+        retry: TurnEntity? = null,
+        restoredInput: SessionContinuationInput? = null,
+    ): RunSnapshot {
         val persona = retry?.let { PersonaPrompt(it.personaId, it.personaName, it.personaPrompt) }
             ?: repository.database.personaDao().get(session.personaId)?.let { PersonaPrompt(it.id, it.name, it.prompt) }
             ?: fail(UiIssue.InvalidInput)
@@ -6560,15 +6802,24 @@ class ElymBotSessionService internal constructor(
         }
         val primary = configuredModels.first ?: fail(UiIssue.MainModelMissing)
         val vision = configuredModels.second
+        if (retry != null && (retry.visionServiceId != null || retry.visionModelId != null) && vision == null) {
+            fail(UiIssue.MainModelMissing)
+        }
         val leases = linkedMapOf<String, com.elymbot.android.data.ModelConnectionLease>()
         return try {
-            suspend fun selection(configured: ConfiguredModel): RunModel {
+            suspend fun selection(configured: ConfiguredModel, frozen: ModelSelection?): RunModel {
+                if (restoredInput != null) {
+                    require(frozen != null && frozen.reference.modelId == configured.modelId)
+                }
                 val lease = leases[configured.service.id] ?: try {
-                    connectionProvider.snapshot(
-                        configured.service.id,
-                        configured.service.baseUrl,
-                        configured.credential,
-                    )
+                    if (frozen == null) {
+                        connectionProvider.snapshot(configured.service.id, configured.service.baseUrl, configured.credential)
+                    } else {
+                        connectionProvider.restoreSnapshot(
+                            configured.service.id, configured.service.baseUrl, configured.credential,
+                            frozen.reference.serviceId,
+                        )
+                    }
                 } catch (_: CredentialVault.CredentialUnavailableException) {
                     fail(UiIssue.Authentication)
                 }?.also { leases[configured.service.id] = it } ?: run {
@@ -6576,17 +6827,18 @@ class ElymBotSessionService internal constructor(
                     fail(if (current == null) UiIssue.MainModelMissing else UiIssue.Connection)
                 }
                 val reference = ModelReference(lease.serviceId, configured.modelId)
+                require(frozen == null || frozen.reference == reference)
                 return RunModel(
                     persistedServiceId = configured.service.id,
                     modelId = configured.modelId,
                     connectionServiceId = lease.serviceId,
-                    selection = ModelSelection(reference, configured.capabilities.copy(model = reference)),
+                    selection = frozen ?: ModelSelection(reference, configured.capabilities.copy(model = reference)),
                 )
             }
             RunSnapshot(
                 persona = persona,
-                primary = selection(primary),
-                vision = vision?.let { selection(it) },
+                primary = selection(primary, restoredInput?.primaryModel),
+                vision = vision?.let { selection(it, restoredInput?.visionModel) },
                 leases = leases.values.toMutableList(),
             )
         } catch (failure: Throwable) {
@@ -7725,6 +7977,7 @@ class ElymBotSessionService internal constructor(
         val scheduledRun: ScheduledTaskRunRequest? = null,
         val platformInboxId: String? = null,
         val turnInitiator: AgentTurnInitiator? = null,
+        val restoredInput: SessionContinuationInput? = null,
         val toolResultSessionProtection: ToolResultSessionProtectionLease,
     ) {
         @Volatile var answeredHistoryInputTurnSequences: Set<Long> = emptySet()

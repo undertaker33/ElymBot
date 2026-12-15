@@ -27,9 +27,12 @@ import com.elymbot.android.ui.ModelRole as UiModelRole
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentContinuationCheckpoint
+import com.elymbot.core.contract.AgentContinuationSuspension
 import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
+import com.elymbot.core.contract.AgentRuntimeContinuation
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.MessageRoute
@@ -93,6 +96,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
@@ -113,6 +117,122 @@ import org.json.JSONObject
 
 @RunWith(AndroidJUnit4::class)
 class ScheduledTaskHostIntegrationTest {
+    @Test
+    fun deferredContinuationWakesWhenTheSameInstallationBecomesActive() = runBlocking {
+        assumeTrue(
+            "Run only when the signed scheduled-task probe is available.",
+            InstrumentationRegistry.getArguments().getString("t02ScheduleProbe") == "true",
+        )
+        val base = InstrumentationRegistry.getInstrumentation().targetContext
+        val isolatedFiles = File(base.cacheDir, "scheduled-restore-${UUID.randomUUID()}")
+        check(isolatedFiles.mkdirs())
+        val context = IsolatedPluginContext(base, isolatedFiles)
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries().build()
+        val initialManager = PluginRuntimeManager(context)
+        val restoredManager = PluginRuntimeManager(context)
+        val firstScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var service: ElymBotSessionService? = null
+        try {
+            val artifacts = File(base.cacheDir, "t02-scheduled-probe")
+            val key = KeyFactory.getInstance("RSA")
+                .generatePublic(X509EncodedKeySpec(File(artifacts, "probe-publisher-public.der").readBytes()))
+            val expectation = PluginPackageExpectation(
+                publisherId = "synthetic.elymbot.tests", pluginId = "scheduled-tasks", version = "0.0.1-probe",
+                hostApi = "host-api-test-1", supportedAbis = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"),
+                trustedPublisherKey = key,
+            )
+            initialManager.restore { null }
+            val identity = initialManager.install(File(artifacts, "scheduled-tasks-probe.elymbot-plugin"), expectation)
+                .installationIdentity
+            val repository = ElymBotDataRepository(context, database)
+            database.personaDao().insert(PersonaEntity(
+                "scheduled-restore-persona", "Persona", "", "", "", false, null, 0, 0.5f, 0.5f, 0.5f, 0.5f, 0,
+            ))
+            repository.initialize()
+            val main = requireNotNull(database.conversationDao().getMain())
+            database.modelConfigurationDao().upsertService(
+                ModelServiceEntity("probe-model", "test", "Probe", "https://unused.invalid/v1", "model", "[]"),
+            )
+            database.modelConfigurationDao().upsertAssignment(ModelAssignmentEntity(UiModelRole.Text.name, "probe-model", "model"))
+            val runId = "claimed-${UUID.randomUUID()}"
+            database.scheduledTaskRunInboxDao().insertIfAbsent(ScheduledTaskRunInboxEntity(
+                runId = runId, taskId = "task", occurrenceId = null, scheduleRevision = 1,
+                plannedAtEpochMillis = null, triggeredAtEpochMillis = 1, title = "Task", prompt = "Run task",
+                timeZoneId = "UTC", origin = ScheduledTaskRunOrigin.MANUAL.name,
+                installationPluginId = identity.pluginId, installationInstanceId = identity.instanceId,
+                status = SCHEDULED_RUN_STATUS_CLAIMED, updatedAtEpochMillis = 1,
+            ))
+            val firstEntered = CompletableDeferred<AgentRequest>()
+            val runtime = AgentRuntime { request ->
+                flow {
+                    val checkpoint = AgentContinuationCheckpoint(
+                        checkpointId = UUID.randomUUID().toString(), executionKey = request.executionKey,
+                        turnInitiator = request.turnInitiator, requestFingerprint = "synthetic-host-checkpoint",
+                        suspension = AgentContinuationSuspension.PAUSED, closedBatches = emptyList(),
+                        toolBatchSummary = null, modelCallCount = 0, toolCallCount = 0, maxModelCalls = 5,
+                        maxToolCalls = 5, toolStepOrdinal = 0, replyToolAttempted = false, acceptedReplyCount = 0,
+                        acceptedReplyTextSequences = emptyList(), acceptedReplyTailSafeToClose = false,
+                        unresolvedReplyRejection = false, missingReplyCorrectionUsed = false,
+                        repairableReplyCorrectionUsed = false, replyCorrectionInstruction = null,
+                        contextRecoveryUsed = false, closeoutUsed = false, toolCloseoutFailureKind = null,
+                        consecutiveToolFailures = 0, repeatedBatchCount = 0, failureCorrectionIssued = false,
+                        stagnationCorrectionIssued = false, toolLoopCorrectionInstruction = null,
+                        recentBatchFingerprints = emptyList(), unknownEffectCallFingerprints = emptySet(),
+                        acceptedControlIds = emptyList(), pendingAskUserSubmissionId = null,
+                        pendingAskUserDeliveryConfirmed = false, lastDeliveredAskUserSubmissionId = null,
+                    )
+                    check(repository.continuationStore.commit(checkpoint))
+                    firstEntered.complete(request)
+                    awaitCancellation()
+                }
+            }
+            val firstService = ElymBotSessionService(
+                context, repository, RoomModelServiceConnectionProvider(repository), UnusedModelGateway,
+                runtime, DefaultSlashCommandParser(), scheduledTaskHost = ScheduledTaskHost(repository, initialManager, RecordingScheduler()),
+                pluginRuntimeManager = initialManager, scope = firstScope,
+            )
+            service = firstService
+            withTimeout(10_000) { firstEntered.await() }
+            firstScope.coroutineContext[Job]?.cancelAndJoin()
+            assertNotNull(repository.continuationStore.summary(main.id))
+            val restoredRepository = ElymBotDataRepository(context, database, historyStore = repository.historyStore)
+            val entered = CompletableDeferred<AgentRequest>()
+            val resumedRuntime = object : AgentRuntime, AgentRuntimeContinuation {
+                override fun run(request: AgentRequest) = flow<AgentEvent> { error("Unexpected new run") }
+                override fun resume(request: AgentRequest) = flow<AgentEvent> {
+                    entered.complete(request)
+                    awaitCancellation()
+                }
+            }
+            val host = ScheduledTaskHost(restoredRepository, restoredManager, RecordingScheduler())
+            val sessionService = ElymBotSessionService(
+                context, restoredRepository, RoomModelServiceConnectionProvider(restoredRepository), UnusedModelGateway,
+                resumedRuntime, DefaultSlashCommandParser(), scheduledTaskHost = host,
+                pluginRuntimeManager = restoredManager, scope = scope,
+            )
+            service = sessionService
+            sessionService.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+            assertEquals(SCHEDULED_RUN_STATUS_RUNNING, database.scheduledTaskRunInboxDao().get(runId)?.status)
+            assertEquals(AgentContinuationSuspension.PAUSED, restoredRepository.continuationStore.summary(main.id)?.suspension)
+            assertFalse(entered.isCompleted)
+            restoredManager.restore { expectation }
+            sessionService.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+            val request = withTimeout(10_000) { entered.await() }
+            assertEquals(main.id, request.sessionId)
+            assertEquals(runId, request.inputMessage?.origin?.conversationId)
+            assertEquals(SCHEDULED_RUN_STATUS_RUNNING, database.scheduledTaskRunInboxDao().get(runId)?.status)
+        } finally {
+            service?.let { runCatching { it.stop("main") } }
+            firstScope.coroutineContext[Job]?.cancelAndJoin()
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            runCatching { restoredManager.uninstall("scheduled-tasks", deleteData = true) }
+            database.close()
+            isolatedFiles.deleteRecursively()
+        }
+    }
+
     @Test
     fun signedUiCapabilityLoadsAndPreservesGuideChoice() = runBlocking<Unit> {
         assumeTrue(InstrumentationRegistry.getArguments().getString("t02ScheduleUiProbe") == "true")

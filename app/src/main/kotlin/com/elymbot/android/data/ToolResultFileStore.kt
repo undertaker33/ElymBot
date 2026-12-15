@@ -45,6 +45,7 @@ internal class ToolResultFileStore(
     rootDirectory: File,
     private val sessionExists: suspend (String) -> Boolean,
     private val policy: ToolResultPolicy = ToolResultPolicy(),
+    private val sessionSuspended: suspend (String) -> Boolean = { false },
 ) : ToolResultStore {
     private val rootPath = rootDirectory.absoluteFile.toPath().normalize()
     private val operationMutex = Mutex()
@@ -55,6 +56,7 @@ internal class ToolResultFileStore(
     private val pendingQuotaReclamations = ConcurrentHashMap<String, QuotaReclamationRequest>()
     private val activeReadLock = Any()
     private val activeReadReferences = mutableMapOf<String, Int>()
+    private val pendingRollbackSessions = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var cacheCleanupCoordinator: CacheCleanupCoordinator? = null
@@ -63,7 +65,15 @@ internal class ToolResultFileStore(
         require(rootPath != rootPath.root) { "Tool result root must not be a filesystem root." }
     }
 
-    override suspend fun persist(sessionId: String, content: String): ToolResultReference = operationMutex.withLock {
+    override suspend fun persist(sessionId: String, content: String): ToolResultReference =
+        persistResult(sessionId, null, content)
+
+    override suspend fun persist(sessionId: String, turnSequence: Long, content: String): ToolResultReference {
+        require(turnSequence > 0)
+        return persistResult(sessionId, turnSequence, content)
+    }
+
+    private suspend fun persistResult(sessionId: String, turnSequence: Long?, content: String): ToolResultReference = operationMutex.withLock {
         val pendingPath = java.util.concurrent.atomic.AtomicReference<Path?>(null)
         try {
             validateSessionId(sessionId)
@@ -121,7 +131,7 @@ internal class ToolResultFileStore(
                 pendingPath.set(temporaryDirectory)
                 assertSafePath(temporaryDirectory)
                 writeDurable(temporaryDirectory.resolve(CONTENT_FILE), prepared.bytes)
-                val metadata = metadataJson(sessionId, ref, prepared.sizeBytes, prepared.sha256)
+                val metadata = metadataJson(sessionId, ref, prepared.sizeBytes, prepared.sha256, turnSequence)
                 writeDurable(temporaryDirectory.resolve(METADATA_FILE), metadata.toByteArray(StandardCharsets.UTF_8))
 
                 val publishedDirectory = resultsPath.resolve(ref)
@@ -161,6 +171,7 @@ internal class ToolResultFileStore(
             }
         } finally {
             releaseReadReference(resourceId)
+            retryPendingRollbackAfterRead(sessionId)
             retryPendingQuotaReclamation(sessionId)
         }
     }
@@ -235,6 +246,7 @@ internal class ToolResultFileStore(
                 if (references == 1) {
                     activeSessionProtections.remove(sessionId)
                     activeSessionStartedAtMillis.remove(sessionId)
+                    withContext(Dispatchers.IO) { retryPendingRollbacksSafely(sessionId) }
                     val request = pendingQuotaReclamations[sessionId]
                     if (request != null) {
                         try {
@@ -255,19 +267,96 @@ internal class ToolResultFileStore(
         }
     }
 
+    /** Marks only results owned by truncated turns and absent from the retained history. */
+    internal suspend fun reclaimAfterRestore(
+        sessionId: String,
+        boundaryTurnSequence: Long,
+        retainedReferences: Set<String>,
+    ) = operationMutex.withLock {
+        validateSessionId(sessionId)
+        require(boundaryTurnSequence >= 0)
+        withContext(Dispatchers.IO) {
+            val candidates = findSessionQuotaCandidates(sessionId, sessionResultsPath(sessionId))
+            for (candidate in candidates) {
+                val metadata = candidate.metadata ?: continue
+                val sequence = metadata.turnSequence ?: continue
+                if (sequence <= boundaryTurnSequence || candidate.ref in retainedReferences) continue
+                if (!metadata.rollbackPending) {
+                    writePendingRollbackMetadata(candidate.path, metadata)
+                }
+                pendingRollbackSessions.add(sessionId)
+            }
+            retryPendingRollbacksSafely(sessionId)
+        }
+    }
+
+    /** Recovers pending markers after process restart without reapplying an old boundary. */
+    internal suspend fun reclaimPendingRollbacks() = operationMutex.withLock {
+        withContext(Dispatchers.IO) {
+            findCacheCleanupCandidates().asSequence().filterNot { it.temporary }
+                .filter { candidate ->
+                    try {
+                        readResultMetadata(candidate.sessionId, candidate.ref).rollbackPending
+                    } catch (_: Exception) {
+                        false
+                    }
+                }.map { it.sessionId }.distinct().forEach { sessionId ->
+                    pendingRollbackSessions.add(sessionId)
+                    retryPendingRollbacksSafely(sessionId)
+                }
+        }
+    }
+
+    private fun writePendingRollbackMetadata(path: Path, metadata: ResultMetadata) {
+        val temporary = path.parent.resolve("$TEMP_PREFIX${UUID.randomUUID().toString().replace("-", "")}")
+        assertSafePath(temporary)
+        Files.createDirectory(temporary)
+        try {
+            val file = temporary.resolve(METADATA_FILE)
+            val json = metadataJson(
+                metadata.sessionId, metadata.ref, metadata.sizeBytes, metadata.sha256,
+                metadata.turnSequence, rollbackPending = true,
+            )
+            writeDurable(file, json.toByteArray(StandardCharsets.UTF_8))
+            Files.move(file, path.resolve(METADATA_FILE), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            deleteTreeNoFollow(temporary)
+        }
+    }
+
+    /** Called with the store gate held. Failed or protected entries remain marked on disk. */
+    private suspend fun retryPendingRollbacksSafely(sessionId: String) {
+        if (sessionId !in pendingRollbackSessions) return
+        try {
+            if (isSessionProtected(sessionId)) return
+            val candidates = findSessionQuotaCandidates(sessionId, sessionResultsPath(sessionId))
+            var remaining = false
+            for (candidate in candidates) {
+                if (candidate.metadata?.rollbackPending != true) continue
+                if (deleteIfNotReading(sessionId, candidate.ref, candidate.path) == null) remaining = true
+            }
+            if (!remaining) pendingRollbackSessions.remove(sessionId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The durable marker allows another cleanup opportunity to retry.
+        }
+    }
+
     /** Runs under the same gate as publish, read, session protection and session deletion. */
     internal suspend fun cleanCache(protectedResourceIds: Set<String>): CacheCleanupResult = operationMutex.withLock {
         val candidates = withContext(Dispatchers.IO) { findCacheCleanupCandidates() }
+        val sessionProtections = mutableMapOf<String, Boolean>()
         var removedItems = 0
         var reclaimedBytes = 0L
         var protectedItems = 0
         for (candidate in candidates) {
             currentCoroutineContext().ensureActive()
-            if (isProtectedCleanupCandidate(candidate, protectedResourceIds)) {
+            if (isProtectedCleanupCandidate(candidate, protectedResourceIds, sessionProtections)) {
                 protectedItems += 1
                 continue
             }
-            val deletedBytes = withContext(Dispatchers.IO) { deleteCacheCandidate(candidate.path) }
+            val deletedBytes = withContext(Dispatchers.IO) { deleteIfNotReading(candidate.sessionId, candidate.ref, candidate.path, candidate.temporary) }
             if (deletedBytes != null) {
                 removedItems += 1
                 reclaimedBytes = saturatingAdd(reclaimedBytes, deletedBytes)
@@ -283,6 +372,7 @@ internal class ToolResultFileStore(
     /** Inspects the same candidates and protections as cleanup without changing the filesystem. */
     internal suspend fun inspectCache(protectedResourceIds: Set<String>): CacheOwnerUsage = operationMutex.withLock {
         val candidates = withContext(Dispatchers.IO) { findCacheCleanupCandidates() }
+        val sessionProtections = mutableMapOf<String, Boolean>()
         val coroutineContext = currentCoroutineContext()
         var reclaimableItems = 0
         var reclaimableBytes = 0L
@@ -291,7 +381,7 @@ internal class ToolResultFileStore(
 
         for (candidate in candidates) {
             coroutineContext.ensureActive()
-            val protected = isProtectedCleanupCandidate(candidate, protectedResourceIds)
+            val protected = isProtectedCleanupCandidate(candidate, protectedResourceIds, sessionProtections)
             val bytes = withContext(Dispatchers.IO) { measureCacheCandidate(candidate.path, coroutineContext) }
                 ?: continue
             if (protected) {
@@ -311,14 +401,52 @@ internal class ToolResultFileStore(
         )
     }
 
-    private fun isProtectedCleanupCandidate(
+    private suspend fun isProtectedCleanupCandidate(
         candidate: CacheCleanupCandidate,
         protectedResourceIds: Set<String>,
+        sessionProtections: MutableMap<String, Boolean>,
     ): Boolean {
         if (candidate.temporary) return false
         val resourceId = ToolResultFileCacheCleanupOwner.resourceId(candidate.sessionId, candidate.ref)
         return resourceId in protectedResourceIds || isReadReferenceActive(resourceId) ||
-            (activeSessionProtections[candidate.sessionId] ?: 0) > 0
+            sessionProtections.getOrPut(candidate.sessionId) { isSessionProtected(candidate.sessionId) }
+    }
+
+    private suspend fun isSessionProtected(sessionId: String): Boolean {
+        if ((activeSessionProtections[sessionId] ?: 0) > 0) return true
+        return try {
+            sessionSuspended(sessionId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun deleteIfNotReading(sessionId: String, ref: String, path: Path, temporary: Boolean = false): Long? {
+        if (temporary) return deleteCacheCandidate(path)
+        val resourceId = ToolResultFileCacheCleanupOwner.resourceId(sessionId, ref)
+        var detached: Path? = null
+        synchronized(activeReadLock) {
+            if ((activeReadReferences[resourceId] ?: 0) > 0) return null
+            val retire = {
+                assertSafePath(path)
+                val target = path.parent.resolve("$TEMP_PREFIX${UUID.randomUUID().toString().replace("-", "")}")
+                assertSafePath(target)
+                Files.move(path, target, StandardCopyOption.ATOMIC_MOVE)
+                detached = target
+            }
+            val coordinator = cacheCleanupCoordinator
+            if (coordinator == null) retire()
+            else if (!coordinator.retireIfUnleased(cacheCleanupOwner.cleanupOwnerId, resourceId, retire)) return null
+        }
+        // Detachment is atomic. A failed recursive deletion leaves only a temporary tree.
+        val target = detached ?: return null
+        return try {
+            deleteCacheCandidate(target)
+        } catch (_: IOException) {
+            0L
+        }
     }
 
     /** Runs a session-delete transaction and removes its result trees before releasing the store gate. */
@@ -388,7 +516,18 @@ internal class ToolResultFileStore(
             throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
         }
 
-        val metadataText = decodeMetadata(readNoFollow(entryDirectory.resolve(METADATA_FILE), MAX_METADATA_BYTES))
+        val metadata = readResultMetadata(sessionId, ref)
+
+        val bytes = readNoFollow(entryDirectory.resolve(CONTENT_FILE), policy.singleResultHardCapBytes)
+        if (bytes.size.toLong() != metadata.sizeBytes || sha256(bytes) != metadata.sha256) {
+            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+        }
+        return StoredResult(bytes, metadata)
+    }
+
+    private fun readResultMetadata(sessionId: String, ref: String): ResultMetadata {
+        val path = sessionResultsPath(sessionId).resolve(ref).resolve(METADATA_FILE)
+        val metadataText = decodeMetadata(readNoFollow(path, MAX_METADATA_BYTES))
         val metadata = parseMetadata(metadataText)
             ?: throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
         if (metadata.sessionId != sessionId || metadata.ref != ref ||
@@ -396,12 +535,7 @@ internal class ToolResultFileStore(
         ) {
             throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
         }
-
-        val bytes = readNoFollow(entryDirectory.resolve(CONTENT_FILE), policy.singleResultHardCapBytes)
-        if (bytes.size.toLong() != metadata.sizeBytes || sha256(bytes) != metadata.sha256) {
-            throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
-        }
-        return StoredResult(bytes, metadata)
+        return metadata
     }
 
     private fun measureSessionUsage(sessionId: String, resultsPath: Path): Long =
@@ -412,6 +546,7 @@ internal class ToolResultFileStore(
         sessionId: String,
         resultsPath: Path,
     ): List<SessionQuotaCandidate> {
+        assertSafePath(resultsPath)
         if (!Files.exists(resultsPath, LinkOption.NOFOLLOW_LINKS)) return emptyList()
         if (Files.isSymbolicLink(resultsPath) || !Files.isDirectory(resultsPath, LinkOption.NOFOLLOW_LINKS)) {
             throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
@@ -421,24 +556,50 @@ internal class ToolResultFileStore(
             for (entry in entries) {
                 val name = entry.fileName.toString()
                 if (name.startsWith(TEMP_PREFIX) && TEMP_REFERENCE_PATTERN.matches(name.removePrefix(TEMP_PREFIX))) {
-                    deleteTreeNoFollow(entry)
+                    try {
+                        deleteTreeNoFollow(entry)
+                    } catch (_: IOException) {
+                        // An interrupted retirement remains outside the live namespace.
+                    }
                     continue
                 }
                 if (!ToolResultReferences.isValid(name) || Files.isSymbolicLink(entry) ||
                     !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
-                ) {
-                    throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+                ) continue
+                val stored = try {
+                    readEntry(sessionId, name)
+                } catch (failure: ToolResultStoreException) {
+                    if (failure.code != ToolResultStoreErrorCode.INTEGRITY_FAILURE &&
+                        failure.code != ToolResultStoreErrorCode.NOT_FOUND
+                    ) throw failure
+                    null
                 }
-                val stored = readEntry(sessionId, name)
                 candidates += SessionQuotaCandidate(
                     ref = name,
                     path = entry,
-                    sizeBytes = stored.bytes.size.toLong(),
+                    sizeBytes = stored?.bytes?.size?.toLong() ?: measureIncompleteResult(entry),
                     lastAccessMillis = Files.getLastModifiedTime(entry, LinkOption.NOFOLLOW_LINKS).toMillis(),
+                    metadata = stored?.metadata ?: try {
+                        readResultMetadata(sessionId, name)
+                    } catch (_: ToolResultStoreException) {
+                        null
+                    },
                 )
             }
         }
         return candidates
+    }
+
+    private fun measureIncompleteResult(path: Path): Long {
+        assertSafePath(path)
+        var size = 0L
+        Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
+                if (attributes.isRegularFile) size = saturatingAdd(size, attributes.size())
+                return FileVisitResult.CONTINUE
+            }
+        })
+        return size
     }
 
     private fun rememberQuotaReclamation(
@@ -456,22 +617,19 @@ internal class ToolResultFileStore(
     }
 
     /** Reclaims only results older than the active turn and skips references with an active read. */
-    private fun reclaimSessionQuota(sessionId: String, request: QuotaReclamationRequest): Boolean {
-        if ((activeSessionProtections[sessionId] ?: 0) > 0) return false
+    private suspend fun reclaimSessionQuota(sessionId: String, request: QuotaReclamationRequest): Boolean {
+        if (isSessionProtected(sessionId)) return false
         val resultsPath = sessionResultsPath(sessionId)
         val candidates = findSessionQuotaCandidates(sessionId, resultsPath)
-            .sortedBy(SessionQuotaCandidate::lastAccessMillis)
+            .sortedWith(compareBy<SessionQuotaCandidate> { if (it.metadata?.rollbackPending == true) 0 else 1 }
+                .thenBy(SessionQuotaCandidate::lastAccessMillis))
         var usedBytes = candidates.fold(0L) { total, candidate -> saturatingAdd(total, candidate.sizeBytes) }
         val maxUsedBytes = policy.sessionQuotaBytes - request.requiredBytes
 
         for (candidate in candidates) {
             if (usedBytes <= maxUsedBytes) break
-            if (candidate.lastAccessMillis >= request.olderThanMillis) continue
-            val resourceId = ToolResultFileCacheCleanupOwner.resourceId(sessionId, candidate.ref)
-            val deletedBytes = synchronized(activeReadLock) {
-                if ((activeReadReferences[resourceId] ?: 0) > 0) null
-                else deleteCacheCandidate(candidate.path)
-            }
+            if (candidate.metadata?.rollbackPending != true && candidate.lastAccessMillis >= request.olderThanMillis) continue
+            val deletedBytes = deleteIfNotReading(sessionId, candidate.ref, candidate.path)
             if (deletedBytes != null) usedBytes = (usedBytes - candidate.sizeBytes).coerceAtLeast(0L)
         }
         return usedBytes <= maxUsedBytes
@@ -518,6 +676,13 @@ internal class ToolResultFileStore(
                     // Keep the request for the next safe cleanup opportunity.
                 }
             }
+        }
+    }
+
+    private suspend fun retryPendingRollbackAfterRead(sessionId: String) {
+        if (sessionId !in pendingRollbackSessions) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            operationMutex.withLock { retryPendingRollbacksSafely(sessionId) }
         }
     }
 
@@ -637,16 +802,30 @@ internal class ToolResultFileStore(
     private fun parseMetadata(value: String): ResultMetadata? {
         val match = METADATA_PATTERN.matchEntire(value) ?: return null
         val size = match.groupValues[3].toLongOrNull() ?: return null
+        val sequence = match.groupValues[5].takeIf { it.isNotEmpty() }?.let { it.toLongOrNull() ?: return null }
         return ResultMetadata(
             sessionId = match.groupValues[1],
             ref = match.groupValues[2],
             sizeBytes = size,
             sha256 = match.groupValues[4],
+            turnSequence = sequence,
+            rollbackPending = match.groupValues[6].isNotEmpty(),
         )
     }
 
-    private fun metadataJson(sessionId: String, ref: String, sizeBytes: Long, sha256: String): String =
-        """{"session_id":"$sessionId","ref":"$ref","size_bytes":$sizeBytes,"sha256":"$sha256"}"""
+    private fun metadataJson(
+        sessionId: String,
+        ref: String,
+        sizeBytes: Long,
+        sha256: String,
+        turnSequence: Long? = null,
+        rollbackPending: Boolean = false,
+    ): String = buildString {
+        append("""{"session_id":"$sessionId","ref":"$ref","size_bytes":$sizeBytes,"sha256":"$sha256"""")
+        if (turnSequence != null) append(",\"turn_sequence\":$turnSequence")
+        if (rollbackPending) append(",\"rollback_pending\":true")
+        append('}')
+    }
 
     private fun deleteTreeNoFollow(path: Path) {
         assertUnderRoot(path)
@@ -793,6 +972,8 @@ internal class ToolResultFileStore(
         val ref: String,
         val sizeBytes: Long,
         val sha256: String,
+        val turnSequence: Long?,
+        val rollbackPending: Boolean,
     )
 
     private data class StoredResult(
@@ -810,6 +991,7 @@ internal class ToolResultFileStore(
         val path: Path,
         val sizeBytes: Long,
         val lastAccessMillis: Long,
+        val metadata: ResultMetadata?,
     )
 
     private data class CacheCleanupCandidate(
@@ -829,7 +1011,7 @@ internal class ToolResultFileStore(
         private val SESSION_ID_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
         private val TEMP_REFERENCE_PATTERN = Regex(ToolResultReferences.REF_PATTERN)
         private val METADATA_PATTERN = Regex(
-            """\{"session_id":"([A-Za-z0-9][A-Za-z0-9._-]{0,127})","ref":"([0-9a-f]{32})","size_bytes":(0|[1-9][0-9]*),"sha256":"([0-9a-f]{64})"\}""",
+            """\{"session_id":"([A-Za-z0-9][A-Za-z0-9._-]{0,127})","ref":"([0-9a-f]{32})","size_bytes":(0|[1-9][0-9]*),"sha256":"([0-9a-f]{64})"(?:,"turn_sequence":([1-9][0-9]*))?(,"rollback_pending":true)?\}""",
         )
     }
 }

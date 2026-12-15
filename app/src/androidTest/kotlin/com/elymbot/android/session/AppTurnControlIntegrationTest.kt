@@ -25,6 +25,7 @@ import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.contract.CapabilityStatus
+import com.elymbot.core.contract.AgentContinuationSuspension
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelFinishReason
@@ -48,6 +49,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.Job
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -56,6 +60,264 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class AppTurnControlIntegrationTest {
+    @Test
+    fun missingPinnedVisionServiceInterruptsRestorationBeforeModelRequest() = runBlocking {
+        val gateway = PausingTurnControlModelGateway()
+        val firstScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(gateway, firstScope)
+        val secondScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val sessionId = fixture.mainSessionId
+        try {
+            val config = fixture.database.modelConfigurationDao()
+            val visionId = "vision-${UUID.randomUUID()}"
+            config.upsertService(ModelServiceEntity(visionId, "test", "Vision", "https://vision.invalid/v1", "vision", "[]"))
+            config.upsertAssignment(ModelAssignmentEntity(UiModelRole.Vision.name, visionId, "vision"))
+            fixture.service.send(sessionId, "Pinned vision", null)
+            withTimeout(10_000) { gateway.firstRequest.await() }
+            withTimeout(10_000) { fixture.service.conversation(sessionId).first { it.canPauseTurn } }
+            fixture.service.pauseTurn(sessionId)
+            withTimeout(10_000) { fixture.service.conversation(sessionId).first { it.canResumeTurn } }
+            firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
+            config.deleteService(visionId)
+
+            val repository = ElymBotDataRepository(
+                ApplicationProvider.getApplicationContext<Context>(), fixture.database, historyStore = fixture.history,
+            )
+            val restoredGateway = PausingTurnControlModelGateway()
+            val runtime = ReActAgentRuntime(
+                restoredGateway, ContextCompiler(fixture.history, fixture.history, restoredGateway), fixture.history,
+                continuationStore = repository.continuationStore,
+            )
+            val service = ElymBotSessionService(
+                ApplicationProvider.getApplicationContext(), repository, RoomModelServiceConnectionProvider(repository),
+                restoredGateway, runtime, DefaultSlashCommandParser(), scope = secondScope,
+            )
+            withTimeout(10_000) {
+                while (fixture.database.turnDao().latest(sessionId)?.status == "RUNNING") delay(20)
+            }
+            assertEquals("INTERRUPTED", fixture.database.turnDao().latest(sessionId)?.status)
+            assertEquals(null, repository.continuationStore.summary(sessionId))
+            assertFalse(restoredGateway.firstRequest.isCompleted)
+        } finally {
+            firstScope.cancel()
+            secondScope.cancel()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pendingAskDeliveryIsReconciledWithoutResubmittingAfterRestart() = runBlocking {
+        val firstScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(ConcurrentAskUserModelGateway(), firstScope)
+        val sessionId = fixture.mainSessionId
+        val secondScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var restoredService: ElymBotSessionService? = null
+        try {
+            fixture.service.send(sessionId, ASK_USER_SESSION_MARKER, null)
+            withTimeout(10_000) { fixture.service.conversation(sessionId).first { it.canAnswerAskUser } }
+            val store = fixture.repository.continuationStore
+            val slot = requireNotNull(store.summary(sessionId))
+            val checkpoint = requireNotNull(store.read(slot.executionKey))
+            val questionId = requireNotNull(checkpoint.lastDeliveredAskUserSubmissionId)
+            assertTrue(store.commit(checkpoint.copy(
+                checkpointId = UUID.randomUUID().toString(),
+                suspension = AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING,
+                pendingAskUserSubmissionId = questionId,
+                pendingAskUserDeliveryConfirmed = false,
+                lastDeliveredAskUserSubmissionId = null,
+            )))
+            firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
+            assertEquals(AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING, store.summary(sessionId)?.suspension)
+
+            val repository = ElymBotDataRepository(
+                ApplicationProvider.getApplicationContext<Context>(), fixture.database, historyStore = fixture.history,
+            )
+            val gateway = PausingTurnControlModelGateway()
+            val runtime = ReActAgentRuntime(
+                gateway, ContextCompiler(fixture.history, fixture.history, gateway), fixture.history,
+                continuationStore = repository.continuationStore,
+            )
+            val service = ElymBotSessionService(
+                ApplicationProvider.getApplicationContext(), repository, RoomModelServiceConnectionProvider(repository),
+                gateway, runtime, DefaultSlashCommandParser(), scope = secondScope,
+            )
+            restoredService = service
+            withTimeout(10_000) { service.conversation(sessionId).first { it.canAnswerAskUser } }
+            val restored = requireNotNull(repository.continuationStore.summary(sessionId))
+            assertEquals(slot.executionKey, restored.executionKey)
+            assertEquals(AgentContinuationSuspension.WAITING_FOR_ANSWER, restored.suspension)
+            assertFalse(gateway.firstRequest.isCompleted)
+            assertEquals(1, fixture.history.messages(sessionId).count { it.id == questionId })
+            service.stop(sessionId)
+            assertEquals(null, repository.continuationStore.summary(sessionId))
+        } finally {
+            restoredService?.let { runCatching { it.stop(sessionId) } }
+            firstScope.cancel()
+            secondScope.cancel()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun dedicatedLocalRetryRestoresItsOriginalInitiatorAfterPause() = runBlocking {
+        val gateway = PausingTurnControlModelGateway()
+        val firstScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(gateway, firstScope)
+        val sessionId = fixture.service.newSession(fixture.personaId)
+        val secondScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var restoredService: ElymBotSessionService? = null
+        try {
+            fixture.service.send(sessionId, "Dedicated retry", null)
+            withTimeout(10_000) { gateway.firstRequest.await() }
+            fixture.service.stop(sessionId)
+            val stopped = requireNotNull(fixture.database.turnDao().latest(sessionId))
+            fixture.database.turnDao().update(stopped.copy(status = "INTERRUPTED", retryable = true))
+            fixture.service.retry(sessionId)
+            withTimeout(10_000) { gateway.secondRequest.await() }
+            withTimeout(10_000) { fixture.service.conversation(sessionId).first { it.canPauseTurn } }
+            fixture.service.pauseTurn(sessionId)
+            withTimeout(10_000) { fixture.service.conversation(sessionId).first { it.canResumeTurn } }
+            val slot = requireNotNull(fixture.repository.continuationStore.summary(sessionId))
+            val checkpoint = requireNotNull(fixture.repository.continuationStore.read(slot.executionKey))
+            assertEquals(sessionId, checkpoint.turnInitiator?.route?.conversationId)
+            firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
+
+            val repository = ElymBotDataRepository(
+                ApplicationProvider.getApplicationContext<Context>(), fixture.database, historyStore = fixture.history,
+            )
+            val restoredGateway = PausingTurnControlModelGateway()
+            val runtime = ReActAgentRuntime(
+                restoredGateway, ContextCompiler(fixture.history, fixture.history, restoredGateway), fixture.history,
+                continuationStore = repository.continuationStore,
+            )
+            val service = ElymBotSessionService(
+                ApplicationProvider.getApplicationContext(), repository, RoomModelServiceConnectionProvider(repository),
+                restoredGateway, runtime, DefaultSlashCommandParser(), scope = secondScope,
+            )
+            restoredService = service
+            withTimeout(10_000) { service.conversation(sessionId).first { it.canResumeTurn } }
+            assertEquals(slot.executionKey.executionId, fixture.database.turnDao().latest(sessionId)?.executionId)
+            service.resumeTurn(sessionId)
+            withTimeout(10_000) { restoredGateway.firstRequest.await() }
+            service.stop(sessionId)
+        } finally {
+            restoredService?.let { runCatching { it.stop(sessionId) } }
+            firstScope.cancel()
+            secondScope.cancel()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoredPauseCanResumeAndCommitAnotherPauseOnTheSameTurn() = runBlocking {
+        val gateway = PausingTurnControlModelGateway()
+        val firstScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(gateway, firstScope)
+        val sessionId = fixture.mainSessionId
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val secondScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var restoredService: ElymBotSessionService? = null
+        try {
+            fixture.service.send(sessionId, "Recover this turn", null)
+            withTimeout(10_000) { gateway.firstRequest.await() }
+            withTimeout(10_000) { fixture.service.conversation(sessionId).first { it.canPauseTurn } }
+            fixture.service.pauseTurn(sessionId)
+            withTimeout(10_000) { fixture.service.conversation(sessionId).first { it.canResumeTurn } }
+            val turn = requireNotNull(fixture.database.turnDao().latest(sessionId))
+            val store = fixture.repository.continuationStore
+            val slot = requireNotNull(store.summary(sessionId))
+            // Cancel the host scope without issuing a user stop.
+            firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
+            assertEquals(slot, store.summary(sessionId))
+            assertEquals("RUNNING", fixture.database.turnDao().latest(sessionId)?.status)
+
+            // Run recovery from a live caller after the execution scope has closed.
+            // Calling the locked entry directly keeps the failed lazy start deterministic.
+            val restore = ElymBotSessionService::class.java.getDeclaredMethod(
+                "restoreContinuationLocked", slot.javaClass, kotlin.coroutines.Continuation::class.java,
+            ).apply { isAccessible = true }
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
+                restore.invoke(fixture.service, slot, continuation)
+            }
+            assertEquals(slot, store.summary(sessionId))
+            assertEquals("RUNNING", fixture.database.turnDao().latest(sessionId)?.status)
+
+            val repository = ElymBotDataRepository(context, fixture.database, historyStore = fixture.history)
+            val restoredGateway = PausingTurnControlModelGateway()
+            val runtime = ReActAgentRuntime(
+                restoredGateway, ContextCompiler(fixture.history, fixture.history, restoredGateway), fixture.history,
+                continuationStore = repository.continuationStore,
+            )
+            val service = ElymBotSessionService(
+                context, repository, RoomModelServiceConnectionProvider(repository), restoredGateway, runtime,
+                DefaultSlashCommandParser(), scope = secondScope,
+            )
+            restoredService = service
+            withTimeout(10_000) { service.conversation(sessionId).first { it.canResumeTurn } }
+            assertEquals(turn.executionId, fixture.database.turnDao().latest(sessionId)?.executionId)
+            service.resumeTurn(sessionId)
+            withTimeout(10_000) { restoredGateway.firstRequest.await() }
+            withTimeout(10_000) { service.conversation(sessionId).first { it.canPauseTurn } }
+            service.pauseTurn(sessionId)
+            withTimeout(10_000) { service.conversation(sessionId).first { it.canResumeTurn } }
+            val second = requireNotNull(repository.continuationStore.summary(sessionId))
+            assertEquals(slot.executionKey, second.executionKey)
+            assertTrue(slot.checkpointId != second.checkpointId)
+            service.stop(sessionId)
+            assertEquals(null, repository.continuationStore.summary(sessionId))
+            assertEquals("STOPPED", fixture.database.turnDao().latest(sessionId)?.status)
+        } finally {
+            restoredService?.let { runCatching { it.stop(sessionId) } }
+            firstScope.cancel()
+            secondScope.cancel()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoredModelLeaseRejectsConcurrentOwnersAndClearsOnClose() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(PausingTurnControlModelGateway(), scope)
+        val serviceId = requireNotNull(
+            fixture.database.modelConfigurationDao().getAssignment(UiModelRole.Text.name),
+        ).serviceId
+        try {
+            val provider = RoomModelServiceConnectionProvider(fixture.repository)
+            val baseUrl = requireNotNull(fixture.database.modelConfigurationDao().getService(serviceId)).baseUrl
+            fixture.repository.credentials.store(serviceId, "synthetic-test-credential")
+            val credential = requireNotNull(fixture.database.credentialDao().get(serviceId))
+            val original = requireNotNull(provider.snapshot(serviceId, baseUrl, credential))
+            val id = original.serviceId
+            original.close()
+            assertEquals(null, provider.resolve(id))
+            assertEquals(null, provider.restoreSnapshot(serviceId, baseUrl, null, serviceId))
+            assertEquals(null, provider.restoreSnapshot(serviceId, baseUrl, null, id))
+            val leases = (1..8).map {
+                async(Dispatchers.IO) { provider.restoreSnapshot(serviceId, baseUrl, credential, id) }
+            }.awaitAll().filterNotNull()
+            assertEquals(1, leases.size)
+            assertTrue(provider.resolve(id) != null)
+            leases.single().close()
+            assertEquals(null, provider.resolve(id))
+            val after = requireNotNull(fixture.database.credentialDao().get(serviceId))
+            assertTrue(credential.iv.contentEquals(after.iv))
+            assertTrue(credential.encryptedKey.contentEquals(after.encryptedKey))
+        } finally {
+            fixture.repository.credentials.delete(serviceId)
+            scope.cancel()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
     @Test
     fun appPauseResumeAndSteerStayOnOneTurnAndProjectSteerOnce() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -421,6 +683,7 @@ class AppTurnControlIntegrationTest {
             modelGateway = modelGateway,
             contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway),
             historyReader = historyStore,
+            continuationStore = repository.continuationStore,
         )
         val service = ElymBotSessionService(
             context = context,
@@ -433,6 +696,7 @@ class AppTurnControlIntegrationTest {
         )
         return SessionFixture(
             database = database,
+            repository = repository,
             history = historyStore,
             service = service,
             modelGateway = modelGateway,
@@ -522,6 +786,7 @@ class AppTurnControlIntegrationTest {
 
     private data class SessionFixture(
         val database: ElymBotDatabase,
+        val repository: ElymBotDataRepository,
         val history: JsonlSessionHistoryStore,
         val service: ElymBotSessionService,
         val modelGateway: ModelGateway,

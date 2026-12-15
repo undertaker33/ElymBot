@@ -54,7 +54,7 @@ class DefaultToolResultMaterializer(
 
         val expectedDigest = sha256(result.content)
         val reference = try {
-            resultStore.persist(context.sessionId, result.content)
+            resultStore.persist(context.sessionId, context.turnSequence, result.content)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: ToolResultStoreException) {

@@ -6,6 +6,10 @@ import com.elymbot.android.diagnostics.CacheCleanupOwner
 import com.elymbot.android.diagnostics.CacheCleanupResult
 import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.core.contract.ScheduledTaskRunOrigin
+import com.elymbot.core.contract.AgentExecutionKey
+import com.elymbot.core.contract.AgentContinuationSuspension
+import com.elymbot.core.contract.ToolResultReferences
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -30,6 +34,12 @@ class ElymBotDataRepository internal constructor(
 ) {
     private val initializationMutex = Mutex()
     private val historyProjectionLocks = ConcurrentHashMap<String, Mutex>()
+    internal val continuationStore = RoomSessionContinuationStore(database)
+    internal val toolResultFileStore = ToolResultFileStore(
+        rootDirectory = context.applicationContext.filesDir,
+        sessionExists = { database.conversationDao().get(it) != null },
+        sessionSuspended = { continuationStore.summary(it) != null },
+    )
     @Volatile private var initialized = false
 
     suspend fun initialize() {
@@ -86,7 +96,34 @@ class ElymBotDataRepository internal constructor(
                 if (defaults.isNotEmpty()) names.upsertAll(defaults)
 
                 val turns = database.turnDao()
+                val continuationDao = database.sessionContinuationDao()
+                val resumable = mutableSetOf<AgentExecutionKey>()
+                for (slot in continuationDao.summaries()) {
+                    val key = AgentExecutionKey(slot.sessionId, slot.executionId, slot.attemptId, slot.turnSequence)
+                    val turn = turns.get(slot.sessionId, slot.turnSequence)
+                    val valid = turn?.status == "RUNNING" && turn.executionId == key.executionId &&
+                        turn.attemptId == key.attemptId &&
+                        slot.suspension in setOf(
+                            AgentContinuationSuspension.PAUSED.name,
+                            AgentContinuationSuspension.WAITING_FOR_ANSWER.name,
+                            AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING.name,
+                        ) && try {
+                        continuationStore.read(key) != null
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (valid) {
+                        resumable += key
+                    } else {
+                        continuationDao.remove(key.sessionId, key.executionId, key.attemptId, key.turnSequence, slot.checkpointId)
+                    }
+                }
                 turns.running().forEach { turn ->
+                    if (AgentExecutionKey(turn.sessionId, turn.executionId, turn.attemptId, turn.sequence) in resumable) {
+                        return@forEach
+                    }
                     database.replyDeliveryDao().cancelPendingForAttempt(
                         sessionId = turn.sessionId,
                         executionId = turn.executionId,
@@ -113,6 +150,7 @@ class ElymBotDataRepository internal constructor(
                     }
                 }
             }
+            toolResultFileStore.reclaimPendingRollbacks()
             reconcileCheckpointProjection()
             reconcileRetiredReplyHistory()
             reconcileHistoryProjectionOutbox()
@@ -137,7 +175,12 @@ class ElymBotDataRepository internal constructor(
         withContext(NonCancellable) {
             val current = database.conversationDao().get(sessionId)
                 ?.takeIf { it.historyRestoreCheckpointId == checkpointId } ?: return@withContext emptySet()
-            val (_, removed) = historyStore.restoreCheckpoint(sessionId, checkpointId)
+            val (checkpoint, removed) = historyStore.restoreCheckpoint(sessionId, checkpointId)
+            val retainedReferences = historyStore.messages(sessionId).asSequence()
+                .flatMap { TOOL_RESULT_REFERENCE.findAll(it.text) }
+                .map { it.value }
+                .toSet()
+            toolResultFileStore.reclaimAfterRestore(sessionId, checkpoint.boundaryTurnSequence, retainedReferences)
             database.withTransaction {
                 val latest = database.conversationDao().get(current.id) ?: return@withTransaction
                 if (latest.historyRestoreCheckpointId == checkpointId) {
@@ -730,6 +773,7 @@ class ElymBotDataRepository internal constructor(
     private fun emptyCheckpointId(sessionId: String) = "empty:$sessionId"
 
     private companion object {
+        val TOOL_RESULT_REFERENCE = Regex(ToolResultReferences.REF_PATTERN)
         const val MAIN_SESSION_ID = "main"
         const val MAIN_KEY = "main"
         const val SESSION_KIND_MAIN = "MAIN"

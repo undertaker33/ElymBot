@@ -390,7 +390,20 @@ interface PlatformRouteDao {
     @Query("UPDATE platform_inbound_inbox SET status = :status, updatedAtEpochMillis = :now WHERE id = :id")
     suspend fun updateInboundStatus(id: String, status: String, now: Long): Int
 
-    @Query("UPDATE platform_inbound_inbox SET status = 'FAILED_UNKNOWN', updatedAtEpochMillis = :now WHERE status IN ('RUNNING', 'CONTROL_PENDING')")
+    @Query("""
+        UPDATE platform_inbound_inbox SET status = 'FAILED_UNKNOWN', updatedAtEpochMillis = :now
+        WHERE status IN ('RUNNING', 'CONTROL_PENDING') AND NOT (
+            status = 'RUNNING' AND EXISTS (
+                SELECT 1 FROM session_continuations sc JOIN turns t
+                ON t.sessionId = sc.sessionId AND t.sequence = sc.turnSequence
+                AND t.executionId = sc.executionId AND t.attemptId = sc.attemptId
+                WHERE sc.platformInboxId = platform_inbound_inbox.id
+                AND sc.sessionId = platform_inbound_inbox.sessionId
+                AND sc.turnSequence = platform_inbound_inbox.turnSequence
+                AND sc.suspension IN ('PAUSED', 'WAITING_FOR_ANSWER', 'ASK_USER_DELIVERY_PENDING') AND t.status = 'RUNNING'
+            )
+        )
+    """)
     suspend fun recoverRunningAsUnknown(now: Long): Int
 
     @Query(

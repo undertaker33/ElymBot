@@ -8,7 +8,6 @@ import com.elymbot.android.data.AppMainWorkspaceAccess
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
-import com.elymbot.android.data.ToolResultFileStore
 import com.elymbot.android.data.TimeAwarenessPreferences
 import com.elymbot.android.data.readOnlyTextFileToolRegistrations
 import com.elymbot.core.contract.PlatformPluginHandle
@@ -189,12 +188,9 @@ class ElymBotApplication : Application() {
         val connectionProvider = RoomModelServiceConnectionProvider(repository)
         val modelGateway = OpenAiCompatibleModelGateway(connectionProvider)
         val contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway)
-        val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyStore)
+        val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyStore, continuationStore = repository.continuationStore)
         val cleanupCoordinator = CacheCleanupCoordinator()
-        val toolResultFileStore = ToolResultFileStore(
-            rootDirectory = applicationContext.filesDir,
-            sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
-        )
+        val toolResultFileStore = repository.toolResultFileStore
         val workspaceAccess = AppMainWorkspaceAccess(repository.database) { identity, accountId, actorId ->
             pluginRuntimeManager.withActivePluginHandle(
                 identity.pluginId, identity, PlatformPluginHandle::class.java,

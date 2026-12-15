@@ -30,6 +30,126 @@ class ToolResultFileStoreTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
+    fun rollbackRemovesOnlyUnreferencedResultsFromTruncatedTurns() = runBlocking {
+        val root = temporaryFolder.newFolder("rollback-results")
+        val store = store(root)
+        val legacy = store.persist("main", "legacy")
+        val before = store.persist("main", 1, "before")
+        val retained = store.persist("main", 3, "retained")
+        val discarded = store.persist("main", 3, "discarded")
+        val lease = store.acquireSessionProtection("main")
+
+        store.reclaimAfterRestore("main", 1, setOf(retained.ref))
+        assertEquals("discarded", store.readPage("main", discarded.ref, 0, 32).content)
+        val later = store.persist("main", 4, "later")
+        lease.release()
+
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) { store.readPage("main", discarded.ref, 0, 32) }
+        assertEquals("legacy", store.readPage("main", legacy.ref, 0, 32).content)
+        assertEquals("before", store.readPage("main", before.ref, 0, 32).content)
+        assertEquals("retained", store.readPage("main", retained.ref, 0, 32).content)
+        assertEquals("later", store.readPage("main", later.ref, 0, 32).content)
+        store.reclaimAfterRestore("main", 1, setOf(retained.ref, later.ref))
+        assertEquals("later", store.readPage("main", later.ref, 0, 32).content)
+    }
+
+    @Test
+    fun suspendedResultsSurviveCleanupAndRollbackUntilRestartedProtectionEnds() = runBlocking {
+        val root = temporaryFolder.newFolder("suspended-results")
+        var suspended = true
+        val store = ToolResultFileStore(root, { it == "main" }, sessionSuspended = { suspended })
+        val result = store.persist("main", 2, "suspended")
+        val coordinator = CacheCleanupCoordinator()
+        store.registerCacheOwner(coordinator)
+        store.reclaimAfterRestore("main", 1, emptySet())
+        assertEquals(0, coordinator.cleanAll().single().result?.removedItems)
+        assertEquals("suspended", store.readPage("main", result.ref, 0, 32).content)
+
+        val reopened = ToolResultFileStore(root, { it == "main" }, sessionSuspended = { suspended })
+        reopened.reclaimPendingRollbacks()
+        assertEquals("suspended", reopened.readPage("main", result.ref, 0, 32).content)
+        suspended = false
+        reopened.reclaimPendingRollbacks()
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) { reopened.readPage("main", result.ref, 0, 32) }
+    }
+
+    @Test
+    fun externalLeaseDefersRollbackAndCanBeRetriedAfterRelease() = runBlocking {
+        val root = temporaryFolder.newFolder("external-rollback-lease")
+        val store = store(root)
+        val coordinator = CacheCleanupCoordinator()
+        store.registerCacheOwner(coordinator)
+        val result = store.persist("main", 2, "leased")
+        val lease = coordinator.acquireLease(
+            ToolResultFileCacheCleanupOwner.OWNER_ID,
+            ToolResultFileCacheCleanupOwner.resourceId("main", result.ref),
+        )
+
+        store.reclaimAfterRestore("main", 1, emptySet())
+        assertEquals("leased", store.readPage("main", result.ref, 0, 32).content)
+        assertEquals(0, coordinator.cleanAll().single().result?.removedItems)
+        lease.release()
+        store.reclaimPendingRollbacks()
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) { store.readPage("main", result.ref, 0, 32) }
+    }
+
+    @Test
+    fun quotaPrefersUnleasedPendingRollbackToOlderRetainedResults() = runBlocking {
+        val root = temporaryFolder.newFolder("quota-pending-rollback")
+        val policy = ToolResultPolicy(inlineThresholdBytes = 1, singleResultHardCapBytes = 16, sessionQuotaBytes = 10)
+        val store = store(root, policy)
+        val coordinator = CacheCleanupCoordinator()
+        store.registerCacheOwner(coordinator)
+        val retained = store.persist("main", 1, "keep")
+        val pending = store.persist("main", 2, "drop")
+        Files.setLastModifiedTime(File(root, "main/tool-results/${retained.ref}").toPath(), FileTime.fromMillis(1))
+        val lease = coordinator.acquireLease(
+            ToolResultFileCacheCleanupOwner.OWNER_ID,
+            ToolResultFileCacheCleanupOwner.resourceId("main", pending.ref),
+        )
+        store.reclaimAfterRestore("main", 1, setOf(retained.ref))
+        lease.release()
+
+        val later = store.persist("main", 3, "next")
+        assertEquals("keep", store.readPage("main", retained.ref, 0, 32).content)
+        assertEquals("next", store.readPage("main", later.ref, 0, 32).content)
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) { store.readPage("main", pending.ref, 0, 32) }
+    }
+
+    @Test
+    fun incompleteEntriesDoNotBlockRollbackOrPublishing() = runBlocking {
+        val root = temporaryFolder.newFolder("incomplete-results")
+        val store = store(root)
+        val broken = store.persist("main", 1, "incomplete")
+        File(root, "main/tool-results/${broken.ref}/content.bin").delete()
+        val discarded = store.persist("main", 2, "discarded")
+        store.reclaimAfterRestore("main", 1, emptySet())
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) { store.readPage("main", discarded.ref, 0, 32) }
+        assertStoreError(ToolResultStoreErrorCode.INTEGRITY_FAILURE) { store.readPage("main", broken.ref, 0, 32) }
+        val next = store.persist("main", 3, "next")
+        assertEquals("next", store.readPage("main", next.ref, 0, 32).content)
+    }
+
+    @Test
+    fun rollbackNeverFollowsLinksInsideRetiredDirectories() = runBlocking {
+        val root = temporaryFolder.newFolder("rollback-links")
+        val store = store(root)
+        val result = store.persist("main", 2, "payload")
+        val content = File(root, "main/tool-results/${result.ref}/content.bin").toPath()
+        val outside = temporaryFolder.newFile("rollback-outside.bin").apply { writeText("outside") }
+        Files.delete(content)
+        try {
+            Files.createSymbolicLink(content, outside.toPath())
+        } catch (failure: Exception) {
+            assumeNoException("Symbolic links are unavailable on this test host", failure)
+        }
+
+        store.reclaimAfterRestore("main", 1, emptySet())
+        assertFalse(File(root, "main/tool-results/${result.ref}").exists())
+        assertEquals("outside", outside.readText())
+    }
+
+    @Test
     fun publishesAtomicallyAndReadsChineseEmojiPagesAtUtf8Boundaries() = runBlocking {
         val root = temporaryFolder.newFolder("private-files")
         val store = store(root)

@@ -43,6 +43,23 @@ import java.io.IOException
 
 class ToolResultMaterializerTest {
     @Test
+    fun externalizedResultsCarryTheirOriginatingTurn() = runTest {
+        val backing = MemoryToolResultStore("large")
+        var recordedSequence: Long? = null
+        val store = object : ToolResultStore by backing {
+            override suspend fun persist(sessionId: String, turnSequence: Long, content: String): ToolResultReference {
+                recordedSequence = turnSequence
+                return backing.persist(sessionId, content)
+            }
+        }
+        val policy = ToolResultPolicy(inlineThresholdBytes = 1)
+        val materialized = DefaultToolResultMaterializer(store, policy)
+            .materialize(context().copy(turnSequence = 42), result("large"))
+        assertEquals(ToolResultPersistenceStatus.EXTERNALIZED, materialized.persistenceStatus)
+        assertEquals(42L, recordedSequence)
+    }
+
+    @Test
     fun inlineAndExternalizedResultsUseUtf8ByteBudgets() = runTest {
         val policy = ToolResultPolicy(
             inlineThresholdBytes = 7,
