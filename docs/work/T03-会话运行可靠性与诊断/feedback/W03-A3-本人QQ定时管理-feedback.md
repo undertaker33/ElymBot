@@ -47,3 +47,8 @@
 
 - 总控报告本轮 `ScheduledTaskHostIntegrationTest#ownerQqNaturalLanguageTaskManagement` 和 App 主会话签名自然语言管理通过。测试记录合成 QQ 句柄的实际 `send`，等待投递记录为 `DELIVERED`，核对本人私聊普通回复、App 历史卡片及群聊与撤权拒绝后的无副作用。
 - 前批 23/24 与后批 33/34 的失败均属于其他用例。失败记录保留在对应反馈中。真实 QQ 在线投递仍需独立验收。
+
+## 宿主权限注入与撤权复验
+
+- `ScheduledTaskHostIntegrationTest#ownerQqNaturalLanguageTaskManagement` 的宿主夹具注入同一权限存储与来源授权复核。查询后收紧本人 QQ 定时工具权限，核对执行拒绝及后续工具广告移除；恢复许可后重新查询，再验证解除本人绑定后的创建被拒绝且无副作用。
+- 总控报告对应设备批次 10/10 通过，Hydrogen 独立复审通过。使用合成 QQ 输入与句柄，真实在线 QQ 投递仍需独立验收。

@@ -815,6 +815,7 @@ class ScheduledTaskHostIntegrationTest {
         val isolatedFiles = File(baseContext.cacheDir, "t03-natural-task-host-${UUID.randomUUID()}")
         check(isolatedFiles.mkdirs())
         val context = IsolatedPluginContext(baseContext, isolatedFiles)
+        val permissionStore = com.elymbot.android.data.AppToolPermissionStore(context)
         val artifactDirectory = File(baseContext.cacheDir, "t02-scheduled-probe")
         val packageFile = File(artifactDirectory, "scheduled-tasks-probe.elymbot-plugin")
         val publisherKeyFile = File(artifactDirectory, "probe-publisher-public.der")
@@ -848,7 +849,7 @@ class ScheduledTaskHostIntegrationTest {
         var service: ElymBotSessionService? = null
         val modelGateway = NaturalTaskGateway(
             useQq, routes, ownerBinding, { service }, createInput, updateInput,
-            lifecycleInput, deleteInput, createStart, updateStart,
+            lifecycleInput, deleteInput, createStart, updateStart, permissionStore,
         )
 
 
@@ -909,9 +910,11 @@ class ScheduledTaskHostIntegrationTest {
             )
             val scheduler = RecordingScheduler()
             val scheduledTaskHost = ScheduledTaskHost(repository, runtimeManager, scheduler)
-            val appToolAccessPolicy = AppToolAccessPolicy(runtimeManager) {
-                timeAwarenessPreferences.enabled.value
-            }
+            val appToolAccessPolicy = AppToolAccessPolicy(
+                runtimeManager, permissionStore,
+                { access, source -> requireNotNull(service).authorizeToolPermissionOrigin(access, source) },
+                { timeAwarenessPreferences.enabled.value },
+            )
             val runtime = ReActAgentRuntime(
                 modelGateway = modelGateway,
                 contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway),
@@ -942,6 +945,7 @@ class ScheduledTaskHostIntegrationTest {
                 scope = serviceScope,
                 scheduledTaskHost = scheduledTaskHost,
                 pluginRuntimeManager = runtimeManager,
+                toolPermissionStore = permissionStore,
                 platformInboundRuntimeAccess = qqAccess.takeIf { useQq },
                 replyTargetSnapshotProvider = if (useQq) AppReplyTargetSnapshotProvider(database, runtimeManager, qqAccess)
                     else AppReplyTargetSnapshotProvider(database, runtimeManager),
@@ -988,6 +992,8 @@ class ScheduledTaskHostIntegrationTest {
             serviceScope.coroutineContext[Job]?.cancelAndJoin()
             runCatching { runtimeManager.uninstall("scheduled-tasks", deleteData = true) }
             database.close()
+            baseContext.deleteSharedPreferences("elymbot_tool_permissions-${isolatedFiles.name}")
+            baseContext.deleteSharedPreferences("elymbot_time_awareness_preferences-${isolatedFiles.name}")
             isolatedFiles.deleteRecursively()
         }
     }
@@ -1273,7 +1279,7 @@ class ScheduledTaskHostIntegrationTest {
             val beforeDenied = scheduler.modes.size
             sendInput("owner-revocation-probe")
             awaitCompletedTurn(database, mainId, 8L, "owner-revocation")
-            assertEquals(4, modelGateway.revokedProbeStep.get())
+            assertEquals(6, modelGateway.revokedProbeStep.get())
             val groupRoute = MessageRoute("qq", "group:group-1:member:member", "bot-account", "member")
             val groupEnvelope = PlatformInboundEnvelope(
                 message = AgentMessage(
@@ -1343,6 +1349,7 @@ class ScheduledTaskHostIntegrationTest {
         private val deleteInput: String,
         private val createStart: LocalDateTime,
         private val updateStart: LocalDateTime,
+        private val permissionStore: com.elymbot.android.data.AppToolPermissionStore,
     ) : ModelGateway {
         val revokedProbeStep = AtomicInteger()
         val groupProbeStep = AtomicInteger()
@@ -1365,20 +1372,34 @@ class ScheduledTaskHostIntegrationTest {
             val latestUser = request.messages.lastOrNull { it.role == ModelRole.USER }?.content
                 ?.filterIsInstance<ModelContentPart.Text>()?.joinToString("") { it.value }.orEmpty()
             if (useQq && latestUser.contains("owner-revocation-probe")) {
+                val permission = com.elymbot.android.data.ToolPermissionKey(
+                    "elymbot.scheduled-tasks", com.elymbot.android.data.ToolPermissionSource.QQ_OWNER,
+                )
                 return when (revokedProbeStep.getAndIncrement()) {
                     0 -> toolCall("revoke-query", "ToolQuery", "{}")
                     1 -> {
                         assertTrue(request.toolResultText("revoke-query").contains("\"status\":\"available\""))
+                        permissionStore.set(permission, com.elymbot.android.data.ToolPermissionLevel.DENY)
+                        toolCall("permission-denied-list", "ScheduledTasks", """{"action":"list"}""")
+                    }
+                    2 -> {
+                        assertTrue(request.toolResultText("permission-denied-list").contains("not authorized for this tool"))
+                        assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                        permissionStore.set(permission, com.elymbot.android.data.ToolPermissionLevel.ALLOW)
+                        toolCall("restored-query", "ToolQuery", "{}")
+                    }
+                    3 -> {
+                        assertTrue(request.toolResultText("restored-query").contains("\"status\":\"available\""))
                         routes.deleteOwnerBinding("qq")
                         toolCall("revoke-create", "ScheduledTasks", forbiddenCreate())
                     }
-                    2 -> {
+                    4 -> {
                         val denied = request.toolResultText("revoke-create")
-                        assertTrue(denied.contains("no longer authorized") || denied.contains("source_denied"))
+                        assertTrue(denied.contains("no longer authorized") || denied.contains("not authorized for this tool") || denied.contains("source_denied"))
                         routes.upsertOwnerBinding(ownerBinding)
                         toolCall("revoke-reply", "reply", """{"messages":[{"text":"Access revoked."}]}""")
                     }
-                    3 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                    5 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
                     else -> error("Unexpected revocation probe request")
                 }
             }
