@@ -340,11 +340,37 @@ interface PlatformRouteDao {
         messageId: String,
     ): PlatformInboundInboxEntity?
 
+    @Query("SELECT * FROM platform_inbound_inbox WHERE id = :id LIMIT 1")
+    suspend fun inboundById(id: String): PlatformInboundInboxEntity?
+
     @Query(
         "SELECT * FROM platform_inbound_inbox WHERE sessionId = :sessionId AND status = 'QUEUED' " +
-            "ORDER BY receivedAtEpochMillis, id",
+            "ORDER BY rowid",
     )
     suspend fun queuedForSession(sessionId: String): List<PlatformInboundInboxEntity>
+
+    /**
+     * Host insertion order is the execution order. Platform timestamps can be delayed or forged.
+     * Only live member triggers participate; public history is never a control or a turn.
+     */
+    @Query(
+        """
+        SELECT * FROM platform_inbound_inbox
+        WHERE pluginId = :pluginId AND installationInstanceId = :installationInstanceId
+            AND channelId = :channelId AND accountId = :accountId
+            AND conversationId = :groupRoute || ':member:' || actorId
+            AND processing = 'TRIGGER_AGENT' AND historyVisibility = 'GROUP_MEMBER'
+            AND status IN ('QUEUED', 'RUNNING')
+        ORDER BY rowid
+        """,
+    )
+    suspend fun pendingQqGroupTriggersInReceiptOrder(
+        pluginId: String,
+        installationInstanceId: String,
+        channelId: String,
+        accountId: String,
+        groupRoute: String,
+    ): List<PlatformInboundInboxEntity>
 
     @Query(
         "SELECT * FROM platform_inbound_inbox WHERE sessionId = :sessionId " +
@@ -352,8 +378,11 @@ interface PlatformRouteDao {
     )
     suspend fun getTriggeredInboundForTurn(sessionId: String, turnSequence: Long): PlatformInboundInboxEntity?
 
-    @Query("SELECT DISTINCT sessionId FROM platform_inbound_inbox WHERE status = 'QUEUED' ORDER BY sessionId")
+    @Query("SELECT sessionId FROM platform_inbound_inbox WHERE status = 'QUEUED' GROUP BY sessionId ORDER BY MIN(rowid)")
     suspend fun queuedSessionIds(): List<String>
+
+    @Query("SELECT id FROM platform_inbound_inbox WHERE status = 'QUEUED' ORDER BY rowid")
+    suspend fun queuedInboundIds(): List<String>
 
     @Query("UPDATE platform_inbound_inbox SET status = 'RUNNING', turnSequence = :turnSequence, updatedAtEpochMillis = :now WHERE id = :id AND status = 'QUEUED'")
     suspend fun markRunning(id: String, turnSequence: Long, now: Long): Int
@@ -361,7 +390,7 @@ interface PlatformRouteDao {
     @Query("UPDATE platform_inbound_inbox SET status = :status, updatedAtEpochMillis = :now WHERE id = :id")
     suspend fun updateInboundStatus(id: String, status: String, now: Long): Int
 
-    @Query("UPDATE platform_inbound_inbox SET status = 'FAILED_UNKNOWN', updatedAtEpochMillis = :now WHERE status = 'RUNNING'")
+    @Query("UPDATE platform_inbound_inbox SET status = 'FAILED_UNKNOWN', updatedAtEpochMillis = :now WHERE status IN ('RUNNING', 'CONTROL_PENDING')")
     suspend fun recoverRunningAsUnknown(now: Long): Int
 
     @Query(
