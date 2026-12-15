@@ -14,6 +14,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TurnEntity::class,
         MessageEntity::class,
         SessionControlIntentEntity::class,
+        SessionContinuationEntity::class,
+        SessionContinuationChunkEntity::class,
         AttachmentEntity::class,
         CheckpointEntity::class,
         HistorySummaryEntity::class,
@@ -36,7 +38,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 12,
+    version = 13,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -46,6 +48,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
     abstract fun turnDao(): TurnDao
     abstract fun messageDao(): MessageDao
     abstract fun sessionControlIntentDao(): SessionControlIntentDao
+    abstract fun sessionContinuationDao(): SessionContinuationDao
     abstract fun attachmentDao(): AttachmentDao
     abstract fun checkpointDao(): CheckpointDao
     abstract fun historySummaryDao(): HistorySummaryDao
@@ -449,6 +452,27 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `session_continuations` (
+                        `sessionId` TEXT NOT NULL, `executionId` TEXT NOT NULL,
+                        `attemptId` TEXT NOT NULL, `turnSequence` INTEGER NOT NULL,
+                        `checkpointId` TEXT NOT NULL, `suspension` TEXT NOT NULL,
+                        `platformInboxId` TEXT, PRIMARY KEY(`sessionId`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent(),
+                )
+                database.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `session_continuation_chunks` (
+                        `sessionId` TEXT NOT NULL, `position` INTEGER NOT NULL, `bytes` BLOB NOT NULL,
+                        PRIMARY KEY(`sessionId`, `position`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `session_continuations`(`sessionId`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent(),
+                )
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -465,6 +489,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_9_10,
                     MIGRATION_10_11,
                     MIGRATION_11_12,
+                    MIGRATION_12_13,
                 )
                 .build()
     }
