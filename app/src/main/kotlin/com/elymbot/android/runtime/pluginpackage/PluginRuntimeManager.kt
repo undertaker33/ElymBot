@@ -72,6 +72,7 @@ internal class PluginRuntimeManager(context: Context) {
     private val appContext = context.applicationContext
     private val packageStager = PluginPackageStager(appContext)
     private val runtimeLoader = PluginRuntimeLoader(appContext)
+    private val directoryCleaner = PluginOwnedDirectoryCleaner(appContext.filesDir)
     private val stateLock = Any()
     private val restoreLock = Mutex()
     private val operationLocks = ConcurrentHashMap<String, Mutex>()
@@ -228,7 +229,7 @@ internal class PluginRuntimeManager(context: Context) {
                     oldRuntime
                 }
 
-                val cleanupPending = retirePrevious(previousRuntime, previous?.packageDirectory)
+                val cleanupPending = retirePrevious(previousRuntime, previous)
                 val final = if (cleanupPending) next.copy(cleanupPending = true) else next
                 if (cleanupPending) synchronized(stateLock) { installed[pluginId] = final }
                 status(final)
@@ -236,7 +237,7 @@ internal class PluginRuntimeManager(context: Context) {
                 if (!committed) {
                     candidateRuntime?.let { closeUncommittedRuntime(it) }
                     withContext(NonCancellable + Dispatchers.IO) {
-                        destination?.deleteRecursively()
+                        destination?.let { directoryCleaner.deletePackage(pluginId, packageId, it) }
                         staged.directory.deleteRecursively()
                     }
                 }
@@ -352,11 +353,10 @@ internal class PluginRuntimeManager(context: Context) {
                     active.remove(pluginId)
                 }
             }
-            var cleanupPending = retirePrevious(previousRuntime, previous.packageDirectory)
+            var cleanupPending = retirePrevious(previousRuntime, previous)
             if (deleteData) {
                 val deleted = withContext(NonCancellable + Dispatchers.IO) {
-                    val dataDirectory = existingPluginDataDirectory(pluginId)
-                    dataDirectory == null || dataDirectory.deleteRecursively()
+                    directoryCleaner.deleteData(pluginId)
                 }
                 cleanupPending = cleanupPending || !deleted
             }
@@ -516,7 +516,7 @@ internal class PluginRuntimeManager(context: Context) {
 
     private suspend fun retirePrevious(
         runtime: LoadedPluginRuntime?,
-        packageDirectory: File?,
+        record: InstalledPlugin?,
     ): Boolean = withContext(NonCancellable + Dispatchers.IO) {
         if (runtime != null) {
             try {
@@ -525,7 +525,7 @@ internal class PluginRuntimeManager(context: Context) {
                 return@withContext true
             }
         }
-        if (packageDirectory != null && packageDirectory.exists() && !packageDirectory.deleteRecursively()) {
+        if (record != null && !directoryCleaner.deletePackage(record.pluginId, record.packageId, record.packageDirectory)) {
             return@withContext true
         }
         false
@@ -643,19 +643,6 @@ internal class PluginRuntimeManager(context: Context) {
             throw PluginRuntimeManagerException("Plugin package path escapes private storage")
         }
         return directory
-    }
-
-    private fun existingPluginDataDirectory(pluginId: String): File? {
-        val dataRoot = File(appContext.filesDir, "$PACKAGE_ROOT_NAME/$DATA_DIRECTORY_NAME").canonicalFile
-        val directory = File(dataRoot, pluginId)
-        if (!directory.exists()) return null
-        val canonical = directory.canonicalFile
-        if (!directory.isDirectory || Files.isSymbolicLink(directory.toPath()) ||
-            !canonical.toPath().startsWith(dataRoot.toPath())
-        ) {
-            throw PluginRuntimeManagerException("Plugin data path is invalid")
-        }
-        return canonical
     }
 
     private fun stateDirectoryOnIo(): File {
