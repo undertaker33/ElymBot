@@ -70,6 +70,11 @@ private data class FaqItem(
 
 private val StaticFaqItems = listOf(
     FaqItem(
+        category = R.string.elym_faq_getting_started,
+        title = R.string.elym_faq_composer_question,
+        answer = R.string.elym_faq_composer_answer,
+    ),
+    FaqItem(
         category = R.string.elym_faq_models,
         title = R.string.elym_faq_main_session_question,
         answer = R.string.elym_faq_main_session_answer,
@@ -94,15 +99,14 @@ internal fun FaqPage(
     val scroll = rememberScrollState()
     val search = stringResource(R.string.elym_faq_search)
     val items = buildList {
-        var insertedChatFaq = false
+        val insertedCategories = mutableSetOf<Int>()
         actions.forEach { (action, label) ->
             add(FaqItem(action.category, action.title, action.answer, action, label))
-            if (action == FaqAction.Models) {
-                addAll(StaticFaqItems)
-                insertedChatFaq = true
+            if (insertedCategories.add(action.category)) {
+                addAll(StaticFaqItems.filter { it.category == action.category })
             }
         }
-        if (!insertedChatFaq) addAll(StaticFaqItems)
+        addAll(StaticFaqItems.filter { it.category !in insertedCategories })
     }
     val categories = FaqCategory.entries.filter { item ->
         item == FaqCategory.All || items.any { it.category == item.title }

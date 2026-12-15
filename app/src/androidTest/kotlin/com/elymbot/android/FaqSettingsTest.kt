@@ -103,5 +103,22 @@ class FaqSettingsTest {
         tools.assertIsSelected()
     }
 
+    @Test
+    fun chatComposerHelpCanBeFoundAndExpanded() {
+        compose.onNode(hasText(label(R.string.elym_settings)) and hasClickAction()).performClick()
+        compose.onNode(hasText(label(R.string.elym_faq)) and hasClickAction())
+            .performScrollTo().performClick()
+        val search = compose.onNode(
+            hasContentDescription(label(R.string.elym_faq_search)) and hasSetTextAction(),
+        )
+        val question = label(R.string.elym_faq_composer_question)
+        val answer = label(R.string.elym_faq_composer_answer)
+        search.performTextReplacement(label(R.string.elym_stop_delivery))
+        compose.onNode(hasText(question) and hasClickAction()).performClick()
+        compose.onNodeWithText(answer).performScrollTo().assertIsDisplayed()
+        compose.onNode(hasText(question) and hasClickAction()).performClick()
+        compose.onNodeWithText(answer).assertDoesNotExist()
+    }
+
     private fun label(resource: Int) = compose.activity.getString(resource)
 }
