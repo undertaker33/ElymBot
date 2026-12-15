@@ -3,6 +3,8 @@ package com.elymbot.android.session
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.android.runtime.pluginpackage.PluginToolAccessState
 import com.elymbot.core.contract.BuiltInOnlyToolAccessPolicy
+import com.elymbot.core.contract.AgentTurnInitiator
+import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PluginToolAvailability
 import com.elymbot.core.contract.PluginToolDiscovery
 import com.elymbot.core.contract.ScheduledTaskManagementOrigin
@@ -97,21 +99,35 @@ internal class AppToolAccessPolicy(
 
     private fun routeAllows(owner: ToolRegistrationOwner.Plugin, context: ToolAccessContext): Boolean {
         if (owner.installation.pluginId != SCHEDULED_TASKS_PLUGIN_ID) return true
-        val origin = context.inputMessage?.origin ?: return false
-        return context.scope == ToolScope.MAIN_SESSION &&
-            context.sessionId == MAIN_SESSION_ID &&
-            context.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.APP_MAIN &&
-            origin.channelId == APP_CHANNEL_ID &&
-            origin.conversationId == MAIN_SESSION_ID &&
-            origin.actorId == APP_USER_ID
+        return scheduledTaskRouteAllows(
+            context.scope, context.sessionId, context.inputMessage?.origin,
+            context.turnInitiator, context.scheduledTaskManagementOrigin,
+        )
     }
 
     private companion object {
-        const val APP_CHANNEL_ID = "app"
-        const val APP_USER_ID = "local-user"
-        const val MAIN_SESSION_ID = "main"
         const val SCHEDULED_TASKS_TOOL_ID = "elymbot.scheduled-tasks"
         const val TIME_AWARENESS_PRECONDITION =
             "Enable time awareness to create, update, or list scheduled tasks."
+    }
+}
+
+/** Checks the host's original-turn attestation against the current input route. */
+internal fun scheduledTaskRouteAllows(
+    scope: ToolScope,
+    sessionId: String?,
+    route: MessageRoute?,
+    initiator: AgentTurnInitiator?,
+    origin: ScheduledTaskManagementOrigin?,
+): Boolean {
+    if (scope != ToolScope.MAIN_SESSION || sessionId != "main" || route == null) return false
+    return when (origin) {
+        ScheduledTaskManagementOrigin.APP_MAIN ->
+            route.channelId == "app" && route.conversationId == "main" && route.actorId == "local-user"
+        ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE ->
+            initiator != null && initiator.route == route && !initiator.messageId.isNullOrBlank() &&
+                route.channelId == "qq" && !route.accountId.isNullOrBlank() &&
+                !route.actorId.isNullOrBlank() && route.conversationId == "private:${route.actorId}"
+        null -> false
     }
 }

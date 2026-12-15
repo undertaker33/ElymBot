@@ -91,6 +91,8 @@ data class SessionContinuationInput(
     val inputMessage: AgentMessage?,
     val supplementalContext: List<AgentSupplementalContext>,
     val localTimeZoneId: String?,
+    /** Host-only provenance, in supplemental message order. */
+    val supplementalInboxIds: List<String> = emptyList(),
 ) {
     suspend fun restoreCurrentInput(loadImage: suspend (String) -> ByteArray): ModelMessage = ModelMessage(
         inputRole,
@@ -111,9 +113,16 @@ internal class RoomSessionContinuationStore(private val database: ElymBotDatabas
     private val registrations = ConcurrentHashMap<AgentExecutionKey, Registration>()
     private val dao get() = database.sessionContinuationDao()
 
-    fun register(request: AgentRequest, inputImageResourceIds: List<String> = emptyList(), platformInboxId: String? = null) {
+    fun register(
+        request: AgentRequest,
+        inputImageResourceIds: List<String> = emptyList(),
+        platformInboxId: String? = null,
+        supplementalInboxIds: List<String> = emptyList(),
+    ) {
         require(request.currentInput.content.count { it is ModelContentPart.Image } == inputImageResourceIds.size)
         require(inputImageResourceIds.all(String::isNotBlank))
+        require(supplementalInboxIds.size == request.supplementalContext.sumOf { it.messages.size })
+        require(supplementalInboxIds.distinct().size == supplementalInboxIds.size)
         val imageIds = inputImageResourceIds.iterator()
         val input = SessionContinuationInput(
             request.historyUpperBoundExclusive, request.persona, request.primaryModel, request.visionModel,
@@ -126,7 +135,7 @@ internal class RoomSessionContinuationStore(private val database: ElymBotDatabas
             },
             request.currentInput.toolCallId, request.currentInput.toolCalls.toList(),
             request.currentInput.reasoningContent, request.inputMessage, request.supplementalContext.toList(),
-            request.localTimeZoneId,
+            request.localTimeZoneId, supplementalInboxIds.toList(),
         )
         registrations[request.executionKey] = Registration(input, platformInboxId)
     }
@@ -236,6 +245,7 @@ private object ContinuationCodec {
                     listOf(it.authorId, it.text, it.createdAtEpochMillis)
                 })
             },
+            "supplementalInboxIds" to input.supplementalInboxIds,
             "zone" to input.localTimeZoneId,
         ),
     ).toString()
@@ -298,6 +308,7 @@ private object ContinuationCodec {
                     AgentSupplementalContextMessage(m[0].jsonPrimitive.content, m[1].jsonPrimitive.content, m[2].jsonPrimitive.long)
                 })
             },
+            supplementalInboxIds = (i["supplementalInboxIds"] as? JsonArray)?.map { it.jsonPrimitive.content }.orEmpty(),
             localTimeZoneId = i.optional("zone"),
         )
         return checkpoint to input

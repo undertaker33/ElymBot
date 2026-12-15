@@ -57,6 +57,7 @@
     <string name="elym_task_changed">Task has changed</string>
     <string name="elym_task_new">New task</string>
     <string name="elym_task_edit">Edit task</string>
+    <string name="elym_task_card_view">View</string>
     <string name="elym_task_detail">Task details</string>
     <string name="elym_task_empty">No scheduled tasks</string>
     <string name="elym_task_name">Task name</string>

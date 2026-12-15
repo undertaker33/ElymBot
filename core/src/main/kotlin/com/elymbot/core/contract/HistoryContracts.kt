@@ -68,6 +68,18 @@ fun interface HistoryReader {
     suspend fun read(request: HistoryReadRequest): HistoryReadPage
 }
 
+/** Optional host capability. Reauthorize the locator against the current execution on every read. */
+interface AuthorizedHistoryImageReader : HistoryReader {
+    suspend fun readAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image?
+}
+
+/** A locator is an opaque host-issued token, never a filesystem path or a session selector. */
+data class HistoryImageReadRequest(
+    val executionKey: AgentExecutionKey,
+    val historyUpperBoundExclusive: Long,
+    val locator: String,
+)
+
 data class HistorySummary(
     val id: String,
     val sessionId: String,

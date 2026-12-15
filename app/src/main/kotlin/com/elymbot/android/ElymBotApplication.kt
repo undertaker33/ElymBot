@@ -42,6 +42,7 @@ import com.elymbot.android.session.ScheduledTaskHost
 import com.elymbot.android.session.ScheduledTaskSystemScheduler
 import com.elymbot.android.session.AppToolAccessPolicy
 import com.elymbot.android.session.ElymBotSessionService
+import com.elymbot.android.session.AppAuthorizedHistoryReader
 import com.elymbot.android.session.AppReplyTargetSnapshotProvider
 import com.elymbot.android.ui.ElymBotUiService
 import com.elymbot.core.agent.ReActAgentRuntime
@@ -187,8 +188,12 @@ class ElymBotApplication : Application() {
         )
         val connectionProvider = RoomModelServiceConnectionProvider(repository)
         val modelGateway = OpenAiCompatibleModelGateway(connectionProvider)
-        val contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway)
-        val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyStore, continuationStore = repository.continuationStore)
+        lateinit var sessionService: ElymBotSessionService
+        val historyReader = AppAuthorizedHistoryReader(historyStore) { request ->
+            sessionService.readAuthorizedHistoryImage(request)
+        }
+        val contextCompiler = ContextCompiler(historyReader, historyStore, modelGateway)
+        val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyReader, continuationStore = repository.continuationStore)
         val cleanupCoordinator = CacheCleanupCoordinator()
         val toolResultFileStore = repository.toolResultFileStore
         val workspaceAccess = AppMainWorkspaceAccess(repository.database) { identity, accountId, actorId ->
@@ -222,7 +227,7 @@ class ElymBotApplication : Application() {
             context = applicationContext,
             preferences = messageNotificationPreferences,
         )
-        val sessionService = ElymBotSessionService(
+        sessionService = ElymBotSessionService(
             context = applicationContext,
             repository = repository,
             historyStore = historyStore,

@@ -2,6 +2,7 @@ package com.elymbot.android.session
 
 import android.content.Context
 import com.elymbot.android.R
+import com.elymbot.android.ui.ChatStatusReceipt
 import com.elymbot.core.context.ContextEstimateSource
 import com.elymbot.core.context.ContextInspectionAvailability
 import com.elymbot.core.context.ContextInspectionResult
@@ -154,7 +155,7 @@ internal data class AppStatusReport(
 internal class AndroidStatusCommandTextProvider(context: Context) {
     private val resources = context.applicationContext.resources
 
-    fun render(report: AppStatusReport): String {
+    fun render(report: AppStatusReport): ChatStatusReceipt {
         val context = report.contextInspection
         val contextUsage = when (context?.availability) {
             ContextInspectionAvailability.AVAILABLE -> {
@@ -213,17 +214,27 @@ internal class AndroidStatusCommandTextProvider(context: Context) {
             ContextInspectionAvailability.UNAVAILABLE, null ->
                 resources.getString(R.string.elym_command_status_summary_unavailable)
         }
-        return resources.getString(
-            R.string.elym_command_status_report,
-            resources.getString(report.phase.label()),
-            report.modelName ?: resources.getString(R.string.elym_command_status_model_unavailable),
-            report.personaName ?: resources.getString(R.string.elym_command_status_persona_unavailable),
-            contextUsage,
-            compression,
-            summaries,
-            report.currentCheckpointNumber?.let { number ->
-                resources.getString(R.string.elym_command_status_checkpoint, number)
-            } ?: resources.getString(R.string.elym_command_status_checkpoint_unavailable),
+        val phase = resources.getString(report.phase.label())
+        val model = report.modelName ?: resources.getString(R.string.elym_command_status_model_unavailable)
+        val persona = report.personaName ?: resources.getString(R.string.elym_command_status_persona_unavailable)
+        val checkpoint = report.currentCheckpointNumber?.let { number ->
+            resources.getString(R.string.elym_command_status_checkpoint, number)
+        } ?: resources.getString(R.string.elym_command_status_checkpoint_unavailable)
+        val available = context?.takeIf { it.availability == ContextInspectionAvailability.AVAILABLE }
+        return ChatStatusReceipt(
+            text = resources.getString(
+                R.string.elym_command_status_report,
+                phase, model, persona, contextUsage, compression, summaries, checkpoint,
+            ),
+            phase = phase,
+            model = model,
+            persona = persona,
+            contextUsage = contextUsage,
+            compression = compression,
+            summaries = summaries,
+            checkpoint = checkpoint,
+            estimatedInputTokens = available?.estimatedInputTokens,
+            effectiveInputWindowTokens = available?.effectiveInputWindowTokens,
         )
     }
 

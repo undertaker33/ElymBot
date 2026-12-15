@@ -22,3 +22,8 @@
 - 最终在魅族 API 36 临时用户下复验，AppTurnControlIntegrationTest 9/9（包含另阶段接管）、QQ 群 4/4、结果恢复 1/1、清理 4/4。设备临时用户已清理。
 - JVM 定向测试 TurnStartupTest 2/2、QqGroupExecutionQueueTest 3/3。
 - Debug SHA-256 为 `45B19DEF8BAEB33A458D6748BA49E221396D23033B9A57015D7D72CD4DE396BD`，AndroidTest SHA-256 为 `30668308EDC3827B15FBD0FC3E2FE1AA6BDAEEBE355473A9D6776F79780BFAC2`。
+
+## 群问答与本地重试补验
+
+- 总控报告魅族 API 36 隔离用户中，`RoomJsonlPositionLedgerTest#retryServiceRestoresOriginalAppInitiatorAndAskUserDeliveryCapability` 1/1、`QqGroupAskUserRestartIntegrationTest#restoredGroupQuestionAcceptsOnlyItsInitiatorAndStopRejectsLateAnswer` 1/1 通过。前者核对本地重试恢复 App 原消息身份和问答查询能力，后者使用合成 QQ 平台和真实宿主核对群问答恢复。
+- 本批锁序与过期轮选择器通过，临时用户及测试数据已清理。真实 QQ 在线送达仍待独立验收。会话缺失的预检分类新增测试待复验。

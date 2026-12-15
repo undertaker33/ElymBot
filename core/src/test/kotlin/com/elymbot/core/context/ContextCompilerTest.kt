@@ -599,6 +599,47 @@ class ContextCompilerTest {
     }
 
     @Test
+    fun supplementalContextKeepsTheLatestFiftyMessagesInOrder() = kotlinx.coroutines.runBlocking {
+        val compiler = compiler(
+            FakeHistoryReader(emptyList()), FakeSummaryStore(),
+            FakeGateway { error("Compiling context must not call the model") },
+        )
+        for (count in listOf(50, 51)) {
+            val rows = (1..count).map { index ->
+                AgentSupplementalContextMessage("user", "row-$index", index.toLong())
+            }
+            val compiled = compiler.compile(
+                request().copy(supplementalContext = listOf(AgentSupplementalContext("group", rows))),
+                emptyList(),
+            )
+            val shared = compiled.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>()
+                .single { it.value.startsWith("Shared external context from ") }.value
+            val actual = shared.lines().filter { it.startsWith("[user] ") }
+            assertEquals(rows.takeLast(50).map { "[user] ${it.text}" }, actual)
+        }
+    }
+
+    @Test
+    fun supplementalContextPrioritizesRecentMessagesWithinTheCharacterLimit() = kotlinx.coroutines.runBlocking {
+        val compiler = ContextCompiler(
+            FakeHistoryReader(emptyList()), FakeSummaryStore(),
+            FakeGateway { error("Compiling context must not call the model") },
+            DefaultModelContextBudgetProvider(ContextBudget(20_000, 1_000, 1_000, 1.0)),
+        )
+        val rows = listOf(AgentSupplementalContextMessage("user", "x".repeat(20_000), 1L)) +
+            (2..50).map { index -> AgentSupplementalContextMessage("user", "row-$index", index.toLong()) }
+        val compiled = compiler.compile(
+            request().copy(supplementalContext = listOf(AgentSupplementalContext("group", rows))),
+            emptyList(),
+        )
+        val shared = compiled.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>()
+            .single { it.value.startsWith("Shared external context from ") }.value
+        assertEquals(12_000, shared.length)
+        assertEquals((2..50).map { "[user] row-$it" }, shared.lines().filter { it.startsWith("[user] row-") })
+        assertTrue(shared.endsWith("[user] row-50\n"))
+    }
+
+    @Test
     fun compressesOldCompleteTurnsAndKeepsRecentTurns() = kotlinx.coroutines.runBlocking {
         val reader = FakeHistoryReader(records = completeTurns(8))
         val summaries = FakeSummaryStore(
@@ -736,6 +777,10 @@ class ContextCompilerTest {
             HistoryRecord("a-later-failed", 3, 2, HistoryRole.ASSISTANT, "unfinished later reply", HistoryMessageStatus.INTERRUPTED),
             HistoryRecord("u-failed", 4, 0, HistoryRole.USER, "failed input", HistoryMessageStatus.COMPLETE),
             HistoryRecord("a-failed", 4, 1, HistoryRole.ASSISTANT, "failed attempt", HistoryMessageStatus.INTERRUPTED),
+            HistoryRecord("u-stopped", 5, 0, HistoryRole.USER, "stopped input", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-stopped", 5, 1, HistoryRole.ASSISTANT, "stopped draft", HistoryMessageStatus.STOPPED),
+            HistoryRecord("u-cancelled", 6, 0, HistoryRole.USER, "cancelled input", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("a-cancelled", 6, 1, HistoryRole.ASSISTANT, "cancelled draft", HistoryMessageStatus.INTERRUPTED),
         )
 
         val compiled = compiler(FakeHistoryReader(records), FakeSummaryStore(), FakeGateway { ModelResponse("", ModelFinishReason.STOP) })
@@ -752,6 +797,17 @@ class ContextCompilerTest {
         assertFalse(text.contains("unfinished later reply"))
         assertTrue(text.contains("failed input"))
         assertFalse(text.contains("failed attempt"))
+        val userText = compiled.messages.filter { it.role == ModelRole.USER }.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>().joinToString("\n") { it.value }
+        val assistantText = compiled.messages.filter { it.role == ModelRole.ASSISTANT }.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>().joinToString("\n") { it.value }
+        assertTrue(userText.contains("stopped input"))
+        assertTrue(userText.contains("cancelled input"))
+        assertTrue(userText.contains("failed input"))
+        assertFalse(assistantText.contains("stopped draft"))
+        assertFalse(assistantText.contains("cancelled draft"))
+        assertFalse(assistantText.contains("failed attempt"))
+        assertTrue(compiled.includedUnansweredUserInputTurnSequences.containsAll(setOf(4L, 5L, 6L)))
     }
 
     @Test

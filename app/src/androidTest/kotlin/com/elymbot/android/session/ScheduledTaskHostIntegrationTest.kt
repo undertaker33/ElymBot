@@ -27,6 +27,7 @@ import com.elymbot.android.ui.ModelRole as UiModelRole
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.AgentContinuationCheckpoint
 import com.elymbot.core.contract.AgentContinuationSuspension
 import com.elymbot.core.contract.AgentMessageSegment
@@ -45,6 +46,14 @@ import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.PlatformHistoryVisibility
+import com.elymbot.core.contract.PlatformInboundEnvelope
+import com.elymbot.core.contract.PlatformInboundProcessing
+import com.elymbot.core.contract.PlatformInboundResult
+import com.elymbot.core.contract.PlatformDeliveryResult
+import com.elymbot.core.contract.PlatformOutboundMessage
+import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.core.contract.PersonaPrompt
 import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ReplyMessage
@@ -90,11 +99,13 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -787,6 +798,15 @@ class ScheduledTaskHostIntegrationTest {
 
     @Test
     fun appMainNaturalLanguageTaskDiscoveryCreateUpdateAndMissingTimePrerequisite() = runBlocking {
+        runNaturalLanguageTaskManagement(useQq = false)
+    }
+
+    @Test
+    fun ownerQqNaturalLanguageTaskManagement() = runBlocking {
+        runNaturalLanguageTaskManagement(useQq = true)
+    }
+
+    private suspend fun runNaturalLanguageTaskManagement(useQq: Boolean) {
         assumeTrue(
             "Run only when the root has injected the signed W05 probe fixture.",
             InstrumentationRegistry.getArguments().getString("t02ScheduleProbe") == "true",
@@ -805,6 +825,19 @@ class ScheduledTaskHostIntegrationTest {
         val historyStore = JsonlSessionHistoryStore(File(isolatedFiles, "history"))
         val assets = PrivateAssetStore(context, root = File(isolatedFiles, "media"))
         val runtimeManager = PluginRuntimeManager(context)
+        val qqIdentity = ToolInstallationIdentity("qq", "owner-qq-probe")
+        val qqHandle = RecordingQqTaskHandle(PlatformMessageNotificationProducerTest.FakeQqPlatformHandle(
+            com.elymbot.core.contract.QqPlatformSettings(
+                allowedPrivateUserIds = setOf("owner"), allowedGroupIds = setOf("group-1"),
+            ),
+        ))
+        val qqAccess = PlatformMessageNotificationProducerTest.FakePlatformInboundRuntimeAccess(qqIdentity, qqHandle)
+        val qqRoute = MessageRoute("qq", "private:owner", "bot-account", "owner")
+        val routes = database.platformRouteDao()
+        val ownerBinding = com.elymbot.android.data.PlatformOwnerBindingEntity(
+            "qq", qqIdentity.instanceId, "qq", "bot-account", "private:owner", "owner",
+            updatedAtEpochMillis = System.currentTimeMillis(),
+        )
         val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val createInput = "Every day at 09:00 starting tomorrow, remind me to drink water."
         val updateInput = "Move my daily drink water reminder to 10:30 local time."
@@ -812,208 +845,12 @@ class ScheduledTaskHostIntegrationTest {
         val deleteInput = "Delete my daily drink water reminder."
         val createStart = LocalDateTime.now().plusDays(1).withHour(9).withMinute(0).withSecond(0).withNano(0)
         val updateStart = createStart.withHour(10).withMinute(30)
-        var scriptedStep = 0
-        var createdTaskId: String? = null
         var service: ElymBotSessionService? = null
-        val modelGateway = object : ModelGateway {
-            override suspend fun listModels(serviceId: String): List<String> = listOf("scheduled-task-model")
+        val modelGateway = NaturalTaskGateway(
+            useQq, routes, ownerBinding, { service }, createInput, updateInput,
+            lifecycleInput, deleteInput, createStart, updateStart,
+        )
 
-            override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
-                model = model,
-                availability = CapabilityStatus.SUPPORTED,
-                vision = CapabilityStatus.UNSUPPORTED,
-                structuredToolCalls = CapabilityStatus.SUPPORTED,
-            )
-
-            override suspend fun complete(request: ModelRequest): ModelResponse = when (scriptedStep++) {
-                0 -> {
-                    assertTrue(request.containsUserText(createInput))
-                    assertTrue(request.tools.any { it.name == "ToolQuery" })
-                    toolCall("create-query", "ToolQuery", "{}")
-                }
-                1 -> {
-                    val discovery = request.toolResultText("create-query")
-                    assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
-                    assertTrue(discovery.contains("\"status\":\"available\""))
-                    assertTrue(discovery.contains("\"description\""))
-                    assertTrue(request.tools.any { it.name == "ScheduledTasks" })
-                    assertTrue(request.tools.single { it.name == "ScheduledTasks" }.parametersJsonSchema
-                        .contains("startLocalDateTime"))
-                    toolCall("create-list", "ScheduledTasks", """{"action":"list"}""")
-                }
-                2 -> {
-                    val listing = JSONObject(request.toolResultText("create-list"))
-                    assertEquals(0, listing.getJSONArray("tasks").length())
-                    assertEquals(ZoneId.systemDefault().id, listing.getString("currentTimeZoneId"))
-                    val create = JSONObject()
-                        .put("action", "create")
-                        .put("title", "Drink water")
-                        .put("prompt", "Remind me to drink water.")
-                        .put("startLocalDateTime", createStart.toString())
-                        .put("timeZoneId", ZoneId.systemDefault().id)
-                        .put("repeatRule", JSONObject().put("kind", "DAILY"))
-                        .put("endCondition", JSONObject().put("kind", "NEVER"))
-                    toolCall("create-task", "ScheduledTasks", create.toString())
-                }
-                3 -> {
-                    val result = JSONObject(request.toolResultText("create-task"))
-                    assertEquals("SAVED", result.getString("status"))
-                    val task = result.getJSONObject("task")
-                    assertEquals("Drink water", task.getString("title"))
-                    assertEquals("Remind me to drink water.", task.getString("prompt"))
-                    assertEquals(createStart.toString(), task.getString("startLocalDateTime"))
-                    assertEquals(ZoneId.systemDefault().id, task.getString("timeZoneId"))
-                    createdTaskId = task.getString("id")
-                    toolCall("create-reply", "reply", """{"messages":[{"text":"Reminder created."}]}""")
-                }
-                4 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                5 -> {
-                    assertTrue(request.containsUserText(updateInput))
-                    assertTrue(request.tools.any { it.name == "ToolQuery" })
-                    toolCall("update-query", "ToolQuery", "{}")
-                }
-                6 -> {
-                    assertTrue(request.toolResultText("update-query").contains("\"status\":\"available\""))
-                    assertTrue(request.tools.any { it.name == "ScheduledTasks" })
-                    val snapshot = requireNotNull(service).scheduledTasksSnapshot("main", requireNotNull(createdTaskId))
-                        as ScheduledTaskSnapshotResult.Visible
-                    val task = snapshot.snapshot.tasks.single()
-                    val update = JSONObject()
-                        .put("action", "update")
-                        .put("taskId", task.id)
-                        .put("expectedRevision", task.revision)
-                        .put("title", task.title)
-                        .put("prompt", task.prompt)
-                        .put("startLocalDateTime", updateStart.toString())
-                        .put("timeZoneId", task.timeZoneId)
-                        .put("repeatRule", JSONObject().put("kind", "DAILY"))
-                        .put("endCondition", JSONObject().put("kind", "NEVER"))
-                    toolCall("update-task", "ScheduledTasks", update.toString())
-                }
-                7 -> {
-                    val result = JSONObject(request.toolResultText("update-task"))
-                    assertEquals("SAVED", result.getString("status"))
-                    val task = result.getJSONObject("task")
-                    assertEquals(requireNotNull(createdTaskId), task.getString("id"))
-                    assertEquals(2L, task.getLong("revision"))
-                    assertEquals("Drink water", task.getString("title"))
-                    assertEquals("Remind me to drink water.", task.getString("prompt"))
-                    assertEquals(updateStart.toString(), task.getString("startLocalDateTime"))
-                    toolCall("update-reply", "reply", """{"messages":[{"text":"Reminder updated."}]}""")
-                }
-                8 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                9 -> {
-                    assertTrue(request.containsUserText(lifecycleInput))
-                    assertTrue(request.tools.any { it.name == "ToolQuery" })
-                    toolCall("lifecycle-query", "ToolQuery", "{}")
-                }
-                10 -> {
-                    assertTrue(request.toolResultText("lifecycle-query").contains("\"status\":\"available\""))
-                    assertTrue(request.tools.any { it.name == "ScheduledTasks" })
-                    val taskId = requireNotNull(createdTaskId)
-                    val pause = JSONObject()
-                        .put("action", "pause")
-                        .put("taskId", taskId)
-                        .put("expectedRevision", 2)
-                    val resume = JSONObject()
-                        .put("action", "resume")
-                        .put("taskId", taskId)
-                        .put("expectedRevision", 3)
-                    ModelResponse(
-                        text = "",
-                        finishReason = ModelFinishReason.TOOL_CALLS,
-                        toolCalls = listOf(
-                            ModelToolCall("lifecycle-pause", "ScheduledTasks", pause.toString()),
-                            ModelToolCall("lifecycle-resume", "ScheduledTasks", resume.toString()),
-                        ),
-                    )
-                }
-                11 -> {
-                    val paused = JSONObject(request.toolResultText("lifecycle-pause"))
-                    assertEquals("SAVED", paused.getString("status"))
-                    assertEquals(3L, paused.getJSONObject("task").getLong("revision"))
-                    assertFalse(paused.getJSONObject("task").getBoolean("enabled"))
-                    val resumed = JSONObject(request.toolResultText("lifecycle-resume"))
-                    assertEquals("SAVED", resumed.getString("status"))
-                    assertEquals(4L, resumed.getJSONObject("task").getLong("revision"))
-                    assertTrue(resumed.getJSONObject("task").getBoolean("enabled"))
-                    toolCall("lifecycle-reply", "reply", """{"messages":[{"text":"Reminder resumed."}]}""")
-                }
-                12 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                13 -> {
-                    assertTrue(request.tools.any { it.name == "ToolQuery" })
-                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
-                    toolCall("missing-time-query", "ToolQuery", "{}")
-                }
-                14 -> {
-                    val discovery = request.toolResultText("missing-time-query")
-                    assertTrue(discovery.contains("\"status\":\"precondition_missing\""))
-                    assertTrue(discovery.contains("time awareness", ignoreCase = true))
-                    assertFalse(discovery.contains("unknown_or_uninstalled"))
-                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
-                    toolCall("missing-time-reply", "reply", """{"messages":[{"text":"Enable time awareness first."}]}""")
-                }
-                15 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                16 -> {
-                    assertTrue(request.tools.any { it.name == "ToolQuery" })
-                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
-                    toolCall("disabled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
-                }
-                17 -> {
-                    val discovery = request.toolResultText("disabled-query")
-                    assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
-                    assertTrue(discovery.contains("\"status\":\"disabled\""))
-                    assertFalse(discovery.contains("\"description\""))
-                    assertFalse(discovery.contains("\"parametersJsonSchema\""))
-                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
-                    toolCall("disabled-reply", "reply", """{"messages":[{"text":"Scheduled Tasks is disabled."}]}""")
-                }
-                18 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                19 -> {
-                    assertTrue(request.containsUserText(deleteInput))
-                    assertTrue(request.tools.any { it.name == "ToolQuery" })
-                    toolCall("delete-query", "ToolQuery", "{}")
-                }
-                20 -> {
-                    assertTrue(request.toolResultText("delete-query").contains("\"status\":\"available\""))
-                    assertTrue(request.tools.any { it.name == "ScheduledTasks" })
-                    val delete = JSONObject()
-                        .put("action", "delete")
-                        .put("taskId", requireNotNull(createdTaskId))
-                        .put("expectedRevision", 4)
-                    toolCall("delete-task", "ScheduledTasks", delete.toString())
-                }
-                21 -> {
-                    val result = JSONObject(request.toolResultText("delete-task"))
-                    assertEquals("DELETED", result.getString("status"))
-                    assertEquals(requireNotNull(createdTaskId), result.getString("taskId"))
-                    toolCall("delete-reply", "reply", """{"messages":[{"text":"Reminder deleted."}]}""")
-                }
-                22 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                23 -> {
-                    assertTrue(request.tools.any { it.name == "ToolQuery" })
-                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
-                    toolCall("uninstalled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
-                }
-                24 -> {
-                    val discovery = request.toolResultText("uninstalled-query")
-                    assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
-                    assertTrue(discovery.contains("\"status\":\"uninstalled\""))
-                    assertFalse(discovery.contains("\"description\""))
-                    assertFalse(discovery.contains("\"parametersJsonSchema\""))
-                    assertFalse(request.tools.any { it.name == "ScheduledTasks" })
-                    toolCall("uninstalled-reply", "reply", """{"messages":[{"text":"Scheduled Tasks is uninstalled."}]}""")
-                }
-                25 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
-                else -> error("Unexpected scheduled task model request $scriptedStep")
-            }
-
-            private fun toolCall(callId: String, name: String, arguments: String) = ModelResponse(
-                text = "",
-                finishReason = ModelFinishReason.TOOL_CALLS,
-                toolCalls = listOf(ModelToolCall(callId, name, arguments)),
-            )
-        }
 
         try {
             assertTrue("Probe package is missing", packageFile.isFile)
@@ -1080,205 +917,702 @@ class ScheduledTaskHostIntegrationTest {
                 contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway),
                 historyReader = historyStore,
             )
+            val taskAwareRuntime = AgentRuntime { request ->
+                if (useQq && request.inputMessage?.origin?.channelId == "scheduled-task") {
+                    flow {
+                        val result = requireNotNull(request.replySubmitter).submit(
+                            ReplySubmission(
+                                ReplySubmissionContext(request.sessionId, request.executionId, request.attemptId,
+                                    request.turnSequence, 0, 0, "owner-probe-run"),
+                                listOf(ReplyMessage("Scheduled probe completed.", 0)),
+                            ),
+                        )
+                        check(result is ReplySubmissionResult.Accepted)
+                        emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                    }
+                } else runtime.run(request)
+            }
             service = ElymBotSessionService(
                 context = context,
                 repository = repository,
                 connectionProvider = RoomModelServiceConnectionProvider(repository),
                 modelGateway = modelGateway,
-                agentRuntime = runtime,
+                agentRuntime = taskAwareRuntime,
                 commandParser = DefaultSlashCommandParser(),
                 scope = serviceScope,
                 scheduledTaskHost = scheduledTaskHost,
                 pluginRuntimeManager = runtimeManager,
+                platformInboundRuntimeAccess = qqAccess.takeIf { useQq },
+                replyTargetSnapshotProvider = if (useQq) AppReplyTargetSnapshotProvider(database, runtimeManager, qqAccess)
+                    else AppReplyTargetSnapshotProvider(database, runtimeManager),
                 toolRegistrations = runtimeManager::activeRegistrations,
                 toolAccessPolicy = appToolAccessPolicy,
                 timeAwarenessPreferences = timeAwarenessPreferences,
             )
 
-            withTimeout(5_000) { scheduler.startupKeepRecorded.await() }
-            assertTrue(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
-            service.send(main.id, createInput, null)
-            awaitCompletedTurn(database, main.id, 1L)
-            val created = (service.scheduledTasksSnapshot(main.id, requireNotNull(createdTaskId))
-                as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
-            assertEquals("Drink water", created.title)
-            assertEquals(createStart, created.startLocalDateTime)
-            assertEquals(1L, created.revision)
-            assertTrue(historyStore.messages(main.id).any {
-                it.scheduledTaskId == created.id && it.text == "Drink water"
-            })
-
-            service.send(main.id, updateInput, null)
-            awaitCompletedTurn(database, main.id, 2L)
-            val updated = (service.scheduledTasksSnapshot(main.id, created.id)
-                as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
-            assertEquals(2L, updated.revision)
-            assertEquals(updateStart, updated.startLocalDateTime)
-            assertEquals(created.title, updated.title)
-            assertEquals(created.prompt, updated.prompt)
-            val expectedUpdatedWake = updateStart.atZone(ZoneId.systemDefault()).toInstant()
-            assertEquals(expectedUpdatedWake, scheduler.scheduledAt.last())
-            assertEquals(ScheduledTaskScheduleMode.REPLACE, scheduler.modes.last())
-
-            val lifecycleScheduleStart = scheduler.scheduledAt.size
-            service.send(main.id, lifecycleInput, null)
-            awaitCompletedTurn(database, main.id, 3L)
-            assertTrue(
-                "Pause and resume each replace the scheduled wake",
-                scheduler.scheduledAt.drop(lifecycleScheduleStart) == listOf(null, expectedUpdatedWake) &&
-                    scheduler.modes.drop(lifecycleScheduleStart) == List(2) { ScheduledTaskScheduleMode.REPLACE },
+            val runningService = requireNotNull(service)
+            val sink = runningService.HostPlatformInboundSink(qqIdentity, "qq", qqHandle.state)
+            if (useQq) routes.upsertOwnerBinding(ownerBinding)
+            var inputOrdinal = 0
+            suspend fun sendInput(text: String) {
+                if (!useQq) {
+                    runningService.send(main.id, text, null)
+                    return
+                }
+                val envelope = PlatformInboundEnvelope(
+                    message = AgentMessage(
+                        messageId = "owner-task-${++inputOrdinal}", origin = qqRoute, target = qqRoute,
+                        segments = listOf(AgentMessageSegment.Text(text)),
+                    ),
+                    processing = PlatformInboundProcessing.TRIGGER_AGENT,
+                    historyVisibility = PlatformHistoryVisibility.PRIVATE,
+                )
+                val stage = "owner-input-$inputOrdinal"
+                assertEquals("stage=$stage", PlatformInboundResult.Accepted, sink.accept(envelope))
+                val inbound = requireNotNull(routes.getInbound("qq", "qq", "bot-account", "private:owner", "owner-task-$inputOrdinal")) {
+                    "stage=$stage inbound missing"
+                }
+                awaitInboundTurn(database, inbound.id, inbound.sessionId, stage)
+            }
+            val lifecycle = verifyNaturalTaskLifecycle(
+                useQq, runningService, database, main.id, scheduler, modelGateway, historyStore,
+                createInput, updateInput, lifecycleInput, createStart, updateStart, ::sendInput,
             )
-            val afterLifecycle = (service.scheduledTasksSnapshot(main.id, created.id)
-                as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
-            assertEquals(4L, afterLifecycle.revision)
-            assertTrue(afterLifecycle.enabled)
-            assertEquals(updateStart, afterLifecycle.startLocalDateTime)
-
-            service.setTimeAwarenessEnabled(false)
-            assertFalse(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
-            service.send(main.id, "Create a reminder tomorrow at noon.", null)
-            awaitCompletedTurn(database, main.id, 4L)
-            val afterMissingPrecondition = (service.scheduledTasksSnapshot(main.id, created.id)
-                as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
-            assertEquals(afterLifecycle, afterMissingPrecondition)
-            assertFalse(historyStore.messages(main.id).any {
-                "precondition_missing" in it.text || "unknown_or_uninstalled" in it.text
-            })
-            assertEquals(16, scriptedStep)
-
-            val registration = runtimeManager.activeRegistrations().single {
-                it.source.definition.id == "elymbot.scheduled-tasks"
-            }
-            val identity = (registration.owner as ToolRegistrationOwner.Plugin).installation
-            val deniedRouteContext = ToolAccessContext(scope = ToolScope.MAIN_SESSION, sessionId = main.id)
-            val deniedDiscovery = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
-                it.definition.id == "elymbot.scheduled-tasks"
-            }
-            assertEquals(PluginToolAvailability.DENIED, deniedDiscovery.availability)
-            assertTrue(deniedDiscovery.preconditions.isEmpty())
-            assertEquals(
-                ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED),
-                appToolAccessPolicy.authorize(registration.source.definition, registration.owner, deniedRouteContext),
+            verifyNaturalTaskPluginChanges(
+                useQq, runningService, database, main.id, scheduler, modelGateway, historyStore,
+                runtimeManager, appToolAccessPolicy, packageFile, expectation, context, routes, sink,
+                deleteInput, lifecycle, ::sendInput,
             )
-
-            runtimeManager.disable("scheduled-tasks")
-            service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
-            val disabled = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
-                it.definition.id == "elymbot.scheduled-tasks"
-            }
-            assertEquals(PluginToolAvailability.DISABLED, disabled.availability)
-            assertEquals(identity, disabled.installationIdentity)
-            assertEquals(
-                ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_DISABLED),
-                appToolAccessPolicy.authorize(
-                    disabled.definition,
-                    ToolRegistrationOwner.Plugin(identity),
-                    deniedRouteContext,
-                ),
-            )
-
-            val replacementWhileDisabled = runtimeManager.install(packageFile, expectation)
-            assertFalse(replacementWhileDisabled.enabled)
-            assertTrue(identity != replacementWhileDisabled.installationIdentity)
-            assertTrue(runtimeManager.activeRegistrations().isEmpty())
-            val disabledReplacementCatalog = runtimeManager.pluginToolDiscoverySnapshot().single {
-                it.definition.id == "elymbot.scheduled-tasks"
-            }
-            assertEquals(PluginToolAvailability.DISABLED, disabledReplacementCatalog.availability)
-            assertEquals(replacementWhileDisabled.installationIdentity, disabledReplacementCatalog.installationIdentity)
-            assertEquals("ScheduledTasks", disabledReplacementCatalog.definition.name)
-            assertEquals(
-                ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_REPLACED),
-                appToolAccessPolicy.authorize(
-                    disabledReplacementCatalog.definition,
-                    ToolRegistrationOwner.Plugin(identity),
-                    deniedRouteContext,
-                ),
-            )
-            assertEquals(
-                ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_DISABLED),
-                appToolAccessPolicy.authorize(
-                    disabledReplacementCatalog.definition,
-                    ToolRegistrationOwner.Plugin(replacementWhileDisabled.installationIdentity),
-                    deniedRouteContext,
-                ),
-            )
-
-            val restoredDisabledManager = PluginRuntimeManager(context)
-            restoredDisabledManager.restore { expectation }
-            assertTrue(restoredDisabledManager.activeRegistrations().isEmpty())
-            val restoredDisabled = restoredDisabledManager.pluginToolDiscoverySnapshot().single {
-                it.definition.id == "elymbot.scheduled-tasks"
-            }
-            assertEquals(PluginToolAvailability.DISABLED, restoredDisabled.availability)
-            assertEquals(replacementWhileDisabled.installationIdentity, restoredDisabled.installationIdentity)
-            service.send(main.id, "List my scheduled reminders.", null)
-            awaitCompletedTurn(database, main.id, 5L)
-            assertEquals(19, scriptedStep)
-
-            val reenabled = runtimeManager.enable("scheduled-tasks", expectation)
-            assertTrue(replacementWhileDisabled.installationIdentity != reenabled.installationIdentity)
-            val activeAfterEnable = runtimeManager.activeRegistrations().single {
-                it.source.definition.id == "elymbot.scheduled-tasks"
-            }
-            val refreshedCatalog = runtimeManager.pluginToolDiscoverySnapshot().single {
-                it.definition.id == "elymbot.scheduled-tasks"
-            }
-            assertEquals(PluginToolAvailability.AVAILABLE, refreshedCatalog.availability)
-            assertEquals(reenabled.installationIdentity, refreshedCatalog.installationIdentity)
-            assertEquals(activeAfterEnable.source.definition, refreshedCatalog.definition)
-            assertEquals(
-                ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_REPLACED),
-                appToolAccessPolicy.authorize(
-                    disabled.definition,
-                    ToolRegistrationOwner.Plugin(identity),
-                    deniedRouteContext,
-                ),
-            )
-            service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
-            val beforeDelete = scheduler.scheduledAt.size
-            service.setTimeAwarenessEnabled(true)
-            assertTrue(withTimeout(5_000) { service.timeAwarenessEnabled.first() })
-            service.send(main.id, deleteInput, null)
-            awaitCompletedTurn(database, main.id, 6L)
-            assertEquals(listOf<Instant?>(null), scheduler.scheduledAt.drop(beforeDelete))
-            assertEquals(listOf(ScheduledTaskScheduleMode.REPLACE), scheduler.modes.drop(beforeDelete))
-            val deletedSnapshot = (service.scheduledTasksSnapshot(main.id)
-                as ScheduledTaskSnapshotResult.Visible).snapshot
-            assertTrue(deletedSnapshot.tasks.isEmpty())
-            assertEquals(23, scriptedStep)
-
-            runtimeManager.uninstall("scheduled-tasks", deleteData = true)
-            service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
-            val uninstalled = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
-                it.definition.id == "elymbot.scheduled-tasks"
-            }
-            assertEquals(PluginToolAvailability.UNINSTALLED, uninstalled.availability)
-            assertNull(uninstalled.installationIdentity)
-            assertEquals(
-                ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_UNINSTALLED),
-                appToolAccessPolicy.authorize(
-                    uninstalled.definition,
-                    ToolRegistrationOwner.Plugin(reenabled.installationIdentity),
-                    deniedRouteContext,
-                ),
-            )
-            service.send(main.id, "List my scheduled reminders.", null)
-            awaitCompletedTurn(database, main.id, 7L)
-            assertEquals(26, scriptedStep)
-            assertFalse(historyStore.messages(main.id).any {
-                "\"status\":\"uninstalled\"" in it.text
-            })
-
-            val newProcessManager = PluginRuntimeManager(context)
-            newProcessManager.restore { null }
-            assertTrue(newProcessManager.pluginToolDiscoverySnapshot().isEmpty())
+            if (useQq) verifyQqTaskDelivery(database, main.id, qqRoute, qqHandle, lifecycle.created.title)
         } finally {
             serviceScope.coroutineContext[Job]?.cancelAndJoin()
             runCatching { runtimeManager.uninstall("scheduled-tasks", deleteData = true) }
             database.close()
             isolatedFiles.deleteRecursively()
         }
+    }
+
+    private class RecordingQqTaskHandle(
+        private val delegate: PlatformMessageNotificationProducerTest.FakeQqPlatformHandle,
+    ) : PlatformPluginHandle by delegate, QqPlatformSettingsHandle by delegate {
+        val sent = CopyOnWriteArrayList<PlatformOutboundMessage>()
+        override val toolSources get() = delegate.toolSources
+        override fun close() = delegate.close()
+
+        override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {
+            sent += request
+            return delegate.send(request)
+        }
+    }
+
+    private suspend fun verifyQqTaskDelivery(
+        database: ElymBotDatabase,
+        mainId: String,
+        ownerRoute: MessageRoute,
+        handle: RecordingQqTaskHandle,
+        cardTitle: String,
+    ) {
+        try {
+            withTimeout(10_000) {
+                while (true) {
+                    val deliveries = database.messageDao().forTurn(mainId, 1L).flatMap {
+                        database.replyDeliveryDao().forMessage(it.message.id)
+                    }.filter { it.targetKind == ReplyDeliveryTargetKind.PLATFORM.name }
+                    if (deliveries.isNotEmpty() && deliveries.all { it.status == ReplyDeliveryStatus.DELIVERED.name }) {
+                        assertTrue(deliveries.all { it.actorId == ownerRoute.actorId })
+                        return@withTimeout
+                    }
+                    check(deliveries.none { it.status in setOf("FAILED", "UNKNOWN", "STALE") }) {
+                        "stage=qq-create-delivery statuses=${deliveries.map { it.status }}"
+                    }
+                    delay(20)
+                }
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            throw probeTimeout(database, mainId, "qq-create-delivery", 1, timeout)
+        }
+        assertTrue(handle.sent.any { message ->
+            message.target == ownerRoute && message.segments == listOf(AgentMessageSegment.Text("Reminder created."))
+        })
+        assertTrue(handle.sent.none { message ->
+            message.segments.filterIsInstance<AgentMessageSegment.Text>().any { cardTitle in it.value }
+        })
+    }
+
+    private data class NaturalTaskLifecycle(
+        val created: com.elymbot.core.contract.ScheduledTask,
+        val afterLifecycle: com.elymbot.core.contract.ScheduledTask,
+    )
+
+    private suspend fun verifyNaturalTaskLifecycle(
+        useQq: Boolean,
+        service: ElymBotSessionService,
+        database: ElymBotDatabase,
+        mainId: String,
+        scheduler: RecordingScheduler,
+        modelGateway: NaturalTaskGateway,
+        historyStore: JsonlSessionHistoryStore,
+        createInput: String,
+        updateInput: String,
+        lifecycleInput: String,
+        createStart: LocalDateTime,
+        updateStart: LocalDateTime,
+        sendInput: suspend (String) -> Unit,
+    ): NaturalTaskLifecycle {
+        try {
+            withTimeout(5_000) { scheduler.startupKeepRecorded.await() }
+        } catch (timeout: TimeoutCancellationException) {
+            throw probeTimeout(database, mainId, "scheduler-startup", 1, timeout)
+        }
+        awaitProbeTimeAwareness(service, database, mainId, true, "initial-time")
+        sendInput(createInput)
+        awaitCompletedTurn(database, mainId, 1L, "create")
+        val created = (service.scheduledTasksSnapshot(mainId, requireNotNull(modelGateway.createdTaskId))
+            as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
+        assertEquals("Drink water", created.title)
+        assertEquals(createStart, created.startLocalDateTime)
+        assertEquals(1L, created.revision)
+        assertTrue(historyStore.messages(mainId).any {
+            it.scheduledTaskId == created.id && it.text == "Drink water"
+        })
+        if (useQq) {
+            val card = try {
+                withTimeout(5_000) {
+                    service.conversation(mainId).first { conversation ->
+                        conversation.messages.any { it.scheduledTaskId == created.id }
+                    }.messages.single { it.scheduledTaskId == created.id }
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                throw probeTimeout(database, mainId, "card-projection", 1, timeout)
+            }
+            assertEquals("Drink water", card.text)
+            val deliveries = database.messageDao().forTurn(mainId, 1L).flatMap {
+                database.replyDeliveryDao().forMessage(it.message.id)
+            }
+            assertTrue(deliveries.isNotEmpty())
+            assertTrue(deliveries.all { it.targetKind == ReplyDeliveryTargetKind.PLATFORM.name && it.actorId == "owner" })
+            assertTrue(database.replyDeliveryDao().forMessage(
+                historyStore.messages(mainId).single { it.scheduledTaskId == created.id }.id,
+            ).isEmpty())
+        }
+
+        sendInput(updateInput)
+        awaitCompletedTurn(database, mainId, 2L, "update")
+        val updated = (service.scheduledTasksSnapshot(mainId, created.id)
+            as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
+        assertEquals(2L, updated.revision)
+        assertEquals(updateStart, updated.startLocalDateTime)
+        assertEquals(created.title, updated.title)
+        assertEquals(created.prompt, updated.prompt)
+        val expectedUpdatedWake = updateStart.atZone(ZoneId.systemDefault()).toInstant()
+        assertEquals(expectedUpdatedWake, scheduler.scheduledAt.last())
+        assertEquals(ScheduledTaskScheduleMode.REPLACE, scheduler.modes.last())
+
+        val lifecycleScheduleStart = scheduler.scheduledAt.size
+        sendInput(lifecycleInput)
+        awaitCompletedTurn(database, mainId, 3L, "pause-resume")
+        if (useQq) {
+            val runId = requireNotNull(modelGateway.queuedRunId)
+            awaitScheduledRunCompletion(database, runId, "SUCCEEDED")
+            val run = requireNotNull(database.scheduledTaskRunInboxDao().get(runId))
+            val deliveries = database.messageDao().forTurn(requireNotNull(run.sessionId), requireNotNull(run.turnSequence))
+                .flatMap { database.replyDeliveryDao().forMessage(it.message.id) }
+            assertEquals(setOf(ReplyDeliveryTargetKind.APP_TRANSCRIPT.name, ReplyDeliveryTargetKind.PLATFORM.name),
+                deliveries.map { it.targetKind }.toSet())
+            assertTrue(deliveries.filter { it.targetKind == ReplyDeliveryTargetKind.PLATFORM.name }.all { it.actorId == "owner" })
+        }
+        val lifecycleWakes = scheduler.scheduledAt.drop(lifecycleScheduleStart)
+        val lifecycleModes = scheduler.modes.drop(lifecycleScheduleStart)
+        assertEquals(listOf(null, expectedUpdatedWake), if (useQq) lifecycleWakes.take(2) else lifecycleWakes)
+        assertEquals(List(2) { ScheduledTaskScheduleMode.REPLACE }, if (useQq) lifecycleModes.take(2) else lifecycleModes)
+        val afterLifecycle = (service.scheduledTasksSnapshot(mainId, created.id)
+            as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
+        assertEquals(4L, afterLifecycle.revision)
+        assertTrue(afterLifecycle.enabled)
+        assertEquals(updateStart, afterLifecycle.startLocalDateTime)
+
+        return NaturalTaskLifecycle(created, afterLifecycle)
+    }
+
+    private suspend fun verifyNaturalTaskPluginChanges(
+        useQq: Boolean,
+        service: ElymBotSessionService,
+        database: ElymBotDatabase,
+        mainId: String,
+        scheduler: RecordingScheduler,
+        modelGateway: NaturalTaskGateway,
+        historyStore: JsonlSessionHistoryStore,
+        runtimeManager: PluginRuntimeManager,
+        appToolAccessPolicy: AppToolAccessPolicy,
+        packageFile: File,
+        expectation: PluginPackageExpectation,
+        context: Context,
+        routes: com.elymbot.android.data.PlatformRouteDao,
+        sink: ElymBotSessionService.HostPlatformInboundSink,
+        deleteInput: String,
+        lifecycle: NaturalTaskLifecycle,
+        sendInput: suspend (String) -> Unit,
+    ) {
+        val created = lifecycle.created
+        val afterLifecycle = lifecycle.afterLifecycle
+        service.setTimeAwarenessEnabled(false)
+        awaitProbeTimeAwareness(service, database, mainId, false, "disable-time")
+        sendInput("Create a reminder tomorrow at noon.")
+        awaitCompletedTurn(database, mainId, if (useQq) 5L else 4L, "missing-time")
+        val afterMissingPrecondition = (service.scheduledTasksSnapshot(mainId, created.id)
+            as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.single()
+        assertEquals(afterLifecycle, afterMissingPrecondition)
+        assertFalse(historyStore.messages(mainId).any {
+            "precondition_missing" in it.text || "unknown_or_uninstalled" in it.text
+        })
+        assertEquals(16, modelGateway.scriptedStep)
+
+        val registration = runtimeManager.activeRegistrations().single {
+            it.source.definition.id == "elymbot.scheduled-tasks"
+        }
+        val identity = (registration.owner as ToolRegistrationOwner.Plugin).installation
+        val deniedRouteContext = ToolAccessContext(scope = ToolScope.MAIN_SESSION, sessionId = mainId)
+        val deniedDiscovery = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
+            it.definition.id == "elymbot.scheduled-tasks"
+        }
+        assertEquals(PluginToolAvailability.DENIED, deniedDiscovery.availability)
+        assertTrue(deniedDiscovery.preconditions.isEmpty())
+        assertEquals(
+            ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED),
+            appToolAccessPolicy.authorize(registration.source.definition, registration.owner, deniedRouteContext),
+        )
+
+        runtimeManager.disable("scheduled-tasks")
+        service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+        val disabled = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
+            it.definition.id == "elymbot.scheduled-tasks"
+        }
+        assertEquals(PluginToolAvailability.DISABLED, disabled.availability)
+        assertEquals(identity, disabled.installationIdentity)
+        assertEquals(
+            ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_DISABLED),
+            appToolAccessPolicy.authorize(
+                disabled.definition,
+                ToolRegistrationOwner.Plugin(identity),
+                deniedRouteContext,
+            ),
+        )
+
+        val replacementWhileDisabled = runtimeManager.install(packageFile, expectation)
+        assertFalse(replacementWhileDisabled.enabled)
+        assertTrue(identity != replacementWhileDisabled.installationIdentity)
+        assertTrue(runtimeManager.activeRegistrations().isEmpty())
+        val disabledReplacementCatalog = runtimeManager.pluginToolDiscoverySnapshot().single {
+            it.definition.id == "elymbot.scheduled-tasks"
+        }
+        assertEquals(PluginToolAvailability.DISABLED, disabledReplacementCatalog.availability)
+        assertEquals(replacementWhileDisabled.installationIdentity, disabledReplacementCatalog.installationIdentity)
+        assertEquals("ScheduledTasks", disabledReplacementCatalog.definition.name)
+        assertEquals(
+            ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_REPLACED),
+            appToolAccessPolicy.authorize(
+                disabledReplacementCatalog.definition,
+                ToolRegistrationOwner.Plugin(identity),
+                deniedRouteContext,
+            ),
+        )
+        assertEquals(
+            ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_DISABLED),
+            appToolAccessPolicy.authorize(
+                disabledReplacementCatalog.definition,
+                ToolRegistrationOwner.Plugin(replacementWhileDisabled.installationIdentity),
+                deniedRouteContext,
+            ),
+        )
+
+        val restoredDisabledManager = PluginRuntimeManager(context)
+        restoredDisabledManager.restore { expectation }
+        assertTrue(restoredDisabledManager.activeRegistrations().isEmpty())
+        val restoredDisabled = restoredDisabledManager.pluginToolDiscoverySnapshot().single {
+            it.definition.id == "elymbot.scheduled-tasks"
+        }
+        assertEquals(PluginToolAvailability.DISABLED, restoredDisabled.availability)
+        assertEquals(replacementWhileDisabled.installationIdentity, restoredDisabled.installationIdentity)
+        sendInput("List my scheduled reminders.")
+        awaitCompletedTurn(database, mainId, if (useQq) 6L else 5L, "disabled-plugin")
+        assertEquals(19, modelGateway.scriptedStep)
+
+        val reenabled = runtimeManager.enable("scheduled-tasks", expectation)
+        assertTrue(replacementWhileDisabled.installationIdentity != reenabled.installationIdentity)
+        val activeAfterEnable = runtimeManager.activeRegistrations().single {
+            it.source.definition.id == "elymbot.scheduled-tasks"
+        }
+        val refreshedCatalog = runtimeManager.pluginToolDiscoverySnapshot().single {
+            it.definition.id == "elymbot.scheduled-tasks"
+        }
+        assertEquals(PluginToolAvailability.AVAILABLE, refreshedCatalog.availability)
+        assertEquals(reenabled.installationIdentity, refreshedCatalog.installationIdentity)
+        assertEquals(activeAfterEnable.source.definition, refreshedCatalog.definition)
+        assertEquals(
+            ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_REPLACED),
+            appToolAccessPolicy.authorize(
+                disabled.definition,
+                ToolRegistrationOwner.Plugin(identity),
+                deniedRouteContext,
+            ),
+        )
+        service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+        val beforeDelete = scheduler.scheduledAt.size
+        service.setTimeAwarenessEnabled(true)
+        awaitProbeTimeAwareness(service, database, mainId, true, "enable-time")
+        sendInput(deleteInput)
+        awaitCompletedTurn(database, mainId, if (useQq) 7L else 6L, "delete")
+        assertEquals(listOf<Instant?>(null), scheduler.scheduledAt.drop(beforeDelete))
+        assertEquals(listOf(ScheduledTaskScheduleMode.REPLACE), scheduler.modes.drop(beforeDelete))
+        val deletedSnapshot = (service.scheduledTasksSnapshot(mainId)
+            as ScheduledTaskSnapshotResult.Visible).snapshot
+        assertTrue(deletedSnapshot.tasks.isEmpty())
+        assertEquals(23, modelGateway.scriptedStep)
+
+        if (useQq) {
+            val beforeDenied = scheduler.modes.size
+            sendInput("owner-revocation-probe")
+            awaitCompletedTurn(database, mainId, 8L, "owner-revocation")
+            assertEquals(4, modelGateway.revokedProbeStep.get())
+            val groupRoute = MessageRoute("qq", "group:group-1:member:member", "bot-account", "member")
+            val groupEnvelope = PlatformInboundEnvelope(
+                message = AgentMessage(
+                    messageId = "group-denial-probe", origin = groupRoute,
+                    target = MessageRoute("qq", "group:group-1", "bot-account", "member"),
+                    segments = listOf(AgentMessageSegment.Text("group-denial-probe")),
+                ),
+                processing = PlatformInboundProcessing.TRIGGER_AGENT,
+                historyVisibility = PlatformHistoryVisibility.GROUP_MEMBER,
+            )
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(groupEnvelope))
+            val groupInbound = requireNotNull(routes.getInbound("qq", "qq", "bot-account",
+                "group:group-1:member:member", "group-denial-probe"))
+            try {
+                val groupSequence = awaitInboundTurn(database, groupInbound.id, groupInbound.sessionId, "group-denial")
+                awaitCompletedTurn(database, groupInbound.sessionId, groupSequence, "group-denial")
+                assertEquals(4, modelGateway.groupProbeStep.get())
+            } catch (failure: Throwable) {
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                val inbound = routes.inboundById(groupInbound.id)
+                val latest = database.turnDao().latest(groupInbound.sessionId)
+                throw AssertionError("stage=group-denial target=${inbound?.turnSequence} " +
+                    "latest=${latest?.sequence} latestStatus=${latest?.status} " +
+                    "groupProbeStep=${modelGateway.groupProbeStep.get()} scriptedStep=${modelGateway.scriptedStep} " +
+                    "queryStatus=${modelGateway.groupQueryStatus}")
+            }
+            val afterDenied = (service.scheduledTasksSnapshot(mainId) as ScheduledTaskSnapshotResult.Visible).snapshot
+            assertTrue(afterDenied.tasks.isEmpty())
+            assertEquals(beforeDenied, scheduler.modes.size)
+        }
+
+        runtimeManager.uninstall("scheduled-tasks", deleteData = true)
+        service.refreshScheduledTasksAfterPluginRuntimeChange("scheduled-tasks")
+        val uninstalled = appToolAccessPolicy.discoverPluginTools(deniedRouteContext).single {
+            it.definition.id == "elymbot.scheduled-tasks"
+        }
+        assertEquals(PluginToolAvailability.UNINSTALLED, uninstalled.availability)
+        assertNull(uninstalled.installationIdentity)
+        assertEquals(
+            ToolAccessDecision.Rejected(ToolAccessDenial.TOOL_UNINSTALLED),
+            appToolAccessPolicy.authorize(
+                uninstalled.definition,
+                ToolRegistrationOwner.Plugin(reenabled.installationIdentity),
+                deniedRouteContext,
+            ),
+        )
+        sendInput("List my scheduled reminders.")
+        awaitCompletedTurn(database, mainId, if (useQq) 9L else 7L, "uninstalled-plugin")
+        assertEquals(26, modelGateway.scriptedStep)
+        assertFalse(historyStore.messages(mainId).any {
+            "\"status\":\"uninstalled\"" in it.text
+        })
+
+        val newProcessManager = PluginRuntimeManager(context)
+        newProcessManager.restore { null }
+        assertTrue(newProcessManager.pluginToolDiscoverySnapshot().isEmpty())
+    }
+
+    private inner class NaturalTaskGateway(
+        private val useQq: Boolean,
+        private val routes: com.elymbot.android.data.PlatformRouteDao,
+        private val ownerBinding: com.elymbot.android.data.PlatformOwnerBindingEntity,
+        private val getService: () -> ElymBotSessionService?,
+        private val createInput: String,
+        private val updateInput: String,
+        private val lifecycleInput: String,
+        private val deleteInput: String,
+        private val createStart: LocalDateTime,
+        private val updateStart: LocalDateTime,
+    ) : ModelGateway {
+        val revokedProbeStep = AtomicInteger()
+        val groupProbeStep = AtomicInteger()
+        @Volatile var groupQueryStatus = "unobserved"
+        @Volatile
+        var scriptedStep = 0
+        var createdTaskId: String? = null
+        var queuedRunId: String? = null
+
+        override suspend fun listModels(serviceId: String): List<String> = listOf("scheduled-task-model")
+
+        override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
+            model = model,
+            availability = CapabilityStatus.SUPPORTED,
+            vision = CapabilityStatus.UNSUPPORTED,
+            structuredToolCalls = CapabilityStatus.SUPPORTED,
+        )
+
+        override suspend fun complete(request: ModelRequest): ModelResponse {
+            val latestUser = request.messages.lastOrNull { it.role == ModelRole.USER }?.content
+                ?.filterIsInstance<ModelContentPart.Text>()?.joinToString("") { it.value }.orEmpty()
+            if (useQq && latestUser.contains("owner-revocation-probe")) {
+                return when (revokedProbeStep.getAndIncrement()) {
+                    0 -> toolCall("revoke-query", "ToolQuery", "{}")
+                    1 -> {
+                        assertTrue(request.toolResultText("revoke-query").contains("\"status\":\"available\""))
+                        routes.deleteOwnerBinding("qq")
+                        toolCall("revoke-create", "ScheduledTasks", forbiddenCreate())
+                    }
+                    2 -> {
+                        val denied = request.toolResultText("revoke-create")
+                        assertTrue(denied.contains("no longer authorized") || denied.contains("source_denied"))
+                        routes.upsertOwnerBinding(ownerBinding)
+                        toolCall("revoke-reply", "reply", """{"messages":[{"text":"Access revoked."}]}""")
+                    }
+                    3 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                    else -> error("Unexpected revocation probe request")
+                }
+            }
+            if (useQq && latestUser.contains("group-denial-probe")) {
+                return when (groupProbeStep.getAndIncrement()) {
+                    0 -> {
+                        assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                        toolCall("group-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
+                    }
+                    1 -> {
+                        val query = request.toolResultText("group-query")
+                        groupQueryStatus = listOf(
+                            "session_denied", "denied", "source_denied", "capability_undeclared",
+                            "unknown_or_uninstalled", "available", "precondition_missing", "uninstalled", "disabled",
+                            "installation_replaced", "installation_unavailable",
+                        ).firstOrNull { query.contains("\"status\":\"$it\"") } ?: "other"
+                        assertEquals("session_denied", groupQueryStatus)
+                        toolCall("group-create", "ScheduledTasks", forbiddenCreate())
+                    }
+                    2 -> {
+                        val denied = request.toolResultText("group-create")
+                        assertTrue(denied.contains("Tool is not available in this session.") ||
+                            denied.contains("session_denied") || denied.contains("source_denied"))
+                        toolCall("group-reply", "reply", """{"messages":[{"text":"Access denied."}]}""")
+                    }
+                    3 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                    else -> error("Unexpected group probe request")
+                }
+            }
+            return when (scriptedStep++) {
+            0 -> {
+                assertTrue(request.containsUserText(createInput))
+                assertTrue(request.tools.any { it.name == "ToolQuery" })
+                toolCall("create-query", "ToolQuery", "{}")
+            }
+            1 -> {
+                val discovery = request.toolResultText("create-query")
+                assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
+                assertTrue(discovery.contains("\"status\":\"available\""))
+                assertTrue(discovery.contains("\"description\""))
+                assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                assertTrue(request.tools.single { it.name == "ScheduledTasks" }.parametersJsonSchema
+                    .contains("startLocalDateTime"))
+                toolCall("create-list", "ScheduledTasks", """{"action":"list"}""")
+            }
+            2 -> {
+                val listing = JSONObject(request.toolResultText("create-list"))
+                assertEquals(0, listing.getJSONArray("tasks").length())
+                assertEquals(ZoneId.systemDefault().id, listing.getString("currentTimeZoneId"))
+                val create = JSONObject()
+                    .put("action", "create")
+                    .put("title", "Drink water")
+                    .put("prompt", "Remind me to drink water.")
+                    .put("startLocalDateTime", createStart.toString())
+                    .put("timeZoneId", ZoneId.systemDefault().id)
+                    .put("repeatRule", JSONObject().put("kind", "DAILY"))
+                    .put("endCondition", JSONObject().put("kind", "NEVER"))
+                toolCall("create-task", "ScheduledTasks", create.toString())
+            }
+            3 -> {
+                val result = JSONObject(request.toolResultText("create-task"))
+                assertEquals("SAVED", result.getString("status"))
+                val task = result.getJSONObject("task")
+                assertEquals("Drink water", task.getString("title"))
+                assertEquals("Remind me to drink water.", task.getString("prompt"))
+                assertEquals(createStart.toString(), task.getString("startLocalDateTime"))
+                assertEquals(ZoneId.systemDefault().id, task.getString("timeZoneId"))
+                createdTaskId = task.getString("id")
+                toolCall("create-reply", "reply", """{"messages":[{"text":"Reminder created."}]}""")
+            }
+            4 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+            5 -> {
+                assertTrue(request.containsUserText(updateInput))
+                assertTrue(request.tools.any { it.name == "ToolQuery" })
+                toolCall("update-query", "ToolQuery", "{}")
+            }
+            6 -> {
+                assertTrue(request.toolResultText("update-query").contains("\"status\":\"available\""))
+                assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                val snapshot = requireNotNull(getService()).scheduledTasksSnapshot("main", requireNotNull(createdTaskId))
+                    as ScheduledTaskSnapshotResult.Visible
+                val task = snapshot.snapshot.tasks.single()
+                val update = JSONObject()
+                    .put("action", "update")
+                    .put("taskId", task.id)
+                    .put("expectedRevision", task.revision)
+                    .put("title", task.title)
+                    .put("prompt", task.prompt)
+                    .put("startLocalDateTime", updateStart.toString())
+                    .put("timeZoneId", task.timeZoneId)
+                    .put("repeatRule", JSONObject().put("kind", "DAILY"))
+                    .put("endCondition", JSONObject().put("kind", "NEVER"))
+                toolCall("update-task", "ScheduledTasks", update.toString())
+            }
+            7 -> {
+                val result = JSONObject(request.toolResultText("update-task"))
+                assertEquals("SAVED", result.getString("status"))
+                val task = result.getJSONObject("task")
+                assertEquals(requireNotNull(createdTaskId), task.getString("id"))
+                assertEquals(2L, task.getLong("revision"))
+                assertEquals("Drink water", task.getString("title"))
+                assertEquals("Remind me to drink water.", task.getString("prompt"))
+                assertEquals(updateStart.toString(), task.getString("startLocalDateTime"))
+                toolCall("update-reply", "reply", """{"messages":[{"text":"Reminder updated."}]}""")
+            }
+            8 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+            9 -> {
+                assertTrue(request.containsUserText(lifecycleInput))
+                assertTrue(request.tools.any { it.name == "ToolQuery" })
+                toolCall("lifecycle-query", "ToolQuery", "{}")
+            }
+            10 -> {
+                assertTrue(request.toolResultText("lifecycle-query").contains("\"status\":\"available\""))
+                assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                val taskId = requireNotNull(createdTaskId)
+                val pause = JSONObject()
+                    .put("action", "pause")
+                    .put("taskId", taskId)
+                    .put("expectedRevision", 2)
+                val resume = JSONObject()
+                    .put("action", "resume")
+                    .put("taskId", taskId)
+                    .put("expectedRevision", 3)
+                val calls = mutableListOf(
+                    ModelToolCall("lifecycle-pause", "ScheduledTasks", pause.toString()),
+                    ModelToolCall("lifecycle-resume", "ScheduledTasks", resume.toString()),
+                )
+                if (useQq) {
+                    calls += ModelToolCall("lifecycle-run", "ScheduledTasks", JSONObject()
+                        .put("action", "run_now").put("taskId", taskId).put("expectedRevision", 4).toString())
+                }
+                ModelResponse(
+                    text = "",
+                    finishReason = ModelFinishReason.TOOL_CALLS,
+                    toolCalls = calls,
+                )
+            }
+            11 -> {
+                val paused = JSONObject(request.toolResultText("lifecycle-pause"))
+                assertEquals("SAVED", paused.getString("status"))
+                assertEquals(3L, paused.getJSONObject("task").getLong("revision"))
+                assertFalse(paused.getJSONObject("task").getBoolean("enabled"))
+                val resumed = JSONObject(request.toolResultText("lifecycle-resume"))
+                assertEquals("SAVED", resumed.getString("status"))
+                assertEquals(4L, resumed.getJSONObject("task").getLong("revision"))
+                assertTrue(resumed.getJSONObject("task").getBoolean("enabled"))
+                if (useQq) {
+                    val run = JSONObject(request.toolResultText("lifecycle-run"))
+                    assertEquals("RUN_QUEUED", run.getString("status"))
+                    queuedRunId = run.getJSONObject("run").getString("runId")
+                }
+                toolCall("lifecycle-reply", "reply", """{"messages":[{"text":"Reminder resumed."}]}""")
+            }
+            12 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+            13 -> {
+                assertTrue(request.tools.any { it.name == "ToolQuery" })
+                assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                toolCall("missing-time-query", "ToolQuery", "{}")
+            }
+            14 -> {
+                val discovery = request.toolResultText("missing-time-query")
+                assertTrue(discovery.contains("\"status\":\"precondition_missing\""))
+                assertTrue(discovery.contains("time awareness", ignoreCase = true))
+                assertFalse(discovery.contains("unknown_or_uninstalled"))
+                assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                toolCall("missing-time-reply", "reply", """{"messages":[{"text":"Enable time awareness first."}]}""")
+            }
+            15 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+            16 -> {
+                assertTrue(request.tools.any { it.name == "ToolQuery" })
+                assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                toolCall("disabled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
+            }
+            17 -> {
+                val discovery = request.toolResultText("disabled-query")
+                assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
+                assertTrue(discovery.contains("\"status\":\"disabled\""))
+                assertFalse(discovery.contains("\"description\""))
+                assertFalse(discovery.contains("\"parametersJsonSchema\""))
+                assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                toolCall("disabled-reply", "reply", """{"messages":[{"text":"Scheduled Tasks is disabled."}]}""")
+            }
+            18 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+            19 -> {
+                assertTrue(request.containsUserText(deleteInput))
+                assertTrue(request.tools.any { it.name == "ToolQuery" })
+                toolCall("delete-query", "ToolQuery", "{}")
+            }
+            20 -> {
+                assertTrue(request.toolResultText("delete-query").contains("\"status\":\"available\""))
+                assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                val delete = JSONObject()
+                    .put("action", "delete")
+                    .put("taskId", requireNotNull(createdTaskId))
+                    .put("expectedRevision", 4)
+                toolCall("delete-task", "ScheduledTasks", delete.toString())
+            }
+            21 -> {
+                val result = JSONObject(request.toolResultText("delete-task"))
+                assertEquals("DELETED", result.getString("status"))
+                assertEquals(requireNotNull(createdTaskId), result.getString("taskId"))
+                toolCall("delete-reply", "reply", """{"messages":[{"text":"Reminder deleted."}]}""")
+            }
+            22 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+            23 -> {
+                assertTrue(request.tools.any { it.name == "ToolQuery" })
+                assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                toolCall("uninstalled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
+            }
+            24 -> {
+                val discovery = request.toolResultText("uninstalled-query")
+                assertTrue(discovery.contains("\"toolName\":\"ScheduledTasks\""))
+                assertTrue(discovery.contains("\"status\":\"uninstalled\""))
+                assertFalse(discovery.contains("\"description\""))
+                assertFalse(discovery.contains("\"parametersJsonSchema\""))
+                assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                toolCall("uninstalled-reply", "reply", """{"messages":[{"text":"Scheduled Tasks is uninstalled."}]}""")
+            }
+            25 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                else -> error("Unexpected scheduled task model request $scriptedStep")
+            }
+        }
+
+        private fun toolCall(callId: String, name: String, arguments: String) = ModelResponse(
+            text = "",
+            finishReason = ModelFinishReason.TOOL_CALLS,
+            toolCalls = listOf(ModelToolCall(callId, name, arguments)),
+        )
+
+        private fun forbiddenCreate(): String = JSONObject()
+            .put("action", "create").put("title", "Forbidden").put("prompt", "Forbidden task")
+            .put("startLocalDateTime", createStart.toString()).put("timeZoneId", ZoneId.systemDefault().id)
+            .put("repeatRule", JSONObject().put("kind", "DAILY"))
+            .put("endCondition", JSONObject().put("kind", "NEVER")).toString()
     }
 
     @Test
@@ -1933,16 +2267,81 @@ class ScheduledTaskHostIntegrationTest {
             .any { part -> text in part.value }
     }
 
-    private suspend fun awaitCompletedTurn(database: ElymBotDatabase, sessionId: String, sequence: Long) {
-        withTimeout(10_000) {
-            while (true) {
-                val turn = database.turnDao().latest(sessionId)
-                if (turn?.sequence == sequence && turn.status != "RUNNING") {
-                    assertEquals("COMPLETED", turn.status)
-                    return@withTimeout
+    private suspend fun probeTimeout(
+        database: ElymBotDatabase,
+        sessionId: String,
+        stage: String,
+        sequence: Long,
+        timeout: TimeoutCancellationException,
+    ): AssertionError {
+        val target = database.turnDao().get(sessionId, sequence)
+        val latest = database.turnDao().latest(sessionId)
+        return AssertionError("stage=$stage target=$sequence targetStatus=${target?.status} " +
+            "latest=${latest?.sequence} latestStatus=${latest?.status}", timeout)
+    }
+
+    private suspend fun awaitProbeTimeAwareness(
+        service: ElymBotSessionService,
+        database: ElymBotDatabase,
+        sessionId: String,
+        enabled: Boolean,
+        stage: String,
+    ) {
+        try {
+            assertEquals(enabled, withTimeout(5_000) { service.timeAwarenessEnabled.first { it == enabled } })
+        } catch (timeout: TimeoutCancellationException) {
+            val latest = database.turnDao().latest(sessionId)
+            val sequence = latest?.sequence ?: 1L
+            throw probeTimeout(database, sessionId, stage, sequence, timeout)
+        }
+    }
+
+    private suspend fun awaitCompletedTurn(
+        database: ElymBotDatabase,
+        sessionId: String,
+        sequence: Long,
+        stage: String = "turn",
+    ) {
+        try {
+            withTimeout(10_000) {
+                while (true) {
+                    val turn = database.turnDao().get(sessionId, sequence)
+                    if (turn != null && turn.status != "RUNNING") {
+                        assertEquals("stage=$stage target=$sequence", "COMPLETED", turn.status)
+                        return@withTimeout
+                    }
+                    delay(20)
                 }
-                delay(20)
             }
+        } catch (timeout: TimeoutCancellationException) {
+            val target = database.turnDao().get(sessionId, sequence)
+            val latest = database.turnDao().latest(sessionId)
+            throw AssertionError("stage=$stage target=$sequence targetStatus=${target?.status} " +
+                "latest=${latest?.sequence} latestStatus=${latest?.status}", timeout)
+        }
+    }
+
+    private suspend fun awaitInboundTurn(database: ElymBotDatabase, inboundId: String, sessionId: String, stage: String): Long {
+        try {
+            return withTimeout(10_000) {
+                while (true) {
+                    val inbound = database.platformRouteDao().inboundById(inboundId)
+                    inbound?.turnSequence?.let { return@withTimeout it }
+                    if (inbound == null || inbound.status !in setOf("QUEUED", "RUNNING")) {
+                        val latest = database.turnDao().latest(sessionId)
+                        error("stage=$stage target=${inbound?.turnSequence} inboundStatus=${inbound?.status} " +
+                            "latest=${latest?.sequence} latestStatus=${latest?.status}")
+                    }
+                    delay(20)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                error("Unreachable")
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            val inbound = database.platformRouteDao().inboundById(inboundId)
+            val latest = database.turnDao().latest(sessionId)
+            throw AssertionError("stage=$stage target=${inbound?.turnSequence} inboundStatus=${inbound?.status} " +
+                "latest=${latest?.sequence} latestStatus=${latest?.status}", timeout)
         }
     }
 
@@ -1951,12 +2350,18 @@ class ScheduledTaskHostIntegrationTest {
         runId: String,
         expectedStatus: String,
     ) {
-        withTimeout(10_000) {
-            while (true) {
-                val run = database.scheduledTaskRunInboxDao().get(runId)
-                if (run?.status == expectedStatus && !run.receiptPending) return@withTimeout
-                delay(20)
+        try {
+            withTimeout(10_000) {
+                while (true) {
+                    val run = database.scheduledTaskRunInboxDao().get(runId)
+                    if (run?.status == expectedStatus && !run.receiptPending) return@withTimeout
+                    delay(20)
+                }
             }
+        } catch (timeout: TimeoutCancellationException) {
+            val run = database.scheduledTaskRunInboxDao().get(runId)
+            throw AssertionError("stage=scheduled-run targetStatus=$expectedStatus " +
+                "target=${run?.turnSequence} status=${run?.status} receiptPending=${run?.receiptPending}", timeout)
         }
     }
 

@@ -85,17 +85,47 @@ internal class RoomReplySubmitter(
         ) {
             return@withTransaction false
         }
-        database.replyDeliveryDao().forMessage(submissionMessageId).any { delivery ->
-            delivery.historyVisibilityGate && delivery.status == ReplyDeliveryStatus.DELIVERED.name
+        val gate = database.replyDeliveryDao().forMessage(submissionMessageId)
+            .singleOrNull { it.historyVisibilityGate } ?: return@withTransaction false
+        if (gate.targetKey != submission.historyVisibilityTargetKey ||
+            gate.status != ReplyDeliveryStatus.DELIVERED.name
+        ) return@withTransaction false
+        val route = database.platformRouteDao().getTurnRoute(executionKey.sessionId, executionKey.turnSequence)
+        if (route != null) {
+            return@withTransaction gate.targetKind == ReplyDeliveryTargetKind.PLATFORM.name &&
+                gate.pluginId == route.pluginId && gate.installationInstanceId == route.installationInstanceId &&
+                gate.channelId == route.targetChannelId && gate.conversationId == route.targetConversationId &&
+                gate.accountId == route.targetAccountId && gate.actorId.orEmpty() == route.targetActorId
         }
+        true
     }
 
     override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult {
         if (!submission.isValid()) return ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
 
         return try {
+            // The provider may acquire the platform handle lock. Resolve it before opening
+            // the Room transaction, as platform delivery also writes to Room.
+            val context = submission.context
+            val alreadyStored = database.replySubmissionDao().forCall(
+                context.sessionId, context.executionId, context.attemptId, context.turnSequence,
+                context.toolStepOrdinal, context.toolCallOrdinal,
+            ).isNotEmpty()
+            if (!alreadyStored) {
+                if (database.conversationDao().get(context.sessionId) == null) {
+                    return ReplySubmissionResult.Rejected(ReplyRejectionCode.SESSION_NOT_AVAILABLE)
+                }
+                val turn = database.turnDao().get(context.sessionId, context.turnSequence)
+                    ?: return ReplySubmissionResult.Rejected(ReplyRejectionCode.STALE_ATTEMPT)
+                if (turn.executionId != context.executionId || turn.attemptId != context.attemptId ||
+                    turn.status != RUNNING ||
+                    database.retiredReplyDao().isRetired(context.sessionId, context.executionId, context.attemptId)
+                ) {
+                    return ReplySubmissionResult.Rejected(ReplyRejectionCode.STALE_ATTEMPT)
+                }
+            }
+            val targets = if (alreadyStored) null else targetSnapshotProvider.snapshot(context)
             database.withTransaction {
-                val context = submission.context
                 val session = database.conversationDao().get(context.sessionId)
                     ?: return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.SESSION_NOT_AVAILABLE)
                 val turn = database.turnDao().get(context.sessionId, context.turnSequence)
@@ -124,15 +154,13 @@ internal class RoomReplySubmitter(
                     return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.SESSION_NOT_AVAILABLE)
                 }
 
-                val targets = try {
-                    targetSnapshotProvider.snapshot(context)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: ReplyTargetAuthorizationException) {
-                    return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
-                }
-                if (!targets.isValid()) {
+                val currentTargets = targets
+                    ?: return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.STALE_ATTEMPT)
+                if (!currentTargets.isValid()) {
                     return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
+                }
+                if (!matchesStoredRoutes(context, currentTargets)) {
+                    return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
                 }
 
                 var previousPlannedAt = database.replySubmissionDao().lastHistoryGateAvailableAtForExecution(
@@ -174,15 +202,15 @@ internal class RoomReplySubmitter(
                             messageOrdinal = ordinal,
                             toolCallId = context.toolCallId,
                             suggestedDelayMillis = reply.suggestedDelayMillis,
-                            historyVisibilityTargetKey = targets.historyVisibilityTargetKey,
+                            historyVisibilityTargetKey = currentTargets.historyVisibilityTargetKey,
                             acceptedAtEpochMillis = acceptedAt,
                         ),
                     )
                     database.replyDeliveryDao().insertAll(
-                        targets.targets.map { target ->
+                        currentTargets.targets.map { target ->
                             target.toEntity(
                                 messageId = messageId,
-                                historyVisibilityGate = target.targetKey == targets.historyVisibilityTargetKey,
+                                historyVisibilityGate = target.targetKey == currentTargets.historyVisibilityTargetKey,
                                 availableAtEpochMillis = availableAt,
                                 updatedAtEpochMillis = acceptedAt,
                             )
@@ -195,11 +223,43 @@ internal class RoomReplySubmitter(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: ReplyTargetAuthorizationException) {
+            ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
         } catch (_: ArithmeticException) {
             ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
         } catch (_: Exception) {
             ReplySubmissionResult.Failed(ReplyFailureCode.PERSISTENCE)
         }
+    }
+
+    /** Recheck durable route changes after the live handle was inspected outside Room. */
+    private suspend fun matchesStoredRoutes(context: ReplySubmissionContext, snapshot: ReplyTargetSnapshot): Boolean {
+        val routes = database.platformRouteDao()
+        val route = routes.getTurnRoute(context.sessionId, context.turnSequence)
+        if (route != null) {
+            val target = snapshot.targets.singleOrNull() ?: return false
+            return target.kind == ReplyDeliveryTargetKind.PLATFORM &&
+                target.installationIdentity == ToolInstallationIdentity(route.pluginId, route.installationInstanceId) &&
+                target.route == route.toPlatformTargetRoute()
+        }
+        if (context.sessionId == "main") {
+            val owner = routes.activeOwnerTakeover(context.sessionId, context.turnSequence, context.executionId, context.attemptId)
+            if (owner != null) {
+                val binding = routes.getOwnerBinding(owner.pluginId) ?: return false
+                val target = snapshot.targets.singleOrNull() ?: return false
+                val origin = MessageRoute(owner.channelId, owner.conversationId, owner.accountId, owner.actorId)
+                return binding.ownerBound && binding.installationInstanceId == owner.installationInstanceId &&
+                    binding.channelId == owner.channelId && binding.accountId == owner.accountId &&
+                    binding.conversationId == owner.conversationId && binding.actorId == owner.actorId &&
+                    target.kind == ReplyDeliveryTargetKind.PLATFORM &&
+                    target.installationIdentity == ToolInstallationIdentity(owner.pluginId, owner.installationInstanceId) &&
+                    target.route == origin
+            }
+            if (routes.ownerTakeover(context.sessionId, context.turnSequence, context.executionId, context.attemptId) != null) {
+                return snapshot.targets.singleOrNull()?.kind == ReplyDeliveryTargetKind.APP_TRANSCRIPT
+            }
+        }
+        return true
     }
 
     private suspend fun replayResult(

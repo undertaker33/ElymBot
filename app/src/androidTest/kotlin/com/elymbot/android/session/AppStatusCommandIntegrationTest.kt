@@ -16,6 +16,8 @@ import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.ui.ChatCommand
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.context.ContextCompiler
+import com.elymbot.core.context.ContextInspectionAvailability
+import com.elymbot.core.context.ContextInspectionResult
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentExecutionSnapshot
@@ -122,8 +124,14 @@ class AppStatusCommandIntegrationTest {
             service = sessionService
 
             sessionService.send("main", "/status", null)
-            val idleStatus = sessionService.conversation("main").first().messages
-                .last { it.localReceipt }.text
+            val idleMessage = sessionService.conversation("main").first().messages.last { it.localReceipt }
+            val idleReceipt = requireNotNull(idleMessage.statusReceipt)
+            val idleStatus = idleMessage.text
+            assertEquals(idleStatus, idleReceipt.text)
+            assertEquals(context.getString(R.string.elym_command_status_phase_idle), idleReceipt.phase)
+            assertEquals("Status test persona", idleReceipt.persona)
+            assertTrue(idleReceipt.estimatedInputTokens != null)
+            assertTrue(idleReceipt.effectiveInputWindowTokens != null)
             assertTrue(idleStatus.contains(context.getString(R.string.elym_command_status_phase_idle)))
             assertFalse(idleStatus.contains(credentialMarker))
             assertTrue(idleStatus.contains("Status test model service · status-model"))
@@ -151,7 +159,12 @@ class AppStatusCommandIntegrationTest {
 
             val historyBeforeRunningStatus = historyStore.observeMessages("main").first().map { it.id to it.text }
             sessionService.send("main", "/state", null)
-            val runningStatus = sessionService.conversation("main").first().messages.last { it.localReceipt }.text
+            val runningMessage = sessionService.conversation("main").first().messages.last { it.localReceipt }
+            val runningReceipt = requireNotNull(runningMessage.statusReceipt)
+            val runningStatus = runningMessage.text
+            assertEquals(runningStatus, runningReceipt.text)
+            assertEquals(context.getString(R.string.elym_command_status_phase_running), runningReceipt.phase)
+            assertEquals("Status test model service · status-model", runningReceipt.model)
             assertTrue(runningStatus.contains(context.getString(R.string.elym_command_status_phase_running)))
             assertFalse(runningStatus.contains(credentialMarker))
             assertTrue(runningStatus.contains("Status test model service · status-model"))
@@ -163,14 +176,18 @@ class AppStatusCommandIntegrationTest {
             runtime.emitPhase(request, AgentExecutionPhase.PAUSED)
             awaitPhase(sessionService, AgentExecutionPhase.PAUSED)
             sessionService.send("main", "/state", null)
-            val pausedStatus = sessionService.conversation("main").first().messages.last { it.localReceipt }.text
+            val pausedMessage = sessionService.conversation("main").first().messages.last { it.localReceipt }
+            val pausedStatus = pausedMessage.text
+            assertEquals(context.getString(R.string.elym_command_status_phase_paused), requireNotNull(pausedMessage.statusReceipt).phase)
             assertTrue(pausedStatus.contains(context.getString(R.string.elym_command_status_phase_paused)))
             assertFalse(pausedStatus.contains(credentialMarker))
 
             runtime.emitPhase(request, AgentExecutionPhase.WAITING_FOR_ANSWER)
             awaitPhase(sessionService, AgentExecutionPhase.WAITING_FOR_ANSWER)
             sessionService.send("main", "/state", null)
-            val waitingStatus = sessionService.conversation("main").first().messages.last { it.localReceipt }.text
+            val waitingMessage = sessionService.conversation("main").first().messages.last { it.localReceipt }
+            val waitingStatus = waitingMessage.text
+            assertEquals(context.getString(R.string.elym_command_status_phase_waiting), requireNotNull(waitingMessage.statusReceipt).phase)
             assertTrue(waitingStatus.contains(context.getString(R.string.elym_command_status_phase_waiting)))
             assertFalse(waitingStatus.contains(credentialMarker))
 
@@ -197,6 +214,28 @@ class AppStatusCommandIntegrationTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun statusReceiptOmitsTokenCountsWhenInspectionIsUnavailable() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val provider = AndroidStatusCommandTextProvider(context)
+        val receipt = provider.render(
+            AppStatusReport(
+                phase = AppStatusPhase.IDLE,
+                modelName = null,
+                personaName = null,
+                contextInspection = ContextInspectionResult(
+                    availability = ContextInspectionAvailability.UNAVAILABLE,
+                    estimatedInputTokens = 123,
+                    effectiveInputWindowTokens = 456,
+                ),
+                currentCheckpointNumber = null,
+            ),
+        )
+        assertEquals(null, receipt.estimatedInputTokens)
+        assertEquals(null, receipt.effectiveInputWindowTokens)
+        assertTrue(receipt.text.contains(receipt.contextUsage))
     }
 
     private suspend fun awaitPhase(service: ElymBotSessionService, phase: AgentExecutionPhase) {

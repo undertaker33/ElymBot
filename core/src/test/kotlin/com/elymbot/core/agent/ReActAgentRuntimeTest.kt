@@ -23,6 +23,8 @@ import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.HistoryMessageStatus
+import com.elymbot.core.contract.AuthorizedHistoryImageReader
+import com.elymbot.core.contract.HistoryImageReadRequest
 import com.elymbot.core.contract.HistoryReadPage
 import com.elymbot.core.contract.HistoryReadRequest
 import com.elymbot.core.contract.HistoryReader
@@ -2947,6 +2949,48 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
+    fun historyImageIsReauthorizedAndDeliveredAfterTheToolBatch() = runTest {
+        val reader = TestHistoryImageReader()
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(
+                    ModelToolCall("image", "HistoryRead", """{"imageLocator":"opaque_1"}"""),
+                    ModelToolCall("history", "HistoryRead", "{}"),
+                ))
+                2 -> replyResponse()
+                else -> ModelResponse("", ModelFinishReason.STOP)
+            }
+        }
+        runtime(gateway, historyReader = reader).run(request()).toList()
+        val messages = gateway.requests[1].messages
+        val imageIndex = messages.indexOfFirst { message -> message.content.any { it is ModelContentPart.Image } }
+        assertTrue(imageIndex > 0)
+        assertEquals(ModelRole.USER, messages[imageIndex].role)
+        assertEquals(ModelRole.TOOL, messages[imageIndex - 1].role)
+        assertEquals(2, messages.take(imageIndex).count { it.role == ModelRole.TOOL })
+        assertTrue(reader.requests.size >= 2)
+        assertTrue(reader.requests.all { it.executionKey == request().executionKey && it.historyUpperBoundExclusive == 10L })
+        assertFalse(messages.filter { it.role == ModelRole.TOOL }.any { message -> message.content.any { it is ModelContentPart.Image } })
+    }
+
+    @Test
+    fun historyImageRevokedBeforeDeliveryIsNotSent() = runTest {
+        val reader = TestHistoryImageReader(revokeAfterFirstRead = true)
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(
+                    ModelToolCall("image", "HistoryRead", """{"imageLocator":"opaque_1"}"""),
+                ))
+                2 -> replyResponse()
+                else -> ModelResponse("", ModelFinishReason.STOP)
+            }
+        }
+        runtime(gateway, historyReader = reader).run(request()).toList()
+        assertTrue(reader.requests.size >= 2)
+        assertFalse(gateway.requests[1].messages.any { message -> message.content.any { it is ModelContentPart.Image } })
+    }
+
+    @Test
     fun replyModeKeepsSupportedPrimaryVisionInputOnNonStreamingRequest() = runTest {
         val gateway = FakeGateway { _, _ ->
             modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
@@ -4808,15 +4852,16 @@ class ReActAgentRuntimeTest {
         turnTimeoutMillis: Long = 20_000,
         toolTimeoutMillis: Long = 10_000,
         continuationStore: AgentContinuationStore? = null,
+        historyReader: HistoryReader = EmptyHistoryReader,
     ) = ReActAgentRuntime(
         modelGateway = gateway,
         contextCompiler = ContextCompiler(
-            historyReader = EmptyHistoryReader,
+            historyReader = historyReader,
             summaryStore = EmptySummaryStore,
             modelGateway = gateway,
             budgetProvider = DefaultModelContextBudgetProvider(ContextBudget()),
         ),
-        historyReader = EmptyHistoryReader,
+        historyReader = historyReader,
         maxModelCalls = maxModelCalls,
         maxToolCalls = maxToolCalls,
         toolTimeoutMillis = toolTimeoutMillis,
@@ -5086,6 +5131,17 @@ class ReActAgentRuntimeTest {
 
     private object EmptyHistoryReader : HistoryReader {
         override suspend fun read(request: HistoryReadRequest) = HistoryReadPage(emptyList(), null, false)
+    }
+
+    private class TestHistoryImageReader(private val revokeAfterFirstRead: Boolean = false) : AuthorizedHistoryImageReader {
+        val requests = mutableListOf<HistoryImageReadRequest>()
+
+        override suspend fun read(request: HistoryReadRequest) = HistoryReadPage(emptyList(), null, false)
+
+        override suspend fun readAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image? {
+            requests += request
+            return if (revokeAfterFirstRead && requests.size > 1) null else ModelContentPart.Image(byteArrayOf(1, 2, 3), "image/png")
+        }
     }
 
     private object EmptySummaryStore : HistorySummaryStore {

@@ -294,6 +294,7 @@
     <string name="elym_task_changed">任务已变更</string>
     <string name="elym_task_new">新建任务</string>
     <string name="elym_task_edit">编辑任务</string>
+    <string name="elym_task_card_view">查看</string>
     <string name="elym_task_detail">任务详情</string>
     <string name="elym_task_empty">暂无定时任务</string>
     <string name="elym_task_name">任务名称</string>

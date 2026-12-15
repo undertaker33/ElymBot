@@ -210,6 +210,7 @@ data class ChatMessage(
     val deliveryTargets: List<ChatDeliveryTarget> = emptyList(),
     val scheduledTaskId: String? = null,
     val timestampEpochMillis: Long? = null,
+    val statusReceipt: ChatStatusReceipt? = null,
 )
 
 data class ChatDeliveryTarget(

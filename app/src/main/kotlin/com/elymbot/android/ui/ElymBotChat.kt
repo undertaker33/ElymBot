@@ -610,7 +610,12 @@ internal fun ChatPage(
                             if (taskId != null) {
                                 ScheduledTaskChatEntry(message.text, enabled = current) { scheduledTaskDetailId = taskId }
                             } else if (message.localReceipt) {
-                                LocalChatReceipt(message.text)
+                                val statusReceipt = message.statusReceipt
+                                if (statusReceipt != null && !conversation.readOnly) {
+                                    ChatStatusCard(message.id, statusReceipt)
+                                } else {
+                                    LocalChatReceipt(message.text)
+                                }
                             } else {
                                 MessageBubble(
                                     message, persona.name,

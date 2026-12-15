@@ -1,0 +1,12 @@
+<resources>
+    <string name="elym_chat_status_title">会话状态</string>
+    <string name="elym_chat_status_plain">纯文字版</string>
+    <string name="elym_chat_status_card">卡片版</string>
+    <string name="elym_chat_status_context">上下文估算</string>
+    <string name="elym_chat_status_phase">运行状态</string>
+    <string name="elym_chat_status_checkpoint">当前检查点</string>
+    <string name="elym_chat_status_model">文本模型</string>
+    <string name="elym_chat_status_persona">人格</string>
+    <string name="elym_chat_status_compression">压缩</string>
+    <string name="elym_chat_status_summaries">摘要覆盖</string>
+</resources>

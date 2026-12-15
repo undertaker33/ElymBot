@@ -1,6 +1,15 @@
 package com.elymbot.android.session
 
 import android.content.Context
+import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.QqPlatformSettings
+import com.elymbot.core.contract.PlatformInboundResult
+import com.elymbot.core.contract.PlatformInboundProcessing
+import com.elymbot.core.contract.PlatformInboundEnvelope
+import com.elymbot.core.contract.PlatformHistoryVisibility
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.AgentMessage
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -8,6 +17,7 @@ import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.ModelAssignmentEntity
+import com.elymbot.android.data.MessageEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
@@ -35,6 +45,11 @@ import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.ReplyMessage
+import com.elymbot.core.contract.ReplyRejectionCode
+import com.elymbot.core.contract.ReplySubmission
+import com.elymbot.core.contract.ReplySubmissionContext
+import com.elymbot.core.contract.ReplySubmissionResult
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -60,6 +75,234 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class AppTurnControlIntegrationTest {
+    @Test
+    fun restartProjectsControlsForTheOwnerAtTheirRecordedPosition() = runBlocking {
+        val identity = ToolInstallationIdentity("qq", "installed-owner")
+        val handle = PlatformMessageNotificationProducerTest.FakeQqPlatformHandle(
+            QqPlatformSettings(whitelistEnabled = false),
+        )
+        val access = PlatformMessageNotificationProducerTest.FakePlatformInboundRuntimeAccess(identity, handle)
+        val gateway = PausingTurnControlModelGateway()
+        val firstScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val secondScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(gateway, firstScope, access)
+        val session = fixture.mainSessionId
+        val routes = fixture.database.platformRouteDao()
+        try {
+            routes.upsertOwnerBinding(com.elymbot.android.data.PlatformOwnerBindingEntity(
+                "qq", identity.instanceId, "qq", "bot-account", "private:first", "first",
+                updatedAtEpochMillis = System.currentTimeMillis(),
+            ))
+            fixture.service.send(session, "Original", null)
+            withTimeout(10_000) { gateway.firstRequest.await() }
+            withTimeout(10_000) { fixture.service.conversation(session).first { it.canPauseTurn } }
+            fixture.service.pauseTurn(session)
+            withTimeout(10_000) { fixture.service.conversation(session).first { it.canResumeTurn } }
+            val key = requireNotNull(fixture.repository.continuationStore.summary(session)).executionKey
+            val route = MessageRoute("qq", "private:first", "bot-account", "first")
+            val envelope = PlatformInboundEnvelope(
+                message = AgentMessage(
+                    messageId = "first-resume", origin = route, target = route,
+                    segments = listOf(AgentMessageSegment.Text("继续")),
+                ),
+                processing = PlatformInboundProcessing.TRIGGER_AGENT,
+                historyVisibility = PlatformHistoryVisibility.PRIVATE,
+            )
+            val sink = fixture.service.HostPlatformInboundSink(identity, "qq", handle.state)
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(envelope))
+            withTimeout(10_000) { gateway.secondRequest.await() }
+            withTimeout(10_000) { fixture.service.conversation(session).first { it.canPauseTurn } }
+            fixture.service.pauseTurn(session)
+            withTimeout(10_000) { fixture.service.conversation(session).first { it.canResumeTurn } }
+            val first = requireNotNull(routes.ownerTakeover(session, key.turnSequence, key.executionId, key.attemptId))
+            val controls = fixture.database.sessionControlIntentDao()
+            val firstIntent = requireNotNull(controls.get(first.id))
+            firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
+
+            // Persist the crash boundary after an App resume and a second owner's accepted controls.
+            val now = System.currentTimeMillis()
+            controls.insert(firstIntent.copy(
+                controlId = "app-resume", principalChannelId = "app", principalConversationId = session,
+                principalAccountId = null, principalActorId = "local-user", action = "RESUME",
+                status = "OBSERVED", messageText = null, createdAtEpochMillis = now,
+            ))
+            val second = first.copy(
+                id = "second-owner", messageId = "second-resume", conversationId = "private:second",
+                actorId = "second", targetConversationId = "private:second", targetActorId = "second",
+            )
+            routes.upsertOwnerBinding(com.elymbot.android.data.PlatformOwnerBindingEntity(
+                "qq", identity.instanceId, "qq", "bot-account", "private:second", "second",
+                updatedAtEpochMillis = now,
+            ))
+            routes.insertInbound(second)
+            val secondIntent = firstIntent.copy(
+                controlId = second.id, principalConversationId = second.conversationId,
+                principalActorId = second.actorId, status = "ACCEPTED", messageText = "继续",
+                createdAtEpochMillis = now + 1,
+            )
+            suspend fun reserve(id: String) {
+                fixture.database.messageDao().insert(MessageEntity(
+                    id, session, key.turnSequence, fixture.database.messageDao().nextIndex(session, key.turnSequence),
+                    "ANCHOR", "", "POSITION_ANCHOR", null, null,
+                ))
+            }
+            reserve(second.id)
+            controls.insert(secondIntent)
+            reserve("second-steer")
+            controls.insert(secondIntent.copy(
+                controlId = "second-steer", action = "STEER", messageText = "New owner direction",
+                createdAtEpochMillis = now + 2,
+            ))
+            reserve("old-owner-steer")
+            controls.insert(firstIntent.copy(
+                controlId = "old-owner-steer", action = "STEER", status = "ACCEPTED",
+                messageText = "Old owner direction", createdAtEpochMillis = now + 3,
+            ))
+            val repository = ElymBotDataRepository(
+                ApplicationProvider.getApplicationContext<Context>(), fixture.database, historyStore = fixture.history,
+            )
+            val restoredGateway = PausingTurnControlModelGateway()
+            val runtime = ReActAgentRuntime(
+                restoredGateway, ContextCompiler(fixture.history, fixture.history, restoredGateway), fixture.history,
+                continuationStore = repository.continuationStore,
+            )
+            val service = ElymBotSessionService(
+                ApplicationProvider.getApplicationContext(), repository, RoomModelServiceConnectionProvider(repository),
+                restoredGateway, runtime, DefaultSlashCommandParser(), scope = secondScope,
+            )
+            withTimeout(10_000) { service.conversation(session).first { it.canResumeTurn } }
+            // The public resume entry reconciles accepted controls before changing the phase.
+            service.resumeTurn(session)
+            assertEquals("PROJECTED", controls.get(second.id)?.status)
+            assertEquals("PROJECTED", controls.get("second-steer")?.status)
+            assertEquals("UNKNOWN", controls.get("old-owner-steer")?.status)
+            assertEquals(1, fixture.history.messages(session).count { it.id == second.id })
+            assertEquals(1, fixture.history.messages(session).count { it.id == "second-steer" })
+            assertEquals(0, fixture.history.messages(session).count { it.id == "old-owner-steer" })
+            service.stop(session)
+        } finally {
+            firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
+            secondScope.cancel()
+            secondScope.coroutineContext[Job]?.join()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ownerPrivateContinueResumesTheSameAppAttemptAndSurvivesAnotherPause() = runBlocking {
+        val identity = ToolInstallationIdentity("qq", "installed-owner")
+        val handle = PlatformMessageNotificationProducerTest.FakeQqPlatformHandle(
+            QqPlatformSettings(whitelistEnabled = true, allowedPrivateUserIds = setOf("owner")),
+        )
+        val access = PlatformMessageNotificationProducerTest.FakePlatformInboundRuntimeAccess(identity, handle)
+        val gateway = PausingTurnControlModelGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(gateway, scope, access)
+        val session = fixture.mainSessionId
+        val routes = fixture.database.platformRouteDao()
+        val owner = com.elymbot.android.data.PlatformOwnerBindingEntity(
+            "qq", identity.instanceId, "qq", "bot-account", "private:owner", "owner",
+            updatedAtEpochMillis = System.currentTimeMillis(),
+        )
+        val sink = fixture.service.HostPlatformInboundSink(identity, handle.platformId, handle.state)
+        val route = MessageRoute("qq", "private:owner", "bot-account", "owner")
+        val envelope = PlatformInboundEnvelope(
+            message = AgentMessage(
+                messageId = "resume-1", origin = route, target = route,
+                segments = listOf(AgentMessageSegment.Text("继续")),
+            ),
+            processing = PlatformInboundProcessing.TRIGGER_AGENT,
+            historyVisibility = PlatformHistoryVisibility.PRIVATE,
+        )
+        try {
+            routes.upsertOwnerBinding(owner)
+            fixture.service.send(session, "Pause this turn", null)
+            withTimeout(10_000) { gateway.firstRequest.await() }
+            withTimeout(10_000) { fixture.service.conversation(session).first { it.canPauseTurn } }
+            fixture.service.pauseTurn(session)
+            withTimeout(10_000) { fixture.service.conversation(session).first { it.canResumeTurn } }
+            val key = requireNotNull(fixture.repository.continuationStore.summary(session)).executionKey
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(envelope))
+            withTimeout(10_000) { gateway.secondRequest.await() }
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(envelope))
+            val source = requireNotNull(routes.ownerTakeover(session, key.turnSequence, key.executionId, key.attemptId))
+            assertEquals(route, source.authorizedOwnerRoute(identity, owner, handle))
+            assertEquals(null, source.authorizedOwnerRoute(identity, owner.copy(ownerBound = false), handle))
+            assertEquals(null, source.authorizedOwnerRoute(identity, owner.copy(accountId = "other"), handle))
+            assertEquals(null, source.authorizedOwnerRoute(identity, owner.copy(actorId = "other"), handle))
+            assertEquals(null, source.authorizedOwnerRoute(ToolInstallationIdentity("qq", "new"), owner, handle))
+            assertEquals(null, routes.ownerTakeover(session, key.turnSequence, key.executionId, "other"))
+            assertEquals(null, routes.getTurnRoute(session, key.turnSequence))
+            assertEquals(1, fixture.history.messages(session).count { it.text == "继续" })
+            val replyContext = ReplySubmissionContext(
+                session, key.executionId, key.attemptId, key.turnSequence, 100, 0, "owner-reply",
+            )
+            val ownerReply = fixture.service.replySubmitter.submit(
+                ReplySubmission(replyContext, listOf(ReplyMessage("Owner reply", 0))),
+            ) as ReplySubmissionResult.Accepted
+            val ownerDelivery = fixture.database.replyDeliveryDao().forMessage(ownerReply.messageIds.single()).single()
+            assertEquals("PLATFORM", ownerDelivery.targetKind)
+            assertEquals("owner", ownerDelivery.actorId)
+            assertTrue(ownerDelivery.historyVisibilityGate)
+            val pendingOwnerDelivery = fixture.database.replyDeliveryDao().pendingPlatformSnapshot()
+                .single { it.delivery.id == ownerDelivery.id }
+            assertTrue(fixture.service.isPlatformDeliveryStillAuthorized(pendingOwnerDelivery, identity, route, handle))
+            routes.deleteOwnerBinding("qq")
+            assertFalse(fixture.service.isPlatformDeliveryStillAuthorized(pendingOwnerDelivery, identity, route, handle))
+            assertEquals(
+                ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED),
+                fixture.service.replySubmitter.submit(
+                    ReplySubmission(replyContext.copy(toolCallId = "revoked", toolCallOrdinal = 1), listOf(ReplyMessage("Denied", 0))),
+                ),
+            )
+            withTimeout(10_000) { fixture.service.conversation(session).first { it.canPauseTurn } }
+            fixture.service.pauseTurn(session)
+            withTimeout(10_000) { fixture.service.conversation(session).first { it.canResumeTurn } }
+            assertEquals(key, fixture.repository.continuationStore.summary(session)?.executionKey)
+            assertEquals(session, fixture.repository.continuationStore.read(key)?.turnInitiator?.route?.conversationId)
+            fixture.service.resumeTurn(session)
+            withTimeout(10_000) {
+                while (fixture.history.messages(session).none { it.text == "Turn control completed." }) delay(20)
+            }
+            val appReply = fixture.database.messageDao().forTurn(session, key.turnSequence)
+                .first { it.message.text == "Turn control completed." }.message
+            assertEquals("APP_TRANSCRIPT", fixture.database.replyDeliveryDao().forMessage(appReply.id).single().targetKind)
+            assertFalse(fixture.service.isPlatformDeliveryStillAuthorized(pendingOwnerDelivery, identity, route, handle))
+
+            // Recreate the crash boundary with an accepted control and no JSONL projection.
+            scope.cancel()
+            scope.coroutineContext[Job]?.join()
+            val recoveryDirectory = File(fixture.historyDirectory.parentFile, "owner-recovery-${UUID.randomUUID()}")
+            try {
+                val recoveryHistory = JsonlSessionHistoryStore(recoveryDirectory)
+                fixture.history.messages(session).filter { it.id != source.id }.forEach { recoveryHistory.appendMessage(it) }
+                val row = requireNotNull(fixture.database.messageDao().get(source.id))
+                fixture.database.messageDao().update(row.copy(role = "USER", text = "继续", category = "PROJECTION_OUTBOX"))
+                fixture.database.openHelper.writableDatabase.execSQL(
+                    "UPDATE session_control_intents SET status = 'ACCEPTED', messageText = ? WHERE controlId = ?",
+                    arrayOf("继续", source.id),
+                )
+                val recovered = ElymBotDataRepository(
+                    ApplicationProvider.getApplicationContext<Context>(), fixture.database, historyStore = recoveryHistory,
+                )
+                recovered.reconcileHistoryProjectionOutbox(session)
+                assertEquals(1, recoveryHistory.messages(session).count { it.id == source.id && it.text == "继续" })
+                assertEquals("ACCEPTED", fixture.database.sessionControlIntentDao().get(source.id)?.status)
+                assertEquals("POSITION_ANCHOR", fixture.database.messageDao().get(source.id)?.category)
+            } finally {
+                recoveryDirectory.deleteRecursively()
+            }
+        } finally {
+            scope.cancel()
+            scope.coroutineContext[Job]?.join()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
     @Test
     fun missingPinnedVisionServiceInterruptsRestorationBeforeModelRequest() = runBlocking {
         val gateway = PausingTurnControlModelGateway()
@@ -101,7 +344,9 @@ class AppTurnControlIntegrationTest {
             assertFalse(restoredGateway.firstRequest.isCompleted)
         } finally {
             firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
             secondScope.cancel()
+            secondScope.coroutineContext[Job]?.join()
             fixture.database.close()
             fixture.historyDirectory.deleteRecursively()
         }
@@ -156,7 +401,9 @@ class AppTurnControlIntegrationTest {
         } finally {
             restoredService?.let { runCatching { it.stop(sessionId) } }
             firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
             secondScope.cancel()
+            secondScope.coroutineContext[Job]?.join()
             fixture.database.close()
             fixture.historyDirectory.deleteRecursively()
         }
@@ -208,7 +455,9 @@ class AppTurnControlIntegrationTest {
         } finally {
             restoredService?.let { runCatching { it.stop(sessionId) } }
             firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
             secondScope.cancel()
+            secondScope.coroutineContext[Job]?.join()
             fixture.database.close()
             fixture.historyDirectory.deleteRecursively()
         }
@@ -276,7 +525,9 @@ class AppTurnControlIntegrationTest {
         } finally {
             restoredService?.let { runCatching { it.stop(sessionId) } }
             firstScope.cancel()
+            firstScope.coroutineContext[Job]?.join()
             secondScope.cancel()
+            secondScope.coroutineContext[Job]?.join()
             fixture.database.close()
             fixture.historyDirectory.deleteRecursively()
         }
@@ -313,6 +564,7 @@ class AppTurnControlIntegrationTest {
         } finally {
             fixture.repository.credentials.delete(serviceId)
             scope.cancel()
+            scope.coroutineContext[Job]?.join()
             fixture.database.close()
             fixture.historyDirectory.deleteRecursively()
         }
@@ -452,6 +704,7 @@ class AppTurnControlIntegrationTest {
         } finally {
             service?.let { runCatching { it.stop("main") } }
             serviceScope.cancel()
+            serviceScope.coroutineContext[Job]?.join()
             database.close()
             historyDirectory.deleteRecursively()
         }
@@ -588,6 +841,7 @@ class AppTurnControlIntegrationTest {
             runCatching { fixture.service.stop(secondSessionId) }
             runCatching { fixture.service.stop(firstSessionId) }
             serviceScope.cancel()
+            serviceScope.coroutineContext[Job]?.join()
             fixture.database.close()
             fixture.historyDirectory.deleteRecursively()
         }
@@ -630,6 +884,7 @@ class AppTurnControlIntegrationTest {
         } finally {
             runCatching { fixture.service.stop(fixture.mainSessionId) }
             serviceScope.cancel()
+            serviceScope.coroutineContext[Job]?.join()
             fixture.database.close()
             fixture.historyDirectory.deleteRecursively()
         }
@@ -638,6 +893,7 @@ class AppTurnControlIntegrationTest {
     private suspend fun newSessionFixture(
         modelGateway: ModelGateway,
         serviceScope: CoroutineScope,
+        access: PlatformInboundRuntimeAccess? = null,
     ): SessionFixture {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
@@ -693,6 +949,8 @@ class AppTurnControlIntegrationTest {
             agentRuntime = runtime,
             commandParser = DefaultSlashCommandParser(),
             scope = serviceScope,
+            platformInboundRuntimeAccess = access,
+            replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(database, platformAccess = access),
         )
         return SessionFixture(
             database = database,

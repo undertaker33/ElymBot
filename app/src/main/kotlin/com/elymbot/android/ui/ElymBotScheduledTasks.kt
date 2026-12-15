@@ -309,7 +309,7 @@ internal fun ScheduledTaskChatEntry(title: String, enabled: Boolean, onOpen: () 
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(title, Modifier.weight(1f, fill = false), color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Action(stringResource(R.string.elym_task_detail), onOpen, enabled = enabled)
+        Action(stringResource(R.string.elym_task_card_view), onOpen, enabled = enabled)
     }
 }
 

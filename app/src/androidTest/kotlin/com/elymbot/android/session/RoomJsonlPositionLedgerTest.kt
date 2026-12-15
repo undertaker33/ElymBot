@@ -1027,7 +1027,7 @@ class RoomJsonlPositionLedgerTest {
     }
 
     @Test
-    fun askUserDeliveryCapabilityIsScopedToTheExactAppInitiator() {
+    fun askUserDeliveryCapabilityIsScopedToTheExactInitiator() = runBlocking {
         val appRoute = MessageRoute("app", "session", actorId = "local-user")
         val appInitiator = AgentTurnInitiator(appRoute, "original-input")
         val markedSubmitter = object : ReplySubmitter, AskUserReplyDeliveryLookup {
@@ -1063,6 +1063,31 @@ class RoomJsonlPositionLedgerTest {
         )
         assertFalse(qqRequestSubmitter is AskUserReplyDeliveryLookup)
 
+        val qqKey = AgentExecutionKey("qq-session", "execution", "attempt", 1)
+        var authorized = true
+        val qqLookup = object : ReplySubmitter, AskUserReplyDeliveryLookup {
+            override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult =
+                error("No reply should be submitted by this capability check.")
+
+            override suspend fun isReplyDelivered(
+                executionKey: AgentExecutionKey, submissionMessageId: String,
+            ): Boolean = true
+        }
+        val scopedQq = askUserScopedReplySubmitter(
+            delegate = qqLookup,
+            turnInitiator = AgentTurnInitiator(MessageRoute("qq", "group:100:member:1", "account", "1"), "qq-input"),
+            expectedAppRoute = appRoute,
+            expectedMessageId = "qq-input",
+            isScheduledTurn = false,
+            isPlatformTurn = true,
+            platformExecutionKey = qqKey,
+            authorizePlatform = { authorized },
+        ) as AskUserReplyDeliveryLookup
+        assertTrue(scopedQq.isReplyDelivered(qqKey, "submission"))
+        assertFalse(scopedQq.isReplyDelivered(qqKey.copy(attemptId = "other"), "submission"))
+        authorized = false
+        assertFalse(scopedQq.isReplyDelivered(qqKey, "submission"))
+
         val scheduledRequestSubmitter = askUserScopedReplySubmitter(
             delegate = markedSubmitter,
             turnInitiator = null,
@@ -1085,7 +1110,7 @@ class RoomJsonlPositionLedgerTest {
     }
 
     @Test
-    fun retryServicePathDoesNotExposeAskUserDeliveryCapability() = runBlocking {
+    fun retryServiceRestoresOriginalAppInitiatorAndAskUserDeliveryCapability() = runBlocking {
         val token = UUID.randomUUID().toString()
         val databaseName = "retry-ask-user-capability-$token.db"
         val historyRoot = File(context.cacheDir, "retry-ask-user-history-$token")
@@ -1143,8 +1168,10 @@ class RoomJsonlPositionLedgerTest {
 
             fixture.service.retry(fixture.session.id)
 
-            assertFalse(withTimeout(15_000L) { askUserCapability.await() })
-            assertEquals(null, withTimeout(15_000L) { turnInitiator.await() })
+            assertTrue(withTimeout(15_000L) { askUserCapability.await() })
+            val initiator = requireNotNull(withTimeout(15_000L) { turnInitiator.await() })
+            assertEquals(MessageRoute("app", fixture.session.id, actorId = "local-user"), initiator.route)
+            assertEquals(userMessageId, initiator.messageId)
             withTimeout(15_000L) {
                 fixture.database.turnDao().observeForSession(fixture.session.id).first { turns ->
                     turns.singleOrNull {
@@ -1158,6 +1185,7 @@ class RoomJsonlPositionLedgerTest {
         } finally {
             runCatching { fixture.service.stop(fixture.session.id) }
             scope.cancel()
+            scope.coroutineContext[kotlinx.coroutines.Job]?.join()
             fixture.database.close()
             context.deleteDatabase(databaseName)
             historyRoot.deleteRecursively()

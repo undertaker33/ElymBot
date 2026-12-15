@@ -289,6 +289,13 @@ interface PlatformRouteDao {
     fun observeGroupContextForSession(sessionId: String): Flow<List<PlatformInboundInboxEntity>>
 
     @Query(
+        "SELECT * FROM platform_inbound_inbox WHERE sessionId = :sessionId " +
+            "AND processing = 'CONTEXT_ONLY' AND historyVisibility IN ('GROUP_PUBLIC', 'PRIVATE') " +
+            "AND status = 'STORED_CONTEXT' ORDER BY receivedAtEpochMillis, rowid",
+    )
+    fun observeStoredContextForSession(sessionId: String): Flow<List<PlatformInboundInboxEntity>>
+
+    @Query(
         "SELECT turnSequence, receivedAtEpochMillis, id AS inboxId FROM platform_inbound_inbox " +
             "WHERE sessionId = :sessionId AND processing = 'TRIGGER_AGENT' AND turnSequence IS NOT NULL " +
             "ORDER BY receivedAtEpochMillis, id",
@@ -328,6 +335,63 @@ interface PlatformRouteDao {
     @Query("UPDATE platform_inbound_segments SET privatePath = NULL WHERE inboxId = :inboxId")
     suspend fun clearInboundMediaPaths(inboxId: String): Int
 
+    /** Preserve the inbox and its deduplication key when its context media loses its route. */
+    @Query(
+        """
+        SELECT i.id FROM platform_inbound_inbox i
+        WHERE i.pluginId = :pluginId AND i.processing = 'CONTEXT_ONLY' AND i.status = 'STORED_CONTEXT'
+            AND EXISTS (SELECT 1 FROM platform_inbound_segments s WHERE s.inboxId = i.id AND s.privatePath IS NOT NULL)
+            AND (
+                (:installationKnown AND (:installedInstance IS NULL OR i.installationInstanceId != :installedInstance))
+                OR (:currentInstance IS NOT NULL AND i.installationInstanceId != :currentInstance)
+                OR (:currentAccount IS NOT NULL AND i.accountId != :currentAccount)
+                OR (
+                    NOT EXISTS (
+                        SELECT 1 FROM platform_conversation_bindings b WHERE b.sessionId = i.sessionId
+                            AND b.pluginId = i.pluginId AND b.installationInstanceId = i.installationInstanceId
+                            AND b.channelId = i.channelId AND b.accountId = i.accountId
+                            AND b.conversationId = i.conversationId AND b.historyVisibility = i.historyVisibility
+                            AND (i.historyVisibility = 'GROUP_PUBLIC' OR b.actorId = i.actorId)
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM platform_owner_bindings o JOIN conversations c ON c.id = i.sessionId
+                        WHERE c.kind = 'MAIN' AND o.ownerBound = 1 AND o.pluginId = i.pluginId
+                            AND o.installationInstanceId = i.installationInstanceId AND o.channelId = i.channelId
+                            AND o.accountId = i.accountId AND o.conversationId = i.conversationId
+                            AND o.actorId = i.actorId AND i.historyVisibility = 'PRIVATE'
+                    )
+                )
+            )
+        """,
+    )
+    suspend fun invalidContextMediaInboxes(
+        pluginId: String,
+        currentInstance: String?,
+        currentAccount: String?,
+        installationKnown: Boolean,
+        installedInstance: String?,
+    ): List<String>
+
+    @Query(
+        """
+        SELECT i.* FROM platform_inbound_inbox i WHERE i.pluginId = :pluginId
+            AND i.installationInstanceId = :instanceId AND i.processing = 'CONTEXT_ONLY'
+            AND i.status = 'STORED_CONTEXT' AND EXISTS (
+                SELECT 1 FROM platform_inbound_segments s WHERE s.inboxId = i.id AND s.privatePath IS NOT NULL
+            )
+        """,
+    )
+    suspend fun contextMediaInboxes(pluginId: String, instanceId: String): List<PlatformInboundInboxEntity>
+
+    /** Context can be read by any member session or restored continuation. */
+    @Query(
+        """
+        SELECT (EXISTS (SELECT 1 FROM turns WHERE status = 'RUNNING')
+            OR EXISTS (SELECT 1 FROM session_continuations)
+            OR EXISTS (SELECT 1 FROM platform_inbound_inbox WHERE status IN ('QUEUED', 'RUNNING')))
+        """,
+    )
+    suspend fun hasWorkProtectingContextMedia(): Boolean
+
     @Query(
         "SELECT * FROM platform_inbound_inbox WHERE pluginId = :pluginId AND channelId = :channelId " +
             "AND accountId = :accountId AND conversationId = :conversationId AND messageId = :messageId LIMIT 1",
@@ -340,8 +404,77 @@ interface PlatformRouteDao {
         messageId: String,
     ): PlatformInboundInboxEntity?
 
+    /** A public group message and its member-trigger route share the same QQ message ID. */
+    @Query(
+        """
+        SELECT * FROM platform_inbound_inbox WHERE pluginId = :pluginId
+            AND installationInstanceId = :instanceId AND channelId = :channelId
+            AND accountId = :accountId AND messageId = :messageId
+            AND (conversationId = :groupRoute OR substr(conversationId, 1, length(:memberPrefix)) = :memberPrefix)
+        """,
+    )
+    suspend fun groupMessageCopies(
+        pluginId: String,
+        instanceId: String,
+        channelId: String,
+        accountId: String,
+        groupRoute: String,
+        memberPrefix: String,
+        messageId: String,
+    ): List<PlatformInboundInboxEntity>
+
+    @Query("DELETE FROM platform_inbound_inbox WHERE id = :id AND processing = 'CONTEXT_ONLY' AND status = 'STORED_CONTEXT'")
+    suspend fun deleteStoredContext(id: String): Int
+
     @Query("SELECT * FROM platform_inbound_inbox WHERE id = :id LIMIT 1")
     suspend fun inboundById(id: String): PlatformInboundInboxEntity?
+
+    /** A takeover uses the locally generated inbox UUID as its control ID. Keep the App turn source intact. */
+    @Query(
+        "SELECT i.* FROM session_control_intents c JOIN platform_inbound_inbox i ON i.id = c.controlId " +
+            "WHERE c.sessionId = :sessionId AND c.turnSequence = :turn AND c.executionId = :execution " +
+            "AND c.attemptId = :attempt AND c.action = 'OWNER_RESUME' AND c.status IN ('ACCEPTED','PROJECTED') " +
+            "AND i.sessionId = c.sessionId AND i.status = 'CONTROLLED' ORDER BY c.rowid LIMIT 1",
+    )
+    suspend fun ownerTakeover(sessionId: String, turn: Long, execution: String, attempt: String): PlatformInboundInboxEntity?
+
+    /** An explicit App resume ends the previous owner's delivery authority for this attempt. */
+    @Query(
+        "SELECT i.* FROM session_control_intents c JOIN platform_inbound_inbox i ON i.id = c.controlId " +
+            "WHERE c.sessionId = :sessionId AND c.turnSequence = :turn AND c.executionId = :execution " +
+            "AND c.attemptId = :attempt AND c.action = 'OWNER_RESUME' AND c.status IN ('ACCEPTED','PROJECTED') " +
+            "AND i.sessionId = c.sessionId AND i.status = 'CONTROLLED' " +
+            "AND NOT EXISTS (SELECT 1 FROM session_control_intents a WHERE a.sessionId = c.sessionId " +
+            "AND a.turnSequence = c.turnSequence AND a.executionId = c.executionId AND a.attemptId = c.attemptId " +
+            "AND a.action = 'RESUME' AND (a.status IN ('ACCEPTED','OBSERVED') OR " +
+            "(a.status = 'UNKNOWN' AND a.resultCode IN ('EXECUTION_NOT_LIVE','PHASE_TRANSITION_UNRESOLVED'," +
+            "'EXECUTION_FINISHED_BEFORE_PHASE_OBSERVED'))) AND a.rowid > c.rowid) " +
+            "ORDER BY c.rowid DESC LIMIT 1",
+    )
+    suspend fun activeOwnerTakeover(sessionId: String, turn: Long, execution: String, attempt: String): PlatformInboundInboxEntity?
+
+    /** Resolve the owner in effect when this control was recorded, even after a later takeover. */
+    @Query(
+        "SELECT i.* FROM session_control_intents c JOIN platform_inbound_inbox i ON i.id = c.controlId " +
+            "JOIN session_control_intents t ON t.controlId = :controlId " +
+            "WHERE c.sessionId = :sessionId AND c.turnSequence = :turn AND c.executionId = :execution " +
+            "AND c.attemptId = :attempt AND t.sessionId = c.sessionId AND t.turnSequence = c.turnSequence " +
+            "AND t.executionId = c.executionId AND t.attemptId = c.attemptId AND c.rowid <= t.rowid " +
+            "AND c.action = 'OWNER_RESUME' AND c.status IN ('ACCEPTED','PROJECTED') " +
+            "AND (t.action <> 'OWNER_RESUME' OR t.controlId = c.controlId) " +
+            "AND i.sessionId = c.sessionId AND i.status = 'CONTROLLED' AND i.pluginId = 'qq' " +
+            "AND i.channelId = c.principalChannelId AND i.conversationId = c.principalConversationId " +
+            "AND i.accountId = c.principalAccountId AND i.actorId = c.principalActorId " +
+            "AND NOT EXISTS (SELECT 1 FROM session_control_intents a WHERE a.sessionId = c.sessionId " +
+            "AND a.turnSequence = c.turnSequence AND a.executionId = c.executionId AND a.attemptId = c.attemptId " +
+            "AND a.action = 'RESUME' AND (a.status IN ('ACCEPTED','OBSERVED') OR " +
+            "(a.status = 'UNKNOWN' AND a.resultCode IN ('EXECUTION_NOT_LIVE','PHASE_TRANSITION_UNRESOLVED'," +
+            "'EXECUTION_FINISHED_BEFORE_PHASE_OBSERVED'))) " +
+            "AND a.rowid > c.rowid AND a.rowid <= t.rowid) ORDER BY c.rowid DESC LIMIT 1",
+    )
+    suspend fun ownerTakeoverForControl(
+        sessionId: String, turn: Long, execution: String, attempt: String, controlId: String,
+    ): PlatformInboundInboxEntity?
 
     @Query(
         "SELECT * FROM platform_inbound_inbox WHERE sessionId = :sessionId AND status = 'QUEUED' " +
@@ -461,6 +594,35 @@ interface PlatformRouteDao {
         accountId: String,
         conversationId: String,
         installationInstanceId: String,
+        limit: Int,
+    ): List<PlatformInboundInboxEntity>
+
+    /** Bounded, host-received context for one currently authorized endpoint. */
+    @Query(
+        """
+        SELECT * FROM platform_inbound_inbox
+        WHERE sessionId = :sessionId AND pluginId = :pluginId
+            AND installationInstanceId = :instanceId AND channelId = :channelId
+            AND accountId = :accountId AND conversationId = :conversationId
+            AND (:actorId IS NULL OR actorId = :actorId)
+            AND processing = 'CONTEXT_ONLY' AND historyVisibility = :visibility
+            AND status = 'STORED_CONTEXT'
+            AND (:beforeInboxId IS NULL OR rowid < (SELECT rowid FROM platform_inbound_inbox WHERE id = :beforeInboxId))
+            AND (:acceptedBefore IS NULL OR updatedAtEpochMillis < :acceptedBefore)
+        ORDER BY receivedAtEpochMillis DESC, rowid DESC LIMIT :limit
+        """,
+    )
+    suspend fun authorizedImageContext(
+        sessionId: String,
+        pluginId: String,
+        instanceId: String,
+        channelId: String,
+        accountId: String,
+        conversationId: String,
+        actorId: String?,
+        visibility: String,
+        beforeInboxId: String?,
+        acceptedBefore: Long?,
         limit: Int,
     ): List<PlatformInboundInboxEntity>
 

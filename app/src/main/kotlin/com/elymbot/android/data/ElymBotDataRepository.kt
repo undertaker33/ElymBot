@@ -234,9 +234,18 @@ class ElymBotDataRepository internal constructor(
             val turn = database.turnDao().get(message.sessionId, message.turnSequence) ?: continue
             if (turn.status == TURN_STATUS_RETIRED) continue
             val controlIntent = database.sessionControlIntentDao().get(message.id)
+            val takeoverSource = if (controlIntent?.action == "OWNER_RESUME") {
+                database.platformRouteDao().inboundById(controlIntent.controlId)
+            } else null
             val acceptedControl = controlIntent?.takeIf {
                 it.status == SESSION_CONTROL_STATUS_ACCEPTED &&
-                    it.action in setOf(SESSION_CONTROL_ACTION_ANSWER, SESSION_CONTROL_ACTION_STEER) &&
+                    (it.action in setOf(SESSION_CONTROL_ACTION_ANSWER, SESSION_CONTROL_ACTION_STEER) ||
+                        (it.action == "OWNER_RESUME" && takeoverSource != null &&
+                            takeoverSource.sessionId == it.sessionId && takeoverSource.status == "CONTROLLED" &&
+                            takeoverSource.channelId == it.principalChannelId &&
+                            takeoverSource.conversationId == it.principalConversationId &&
+                            takeoverSource.accountId == it.principalAccountId &&
+                            takeoverSource.actorId == it.principalActorId)) &&
                     it.sessionId == message.sessionId &&
                     it.turnSequence == message.turnSequence &&
                     it.executionId == turn.executionId &&
