@@ -471,10 +471,12 @@ class ContextCompilerTest {
             HistoryRecord("a-2", 1, 2, HistoryRole.ASSISTANT, "second delivered chunk", HistoryMessageStatus.COMPLETE),
             HistoryRecord("u-2", 1, 3, HistoryRole.USER, "follow-up question", HistoryMessageStatus.COMPLETE),
             HistoryRecord("a-3", 1, 4, HistoryRole.ASSISTANT, "follow-up answer", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("live-input-row", 100, 0, HistoryRole.USER, "Current question", HistoryMessageStatus.COMPLETE),
         )
+        val reader = FakeHistoryReader(records)
         val correctionInstruction = "Use the Reply tool for the current answer."
         val compiled = compiler(
-            FakeHistoryReader(records),
+            reader,
             FakeSummaryStore(),
             FakeGateway { ModelResponse("", ModelFinishReason.STOP) },
         ).compile(request(), emptyList(), hostInstruction = correctionInstruction)
@@ -513,6 +515,15 @@ class ContextCompilerTest {
         assertTrue(hostRules.contains(correctionInstruction))
         assertEquals(lastHistoricalIndex + 1, currentInputIndex)
         assertFalse(compiled.messages.drop(currentInputIndex + 1).any { it.role == ModelRole.SYSTEM })
+        assertEquals("session-1", reader.requests.single().sessionId)
+        assertEquals(100L, reader.requests.single().upperBoundExclusive)
+        assertEquals(
+            1,
+            compiled.messages.count { message ->
+                message.role == ModelRole.USER &&
+                    message.content.filterIsInstance<ModelContentPart.Text>().any { it.value == "Current question" }
+            },
+        )
     }
 
     @Test

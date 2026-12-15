@@ -206,7 +206,16 @@ class ReActAgentRuntimeTest {
             sentReplies += submission.messages.map { it.text }
             ReplySubmissionResult.Accepted(listOf("delivery-${submission.context.toolCallId}"))
         }
-        val originalRequest = request(replySubmitter = submitter)
+        val appRoute = MessageRoute("app", "session-1", actorId = "local-user")
+        val originalInput = AgentMessage(
+            messageId = "app-input-before-pause",
+            origin = appRoute,
+            segments = listOf(AgentMessageSegment.Text("Original App input.")),
+        )
+        val originalRequest = request(replySubmitter = submitter).copy(
+            inputMessage = originalInput,
+            turnInitiator = AgentTurnInitiator(appRoute, originalInput.messageId),
+        )
         val activeGateway = FakeGateway { _, _ -> awaitCancellation() }
         val activeRuntime = runtime(activeGateway, maxModelCalls = 4, continuationStore = store)
         val activeEvents = mutableListOf<AgentEvent>()
@@ -225,6 +234,7 @@ class ReActAgentRuntimeTest {
         val checkpoint = store.read(originalRequest.executionKey)
         assertEquals(AgentContinuationSuspension.PAUSED, checkpoint?.suspension)
         assertEquals(1, checkpoint?.modelCallCount)
+        assertEquals(originalRequest.turnInitiator, checkpoint?.turnInitiator)
         assertTrue("pause-before-restart" in checkpoint?.acceptedControlIds.orEmpty())
         assertTrue(activeEvents.filterIsInstance<AgentEvent.Snapshot>().any {
             it.value.phase == AgentExecutionPhase.PAUSED
@@ -263,6 +273,7 @@ class ReActAgentRuntimeTest {
         assertEquals(2, resumedGateway.requests.size)
         assertEquals(3, resumedEvents.filterIsInstance<AgentEvent.Snapshot>().last().value.modelCallCount)
         assertEquals(1, resumedEvents.filterIsInstance<AgentEvent.Snapshot>().last().value.toolCallCount)
+        assertTrue(resumedEvents.all { it.executionId == originalRequest.executionId && it.attemptId == originalRequest.attemptId })
         assertEquals(listOf("Recovered answer."), sentReplies)
         assertEquals(AgentTerminalStatus.COMPLETED, (resumedEvents.last() as AgentEvent.Finished).status)
         assertEquals(null, store.read(originalRequest.executionKey))
@@ -884,6 +895,109 @@ class ReActAgentRuntimeTest {
         assertTrue(betaOrder.isEmpty())
         assertEquals(5, gateway.requests.size)
         assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun runtimePreservesHostNormalizedIdentityAcrossAppAndQqInputs() = runTest {
+        val order = mutableListOf<String>()
+        val contexts = mutableListOf<ToolExecutionContext>()
+        val source = RecordingTool("source_identity", order, contexts = contexts)
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("app-source-call", source.definition.name, "{}")),
+                        ),
+                    )
+                }
+
+                2, 5 -> replyResponse()
+                4 -> modelResponse {
+                    emit(
+                        ModelResponsePart.Terminal(
+                            ModelFinishReason.TOOL_CALLS,
+                            listOf(ModelToolCall("qq-source-call", source.definition.name, "{}")),
+                        ),
+                    )
+                }
+
+                else -> modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }
+            }
+        }
+        val runtime = runtime(gateway)
+
+        fun requestForSource(
+            route: MessageRoute,
+            target: MessageRoute?,
+            messageId: String,
+            text: String,
+            executionId: String,
+            attemptId: String,
+            turnSequence: Long,
+        ): AgentRequest {
+            val input = AgentMessage(
+                messageId = messageId,
+                origin = route,
+                target = target,
+                segments = listOf(AgentMessageSegment.Text(text)),
+            )
+            return request(
+                toolSources = listOf(source),
+                sessionId = "session-1",
+                executionId = executionId,
+                attemptId = attemptId,
+                turnSequence = turnSequence,
+            ).copy(
+                currentInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text(text))),
+                toolScope = ToolScope.MAIN_SESSION,
+                inputMessage = input,
+                turnInitiator = AgentTurnInitiator(route, messageId),
+            )
+        }
+
+        val appRoute = MessageRoute("app", "session-1", actorId = "local-user")
+        val qqRoute = MessageRoute("qq", "owner-chat", accountId = "bot-1", actorId = "owner-1")
+        val appRequest = requestForSource(
+            route = appRoute,
+            target = null,
+            messageId = "app-message-1",
+            text = "App source input",
+            executionId = "app-execution-1",
+            attemptId = "app-attempt-1",
+            turnSequence = 21,
+        )
+        val qqRequest = requestForSource(
+            route = qqRoute,
+            target = MessageRoute("qq", "owner-chat", accountId = "bot-1"),
+            messageId = "qq-message-1",
+            text = "QQ source input",
+            executionId = "qq-execution-1",
+            attemptId = "qq-attempt-1",
+            turnSequence = 22,
+        )
+
+        val appEvents = runtime.run(appRequest).toList()
+        val qqEvents = runtime.run(qqRequest).toList()
+
+        assertEquals(listOf("source_identity", "source_identity"), order)
+        assertEquals(listOf("app-execution-1", "qq-execution-1"), contexts.map { it.executionId })
+        assertEquals(listOf("app-attempt-1", "qq-attempt-1"), contexts.map { it.attemptId })
+        assertEquals(listOf(21L, 22L), contexts.map { it.turnSequence })
+        assertEquals(listOf(21L, 22L), contexts.map { it.historyUpperBoundExclusive })
+        assertEquals(listOf(0 to 0, 0 to 0), contexts.map { it.toolStepOrdinal to it.toolCallOrdinal })
+        assertEquals(
+            listOf(appRequest.turnInitiator, qqRequest.turnInitiator),
+            contexts.map { it.turnInitiator },
+        )
+        assertEquals(listOf(appRequest.inputMessage, qqRequest.inputMessage), contexts.map { it.inputMessage })
+        assertEquals(listOf("app", "qq"), contexts.map { it.inputMessage?.origin?.channelId })
+        assertTrue(appEvents.all { it.executionId == appRequest.executionId && it.attemptId == appRequest.attemptId })
+        assertTrue(qqEvents.all { it.executionId == qqRequest.executionId && it.attemptId == qqRequest.attemptId })
+        assertEquals(AgentTerminalStatus.COMPLETED, (appEvents.last() as AgentEvent.Finished).status)
+        assertEquals(AgentTerminalStatus.COMPLETED, (qqEvents.last() as AgentEvent.Finished).status)
+        assertEquals(6, gateway.requests.size)
     }
 
     @Test
