@@ -1,6 +1,13 @@
 package com.elymbot.android
 
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
@@ -45,7 +52,13 @@ class ToolPermissionsPageTest {
         compose.runOnIdle {
             activity.setContent {
                 ElymBotTheme(dark = false) {
-                    ToolPermissionsPage(catalog, settings, { _, _ -> error("unexpected save") }, {})
+                    CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.6f)) {
+                        Box(Modifier.width(300.dp)) {
+                            ToolPermissionsPage(catalog, settings, { key, level ->
+                                settings.value = settings.value + (key to level)
+                            }, {})
+                        }
+                    }
                 }
             }
         }
@@ -58,12 +71,40 @@ class ToolPermissionsPageTest {
         }
         compose.onNodeWithText(label(R.string.tp_limited)).assertExists()
         compose.onNodeWithText(tool.name).performClick()
-        compose.onAllNodesWithText(label(R.string.tp_allow)).assertCountEquals(2)
-        val sessions = compose.onAllNodesWithText(label(R.string.tp_session))
-        sessions.assertCountEquals(5)
-        sessions[0].assertIsSelected()
-        sessions[1].assertIsSelected()
-        sessions[2].assertIsNotSelected()
+        fun choice(source: Int, level: Int) = compose.onNodeWithContentDescription(
+            activity.getString(R.string.tp_choice, label(source), label(level)),
+        )
+        compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+            .assertCountEquals(6)
+        val mainResults = choice(R.string.tp_main, R.string.tp_session)
+        val qqResults = choice(R.string.tp_owner, R.string.tp_session)
+        mainResults.assertIsSelected()
+        choice(R.string.tp_owner, R.string.tp_allow).assertIsSelected()
+        qqResults.assertIsNotSelected().performScrollTo().performClick().assertIsSelected()
+        compose.runOnIdle {
+            assertEquals(
+                mapOf(
+                    ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN) to ToolPermissionLevel.SESSION_ONLY,
+                    ToolPermissionKey(tool.toolId, ToolPermissionSource.QQ_OWNER) to ToolPermissionLevel.SESSION_ONLY,
+                ),
+                settings.value,
+            )
+        }
+        compose.onNodeWithText(label(R.string.tp_title)).assertDoesNotExist()
+        compose.onAllNodes(isToggleable()).assertCountEquals(3)
+        compose.onNodeWithText(label(R.string.tp_main_results)).performScrollTo().assertIsDisplayed().assertIsOn()
+        compose.runOnIdle {
+            settings.value = settings.value + (ToolPermissionKey(tool.toolId, ToolPermissionSource.SCHEDULED) to
+                ToolPermissionLevel.DENY)
+        }
+        compose.onNodeWithText(label(R.string.tp_main_results)).assertIsOff()
+        compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
+        compose.onNodeWithText(label(R.string.tp_title)).assertIsDisplayed()
+        compose.onNodeWithText(tool.name).performClick()
+        mainResults.assertIsSelected()
+        qqResults.assertIsSelected()
+        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        compose.onNodeWithText(label(R.string.tp_title)).assertIsDisplayed()
     }
 
     @Test
@@ -89,8 +130,8 @@ class ToolPermissionsPageTest {
         }
         compose.waitForIdle()
         compose.onNodeWithText(tool.name).performClick()
-        val deny = compose.onAllNodesWithText(label(R.string.tp_deny))[0]
-        deny.assertIsNotEnabled()
+        val main = compose.onNodeWithText(label(R.string.tp_main))
+        main.assertIsNotEnabled().assertIsOff()
         for ((state, labelId) in listOf(
             PluginToolAvailability.UNINSTALLED to R.string.tp_uninstalled,
             PluginToolAvailability.DENIED to R.string.tp_denied,
@@ -99,14 +140,15 @@ class ToolPermissionsPageTest {
         )) {
             compose.runOnIdle { catalog.value = listOf(tool.copy(availability = state)) }
             compose.onAllNodesWithText(label(labelId))[0].assertExists()
-            deny.assertIsNotEnabled()
+            main.assertIsNotEnabled().assertIsOff()
         }
         compose.onAllNodesWithText(label(R.string.tp_unsupported)).assertCountEquals(3)
         compose.runOnIdle { catalog.value = listOf(tool.copy(availability = PluginToolAvailability.AVAILABLE)) }
-        deny.assertIsEnabled().performClick()
+        main.assertIsEnabled().assertIsOn().performClick()
         compose.onNodeWithText(label(R.string.tp_error)).assertExists()
-        deny.assertIsNotSelected().performClick()
-        deny.assertIsSelected()
+        main.assertIsOn().performClick()
+        main.assertIsOff()
+        compose.onNodeWithText(label(R.string.tp_error)).assertDoesNotExist()
         compose.runOnIdle {
             assertEquals(
                 mapOf(ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN) to ToolPermissionLevel.DENY),
