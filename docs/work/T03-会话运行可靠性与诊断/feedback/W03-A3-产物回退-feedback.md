@@ -22,3 +22,11 @@
 ## 最新复验
 
 - 魅族 API 36 隔离用户中，`ToolResultRestoreIntegrationTest` 再次通过 1/1。测试临时用户已清理。
+
+## 2026-12-15 启动回收故障与定向验证
+
+- 原始设备证据为 realme API 37 Alpha.3（8）启动约 270 ms 后崩溃。堆栈为 `ToolResultStoreException(INTEGRITY_FAILURE)`，依次经过 `assertSafeRootPath:751`、`findCacheCleanupCandidates:848`、`reclaimPendingRollbacks:296` 和 `ElymBotDataRepository.initialize:153`。原始证据未显示具体哪一级路径为符号链接。
+- 静态定位发现旧检查从文件系统根逐级拒绝链接，且启动回收异常会中断初始化。首次设备回归 3/4 通过，非标准根用例暴露全祖先检查问题。最终修复以 Android 提供的数据目录为可信锚，对其下包括重映射子目录在内的每一级使用 `NOFOLLOW_LINKS` 检查。回收发生存储异常时记录诊断并继续初始化，磁盘待回收标记留待后续重试，取消仍传播。
+- JVM 定向用例 `ToolResultFileStoreTest.trustedDataDirectoryAncestorAliasAllowsPendingRollbackReclamation` 和 `trustedDataDirectoryDoesNotPermitLinkedFilesRootOrDescendants` 使用隔离临时目录，分别覆盖祖先别名回收和链接拒绝及外部哨兵保护。主机不支持创建符号链接时用例跳过。
+- Android 合成用例 `ToolResultRestoreIntegrationTest.startupReclaimsPendingResultsWithAliasedDataDirectory` 和 `startupContinuesWhenToolResultFilesRootIsLinked` 通过 `ContextWrapper` 提供隔离目录，走实际仓库 `initialize()` 路径，覆盖别名回收和非关键清理失败后的启动。合成路径只验证故障机制，设备上的具体链接节点仍待确认。
+- 最终冻结源码的 JVM `ToolResultFileStoreTest` 19/19 通过，Debug 和 AndroidTest 构建成功。Hydrogen 独立静态审查通过。新增 Android 路径回归的最终设备结果待补，设备上的具体链接节点仍待确认。Android 选择器为 `com.elymbot.android.data.ToolResultRestoreIntegrationTest`，设备执行遵循临时用户隔离和清理规则。

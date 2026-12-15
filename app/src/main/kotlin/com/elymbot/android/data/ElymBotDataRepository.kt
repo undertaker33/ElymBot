@@ -5,6 +5,10 @@ import androidx.room.withTransaction
 import com.elymbot.android.diagnostics.CacheCleanupOwner
 import com.elymbot.android.diagnostics.CacheCleanupResult
 import com.elymbot.android.diagnostics.CacheOwnerUsage
+import com.elymbot.android.diagnostics.DiagnosticComponent
+import com.elymbot.android.diagnostics.DiagnosticEventCode
+import com.elymbot.android.diagnostics.DiagnosticSeverity
+import com.elymbot.android.diagnostics.RuntimeDiagnosticLogStores
 import com.elymbot.core.contract.ScheduledTaskRunOrigin
 import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.AgentContinuationSuspension
@@ -12,9 +16,11 @@ import com.elymbot.core.contract.ToolResultReferences
 import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.IOException
+import java.nio.file.DirectoryIteratorException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,6 +38,7 @@ class ElymBotDataRepository internal constructor(
     private val afterHistoryProjectionPersisted: suspend () -> Unit = {},
     private val afterHistoryProjectionReserved: suspend () -> Unit = {},
 ) {
+    private val appContext = context.applicationContext
     private val initializationMutex = Mutex()
     private val historyProjectionLocks = ConcurrentHashMap<String, Mutex>()
     internal val continuationStore = RoomSessionContinuationStore(database)
@@ -39,6 +46,7 @@ class ElymBotDataRepository internal constructor(
         rootDirectory = context.applicationContext.filesDir,
         sessionExists = { database.conversationDao().get(it) != null },
         sessionSuspended = { continuationStore.summary(it) != null },
+        trustedDataDirectory = context.applicationContext.applicationInfo.dataDir?.let(::File),
     )
     @Volatile private var initialized = false
 
@@ -150,7 +158,16 @@ class ElymBotDataRepository internal constructor(
                     }
                 }
             }
-            toolResultFileStore.reclaimPendingRollbacks()
+            try {
+                toolResultFileStore.reclaimPendingRollbacks()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                when (failure) {
+                    is IOException, is DirectoryIteratorException, is SecurityException -> recordToolResultCleanupFailure()
+                    else -> throw failure
+                }
+            }
             reconcileCheckpointProjection()
             reconcileRetiredReplyHistory()
             reconcileHistoryProjectionOutbox()
@@ -159,6 +176,22 @@ class ElymBotDataRepository internal constructor(
             cleanupUnreferencedAssets()
             initialized = true
         }
+    }
+
+    /** Rollback markers remain on disk for a later retry when startup cleanup fails. */
+    private suspend fun recordToolResultCleanupFailure() = withContext(Dispatchers.IO) {
+        try {
+            RuntimeDiagnosticLogStores.forCacheDirectory(appContext.cacheDir).record(
+                DiagnosticSeverity.WARNING,
+                DiagnosticComponent.STORAGE,
+                DiagnosticEventCode.STORAGE_FAILURE,
+            )
+        } catch (_: IOException) {
+            // Diagnostics must not prevent startup when storage is unavailable.
+        } catch (_: SecurityException) {
+            // Diagnostics may be unavailable for the same reason as the result store.
+        }
+        Unit
     }
 
     internal suspend fun ensureSessionHistoryReady(sessionId: String): Set<String> {

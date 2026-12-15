@@ -46,8 +46,10 @@ internal class ToolResultFileStore(
     private val sessionExists: suspend (String) -> Boolean,
     private val policy: ToolResultPolicy = ToolResultPolicy(),
     private val sessionSuspended: suspend (String) -> Boolean = { false },
+    trustedDataDirectory: File? = null,
 ) : ToolResultStore {
     private val rootPath = rootDirectory.absoluteFile.toPath().normalize()
+    private val dataDirectoryPath = trustedDataDirectory?.absoluteFile?.toPath()?.normalize()
     private val operationMutex = Mutex()
     private val cacheRegistrationMutex = Mutex()
     private val cacheCleanupOwner = ToolResultFileCacheCleanupOwner(this)
@@ -293,11 +295,18 @@ internal class ToolResultFileStore(
     /** Recovers pending markers after process restart without reapplying an old boundary. */
     internal suspend fun reclaimPendingRollbacks() = operationMutex.withLock {
         withContext(Dispatchers.IO) {
+            val coroutineContext = currentCoroutineContext()
             findCacheCleanupCandidates().asSequence().filterNot { it.temporary }
                 .filter { candidate ->
+                    coroutineContext.ensureActive()
                     try {
                         readResultMetadata(candidate.sessionId, candidate.ref).rollbackPending
-                    } catch (_: Exception) {
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: ToolResultStoreException) {
+                        if (failure.code != ToolResultStoreErrorCode.INTEGRITY_FAILURE &&
+                            failure.code != ToolResultStoreErrorCode.NOT_FOUND
+                        ) throw failure
                         false
                     }
                 }.map { it.sessionId }.distinct().forEach { sessionId ->
@@ -745,6 +754,26 @@ internal class ToolResultFileStore(
     }
 
     private fun assertSafeRootPath() {
+        // Android may expose aliases above its application data directory. Only the
+        // platform-supplied data directory is trusted; check each child without following links.
+        dataDirectoryPath?.let { dataDirectory ->
+            if (rootPath == dataDirectory || !rootPath.startsWith(dataDirectory) || !Files.isDirectory(dataDirectory)) {
+                throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+            }
+            var current = dataDirectory
+            for (part in dataDirectory.relativize(rootPath)) {
+                current = current.resolve(part)
+                val attributes = try {
+                    Files.readAttributes(current, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: java.nio.file.NoSuchFileException) {
+                    null
+                }
+                if (attributes != null && (!attributes.isDirectory || attributes.isSymbolicLink)) {
+                    throw storeError(ToolResultStoreErrorCode.INTEGRITY_FAILURE)
+                }
+            }
+            return
+        }
         var current = rootPath.root ?: throw storeError(ToolResultStoreErrorCode.INVALID_REFERENCE)
         for (part in rootPath) {
             current = current.resolve(part)

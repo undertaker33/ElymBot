@@ -30,6 +30,91 @@ class ToolResultFileStoreTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
+    fun nonstandardRootsRemainConfinedToDataDirectory() = runBlocking {
+        val data = temporaryFolder.newFolder("data")
+        val nested = File(data, "cache/fixture").apply { mkdirs() }
+        val store = ToolResultFileStore(nested, { true }, trustedDataDirectory = data)
+        val result = store.persist("main", 1, "payload")
+        assertEquals("payload", store.readPage("main", result.ref, 0, 32).content)
+
+        val outside = temporaryFolder.newFolder("data-other")
+        for (root in listOf(data, outside)) {
+            val rejected = ToolResultFileStore(root, { true }, trustedDataDirectory = data)
+            assertStoreError(ToolResultStoreErrorCode.INTEGRITY_FAILURE) { rejected.persist("main", "payload") }
+            assertStoreError(ToolResultStoreErrorCode.INTEGRITY_FAILURE) { rejected.reclaimPendingRollbacks() }
+        }
+        assertTrue(outside.list()!!.isEmpty())
+    }
+
+    @Test
+    fun nonstandardRootsRejectLinkedIntermediateDirectories() = runBlocking {
+        val data = temporaryFolder.newFolder("data")
+        val outside = temporaryFolder.newFolder("outside")
+        val sentinel = File(outside, "sentinel").apply { writeText("untouched") }
+        val intermediate = File(data, "intermediate").toPath()
+        createLinkOrSkip(intermediate, outside)
+        val store = ToolResultFileStore(File(intermediate.toFile(), "fixture"), { true }, trustedDataDirectory = data)
+        assertStoreError(ToolResultStoreErrorCode.INTEGRITY_FAILURE) { store.persist("main", "payload") }
+        assertStoreError(ToolResultStoreErrorCode.INTEGRITY_FAILURE) { store.reclaimPendingRollbacks() }
+        assertEquals("untouched", sentinel.readText())
+        assertEquals(setOf("sentinel"), outside.list()!!.toSet())
+    }
+
+    @Test
+    fun trustedDataDirectoryAncestorAliasAllowsPendingRollbackReclamation() = runBlocking {
+        val physical = temporaryFolder.newFolder("physical")
+        val data = File(physical, "data").apply { mkdirs() }
+        val files = File(data, "files").apply { mkdirs() }
+        val alias = File(temporaryFolder.root, "alias").toPath()
+        createLinkOrSkip(alias, physical)
+        val previous = ToolResultFileStore(files, { true }, sessionSuspended = { true })
+        val pending = previous.persist("main", 2, "pending")
+        previous.reclaimAfterRestore("main", 1, emptySet())
+
+        val aliasedData = alias.resolve("data").toFile()
+        val reopened = ToolResultFileStore(
+            File(aliasedData, "files"), { true }, trustedDataDirectory = aliasedData,
+        )
+        reopened.reclaimPendingRollbacks()
+        assertStoreError(ToolResultStoreErrorCode.NOT_FOUND) { reopened.readPage("main", pending.ref, 0, 32) }
+        val next = reopened.persist("main", 3, "next")
+        assertEquals("next", reopened.readPage("main", next.ref, 0, 32).content)
+    }
+
+    @Test
+    fun trustedDataDirectoryDoesNotPermitLinkedFilesRootOrDescendants() = runBlocking {
+        val data = temporaryFolder.newFolder("trusted-data")
+        val outside = temporaryFolder.newFolder("outside-root")
+        val sentinel = File(outside, "sentinel").apply { writeText("untouched") }
+        val files = File(data, "files")
+        createLinkOrSkip(files.toPath(), outside)
+        val linkedRoot = ToolResultFileStore(files, { true }, trustedDataDirectory = data)
+        assertStoreError(ToolResultStoreErrorCode.INTEGRITY_FAILURE) { linkedRoot.reclaimPendingRollbacks() }
+        assertStoreError(ToolResultStoreErrorCode.INTEGRITY_FAILURE) { linkedRoot.persist("main", "payload") }
+        assertEquals("untouched", sentinel.readText())
+        assertEquals(setOf("sentinel"), outside.list()!!.toSet())
+
+        Files.delete(files.toPath())
+        assertTrue(files.mkdir())
+        val store = ToolResultFileStore(files, { true }, trustedDataDirectory = data)
+        val result = store.persist("main", 2, "payload")
+        val content = File(files, "main/tool-results/${result.ref}/content.bin").toPath()
+        Files.delete(content)
+        createLinkOrSkip(content, sentinel)
+        assertStoreError(ToolResultStoreErrorCode.INTEGRITY_FAILURE) { store.readPage("main", result.ref, 0, 32) }
+        store.reclaimAfterRestore("main", 1, emptySet())
+        assertEquals("untouched", sentinel.readText())
+    }
+
+    private fun createLinkOrSkip(link: java.nio.file.Path, target: File) {
+        try {
+            Files.createSymbolicLink(link, target.toPath())
+        } catch (failure: Exception) {
+            assumeNoException("Symbolic links are unavailable on this test host", failure)
+        }
+    }
+
+    @Test
     fun rollbackRemovesOnlyUnreferencedResultsFromTruncatedTurns() = runBlocking {
         val root = temporaryFolder.newFolder("rollback-results")
         val store = store(root)
