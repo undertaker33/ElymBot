@@ -51,6 +51,8 @@ class QqAutoLoginSettingsTest {
 
             assertTrue(host.processes.isEmpty())
             assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            assertNull(handle.state.value.progressPercent)
+            assertNull(handle.state.value.loginChallenge)
             assertEquals(0, statusCalls.get())
 
             handle.refreshLogin()

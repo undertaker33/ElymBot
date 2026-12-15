@@ -650,7 +650,12 @@ internal fun QqPlatformPage(
                             Action(stringResource(R.string.elym_qq_start), { act { id -> startPlatform(id, QqPluginId) } }, primary = true, enabled = !working)
                         }
                         if (phase == PlatformRuntimePhase.WAITING_FOR_LOGIN) {
-                            Action(stringResource(R.string.elym_qq_refresh_login), { act { id -> refreshPlatformLogin(id, QqPluginId) } }, enabled = !working)
+                            val loginLabel = if (runtime?.isQqManualLoginWait == true) {
+                                R.string.elym_qq_login
+                            } else {
+                                R.string.elym_qq_refresh_login
+                            }
+                            Action(stringResource(loginLabel), { act { id -> refreshPlatformLogin(id, QqPluginId) } }, enabled = !working)
                         }
                         if (account != null && (phase == PlatformRuntimePhase.CONNECTED || phase == PlatformRuntimePhase.FAILED)) {
                             Action(stringResource(R.string.elym_qq_reconnect), { act { id -> reconnectPlatform(id, QqPluginId) } }, enabled = !working)
@@ -1124,6 +1129,9 @@ private enum class QqConfirmation(val label: Int) {
     Logout(R.string.elym_qq_logout), Unbind(R.string.elym_qq_unbind),
 }
 
+private val PlatformRuntimeState.isQqManualLoginWait: Boolean
+    get() = phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && progressPercent == null && loginChallenge == null
+
 private val PlatformConnectionState.statusLabel: Int get() = when (availability) {
     PlatformAvailability.NotInstalled -> R.string.elym_plugin_not_installed
     PlatformAvailability.Disabled -> R.string.elym_plugin_disabled
@@ -1133,7 +1141,11 @@ private val PlatformConnectionState.statusLabel: Int get() = when (availability)
         null, PlatformRuntimePhase.STOPPED -> R.string.elym_qq_stopped
         PlatformRuntimePhase.PREPARING -> R.string.elym_qq_preparing
         PlatformRuntimePhase.STARTING -> R.string.elym_qq_starting
-        PlatformRuntimePhase.WAITING_FOR_LOGIN -> R.string.elym_qq_waiting_login
+        PlatformRuntimePhase.WAITING_FOR_LOGIN -> if (pluginId == QqPluginId && runtime?.isQqManualLoginWait == true) {
+            R.string.elym_qq_waiting_manual_login
+        } else {
+            R.string.elym_qq_waiting_login
+        }
         PlatformRuntimePhase.CONNECTING -> R.string.elym_qq_connecting
         PlatformRuntimePhase.CONNECTED -> R.string.elym_qq_connected
         PlatformRuntimePhase.STOPPING -> R.string.elym_qq_stopping

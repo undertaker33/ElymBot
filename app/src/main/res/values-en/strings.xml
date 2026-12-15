@@ -171,6 +171,7 @@
     <string name="elym_qq_preparing">Preparing runtime</string>
     <string name="elym_qq_starting">Starting QQ</string>
     <string name="elym_qq_waiting_login">Waiting for QR sign-in</string>
+    <string name="elym_qq_waiting_manual_login">Waiting for sign-in</string>
     <string name="elym_qq_connecting">Connecting to QQ</string>
     <string name="elym_qq_connected">Connected</string>
     <string name="elym_qq_stopping">Stopping QQ</string>
@@ -182,6 +183,7 @@
     <string name="elym_qq_start">Start QQ</string>
     <string name="elym_qq_stop">Stop QQ</string>
     <string name="elym_qq_refresh_login">Refresh sign-in code</string>
+    <string name="elym_qq_login">Sign in to QQ</string>
     <string name="elym_qq_reconnect">Reconnect</string>
     <string name="elym_qq_logout">Sign out</string>
     <string name="elym_qq_binding">Main conversation direct chat</string>

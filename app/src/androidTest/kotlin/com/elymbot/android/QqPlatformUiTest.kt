@@ -135,6 +135,50 @@ class QqPlatformUiTest {
     }
 
     @Test
+    fun manualLoginWaitUsesLoginActionWhileQrWaitKeepsRefresh() {
+        val runtime = mutableStateOf(PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN))
+        val requested = AtomicReference<String?>(null)
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult {
+                    requested.set("$sessionId:$pluginId")
+                    return PlatformUiActionResult.Completed
+                }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false) {
+                    QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active, runtime.value),
+                        current = true, back = {}, onPlugins = null)
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.elym_qq_waiting_manual_login)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_refresh_login)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.elym_qq_login)).performClick()
+        compose.waitUntil("manual login is requested", timeoutMillis = 5_000) { requested.get() != null }
+        assertEquals("main:$QqPluginId", requested.get())
+
+        compose.runOnIdle {
+            runtime.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN, progressPercent = 100)
+        }
+        compose.onNodeWithText(label(R.string.elym_qq_waiting_login)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_refresh_login)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_login)).assertDoesNotExist()
+
+        compose.runOnIdle {
+            runtime.value = PlatformRuntimeState(
+                PlatformRuntimePhase.WAITING_FOR_LOGIN,
+                progressPercent = 100,
+                loginChallenge = PlatformLoginChallenge(PlatformQrMatrix.copyOf(21, List(21 * 21) { it % 9 == 0 })),
+            )
+        }
+        compose.onNodeWithContentDescription(label(R.string.elym_qq_login_qr)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_refresh_login)).assertIsDisplayed()
+    }
+
+    @Test
     fun changingFromLoginToConnectedRemovesTheQr() {
         val challenge = PlatformLoginChallenge(PlatformQrMatrix.copyOf(21, List(21 * 21) { it % 9 == 0 }))
         val runtime = mutableStateOf(PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN, loginChallenge = challenge))

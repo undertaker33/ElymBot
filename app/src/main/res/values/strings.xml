@@ -27,6 +27,7 @@
     <string name="elym_qq_preparing">正在准备运行环境</string>
     <string name="elym_qq_starting">正在启动 QQ</string>
     <string name="elym_qq_waiting_login">等待扫码登录</string>
+    <string name="elym_qq_waiting_manual_login">等待登录</string>
     <string name="elym_qq_connecting">正在连接 QQ</string>
     <string name="elym_qq_connected">已连接</string>
     <string name="elym_qq_stopping">正在停止 QQ</string>
@@ -38,6 +39,7 @@
     <string name="elym_qq_start">启动 QQ</string>
     <string name="elym_qq_stop">停止 QQ</string>
     <string name="elym_qq_refresh_login">刷新登录二维码</string>
+    <string name="elym_qq_login">登录 QQ</string>
     <string name="elym_qq_reconnect">重新连接</string>
     <string name="elym_qq_logout">退出登录</string>
     <string name="elym_qq_binding">主会话私聊绑定</string>
