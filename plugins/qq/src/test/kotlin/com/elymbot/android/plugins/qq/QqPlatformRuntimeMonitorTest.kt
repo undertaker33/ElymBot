@@ -53,6 +53,102 @@ import org.junit.Test
 
 class QqPlatformRuntimeMonitorTest {
     @Test
+    fun verifiedAccountChangeReplacesSavedSelectionAndRestartUsesOnlyTheNewAccount() = runBlocking {
+        val directory = Files.createTempDirectory("qq-account-change").toFile()
+        val port = freeLoopbackPort()
+        val webAccount = AtomicReference(TEST_ACCOUNT_ID)
+        val oneBotAccount = AtomicReference(TEST_ACCOUNT_ID)
+        val loggedIn = AtomicBoolean(true)
+        val submitted = ConcurrentLinkedQueue<String>()
+        val api = QqNapCatLoginApi(
+            secretFile = File(directory, "secrets.env").apply {
+                writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+            },
+            connectionFactory = { url ->
+                val response = when (url.path) {
+                    "/" -> "{}"
+                    "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                    "/api/QQLogin/CheckLoginStatus" -> if (loggedIn.get()) {
+                        """{"code":0,"data":{"isLogin":true,"coreReady":true,"uin":"${webAccount.get()}"}}"""
+                    } else loggedOutStatus("synthetic-qr")
+                    "/api/QQLogin/RefreshQRcode" -> """{"code":0,"data":{}}"""
+                    "/api/QQLogin/GetQuickLoginList" -> """{"code":0,"data":["$TEST_ACCOUNT_ID","2000"]}"""
+                    "/api/QQLogin/SetQuickLogin" -> """{"code":0,"data":null}"""
+                    else -> error("Unexpected endpoint")
+                }
+                if (url.path == "/api/QQLogin/SetQuickLogin") {
+                    object : QqNapCatFixedResponseConnection(url, response) {
+                        override fun getResponseCode(): Int {
+                            val selected = Json.parseToJsonElement(bodyText()).jsonObject.getValue("uin").jsonPrimitive.contentOrNull
+                                ?: error("Missing synthetic account")
+                            submitted.add(selected)
+                            webAccount.set(selected)
+                            oneBotAccount.set(selected)
+                            loggedIn.set(true)
+                            return HTTP_OK
+                        }
+                    }
+                } else QqNapCatFixedResponseConnection(url, response)
+            },
+        )
+        fun newHandle() = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(installationIdentity = ToolInstallationIdentity("qq", "synthetic-change"), dataDirectory = directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = port,
+        )
+        var handle = newHandle()
+        var client: TestWebSocketClient? = null
+        var responder: Job? = null
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            val first = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = first
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(first, accountId = oneBotAccount::get) }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
+
+            webAccount.set("2000")
+            handle.refreshLogin()
+            assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
+            assertNull(handle.state.value.accountId)
+            oneBotAccount.set("2000")
+            handle.refreshLogin()
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == "2000" }
+            }
+            assertEquals("2000", QqSavedLoginAccount(directory).read())
+            handle.stop()
+            first.close()
+            responder.cancelAndJoin()
+            handle.close()
+
+            loggedIn.set(false)
+            handle = newHandle()
+            handle.start(TestRuntimeHost(), acceptingSink())
+            val second = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = second
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(second, accountId = oneBotAccount::get) }
+            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == "2000" }
+            }
+            assertEquals(listOf("2000"), submitted.toList())
+            assertEquals("2000", QqSavedLoginAccount(directory).read())
+            handle.stop()
+            handle.logout()
+            assertNull(QqSavedLoginAccount(directory).read())
+        } finally {
+            client?.close()
+            responder?.cancelAndJoin()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun verifiedLoginSurvivesStopAndCanBeManuallyResumedWhenAutoLoginIsDisabled() = runBlocking {
         val directory = Files.createTempDirectory("qq-saved-login").toFile()
         val port = freeLoopbackPort()
@@ -629,6 +725,7 @@ class QqPlatformRuntimeMonitorTest {
         client: TestWebSocketClient,
         holdNextLoginInfo: AtomicReference<LoginInfoGate?> = AtomicReference(null),
         loginInfoCalls: AtomicInteger? = null,
+        accountId: () -> String = { TEST_ACCOUNT_ID },
     ) {
         while (currentCoroutineContext().isActive) {
             val requestText = withContext(Dispatchers.IO) {
@@ -646,7 +743,7 @@ class QqPlatformRuntimeMonitorTest {
                 buildJsonObject {
                     put("status", "ok")
                     put("retcode", 0)
-                    put("data", buildJsonObject { put("user_id", TEST_ACCOUNT_ID.toLong()) })
+                    put("data", buildJsonObject { put("user_id", accountId().toLong()) })
                     put("echo", echo)
                 }.toString(),
             )

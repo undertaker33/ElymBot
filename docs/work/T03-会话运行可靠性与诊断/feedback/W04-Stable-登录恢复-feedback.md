@@ -22,3 +22,8 @@
 - 固定包先请求二维码，再异步取得可快登列表。列表为空或暂不可用时，沿现有登录等待轮询最多检查三次。确认目标在列表后才提交；提交结果丢失也不再次提交。显式刷新、停止和退出会抑制尚未发出的请求。
 - 补充合成覆盖空列表后出现目标、列表持续为空、提交响应丢失，以及查询期间主动停止。均不增加已连接状态的登录轮询。
 - 定向复验 `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqNapCatLoginApiTest' --tests '*QqPlatformRuntimeMonitorTest'`，8/8 通过。
+
+## 账号变化补充验证
+
+- 增加同一插件先认证 A、再切换 B 的合成用例。WebUI 与 OneBot 身份不一致时保留原选择，双核验通过后替换为 B；重启时即使 A 在快登列表前，也只提交 B。退出清除选择复用已有用例。
+- `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqPlatformRuntimeMonitorTest.verifiedAccountChangeReplacesSavedSelectionAndRestartUsesOnlyTheNewAccount'` 通过，1/1。
