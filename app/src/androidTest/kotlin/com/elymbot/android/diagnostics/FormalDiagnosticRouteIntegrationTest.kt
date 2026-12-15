@@ -246,12 +246,38 @@ class FormalDiagnosticRouteIntegrationTest {
             val usedSnapshot = requireNotNull(application.diagnosticService.state.value.snapshot)
             assertEquals(
                 "The user message must equal the current diagnostic snapshot plus the explicit symptom",
-                DiagnosticReportBuilder.smartDiagnosisInput(usedSnapshot, SYNTHETIC_SYMPTOM),
+                DiagnosticReportBuilder.smartDiagnosisInput(
+                    usedSnapshot, SYNTHETIC_SYMPTOM, LocalDiagnosticConclusion(targetContext).language(),
+                ),
                 sentUserMessage,
             )
             assertTrue(sentUserMessage.contains(SYNTHETIC_SYMPTOM))
             assertFalse(request.body?.utf8().orEmpty().contains(SYNTHETIC_INVALID_MARKER))
             assertNull("One explicit click must produce exactly one model request", server.takeRequest(100, TimeUnit.MILLISECONDS))
+
+            // A bare uncertain reply uses the real localized local findings without another request.
+            server.enqueue(
+                MockResponse.Builder()
+                    .code(200)
+                    .addHeader("Content-Type", "application/json")
+                    .body("""{"id":"uncertain","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"目前无法判断"},"finish_reason":"stop"}]}""")
+                    .build(),
+            )
+            compose.onNode(hasContentDescription(label(R.string.elym_diag_symptom_hint)) and hasSetTextAction())
+                .performScrollTo()
+                .performTextClearance()
+            compose.onNode(hasContentDescription(label(R.string.elym_diag_symptom_hint)) and hasSetTextAction())
+                .performTextInput("智能诊断提示目前无法判断")
+            smartAction.performScrollTo().performClick()
+            val localSource = label(R.string.elym_diag_local_source)
+            compose.waitUntil(10_000) {
+                compose.onAllNodes(hasText(localSource, substring = true)).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(hasText(localSource, substring = true)).performScrollTo().assertIsDisplayed()
+            val uncertainRequest = requireNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertTrue(uncertainRequest.body?.utf8().orEmpty().contains("智能诊断提示目前无法判断"))
+            assertEquals(2, server.requestCount)
+            assertNull("Local fallback must not make a second request", server.takeRequest(100, TimeUnit.MILLISECONDS))
             assertEquals("Smart diagnosis must not append to or rewrite session history", sessionHistoryBefore, sessionHistorySnapshot(targetContext))
         } finally {
             instrumentation.removeMonitor(monitor)

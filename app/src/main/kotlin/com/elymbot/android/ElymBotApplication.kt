@@ -28,6 +28,7 @@ import com.elymbot.android.diagnostics.DiagnosticComponent
 import com.elymbot.android.diagnostics.DiagnosticEventCode
 import com.elymbot.android.diagnostics.DiagnosticSeverity
 import com.elymbot.android.diagnostics.DiagnosticTextModelProvider
+import com.elymbot.android.diagnostics.LocalDiagnosticConclusion
 import com.elymbot.android.diagnostics.ProcessCrashDiagnosticHandler
 import com.elymbot.android.diagnostics.RuntimeDiagnosticLogStores
 import com.elymbot.android.diagnostics.selectedDiagnosticTextModel
@@ -315,12 +316,15 @@ class ElymBotApplication : Application() {
         val cacheSettingsHost = AndroidCacheSettingsHost(cleanupCoordinator) {
             exportService.registerCacheOwner()
         }
+        val localDiagnosticConclusion = LocalDiagnosticConclusion(applicationContext)
         val diagnosticService = AndroidDiagnosticService(
             exports = exportService,
             textModelProvider = DiagnosticTextModelProvider {
                 selectedDiagnosticTextModel(sessionService.models.first())
             },
             modelGateway = modelGateway,
+            localConclusion = localDiagnosticConclusion::build,
+            diagnosisLanguage = localDiagnosticConclusion::language,
         )
 
         AppGraph(

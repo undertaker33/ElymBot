@@ -79,6 +79,8 @@ internal class AndroidDiagnosticService(
     private val exports: DiagnosticExportOperations,
     private val textModelProvider: DiagnosticTextModelProvider,
     private val modelGateway: ModelGateway,
+    private val localConclusion: (DiagnosticSnapshot, Boolean) -> String = { _, _ -> "" },
+    private val diagnosisLanguage: () -> String = { "zh" },
 ) {
     private val mutableState = MutableStateFlow(AndroidDiagnosticServiceState())
     private val smartRunMutex = Mutex()
@@ -139,7 +141,9 @@ internal class AndroidDiagnosticService(
                             ModelMessage(
                                 role = ModelRole.USER,
                                 content = listOf(
-                                    ModelContentPart.Text(DiagnosticReportBuilder.smartDiagnosisInput(snapshot, symptom)),
+                                    ModelContentPart.Text(
+                                        DiagnosticReportBuilder.smartDiagnosisInput(snapshot, symptom, diagnosisLanguage()),
+                                    ),
                                 ),
                             ),
                         ),
@@ -151,10 +155,18 @@ internal class AndroidDiagnosticService(
                     return publish(SmartDiagnosticState(SmartDiagnosticPhase.FAILED, failureCode = SmartDiagnosticFailureCode.INVALID_RESPONSE))
                 }
 
-                val conclusion = DiagnosticTextRedactor.redact(
+                val modelConclusion = DiagnosticTextRedactor.redact(
                     response.text,
                     DiagnosticReportBuilder.MAX_SMART_DIAGNOSIS_CONCLUSION_CHARACTERS,
                 )
+                if (modelConclusion.isBlank()) {
+                    return publish(SmartDiagnosticState(SmartDiagnosticPhase.FAILED, failureCode = SmartDiagnosticFailureCode.EMPTY_RESPONSE))
+                }
+                val conclusion = if (isUninformativeDiagnosis(response.text)) {
+                    localConclusion(snapshot, !symptom.isNullOrBlank())
+                } else {
+                    modelConclusion
+                }
                 if (conclusion.isBlank()) {
                     return publish(SmartDiagnosticState(SmartDiagnosticPhase.FAILED, failureCode = SmartDiagnosticFailureCode.EMPTY_RESPONSE))
                 }
@@ -252,4 +264,41 @@ internal class AndroidDiagnosticService(
             "forbidden",
         )
     }
+}
+
+/** Match the entire response so explanations following an uncertain conclusion are preserved. */
+internal fun isUninformativeDiagnosis(text: String): Boolean {
+    if (text.length > 200) return false
+    val normalized = text.trim().trim { it.isWhitespace() || it in "。.!！?？，,：:;`*_>#-\"'“”‘’" }
+        .lowercase(Locale.ROOT)
+        .replace(Regex("\\s+"), " ")
+    return normalized in setOf(
+        "目前无法判断",
+        "目前无法从本次状态判断",
+        "目前无法根据本次状态判断",
+        "目前无法判断具体原因",
+        "无法判断具体原因",
+        "目前无法确定原因",
+        "目前无法确定具体原因",
+        "无法确定原因",
+        "根据本次状态无法判断具体原因",
+        "根据本次状态，无法判断具体原因",
+        "目前无法根据本次状态判断具体原因",
+        "目前无法从本次状态判断具体原因",
+        "无法判断",
+        "cannot determine",
+        "unable to determine",
+        "currently unable to determine",
+        "cannot determine from the current status",
+        "cannot determine the cause",
+        "unable to determine the cause",
+        "currently unable to determine the cause",
+        "the cause is unclear",
+        "i cannot determine the cause",
+        "i cannot determine the cause from the current status",
+        "cannot determine the cause from the current status",
+        "unable to determine the cause from the current status",
+        "cannot determine the specific cause",
+        "i cannot determine the specific cause",
+    )
 }
