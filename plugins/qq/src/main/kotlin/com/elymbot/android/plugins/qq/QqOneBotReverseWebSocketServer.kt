@@ -90,9 +90,14 @@ internal class QqOneBotReverseWebSocketServer(
         }
     }
 
-    suspend fun sendAction(action: String, params: JsonObject): QqOneBotActionResult {
-        val connection = currentConnection?.takeIf { it.isOpen } ?: return QqOneBotActionResult.NotConnected
-        val revision = currentConnectionRevision
+    suspend fun sendAction(action: String, params: JsonObject, expectedRevision: Long? = null): QqOneBotActionResult {
+        val (connection, revision) = synchronized(this) {
+            if (expectedRevision != null && expectedRevision != currentConnectionRevision) {
+                return QqOneBotActionResult.NotConnected
+            }
+            val current = currentConnection?.takeIf { it.isOpen } ?: return QqOneBotActionResult.NotConnected
+            current to currentConnectionRevision
+        }
         val result = connection.sendAction(action, params)
         return if (currentConnection === connection && connection.isOpen && currentConnectionRevision == revision) {
             result

@@ -254,6 +254,8 @@ internal class QqPlatformPluginHandleImpl(
     @Volatile
     private var oneBotTransportHealth: QqOneBotTransportHealth? = null
 
+    private var verifiedOutboundAccount: VerifiedOneBotAccount? = null
+
     @Volatile
     private var pendingGuestExit: QqGuestExitObservation? = null
 
@@ -298,6 +300,12 @@ internal class QqPlatformPluginHandleImpl(
             check(!closed.get()) { "QQ plugin installation is closed" }
             this.runtimeHost = runtimeHost
             this.activeInboundSink = inboundSink
+            if (guestProcess != null &&
+                (mutableState.value.phase == PlatformRuntimePhase.FAILED || guestProcess?.isAlive != true)
+            ) {
+                // Retry cleanup before any new launch, including a guest that already exited.
+                stopGuestLocked()
+            }
             if (guestProcess?.isAlive == true) {
                 startupProgress.currentAttempt()?.let { attempt ->
                     startNetworkRecoveryMonitor(attempt, runtimeHost)
@@ -532,6 +540,13 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {
+        val verified = synchronized(startupStateLock) {
+            verifiedOutboundAccount?.takeIf {
+                mutableState.value.phase == PlatformRuntimePhase.CONNECTED &&
+                    mutableState.value.accountId == it.accountId && request.target.accountId == it.accountId &&
+                    guestProcess?.isAlive == true && isCurrentOneBotAccount(it)
+            }
+        } ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = false)
         val destination = parseTarget(request.target)
             ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, retryable = false)
         val unsupportedSegment = request.segments.any { it !is AgentMessageSegment.Text }
@@ -567,11 +582,15 @@ internal class QqPlatformPluginHandleImpl(
                 }
                 put("message", message)
             }
-            when (val result = oneBotServer?.sendAction(destination.action, params)
-                ?: QqOneBotActionResult.NotConnected
-            ) {
+            val stillVerified = synchronized(startupStateLock) {
+                verifiedOutboundAccount == verified && mutableState.value.phase == PlatformRuntimePhase.CONNECTED &&
+                    mutableState.value.accountId == verified.accountId && isCurrentOneBotAccount(verified)
+            }
+            val result = if (stillVerified) verified.server.sendAction(destination.action, params, verified.connectionRevision)
+                else QqOneBotActionResult.NotConnected
+            when (result) {
                 QqOneBotActionResult.NotConnected ->
-                    PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = true)
+                    PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = false)
                 QqOneBotActionResult.Unknown ->
                     PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST)
                 is QqOneBotActionResult.Response -> result.json.toQqDeliveryResult()
@@ -659,6 +678,7 @@ internal class QqPlatformPluginHandleImpl(
             }
             val result = settingsStore.updateAutoLogin(enabled, expectedRevision)
             if (!enabled && result is QqAutoLoginSettingsUpdateResult.Saved) {
+                quickLoginSuppressed = true
                 val pendingJob = synchronized(startupStateLock) {
                     if (guestProcess?.isAlive == true || automaticRecoveryJob?.isActive != true ||
                         mutableState.value.phase != PlatformRuntimePhase.CONNECTING
@@ -702,18 +722,19 @@ internal class QqPlatformPluginHandleImpl(
                 stashReplayJob = null
                 oneBotServer?.close()
                 oneBotServer = null
+                var stopped = true
                 guestProcess?.let { process ->
-                    guestProcess = null
                     try {
                         process.stop()
+                        guestProcess = null
                     } catch (_: Exception) {
-                        // The plugin is closing; the host process handle owns the final shutdown boundary.
+                        stopped = false
                     }
                 }
                 runtimeScope.cancel()
                 clearQrChallengeCache()
                 synchronized(startupStateLock) {
-                    mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+                    mutableState.value = if (stopped) PlatformRuntimeState(PlatformRuntimePhase.STOPPED) else recoveryFailedState()
                 }
             }
             cleanupScope.cancel()
@@ -722,17 +743,19 @@ internal class QqPlatformPluginHandleImpl(
 
     private suspend fun launchGuest(host: PlatformRuntimeHost) {
         val process = host.launchGuest(assets.rootfsRelativePath, assets.guestEntryPath)
+        guestProcess = process
         if (closed.get()) {
             process.stop()
+            guestProcess = null
             throw CancellationException("QQ plugin installation closed during startup")
         }
-        guestProcess = process
     }
 
     private suspend fun startGuestLocked(
         host: PlatformRuntimeHost,
         onAttemptStarted: ((Long) -> Unit)? = null,
     ) {
+        if (guestProcess != null) throw IOException("Previous QQ guest has not been stopped")
         manualLoginWaitGeneration = null
         val attempt = synchronized(startupStateLock) {
             check(!closed.get()) { "QQ plugin installation is closed" }
@@ -1315,7 +1338,9 @@ internal class QqPlatformPluginHandleImpl(
                             withContext(NonCancellable) {
                                 runCatching { stopGuestLocked(retry.resultingState) }
                             }
-                            if (retry.shouldRetry) {
+                            if (guestProcess != null) {
+                                QqAutomaticRecoveryStartResult.Stop
+                            } else if (retry.shouldRetry) {
                                 QqAutomaticRecoveryStartResult.Retry(retry.failureCount)
                             } else {
                                 QqAutomaticRecoveryStartResult.Stop
@@ -1545,7 +1570,11 @@ internal class QqPlatformPluginHandleImpl(
                 }?.accountId
                 val accountVerificationRejected = login.isLoggedIn && allowVerifiedAccount &&
                     verifiedAccount != null && accountId == null
-                if (accountId != null) runCatching { savedLoginAccount.save(accountId) }
+                verifiedOutboundAccount = verifiedAccount?.takeIf { accountId != null }
+                if (accountId != null) {
+                    quickLoginAttempt = attempt
+                    runCatching { savedLoginAccount.save(accountId) }
+                }
                 val challenge = if (login.isLoggedIn) {
                     clearQrChallengeCache()
                     null
@@ -1624,6 +1653,7 @@ internal class QqPlatformPluginHandleImpl(
         oneBotTransportHealth = null
         pendingGuestExit = null
         cancelHistoryBackfill()
+        var stopped = false
         try {
             inboundAdapter.clearStashes()
             monitorJob?.cancelAndJoin()
@@ -1636,13 +1666,14 @@ internal class QqPlatformPluginHandleImpl(
             oneBotServer?.close()
             oneBotServer = null
             guestProcess?.let { process ->
-                guestProcess = null
                 process.stop()
+                guestProcess = null
             }
+            stopped = true
         } finally {
             clearQrChallengeCache()
             synchronized(startupStateLock) {
-                mutableState.value = resultingState
+                mutableState.value = if (stopped) resultingState else recoveryFailedState()
             }
         }
     }
@@ -1676,7 +1707,6 @@ internal class QqPlatformPluginHandleImpl(
             oneBotServer = null
             stashReplayJob?.cancel()
             stashReplayJob = null
-            guestProcess = null
         }
     }
 
@@ -1749,6 +1779,7 @@ internal class QqPlatformPluginHandleImpl(
         val connectionRevision = server.connectionRevision
         synchronized(startupStateLock) {
             if (!isCurrentOneBotTransport(attempt, server, connectionRevision, connected)) return
+            verifiedOutboundAccount = null
             loginObservationRevision += 1
             if (!connected) cancelHistoryBackfill()
             oneBotTransportHealth = if (connected) {
@@ -1811,6 +1842,7 @@ internal class QqPlatformPluginHandleImpl(
             val healthBecameUnhealthy = !heartbeat.isHealthy && health.heartbeat?.isHealthy != false
             if (healthBecameUnhealthy || accountMismatch) loginObservationRevision += 1
             if (!heartbeat.isHealthy || accountMismatch) {
+                verifiedOutboundAccount = null
                 cancelHistoryBackfill()
                 inboundAdapter.clearStashes()
                 if (current.phase == PlatformRuntimePhase.CONNECTED || current.accountId != null) {
@@ -1849,8 +1881,7 @@ internal class QqPlatformPluginHandleImpl(
 
     private fun parseTarget(route: MessageRoute): QqOutboundTarget? {
         if (route.channelId != QQ_PLATFORM_ID || route.accountId.isNullOrBlank()) return null
-        val activeAccount = mutableState.value.accountId
-        if (activeAccount != null && route.accountId != activeAccount) return null
+        if (route.accountId != mutableState.value.accountId) return null
         val privateId = route.conversationId.removePrefix("private:").takeIf {
             route.conversationId.startsWith("private:") && QQ_ID_PATTERN.matches(it)
         }

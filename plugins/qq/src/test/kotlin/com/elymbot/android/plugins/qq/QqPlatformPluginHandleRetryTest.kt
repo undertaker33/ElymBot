@@ -24,6 +24,7 @@ import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -418,7 +419,39 @@ class QqPlatformPluginHandleRetryTest {
     }
 
     @Test
-    fun stopFailureStillClearsStartupProgress() = runBlocking {
+    fun closeDuringLaunchRetainsGuestWhenItsStopFails() = runBlocking {
+        val directory = Files.createTempDirectory("qq-close-stop-failure").toFile()
+        val host = TestRuntimeHost()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        host.pauseNextLaunch = { entered.complete(Unit); release.await() }
+        val handle = newHandle(directory)
+        val sink = PlatformInboundSink { PlatformInboundResult.Accepted }
+        val starting = async { runCatching { handle.start(host, sink) } }
+        try {
+            withTimeout(TEST_TIMEOUT_MILLIS) { entered.await() }
+            val child = host.processes.single()
+            child.stopFailure = IOException("synthetic stop failure")
+            handle.close()
+            release.complete(Unit)
+            assertTrue(starting.await().isFailure)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                while (child.stopCalls < 3 || handle.state.value.phase != PlatformRuntimePhase.FAILED) delay(10)
+            }
+            assertTrue(child.isAlive)
+            assertEquals(1, host.processes.size)
+            child.stopFailure = null
+            child.stop()
+        } finally {
+            release.complete(Unit)
+            host.processes.forEach { it.stopFailure = null; it.stop() }
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stopFailureRetainsGuestAndPreventsDuplicateStartUntilStopSucceeds() = runBlocking {
         val directory = Files.createTempDirectory("qq-stop-failure-progress").toFile()
         val host = TestRuntimeHost()
         val handle = newHandle(directory)
@@ -431,9 +464,19 @@ class QqPlatformPluginHandleRetryTest {
             val stopFailure = runCatching { handle.stop() }.exceptionOrNull()
 
             assertTrue(stopFailure is IOException)
-            assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+            assertEquals(PlatformRuntimePhase.FAILED, handle.state.value.phase)
             assertNull(handle.state.value.progressPercent)
             assertNull(handle.state.value.startupStage)
+            assertTrue(host.processes.single().isAlive)
+            assertTrue(runCatching { handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted }) }.isFailure)
+            assertEquals(1, host.processes.size)
+            host.processes.single().stopFailure = null
+            handle.start(host, PlatformInboundSink { PlatformInboundResult.Accepted })
+            assertEquals(2, host.processes.size)
+            assertFalse(host.processes.first().isAlive)
+            assertTrue(host.processes.last().isAlive)
+            handle.stop()
+            assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
         } finally {
             handle.close()
             directory.deleteRecursively()

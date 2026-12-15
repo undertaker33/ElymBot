@@ -27,3 +27,10 @@
 
 - 增加同一插件先认证 A、再切换 B 的合成用例。WebUI 与 OneBot 身份不一致时保留原选择，双核验通过后替换为 B；重启时即使 A 在快登列表前，也只提交 B。退出清除选择复用已有用例。
 - `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqPlatformRuntimeMonitorTest.verifiedAccountChangeReplacesSavedSelectionAndRestartUsesOnlyTheNewAccount'` 通过，1/1。
+
+## 恢复与发送边界复验
+
+- 停止失败的定向测试先复现旧行为错误报告已停止。现保留未确认退出的句柄并报告失败，停止成功后才释放；再次启动须先完成停止。关闭与启动交错时也先登记句柄，停止失败保留责任。
+- 登录双核验成功后结束本次快登尝试。关闭自动登录后，当前 guest 后续进入扫码等待不会自行快登。普通回复及管理回复均仅向已核验账号对应的连接代次发送，连接更换或身份未确认时拒绝发送，未知结果不重发。
+- Windows JVM 定向复验 `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqPlatformRuntimeMonitorTest' --tests '*QqPlatformPluginHandleRetryTest' --tests '*QqOneBotReverseWebSocketServerTest'`，23/23 通过。真实自有 JVM 子进程异常退出后驱动生产监控退避恢复，结合合成 NapCat/OneBot 确认原账号只快登一次。另覆盖连接更换时拒发、管理回复、关闭交错及停止失败重试。该结果不证明 Android PRoot 信号与真实 QQ 恢复。
+- 最终定向复验 `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqPlatformRuntimeMonitorTest.outboundRequiresTheVerifiedConnectionForRepliesAndManagement' --tests '*QqPlatformPluginHandleRetryTest.stopFailureRetainsGuestAndPreventsDuplicateStartUntilStopSucceeds'`，2/2 通过。新连接核验后，之前未知或拒发的请求未自动重放，新的显式发送成功；停止失败后再次启动先清理旧句柄，清理成功才启动新 guest。

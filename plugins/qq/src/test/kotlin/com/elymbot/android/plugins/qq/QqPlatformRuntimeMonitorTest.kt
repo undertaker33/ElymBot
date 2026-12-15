@@ -1,6 +1,10 @@
 package com.elymbot.android.plugins.qq
 
 import com.elymbot.core.contract.PlatformGuestProcess
+import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformDeliveryResult
+import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSink
 import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
@@ -19,12 +23,14 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -52,6 +59,205 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QqPlatformRuntimeMonitorTest {
+    @Test
+    fun outboundRequiresTheVerifiedConnectionForRepliesAndManagement() = runBlocking {
+        val directory = Files.createTempDirectory("qq-verified-send").toFile()
+        val port = freeLoopbackPort()
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(installationIdentity = ToolInstallationIdentity("qq", "verified-send"), dataDirectory = directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = loginApi(directory, AtomicInteger()),
+            oneBotPortOverride = port,
+        )
+        val sends = AtomicInteger()
+        val heldVerification = CompletableDeferred<Unit>()
+        val releaseVerification = CompletableDeferred<Unit>()
+        val heldSend = CompletableDeferred<Unit>()
+        val holdNextSend = AtomicBoolean(false)
+        var client: TestWebSocketClient? = null
+        var responder: Job? = null
+        fun respond(connection: TestWebSocketClient, holdVerification: Boolean) = launch(Dispatchers.IO) {
+            while (currentCoroutineContext().isActive) {
+                val payload = runCatching { connection.readServerText() }.getOrNull() ?: break
+                val request = Json.parseToJsonElement(payload).jsonObject
+                val action = request["action"]?.jsonPrimitive?.contentOrNull ?: continue
+                val echo = request["echo"]?.jsonPrimitive?.contentOrNull ?: continue
+                if (action == "get_login_info" && holdVerification) {
+                    heldVerification.complete(Unit)
+                    launch {
+                        releaseVerification.await()
+                        connection.sendText(buildJsonObject {
+                            put("status", "ok")
+                            put("retcode", 0)
+                            put("data", buildJsonObject { put("user_id", TEST_ACCOUNT_ID.toLong()) })
+                            put("echo", echo)
+                        }.toString())
+                    }
+                    continue
+                }
+                val data = if (action == "get_login_info") buildJsonObject { put("user_id", TEST_ACCOUNT_ID.toLong()) }
+                else {
+                    sends.incrementAndGet()
+                    if (holdNextSend.compareAndSet(true, false)) {
+                        heldSend.complete(Unit)
+                        continue
+                    }
+                    buildJsonObject { put("message_id", "123") }
+                }
+                connection.sendText(buildJsonObject {
+                    put("status", "ok")
+                    put("retcode", 0)
+                    put("data", data)
+                    put("echo", echo)
+                }.toString())
+            }
+        }
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            val first = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = first
+            responder = respond(first, false)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            val settings = handle.settings.value
+            handle.updateSettings(settings.revision, settings.settings.copy(allowedPrivateUserIds = setOf("2000"), adminUserIds = setOf("2000")))
+            val request = PlatformOutboundMessage(
+                MessageRoute("qq", "private:2000", TEST_ACCOUNT_ID, "2000"),
+                listOf(AgentMessageSegment.Text("synthetic")),
+            )
+            assertTrue(handle.send(request) is PlatformDeliveryResult.Delivered)
+            first.sendText("""{"post_type":"message","message_type":"private","self_id":"$TEST_ACCOUNT_ID","user_id":"2000","message_id":"99","message":[{"type":"text","data":{"text":"/op 3000"}}]}""")
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (sends.get() < 2) delay(20) }
+            holdNextSend.set(true)
+            val uncertain = async { handle.send(request) }
+            withTimeout(TEST_TIMEOUT_MILLIS) { heldSend.await() }
+            val second = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = second
+            assertTrue(withTimeout(TEST_TIMEOUT_MILLIS) { uncertain.await() } is PlatformDeliveryResult.Unknown)
+            responder.cancelAndJoin()
+            responder = respond(second, true)
+            withTimeout(TEST_TIMEOUT_MILLIS) { heldVerification.await() }
+            assertTrue(handle.send(request) is PlatformDeliveryResult.Failed)
+            delay(150)
+            assertEquals(3, sends.get())
+            releaseVerification.complete(Unit)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            delay(150)
+            assertEquals(3, sends.get())
+            assertTrue(handle.send(request) is PlatformDeliveryResult.Delivered)
+            assertEquals(4, sends.get())
+        } finally {
+            releaseVerification.complete(Unit)
+            client?.close()
+            responder?.cancelAndJoin()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun realChildExitRecoversTheSavedAccountWithOneQuickLogin() = runBlocking {
+        val directory = Files.createTempDirectory("qq-real-child-recovery").toFile()
+        val port = freeLoopbackPort()
+        val loggedIn = AtomicBoolean(true)
+        val quickCalls = AtomicInteger()
+        val children = CopyOnWriteArrayList<Process>()
+        val host = object : PlatformRuntimeHost {
+            override suspend fun launchGuest(rootfsRelativePath: String, guestEntry: String): PlatformGuestProcess {
+                val java = File(System.getProperty("java.home"), "bin/java" + if (File.separatorChar == '\\') ".exe" else "")
+                val classPath = listOf(GuestChild::class.java, Unit::class.java).joinToString(File.pathSeparator) {
+                    File(it.protectionDomain.codeSource.location.toURI()).absolutePath
+                }
+                val process = ProcessBuilder(java.absolutePath, "-cp", classPath, GuestChild::class.java.name).start()
+                children.add(process)
+                return object : PlatformGuestProcess {
+                    override val isAlive: Boolean get() = process.isAlive
+                    override suspend fun awaitExit(timeoutMillis: Long): Int? = runInterruptible(Dispatchers.IO) {
+                        if (process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)) process.exitValue() else null
+                    }
+                    override suspend fun stop() = runInterruptible(Dispatchers.IO) {
+                        process.outputStream.close()
+                        if (!process.waitFor(2, TimeUnit.SECONDS)) {
+                            process.destroyForcibly()
+                            check(process.waitFor(2, TimeUnit.SECONDS))
+                        }
+                        Unit
+                    }
+                }
+            }
+        }
+        val api = QqNapCatLoginApi(File(directory, "secrets.env").apply {
+            writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+        }) { url ->
+            val response = when (url.path) {
+                "/" -> "{}"
+                "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                "/api/QQLogin/CheckLoginStatus" -> if (loggedIn.get()) LOGGED_IN_STATUS else loggedOutStatus("synthetic-qr")
+                "/api/QQLogin/GetQuickLoginList" -> """{"code":0,"data":["$TEST_ACCOUNT_ID"]}"""
+                "/api/QQLogin/SetQuickLogin" -> {
+                    quickCalls.incrementAndGet()
+                    loggedIn.set(true)
+                    """{"code":0,"data":null}"""
+                }
+                else -> error("Unexpected endpoint")
+            }
+            QqNapCatFixedResponseConnection(url, response)
+        }
+        val recoveryDelay = CompletableDeferred<Long>()
+        val releaseRecovery = CompletableDeferred<Unit>()
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(installationIdentity = ToolInstallationIdentity("qq", "real-child"), dataDirectory = directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = port,
+            recoveryDelayOverride = { recoveryDelay.complete(it); releaseRecovery.await() },
+        )
+        var client: TestWebSocketClient? = null
+        var responder: Job? = null
+        try {
+            handle.start(host, acceptingSink())
+            val first = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = first
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(first) }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
+            loggedIn.set(false)
+            children.single().destroyForcibly()
+            assertEquals(1_000L, withTimeout(TEST_TIMEOUT_MILLIS) { recoveryDelay.await() })
+            assertEquals(1, children.size)
+            first.close()
+            responder.cancelAndJoin()
+            releaseRecovery.complete(Unit)
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (children.size < 2) delay(20) }
+            val second = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = second
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(second) }
+            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            assertEquals(1, quickCalls.get())
+            assertEquals(2, children.size)
+        } finally {
+            releaseRecovery.complete(Unit)
+            client?.close()
+            responder?.cancelAndJoin()
+            handle.stop()
+            handle.close()
+            children.filter { it.isAlive }.forEach { it.destroyForcibly() }
+            directory.deleteRecursively()
+        }
+    }
+
+    object GuestChild {
+        @JvmStatic fun main(args: Array<String>) { System.`in`.read() }
+    }
+
     @Test
     fun verifiedAccountChangeReplacesSavedSelectionAndRestartUsesOnlyTheNewAccount() = runBlocking {
         val directory = Files.createTempDirectory("qq-account-change").toFile()
@@ -204,7 +410,10 @@ class QqPlatformRuntimeMonitorTest {
         var client: TestWebSocketClient? = null
         var responder: Job? = null
         try {
-            handle.start(TestRuntimeHost(), acceptingSink())
+            val firstHost = TestRuntimeHost()
+            handle.updateAutoLogin(false, handle.autoLoginSettings.value.revision)
+            handle.start(firstHost, acceptingSink())
+            handle.refreshLogin()
             var connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
             client = connection
             responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection) }
@@ -212,6 +421,27 @@ class QqPlatformRuntimeMonitorTest {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
             assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
+            withTimeout(TEST_TIMEOUT_MILLIS) { firstHost.awaitNetworkListeners(1) }
+            loggedIn.set(false)
+            assertTrue(firstHost.emitNetworkRestored())
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN }
+            }
+            assertEquals(0, quickCalls.get())
+            loggedIn.set(true)
+            assertTrue(firstHost.emitNetworkRestored())
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            handle.updateAutoLogin(true, handle.autoLoginSettings.value.revision)
+            handle.updateAutoLogin(false, handle.autoLoginSettings.value.revision)
+            loggedIn.set(false)
+            withTimeout(TEST_TIMEOUT_MILLIS) { firstHost.awaitNetworkListeners(1) }
+            assertTrue(firstHost.emitNetworkRestored())
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN }
+            }
+            assertEquals(0, quickCalls.get())
             handle.stop()
             connection.close()
             responder.cancelAndJoin()
