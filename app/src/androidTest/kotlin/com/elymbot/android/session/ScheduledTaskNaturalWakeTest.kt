@@ -125,6 +125,8 @@ class ScheduledTaskNaturalWakeTest {
             comparePluginVersionPrecedence(left.reference.version, right.reference.version)
                 ?: error("The official plugin versions do not have comparable release precedence")
         } ?: error("No compatible signed scheduled-task plugin is available")
+        state.put("pluginInstallVersion", latestRelease.reference.version)
+        writeState(file, state)
         val installResult = service.installPlugin(latestRelease.reference)
         assertEquals("The production marketplace must install the signed plugin", PluginManagementActionResult.Completed, installResult)
         val installed = withTimeout(60_000L) {
@@ -548,17 +550,22 @@ class ScheduledTaskNaturalWakeTest {
         val context = targetContext()
         val runId = requireRunId()
         val stateFile = stateFile(context, runId)
+        if (!stateFile.isFile) {
+            println("T03_A08_NATURAL_WAKE_CLEANED id=$runId")
+            return@runBlocking
+        }
         val state = readState(stateFile)
         val app = application(context)
         val service = app.uiService
-        val mainSessionId = state.getString("mainSessionId")
+        val mainSessionId = state.optString("mainSessionId").takeUnless { it == "null" || it.isBlank() }
         val taskId = state.optString("taskId").takeUnless { it == "null" || it.isBlank() }
         if (taskId != null) {
-            val snapshot = service.scheduledTasksSnapshot(mainSessionId, taskId)
+            val sessionId = checkNotNull(mainSessionId) { "The synthetic task has no recorded main session" }
+            val snapshot = service.scheduledTasksSnapshot(sessionId, taskId)
             if (snapshot is ScheduledTaskSnapshotResult.Visible && snapshot.snapshot.tasks.any { it.id == taskId }) {
                 val task = snapshot.snapshot.tasks.single { it.id == taskId }
                 val deleted = service.requestScheduledTaskAction(
-                    sessionId = mainSessionId,
+                    sessionId = sessionId,
                     requestId = "t03-a08-delete-$runId",
                     action = ScheduledTaskAction.Delete(taskId, task.revision),
                 )
@@ -566,9 +573,18 @@ class ScheduledTaskNaturalWakeTest {
             }
         }
 
-        if (state.has("pluginVersion")) {
-            val result = service.uninstallPlugin(SCHEDULED_TASKS_PLUGIN_ID, deleteData = true)
-            assertEquals("Cleanup must remove the market plugin and its task data", PluginManagementActionResult.Completed, result)
+        val pluginVersion = state.optString("pluginInstallVersion").takeIf(String::isNotBlank)
+            ?: state.optString("pluginVersion").takeIf(String::isNotBlank)
+        if (pluginVersion != null) {
+            val installed = withTimeout(30_000L) {
+                service.pluginManagement.first { it.restorationComplete }.installed
+                    .singleOrNull { it.pluginId == SCHEDULED_TASKS_PLUGIN_ID }
+            }
+            if (installed != null) {
+                check(installed.version == pluginVersion) { "The installed plugin differs from the synthetic setup" }
+                val result = service.uninstallPlugin(SCHEDULED_TASKS_PLUGIN_ID, deleteData = true)
+                assertEquals("Cleanup must remove the market plugin and its task data", PluginManagementActionResult.Completed, result)
+            }
         }
 
         val database = ElymBotDatabase.open(context)

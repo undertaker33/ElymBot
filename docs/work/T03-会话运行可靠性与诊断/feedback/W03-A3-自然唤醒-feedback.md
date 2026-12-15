@@ -31,3 +31,11 @@
 - 常规 Android instrumentation suite 未提供 `t03A08NaturalWakeStage` 时，四个设备阶段选择器现在通过 JUnit assumption 跳过；显式提供但不匹配当前阶段的值仍以参数错误失败。正常整套测试不再因专用设备阶段参数缺失而失败。
 - 移除本测试中的 `!!`：插件版本比较结果、主会话 Turn/完成时间及任务次日计划均使用带明确失败说明的空值检查。
 - 这只是选择器默认行为和空值错误可读性修正，不改变已记录的自然唤醒证据、WorkInfo 判定或 Checklist 结论。本次未运行构建或设备测试。
+
+## 2026-12-15 · Android 15 初始化失败后的清理修正
+
+- 总控在 Android 15 AOSP x86_64 干净临时用户运行 setup，因无兼容的正式定时任务插件而失败。使用相同 ID 执行 cleanup 时，状态尚未写入 `mainSessionId`，原实现抛出 `org.json.JSONException: No value for mainSessionId`。本轮未完成自然唤醒验收。
+- cleanup 仅在存在合成任务 ID 时要求主会话 ID；无状态文件的重复清理直接返回。安装前记录目标插件版本，清理时核对实际已安装版本，已卸载时可继续清理，以覆盖安装后状态尚未写全及中断重试。
+- Hydrogen 独立审查通过。误填合法格式的 runId 或对应状态文件不存在时，cleanup 也会返回已清理，仍须核实设备上的实际残留。
+- 总控使用 Wrapper 离线执行 `:app:assembleDebug :app:assembleDebugAndroidTest`，构建通过。同一组 Debug 与 AndroidTest APK 在 AOSP API 35 x86_64 新临时用户中明确指定同一 ID，setup 复现无兼容签名插件；连续两次 cleanup 均返回 `OK (1 test)`。
+- 总控已切回原用户并删除临时用户，确认无包残留。setup 的兼容插件要求、自然唤醒证据及 Checklist 判定保持不变，第 20 项未勾选。
