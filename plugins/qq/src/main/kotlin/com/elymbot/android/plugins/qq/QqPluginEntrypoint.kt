@@ -194,6 +194,7 @@ internal class QqPlatformPluginHandleImpl(
     private val dataDirectory = context.dataDirectory.canonicalFile
     private val assets = QqRuntimeAssets(dataDirectory, resourceLoader)
     private val settingsStore = QqPlatformSettingsStore(dataDirectory)
+    private val savedLoginAccount = QqSavedLoginAccount(dataDirectory)
     private val loginApi = loginApiOverride ?: QqNapCatLoginApi(assets.runtimeSecretFile())
     private val mediaSources = QqMediaSourceRegistry()
     private val operationMutex = Mutex()
@@ -255,6 +256,9 @@ internal class QqPlatformPluginHandleImpl(
 
     @Volatile
     private var pendingGuestExit: QqGuestExitObservation? = null
+
+    // At most one automatic quick-login request per guest startup.
+    private var quickLoginAttempt: Long? = null
 
     @Volatile
     private var monitorJob: Job? = null
@@ -352,6 +356,7 @@ internal class QqPlatformPluginHandleImpl(
                 manualLoginWaitGeneration != null
             ) return
             loginObservationRevision += 1
+            quickLoginAttempt = attempt // An explicit QR refresh takes precedence.
             loginPollingEpisodeAttempt = attempt
             if (mutableState.value.accountId != null) cancelHistoryBackfill()
             mutableState.value = mutableState.value.copy(
@@ -436,6 +441,7 @@ internal class QqPlatformPluginHandleImpl(
         invalidateAutomaticRecovery(suppress = true)
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
+            savedLoginAccount.clear()
             inboundAdapter.clearStashes()
             if (guestProcess?.isAlive != true) {
                 finishLogoutWithoutLiveGuest()
@@ -727,6 +733,7 @@ internal class QqPlatformPluginHandleImpl(
             check(!closed.get()) { "QQ plugin installation is closed" }
             val currentAttempt = startupProgress.begin()
             loginPollingEpisodeAttempt = null
+            quickLoginAttempt = null
             mutableState.value = PlatformRuntimeState(
                 phase = PlatformRuntimePhase.PREPARING,
                 progressPercent = QqStartupProgressTracker.PREPARATION_START_PERCENT,
@@ -1494,6 +1501,18 @@ internal class QqPlatformPluginHandleImpl(
         val currentObservation = observation ?: return
         if (!loginApi.isReachable()) throw IOException("NapCat login service is not available")
         val login = loginApi.status()
+        if (!login.isLoggedIn && login.qrContent != null) {
+            operationMutex.withLock {
+                val selected = synchronized(startupStateLock) {
+                    if (!isCurrentLoginObservation(currentObservation) || guestProcess?.isAlive != true ||
+                        quickLoginAttempt == attempt
+                    ) return@withLock
+                    quickLoginAttempt = attempt
+                    savedLoginAccount.read()
+                }
+                if (selected != null) loginApi.quickLogin(selected)
+            }
+        }
         val verifiedAccount = if (allowVerifiedAccount) resolveOneBotAccount(login) else null
         operationMutex.withLock {
             synchronized(startupStateLock) {
@@ -1507,6 +1526,7 @@ internal class QqPlatformPluginHandleImpl(
                 }?.accountId
                 val accountVerificationRejected = login.isLoggedIn && allowVerifiedAccount &&
                     verifiedAccount != null && accountId == null
+                if (accountId != null) runCatching { savedLoginAccount.save(accountId) }
                 val challenge = if (login.isLoggedIn) {
                     clearQrChallengeCache()
                     null

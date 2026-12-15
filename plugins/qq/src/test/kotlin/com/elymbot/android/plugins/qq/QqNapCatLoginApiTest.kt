@@ -9,11 +9,48 @@ import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QqNapCatLoginApiTest {
+    @Test
+    fun quickLoginRequiresTheExactEligibleAccountAndUsesAuthenticatedPost() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("qq-quick-login").toFile()
+        val requests = mutableListOf<QqNapCatFixedResponseConnection>()
+        var list = """["2000", "1000"]"""
+        val api = QqNapCatLoginApi(File(directory, "secrets.env").apply {
+            writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+        }) { url ->
+            val body = when (url.path) {
+                "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                "/api/QQLogin/GetQuickLoginList" -> """{"code":0,"data":$list}"""
+                "/api/QQLogin/SetQuickLogin" -> """{"code":0,"data":null}"""
+                else -> error("Unexpected endpoint")
+            }
+            QqNapCatFixedResponseConnection(url, body).also { requests += it }
+        }
+        try {
+            assertFalse(api.quickLogin("invalid"))
+            assertTrue(requests.isEmpty())
+            assertTrue(api.quickLogin("1000"))
+            val request = requests.last()
+            assertEquals("/api/QQLogin/SetQuickLogin", request.url.path)
+            assertEquals("POST", request.requestMethod)
+            assertEquals("""{"uin":"1000"}""", request.bodyText())
+            assertTrue(request.getRequestProperty("Authorization").startsWith("Bearer "))
+            requests.clear()
+            list = """["2000"]"""
+            assertFalse(api.quickLogin("1000"))
+            assertFalse(requests.any { it.url.path.endsWith("/SetQuickLogin") })
+            list = """{"unexpected":"1000"}"""
+            assertFalse(api.quickLogin("1000"))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun preservesLoginReadinessWhenWebUiOmitsUin() = runBlocking {
         val directory = kotlin.io.path.createTempDirectory("qq-login-status").toFile()
@@ -47,6 +84,8 @@ internal class QqNapCatFixedResponseConnection(
     private val responseBody: String,
 ) : HttpURLConnection(url) {
     private val requestBody = ByteArrayOutputStream()
+
+    fun bodyText(): String = requestBody.toString(Charsets.UTF_8.name())
 
     override fun disconnect() = Unit
 

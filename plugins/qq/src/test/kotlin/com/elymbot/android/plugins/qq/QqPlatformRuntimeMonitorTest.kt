@@ -50,6 +50,100 @@ import org.junit.Test
 
 class QqPlatformRuntimeMonitorTest {
     @Test
+    fun verifiedLoginSurvivesStopAndCanBeManuallyResumedWhenAutoLoginIsDisabled() = runBlocking {
+        val directory = Files.createTempDirectory("qq-saved-login").toFile()
+        val port = freeLoopbackPort()
+        val loggedIn = AtomicBoolean(true)
+        val quickCalls = AtomicInteger()
+        val api = QqNapCatLoginApi(
+            secretFile = File(directory, "secrets.env").apply {
+                writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+            },
+            connectionFactory = { url ->
+                val response = when (url.path) {
+                    "/" -> "{}"
+                    "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                    "/api/QQLogin/CheckLoginStatus" ->
+                        if (loggedIn.get()) LOGGED_IN_STATUS else loggedOutStatus("synthetic-qr")
+                    "/api/QQLogin/GetQuickLoginList" -> """{"code":0,"data":["$TEST_ACCOUNT_ID"]}"""
+                    "/api/QQLogin/SetQuickLogin" -> {
+                        quickCalls.incrementAndGet()
+                        loggedIn.set(true)
+                        """{"code":0,"data":null}"""
+                    }
+                    else -> error("Unexpected endpoint")
+                }
+                QqNapCatFixedResponseConnection(url, response)
+            },
+        )
+        fun newHandle() = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(installationIdentity = ToolInstallationIdentity("qq", "synthetic-login"), dataDirectory = directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = port,
+        )
+        var handle = newHandle()
+        var client: TestWebSocketClient? = null
+        var responder: Job? = null
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            var connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = connection
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection) }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
+            handle.stop()
+            connection.close()
+            responder.cancelAndJoin()
+            handle.close()
+
+            loggedIn.set(false)
+            handle = newHandle()
+            handle.updateAutoLogin(false, handle.autoLoginSettings.value.revision)
+            handle.start(TestRuntimeHost(), acceptingSink())
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            assertEquals(0, quickCalls.get())
+            handle.refreshLogin()
+            connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = connection
+            val activeConnection = connection
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(activeConnection) }
+            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            assertEquals(1, quickCalls.get())
+            handle.stop()
+            connection.close()
+            responder.cancelAndJoin()
+            handle.close()
+
+            loggedIn.set(false)
+            handle = newHandle()
+            handle.updateAutoLogin(true, handle.autoLoginSettings.value.revision)
+            handle.start(TestRuntimeHost(), acceptingSink())
+            connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = connection
+            val automaticConnection = connection
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(automaticConnection) }
+            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            assertEquals(2, quickCalls.get())
+            handle.stop()
+            handle.logout()
+            assertNull(QqSavedLoginAccount(directory).read())
+        } finally {
+            client?.close()
+            responder?.cancelAndJoin()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun networkRecoveryTriggersOneLoginAndAccountRecheckAndStopsWithRuntime() = runBlocking {
         val directory = Files.createTempDirectory("qq-network-recovery-monitor").toFile()
         val port = freeLoopbackPort()
@@ -293,6 +387,7 @@ class QqPlatformRuntimeMonitorTest {
         val statusCalls = AtomicInteger()
         val laterStatusResponses = ConcurrentLinkedQueue<String>()
         val refreshQrCalls = AtomicInteger()
+        val quickCalls = AtomicInteger()
         val shortHeartbeatEvents = AtomicInteger()
         val loginApi = loginApi(
             directory = directory,
@@ -305,6 +400,7 @@ class QqPlatformRuntimeMonitorTest {
                 }
             },
             statusResponse = { laterStatusResponses.poll() ?: LOGGED_IN_STATUS },
+            quickCalls = quickCalls,
         )
         val handle = QqPlatformPluginHandleImpl(
             context = PluginHostContext(
@@ -372,6 +468,7 @@ class QqPlatformRuntimeMonitorTest {
             val stableConnectedStatusCalls = statusCalls.get()
             delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
             assertEquals(stableConnectedStatusCalls, statusCalls.get())
+            assertEquals(0, quickCalls.get())
         } finally {
             heartbeatJob?.cancelAndJoin()
             client?.close()
@@ -492,6 +589,7 @@ class QqPlatformRuntimeMonitorTest {
         directory: File,
         statusCalls: AtomicInteger,
         refreshQrResponse: () -> String = { """{"code":0,"data":{}}""" },
+        quickCalls: AtomicInteger? = null,
         statusResponse: (Int) -> String = { LOGGED_IN_STATUS },
     ) = QqNapCatLoginApi(
         secretFile = File(directory, "secrets.env").apply {
@@ -504,6 +602,11 @@ class QqPlatformRuntimeMonitorTest {
                     statusResponse(statusCalls.incrementAndGet())
                 }
                 "/api/QQLogin/RefreshQRcode" -> refreshQrResponse()
+                "/api/QQLogin/SetQuickLogin" -> {
+                    quickCalls?.incrementAndGet()
+                    """{"code":0,"data":null}"""
+                }
+                "/api/QQLogin/GetQuickLoginList" -> """{"code":0,"data":["$TEST_ACCOUNT_ID"]}"""
                 else -> "{}"
             }
             QqNapCatFixedResponseConnection(url, response)

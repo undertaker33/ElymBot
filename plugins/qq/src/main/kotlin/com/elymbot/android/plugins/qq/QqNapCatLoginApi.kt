@@ -10,6 +10,7 @@ import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -56,7 +57,7 @@ internal class QqNapCatLoginApi(
     }
 
     suspend fun status(): QqNapCatLoginStatus = withContext(Dispatchers.IO) {
-        val data = authorizedPost("QQLogin/CheckLoginStatus")
+        val data = authorizedPost("QQLogin/CheckLoginStatus").jsonObject
         QqNapCatLoginStatus(
             isLoggedIn = data.boolean("isLogin"),
             qrContent = data.string("qrcodeurl")?.takeIf(String::isNotBlank),
@@ -70,12 +71,25 @@ internal class QqNapCatLoginApi(
         Unit
     }
 
-    private fun authorizedPost(path: String): JsonObject {
+    /** Attempts only the explicitly selected account if NapCat reports it as eligible. */
+    suspend fun quickLogin(accountId: String): Boolean = withContext(Dispatchers.IO) {
+        if (!QqSavedLoginAccount.isValid(accountId)) return@withContext false
+        try {
+            val accounts = authorizedPost("QQLogin/GetQuickLoginList") as? JsonArray ?: return@withContext false
+            if (accounts.none { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull == accountId }) {
+                return@withContext false
+            }
+            authorizedPost("QQLogin/SetQuickLogin", buildJsonObject { put("uin", accountId) })
+            true
+        } catch (failure: IOException) {
+            false
+        }
+    }
+
+    private fun authorizedPost(path: String, body: JsonObject = buildJsonObject { }): kotlinx.serialization.json.JsonElement {
         val currentCredential = credential ?: authenticate()
         return try {
-            post(path, buildJsonObject { }, currentCredential)
-                .getValue("data")
-                .jsonObject
+            post(path, body, currentCredential)["data"] ?: throw IOException("NapCat API response is invalid")
         } catch (failure: IOException) {
             credential = null
             throw failure
