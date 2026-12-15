@@ -3,6 +3,9 @@ package com.elymbot.android.diagnostics
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -78,7 +81,7 @@ internal class RuntimeDiagnosticLogStore(
 ) : CacheCleanupOwner {
     override val cleanupOwnerId: String = OWNER_ID
 
-    private val lock = Any()
+    private val lock = ReentrantLock()
     private val currentFile: File get() = File(directory, CURRENT_FILE_NAME)
     private val previousFile: File get() = File(directory, PREVIOUS_FILE_NAME)
 
@@ -90,19 +93,37 @@ internal class RuntimeDiagnosticLogStore(
         severity: DiagnosticSeverity,
         component: DiagnosticComponent,
         event: DiagnosticEventCode,
-    ): RuntimeDiagnosticRecord = synchronized(lock) {
+    ): RuntimeDiagnosticRecord = lock.withLock {
+        appendLocked(severity, component, event)
+    }
+
+    /** Never wait for another producer while the process is crashing. */
+    fun tryRecordProcessCrash() {
+        if (!lock.tryLock()) return
+        try {
+            appendLocked(DiagnosticSeverity.ERROR, DiagnosticComponent.APP, DiagnosticEventCode.PROCESS_CRASH_RECORDED)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun appendLocked(
+        severity: DiagnosticSeverity,
+        component: DiagnosticComponent,
+        event: DiagnosticEventCode,
+    ): RuntimeDiagnosticRecord {
         val record = RuntimeDiagnosticRecord(clock().coerceAtLeast(0), severity, component, event)
         val bytes = (record.encode() + "\n").toByteArray(Charsets.UTF_8)
         require(bytes.size <= maxFileBytes) { "Diagnostic record exceeds the configured limit" }
         ensureDirectory()
         if (currentFile.exists() && currentFile.length() + bytes.size > maxFileBytes) rotate()
         currentFile.appendBytes(bytes)
-        record
+        return record
     }
 
-    fun readRecent(limit: Int = MAX_RECORDS): List<RuntimeDiagnosticRecord> = synchronized(lock) {
+    fun readRecent(limit: Int = MAX_RECORDS): List<RuntimeDiagnosticRecord> = lock.withLock {
         require(limit in 0..MAX_RECORDS)
-        if (limit == 0) return@synchronized emptyList()
+        if (limit == 0) return@withLock emptyList()
         sequenceOf(previousFile, currentFile)
             .filter(File::isFile)
             .flatMap { file ->
@@ -115,14 +136,14 @@ internal class RuntimeDiagnosticLogStore(
 
     override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage =
         withContext(Dispatchers.IO) {
-            synchronized(lock) { inventory(protectedResourceIds).usage }
+            lock.withLock { inventory(protectedResourceIds).usage }
         }
 
     override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult = withContext(Dispatchers.IO) {
-        synchronized(lock) {
+        lock.withLock {
             val inventory = inventory(protectedResourceIds)
             if (READ_RESOURCE_ID in protectedResourceIds) {
-                return@synchronized CacheCleanupResult(protectedItems = inventory.usage.protectedItems)
+                return@withLock CacheCleanupResult(protectedItems = inventory.usage.protectedItems)
             }
 
             val rotatedFile = previousFile.takeIf { inventory.rotatedFileReclaimable && it.isFile }
@@ -140,7 +161,9 @@ internal class RuntimeDiagnosticLogStore(
         val current = currentFile.takeIf(File::isFile)
         val rotated = previousFile.takeIf(File::isFile)
         val readLeaseActive = READ_RESOURCE_ID in protectedResourceIds
-        val crashRecordInRotatedLog = rotated?.let(::containsCrashRecord) == true
+        val crashRecordInRotatedLog = rotated?.let {
+            runCatching { containsCrashRecord(it) }.getOrDefault(true)
+        } == true
         val rotatedIsProtected = readLeaseActive || crashRecordInRotatedLog
         val protectedFiles = listOfNotNull(current, rotated.takeIf { rotatedIsProtected })
         val reclaimable = rotated.takeUnless { rotatedIsProtected }
@@ -197,5 +220,60 @@ internal object RuntimeDiagnosticLogStores {
     fun forCacheDirectory(cacheDirectory: File): RuntimeDiagnosticLogStore {
         val directory = File(cacheDirectory, "diagnostics/events").absoluteFile
         return stores.computeIfAbsent(directory.path) { RuntimeDiagnosticLogStore(directory) }
+    }
+}
+
+/** Records only a fixed event and always lets the previous handler process the crash. */
+internal class ProcessCrashDiagnosticHandler(
+    private val log: RuntimeDiagnosticLogStore,
+    private val previous: Thread.UncaughtExceptionHandler,
+) : Thread.UncaughtExceptionHandler {
+    private val recorded = AtomicBoolean(false)
+    private val handling = ThreadLocal<Boolean>()
+
+    override fun uncaughtException(thread: Thread, error: Throwable) {
+        if (handling.get() == true) return
+        try {
+            handling.set(true)
+            if (recorded.compareAndSet(false, true)) {
+                try {
+                    log.tryRecordProcessCrash()
+                } catch (_: Throwable) {
+                    // Crash reporting must never prevent the platform handler from running.
+                }
+            }
+        } finally {
+            try {
+                previous.uncaughtException(thread, error)
+            } finally {
+                handling.remove()
+            }
+        }
+    }
+
+    companion object {
+        private val installer = ProcessCrashDiagnosticInstaller()
+
+        fun install(log: RuntimeDiagnosticLogStore) {
+            installer.install(log)
+        }
+    }
+}
+
+/** Remembers installation even if another library later wraps the default handler. */
+internal class ProcessCrashDiagnosticInstaller(
+    private val getHandler: () -> Thread.UncaughtExceptionHandler? = Thread::getDefaultUncaughtExceptionHandler,
+    private val setHandler: (Thread.UncaughtExceptionHandler) -> Unit = Thread::setDefaultUncaughtExceptionHandler,
+) {
+    private var installed = false
+
+    @Synchronized
+    fun install(log: RuntimeDiagnosticLogStore) {
+        if (installed) return
+        val previous = getHandler() ?: return
+        if (previous !is ProcessCrashDiagnosticHandler) {
+            setHandler(ProcessCrashDiagnosticHandler(log, previous))
+        }
+        installed = true
     }
 }

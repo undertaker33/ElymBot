@@ -22,6 +22,7 @@ import com.elymbot.android.diagnostics.DiagnosticComponent
 import com.elymbot.android.diagnostics.DiagnosticEventCode
 import com.elymbot.android.diagnostics.DiagnosticSeverity
 import com.elymbot.android.diagnostics.DiagnosticTextModelProvider
+import com.elymbot.android.diagnostics.ProcessCrashDiagnosticHandler
 import com.elymbot.android.diagnostics.RuntimeDiagnosticLogStores
 import com.elymbot.android.diagnostics.selectedDiagnosticTextModel
 import com.elymbot.android.runtime.background.AndroidBackgroundSettingsHost
@@ -66,6 +67,7 @@ class ElymBotApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        ProcessCrashDiagnosticHandler.install(RuntimeDiagnosticLogStores.forCacheDirectory(cacheDir))
         val controller = PlatformForegroundRuntimeController(
             context = applicationContext,
             diagnosticLog = RuntimeDiagnosticLogStores.forCacheDirectory(cacheDir),

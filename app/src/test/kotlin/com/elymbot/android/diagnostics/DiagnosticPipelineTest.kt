@@ -6,6 +6,8 @@ import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipFile
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelFinishReason
@@ -353,6 +355,128 @@ class DiagnosticPipelineTest {
 
         current.appendText("untrusted-marker api_key=secret\n")
         assertFalse(store.readRecent().any { it.encode().contains("untrusted-marker") || it.encode().contains("secret") })
+    }
+
+    @Test
+    fun processCrashHandlerRecordsOnlyFixedCodesAndDelegatesOncePerInvocation() {
+        val root = temporaryFolder.newFolder("process-crash")
+        val store = RuntimeDiagnosticLogStore(root, clock = { 42 })
+        val error = IllegalStateException("credential-marker /data/private/secret")
+        var delegated = 0
+        val handler = ProcessCrashDiagnosticHandler(store) { thread, received ->
+            assertEquals(Thread.currentThread(), thread)
+            assertTrue(received === error)
+            delegated++
+        }
+
+        repeat(2) { handler.uncaughtException(Thread.currentThread(), error) }
+
+        assertEquals(2, delegated)
+        val expected = RuntimeDiagnosticRecord(42, DiagnosticSeverity.ERROR, DiagnosticComponent.APP, DiagnosticEventCode.PROCESS_CRASH_RECORDED)
+        assertEquals(listOf(expected), store.readRecent())
+        assertEquals(expected.encode() + "\n", File(root, "app-runtime.log").readText())
+    }
+
+    @Test
+    fun processCrashHandlerDelegatesOnWriteFailureAndStopsRecursiveDelegation() {
+        val root = temporaryFolder.newFolder("process-crash-failure")
+        var attempts = 0
+        val store = RuntimeDiagnosticLogStore(root, clock = {
+            attempts++
+            throw AssertionError("synthetic write failure")
+        })
+        val error = IllegalStateException("private-marker")
+        var delegated = 0
+        lateinit var handler: ProcessCrashDiagnosticHandler
+        handler = ProcessCrashDiagnosticHandler(store) { thread, received ->
+            delegated++
+            assertTrue(received === error)
+            handler.uncaughtException(thread, received)
+        }
+
+        repeat(2) { handler.uncaughtException(Thread.currentThread(), error) }
+
+        assertEquals(1, attempts)
+        assertEquals(2, delegated)
+        assertTrue(store.readRecent().isEmpty())
+    }
+
+    @Test
+    fun processCrashInstallerDoesNotReplaceMissingHandlerOrReinstallAfterWrapping() {
+        val store = RuntimeDiagnosticLogStore(temporaryFolder.newFolder("crash-installer"))
+        var current: Thread.UncaughtExceptionHandler? = null
+        var writes = 0
+        val installer = ProcessCrashDiagnosticInstaller(
+            getHandler = { current },
+            setHandler = { current = it; writes++ },
+        )
+        installer.install(store)
+        assertEquals(0, writes)
+        current = Thread.UncaughtExceptionHandler { _, _ -> }
+        installer.install(store)
+        assertTrue(current is ProcessCrashDiagnosticHandler)
+        assertEquals(1, writes)
+        val installed = requireNotNull(current)
+        val wrapper = Thread.UncaughtExceptionHandler { thread, error -> installed.uncaughtException(thread, error) }
+        current = wrapper
+        installer.install(store)
+        assertTrue(current === wrapper)
+        assertEquals(1, writes)
+    }
+
+    @Test
+    fun processCrashHandlerDoesNotWaitForTheLogLock() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val store = RuntimeDiagnosticLogStore(temporaryFolder.newFolder("crash-busy"), clock = {
+            entered.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+            42
+        })
+        val writer = Thread {
+            store.record(DiagnosticSeverity.INFO, DiagnosticComponent.APP, DiagnosticEventCode.APP_STARTED)
+        }.apply { start() }
+        var delegated = false
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            ProcessCrashDiagnosticHandler(store) { _, _ -> delegated = true }
+                .uncaughtException(Thread.currentThread(), IllegalStateException("private-marker"))
+            assertTrue(delegated)
+        } finally {
+            release.countDown()
+            writer.join(5000)
+        }
+        assertFalse(writer.isAlive)
+        assertEquals(listOf(DiagnosticEventCode.APP_STARTED), store.readRecent().map { it.event })
+    }
+
+    @Test
+    fun processCrashRecordSurvivesRotationAndCleanupUntilOverwritten() = runBlocking {
+        val root = temporaryFolder.newFolder("process-crash-rotation")
+        val store = RuntimeDiagnosticLogStore(root, maxFileBytes = 160)
+        var delegated = false
+        ProcessCrashDiagnosticHandler(store) { _, _ -> delegated = true }
+            .uncaughtException(Thread.currentThread(), IllegalStateException("private-marker"))
+        assertTrue(delegated)
+        val current = File(root, "app-runtime.log")
+        val rotated = File(root, "app-runtime.log.1")
+        repeat(4) {
+            if (!rotated.exists()) {
+                store.record(DiagnosticSeverity.INFO, DiagnosticComponent.APP, DiagnosticEventCode.APP_STARTED)
+            }
+        }
+        assertTrue(current.length() <= 160)
+        assertTrue(rotated.length() <= 160)
+        assertTrue(rotated.readText().contains("PROCESS_CRASH_RECORDED"))
+        assertEquals(0, store.clean(emptySet()).removedItems)
+        assertTrue(rotated.isFile)
+
+        repeat(10) {
+            store.record(DiagnosticSeverity.INFO, DiagnosticComponent.APP, DiagnosticEventCode.APP_STARTED)
+        }
+        assertEquals(1, store.clean(emptySet()).removedItems)
+        assertFalse(rotated.exists())
+        assertTrue(current.isFile)
     }
 
     @Test
