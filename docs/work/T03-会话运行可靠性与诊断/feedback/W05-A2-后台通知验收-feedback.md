@@ -48,3 +48,15 @@
 - 两轮均从正式入口一键停止：页面显示停止、系统前台服务消失；按 App UID 检查时仅剩宿主 App 主进程，`libproot.so`、`bash`、`Xvfb` 和 `qq` 均已退出。第一轮停止后手动再次启动成功，并再次到达等待扫码。
 - 第二轮停止后连续观察超过 60 秒，系统未重新启动前台服务，按 UID 检查仍仅有宿主进程；未自行恢复。观察期间没有再次手动启动。A2-17 设备验收通过。
 - 临时目录租约释放由 `ProotGuestProcessTest` JVM 测试覆盖；正式包本轮不读取 App 私有目录。复验结束后已切回原用户，仅卸载 T03 隔离用户中的三个测试包；原用户和隔离用户均无 Debug、AndroidTest 或 Alpha 包，长期 QA 用户保留。
+## 2026-12-15 · A3 后台受限与网络恢复复验
+
+- 独立 Hydrogen 复审通过。魅族 Android 16 / API 36 隔离用户中，`PlatformForegroundRejectionTest` 1/1 通过。注入可控的系统启动异常，确认记录拒绝事件、相同要求不循环启动、显式重试才再次尝试。未实际修改系统后台限制设置。
+- Debug SHA-256 为 `FD2D01A5A6B01CC6BB3C54DDE01AD8BE68F98EAA19D601AC2A2054FC97123368`，AndroidTest SHA-256 为 `469585A868FBA2597D58E4243110E3D5F3AF5F45305F252FCCC5EBDC2FB97228`。
+- 随后的网络定向复验 `AppPlatformNetworkRecoveryEventsTest` 6/6 通过，覆盖 Android 默认回调实际注册与注销、合成丢失和恢复、初始离线与注册失败。未实际切换设备网络。Debug SHA-256 为 `275F0D59C5BC18B7F62840A407A3CEF3790C4781577F5DFB9D10D20C7A5D00D4`，AndroidTest SHA-256 为 `420FC598BE387B90BD3C5578B931DF8AFC731711CE02CDB4686B4C1259258711`。
+- 两批结束后均已切回原用户并清理临时用户和测试数据。既有通知权限、息屏服务、唤醒锁和目录清理证据见本页及[插件卸载](W05-A3-插件卸载-feedback.md)。
+
+### 原始第 25 项证据汇总
+
+- [平台启停](W02-A3-平台启停-feedback.md) 的正式市场 QQ 清理轮使用 Debug `45B19DEF…`、AndroidTest `30668308…`，新隔离用户传入 `platformManualNotifications=denied`。测试在 ready 前核验通知权限拒绝，随后 `start-hold` 到 ready、写入 stop、cleanup 均通过。系统服务与唤醒锁从 1/1 变为 0/0，卸载完成、数据目录不存在且状态目录为空。另轮允许通知后启动、主动停止及恢复后保持停止已通过。
+- 未单独保存通知权限系统转储。拒绝状态由测试 ready 前断言核验。息屏运行与停止、唤醒锁及目录保护另有 [A2-17](W05-A2-后台通知验收-feedback.md) 和 [插件卸载](W05-A3-插件卸载-feedback.md) 的设备及 JVM 证据。无活动平台释放见[无人格保活状态](W05-A3-保活状态-feedback.md)。
+- 后台拒绝通过可控异常验证日志及重试，网络恢复使用真实回调注册和合成网络事件，未实际切网。真实 QQ 在线续连仍属后续验收范围。临时用户和测试数据均已清理。

@@ -30,7 +30,7 @@ internal class AppPlatformRuntimeHost(
     private val historyScopeProvider: PlatformHistoryScopeProvider? = null,
     networkRecoveryContext: Context? = null,
 ) : PlatformRuntimeHost, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider {
-    private val networkRecoveryEvents = networkRecoveryContext?.let(::AppPlatformNetworkRecoveryEvents)
+    private val networkRecoveryEvents = networkRecoveryContext?.let { AppPlatformNetworkRecoveryEvents(it) }
 
     override suspend fun historyScopeSnapshot(): PlatformHistoryScopeSnapshot =
         historyScopeProvider?.historyScopeSnapshot() ?: CLOSED_HISTORY_SCOPE_SNAPSHOT

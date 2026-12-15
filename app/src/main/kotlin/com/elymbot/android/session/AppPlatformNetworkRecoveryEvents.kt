@@ -10,7 +10,16 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.emptyFlow
 
 /** Emits default-network restoration transitions while a plugin runtime collects the flow. */
-internal class AppPlatformNetworkRecoveryEvents(context: Context) : PlatformNetworkRecoveryProvider {
+internal class AppPlatformNetworkRecoveryEvents(
+    context: Context,
+    private val register: (ConnectivityManager, ConnectivityManager.NetworkCallback) -> Unit = { manager, callback ->
+        manager.registerDefaultNetworkCallback(callback)
+    },
+    private val unregister: (ConnectivityManager, ConnectivityManager.NetworkCallback) -> Unit = { manager, callback ->
+        manager.unregisterNetworkCallback(callback)
+    },
+    private val activeNetwork: (ConnectivityManager) -> Network? = { it.activeNetwork },
+) : PlatformNetworkRecoveryProvider {
     private val connectivityManager =
         context.applicationContext.getSystemService(ConnectivityManager::class.java)
 
@@ -18,38 +27,45 @@ internal class AppPlatformNetworkRecoveryEvents(context: Context) : PlatformNetw
         val manager = connectivityManager ?: return emptyFlow()
         return callbackFlow {
             val lock = Any()
-            var networkAvailable = manager.activeNetwork != null
+            var currentNetwork = activeNetwork(manager)
+            var callbackSeen = false
 
-            fun updateAvailability(available: Boolean) {
+            fun updateNetwork(network: Network?) {
                 synchronized(lock) {
-                    if (!networkAvailable && available) trySend(Unit)
-                    networkAvailable = available
+                    if (currentNetwork == null && network != null) trySend(Unit)
+                    currentNetwork = network
                 }
             }
 
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    updateAvailability(true)
+                    synchronized(lock) {
+                        callbackSeen = true
+                        updateNetwork(network)
+                    }
                 }
 
                 override fun onLost(network: Network) {
-                    updateAvailability(manager.activeNetwork != null)
-                }
-
-                override fun onUnavailable() {
-                    updateAvailability(false)
+                    synchronized(lock) {
+                        callbackSeen = true
+                        // A replacement may already be available when the old network is lost.
+                        if (currentNetwork == network) updateNetwork(null)
+                    }
                 }
             }
 
             try {
-                manager.registerDefaultNetworkCallback(callback)
+                register(manager, callback)
             } catch (failure: RuntimeException) {
                 close(failure)
                 return@callbackFlow
             }
 
-            updateAvailability(manager.activeNetwork != null)
-            awaitClose { manager.unregisterNetworkCallback(callback) }
+            // Reconcile changes during registration only if no callback has supplied newer state.
+            synchronized(lock) {
+                if (!callbackSeen) updateNetwork(activeNetwork(manager))
+            }
+            awaitClose { unregister(manager, callback) }
         }
     }
 }

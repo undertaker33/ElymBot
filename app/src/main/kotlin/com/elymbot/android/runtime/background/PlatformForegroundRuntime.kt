@@ -316,9 +316,13 @@ internal class PlatformForegroundRuntimeController(
     context: Context,
     private val diagnosticLog: RuntimeDiagnosticLogStore,
     private val scope: CoroutineScope,
+    private val runtimeState: PlatformForegroundRuntimeState = platformForegroundRuntimeState,
+    private val startForeground: (Intent) -> Unit = { intent ->
+        ContextCompat.startForegroundService(context.applicationContext, intent)
+        Unit
+    },
 ) {
     private val appContext = context.applicationContext
-    private val runtimeState = platformForegroundRuntimeState
     private val requests = LatestForegroundRequirementQueue(scope, runtimeState, ::reconcile)
 
     fun update(requirement: ForegroundRuntimeRequirement) = requests.update(requirement)
@@ -348,7 +352,7 @@ internal class PlatformForegroundRuntimeController(
             return
         }
         try {
-            ContextCompat.startForegroundService(appContext, serviceIntent(requestId))
+            startForeground(serviceIntent(requestId))
             watchForPromotion(requestId)
         } catch (_: Exception) {
             runtimeState.startRequestFailed(requestId)
