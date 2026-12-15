@@ -1,5 +1,12 @@
 package com.elymbot.android.session
 
+import com.elymbot.android.data.AppToolPermissionStore
+import com.elymbot.android.data.AppToolPermissionMatrix
+import com.elymbot.android.data.ToolPermissionCatalogItem
+import com.elymbot.android.data.ToolPermissionKey
+import com.elymbot.android.data.ToolPermissionLevel
+import com.elymbot.android.data.ToolPermissionSource
+import com.elymbot.core.contract.ToolAccessContext
 import android.content.Context
 import android.net.Uri
 import androidx.room.withTransaction
@@ -294,6 +301,7 @@ class ElymBotSessionService internal constructor(
     private val scheduledTaskHost: ScheduledTaskHost? = null,
     private val appHostManagement: AppHostManagementUiService? = null,
     private val pluginRuntimeManager: PluginRuntimeManager? = null,
+    private val toolPermissionStore: AppToolPermissionStore? = null,
     private val platformInboundRuntimeAccess: PlatformInboundRuntimeAccess? = null,
     private val toolRegistrations: () -> List<ToolRegistration> = { emptyList() },
     private val toolAccessPolicy: ToolAccessPolicy = BuiltInOnlyToolAccessPolicy,
@@ -305,6 +313,21 @@ class ElymBotSessionService internal constructor(
     private val contextCompiler: ContextCompiler? = null,
     private val timeAwarenessPreferences: TimeAwarenessPreferences = TimeAwarenessPreferences(context.applicationContext),
 ) : ElymBotUiService {
+    override val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> =
+        toolPermissionStore?.permissions ?: flowOf(emptyMap())
+
+    override val toolPermissionCatalog: Flow<List<ToolPermissionCatalogItem>> get() = pluginManagement.map {
+        AppToolPermissionMatrix.builtInCatalog() + pluginRuntimeManager?.pluginToolDiscoverySnapshot().orEmpty().map { snapshot ->
+            ToolPermissionCatalogItem(
+                snapshot.definition.id, snapshot.definition.name, snapshot.definition.scopes, snapshot.availability,
+            )
+        }
+    }
+
+    override suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
+        val store = toolPermissionStore ?: throw UnsupportedOperationException("Tool permission storage is unavailable")
+        store.set(key, level)
+    }
     override val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>>
         get() = agentExecutionSnapshots.asStateFlow()
 
@@ -3627,6 +3650,31 @@ class ElymBotSessionService internal constructor(
         } ?: false
     }
 
+    /** Rechecks the host's running turn and its live source before a configurable tool executes. */
+    internal suspend fun authorizeToolPermissionOrigin(context: ToolAccessContext, source: ToolPermissionSource): Boolean {
+        val sessionId = context.sessionId ?: return false
+        val sequence = context.turnSequence ?: return false
+        val execution = activeExecutions[sessionId] ?: return false
+        val key = execution.executionKey()
+        if (key.turnSequence != sequence || key.executionId != context.executionId || key.attemptId != context.attemptId ||
+            repository.database.turnDao().get(sessionId, sequence)?.matches(key) != true
+        ) return false
+        val route = context.inputMessage?.origin ?: return false
+        if (source == ToolPermissionSource.SCHEDULED) {
+            val run = execution.scheduledRun ?: return false
+            val stored = repository.database.scheduledTaskRunInboxDao().getForTurn(sessionId, sequence) ?: return false
+            return context.isScheduledTurn && stored.status == SCHEDULED_RUN_STATUS_RUNNING &&
+                stored.runId == run.runId && route.channelId == SCHEDULED_TASK_CHANNEL_ID && route.conversationId == run.runId
+        }
+        if (execution.scheduledRun != null || context.isScheduledTurn) return false
+        if (source == ToolPermissionSource.QQ_OWNER || source == ToolPermissionSource.QQ_OTHER) {
+            if (!isAuthorizedAskUserPlatformTurn(execution, key)) return false
+            return source != ToolPermissionSource.QQ_OWNER || authorizedScheduledTaskQqRoute(sessionId, sequence) == route
+        }
+        return execution.platformInboxId == null && execution.userMessageId == context.turnInitiator?.messageId &&
+            execution.turnInitiator?.route == route && context.turnInitiator?.route == route
+    }
+
     /** Resolves only the original running QQ turn against the current owner and platform state. */
     internal suspend fun authorizedScheduledTaskQqRoute(sessionId: String, turnSequence: Long): MessageRoute? {
         if (sessionId != MAIN_SESSION_ID) return null
@@ -6053,6 +6101,7 @@ class ElymBotSessionService internal constructor(
                     else if (timeAwarenessForTurn) ZoneId.systemDefault().id else null,
                 toolResultStore = toolResultFileStore,
                 turnInitiator = execution.turnInitiator,
+                isScheduledTurn = execution.scheduledRun != null,
             )
             var finished: AgentEvent.Finished? = null
             val imagePaths = execution.restoredInput?.inputParts

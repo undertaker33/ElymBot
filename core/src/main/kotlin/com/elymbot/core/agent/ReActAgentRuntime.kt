@@ -751,7 +751,7 @@ class ReActAgentRuntime(
             turnSequence = request.turnSequence,
             historyUpperBoundExclusive = request.historyUpperBoundExclusive,
             inputMessage = request.inputMessage,
-        ).withTurnInitiator(request.turnInitiator)
+        ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn)
 
         while (true) {
             val pendingControlMessage = applyControlsAtSafeBoundary()
@@ -1188,7 +1188,7 @@ class ReActAgentRuntime(
                                         inputMessage = request.inputMessage,
                                         toolStepOrdinal = currentToolStepOrdinal,
                                         toolCallOrdinal = toolCallOrdinal,
-                                    ).withTurnInitiator(request.turnInitiator),
+                                    ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn),
                                     queryReceipts = receiptsForModelBatch,
                                     onExecutionState = { active ->
                                         emitProgressSnapshot(modelCalls, toolCalls, active)

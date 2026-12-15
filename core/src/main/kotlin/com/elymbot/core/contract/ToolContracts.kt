@@ -79,18 +79,24 @@ data class ToolAccessContext(
     val turnInitiator: AgentTurnInitiator?
         get() = hostTurnInitiator
 
+    val isScheduledTurn: Boolean get() = hostScheduledTurn
+
     /** Narrow App policy projection; does not expose the initiator route or actor identity. */
     val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
         get() = hostTurnInitiator?.scheduledTaskManagementOrigin
 
     @Volatile
     private var hostTurnInitiator: AgentTurnInitiator? = null
+    private var hostScheduledTurn: Boolean = false
 
-    internal fun withTurnInitiator(initiator: AgentTurnInitiator?): ToolAccessContext =
-        copy().also { it.hostTurnInitiator = initiator }
+    internal fun withTurnInitiator(initiator: AgentTurnInitiator?, scheduled: Boolean = false): ToolAccessContext =
+        copy().also { it.hostTurnInitiator = initiator; it.hostScheduledTurn = scheduled }
 
     internal fun withInstallation(identity: ToolInstallationIdentity?): ToolAccessContext =
-        copy(installationIdentity = identity).also { it.hostTurnInitiator = hostTurnInitiator }
+        copy(installationIdentity = identity).also {
+            it.hostTurnInitiator = hostTurnInitiator
+            it.hostScheduledTurn = hostScheduledTurn
+        }
 }
 
 enum class ToolAccessDenial {
@@ -184,6 +190,8 @@ data class ToolExecutionContext(
     val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
         get() = hostTurnInitiator?.scheduledTaskManagementOrigin
 
+    val isScheduledTurn: Boolean get() = hostScheduledTurn
+
     /** Checks the original host-attested sender without exposing additional route identity. */
     fun matchesHostTurnInitiator(route: MessageRoute, messageId: String?): Boolean {
         val initiator = hostTurnInitiator ?: return false
@@ -192,14 +200,18 @@ data class ToolExecutionContext(
 
     @Volatile
     private var hostTurnInitiator: AgentTurnInitiator? = null
+    private var hostScheduledTurn: Boolean = false
 
     /** Internal host enrichment that preserves the existing public constructor and plugin ABI. */
-    internal fun withTurnInitiator(initiator: AgentTurnInitiator?): ToolExecutionContext =
-        copy().also { it.hostTurnInitiator = initiator }
+    internal fun withTurnInitiator(initiator: AgentTurnInitiator?, scheduled: Boolean = false): ToolExecutionContext =
+        copy().also { it.hostTurnInitiator = initiator; it.hostScheduledTurn = scheduled }
 
     /** Registry copy used to stamp the trusted installation while retaining host attestation. */
     internal fun withInstallation(identity: ToolInstallationIdentity?): ToolExecutionContext =
-        copy(installationIdentity = identity).also { it.hostTurnInitiator = hostTurnInitiator }
+        copy(installationIdentity = identity).also {
+            it.hostTurnInitiator = hostTurnInitiator
+            it.hostScheduledTurn = hostScheduledTurn
+        }
 }
 
 enum class ToolResultStatus {

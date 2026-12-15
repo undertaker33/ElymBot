@@ -1062,7 +1062,7 @@ class ToolRegistry(
         historyUpperBoundExclusive = historyUpperBoundExclusive,
         inputMessage = inputMessage,
         installationIdentity = installationIdentity,
-    ).withTurnInitiator(turnInitiator)
+    ).withTurnInitiator(turnInitiator, isScheduledTurn)
 
     private fun rejected(
         callId: String,

@@ -42,6 +42,8 @@ data class AgentRequest(
     val toolResultStore: ToolResultStore? = null,
     /** Host-attested identity of the user or trigger that originally started this turn. */
     val turnInitiator: AgentTurnInitiator? = null,
+    /** Set by the host only for a verified scheduled run, including restored runs. */
+    val isScheduledTurn: Boolean = false,
 ) {
     val executionKey: AgentExecutionKey
         get() = AgentExecutionKey(sessionId, executionId, attemptId, turnSequence)

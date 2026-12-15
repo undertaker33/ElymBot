@@ -1,5 +1,8 @@
 package com.elymbot.android.ui
 
+import com.elymbot.android.data.ToolPermissionCatalogItem
+import com.elymbot.android.data.ToolPermissionKey
+import com.elymbot.android.data.ToolPermissionLevel
 import android.net.Uri
 import android.content.Intent
 import com.elymbot.core.contract.AgentExecutionSnapshot
@@ -21,6 +24,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 
 interface ElymBotUiService {
+    val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> get() = flowOf(emptyMap())
+    val toolPermissionCatalog: Flow<List<ToolPermissionCatalogItem>> get() = flowOf(emptyList())
+    suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
+        throw UnsupportedOperationException("Tool permission storage is unavailable")
+    }
     val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>> get() = flowOf(emptyMap())
     val personas: Flow<List<PersonaCard>>
     val personaTags: Flow<List<String>>

@@ -5,11 +5,18 @@ import android.app.Application
 import android.os.Bundle
 import com.elymbot.android.data.AppReadOnlyTextFileRootResolver
 import com.elymbot.android.data.AppMainWorkspaceAccess
+import com.elymbot.android.data.AppToolPermissionStore
+import com.elymbot.android.data.ToolPermissionKey
+import com.elymbot.android.data.ToolPermissionLevel
+import com.elymbot.android.data.ToolPermissionSource
+import com.elymbot.core.tool.ReadOnlyTextFileRootResolver
+import com.elymbot.core.tool.ReadFileToolSource
+import com.elymbot.core.tool.GlobToolSource
+import com.elymbot.core.tool.GrepToolSource
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.TimeAwarenessPreferences
-import com.elymbot.android.data.readOnlyTextFileToolRegistrations
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.android.diagnostics.AndroidCacheSettingsHost
@@ -178,6 +185,7 @@ class ElymBotApplication : Application() {
 
     private val appGraph: AppGraph by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val timeAwarenessPreferences = TimeAwarenessPreferences(applicationContext)
+        val toolPermissionStore = AppToolPermissionStore(applicationContext)
         val historyStore = JsonlSessionHistoryStore(File(applicationContext.filesDir, SESSION_HISTORY_DIRECTORY))
         val repository = ElymBotDataRepository(
             context = applicationContext,
@@ -214,7 +222,24 @@ class ElymBotApplication : Application() {
             sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
             isWorkspaceAuthorized = workspaceAccess::allows,
         )
-        val readOnlyTextFileRegistrations = readOnlyTextFileToolRegistrations(readOnlyTextFileRootResolver)
+        fun permissionAwareResolver(toolId: String) = ReadOnlyTextFileRootResolver { context ->
+            val roots = readOnlyTextFileRootResolver.resolve(context)
+            val source = when (context.scheduledTaskManagementOrigin) {
+                com.elymbot.core.contract.ScheduledTaskManagementOrigin.APP_MAIN -> ToolPermissionSource.APP_MAIN
+                com.elymbot.core.contract.ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ToolPermissionSource.QQ_OWNER
+                null -> null
+            }
+            if (source != null && !context.isScheduledTurn &&
+                toolPermissionStore.effective(ToolPermissionKey(toolId, source)) == ToolPermissionLevel.ALLOW
+            ) roots else roots.copy(mainWorkspaceRoot = null).let { restricted ->
+                roots.toolResultTextRoot?.let { restricted.withToolResultTextRoot(it.directory) } ?: restricted
+            }
+        }
+        val readOnlyTextFileRegistrations = listOf(
+            ToolRegistration(ReadFileToolSource(permissionAwareResolver(ReadFileToolSource.TOOL_ID))),
+            ToolRegistration(GlobToolSource(permissionAwareResolver(GlobToolSource.TOOL_ID))),
+            ToolRegistration(GrepToolSource(permissionAwareResolver(GrepToolSource.TOOL_ID))),
+        )
         val scheduledTaskHost = ScheduledTaskHost(
             repository = repository,
             pluginRuntimeManager = pluginRuntimeManager,
@@ -240,6 +265,7 @@ class ElymBotApplication : Application() {
             scheduledTaskHost = scheduledTaskHost,
             appHostManagement = appHostManagementUiService,
             pluginRuntimeManager = pluginRuntimeManager,
+            toolPermissionStore = toolPermissionStore,
             replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(
                 database = repository.database,
                 pluginRuntimeManager = pluginRuntimeManager,
@@ -251,6 +277,8 @@ class ElymBotApplication : Application() {
             },
             toolAccessPolicy = AppToolAccessPolicy(
                 pluginRuntimeManager = pluginRuntimeManager,
+                permissionStore = toolPermissionStore,
+                authorizeOrigin = { context, source -> sessionService.authorizeToolPermissionOrigin(context, source) },
                 timeAwarenessEnabled = { timeAwarenessPreferences.enabled.value },
             ),
             toolResultFileStore = toolResultFileStore,
