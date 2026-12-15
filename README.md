@@ -28,11 +28,11 @@ ElymBot 是独立运行的原生 Android 个人助手，基于 Kotlin 与 Jetpac
 | 频道 | 当前版本 | 说明 | 获取方式 |
 | --- | --- | --- | --- |
 | Stable | `v0.2.0` | 正式稳定版，适合日常使用（提供正式版与可共存调试版）。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-stable) · [Stable v0.2.0 更新日志](updates/stable/v0.2.0/CHANGELOG.md) |
-| Alpha | `v0.3.0-alpha.1` | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存；包含部分会话可靠性、状态查看、手动压缩和设置更新，待验范围见更新说明。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.1) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.1) · [Alpha v0.3.0-alpha.1 更新日志](updates/alpha/v0.3.0-alpha.1/CHANGELOG.md) |
+| Alpha | `v0.3.0-alpha.3` | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存；支持聊天工具进度、暂停与转向、历史分页及工具权限等更新，升级影响和待验范围见更新说明。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.3) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.3) · [Alpha v0.3.0-alpha.3 更新日志](updates/alpha/v0.3.0-alpha.3/CHANGELOG.md) |
 
 > 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传；QQ 插件运行环境目前面向 ARM64 设备。
 
-表中仅列已公开发行版本。Alpha.1 已公开部分 T03 能力；T03 整包仍在实施和验证，未验收范围、升级影响和限制见 Alpha.1 更新说明。QQ 实际登录与消息收发仍待验证。
+表中仅列已公开发行版本。Alpha.3 已公开部分 T03 能力；T03 整包仍在验证。旧聊天存储升级影响、已知限制和待验范围见 Alpha.3 更新说明。QQ 在线收发和息屏自然唤醒仍待完整验收。
 
 ## 快速上手
 
@@ -120,7 +120,7 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 - **总览与状态**：[文档索引](docs/README.md) · [当前上下文与工作包状态](docs/Context-Index.md)
 - **产品与架构**：[功能盘点与产品决策](docs/product/ElymBot-重构前功能盘点.md) · [Minimal Core 设计](docs/architecture/ElymBot-Minimal-Core设计.md) · [代码组织](docs/architecture/ElymBot-代码组织.md) · [重构待办清单](docs/重构待办清单.md)
 - **开发与发布规范**：[项目边界与协作流程](AGENTS.md) · [界面约束](docs/rules/界面约束.md) · [发布与签名规则](docs/rules/发布与签名规则.md)
-- **更新日志**：[Stable v0.2.0](updates/stable/v0.2.0/CHANGELOG.md) · [Alpha v0.3.0-alpha.1](updates/alpha/v0.3.0-alpha.1/CHANGELOG.md)
+- **更新日志**：[Stable v0.2.0](updates/stable/v0.2.0/CHANGELOG.md) · [Alpha v0.3.0-alpha.3](updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)
 
 ## 许可证
 
