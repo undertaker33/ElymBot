@@ -88,8 +88,6 @@ import com.elymbot.android.ui.PlatformConnectionsState
 import com.elymbot.android.ui.PlatformUiActionResult
 import com.elymbot.android.ui.PlatformUiFailure
 import com.elymbot.android.ui.QqOwnerBinding
-import com.elymbot.android.ui.QqPlatformAutoLoginSettingsUiState
-import com.elymbot.android.ui.QqPlatformCommandSettingsUiState
 import com.elymbot.android.ui.QqPlatformSettingsUiResult
 import com.elymbot.android.ui.QqPlatformSettingsUiState
 import com.elymbot.android.ui.Conversation
@@ -345,6 +343,7 @@ class ElymBotSessionService internal constructor(
                 repository.database.replyDeliveryDao().recoverSendingAsUnknown(System.currentTimeMillis())
                 repository.database.platformRouteDao().recoverRunningAsUnknown(System.currentTimeMillis())
                 repository.database.platformRouteDao().recoverSendingCommandReceiptsAsUnknown(System.currentTimeMillis())
+                initializePlatformRunIntent(appContext, platformRuntimePreferences)
                 scheduledServiceReady.complete(Unit)
                 scope.launch { startEnabledPlatformsIfRequested() }
                 scope.launch { drainAllPlatformInboundQueues() }
@@ -1952,25 +1951,16 @@ class ElymBotSessionService internal constructor(
                             )
                         } else {
                             val (settings, commandSettings, autoLoginSettings) = settingsFlows
-                            combine(
-                                settings,
-                                commandSettings ?: flowOf(null),
-                                autoLoginSettings ?: flowOf(null),
-                            ) { snapshot, commandSnapshot, autoLoginSnapshot ->
-                                QqPlatformSettingsUiState(
-                                    available = state.restorationComplete,
-                                    snapshot = snapshot,
-                                    ownerBinding = binding?.toQqOwnerBinding(
-                                        active = binding.installationInstanceId == identity.instanceId,
-                                    ),
-                                    commandSettings = commandSnapshot?.let {
-                                        QqPlatformCommandSettingsUiState(identity, it)
-                                    },
-                                    autoLoginSettings = autoLoginSnapshot?.let {
-                                        QqPlatformAutoLoginSettingsUiState(identity, it)
-                                    },
-                                )
-                            }
+                            projectQqPlatformSettings(
+                                identity = identity,
+                                available = state.restorationComplete,
+                                ownerBinding = binding?.toQqOwnerBinding(
+                                    active = binding.installationInstanceId == identity.instanceId,
+                                ),
+                                settings = settings,
+                                commands = commandSettings ?: flowOf(null),
+                                autoLogin = autoLoginSettings ?: flowOf(null),
+                            )
                         }
                     }
                 },
@@ -2056,9 +2046,9 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun startPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
-        val started = startActivePlatform(pluginId)
-        if (!started) return PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-        platformRuntimePreferences.edit().putBoolean(platformStoppedKey(pluginId), false).apply()
+        awaitScheduledServiceReady()
+        val result = startActivePlatform(pluginId)
+        if (result != PlatformUiActionResult.Completed) return result
         signalPlatformChanged()
         drainAllPlatformInboundQueues()
         drainPlatformOutbox()
@@ -2067,15 +2057,20 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun stopPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        awaitScheduledServiceReady()
         return try {
             val stopped = platformOperationLocks.computeIfAbsent(pluginId) { Mutex() }.withLock {
-                withActivePlatformHandle(pluginId) { handle ->
-                    if (handle.state.value.phase != PlatformRuntimePhase.STOPPED) handle.stop()
-                    true
+                withContext(NonCancellable) {
+                    val saved = savePlatformRunIntent(pluginId, null)
+                    val handled = withActivePlatformHandle(pluginId) { handle ->
+                        if (handle.state.value.phase != PlatformRuntimePhase.STOPPED) handle.stop()
+                        true
+                    }
+                    signalPlatformChanged()
+                    if (!saved) false else handled
                 }
             } ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
             if (!stopped) return PlatformUiActionResult.Rejected(PlatformUiFailure.RuntimeFailure)
-            platformRuntimePreferences.edit().putBoolean(platformStoppedKey(pluginId), true).apply()
             signalPlatformChanged()
             PlatformUiActionResult.Completed
         } catch (cancelled: CancellationException) {
@@ -2090,9 +2085,9 @@ class ElymBotSessionService internal constructor(
         platformAction(sessionId, pluginId) { it.refreshLogin() }
 
     override suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
-        val result = platformAction(sessionId, pluginId) { it.reconnect() }
+        awaitScheduledServiceReady()
+        val result = platformAction(sessionId, pluginId, markRunning = true) { it.reconnect() }
         if (result == PlatformUiActionResult.Completed) {
-            platformRuntimePreferences.edit().putBoolean(platformStoppedKey(pluginId), false).apply()
             signalPlatformChanged()
             drainPlatformOutbox()
         }
@@ -2497,59 +2492,110 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun startEnabledPlatformsIfRequested() {
         awaitScheduledServiceReady()
-        val selected = selectedLaunchPlatformIds.first()
-        selected
-            .filterNot { platformRuntimePreferences.getBoolean(platformStoppedKey(it), false) }
-            .sorted()
-            .forEach { startActivePlatform(it) }
+        platformIdsToRestore(platformRuntimePreferences.all)
+            .forEach { startActivePlatform(it, restoring = true) }
     }
 
-    private suspend fun startActivePlatform(pluginId: String): Boolean =
-        platformOperationLocks.computeIfAbsent(pluginId) { Mutex() }.withLock {
-            val manager = pluginRuntimeManager ?: return@withLock false
-            val identity = activePlatformIdentity(pluginId) ?: return@withLock false
-            try {
+    private suspend fun startActivePlatform(pluginId: String, restoring: Boolean = false): PlatformUiActionResult {
+        var failure = PlatformUiFailure.PluginUnavailable
+        val started = platformOperationLocks.computeIfAbsent(pluginId) { Mutex() }.withPlatformStart(
+            restoring = restoring,
+            isRunRequested = { !platformRuntimePreferences.getBoolean(platformStoppedKey(pluginId), true) },
+            start = start@{
+                val manager = pluginRuntimeManager ?: return@start false
+                val identity = activePlatformIdentity(pluginId) ?: return@start false
+                if (restoring &&
+                    platformRuntimePreferences.getString(platformInstallationKey(pluginId), null) != identity.instanceId
+                ) return@start false
                 var runtimeState: StateFlow<PlatformRuntimeState>? = null
-                val started = manager.withActivePluginHandle(
-                    pluginId = pluginId,
-                    installationIdentity = identity,
-                    handleType = PlatformPluginHandle::class.java,
-                ) { handle ->
-                    if (handle.platformId.isBlank()) return@withActivePluginHandle false
-                    if (pluginId == QQ_PLATFORM_ID) {
-                        if (handle.platformId != QQ_PLATFORM_ID) return@withActivePluginHandle false
-                        val settings = handle as? QqPlatformSettingsHandle
-                            ?: return@withActivePluginHandle false
-                        if (!reconcileOwnerBinding(identity, handle.state.value.accountId, settings)) {
-                            return@withActivePluginHandle false
+                var startedHere = false
+                var saveAttempted = false
+                val hadRunIntent = !platformRuntimePreferences.getBoolean(platformStoppedKey(pluginId), true) &&
+                    platformRuntimePreferences.getString(platformInstallationKey(pluginId), null) == identity.instanceId
+                try {
+                    val started = manager.withActivePluginHandle(
+                        pluginId = pluginId,
+                        installationIdentity = identity,
+                        handleType = PlatformPluginHandle::class.java,
+                    ) { handle ->
+                        if (handle.platformId.isBlank()) return@withActivePluginHandle false
+                        failure = PlatformUiFailure.RuntimeFailure
+                        if (pluginId == QQ_PLATFORM_ID) {
+                            if (handle.platformId != QQ_PLATFORM_ID) return@withActivePluginHandle false
+                            val settings = handle as? QqPlatformSettingsHandle
+                                ?: return@withActivePluginHandle false
+                            if (!reconcileOwnerBinding(identity, handle.state.value.accountId, settings)) {
+                                return@withActivePluginHandle false
+                            }
+                        }
+                        runtimeState = handle.state
+                        failure = PlatformUiFailure.RuntimeFailure
+                        if (handle.state.value.phase !in PLATFORM_START_IN_PROGRESS_PHASES) {
+                            handle.start(
+                                runtimeHost = AppPlatformRuntimeHost(
+                                    identity,
+                                    manager,
+                                    prootGuestLauncher,
+                                    networkRecoveryContext = appContext,
+                                ),
+                                inboundSink = HostPlatformInboundSink(identity, handle.platformId, handle.state),
+                            )
+                            startedHere = true
+                        }
+                        true
+                    } ?: false
+                    if (started) {
+                        saveAttempted = true
+                        if (!savePlatformRunIntent(pluginId, identity)) {
+                            withContext(NonCancellable) {
+                                savePlatformRunIntent(pluginId, identity.takeIf { hadRunIntent })
+                                if (startedHere) {
+                                    try {
+                                        manager.withActivePluginHandle(
+                                            pluginId = pluginId,
+                                            installationIdentity = identity,
+                                            handleType = PlatformPluginHandle::class.java,
+                                        ) { handle -> handle.stop() }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        // Keep observing the actual runtime if rollback could not stop it.
+                                    }
+                                }
+                            }
+                            return@start false
                         }
                     }
-                    runtimeState = handle.state
-                    if (handle.state.value.phase !in PLATFORM_START_IN_PROGRESS_PHASES) {
-                        handle.start(
-                            runtimeHost = AppPlatformRuntimeHost(
-                                identity,
-                                manager,
-                                prootGuestLauncher,
-                                networkRecoveryContext = appContext,
-                            ),
-                            inboundSink = HostPlatformInboundSink(identity, handle.platformId, handle.state),
-                        )
+                    started
+                } catch (cancelled: CancellationException) {
+                    if (startedHere || saveAttempted) {
+                        withContext(NonCancellable) {
+                            if (saveAttempted) savePlatformRunIntent(pluginId, identity.takeIf { hadRunIntent })
+                            if (startedHere) {
+                                try {
+                                    manager.withActivePluginHandle(
+                                        pluginId = pluginId,
+                                        installationIdentity = identity,
+                                        handleType = PlatformPluginHandle::class.java,
+                                    ) { handle -> handle.stop() }
+                                } catch (_: Exception) {
+                                    // The state observer continues to report the actual runtime.
+                                }
+                            }
+                        }
                     }
-                    true
-                } ?: false
-                if (started) {
-                    signalPlatformChanged()
+                    throw cancelled
+                } catch (_: Exception) {
+                    failure = PlatformUiFailure.RuntimeFailure
+                    false
+                } finally {
                     runtimeState?.let { observePlatformAccount(identity, it) }
+                    signalPlatformChanged()
                 }
-                started
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                signalPlatformChanged()
-                false
-            }
-        }
+            },
+        )
+        return if (started) PlatformUiActionResult.Completed else PlatformUiActionResult.Rejected(failure)
+    }
 
     private fun observePlatformAccount(identity: ToolInstallationIdentity, state: StateFlow<PlatformRuntimeState>) {
         val watcher = scope.launch {
@@ -2593,6 +2639,7 @@ class ElymBotSessionService internal constructor(
     private suspend fun <Result> platformAction(
         sessionId: String,
         pluginId: String,
+        markRunning: Boolean = false,
         action: suspend (PlatformPluginHandle) -> Result,
     ): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) {
@@ -2602,20 +2649,50 @@ class ElymBotSessionService internal constructor(
         val identity = activePlatformIdentity(pluginId)
             ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
         return try {
-            val acted = platformOperationLocks.computeIfAbsent(pluginId) { Mutex() }.withLock {
+            platformOperationLocks.computeIfAbsent(pluginId) { Mutex() }.withLock {
                 manager.withActivePluginHandle(
                     pluginId = pluginId,
                     installationIdentity = identity,
                     handleType = PlatformPluginHandle::class.java,
                 ) { handle ->
-                    if (handle.platformId.isBlank()) return@withActivePluginHandle false
-                    action(handle)
-                    true
-                } ?: false
+                    if (handle.platformId.isBlank()) {
+                        return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+                    }
+                    val needsStart = handle.state.value.phase !in PLATFORM_START_IN_PROGRESS_PHASES
+                    val hadRunIntent = !platformRuntimePreferences.getBoolean(platformStoppedKey(pluginId), true) &&
+                        platformRuntimePreferences.getString(platformInstallationKey(pluginId), null) == identity.instanceId
+                    var actionCompleted = false
+                    suspend fun rollbackReconnect() = withContext(NonCancellable) {
+                        savePlatformRunIntent(pluginId, identity.takeIf { hadRunIntent })
+                        if (needsStart) {
+                            try {
+                                handle.stop()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // Report the actual runtime through the existing state projection.
+                            }
+                        }
+                        Unit
+                    }
+                    try {
+                        action(handle)
+                        actionCompleted = true
+                        if (markRunning && !savePlatformRunIntent(pluginId, identity)) {
+                            rollbackReconnect()
+                            PlatformUiActionResult.Rejected(PlatformUiFailure.RuntimeFailure)
+                        } else {
+                            PlatformUiActionResult.Completed
+                        }
+                    } catch (cancelled: CancellationException) {
+                        if (markRunning && actionCompleted) rollbackReconnect()
+                        throw cancelled
+                    } finally {
+                        if (markRunning) observePlatformAccount(identity, handle.state)
+                        signalPlatformChanged()
+                    }
+                } ?: PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
             }
-            if (!acted) return PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-            signalPlatformChanged()
-            PlatformUiActionResult.Completed
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -2710,6 +2787,20 @@ class ElymBotSessionService internal constructor(
     }
 
     private fun platformStoppedKey(pluginId: String) = "stopped:$pluginId"
+
+    private fun platformInstallationKey(pluginId: String) = "running-installation:$pluginId"
+
+    private suspend fun savePlatformRunIntent(pluginId: String, identity: ToolInstallationIdentity?): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val edit = platformRuntimePreferences.edit().putBoolean(platformStoppedKey(pluginId), identity == null)
+                if (identity == null) edit.remove(platformInstallationKey(pluginId))
+                else edit.putString(platformInstallationKey(pluginId), identity.instanceId)
+                edit.commit()
+            } catch (_: Exception) {
+                false
+            }
+        }
 
     private fun PlatformOwnerBindingEntity.toQqOwnerBinding(active: Boolean) = QqOwnerBinding(
         accountId = accountId,
