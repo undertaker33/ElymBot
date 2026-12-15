@@ -16,9 +16,9 @@
 
 [T03 实施进度](../Context-Index.md#t03-实施进度)区分原范围与各批增量。下列能力按实际交付范围说明。
 
-- `v0.3.0-alpha.1` 已提供 `/status`、FAQ 中的问题诊断、设置中的语言选择和聊天时间分组。具体限制见[更新说明](../../updates/alpha/v0.3.0-alpha.1/CHANGELOG.md)。
-- JSONL 存储是当前分支的会话历史来源，支持尾部分页读取；Room 保存配置和会话状态。当前 App 会话投影仍收集完整消息列表，聊天界面尚未接入分页加载。见 [ElymBotSessionService](../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) 与 [JsonlSessionHistoryStore](../../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt)。
-- App 主会话定时任务工具已在候选中验证授权后免二次确认。本人 QQ 私聊管理仍待接入，真实 QQ 登录及收发须在 T03 重新验收。
+- `v0.3.0-alpha.3` 提供聊天暂停与继续、工具进度、历史分页和来源权限设置，支持纯文本选字与全文复制。设置中可切换语言，问题诊断支持本地预检和导出。见[更新说明](../../updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)。
+- JSONL 存储是当前分支的会话历史来源，Room 保存配置和会话状态。聊天从近期消息开始，向上翻看可加载更早记录。见 [ElymBotSessionService](../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) 与 [JsonlSessionHistoryStore](../../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt)。
+- App 主会话和已绑定的本人 QQ 私聊可在获得授权后直接管理定时任务。Stable 计划整合这些改进，真实 QQ 登录、在线收发与后台恢复仍须完成验收。
 
 ## 后续计划或待定
 
