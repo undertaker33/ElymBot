@@ -22,3 +22,9 @@ ChatMessages 的用户与助手正文共用 ChatMarkdown，应用模块通过版
 - `reply-int2.log` 中 `ChatMarkdownUiTest#longPressCopiesOriginalMarkdownFromRenderedBubble` 通过（和 AskUser/Room 共计 `OK (3 tests)`）：真实渲染气泡长按后，由测试 toolbar 触发复制原文。
 - 使用 AndroidTest APK SHA-256 `71B425A7582B53B3BDC8B4A3DC43D3D98DB6EAFD7ECF79D6E4FBE3B5A69B4145` 的 `reply-int4.log`，`ChatMarkdownUiTest#longPressCopiesOnlySelectedRenderedMarkdownWord` 返回 `OK (1 test)`。真实选区经标准 Compose Copy 动作复制的仅为粗体选词 `bold`，不含 Markdown 标记或相邻文字。
 - 证据为普通 Debug App 的脚本/仪器测试，覆盖原文复制与局部标准 Copy 选区；未验证厂商原生文本菜单，也未在正式聊天页完成全部 Markdown、视觉和人工交互验收。
+
+## 2026-12-16 · Stable 聊天正文与输出格式增补
+
+- 本轮仅面向 Stable。App 聊天正文按原文显示，移除 Markdown 渲染及 CommonMark 依赖，保留选区复制和复制全文。用户明确要求 Markdown 时，共享 system prompt 允许模型输出 Markdown 原文。历史消息存储与诊断导出保持原有行为。
+- `gradlew.bat --offline :core:test --tests '*ContextCompilerTest'` 通过 39/39，覆盖格式规则在编译与恢复时保留。`gradlew.bat --offline :app:assembleDebug :app:assembleDebugAndroidTest` 组装成功，Debug APK SHA-256 为 `01EC387F33C2A8160E48E4298B1933E2A15DC6FB5A982348629A37ABDB319DB4`，测试 APK SHA-256 为 `A8DD2A6B965A7210268F9808CA16C9A5B16D13DBB1D18A0C1A2AB87EE0E6F494`。
+- `ChatPlainTextUiTest` 覆盖原文标记、空白、全文与选区复制；本轮仅编译仪器测试，未在设备上运行，原生菜单和视觉交互仍待设备验证。

@@ -40,6 +40,32 @@ import org.junit.Test
 
 class ContextCompilerTest {
     @Test
+    fun userVisibleFormatRuleSurvivesCompilationAndRecoveryWithoutRewritingContent() = kotlinx.coroutines.runBlocking {
+        val compiler = compiler(
+            FakeHistoryReader(emptyList()),
+            FakeSummaryStore(),
+            FakeGateway { error("No model call is needed without history to compact") },
+        )
+        val input = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("Please reply in Markdown: **example**")))
+        val request = request().copy(currentInput = input)
+        val tools = listOf(ModelToolDefinition("reply", "Send a reply", """{"type":"object"}"""))
+        val contexts = listOf(
+            compiler.compile(request, tools),
+            compiler.recoverAfterContextLimit(request, tools),
+        )
+
+        for (context in contexts) {
+            val system = context.messages.first()
+            assertEquals(ModelRole.SYSTEM, system.role)
+            val text = system.content.filterIsInstance<ModelContentPart.Text>().single().value
+            val formatRule = "Use plain text in replies and questions unless the user explicitly requests Markdown."
+            assertEquals(1, Regex(Regex.escape(formatRule)).findAll(text).count())
+            assertEquals(input, context.messages.last())
+            assertEquals(tools, context.toolDefinitions)
+        }
+    }
+
+    @Test
     fun askUserInstructionIsInjectedOnlyWhenTheToolIsAvailable() = kotlinx.coroutines.runBlocking {
         val compiled = compiler(
             FakeHistoryReader(emptyList()),

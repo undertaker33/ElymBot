@@ -312,10 +312,7 @@ internal fun MessageBubble(
 }
 
 @Composable
-internal fun ChatMessageBody(source: String) {
-    val ink = Ink
-    val accent = Accent
-    val rendered = remember(source, ink, accent) { renderChatMarkdown(source, ink, accent) }
+private fun ChatMessageBody(source: String) {
     val context = LocalContext.current
     val label = stringResource(R.string.elym_chat_copy_original)
     SelectionContainer(
@@ -327,7 +324,7 @@ internal fun ChatMessageBody(source: String) {
             }
         },
     ) {
-        Text(rendered, color = ink, fontSize = 15.sp, lineHeight = 24.sp)
+        Text(source, color = Ink, fontSize = 15.sp, lineHeight = 24.sp)
     }
 }
 
