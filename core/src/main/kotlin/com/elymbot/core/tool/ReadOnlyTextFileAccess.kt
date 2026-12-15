@@ -47,6 +47,12 @@ import java.util.concurrent.TimeUnit
 internal class ReadOnlyTextFileAccess(
     private val resolver: ReadOnlyTextFileRootResolver,
 ) {
+    private var nanoTime: () -> Long = System::nanoTime
+
+    internal constructor(resolver: ReadOnlyTextFileRootResolver, nanoTime: () -> Long) : this(resolver) {
+        this.nanoTime = nanoTime
+    }
+
     suspend fun readFile(call: ModelToolCall, context: ToolExecutionContext): ToolExecutionResult {
         val args = parseArguments(call, setOf("root", "path", "startLine", "offset", "limit"))
             ?: return rejected(call.callId, "INVALID_ARGUMENTS", "ReadFile arguments are invalid.")
@@ -457,7 +463,7 @@ internal class ReadOnlyTextFileAccess(
         requestedLimit: Int,
         jobContext: kotlin.coroutines.CoroutineContext,
     ): ToolExecutionResult {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MAX_GREP_MILLIS)
+        val deadline = nanoTime() + TimeUnit.MILLISECONDS.toNanos(MAX_GREP_MILLIS)
         val listing = listTextFiles(rootName, roots, jobContext)
         val page = mutableListOf<GrepMatch>()
         val pageLimit = minOf(requestedLimit, (MAX_PAGE_OFFSET - offset).toInt())
@@ -465,11 +471,11 @@ internal class ReadOnlyTextFileAccess(
         var scannedFiles = 0
         var scannedBytes = 0L
         var scannedLines = 0
-        var truncated = listing.truncated || System.nanoTime() >= deadline
+        var truncated = listing.truncated || nanoTime() >= deadline
         var hasMore: Boolean? = null
         for (entry in listing.files.sortedBy { it.logicalPath }) {
             jobContext.ensureActive()
-            if (System.nanoTime() >= deadline) {
+            if (nanoTime() >= deadline) {
                 truncated = true
                 break
             }
@@ -499,7 +505,7 @@ internal class ReadOnlyTextFileAccess(
                         jobContext.ensureActive()
                         val remainingFileBytes = size - fileBytesRead
                         if (remainingFileBytes <= 0L) break
-                        if (System.nanoTime() >= deadline || scannedLines >= MAX_GREP_LINES) {
+                        if (nanoTime() >= deadline || scannedLines >= MAX_GREP_LINES) {
                             truncated = true
                             stopSearch = true
                             break
@@ -546,7 +552,7 @@ internal class ReadOnlyTextFileAccess(
                                 break
                             }
                         }
-                        if (fileBytesRead < size && System.nanoTime() >= deadline) {
+                        if (fileBytesRead < size && nanoTime() >= deadline) {
                             truncated = true
                             stopSearch = true
                             break
