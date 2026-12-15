@@ -374,6 +374,59 @@ class ReadOnlyTextFileToolsTest {
     }
 
     @Test
+    fun deniedRootsAndInvalidPatternsReturnStructuredDiagnosticsWithoutPhysicalPaths() = runBlocking {
+        val root = newRoot()
+        val sources = listOf(
+            ReadFileToolSource(resolver(root, null)),
+            GlobToolSource(resolver(root, null)),
+            GrepToolSource(resolver(root, null)),
+        )
+        val arguments = listOf(
+            """{"root":"workspace","path":"private.txt"}""",
+            """{"root":"workspace","pattern":"*.txt"}""",
+            """{"root":"workspace","pattern":"needle"}""",
+        )
+        sources.zip(arguments).forEach { (source, json) ->
+            val result = source.execute(call(source.definition.name, json), mainContext()) {}
+            assertEquals(ToolResultStatus.REJECTED, result.status)
+            assertEquals("ROOT_UNAVAILABLE", errorCode(result.content))
+            assertFalse(result.content.contains(root.toString()))
+        }
+        val invalid = GrepToolSource(resolver(root, null)).execute(
+            call(GrepToolSource.TOOL_NAME, """{"root":"session","pattern":"["}"""), mainContext(),
+        ) {}
+        assertEquals("INVALID_PATTERN", errorCode(invalid.content))
+        assertFalse(invalid.content.contains(root.toString()))
+    }
+
+    @Test
+    fun initiatorMatchRequiresTheOriginalHostStampedRouteAndMessage() {
+        val route = com.elymbot.core.contract.MessageRoute("qq", "conversation", "account", "owner")
+        val context = mainContext()
+        assertFalse(context.matchesHostTurnInitiator(route, "message"))
+        val stamped = context.withTurnInitiator(
+            com.elymbot.core.contract.AgentTurnInitiator(route, "message"),
+        )
+        assertTrue(stamped.matchesHostTurnInitiator(route, "message"))
+        assertFalse(stamped.matchesHostTurnInitiator(route.copy(actorId = "other"), "message"))
+        assertFalse(stamped.matchesHostTurnInitiator(route, "other-message"))
+        assertFalse(stamped.copy().matchesHostTurnInitiator(route, "message"))
+    }
+
+    @Test
+    fun nestedRegexSearchRemainsBounded() = runBlocking {
+        val root = newRoot()
+        Files.writeString(root.resolve("input.txt"), ("a".repeat(2_000) + "!\n").repeat(2_000))
+        val result = kotlinx.coroutines.withTimeout(5_000) {
+            GrepToolSource(resolver(root, null)).execute(
+                call(GrepToolSource.TOOL_NAME, """{"root":"session","pattern":"(a+)+$"}"""), mainContext(),
+            ) {}
+        }
+        assertEquals(ToolResultStatus.SUCCESS, result.status)
+        assertTrue(Json.parseToJsonElement(result.content).jsonObject.getValue("matches").jsonArray.isEmpty())
+    }
+
+    @Test
     fun toolsRegisterThroughTheExistingCoreRegistryAndRemainReadOnly() = runBlocking {
         val root = newRoot()
         Files.writeString(root.resolve("registered.txt"), "registered")

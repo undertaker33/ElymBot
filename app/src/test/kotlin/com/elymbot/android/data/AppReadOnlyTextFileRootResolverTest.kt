@@ -17,6 +17,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Assume.assumeNoException
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -44,7 +45,7 @@ class AppReadOnlyTextFileRootResolverTest {
         val resolver = AppReadOnlyTextFileRootResolver(
             filesDirectory = filesRoot.toFile(),
             sessionExists = { it == sessionId },
-            isCurrentMainSession = { false },
+            isWorkspaceAuthorized = { false },
         )
 
         val resolved = resolver.resolve(context(sessionId, ToolScope.PERSONA_SESSION))
@@ -98,7 +99,7 @@ class AppReadOnlyTextFileRootResolverTest {
         val missingResolver = AppReadOnlyTextFileRootResolver(
             filesDirectory = filesRoot.toFile(),
             sessionExists = { it == sessionId },
-            isCurrentMainSession = { false },
+            isWorkspaceAuthorized = { false },
         )
         val missing = missingResolver.resolve(context("another-session", ToolScope.PERSONA_SESSION))
         assertNull(missing.sessionTextRoot)
@@ -114,7 +115,7 @@ class AppReadOnlyTextFileRootResolverTest {
         val resolver = AppReadOnlyTextFileRootResolver(
             filesDirectory = filesRoot.toFile(),
             sessionExists = { it == "main" },
-            isCurrentMainSession = { it == "main" },
+            isWorkspaceAuthorized = { it.sessionId == "main" },
         )
 
         val main = resolver.resolve(context("main", ToolScope.MAIN_SESSION))
@@ -130,7 +131,7 @@ class AppReadOnlyTextFileRootResolverTest {
         val staleMainResolver = AppReadOnlyTextFileRootResolver(
             filesDirectory = filesRoot.toFile(),
             sessionExists = { it == "main" },
-            isCurrentMainSession = { false },
+            isWorkspaceAuthorized = { false },
         )
         val noLongerMain = staleMainResolver.resolve(context("main", ToolScope.MAIN_SESSION))
         assertNull(noLongerMain.mainWorkspaceRoot)
@@ -142,7 +143,7 @@ class AppReadOnlyTextFileRootResolverTest {
         val resolver = AppReadOnlyTextFileRootResolver(
             filesDirectory = filesRoot.toFile(),
             sessionExists = { it == "main" },
-            isCurrentMainSession = { true },
+            isWorkspaceAuthorized = { true },
         )
 
         val resolved = resolver.resolve(context("main", ToolScope.MAIN_SESSION))
@@ -150,6 +151,48 @@ class AppReadOnlyTextFileRootResolverTest {
         assertNull(resolved.toolResultTextRoot)
         assertNull(resolved.mainWorkspaceRoot)
         assertTrue(Files.list(filesRoot).use { it.findAny().isEmpty })
+    }
+
+    @Test
+    fun workspaceGrantIsRecheckedForEveryResolutionAndFailsClosed() = runBlocking {
+        val filesRoot = newRoot()
+        Files.createDirectory(filesRoot.resolve("workspace"))
+        var authorized = true
+        val resolver = AppReadOnlyTextFileRootResolver(
+            filesDirectory = filesRoot.toFile(),
+            sessionExists = { it == "main" },
+            isWorkspaceAuthorized = { authorized },
+        )
+        assertEquals(filesRoot.resolve("workspace"), resolver.resolve(context("main", ToolScope.MAIN_SESSION)).mainWorkspaceRoot)
+        authorized = false
+        assertNull(resolver.resolve(context("main", ToolScope.MAIN_SESSION)).mainWorkspaceRoot)
+        val failing = AppReadOnlyTextFileRootResolver(
+            filesDirectory = filesRoot.toFile(),
+            sessionExists = { true },
+            isWorkspaceAuthorized = { error("Unavailable binding") },
+        )
+        assertNull(failing.resolve(context("main", ToolScope.MAIN_SESSION)).mainWorkspaceRoot)
+    }
+
+    @Test
+    fun linkedWorkspaceAndSessionDirectoriesAreNeverGranted() = runBlocking {
+        val filesRoot = newRoot()
+        val outside = newRoot()
+        Files.createDirectory(outside.resolve("tool-results"))
+        try {
+            Files.createSymbolicLink(filesRoot.resolve("workspace"), outside)
+            Files.createSymbolicLink(filesRoot.resolve("main"), outside)
+        } catch (failure: Exception) {
+            assumeNoException("Symbolic links are unavailable on this file system", failure)
+        }
+        val resolver = AppReadOnlyTextFileRootResolver(
+            filesDirectory = filesRoot.toFile(),
+            sessionExists = { true },
+            isWorkspaceAuthorized = { true },
+        )
+        val resolved = resolver.resolve(context("main", ToolScope.MAIN_SESSION))
+        assertNull(resolved.mainWorkspaceRoot)
+        assertNull(resolved.toolResultTextRoot)
     }
 
     private fun context(sessionId: String, scope: ToolScope) = ToolExecutionContext(

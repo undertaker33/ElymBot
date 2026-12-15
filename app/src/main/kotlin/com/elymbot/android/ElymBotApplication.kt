@@ -4,12 +4,15 @@ import android.app.Activity
 import android.app.Application
 import android.os.Bundle
 import com.elymbot.android.data.AppReadOnlyTextFileRootResolver
+import com.elymbot.android.data.AppMainWorkspaceAccess
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ToolResultFileStore
 import com.elymbot.android.data.TimeAwarenessPreferences
 import com.elymbot.android.data.readOnlyTextFileToolRegistrations
+import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.android.diagnostics.AndroidCacheSettingsHost
 import com.elymbot.android.diagnostics.AndroidDiagnosticExportService
 import com.elymbot.android.diagnostics.AndroidDiagnosticService
@@ -190,12 +193,23 @@ class ElymBotApplication : Application() {
             rootDirectory = applicationContext.filesDir,
             sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
         )
+        val workspaceAccess = AppMainWorkspaceAccess(repository.database) { identity, accountId, actorId ->
+            pluginRuntimeManager.withActivePluginHandle(
+                identity.pluginId, identity, PlatformPluginHandle::class.java,
+            ) { handle ->
+                val settings = (handle as? QqPlatformSettingsHandle)?.settings?.value?.settings
+                handle.platformId == identity.pluginId && handle.state.value.accountId == accountId &&
+                    settings != null && (
+                        !settings.whitelistEnabled || actorId in settings.allowedUserIds ||
+                            actorId in settings.allowedPrivateUserIds ||
+                            actorId in settings.adminUserIds && settings.adminPrivateBypassWhitelistEnabled
+                        )
+            } == true
+        }
         val readOnlyTextFileRootResolver = AppReadOnlyTextFileRootResolver(
             filesDirectory = applicationContext.filesDir,
             sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
-            isCurrentMainSession = { sessionId ->
-                repository.database.conversationDao().getMain()?.id == sessionId
-            },
+            isWorkspaceAuthorized = workspaceAccess::allows,
         )
         val readOnlyTextFileRegistrations = readOnlyTextFileToolRegistrations(readOnlyTextFileRootResolver)
         val scheduledTaskHost = ScheduledTaskHost(

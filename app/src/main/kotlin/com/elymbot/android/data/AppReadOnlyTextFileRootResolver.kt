@@ -22,7 +22,7 @@ import java.nio.file.attribute.BasicFileAttributes
 internal class AppReadOnlyTextFileRootResolver(
     filesDirectory: File,
     private val sessionExists: suspend (String) -> Boolean,
-    private val isCurrentMainSession: suspend (String) -> Boolean,
+    private val isWorkspaceAuthorized: suspend (ToolExecutionContext) -> Boolean,
 ) : ReadOnlyTextFileRootResolver {
     private val filesRoot = filesDirectory.absoluteFile.toPath().normalize()
 
@@ -48,7 +48,7 @@ internal class AppReadOnlyTextFileRootResolver(
         }
         val isMain = context.scope == ToolScope.MAIN_SESSION && context.sessionId == MAIN_SESSION_ID &&
             try {
-                isCurrentMainSession(context.sessionId)
+                isWorkspaceAuthorized(context)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

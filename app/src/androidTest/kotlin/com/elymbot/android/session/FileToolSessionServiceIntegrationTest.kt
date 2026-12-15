@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.elymbot.android.data.AppMainWorkspaceAccess
 import com.elymbot.android.data.AppReadOnlyTextFileRootResolver
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
@@ -11,18 +12,27 @@ import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.ModelAssignmentEntity
 import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
+import com.elymbot.android.data.PlatformInboundInboxEntity
+import com.elymbot.android.data.PlatformOwnerBindingEntity
+import com.elymbot.android.data.PlatformTurnRouteEntity
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ToolResultFileStore
+import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.data.readOnlyTextFileToolRegistrations
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.contract.CapabilityStatus
+import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentTurnInitiator
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelGateway
 import com.elymbot.core.contract.ModelReference
+import com.elymbot.core.contract.ModelRequestException
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ModelRole
@@ -47,6 +57,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -58,7 +69,111 @@ import java.util.concurrent.CopyOnWriteArrayList
 @RunWith(AndroidJUnit4::class)
 class FileToolSessionServiceIntegrationTest {
     @Test
-    fun mainSessionReadsWorkspaceAndReadsOversizedToolResultByReference() = kotlinx.coroutines.runBlocking {
+    fun workspaceRechecksRealRoomBindingsAndOriginalTurn() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val testRoot = File(context.cacheDir, "workspace-access-${UUID.randomUUID()}")
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            database.personaDao().insert(
+                PersonaEntity(
+                    id = "test-persona", name = "Test", description = "", tagsValue = "",
+                    prompt = "", favorite = false, coverPath = null, atlasTile = 0,
+                    coverX = 0.5f, coverY = 0.5f, avatarX = 0.5f, avatarY = 0.5f, sortOrder = 0,
+                ),
+            )
+            val repository = ElymBotDataRepository(
+                context, database, historyStore = JsonlSessionHistoryStore(File(testRoot, "history")),
+            )
+            repository.initialize()
+            val main = requireNotNull(database.conversationDao().getMain())
+            val turn = TurnEntity(
+                sessionId = main.id, sequence = 1, executionId = "execution", attemptId = "attempt",
+                status = "RUNNING", startedAt = 1, finishedAt = null, personaId = main.personaId,
+                personaName = "Test", personaPrompt = "", primaryServiceId = null, primaryModelId = null,
+                visionServiceId = null, visionModelId = null, failureKind = null, retryable = false,
+            )
+            database.turnDao().insert(turn)
+            var activeAccount = "account"
+            var allowedActor = "owner"
+            val access = AppMainWorkspaceAccess(database) { identity, account, actor ->
+                identity == ToolInstallationIdentity("qq", "install") && account == activeAccount && actor == allowedActor
+            }
+            val appRoute = MessageRoute("app", "main", actorId = "local-user")
+            val qqRoute = MessageRoute("qq", "private:owner", "account", "owner")
+            fun execution(route: MessageRoute, originalRoute: MessageRoute, originalId: String): ToolExecutionContext {
+                val raw = ToolExecutionContext(
+                    sessionId = "main", turnSequence = 1, attemptId = "attempt",
+                    historyUpperBoundExclusive = 2, scope = ToolScope.MAIN_SESSION, executionId = "execution",
+                    inputMessage = AgentMessage(messageId = "local-message", origin = route, segments = emptyList()),
+                )
+                // Test-only bridge to Core's host stamping method. Production stamps inside ReActAgentRuntime.
+                val stamp = ToolExecutionContext::class.java.declaredMethods.single {
+                    it.name.startsWith("withTurnInitiator")
+                }
+                return stamp.invoke(raw, AgentTurnInitiator(originalRoute, originalId)) as ToolExecutionContext
+            }
+            assertTrue(access.allows(execution(appRoute, appRoute, "local-message")))
+            val scheduled = MessageRoute("scheduled", "run", actorId = "scheduler")
+            assertFalse(access.allows(execution(appRoute, scheduled, "local-message")))
+            assertFalse(access.allows(execution(scheduled, scheduled, "local-message")))
+            val qq = execution(qqRoute, qqRoute, "external-message")
+            val routes = database.platformRouteDao()
+            val owner = PlatformOwnerBindingEntity(
+                "qq", "install", "qq", "account", "private:owner", "owner",
+                updatedAtEpochMillis = 1,
+            )
+            routes.upsertOwnerBinding(owner)
+            routes.insertTurnRoute(
+                PlatformTurnRouteEntity(
+                    "main", 1, "qq", "install", "qq", "account", "private:owner", "owner",
+                    "qq", "private:owner", "account", "owner", null,
+                ),
+            )
+            routes.insertInbound(
+                PlatformInboundInboxEntity(
+                    id = "inbox", pluginId = "qq", installationInstanceId = "install",
+                    channelId = "qq", accountId = "account", conversationId = "private:owner",
+                    actorId = "owner", messageId = "external-message", sessionId = "main",
+                    processing = "TRIGGER_AGENT", historyVisibility = "PRIVATE", policyRevision = 1,
+                    status = "RUNNING", text = "", targetChannelId = null, targetConversationId = null,
+                    targetAccountId = null, targetActorId = null, referenceMessageId = null,
+                    turnSequence = 1, receivedAtEpochMillis = 1, updatedAtEpochMillis = 1,
+                ),
+            )
+            assertTrue(access.allows(qq))
+            assertFalse(access.allows(execution(qqRoute.copy(actorId = "other"), qqRoute, "external-message")))
+            assertFalse(access.allows(execution(qqRoute, qqRoute, "other-message")))
+            activeAccount = "another-account"
+            assertFalse(access.allows(qq))
+            activeAccount = "account"
+            allowedActor = "other"
+            assertFalse(access.allows(qq))
+            allowedActor = "owner"
+            routes.upsertOwnerBinding(owner.copy(ownerBound = false))
+            assertFalse(access.allows(qq))
+            routes.upsertOwnerBinding(owner.copy(installationInstanceId = "replacement"))
+            assertFalse(access.allows(qq))
+            routes.upsertOwnerBinding(owner)
+            database.turnDao().update(turn.copy(status = "COMPLETED"))
+            assertFalse(access.allows(qq))
+            assertFalse(access.allows(execution(appRoute, appRoute, "local-message")))
+            database.conversationDao().insert(main.copy(id = "dedicated", kind = "DEDICATED", mainKey = null))
+            assertFalse(access.allows(qq.copy(sessionId = "dedicated", scope = ToolScope.PERSONA_SESSION)))
+        } finally {
+            database.close()
+            testRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mainSessionReadsWorkspaceAndReadsOversizedToolResultByReference() = runFileToolTurn(retryFirst = false)
+
+    @Test
+    fun appMainRetryRetainsWorkspaceAccess() = runFileToolTurn(retryFirst = true)
+
+    private fun runFileToolTurn(retryFirst: Boolean) = kotlinx.coroutines.runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val testRoot = File(context.cacheDir, "session-file-tools-${UUID.randomUUID()}")
         val workspace = File(testRoot, "workspace")
@@ -112,20 +227,35 @@ class FileToolSessionServiceIntegrationTest {
             )
 
             val gateway = ScriptedFileToolsModelGateway(marker, largeResult)
+            val modelGateway = if (retryFirst) {
+                object : ModelGateway by gateway {
+                    private var failed = false
+                    override suspend fun complete(request: ModelRequest): ModelResponse {
+                        if (!failed) {
+                            failed = true
+                            throw ModelRequestException.Network("Synthetic first-attempt failure")
+                        }
+                        return gateway.complete(request)
+                    }
+                }
+            } else {
+                gateway
+            }
             val sessionExists: suspend (String) -> Boolean = { sessionId ->
                 database.conversationDao().get(sessionId) != null
             }
             val resultStore = ToolResultFileStore(testRoot, sessionExists)
+            val workspaceAccess = AppMainWorkspaceAccess(database) { _, _, _ -> false }
             val resolver = AppReadOnlyTextFileRootResolver(
                 filesDirectory = testRoot,
                 sessionExists = sessionExists,
-                isCurrentMainSession = { sessionId -> database.conversationDao().getMain()?.id == sessionId },
+                isWorkspaceAuthorized = workspaceAccess::allows,
             )
             val fileTools = readOnlyTextFileToolRegistrations(resolver)
-            val largeResultTool = SyntheticLargeResultTool(largeResult)
-            val contextCompiler = ContextCompiler(historyStore, historyStore, gateway)
+            val largeResultTool = SyntheticLargeResultTool(largeResult, workspaceAccess)
+            val contextCompiler = ContextCompiler(historyStore, historyStore, modelGateway)
             val runtime = ReActAgentRuntime(
-                modelGateway = gateway,
+                modelGateway = modelGateway,
                 contextCompiler = contextCompiler,
                 historyReader = historyStore,
             )
@@ -134,7 +264,7 @@ class FileToolSessionServiceIntegrationTest {
                 repository = repository,
                 historyStore = historyStore,
                 connectionProvider = RoomModelServiceConnectionProvider(repository),
-                modelGateway = gateway,
+                modelGateway = modelGateway,
                 agentRuntime = runtime,
                 commandParser = DefaultSlashCommandParser(),
                 toolRegistrations = { fileTools + ToolRegistration(largeResultTool) },
@@ -147,6 +277,15 @@ class FileToolSessionServiceIntegrationTest {
             val turnSequence = requireNotNull(database.conversationDao().getMain()).nextTurnSequence
             withTimeout(15_000) {
                 configuredService.send("main", "Read the workspace marker and inspect the long result", null)
+            }
+            if (retryFirst) {
+                val failed = withTimeout(15_000) {
+                    database.turnDao().observeForSession("main").first { turns ->
+                        turns.any { it.sequence == turnSequence && it.status != "RUNNING" }
+                    }.first { it.sequence == turnSequence }
+                }
+                assertTrue("The first attempt must be retryable.", failed.retryable)
+                withTimeout(15_000) { configuredService.retry("main") }
             }
             val terminalTurn = withTimeout(15_000) {
                 database.turnDao().observeForSession("main").first { turns ->
@@ -181,6 +320,7 @@ class FileToolSessionServiceIntegrationTest {
 
     private class SyntheticLargeResultTool(
         private val result: String,
+        private val workspaceAccess: AppMainWorkspaceAccess,
     ) : ReadOnlyToolSource {
         override val definition = ToolDefinition(
             id = "test.synthetic_large_result",
@@ -196,7 +336,12 @@ class FileToolSessionServiceIntegrationTest {
             call: ModelToolCall,
             context: ToolExecutionContext,
             onProgress: suspend (ToolProgress) -> Unit,
-        ): ToolExecutionResult = ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, result)
+        ): ToolExecutionResult {
+            check(workspaceAccess.allows(context)) { "The original App turn must retain workspace access." }
+            check(!workspaceAccess.allows(context.copy())) { "A copied context must not retain host authority." }
+            check(!workspaceAccess.allows(context.copy(scope = ToolScope.PERSONA_SESSION)))
+            return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, result)
+        }
     }
 
     private class ScriptedFileToolsModelGateway(

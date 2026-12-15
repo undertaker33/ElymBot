@@ -1593,7 +1593,23 @@ class ElymBotSessionService internal constructor(
                         successfulSilence = false,
                     )
                     repository.database.turnDao().update(retryTurn)
-                    Pair(retryTurn, userMessage.id)
+                    val localMessage = repository.database.messageDao().get(userMessage.id)
+                    val main = repository.database.conversationDao().getMain()
+                    val isLocalMainInput = sessionId == MAIN_SESSION_ID &&
+                        session.kind == SESSION_KIND_MAIN && session.mainKey == MAIN_SESSION_ID &&
+                        main != null && main.id == sessionId && main.kind == SESSION_KIND_MAIN &&
+                        repository.database.conversationDao().countMain() == 1 &&
+                        localMessage != null && localMessage.sessionId == sessionId && localMessage.turnSequence == turn.sequence &&
+                        (localMessage.role == MESSAGE_ROLE_USER && localMessage.category == MESSAGE_CATEGORY_HISTORY ||
+                            localMessage.role == "ANCHOR" && localMessage.category == "POSITION_ANCHOR") &&
+                        userMessage.author == null && userMessage.scheduledTaskId == null &&
+                        repository.database.platformRouteDao().getTurnRoute(sessionId, turn.sequence) == null
+                    val initiator = if (isLocalMainInput) {
+                        AgentTurnInitiator(MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID), userMessage.id)
+                    } else {
+                        null
+                    }
+                    Triple(retryTurn, userMessage.id, initiator)
                 }
                 persistedTurn = result.first
                 repository.reconcileRetiredReplyHistory(sessionId)
@@ -1604,7 +1620,7 @@ class ElymBotSessionService internal constructor(
                 snapshot.close()
                 throw failure
             }
-            launchExecution(session, updated.first, updated.second, snapshot)
+            launchExecution(session, updated.first, updated.second, snapshot, turnInitiator = updated.third)
         }
     }
 

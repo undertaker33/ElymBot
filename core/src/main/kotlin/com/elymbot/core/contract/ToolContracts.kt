@@ -184,6 +184,12 @@ data class ToolExecutionContext(
     val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
         get() = hostTurnInitiator?.scheduledTaskManagementOrigin
 
+    /** Checks the original host-attested sender without exposing additional route identity. */
+    fun matchesHostTurnInitiator(route: MessageRoute, messageId: String?): Boolean {
+        val initiator = hostTurnInitiator ?: return false
+        return initiator.route == route && initiator.messageId != null && initiator.messageId == messageId
+    }
+
     @Volatile
     private var hostTurnInitiator: AgentTurnInitiator? = null
 
