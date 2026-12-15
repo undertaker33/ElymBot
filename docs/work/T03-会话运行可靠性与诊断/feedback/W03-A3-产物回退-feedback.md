@@ -29,4 +29,5 @@
 - 静态定位发现旧检查从文件系统根逐级拒绝链接，且启动回收异常会中断初始化。首次设备回归 3/4 通过，非标准根用例暴露全祖先检查问题。最终修复以 Android 提供的数据目录为可信锚，对其下包括重映射子目录在内的每一级使用 `NOFOLLOW_LINKS` 检查。回收发生存储异常时记录诊断并继续初始化，磁盘待回收标记留待后续重试，取消仍传播。
 - JVM 定向用例 `ToolResultFileStoreTest.trustedDataDirectoryAncestorAliasAllowsPendingRollbackReclamation` 和 `trustedDataDirectoryDoesNotPermitLinkedFilesRootOrDescendants` 使用隔离临时目录，分别覆盖祖先别名回收和链接拒绝及外部哨兵保护。主机不支持创建符号链接时用例跳过。
 - Android 合成用例 `ToolResultRestoreIntegrationTest.startupReclaimsPendingResultsWithAliasedDataDirectory` 和 `startupContinuesWhenToolResultFilesRootIsLinked` 通过 `ContextWrapper` 提供隔离目录，走实际仓库 `initialize()` 路径，覆盖别名回收和非关键清理失败后的启动。合成路径只验证故障机制，设备上的具体链接节点仍待确认。
-- 最终冻结源码的 JVM `ToolResultFileStoreTest` 19/19 通过，Debug 和 AndroidTest 构建成功。Hydrogen 独立静态审查通过。新增 Android 路径回归的最终设备结果待补，设备上的具体链接节点仍待确认。Android 选择器为 `com.elymbot.android.data.ToolResultRestoreIntegrationTest`，设备执行遵循临时用户隔离和清理规则。
+- 最终冻结源码的 JVM `ToolResultFileStoreTest` 19/19 通过，Debug 和 AndroidTest 构建成功。Hydrogen 独立静态审查通过。第二轮调试包因 `INSTALL_CANCEL` 跳过设备运行，新增 Android 路径用例未完成设备回归。Android 选择器为 `com.elymbot.android.data.ToolResultRestoreIntegrationTest`。
+- 2026-12-16 经用户授权，realme API 37 主用户全新安装 `4773a3f` 修订正式版，设备版本与 APK SHA-256 一致。00:08:58.260 至 00:09:43 进程连续存活约 45 秒，`MainActivity` 处于 top 并获焦点，时段内无 `FATAL`、`INTEGRITY_FAILURE` 或进程退出记录。期间未强停或中断操作，正式版保留。日志未确定具体符号链接节点。

@@ -2,11 +2,20 @@
 
 ## 候选身份
 
-- 源码提交 `980c5ed`。Alpha Release 包名 `com.elymbot.android.alpha`，版本 `0.3.0-alpha.3`，`versionCode=8`。
-- APK `ElymBot-v0.3.0-alpha.3.apk`，SHA-256 `969F540CF5BAC05E727EA93B47B9D8F902F0A0873517C0B22E21EBD163A04B42`。正式签名、Alpha 频道和包内公开目录根核对通过，基础 APK 插件隔离检查通过。
+- 旧候选源码 `980c5ed` 的 APK SHA-256 为 `969F540CF5BAC05E727EA93B47B9D8F902F0A0873517C0B22E21EBD163A04B42`。因 realme 启动崩溃已撤作候选，不可发布。下方旧候选验证保留为历史证据，不迁移为修订版验收结果。
+- 当前修订提交 `4773a3f`。Alpha Release 包名 `com.elymbot.android.alpha`，版本 `0.3.0-alpha.3`，`versionCode=8`。APK `ElymBot-v0.3.0-alpha.3.apk` 为 14,580,637 字节，SHA-256 `95100DB02A22DB7DA95818D57FD326527B2AC14FFB3E9719E4C9CF644582622F`。
+- 使用 Gradle Wrapper 离线构建，参数为 `:app:assembleRelease -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.3.0 -PelymbotAlphaSequence=3 -PelymbotAlphaVersionCode=8`。正式签名与原候选一致，Alpha 身份、包内公开目录根和插件隔离核对通过。APK 支持 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`。
+- 修订版复用下列 QQ 和定时任务签名包。插件源码自 `980c5ed` 无变更，包摘要与原候选记录一致。
 - QQ 插件 `qq-0.2.0-alpha.2.elymbot-plugin` 为 65,834,858 字节，SHA-256 `4282b7c840bba4bb6e2dee4970cb9057a6ff3d792b870cdca1da1dc46fc5944a`。发布者签名、manifest、payload、当前 DEX、rootfs 与 `root_launcher.sh` 核验通过。
 - 定时任务插件沿用 `scheduled-tasks-0.2.0-alpha.1.elymbot-plugin`，179,331 字节，SHA-256 `fbb33db470d23ac49b9d94101757ab12b93b61f746f8d0a901d4f92e0a6e89ba`，签名与当前 DEX 一致。两者均为 Host API v1、`arm64-v8a`，定时任务门槛为 6。
 - QQ 目录计划 `minHostVersionCode=8`。本地模拟验证宿主版本 7 拒绝、8 和 9 可用，错误 ABI/API 被拒绝；双源同名、大小与摘要一致，损坏源被拒绝。新索引尚未签发或发布，线上目录未验证。
+
+## 修订版验证
+
+- [启动回收修复](W03-A3-产物回退-feedback.md)的 JVM 定向测试 19/19 通过，Debug 和 AndroidTest 构建成功。第二轮调试包因 `INSTALL_CANCEL` 跳过设备运行。
+- 2026-12-16 经用户授权，在 realme API 37 主用户全新安装修订正式版。设备版本和 APK SHA-256 与候选一致。00:08:58.260 至 00:09:43 进程连续存活约 45 秒，`MainActivity` 处于 top 并获焦点，时段内无 `FATAL`、`INTEGRITY_FAILURE` 或进程退出记录。期间未强停或中断操作，正式版保留。日志未确定具体符号链接节点。
+
+## 旧候选历史验收记录
 
 ## 验收范围与状态
 
