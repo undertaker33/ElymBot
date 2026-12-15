@@ -26,6 +26,11 @@ internal data class QqNapCatLoginStatus(
     val coreReady: Boolean,
 )
 
+internal enum class QqQuickLoginResult {
+    LIST_PENDING,
+    FINISHED,
+}
+
 /** Implements the login API used by the validated ON-04 local NapCat WebUI. */
 internal class QqNapCatLoginApi(
     private val secretFile: File,
@@ -72,18 +77,25 @@ internal class QqNapCatLoginApi(
     }
 
     /** Attempts only the explicitly selected account if NapCat reports it as eligible. */
-    suspend fun quickLogin(accountId: String): Boolean = withContext(Dispatchers.IO) {
-        if (!QqSavedLoginAccount.isValid(accountId)) return@withContext false
-        try {
-            val accounts = authorizedPost("QQLogin/GetQuickLoginList") as? JsonArray ?: return@withContext false
-            if (accounts.none { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull == accountId }) {
-                return@withContext false
-            }
-            authorizedPost("QQLogin/SetQuickLogin", buildJsonObject { put("uin", accountId) })
-            true
-        } catch (failure: IOException) {
-            false
+    suspend fun quickLogin(accountId: String, maySubmit: () -> Boolean = { true }): QqQuickLoginResult = withContext(Dispatchers.IO) {
+        if (!QqSavedLoginAccount.isValid(accountId)) return@withContext QqQuickLoginResult.FINISHED
+        val accounts = try {
+            authorizedPost("QQLogin/GetQuickLoginList") as? JsonArray
+        } catch (_: IOException) {
+            null
         }
+        if (accounts.isNullOrEmpty()) return@withContext QqQuickLoginResult.LIST_PENDING
+        if (accounts.none { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull == accountId }) {
+            return@withContext QqQuickLoginResult.FINISHED
+        }
+        if (!maySubmit()) return@withContext QqQuickLoginResult.FINISHED
+        // A failed or interrupted submission may already have reached NapCat. Never submit it again.
+        try {
+            authorizedPost("QQLogin/SetQuickLogin", buildJsonObject { put("uin", accountId) })
+        } catch (_: IOException) {
+            // The existing QR flow remains available.
+        }
+        QqQuickLoginResult.FINISHED
     }
 
     private fun authorizedPost(path: String, body: JsonObject = buildJsonObject { }): kotlinx.serialization.json.JsonElement {

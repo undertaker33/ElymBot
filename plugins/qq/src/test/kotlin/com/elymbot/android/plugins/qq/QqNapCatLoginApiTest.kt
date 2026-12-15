@@ -32,9 +32,9 @@ class QqNapCatLoginApiTest {
             QqNapCatFixedResponseConnection(url, body).also { requests += it }
         }
         try {
-            assertFalse(api.quickLogin("invalid"))
+            assertEquals(QqQuickLoginResult.FINISHED, api.quickLogin("invalid"))
             assertTrue(requests.isEmpty())
-            assertTrue(api.quickLogin("1000"))
+            assertEquals(QqQuickLoginResult.FINISHED, api.quickLogin("1000"))
             val request = requests.last()
             assertEquals("/api/QQLogin/SetQuickLogin", request.url.path)
             assertEquals("POST", request.requestMethod)
@@ -42,10 +42,10 @@ class QqNapCatLoginApiTest {
             assertTrue(request.getRequestProperty("Authorization").startsWith("Bearer "))
             requests.clear()
             list = """["2000"]"""
-            assertFalse(api.quickLogin("1000"))
+            assertEquals(QqQuickLoginResult.FINISHED, api.quickLogin("1000"))
             assertFalse(requests.any { it.url.path.endsWith("/SetQuickLogin") })
             list = """{"unexpected":"1000"}"""
-            assertFalse(api.quickLogin("1000"))
+            assertEquals(QqQuickLoginResult.LIST_PENDING, api.quickLogin("1000"))
         } finally {
             directory.deleteRecursively()
         }
@@ -79,7 +79,7 @@ class QqNapCatLoginApiTest {
 
 }
 
-internal class QqNapCatFixedResponseConnection(
+internal open class QqNapCatFixedResponseConnection(
     url: URL,
     private val responseBody: String,
 ) : HttpURLConnection(url) {

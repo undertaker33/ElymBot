@@ -16,3 +16,9 @@
 
 - Windows JVM 合成测试通过 23/23。命令为 `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqNapCatLoginApiTest' --tests '*QqAutoLoginSettingsTest' --tests '*QqPlatformRuntimeMonitorTest' --tests '*QqPlatformPluginHandleRetryTest'`。
 - 使用固定版同形 HTTP 响应和本地 OneBot 测试连接验证账号核验、私有保存、停止与重启、自动关闭后的手动复用、自动开启后的恢复、退出清理及显式刷新优先。真实 QQ 登录、失效登录态和设备恢复仍待授权实测。
+
+## 登录列表就绪竞态复验
+
+- 固定包先请求二维码，再异步取得可快登列表。列表为空或暂不可用时，沿现有登录等待轮询最多检查三次。确认目标在列表后才提交；提交结果丢失也不再次提交。显式刷新、停止和退出会抑制尚未发出的请求。
+- 补充合成覆盖空列表后出现目标、列表持续为空、提交响应丢失，以及查询期间主动停止。均不增加已连接状态的登录轮询。
+- 定向复验 `./gradlew.bat :plugins:qq:testDebugUnitTest --offline --console=plain --tests '*QqNapCatLoginApiTest' --tests '*QqPlatformRuntimeMonitorTest'`，8/8 通过。

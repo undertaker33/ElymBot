@@ -19,10 +19,13 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -55,6 +58,12 @@ class QqPlatformRuntimeMonitorTest {
         val port = freeLoopbackPort()
         val loggedIn = AtomicBoolean(true)
         val quickCalls = AtomicInteger()
+        val listCalls = AtomicInteger()
+        val emptyLists = AtomicInteger()
+        val loseSetResponse = AtomicBoolean(false)
+        val blockList = AtomicBoolean(false)
+        val listEntered = CountDownLatch(1)
+        val releaseList = CountDownLatch(1)
         val api = QqNapCatLoginApi(
             secretFile = File(directory, "secrets.env").apply {
                 writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
@@ -65,9 +74,22 @@ class QqPlatformRuntimeMonitorTest {
                     "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
                     "/api/QQLogin/CheckLoginStatus" ->
                         if (loggedIn.get()) LOGGED_IN_STATUS else loggedOutStatus("synthetic-qr")
-                    "/api/QQLogin/GetQuickLoginList" -> """{"code":0,"data":["$TEST_ACCOUNT_ID"]}"""
+                    "/api/QQLogin/GetQuickLoginList" -> {
+                        listCalls.incrementAndGet()
+                        if (blockList.get()) {
+                            listEntered.countDown()
+                            check(releaseList.await(8, TimeUnit.SECONDS))
+                        }
+                        if (emptyLists.getAndDecrement() > 0) """{"code":0,"data":[]}"""
+                        else """{"code":0,"data":["$TEST_ACCOUNT_ID"]}"""
+                    }
                     "/api/QQLogin/SetQuickLogin" -> {
                         quickCalls.incrementAndGet()
+                        if (loseSetResponse.get()) {
+                            return@QqNapCatLoginApi object : QqNapCatFixedResponseConnection(url, "{}") {
+                                override fun getResponseCode(): Int = throw IOException("synthetic lost response")
+                            }
+                        }
                         loggedIn.set(true)
                         """{"code":0,"data":null}"""
                     }
@@ -120,6 +142,8 @@ class QqPlatformRuntimeMonitorTest {
             handle.close()
 
             loggedIn.set(false)
+            emptyLists.set(1)
+            val previousListCalls = listCalls.get()
             handle = newHandle()
             handle.updateAutoLogin(true, handle.autoLoginSettings.value.revision)
             handle.start(TestRuntimeHost(), acceptingSink())
@@ -131,10 +155,54 @@ class QqPlatformRuntimeMonitorTest {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
             assertEquals(2, quickCalls.get())
+            assertEquals(previousListCalls + 2, listCalls.get())
             handle.stop()
+            connection.close()
+            responder.cancelAndJoin()
+            handle.close()
+
+            loggedIn.set(false)
+            emptyLists.set(100)
+            handle = newHandle()
+            val emptyStart = listCalls.get()
+            handle.start(TestRuntimeHost(), acceptingSink())
+            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
+                while (listCalls.get() < emptyStart + 3) delay(20)
+            }
+            delay(2_300)
+            assertEquals(emptyStart + 3, listCalls.get())
+            assertEquals(2, quickCalls.get())
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            handle.stop()
+            handle.close()
+
+            emptyLists.set(0)
+            loseSetResponse.set(true)
+            handle = newHandle()
+            handle.start(TestRuntimeHost(), acceptingSink())
+            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
+                while (quickCalls.get() < 3) delay(20)
+            }
+            delay(2_300)
+            assertEquals(3, quickCalls.get())
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            handle.stop()
+            handle.close()
+
+            loseSetResponse.set(false)
+            blockList.set(true)
+            handle = newHandle()
+            handle.start(TestRuntimeHost(), acceptingSink())
+            assertTrue(withContext(Dispatchers.IO) { listEntered.await(8, TimeUnit.SECONDS) })
+            val stop = launch(start = CoroutineStart.UNDISPATCHED) { handle.stop() }
+            releaseList.countDown()
+            stop.join()
+            assertEquals(3, quickCalls.get())
+            assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
             handle.logout()
             assertNull(QqSavedLoginAccount(directory).read())
         } finally {
+            releaseList.countDown()
             client?.close()
             responder?.cancelAndJoin()
             handle.stop()

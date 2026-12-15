@@ -259,6 +259,8 @@ internal class QqPlatformPluginHandleImpl(
 
     // At most one automatic quick-login request per guest startup.
     private var quickLoginAttempt: Long? = null
+    private var quickLoginListChecks = 0
+    @Volatile private var quickLoginSuppressed = false
 
     @Volatile
     private var monitorJob: Job? = null
@@ -322,6 +324,7 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     override suspend fun refreshLogin() {
+        quickLoginSuppressed = true
         val requestedManualLoginWaitGeneration = manualLoginWaitGeneration
         var startedForManualLogin = false
         var activeAttempt: Long? = null
@@ -344,7 +347,7 @@ internal class QqPlatformPluginHandleImpl(
                 startGuestWithFailureHandlingLocked(host)
                 startedForManualLogin = true
             } else {
-                activeAttempt = startupProgress.currentAttempt()
+                activeAttempt = startupProgress.currentAttempt()?.also { quickLoginAttempt = it }
             }
         }
         if (startedForManualLogin) return
@@ -390,6 +393,7 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     override suspend fun stop() {
+        quickLoginSuppressed = true
         check(!closed.get()) { "QQ plugin installation is closed" }
         invalidateAutomaticRecovery(suppress = true)
         operationMutex.withLock {
@@ -437,6 +441,7 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     override suspend fun logout() {
+        quickLoginSuppressed = true
         check(!closed.get()) { "QQ plugin installation is closed" }
         invalidateAutomaticRecovery(suppress = true)
         operationMutex.withLock {
@@ -734,6 +739,8 @@ internal class QqPlatformPluginHandleImpl(
             val currentAttempt = startupProgress.begin()
             loginPollingEpisodeAttempt = null
             quickLoginAttempt = null
+            quickLoginListChecks = 0
+            quickLoginSuppressed = false
             mutableState.value = PlatformRuntimeState(
                 phase = PlatformRuntimePhase.PREPARING,
                 progressPercent = QqStartupProgressTracker.PREPARATION_START_PERCENT,
@@ -1510,7 +1517,19 @@ internal class QqPlatformPluginHandleImpl(
                     quickLoginAttempt = attempt
                     savedLoginAccount.read()
                 }
-                if (selected != null) loginApi.quickLogin(selected)
+                if (selected != null) {
+                    quickLoginListChecks += 1
+                    val result = loginApi.quickLogin(selected) {
+                        !quickLoginSuppressed && synchronized(startupStateLock) {
+                            isCurrentLoginObservation(currentObservation)
+                        }
+                    }
+                    if (result == QqQuickLoginResult.LIST_PENDING && quickLoginListChecks < MAX_QUICK_LOGIN_LIST_CHECKS &&
+                        synchronized(startupStateLock) { isCurrentLoginObservation(currentObservation) }
+                    ) {
+                        quickLoginAttempt = null
+                    }
+                }
             }
         }
         val verifiedAccount = if (allowVerifiedAccount) resolveOneBotAccount(login) else null
@@ -1880,6 +1899,7 @@ internal class QqPlatformPluginHandleImpl(
 
     private companion object {
         const val LOGIN_POLL_INTERVAL_MILLIS = 2_000L
+        const val MAX_QUICK_LOGIN_LIST_CHECKS = 3
         const val GUEST_EXIT_AWAIT_TIMEOUT_MILLIS = 60_000L
         const val GUEST_EXIT_REARM_DELAY_MILLIS = 1_000L
         const val MAX_AUTOMATIC_RECOVERY_FAILURES = 3
