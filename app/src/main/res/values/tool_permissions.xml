@@ -1,0 +1,27 @@
+<resources>
+    <string name="tp_title">工具权限</string>
+    <string name="tp_builtin">基础内建工具</string>
+    <string name="tp_plugins">插件工具</string>
+    <string name="tp_default">默认允许</string>
+    <string name="tp_limited">已收紧</string>
+    <string name="tp_blocked">已禁用</string>
+    <string name="tp_available">插件可用</string>
+    <string name="tp_disabled">插件已停用</string>
+    <string name="tp_uninstalled">插件未安装</string>
+    <string name="tp_denied">插件未授权</string>
+    <string name="tp_unavailable">插件不可用</string>
+    <string name="tp_missing">前置条件未满足</string>
+    <string name="tp_main">App 主会话</string>
+    <string name="tp_persona">App 专属会话</string>
+    <string name="tp_owner">QQ主人私聊</string>
+    <string name="tp_other">QQ其他会话</string>
+    <string name="tp_scheduled">定时任务</string>
+    <string name="tp_allow">允许</string>
+    <string name="tp_session">仅当前会话</string>
+    <string name="tp_deny">禁用</string>
+    <string name="tp_unsupported">不支持</string>
+    <string name="tp_error">权限保存失败</string>
+    <string name="tp_mixed">按来源限制</string>
+    <string name="tp_empty">暂无工具</string>
+    <string name="tp_loading">正在加载工具权限</string>
+</resources>

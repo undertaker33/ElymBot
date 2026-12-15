@@ -272,6 +272,40 @@ internal class JsonlSessionHistoryStore(
         readState(path, sessionId).messagesByPosition.values.maxOfOrNull(SessionHistoryMessage::turnSequence)
     }
 
+    /** Stores the latest bounded projection of one tool call as a separate history event. */
+    suspend fun appendToolTrace(step: SessionToolTraceStep) = withSession(step.sessionId) { path ->
+        val state = readState(path, step.sessionId)
+        val prior = state.toolTraces[step.id]
+        if (prior == step) return@withSession
+        appendEvent(path, buildJsonObject {
+            put("version", FORMAT_VERSION)
+            put("type", EVENT_TOOL_TRACE)
+            put("sessionId", step.sessionId)
+            put("turnSequence", step.turnSequence)
+            put("id", step.id)
+            put("executionId", step.executionId)
+            put("attemptId", step.attemptId)
+            put("stepOrdinal", step.stepOrdinal)
+            put("callOrdinal", step.callOrdinal)
+            put("toolName", step.toolName)
+            put("state", step.state)
+            put("createdAt", step.createdAt)
+            step.argumentsSummary?.let { put("argumentsSummary", it) }
+            step.resultSummary?.let { put("resultSummary", it) }
+            step.artifactRefId?.let { put("artifactRefId", it) }
+        })
+        state.toolTraces[step.id] = step
+        refreshStateMetadata(path, state)
+        signalChanged(step.sessionId)
+    }
+
+    suspend fun toolTraces(sessionId: String): List<SessionToolTraceStep> = withSession(sessionId) { path ->
+        readState(path, sessionId).toolTraces.values.toList()
+    }
+
+    fun observeToolTraces(sessionId: String): Flow<List<SessionToolTraceStep>> =
+        revisionFor(sessionId).map { toolTraces(sessionId) }.distinctUntilChanged()
+
     fun observeMessages(sessionId: String): Flow<List<SessionHistoryMessage>> =
         revisionFor(sessionId).map { messages(sessionId) }.distinctUntilChanged()
 
@@ -593,8 +627,13 @@ internal class JsonlSessionHistoryStore(
         val turns = linkedMapOf<Long, TurnState>()
         val summaries = linkedMapOf<String, HistorySummary>()
         val checkpoints = linkedMapOf<String, SessionHistoryCheckpoint>()
+        val toolTraces = linkedMapOf<String, SessionToolTraceStep>()
         for (event in events) {
             when (event.type) {
+                EVENT_TOOL_TRACE -> {
+                    val step = event.toolTrace ?: continue
+                    toolTraces[step.id] = step
+                }
                 EVENT_MESSAGE -> {
                     val message = event.message ?: continue
                     val existingMessage = messagesById[message.id]
@@ -636,6 +675,7 @@ internal class JsonlSessionHistoryStore(
             turnStates = turns,
             summaries = summaries,
             checkpoints = checkpoints,
+            toolTraces = toolTraces,
             fileLength = 0L,
             lastModifiedMillis = 0L,
         )
@@ -682,6 +722,24 @@ internal class JsonlSessionHistoryStore(
                 turnSequence = value.long("turnSequence"),
                 message = value.toMessage(sessionId),
             )
+            EVENT_TOOL_TRACE -> {
+                val step = SessionToolTraceStep(
+                    sessionId = sessionId,
+                    turnSequence = value.long("turnSequence"),
+                    id = value.string("id"),
+                    executionId = value.string("executionId"),
+                    attemptId = value.string("attemptId"),
+                    stepOrdinal = value.int("stepOrdinal"),
+                    callOrdinal = value.int("callOrdinal"),
+                    toolName = value.string("toolName"),
+                    state = value.string("state"),
+                    createdAt = value.long("createdAt"),
+                    argumentsSummary = value.optionalString("argumentsSummary"),
+                    resultSummary = value.optionalString("resultSummary"),
+                    artifactRefId = value.optionalString("artifactRefId"),
+                )
+                StoredEvent(bytes, type, step.turnSequence, toolTrace = step)
+            }
             EVENT_TURN_STATE -> {
                 val sequence = value.long("turnSequence")
                 StoredEvent(
@@ -988,6 +1046,7 @@ internal class JsonlSessionHistoryStore(
         val turnStates: MutableMap<Long, TurnState>,
         val summaries: MutableMap<String, HistorySummary>,
         val checkpoints: MutableMap<String, SessionHistoryCheckpoint>,
+        val toolTraces: MutableMap<String, SessionToolTraceStep>,
         var fileLength: Long,
         var lastModifiedMillis: Long,
     )
@@ -1001,10 +1060,12 @@ internal class JsonlSessionHistoryStore(
         val summary: HistorySummary? = null,
         val replacedSummaryIds: List<String> = emptyList(),
         val checkpoint: SessionHistoryCheckpoint? = null,
+        val toolTrace: SessionToolTraceStep? = null,
     )
 
     private companion object {
         const val FORMAT_VERSION = 1
+        const val EVENT_TOOL_TRACE = "tool_trace"
         const val EVENT_MESSAGE = "message"
         const val EVENT_TURN_STATE = "turn_state"
         const val EVENT_SUMMARY_COMMIT = "summary_commit"
@@ -1118,3 +1179,20 @@ private fun JsonObject.array(key: String): List<JsonElement> =
     this[key] as? JsonArray ?: throw IOException("Session history has an invalid $key.")
 
 private fun JsonElement.jsonPrimitiveOrNull(): JsonPrimitive? = this as? JsonPrimitive
+
+/** Host-owned, bounded tool trace projection. No raw arguments or result bodies are stored. */
+internal data class SessionToolTraceStep(
+    val sessionId: String,
+    val turnSequence: Long,
+    val id: String,
+    val executionId: String,
+    val attemptId: String,
+    val stepOrdinal: Int,
+    val callOrdinal: Int,
+    val toolName: String,
+    val state: String,
+    val createdAt: Long,
+    val argumentsSummary: String? = null,
+    val resultSummary: String? = null,
+    val artifactRefId: String? = null,
+)

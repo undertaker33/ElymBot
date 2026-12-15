@@ -607,7 +607,10 @@ internal fun ChatPage(
                             if (timeLabel != null) {
                                 ChatTimeGroupHeader(timeLabel)
                             }
-                            if (taskId != null) {
+                            val trace = message.toolTrace
+                            if (trace != null) {
+                                ChatToolTraceCard(id, message.id, trace, service::readToolArtifactPreview)
+                            } else if (taskId != null) {
                                 ScheduledTaskChatEntry(message.text, enabled = current) { scheduledTaskDetailId = taskId }
                             } else if (message.localReceipt) {
                                 val statusReceipt = message.statusReceipt

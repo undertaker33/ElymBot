@@ -1131,6 +1131,7 @@ class ReActAgentRuntime(
                         val callFingerprint = operationFingerprint(call)
                         val replyTextSequence = call.replyTextSequenceOrNull()
                         var completionAttempted = false
+                        var artifactRefId: String? = null
                         suspend fun emitCompletion(result: ToolExecutionResult) {
                             if (completionAttempted) return
                             completionAttempted = true
@@ -1142,6 +1143,7 @@ class ReActAgentRuntime(
                                     toolCallOrdinal = toolCallOrdinal,
                                     active = false,
                                     result = result,
+                                    artifactRefId = artifactRefId,
                                 ),
                             )
                         }
@@ -1206,6 +1208,8 @@ class ReActAgentRuntime(
                                         )
                                     },
                                 )
+                                artifactRefId = execution.materialization.reference
+                                    ?.takeIf { it.sessionId == request.sessionId }?.ref
                                 val modelResult = execution.materialization.modelResult
                                 if (modelResult.executionError?.effectCertainty in setOf(
                                         ToolEffectCertainty.UNKNOWN,
@@ -1998,6 +2002,7 @@ class ReActAgentRuntime(
         active: Boolean,
         progressText: String? = null,
         result: ToolExecutionResult? = null,
+        artifactRefId: String? = null,
     ): AgentEvent.ToolProgress {
         val receipt = result?.let { toolResult ->
             val error = toolResult.executionError
@@ -2007,7 +2012,7 @@ class ReActAgentRuntime(
                 retryDisposition = error?.retryDisposition,
                 effectCertainty = error?.effectCertainty,
                 failureText = error?.let { sanitizeReceiptFailureText(toolResult.content) },
-            )
+            ).withArtifactReference(artifactRefId)
         }
         return AgentEvent.ToolProgress(
             executionId = request.executionId,
@@ -2019,7 +2024,20 @@ class ReActAgentRuntime(
             toolCallOrdinal = toolCallOrdinal,
             progressText = progressText,
             receipt = receipt,
-        )
+        ).withArgumentsSummary(safeArgumentSummary(call))
+    }
+
+    private fun safeArgumentSummary(call: ModelToolCall): String? {
+        if (call.name !in setOf("ReadFile", "Glob", "Grep", "HistoryRead", "ToolResultRead")) return null
+        if (call.argumentsJson.length > 4096) return null
+        val args = runCatching { Json.parseToJsonElement(call.argumentsJson) as? JsonObject }.getOrNull()
+            ?: return null
+        return listOf("offset", "limit").mapNotNull { key ->
+            val value = args[key] as? JsonPrimitive ?: return@mapNotNull null
+            if (value.isString) return@mapNotNull null
+            val number = value.longOrNull?.takeIf { it in 0L..67_108_864L } ?: return@mapNotNull null
+            "$key=$number"
+        }.joinToString(", ").takeIf(String::isNotEmpty)
     }
 
     private fun sanitizeReceiptFailureText(raw: String): String? = raw

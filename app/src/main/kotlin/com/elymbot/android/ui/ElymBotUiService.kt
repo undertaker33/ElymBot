@@ -20,6 +20,7 @@ import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskSnapshotResult
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.context.ContextBudget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 
@@ -44,6 +45,9 @@ interface ElymBotUiService {
 
     fun sessions(personaId: String): Flow<List<ConversationSummary>>
     fun conversation(sessionId: String): Flow<Conversation>
+
+    /** Reads a bounded, redacted preview of a retained tool result in this session. */
+    suspend fun readToolArtifactPreview(sessionId: String, refId: String): String? = null
 
     suspend fun loadOlderMessages(sessionId: String) = Unit
     fun checkpoints(sessionId: String): Flow<List<ChatCheckpoint>>
@@ -219,6 +223,24 @@ data class ChatMessage(
     val scheduledTaskId: String? = null,
     val timestampEpochMillis: Long? = null,
     val statusReceipt: ChatStatusReceipt? = null,
+    val toolTrace: ChatToolTrace? = null,
+)
+
+data class ChatToolTrace(
+    val title: String,
+    val state: ChatToolTraceState,
+    val steps: List<ChatToolTraceStep>,
+)
+
+enum class ChatToolTraceState { Running, Paused, Succeeded, Failed }
+
+data class ChatToolTraceStep(
+    val id: String,
+    val toolName: String,
+    val state: ChatToolTraceState,
+    val argumentsSummary: String? = null,
+    val resultSummary: String? = null,
+    val artifactRefId: String? = null,
 )
 
 data class ChatDeliveryTarget(
@@ -504,6 +526,7 @@ data class ModelConfiguration(
     val services: List<ModelServiceItem> = emptyList(),
     val text: ModelChoice? = null,
     val vision: ModelChoice? = null,
+    val contextBudget: ContextBudget? = null,
 )
 
 data class ModelServiceItem(

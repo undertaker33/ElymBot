@@ -1,0 +1,10 @@
+<resources>
+    <string name="trace_title">工具轨迹</string>
+    <string name="trace_running">运行中</string>
+    <string name="trace_paused">暂停</string>
+    <string name="trace_success">成功</string>
+    <string name="trace_failed">失败</string>
+    <string name="trace_read">回读工具产物</string>
+    <string name="trace_hide">收起工具产物</string>
+    <string name="trace_unavailable">工具产物不可用</string>
+</resources>

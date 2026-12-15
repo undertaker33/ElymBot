@@ -12,3 +12,9 @@
 - `AppToolPermissionStoreTest` 覆盖各来源权限上限、文件范围、定时管理限制、持久化、写入失败与损坏值。
 - `ToolPermissionSourceTest` 覆盖来源匹配、缺失鉴别、定时标记和专属会话隔离。
 - 已执行 `git diff --check`，通过。上述测试已编写，尚未执行。构建、设备和用户验收待总控集成验证。
+
+## 集成复验
+
+- 独立 Hydrogen 已通过工具权限后端审查。初轮 JVM 122/122 通过，含权限存储 4、来源 2、JSONL 9、ReAct 92、工具注册 15。最终 App JVM 19/19 通过，含权限存储 4、来源 2、JSONL 9 和上下文预算投影 4。
+- 总控报告魅族 API 36 隔离用户中 `ToolPermissionHostIntegrationTest` 1/1、`ToolPermissionsPageTest` 3/3 通过。签名插件的 App 与本人 QQ 管理各 1/1 通过，沿用[本人 QQ 定时管理](W03-A3-本人QQ定时管理-feedback.md)的授权及拒绝证据。
+- 本批设备共 10/10 通过，临时用户及测试数据已清理。Debug SHA-256 为 `E2BA941914617B0133FD8A19B19BB36237066E168233B44895CB12ACEF1F01BA`，AndroidTest SHA-256 为 `964498B20C5BD3A11F70534821B944CC72408C622C024E087A9FF363A697F37F`。QQ 使用合成平台输入。

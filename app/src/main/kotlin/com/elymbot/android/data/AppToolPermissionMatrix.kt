@@ -43,7 +43,7 @@ object AppToolPermissionMatrix {
             ToolPermissionCatalogItem("core.grep", "Grep", both),
             ToolPermissionCatalogItem("core.tool_result_read", "ToolResultRead", both),
             ToolPermissionCatalogItem("core.history-read", "HistoryRead", both),
-            ToolPermissionCatalogItem("core.ask_user_question", "AskUser", both),
+            ToolPermissionCatalogItem("core.ask_user_question", "AskUserQuestion", both),
             ToolPermissionCatalogItem("elymbot.current-time", "CurrentTime", both),
             ToolPermissionCatalogItem("official_plugin_catalog", "official_plugin_catalog", setOf(ToolScope.MAIN_SESSION)),
         )

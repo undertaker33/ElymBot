@@ -50,3 +50,11 @@ App 当前 `ContextCompiler` 使用 `DefaultModelContextBudgetProvider`，该 Pr
 | `AppStatusCommandIntegrationTest#statusCommandUsesAppHostSnapshotAndDoesNotCallModelOrWriteHistory` | PASS，Android 16，`OK (1 test)`，2.797 秒；使用上表中完全匹配的 App 与 AndroidTest APK fingerprints。 |
 
 真机验证结束后已切回原用户，并确认临时测试用户已删除。此项未覆盖真实模型请求、QQ 命令或 App 界面的状态卡片。
+
+## 2026-12-15 · 上下文预算展示宿主投影
+
+- App 将同一个 `ModelContextBudgetProvider` 交给上下文编译器和配置投影。配置随当前文本模型选择更新，未选择文本模型或预算不可用时无预算快照。读取不发起模型请求。
+- 当前默认 Provider 对未知模型使用默认预算，窗口 256,000、工作预留 48,000、有效输入及触发线 208,000、回落目标 96,000。项目现有模型配置没有服务商窗口元数据，展示不推断模型上限。
+- 新增 `ContextBudgetProjectionTest`，覆盖注入小窗口、默认预算、未选择模型及预算不可用。定向测试结果由总控统一核验。
+
+独立 Hydrogen 预算审查通过。最终 App JVM 的 `ContextBudgetProjectionTest` 4/4 通过，魅族 API 36 隔离用户的 `ContextBudgetSectionTest` 1/1 通过。设备批次共 10/10，临时用户和数据已清理。Debug SHA-256 为 `E2BA941914617B0133FD8A19B19BB36237066E168233B44895CB12ACEF1F01BA`，AndroidTest SHA-256 为 `964498B20C5BD3A11F70534821B944CC72408C622C024E087A9FF363A697F37F`。

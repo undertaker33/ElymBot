@@ -59,6 +59,7 @@ import com.elymbot.android.data.SessionContinuationInput
 import com.elymbot.android.data.SessionContinuationSummary
 import com.elymbot.android.data.SessionHistoryCheckpoint
 import com.elymbot.android.data.SessionHistoryAttachment
+import com.elymbot.android.data.SessionToolTraceStep
 import com.elymbot.android.data.SessionHistoryMessage
 import com.elymbot.android.data.SessionHistoryTranscriptPage
 import com.elymbot.android.data.SessionControlIntentEntity
@@ -88,6 +89,9 @@ import com.elymbot.android.ui.ChatStatusReceipt
 import com.elymbot.android.ui.ChatDeliveryTarget
 import com.elymbot.android.ui.ChatDetachedDeliveryReceipt
 import com.elymbot.android.ui.ChatPendingDelivery
+import com.elymbot.android.ui.ChatToolTrace
+import com.elymbot.android.ui.ChatToolTraceState
+import com.elymbot.android.ui.ChatToolTraceStep
 import com.elymbot.android.ui.ChatMessage
 import com.elymbot.android.ui.PlatformAvailability
 import com.elymbot.android.ui.PlatformBatchAction
@@ -126,6 +130,8 @@ import com.elymbot.android.ui.ProbeStatus
 import com.elymbot.android.ui.UiIssue
 import com.elymbot.android.ui.UiServiceException
 import com.elymbot.core.context.ContextCompiler
+import com.elymbot.core.context.DefaultModelContextBudgetProvider
+import com.elymbot.core.context.ModelContextBudgetProvider
 import com.elymbot.core.context.ContextCompactionFailureReason
 import com.elymbot.core.context.ContextCompactionNoChangeReason
 import com.elymbot.core.context.ContextCompactionResult
@@ -311,6 +317,7 @@ class ElymBotSessionService internal constructor(
     private val afterAppTranscriptStateCommitted: suspend () -> Unit = {},
     private val notificationEventSink: (PlatformMessageNotificationEvent) -> Unit = {},
     private val contextCompiler: ContextCompiler? = null,
+    private val contextBudgetProvider: ModelContextBudgetProvider = DefaultModelContextBudgetProvider(),
     private val timeAwarenessPreferences: TimeAwarenessPreferences = TimeAwarenessPreferences(context.applicationContext),
 ) : ElymBotUiService {
     override val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> =
@@ -469,7 +476,9 @@ class ElymBotSessionService internal constructor(
         )
     }
 
-    override val models: Flow<ModelConfiguration> = modelConfigurationService.models
+    override val models: Flow<ModelConfiguration> = modelConfigurationService.models.map { configuration ->
+        configuration.withContextBudget(contextBudgetProvider)
+    }
 
     override val pluginManagement: Flow<PluginManagementState> = appHostManagement?.pluginManagement
         ?: flowOf(
@@ -591,6 +600,8 @@ class ElymBotSessionService internal constructor(
             commandMessages,
         ) { history, turns, delivery, live, commands ->
             ConversationTranscriptSource(history, turns, delivery, live, commands)
+        }.combine(historyStore.observeToolTraces(sessionId)) { source, traces ->
+            source.copy(toolTraces = traces)
         }
         val transcript = combine(
             transcriptSource,
@@ -680,7 +691,7 @@ class ElymBotSessionService internal constructor(
                         .map { platformContextChatMessage(it) }
                     if (privateContext.isEmpty()) displayed
                     else (displayed + privateContext).sortedBy { it.timestampEpochMillis ?: Long.MIN_VALUE }
-                },
+                }.withToolTraces(source.history, source.toolTraces, executionSnapshots[sessionId]),
                 hasOlderMessages = source.history.hasOlderMessages,
                 generating = active?.running == true || latestTurn?.status == TURN_STATUS_RUNNING,
                 issue = active?.issue ?: latestTurn?.let(::turnIssue),
@@ -6135,7 +6146,10 @@ class ElymBotSessionService internal constructor(
                 when (event) {
                     is AgentEvent.AssistantFeedback -> persistAssistantFeedback(execution, event.text)
                     is AgentEvent.Snapshot -> publishExecutionSnapshot(execution, event.value)
-                    is AgentEvent.ToolProgress -> publishToolProgress(execution, event.active)
+                    is AgentEvent.ToolProgress -> {
+                        persistToolTrace(execution, event)
+                        publishToolProgress(execution, event.active)
+                    }
                     is AgentEvent.Finished -> Unit
                 }
             }
@@ -7304,6 +7318,50 @@ class ElymBotSessionService internal constructor(
         )
         if (scheduledTaskHost?.settleRunReceipt(request, status, failureKind) == true) {
             dao.acknowledgeReceipt(request.runId, System.currentTimeMillis())
+        }
+    }
+
+    private suspend fun persistToolTrace(execution: ActiveExecution, event: AgentEvent.ToolProgress) {
+        val step = event.toolStepOrdinal ?: return
+        val call = event.toolCallOrdinal ?: return
+        val tool = event.toolName ?: return
+        val receipt = event.receipt
+        // Only host-generated identifiers and structured status are durable. Tool arguments and
+        // result bodies may contain credentials, so they are never copied into the transcript.
+        // Source progress can echo arbitrary tool input; only structured fields are retained.
+        val id = "${execution.executionId}:${execution.attemptId}:$step:$call"
+        val previous = historyStore.toolTraces(execution.sessionId).firstOrNull { it.id == id }
+        val state = when {
+            event.active -> "Running"
+            receipt?.status == com.elymbot.core.contract.ToolResultStatus.SUCCESS -> "Succeeded"
+            else -> "Failed"
+        }
+        historyStore.appendToolTrace(SessionToolTraceStep(
+            sessionId = execution.sessionId,
+            turnSequence = execution.turnSequence,
+            id = id,
+            executionId = execution.executionId,
+            attemptId = execution.attemptId,
+            stepOrdinal = step,
+            callOrdinal = call,
+            toolName = tool.take(96),
+            state = state,
+            createdAt = previous?.createdAt ?: System.currentTimeMillis(),
+            argumentsSummary = event.argumentsSummary ?: previous?.argumentsSummary,
+            resultSummary = receipt?.errorCode?.name,
+            artifactRefId = receipt?.artifactRefId,
+        ))
+    }
+
+    override suspend fun readToolArtifactPreview(sessionId: String, refId: String): String? {
+        if (!com.elymbot.core.contract.ToolResultReferences.isValid(refId)) return null
+        if (historyStore.toolTraces(sessionId).none { it.artifactRefId == refId }) return null
+        return try {
+            val page = toolResultFileStore.readPage(sessionId, refId, 0, 8192)
+            val preview = com.elymbot.android.diagnostics.DiagnosticTextRedactor.redact(page.content, 2000)
+            preview.takeIf { historyStore.toolTraces(sessionId).any { it.artifactRefId == refId } }
+        } catch (_: com.elymbot.core.contract.ToolResultStoreException) {
+            null
         }
     }
 
@@ -8535,7 +8593,78 @@ class ElymBotSessionService internal constructor(
         val delivery: SessionDeliveryState,
         val live: Map<String, LiveExecutionState>,
         val commands: Map<String, List<CommandMessageGroup>>,
+        val toolTraces: List<SessionToolTraceStep> = emptyList(),
     )
+
+    private fun List<ChatMessage>.withToolTraces(
+        history: ConversationHistoryWindow,
+        traces: List<SessionToolTraceStep>,
+        snapshot: AgentExecutionSnapshot?,
+    ): List<ChatMessage> {
+        val first = history.firstTurnSequence
+        val last = history.lastTurnSequence
+        // Scheduled runs can have no visible message. Retain a bounded tail of such
+        // trace-only turns outside the message page, including an empty message page.
+        val extraTurns = traces.asSequence().map { it.turnSequence }.distinct().filter { turn ->
+            (first == null || (!history.hasOlderMessages && turn < first)) ||
+                (last != null && turn > last)
+        }.sorted().toList().takeLast(50).toSet()
+        val positions = history.messages.associateBy { it.id }
+        val result = toMutableList()
+        val groups = traces.filter {
+            (first != null && last != null && it.turnSequence in first..last) || it.turnSequence in extraTurns
+        }
+            .groupBy { Triple(it.turnSequence, it.executionId, it.attemptId) }
+            .entries.sortedWith(compareBy({ it.key.first }, { it.value.minOf { step -> step.createdAt } }))
+        for ((key, group) in groups) {
+            val steps = group.sortedWith(compareBy(SessionToolTraceStep::stepOrdinal, SessionToolTraceStep::callOrdinal))
+                .map { step ->
+                    val current = snapshot?.executionKey?.let {
+                        it.executionId == step.executionId && it.attemptId == step.attemptId &&
+                            it.turnSequence == step.turnSequence
+                    } == true
+                    val state = when (step.state) {
+                        "Succeeded" -> ChatToolTraceState.Succeeded
+                        "Failed" -> ChatToolTraceState.Failed
+                        else -> when {
+                            !current -> ChatToolTraceState.Failed
+                            snapshot?.phase in setOf(AgentExecutionPhase.PAUSED, AgentExecutionPhase.WAITING_FOR_ANSWER) ->
+                                ChatToolTraceState.Paused
+                            else -> ChatToolTraceState.Running
+                        }
+                    }
+                    ChatToolTraceStep(step.id, step.toolName, state,
+                        argumentsSummary = step.argumentsSummary,
+                        resultSummary = step.resultSummary,
+                        artifactRefId = step.artifactRefId)
+                }
+            val suspended = snapshot?.let {
+                it.executionKey.executionId == key.second && it.executionKey.attemptId == key.third &&
+                    it.executionKey.turnSequence == key.first &&
+                    it.phase in setOf(AgentExecutionPhase.PAUSED, AgentExecutionPhase.WAITING_FOR_ANSWER)
+            } == true
+            val state = when {
+                suspended -> ChatToolTraceState.Paused
+                steps.any { it.state == ChatToolTraceState.Paused } -> ChatToolTraceState.Paused
+                steps.any { it.state == ChatToolTraceState.Running } -> ChatToolTraceState.Running
+                steps.any { it.state == ChatToolTraceState.Failed } -> ChatToolTraceState.Failed
+                else -> ChatToolTraceState.Succeeded
+            }
+            val message = ChatMessage(
+                id = "tool-trace:${key.first}:${key.second}:${key.third}",
+                assistant = true,
+                timestampEpochMillis = group.minOf { it.createdAt },
+                toolTrace = ChatToolTrace("", state, steps),
+            )
+            val index = result.indexOfFirst { item ->
+                val stored = positions[item.id] ?: return@indexOfFirst false
+                stored.turnSequence > key.first ||
+                    (stored.turnSequence == key.first && stored.role == MESSAGE_ROLE_ASSISTANT)
+            }
+            if (index < 0) result.add(message) else result.add(index, message)
+        }
+        return result
+    }
 
     private data class ConversationHistoryWindow(
         val messages: List<SessionHistoryMessage>,

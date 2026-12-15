@@ -1,0 +1,10 @@
+<resources>
+    <string name="budget_title">自动压缩阈值</string>
+    <string name="budget_input">当前模型有效输入窗口</string>
+    <string name="budget_window">输入窗口</string>
+    <string name="budget_reserve">工作预留</string>
+    <string name="budget_trigger">自动触发线</string>
+    <string name="budget_target">回落目标</string>
+    <string name="budget_unavailable">未配置文本模型</string>
+    <string name="budget_tokens">%1$,d</string>
+</resources>

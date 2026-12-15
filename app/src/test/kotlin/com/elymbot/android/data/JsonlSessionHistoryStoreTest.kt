@@ -36,6 +36,33 @@ class JsonlSessionHistoryStoreTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
+    fun toolTracesSurviveReopenAndAreRemovedAtCheckpointBoundary() = runBlocking {
+        val root = temporaryFolder.newFolder("tool-traces")
+        val history = store(root)
+        val first = SessionToolTraceStep(
+            sessionId = "main", turnSequence = 1, id = "execution:attempt:0:0",
+            executionId = "execution", attemptId = "attempt", stepOrdinal = 0, callOrdinal = 0,
+            toolName = "ReadFile", state = "Running", createdAt = 1,
+            argumentsSummary = "limit=10",
+        )
+        history.appendToolTrace(first)
+        val completed = first.copy(state = "Succeeded", artifactRefId = "a".repeat(32))
+        history.appendToolTrace(completed)
+        history.appendToolTrace(completed)
+        history.appendCheckpoint(SessionHistoryCheckpoint("point", "main", 1, 1, 1, 1))
+        val later = first.copy(turnSequence = 2, id = "other:attempt:0:0", executionId = "other")
+        history.appendToolTrace(later)
+        val reopened = store(root)
+        assertEquals(listOf(completed, later), reopened.toolTraces("main"))
+        assertTrue(reopened.toolTraces("other-session").isEmpty())
+        assertTrue(reopened.messages("main").isEmpty())
+        reopened.restoreCheckpoint("main", "point")
+        assertEquals(listOf(completed), store(root).toolTraces("main"))
+        reopened.truncateAfter("main", 0)
+        assertTrue(store(root).toolTraces("main").isEmpty())
+    }
+
+    @Test
     fun appendIsIdempotentAcrossReopenRepairsTailAndPagesWithoutOverlap() = runBlocking {
         val root = temporaryFolder.newFolder("session-history")
         val firstStore = store(root)

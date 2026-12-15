@@ -178,6 +178,14 @@ sealed interface AgentEvent {
         val progressText: String? = null,
         val receipt: AgentToolReceipt? = null,
     ) : AgentEvent {
+        /** Bounded host-selected numeric fields only. */
+        var argumentsSummary: String? = null
+            private set
+
+        internal fun withArgumentsSummary(summary: String?): ToolProgress = apply {
+            argumentsSummary = summary
+        }
+
         /** Preserves the original JVM constructor used by existing host consumers. */
         constructor(executionId: String, attemptId: String, active: Boolean) : this(
             executionId = executionId,
@@ -215,7 +223,15 @@ data class AgentToolReceipt(
     val retryDisposition: ToolRetryDisposition? = null,
     val effectCertainty: ToolEffectCertainty? = null,
     val failureText: String? = null,
-)
+) {
+    /** Opaque host-materialized result reference, never extracted from tool text. */
+    var artifactRefId: String? = null
+        private set
+
+    internal fun withArtifactReference(ref: String?): AgentToolReceipt = apply {
+        artifactRefId = ref?.takeIf(ToolResultReferences::isValid)
+    }
+}
 
 enum class AgentExecutionPhase {
     RUNNING,

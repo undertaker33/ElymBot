@@ -47,6 +47,7 @@ internal fun SettingsPage(
     onBackgroundSettings: (() -> Unit)? = null,
     backgroundStatusLabel: String? = null,
     backgroundNeedsAttention: Boolean = false,
+    onToolPermissions: (() -> Unit)? = null,
     onCacheSettings: (() -> Unit)? = null,
 ) {
     var editing by remember { mutableStateOf(false) }
@@ -97,6 +98,15 @@ internal fun SettingsPage(
                 ),
             ),
             buildList {
+                if (onToolPermissions != null) {
+                    add(
+                        SettingsEntry(
+                            title = stringResource(R.string.tp_title),
+                            icon = R.drawable.elym_lock,
+                            onClick = onToolPermissions,
+                        ),
+                    )
+                }
                 if (onCacheSettings != null) {
                     add(
                         SettingsEntry(

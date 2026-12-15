@@ -55,6 +55,7 @@ import com.elymbot.android.ui.ElymBotUiService
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.context.ContextCompiler
+import com.elymbot.core.context.DefaultModelContextBudgetProvider
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.model.OpenAiCompatibleModelGateway
 import java.io.File
@@ -200,7 +201,8 @@ class ElymBotApplication : Application() {
         val historyReader = AppAuthorizedHistoryReader(historyStore) { request ->
             sessionService.readAuthorizedHistoryImage(request)
         }
-        val contextCompiler = ContextCompiler(historyReader, historyStore, modelGateway)
+        val contextBudgetProvider = DefaultModelContextBudgetProvider()
+        val contextCompiler = ContextCompiler(historyReader, historyStore, modelGateway, contextBudgetProvider)
         val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyReader, continuationStore = repository.continuationStore)
         val cleanupCoordinator = CacheCleanupCoordinator()
         val toolResultFileStore = repository.toolResultFileStore
@@ -257,6 +259,7 @@ class ElymBotApplication : Application() {
             repository = repository,
             historyStore = historyStore,
             contextCompiler = contextCompiler,
+            contextBudgetProvider = contextBudgetProvider,
             connectionProvider = connectionProvider,
             modelGateway = modelGateway,
             agentRuntime = agentRuntime,
