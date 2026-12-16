@@ -1,6 +1,7 @@
 package com.elymbot.android.ui
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -188,20 +189,20 @@ internal fun AppSetupPage(
     val modelReady = toolStatus == ProbeStatus.Supported
     val choice = config.text
     val selectedService = config.services.firstOrNull { it.id == choice?.serviceId }
-    val steps = listOf(
-        R.string.elym_add_service to serviceReady,
-        R.string.elym_guide_choose_model to modelReady,
-        R.string.elym_guide_start_chat to false,
-    )
-    val currentStep = steps.indexOfFirst { !it.second }
+    var permissionsPage by rememberSaveable { mutableStateOf(false) }
+    val steps = listOf(R.string.elym_guide_configure_model, R.string.elym_bg_setup_step_title)
+    val currentStep = if (permissionsPage) 1 else 0
+    val pageBack = { permissionsPage = false }
+    BackHandler(enabled = current && permissionsPage, onBack = pageBack)
     var addingService by remember { mutableStateOf(false) }
     var choosingModel by remember { mutableStateOf(false) }
     var choosingPersona by remember { mutableStateOf(false) }
     var verifying by remember(choice) { mutableStateOf(false) }
     var verified by rememberSaveable(choice?.serviceId, choice?.modelId) { mutableStateOf(false) }
     var verificationIssue by rememberSaveable(choice?.serviceId, choice?.modelId) { mutableStateOf<UiIssue?>(null) }
-    var permissionsStepSkipped by rememberSaveable { mutableStateOf(false) }
-    val scroll = rememberScrollState()
+    val modelScroll = rememberScrollState()
+    val permissionsScroll = rememberScrollState()
+    val scroll = if (permissionsPage) permissionsScroll else modelScroll
     fun verify() {
         if (!current || verifying || selectedService == null || choice == null) return
         verifying = true
@@ -222,7 +223,7 @@ internal fun AppSetupPage(
         }
     }
     Column(Modifier.fillMaxSize()) {
-        HelpHeader(R.string.elym_guide_title, back)
+        HelpHeader(R.string.elym_guide_title, { if (permissionsPage) pageBack() else back() })
         Column(
             Modifier.weight(1f).fillMaxWidth().then(LocalPageBodyMotion.current).verticalScroll(scroll)
                 .padding(horizontal = 18.dp).padding(bottom = 16.dp),
@@ -232,91 +233,88 @@ internal fun AppSetupPage(
                 Image(painterResource(R.mipmap.icon), contentDescription = null, modifier = Modifier.size(64.dp))
                 Text(stringResource(R.string.app_name), color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold)
             }
-            Group {
-                steps.forEachIndexed { index, (label, complete) ->
-                    if (index > 0) HorizontalDivider(color = Line)
+            if (!permissionsPage) {
+                Group {
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 47.dp).padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        if (complete) {
-                            Glyph(R.drawable.elym_check, Modifier.size(22.dp).semanticsLabel(stringResource(R.string.elym_guide_complete)), Accent)
-                        } else Box(
-                            Modifier.size(22.dp).background(if (index == currentStep) Accent else Soft, CircleShape),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.elym_guide_step_number, index + 1),
-                                color = if (index == currentStep) AccentInk else Muted,
-                                style = TextStyle(
-                                    fontSize = 12.sp,
-                                    lineHeight = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                    lineHeightStyle = LineHeightStyle(
-                                        alignment = LineHeightStyle.Alignment.Center,
-                                        trim = LineHeightStyle.Trim.Both,
-                                    ),
-                                ),
-                            )
+                        Text(
+                            stringResource(R.string.elym_guide_page_number, currentStep + 1, steps.size),
+                            color = Accent,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(stringResource(steps[currentStep]), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+            if (!permissionsPage) {
+                Group {
+                    when {
+                        !serviceReady -> ListRow(stringResource(R.string.elym_add_service), R.drawable.elym_sliders, { addingService = true })
+                        !modelReady -> {
+                            ListRow(stringResource(R.string.elym_guide_choose_model), R.drawable.elym_sliders,
+                                { choosingModel = true }, subtitle = choice?.modelId)
+                            HorizontalDivider(color = Line)
+                            ListRow(stringResource(R.string.elym_add_service), R.drawable.elym_plus, { addingService = true })
                         }
-                        Text(stringResource(label), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-            Group {
-                when {
-                    !serviceReady -> ListRow(stringResource(R.string.elym_add_service), R.drawable.elym_sliders, { addingService = true })
-                    !modelReady -> {
-                        ListRow(stringResource(R.string.elym_guide_choose_model), R.drawable.elym_sliders,
+                        !hasMainConversation -> ListRow(
+                            stringResource(if (personas.isEmpty()) R.string.elym_create_persona else R.string.elym_guide_activate_persona),
+                            R.drawable.elym_person,
+                            { if (personas.isEmpty()) onCreatePersona() else choosingPersona = true },
+                        )
+                        else -> ListRow(stringResource(R.string.elym_text_role), R.drawable.elym_chat,
                             { choosingModel = true }, subtitle = choice?.modelId)
-                        HorizontalDivider(color = Line)
-                        ListRow(stringResource(R.string.elym_add_service), R.drawable.elym_plus, { addingService = true })
                     }
-                    !hasMainConversation -> ListRow(
-                        stringResource(if (personas.isEmpty()) R.string.elym_create_persona else R.string.elym_guide_activate_persona),
-                        R.drawable.elym_person,
-                        { if (personas.isEmpty()) onCreatePersona() else choosingPersona = true },
+                }
+                if (selectedService != null && !modelReady) {
+                    val issue = verificationIssue
+                    val failure = when {
+                        issue != null -> issueLabel(issue)
+                        toolStatus == ProbeStatus.Unsupported -> R.string.elym_guide_tools_unsupported
+                        verified && !verifying && toolStatus == ProbeStatus.Unknown -> R.string.elym_guide_tools_unknown
+                        else -> null
+                    }
+                    if (failure != null) Text(stringResource(failure), color = Danger, fontSize = 14.sp)
+                    Action(
+                        stringResource(if (verifying) R.string.elym_probing else R.string.elym_guide_verify_model),
+                        ::verify, primary = true, enabled = !verifying,
                     )
-                    else -> ListRow(stringResource(R.string.elym_text_role), R.drawable.elym_chat,
-                        { choosingModel = true }, subtitle = choice?.modelId)
                 }
-            }
-            if (selectedService != null && !modelReady) {
-                val issue = verificationIssue
-                val failure = when {
-                    issue != null -> issueLabel(issue)
-                    toolStatus == ProbeStatus.Unsupported -> R.string.elym_guide_tools_unsupported
-                    verified && !verifying && toolStatus == ProbeStatus.Unknown -> R.string.elym_guide_tools_unknown
-                    else -> null
-                }
-                if (failure != null) Text(stringResource(failure), color = Danger, fontSize = 14.sp)
-                Action(
-                    stringResource(if (verifying) R.string.elym_probing else R.string.elym_guide_verify_model),
-                    ::verify, primary = true, enabled = !verifying,
+            } else {
+                BackgroundPermissionsSetupStep(
+                    skipped = false,
+                    onSkip = {},
+                    showSkipAction = false,
+                    stepNumber = stringResource(R.string.elym_guide_page_number, currentStep + 1, steps.size),
+                    current = current,
+                    port = backgroundSettingsPort,
+                    onOpenFullSettings = onOpenBackgroundSettings,
+                    onLaunchPermission = onLaunchBackgroundPermission,
+                    onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
+                    shouldRouteNotificationPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
                 )
             }
-            BackgroundPermissionsSetupStep(
-                skipped = permissionsStepSkipped,
-                onSkip = { permissionsStepSkipped = true },
-                current = current,
-                port = backgroundSettingsPort,
-                onOpenFullSettings = onOpenBackgroundSettings,
-                onLaunchPermission = onLaunchBackgroundPermission,
-                onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
-                shouldRouteNotificationPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
-            )
         }
         HorizontalDivider(color = Line)
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (modelReady && hasMainConversation) {
-                Action(stringResource(R.string.elym_guide_start_chat), onStartChat, primary = true)
+            if (permissionsPage) {
+                if (modelReady && hasMainConversation) {
+                    Action(stringResource(R.string.elym_guide_start_chat), onStartChat, primary = true)
+                }
+                Action(stringResource(R.string.elym_guide_later), onSkip)
+            } else {
+                if (modelReady && hasMainConversation) {
+                    Action(stringResource(R.string.elym_guide_next), { permissionsPage = true }, primary = true)
+                } else {
+                    Action(stringResource(R.string.elym_guide_later), { permissionsPage = true })
+                }
             }
-            Action(stringResource(R.string.elym_guide_later), onSkip)
         }
     }
     if (current && addingService) ModelEditor(model, ModelServiceDraft(), hasKey = false) { addingService = false }

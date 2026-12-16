@@ -40,6 +40,8 @@
     <string name="elym_guide_tools_unsupported">This model does not support tool calling</string>
     <string name="elym_guide_activate_persona">Activate a persona for the main conversation</string>
     <string name="elym_guide_start_chat">Start chatting</string>
+    <string name="elym_guide_page_number">%1$d / %2$d</string>
+    <string name="elym_guide_next">Next</string>
     <string name="elym_guide_later">Later</string>
     <string name="elym_guide_complete">Complete</string>
     <string name="elym_guide_step_number">%1$d</string>

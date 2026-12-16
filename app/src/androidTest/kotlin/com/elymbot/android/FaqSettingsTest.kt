@@ -92,6 +92,8 @@ class FaqSettingsTest {
         compose.onNodeWithText(setupLink).performClick()
         compose.onNode(hasText(setupTitle) and heading).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_guide_later)).performClick()
+        compose.onNode(hasText(setupTitle) and heading).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_guide_later)).performClick()
         compose.onNode(hasText(faq) and heading).assertIsDisplayed()
         compose.onNodeWithText(setupLink).performClick()
         compose.onNode(hasText(setupTitle) and heading).assertIsDisplayed()

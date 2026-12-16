@@ -627,6 +627,8 @@ internal fun BackgroundSettingsPage(
 internal fun BackgroundPermissionsSetupStep(
     skipped: Boolean,
     onSkip: () -> Unit,
+    showSkipAction: Boolean = true,
+    stepNumber: String? = null,
     modifier: Modifier = Modifier,
     current: Boolean = true,
     port: BackgroundSettingsPort = rememberBackgroundSettingsPort(),
@@ -670,6 +672,14 @@ internal fun BackgroundPermissionsSetupStep(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (stepNumber != null) {
+                Text(
+                    text = stepNumber,
+                    color = Accent,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
             Text(
                 text = stringResource(R.string.elym_bg_setup_step_title),
                 modifier = Modifier
@@ -706,12 +716,12 @@ internal fun BackgroundPermissionsSetupStep(
             )
         }
 
-        if (stepState == BackgroundPermissionGuideStepState.PENDING || onOpenFullSettings != null) {
+        if ((showSkipAction && stepState == BackgroundPermissionGuideStepState.PENDING) || onOpenFullSettings != null) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (stepState == BackgroundPermissionGuideStepState.PENDING) {
+                if (showSkipAction && stepState == BackgroundPermissionGuideStepState.PENDING) {
                     Action(
                         label = stringResource(R.string.elym_bg_setup_skip_action),
                         onClick = { if (current) onSkip() },

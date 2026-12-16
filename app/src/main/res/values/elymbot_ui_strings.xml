@@ -279,6 +279,8 @@
     <string name="elym_guide_tools_unsupported">当前模型不支持工具调用</string>
     <string name="elym_guide_activate_persona">启用主会话人格</string>
     <string name="elym_guide_start_chat">开始聊天</string>
+    <string name="elym_guide_page_number">%1$d / %2$d</string>
+    <string name="elym_guide_next">下一步</string>
     <string name="elym_guide_later">稍后</string>
     <string name="elym_guide_complete">已完成</string>
     <string name="elym_guide_step_number">%1$d</string>

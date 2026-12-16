@@ -403,6 +403,11 @@ internal fun ElymBotApp(
     var backFromRight by remember { mutableStateOf(false) }
 
     fun navigate(next: Destination, returning: Boolean = false, container: Boolean = false) {
+        if (destination.page == Page.AppSetup && next.page != Page.AppSetup &&
+            next.page != Page.BackgroundSettings
+        ) {
+            stateHolder.removeState(destination.key)
+        }
         if (destination.key != next.key) {
             focusManager.clearFocus(force = true)
             keyboardController?.hide()

@@ -247,6 +247,10 @@ class T03SettingsRoutesUiTest {
         waitForHeading(R.string.elym_guide_title)
         assertTrue(requestedPermissions.isEmpty())
         assertTrue(launchedIntents.isEmpty())
+        compose.onNodeWithText(label(R.string.elym_bg_setup_step_title)).assertDoesNotExist()
+        compose.onNode(hasText(label(R.string.elym_guide_later)) and hasClickAction()).performClick()
+        assertEquals(0, skipGuideCalls.get())
+        compose.onNode(hasText(label(R.string.elym_guide_start_chat)) and hasClickAction()).assertDoesNotExist()
 
         compose.onNode(hasText(label(R.string.elym_bg_setup_step_title)) and headingMatcher())
             .performScrollTo()
@@ -262,10 +266,6 @@ class T03SettingsRoutesUiTest {
         compose.onNodeWithText(label(R.string.elym_bg_notification_settings_prompt_title)).assertDoesNotExist()
         assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), requestedPermissions.toList())
 
-        compose.onNode(hasText(label(R.string.elym_bg_setup_skip_action)) and hasClickAction())
-            .performScrollTo()
-            .performClick()
-        compose.onNodeWithText(label(R.string.elym_bg_setup_skipped)).performScrollTo().assertIsDisplayed()
         compose.onNode(hasText(label(R.string.elym_bg_setup_skip_action)) and hasClickAction()).assertDoesNotExist()
 
         compose.onNode(hasText(label(R.string.elym_bg_setup_open_full)) and hasClickAction())
@@ -275,11 +275,18 @@ class T03SettingsRoutesUiTest {
 
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         waitForHeading(R.string.elym_guide_title)
-        compose.onNodeWithText(label(R.string.elym_bg_setup_skipped)).performScrollTo().assertIsDisplayed()
-
-        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
-        waitForHeading(R.string.elym_persona)
+        compose.onNodeWithText(label(R.string.elym_bg_setup_skippable)).performScrollTo().assertIsDisplayed()
+        compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        compose.onNode(hasText(label(R.string.elym_bg_setup_step_title)) and headingMatcher()).assertDoesNotExist()
         assertEquals(0, skipGuideCalls.get())
+        compose.onNode(hasText(label(R.string.elym_guide_later)) and hasClickAction()).performClick()
+        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        compose.onNode(hasText(label(R.string.elym_bg_setup_step_title)) and headingMatcher()).assertDoesNotExist()
+        compose.onNode(hasText(label(R.string.elym_guide_later)) and hasClickAction()).performClick()
+        compose.onNode(hasText(label(R.string.elym_guide_later)) and hasClickAction()).performClick()
+        waitForHeading(R.string.elym_persona)
+        compose.waitUntil(5_000) { skipGuideCalls.get() == 1 }
+        assertEquals(1, skipGuideCalls.get())
 
         // Completed setup must not force rerun even when optional permissions remain disabled,
         // and users can still reach background settings directly from Settings.
@@ -305,6 +312,8 @@ class T03SettingsRoutesUiTest {
         compose.onNode(hasText(label(R.string.elym_faq_setup_question)) and hasClickAction()).performClick()
         compose.onNodeWithText(label(R.string.elym_faq_open_setup)).performClick()
         waitForHeading(R.string.elym_guide_title)
+        compose.onNode(hasText(label(R.string.elym_bg_setup_step_title)) and headingMatcher()).assertDoesNotExist()
+        compose.onNode(hasText(label(R.string.elym_guide_next)) and hasClickAction()).performClick()
         compose.onNodeWithText(label(R.string.elym_bg_setup_skippable)).performScrollTo().assertIsDisplayed()
         compose.onNode(hasText(label(R.string.elym_guide_start_chat)) and hasClickAction())
             .assertIsDisplayed()
