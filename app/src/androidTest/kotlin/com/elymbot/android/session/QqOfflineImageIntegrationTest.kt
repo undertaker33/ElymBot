@@ -25,10 +25,13 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +50,142 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class QqOfflineImageIntegrationTest {
+    @Test
+    fun liveAndBackfillOverlapIsIdempotentOnRoom() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val root = File(context.cacheDir, "qq-overlap-" + UUID.randomUUID())
+        val db = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java).build()
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        try {
+            root.mkdirs()
+            db.personaDao().insert(
+                PersonaEntity(
+                    id = "persona", name = "Test", description = "", tagsValue = "", prompt = "",
+                    favorite = false, coverPath = null, atlasTile = 0, coverX = 0f, coverY = 0f,
+                    avatarX = 0f, avatarY = 0f, sortOrder = 0,
+                ),
+            )
+            val repository = ElymBotDataRepository(
+                context, db, assets = PrivateAssetStore(context, root = File(root, "assets")),
+                historyStore = JsonlSessionHistoryStore(File(root, "history")),
+            )
+            repository.initialize()
+            db.modelConfigurationDao().upsertService(
+                ModelServiceEntity("service", "test", "Test", "https://example.invalid/v1", "text", "[]"),
+            )
+            db.modelConfigurationDao().upsertAssignment(ModelAssignmentEntity(ModelRole.Text.name, "service", "text"))
+            val image = png(0xffff0000.toInt())
+            val identity = ToolInstallationIdentity("qq", "installation")
+            val handle = NumericQqHandle(
+                PlatformMessageNotificationProducerTest.FakeQqPlatformHandle(
+                    QqPlatformSettings(whitelistEnabled = true, allowedPrivateUserIds = setOf("10")),
+                    mapOf("image" to image),
+                ),
+            )
+            val runtime = HoldingRuntime()
+            val notifications = CopyOnWriteArrayList<PlatformMessageNotificationEvent>()
+            val service = ElymBotSessionService(
+                context = context, repository = repository,
+                connectionProvider = RoomModelServiceConnectionProvider(repository),
+                modelGateway = RecordingVisionGateway(image, image), agentRuntime = runtime,
+                commandParser = DefaultSlashCommandParser(), scope = scope,
+                platformInboundRuntimeAccess = PlatformMessageNotificationProducerTest.FakePlatformInboundRuntimeAccess(identity, handle),
+                notificationEventSink = { notifications += it },
+            )
+            val sink = service.HostPlatformInboundSink(identity, "qq", handle.state)
+            val resolver = QqHistoryScopeResolver(
+                identity, db, { it == identity }, handle.state, handle.settings,
+            ) { conversation, actor, visibility, settings ->
+                visibility == "PRIVATE" && conversation == "private:$actor" && actor in settings.allowedPrivateUserIds
+            }
+            val route = MessageRoute("qq", "private:10", "123456", "10")
+            val now = System.currentTimeMillis() - 60_000
+            fun live(id: String, withImage: Boolean) = PlatformInboundEnvelope(
+                AgentMessage(
+                    messageId = id, createdAtEpochMillis = now,
+                    origin = route, target = route,
+                    segments = buildList {
+                        add(AgentMessageSegment.Text("synthetic"))
+                        if (withImage) add(AgentMessageSegment.Image(MediaResourceReference("image", "image/png")))
+                    },
+                ),
+                PlatformInboundProcessing.TRIGGER_AGENT, PlatformHistoryVisibility.PRIVATE,
+            )
+            fun contextOnly(envelope: PlatformInboundEnvelope) = envelope.copy(
+                message = envelope.message.copy(target = null),
+                processing = PlatformInboundProcessing.CONTEXT_ONLY,
+            )
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(live("seed", false)))
+            val seed = withTimeout(10_000) { runtime.requests.receive() }
+            seed.release.complete(Unit)
+            withTimeout(10_000) {
+                while (db.turnDao().latest(seed.request.sessionId)?.status != "COMPLETED") delay(10)
+            }
+            notifications.clear()
+            for (historyFirst in listOf(true, false)) {
+                val snapshot = resolver.historyScopeSnapshot()
+                assertTrue(snapshot.policyRevision.isNotBlank())
+                val envelope = live(if (historyFirst) "history-first" else "live-first", true)
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                handle.beforeCopy = {
+                    entered.complete(Unit)
+                    release.await()
+                }
+                coroutineScope {
+                    suspend fun accept(history: Boolean) = if (history) {
+                        sink.accept(contextOnly(envelope), PlatformInboundSource.BACKFILL, snapshot.policyRevision)
+                    } else sink.accept(envelope)
+                    val first = async(start = CoroutineStart.UNDISPATCHED) { accept(historyFirst) }
+                    withTimeout(10_000) { entered.await() }
+                    val second = async(start = CoroutineStart.UNDISPATCHED) { accept(!historyFirst) }
+                    release.complete(Unit)
+                    assertEquals(PlatformInboundResult.Accepted, withTimeout(10_000) { first.await() })
+                    val secondResult = withTimeout(10_000) { second.await() }
+                    if (historyFirst) {
+                        assertEquals(PlatformInboundResult.Accepted, secondResult)
+                    } else {
+                        // A live admission may refresh the binding revision before backfill.
+                        val current = resolver.historyScopeSnapshot()
+                        assertEquals(
+                            if (current.policyRevision == snapshot.policyRevision) PlatformInboundResult.Duplicate
+                            else PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
+                            secondResult,
+                        )
+                    }
+                }
+                handle.beforeCopy = {}
+                val request = withTimeout(10_000) { runtime.requests.receive() }
+                assertEquals(envelope.message.messageId, request.request.turnInitiator?.messageId)
+                request.release.complete(Unit)
+                withTimeout(10_000) {
+                    while (db.turnDao().latest(request.request.sessionId)?.status != "COMPLETED") delay(10)
+                }
+                // Reconnect replaces the ingress sink while retaining the host and Room.
+                val reconnectedSink = service.HostPlatformInboundSink(identity, "qq", handle.state)
+                val current = resolver.historyScopeSnapshot()
+                assertEquals(PlatformInboundResult.Duplicate, reconnectedSink.accept(envelope))
+                assertEquals(
+                    PlatformInboundResult.Duplicate,
+                    reconnectedSink.accept(contextOnly(envelope), PlatformInboundSource.BACKFILL, current.policyRevision),
+                )
+                val row = requireNotNull(db.platformRouteDao().getInbound(
+                    "qq", "qq", "123456", "private:10", requireNotNull(envelope.message.messageId),
+                ))
+                assertEquals("TRIGGER_AGENT", row.processing)
+                assertEquals(1, notifications.count { it.eventId == row.id })
+                assertTrue(runtime.requests.tryReceive().isFailure)
+            }
+            assertEquals(2, notifications.size)
+            assertTrue(runtime.controls.isEmpty())
+        } finally {
+            job.cancelAndJoin()
+            db.close()
+            root.deleteRecursively()
+        }
+    }
+
     @Test
     fun authorizedBackfillIsProjectedInOrderAndOriginalImagesAreReauthorized() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -381,8 +520,17 @@ class QqOfflineImageIntegrationTest {
 
     private class NumericQqHandle(private val delegate: PlatformMessageNotificationProducerTest.FakeQqPlatformHandle) :
         PlatformPluginHandle by delegate, QqPlatformSettingsHandle by delegate {
+        @Volatile var beforeCopy: suspend () -> Unit = {}
         override val state = MutableStateFlow(PlatformRuntimeState(phase = PlatformRuntimePhase.CONNECTED, accountId = "123456"))
         override val toolSources get() = delegate.toolSources
+        override suspend fun copyMedia(
+            reference: MediaResourceReference,
+            destination: java.io.OutputStream,
+            maxBytes: Long,
+        ): PlatformMediaReadResult {
+            beforeCopy()
+            return delegate.copyMedia(reference, destination, maxBytes)
+        }
         override fun close() = delegate.close()
     }
 
@@ -408,8 +556,17 @@ class QqOfflineImageIntegrationTest {
 
     private data class HeldRequest(val request: AgentRequest, val release: CompletableDeferred<Unit>)
 
-    private class HoldingRuntime : AgentRuntime {
+    private class HoldingRuntime : AgentRuntime, AgentRuntimeControl {
         val requests = Channel<HeldRequest>(Channel.UNLIMITED)
+        val controls = CopyOnWriteArrayList<AgentControlRequest>()
+        override suspend fun control(request: AgentControlRequest): AgentControlResult {
+            controls += request
+            return AgentControlResult.Rejected(AgentControlRejection.INVALID_STATE)
+        }
+        override suspend fun notifyAskUserReplyDelivered(
+            executionKey: AgentExecutionKey,
+            submissionMessageId: String,
+        ): AgentControlResult = AgentControlResult.Rejected(AgentControlRejection.INVALID_STATE)
         override fun run(request: AgentRequest) = flow {
             val held = HeldRequest(request, CompletableDeferred())
             emit(AgentEvent.Snapshot(AgentExecutionSnapshot(request.executionKey, AgentExecutionPhase.RUNNING)))
