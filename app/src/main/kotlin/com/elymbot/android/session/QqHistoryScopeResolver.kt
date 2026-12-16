@@ -25,7 +25,7 @@ internal class QqHistoryScopeResolver(
     private val isInstallationActive: (ToolInstallationIdentity) -> Boolean = { false },
     private val runtimeState: StateFlow<PlatformRuntimeState>,
     private val settingsState: StateFlow<QqPlatformSettingsSnapshot>,
-    private val accountScoped: Boolean = false,
+    private val accountScopedSettings: Boolean = false,
     private val inboundPolicyAllows: (
         conversationId: String,
         actorId: String,
@@ -79,7 +79,7 @@ internal class QqHistoryScopeResolver(
 
     private suspend fun readRoomSnapshot(live: LiveState): RoomSnapshot {
         val routes = database.platformRouteDao()
-        val owner = routes.getOwnerBinding(identity.pluginId, identity.instanceId, live.accountId)
+        val owner = routes.getOwnerBinding(identity, live.accountId)
         val ownerBindings = routes.listOwnerBindings(identity.pluginId)
         val main = database.conversationDao().getMain()
         val mainIsValid = database.conversationDao().countMain() == 1 &&
@@ -97,7 +97,7 @@ internal class QqHistoryScopeResolver(
             dedicatedBindings.forEach { binding -> binding.toDedicatedCandidate(live)?.let(::add) }
         }.filter { candidate ->
             !(candidate.privatePeerId?.let { actor ->
-                hasStaleAutomaticOwnerGrant(ownerBindings, identity, live.accountId, actor, candidate.route.conversationId, accountScoped)
+                hasStaleAutomaticOwnerGrant(ownerBindings, identity, live.accountId, actor, candidate.route.conversationId, accountScopedSettings)
             } ?: false) &&
                 inboundPolicyAllows(
                     candidate.route.conversationId,

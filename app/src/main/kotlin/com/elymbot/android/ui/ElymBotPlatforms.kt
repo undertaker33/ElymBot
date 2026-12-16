@@ -54,7 +54,6 @@ import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.PlatformStartupStage
-import com.elymbot.core.contract.QqAccountRecord
 import com.elymbot.core.contract.QqDirectoryResult
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformSettingsRejection
@@ -564,12 +563,6 @@ private val PlatformConnectionState.isRunningOrActive: Boolean
         PlatformRuntimePhase.CONNECTED,
     )
 
-private fun QqPlatformSettingsUiState.matchesAccount(runtime: PlatformRuntimeState?): Boolean {
-    val directory = accountManagement?.snapshot ?: return true
-    return runtime?.phase == PlatformRuntimePhase.CONNECTED && !runtime.accountId.isNullOrBlank() &&
-        runtime.accountId == directory.activeAccountId
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun QqPlatformPage(
@@ -584,6 +577,11 @@ internal fun QqPlatformPage(
 ) {
     var working by remember(sessionId) { mutableStateOf(false) }
     var failure by remember(sessionId) { mutableStateOf<PlatformUiFailure?>(null) }
+    var chooseBinding by remember(sessionId) { mutableStateOf(false) }
+    var confirmation by remember(sessionId) { mutableStateOf<QqConfirmation?>(null) }
+    var editingSettings by remember(sessionId) { mutableStateOf<QqPlatformSettingsSnapshot?>(null) }
+    var settingsFailure by remember(sessionId) { mutableStateOf<PlatformUiFailure?>(null) }
+    var settingsRejection by remember(sessionId) { mutableStateOf<QqPlatformSettingsRejection?>(null) }
     var helpTopic by remember(sessionId) { mutableStateOf<QqHelpTopic?>(null) }
     val runtime = connection?.runtime
     val phase = runtime?.phase
@@ -593,27 +591,12 @@ internal fun QqPlatformPage(
         startupActive = runtime?.isShowingStartupProgress() == true,
     )
     val account = runtime?.accountId
+    val binding = connection?.ownerBinding
     val platformPolicy = policyState?.takeIf { connection?.enabled == true && sessionId != null }
-    val accountReady = platformPolicy?.let { it.available && it.matchesAccount(runtime) } == true
-    val binding = if (platformPolicy?.accountManagement == null) {
-        connection?.ownerBinding?.takeIf { phase == PlatformRuntimePhase.CONNECTED && it.accountId == account }
-    } else {
-        platformPolicy.ownerBinding?.takeIf { accountReady && it.accountId == account }
-    }
-    val canBind = active && account != null && phase == PlatformRuntimePhase.CONNECTED &&
-        (platformPolicy?.accountManagement == null || accountReady)
-    val policy = platformPolicy?.snapshot?.takeIf { accountReady }
-    val commandPolicy = platformPolicy?.commandSettings?.takeIf { accountReady }
+    val availablePolicy = platformPolicy?.takeIf { it.available }
+    val policy = availablePolicy?.snapshot
+    val commandPolicy = availablePolicy?.commandSettings
     val autoLoginPolicy = platformPolicy?.autoLoginSettings
-    val management = platformPolicy?.accountManagement?.takeIf { current && active }
-    val accountKey = Triple(account, accountReady, platformPolicy?.accountManagement?.installationIdentity)
-    var chooseBinding by remember(sessionId, accountKey) { mutableStateOf(false) }
-    var confirmation by remember(sessionId, accountKey) { mutableStateOf<QqConfirmation?>(null) }
-    var editingSettings by remember(sessionId, accountKey) { mutableStateOf<QqPlatformSettingsSnapshot?>(null) }
-    var settingsFailure by remember(sessionId, accountKey) { mutableStateOf<PlatformUiFailure?>(null) }
-    var settingsRejection by remember(sessionId, accountKey) { mutableStateOf<QqPlatformSettingsRejection?>(null) }
-    var choosingAccount by remember(sessionId, management?.installationIdentity) { mutableStateOf(false) }
-    var removing by remember(sessionId, management, account, phase) { mutableStateOf<QqAccountRecord?>(null) }
     fun act(request: suspend ElymBotUiService.(String) -> PlatformUiActionResult) {
         if (!current || sessionId == null || working || !active) return
         working = true
@@ -675,9 +658,6 @@ internal fun QqPlatformPage(
                             }
                             Action(stringResource(loginLabel), { act { id -> refreshPlatformLogin(id, QqPluginId) } }, enabled = !working)
                         }
-                        if (management != null) {
-                            Action(stringResource(R.string.elym_qq_switch_account), { choosingAccount = true }, enabled = !working)
-                        }
                         if (account != null && (phase == PlatformRuntimePhase.CONNECTED || phase == PlatformRuntimePhase.FAILED)) {
                             Action(stringResource(R.string.elym_qq_reconnect), { act { id -> reconnectPlatform(id, QqPluginId) } }, enabled = !working)
                             Action(stringResource(R.string.elym_qq_logout), { confirmation = QqConfirmation.Logout }, enabled = !working)
@@ -689,7 +669,7 @@ internal fun QqPlatformPage(
                     if (!active && onPlugins != null) Action(stringResource(R.string.elym_faq_open_plugins), onPlugins)
                 }
             }
-            if (binding != null || canBind) {
+            if (binding != null || active && account != null && phase == PlatformRuntimePhase.CONNECTED) {
                 Section(
                     title = stringResource(R.string.elym_qq_binding),
                     scopeBadge = { RuleScopeBadge(qqOnly = false) },
@@ -702,6 +682,7 @@ internal fun QqPlatformPage(
                             Text(stringResource(R.string.elym_qq_binding_values, binding.accountId, binding.userId), color = Ink)
                             if (!binding.activeInstallation) Text(stringResource(R.string.elym_qq_binding_inactive), color = Muted)
                         }
+                        val canBind = active && account != null && phase == PlatformRuntimePhase.CONNECTED
                         val canUnbind = binding != null && active
                         if (canBind || canUnbind) {
                             FlowRow(
@@ -814,7 +795,7 @@ internal fun QqPlatformPage(
             }
         }
     }
-    if (current && canBind && account != null && sessionId != null && chooseBinding) {
+    if (current && active && account != null && sessionId != null && chooseBinding) {
         val activeSession = checkNotNull(sessionId)
         var userId by remember(account) { mutableStateOf("") }
         var friendsResult by remember(account) { mutableStateOf<QqDirectoryResult?>(null) }
@@ -847,60 +828,11 @@ internal fun QqPlatformPage(
             }, primary = true, enabled = !working && userId.isNotBlank())
         }
     }
-    if (management != null && choosingAccount) {
-        val directory = management.snapshot
-        val installation = management.installationIdentity
-        val currentAccount = directory.activeAccountId ?: account?.takeIf { phase == PlatformRuntimePhase.CONNECTED }
-        val target = removing
-        if (target == null) {
-            Sheet(stringResource(R.string.elym_qq_switch_account), { choosingAccount = false }) {
-                Action(stringResource(R.string.elym_qq_add_qr), {
-                    choosingAccount = false
-                    act { id -> addQqAccountByQr(id, installation, directory.revision) }
-                }, primary = true, enabled = !working)
-                directory.accounts.forEach { record ->
-                    HorizontalDivider(color = Line)
-                    if (record.accountId == currentAccount) {
-                        Text(stringResource(R.string.elym_qq_current_account, record.accountId), color = Ink)
-                    } else {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Action(stringResource(R.string.elym_qq_account, record.accountId), {
-                                choosingAccount = false
-                                act { id -> switchQqAccount(id, installation, record.recordId, directory.revision) }
-                            }, enabled = !working)
-                            Action(stringResource(R.string.elym_qq_remove_record), { removing = record },
-                                danger = true, enabled = !working)
-                        }
-                    }
-                }
-            }
-        } else {
-            ElymDialog(
-                onDismissRequest = { removing = null },
-                title = stringResource(R.string.elym_qq_account, target.accountId),
-                message = stringResource(R.string.elym_qq_remove_local, target.accountId),
-                confirmLabel = stringResource(R.string.elym_qq_remove_record),
-                onConfirm = {
-                    choosingAccount = false
-                    removing = null
-                    act { id -> removeQqAccountRecord(id, installation, target.recordId, directory.revision) }
-                },
-                confirmDanger = true,
-                dismissLabel = stringResource(R.string.elym_cancel),
-                onDismissAction = { removing = null },
-            )
-        }
-    }
     confirmation?.takeIf { current && active }?.let { requested ->
         ElymDialog(
             onDismissRequest = { confirmation = null },
             title = stringResource(requested.label),
-            message = if (requested == QqConfirmation.Logout && management != null) {
-                stringResource(R.string.elym_qq_logout_effect)
-            } else null,
+            message = if (requested == QqConfirmation.Logout) stringResource(R.string.elym_qq_logout_effect) else null,
             confirmLabel = stringResource(requested.label),
             onConfirm = {
                 confirmation = null
@@ -943,7 +875,7 @@ internal fun QqRulesScreen(
     back: () -> Unit,
     policyState: QqPlatformSettingsUiState?,
 ) {
-    val availablePolicy = policyState?.takeIf { it.available && it.matchesAccount(connection?.runtime) }
+    val availablePolicy = policyState?.takeIf { it.available }
     val snapshot = availablePolicy?.snapshot
 
     if (snapshot == null || sessionId == null || connection?.enabled != true ||
@@ -962,10 +894,7 @@ internal fun QqRulesScreen(
         return
     }
 
-    key(
-        sessionId, availablePolicy.commandSettings?.installationIdentity,
-        availablePolicy.accountManagement?.installationIdentity, availablePolicy.accountManagement?.snapshot?.activeAccountId,
-    ) {
+    key(sessionId, availablePolicy.commandSettings?.installationIdentity) {
         var original by remember { mutableStateOf(snapshot) }
         var working by remember { mutableStateOf(false) }
         var failure by remember { mutableStateOf<PlatformUiFailure?>(null) }

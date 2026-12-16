@@ -5,26 +5,34 @@ import com.elymbot.android.data.PlatformRouteDao
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.PlatformRuntimePhase
-import com.elymbot.core.contract.QqAccountManagementHandle
 
 /** Look up only the binding belonging to the verified account and this installation. */
 internal suspend fun PlatformRouteDao.getOwnerBinding(
     identity: ToolInstallationIdentity,
     accountId: String?,
 ): PlatformOwnerBindingEntity? = accountId?.takeIf(String::isNotBlank)?.let {
-    getOwnerBinding(identity.pluginId, identity.instanceId, it)
+    val binding = getOwnerBinding(identity.pluginId, identity.instanceId, it) ?: return@let null
+    if (!binding.ownerBound) return@let binding
+    val latest = listOwnerBindings(identity.pluginId).currentOwnerBinding()
+    binding.takeIf { row -> row == latest }
+}
+
+/** A legacy database may contain multiple rows. Ambiguous grants remain inactive. */
+internal fun List<PlatformOwnerBindingEntity>.currentOwnerBinding(): PlatformOwnerBindingEntity? {
+    val bound = filter { it.ownerBound }
+    val latest = bound.maxOfOrNull { it.updatedAtEpochMillis } ?: return null
+    return bound.singleOrNull { it.updatedAtEpochMillis == latest }
 }
 
 internal suspend fun PlatformRouteDao.deleteOwnerBinding(binding: PlatformOwnerBindingEntity): Int =
     deleteOwnerBinding(binding.pluginId, binding.installationInstanceId, binding.accountId)
 
-/** The directory selection alone cannot establish a logged-in account. */
+/** Only a connected platform state establishes the current account. */
 internal fun PlatformPluginHandle.verifiedQqAccountId(): String? {
     val runtime = state.value
     val account = runtime.accountId?.takeIf { runtime.phase == PlatformRuntimePhase.CONNECTED && it.isNotBlank() }
         ?: return null
-    val directory = (this as? QqAccountManagementHandle)?.accountDirectory?.value
-    return account.takeIf { directory == null || directory.activeAccountId == account }
+    return account
 }
 
 /** An automatically granted peer cannot outlive the binding that justified that grant. */
@@ -34,13 +42,14 @@ internal fun hasStaleAutomaticOwnerGrant(
     accountId: String,
     actorId: String,
     conversationId: String,
-    accountScoped: Boolean,
+    accountScopedSettings: Boolean,
 ): Boolean {
     val grants = bindings.filter {
-        it.autoGrantedPrivatePermission && it.actorId == actorId && (!accountScoped || it.accountId == accountId)
+        it.autoGrantedPrivatePermission && it.actorId == actorId && (!accountScopedSettings || it.accountId == accountId)
     }
     if (grants.isEmpty()) return false
-    return bindings.none {
+    val current = bindings.currentOwnerBinding()
+    return current == null || !current.let {
         it.ownerBound && it.pluginId == identity.pluginId && it.installationInstanceId == identity.instanceId &&
             it.accountId == accountId && it.actorId == actorId && it.conversationId == conversationId
     }

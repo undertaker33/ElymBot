@@ -41,12 +41,7 @@
     <string name="elym_qq_refresh_login">刷新登录二维码</string>
     <string name="elym_qq_login">登录 QQ</string>
     <string name="elym_qq_reconnect">重新连接</string>
-    <string name="elym_qq_switch_account">切换账号</string>
-    <string name="elym_qq_add_qr">扫码添加</string>
-    <string name="elym_qq_current_account">QQ %1$s · 当前账号</string>
-    <string name="elym_qq_remove_record">移除记录</string>
-    <string name="elym_qq_remove_local">将从 ElymBot 移除 QQ %1$s 的登录记录、QQ 配置和本人绑定。聊天记录会保留。</string>
-    <string name="elym_qq_logout_effect">退出后将停止当前会话，不再自动登录。登录记录和该账号的 QQ 配置会保留。</string>
+    <string name="elym_qq_logout_effect">退出后将停止当前会话，不再自动登录。</string>
     <string name="elym_qq_logout">退出登录</string>
     <string name="elym_qq_binding">主会话私聊绑定</string>
     <string name="elym_qq_binding_values">登录账号 %1$s · 私聊对方 %2$s</string>

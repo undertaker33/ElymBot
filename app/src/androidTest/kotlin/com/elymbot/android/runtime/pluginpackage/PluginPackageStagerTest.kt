@@ -221,6 +221,29 @@ class PluginPackageStagerTest {
     }
 
     @Test
+    fun unavailableInstalledPluginCanBeReplacedByVerifiedUpdate() = withPackageFixture { fixture ->
+        val manager = PluginRuntimeManager(context)
+        try {
+            runBlocking {
+                manager.restore { null }
+                System.setProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY, "true")
+                val initial = manager.install(fixture.createPackage(readTestDex()), fixture.expectation())
+                assertEquals(PluginInstanceAvailability.UNAVAILABLE, initial.availability)
+                System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+                val update = fixture.createPackage(readTestDex(), version = "2.0.0")
+                val installed = manager.install(update, fixture.expectation(version = "2.0.0"))
+                assertEquals(PluginInstanceAvailability.ACTIVE, installed.availability)
+                assertEquals("2.0.0", installed.version)
+                assertTrue(installed.installationIdentity != initial.installationIdentity)
+                assertTrue(manager.isActive(installed.installationIdentity))
+            }
+        } finally {
+            System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+            runBlocking { if (manager.isRestorationComplete) manager.uninstall(PLUGIN_ID, deleteData = true) }
+        }
+    }
+
+    @Test
     fun loadsRealDexRetriesUnavailableFirstInstallAndRestoresHostIdentity() = withPackageFixture { fixture ->
         System.clearProperty(SYNTHETIC_CLOSED_INSTANCE_PROPERTY)
         System.clearProperty(SYNTHETIC_PREPARED_INSTANCE_PROPERTY)

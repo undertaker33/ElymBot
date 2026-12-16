@@ -136,23 +136,6 @@ interface ElymBotUiService {
     ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
     suspend fun unbindQqOwnerPrivate(sessionId: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-    suspend fun switchQqAccount(
-        sessionId: String,
-        expectedInstallation: ToolInstallationIdentity,
-        recordId: String,
-        expectedRevision: Long,
-    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-    suspend fun addQqAccountByQr(
-        sessionId: String,
-        expectedInstallation: ToolInstallationIdentity,
-        expectedRevision: Long,
-    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-    suspend fun removeQqAccountRecord(
-        sessionId: String,
-        expectedInstallation: ToolInstallationIdentity,
-        recordId: String,
-        expectedRevision: Long,
-    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
     suspend fun updateQqPlatformSettings(
         sessionId: String,
         expectedRevision: Long,
@@ -467,12 +450,6 @@ data class QqPlatformSettingsUiState(
     val ownerBinding: QqOwnerBinding? = null,
     val commandSettings: QqPlatformCommandSettingsUiState? = null,
     val autoLoginSettings: QqPlatformAutoLoginSettingsUiState? = null,
-    val accountManagement: QqAccountManagementUiState? = null,
-)
-
-data class QqAccountManagementUiState(
-    val installationIdentity: ToolInstallationIdentity,
-    val snapshot: com.elymbot.core.contract.QqAccountDirectorySnapshot,
 )
 
 data class QqPlatformCommandSettingsUiState(

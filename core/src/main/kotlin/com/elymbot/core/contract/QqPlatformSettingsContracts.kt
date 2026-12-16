@@ -13,6 +13,9 @@ interface QqPlatformSettingsHandle : PluginHandle {
     ): QqPlatformSettingsUpdateResult
 }
 
+/** Settings and command policy are selected by the verified QQ account. */
+interface QqAccountScopedSettingsHandle : QqPlatformSettingsHandle
+
 /** Optional QQ login preference; plugins without this capability keep the existing auto-login behavior. */
 interface QqAutoLoginSettingsHandle : PluginHandle {
     val autoLoginSettings: StateFlow<QqAutoLoginSettingsSnapshot>

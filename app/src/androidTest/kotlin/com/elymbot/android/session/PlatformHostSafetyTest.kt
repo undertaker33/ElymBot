@@ -42,7 +42,6 @@ import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.QqPlatformSettings
-import com.elymbot.core.contract.QqAccountActionResult
 import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
@@ -83,31 +82,15 @@ class PlatformHostSafetyTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
 
     @Test
-    fun accountSwitchOutcomesPreserveEachInstallationAccountBinding() = runBlocking {
+    fun ownerBindingsRemainScopedToInstallationAndAccount() = runBlocking {
         val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
             .allowMainThreadQueries().build()
-        val assetsRoot = File(context.cacheDir, "qq-account-boundary-${System.nanoTime()}")
-        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
-        repository.initialize()
-        val job = SupervisorJob()
-        val service = ElymBotSessionService(
-            context = context,
-            repository = repository,
-            connectionProvider = RoomModelServiceConnectionProvider(repository),
-            modelGateway = UnusedModelGateway,
-            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
-            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
-            scope = CoroutineScope(job + Dispatchers.IO),
-        )
         val routes = database.platformRouteDao()
         val first = PlatformOwnerBindingEntity("qq", "instance-1", "qq", "account-a", "private:a", "a", updatedAtEpochMillis = 1)
         val second = PlatformOwnerBindingEntity("qq", "instance-1", "qq", "account-b", "private:b", "b", updatedAtEpochMillis = 1)
         try {
             routes.upsertOwnerBinding(first)
             routes.upsertOwnerBinding(second)
-            service.completeQqAccountAction(QqAccountActionResult.Conflict)
-            service.completeQqAccountAction(QqAccountActionResult.Rejected)
-            service.completeQqAccountAction(QqAccountActionResult.Accepted)
             assertEquals(first, routes.getOwnerBinding("qq", "instance-1", "account-a"))
             assertEquals(second, routes.getOwnerBinding("qq", "instance-1", "account-b"))
             assertNull(routes.getOwnerBinding("qq", "instance-2", "account-a"))
@@ -115,11 +98,7 @@ class PlatformHostSafetyTest {
             assertEquals(first, routes.getOwnerBinding("qq", "instance-1", "account-a"))
             assertNull(routes.getOwnerBinding("qq", "instance-1", "account-b"))
         } finally {
-            withContext(NonCancellable) {
-                job.cancelAndJoin()
-                database.close()
-                assetsRoot.deleteRecursively()
-            }
+            database.close()
         }
     }
 

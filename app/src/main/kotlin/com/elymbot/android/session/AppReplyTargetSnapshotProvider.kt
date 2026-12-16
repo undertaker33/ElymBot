@@ -12,7 +12,7 @@ import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsHandle
-import com.elymbot.core.contract.QqAccountManagementHandle
+import com.elymbot.core.contract.QqAccountScopedSettingsHandle
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.nio.charset.StandardCharsets
@@ -169,11 +169,11 @@ internal class AppReplyTargetSnapshotProvider(
             val actor = origin.actorId
             if (origin.conversationId.startsWith("private:") && actor != null && hasStaleAutomaticOwnerGrant(
                     database.platformRouteDao().listOwnerBindings(identity.pluginId), identity, accountId,
-                    actor, origin.conversationId, platform is QqAccountManagementHandle,
+                    actor, origin.conversationId, platform is QqAccountScopedSettingsHandle,
                 )
             ) return@withPlatform false
             platform.platformId == QQ_PLATFORM_ID &&
-                (platform !is QqAccountManagementHandle || platform.verifiedQqAccountId() == accountId) &&
+                platform.verifiedQqAccountId() == accountId &&
                 platformAccountGate(platform.state.value.accountId, accountId) != PlatformAccountGate.ACCOUNT_CHANGED &&
                 isAuthorizedQqReplyRoute(origin, target, settings.settings)
         } ?: false

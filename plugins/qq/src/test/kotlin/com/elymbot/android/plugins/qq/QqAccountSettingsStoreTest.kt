@@ -14,7 +14,7 @@ import org.junit.Test
 
 class QqAccountSettingsStoreTest {
     @Test
-    fun migratesOnlyTrustedAccountAndKeepsRevisionsAndDeletionIsolated() = runBlocking {
+    fun migratesOnlyTrustedAccountAndKeepsRevisionsIsolated() = runBlocking {
         val directory = Files.createTempDirectory("qq-account-policy").toFile()
         try {
             val legacy = QqPlatformSettingsStore(directory)
@@ -49,12 +49,9 @@ class QqAccountSettingsStoreTest {
             store.activate(checkNotNull(store.prepareAccount("1000")))
             assertEquals(policy, store.settings.value.settings)
             store.deactivate()
-            assertTrue(store.stageRemoval("1000"))
-            assertNull(store.prepareAccount("1000"))
-            assertTrue(store.finishRemoval("1000", committed = true))
             val reopened = QqAccountSettingsStore(directory, "1000")
             reopened.activate(checkNotNull(reopened.prepareAccount("1000")))
-            assertEquals(QqPlatformSettings(), reopened.settings.value.settings)
+            assertEquals(policy, reopened.settings.value.settings)
             reopened.deactivate()
             reopened.activate(checkNotNull(reopened.prepareAccount("2000")))
             assertEquals(other, reopened.settings.value.settings)
@@ -82,26 +79,4 @@ class QqAccountSettingsStoreTest {
         }
     }
 
-    @Test
-    fun interruptedRemovalRollsBackOrCompletesFromTheLoginDirectory() = runBlocking {
-        val directory = Files.createTempDirectory("qq-policy-removal").toFile()
-        try {
-            val store = QqAccountSettingsStore(directory, null)
-            store.activate(checkNotNull(store.prepareAccount("1000")))
-            val policy = QqPlatformSettings(adminUserIds = setOf("3000"))
-            assertTrue(store.updateSettings(store.settings.value.revision, policy) is QqPlatformSettingsUpdateResult.Saved)
-            store.deactivate()
-            assertTrue(store.stageRemoval("1000"))
-            val rolledBack = QqAccountSettingsStore(directory, null, setOf("1000"))
-            rolledBack.activate(checkNotNull(rolledBack.prepareAccount("1000")))
-            assertEquals(policy, rolledBack.settings.value.settings)
-            rolledBack.deactivate()
-            assertTrue(rolledBack.stageRemoval("1000"))
-            val committed = QqAccountSettingsStore(directory, null, emptySet())
-            committed.activate(checkNotNull(committed.prepareAccount("1000")))
-            assertEquals(QqPlatformSettings(), committed.settings.value.settings)
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
 }

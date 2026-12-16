@@ -19,7 +19,7 @@
 - `v0.3.0-alpha.3` 提供聊天暂停与继续、工具进度、历史分页和来源权限设置，支持纯文本选字与全文复制。设置中可切换语言，问题诊断支持本地预检和导出。见[更新说明](../../updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)。
 - JSONL 存储是当前分支的会话历史来源，Room 保存配置和会话状态。聊天从近期消息开始，向上翻看可加载更早记录。见 [ElymBotSessionService](../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) 与 [JsonlSessionHistoryStore](../../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt)。
 - App 主会话和已绑定的本人 QQ 私聊可在获得授权后直接管理定时任务。Stable 计划整合这些改进，真实 QQ 登录、在线收发与后台恢复仍须完成验收。
-- Stable 在研的多账号入口支持切换已验证记录和扫码添加，同一时间仅登录一个账号。同一插件安装内，规则和本人绑定随已核验账号保存，自动登录开关由所有账号共用。退出登录保留配置，移除记录清除该账号的登录记录、QQ 配置和本人绑定，保留聊天与其他账号。旧插件保留原登录入口。候选真机已验证扫码添加及新账号权限隔离，切回原账号失败，恢复与移除仍待验收。
+- Stable 在研的 QQ 保留单账号登录态、自动与手动登录、扫码及退出。显式退出阻止自动重登，账号变化撤销旧绑定和自动授权。多账号切换方案已撤销。真实登录与后台恢复仍待验收。
 
 ## 后续计划或待定
 

@@ -1,8 +1,6 @@
 package com.elymbot.android.session
 
 import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
-import com.elymbot.core.contract.QqAccountDirectorySnapshot
-import com.elymbot.core.contract.QqAccountRecord
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
 import com.elymbot.core.contract.ToolInstallationIdentity
@@ -20,22 +18,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class QqPlatformSettingsProjectionTest {
-    @Test
-    fun projectsAccountDirectoryOnlyForCapableInstallations() = runBlocking {
-        val identity = ToolInstallationIdentity("qq", "installation-1")
-        val settings = flowOf(QqPlatformSettingsSnapshot(1, QqPlatformSettings()))
-        val accounts = MutableStateFlow(
-            QqAccountDirectorySnapshot(1, listOf(QqAccountRecord("record-1", "1000")), "1000"),
-        )
-        val runtime = flowOf(PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "1000"))
-        val host = projectQqPlatformSettings(identity, true, emptyList(), runtime, settings, flowOf(null), flowOf(null), accounts)
-        assertEquals(identity, host.first().accountManagement?.installationIdentity)
-        accounts.value = accounts.value.copy(revision = 2, activeAccountId = null)
-        assertEquals(accounts.value, host.first().accountManagement?.snapshot)
-        assertNull(projectQqPlatformSettings(identity, true, emptyList(), runtime, settings, flowOf(null), flowOf(null))
-            .first().accountManagement)
-    }
-
     @Test
     fun hostProjectsIndependentAutoLoginChangesAndOptionalLegacyCapability() = runBlocking {
         val identity = ToolInstallationIdentity("qq", "installation-1")
@@ -57,25 +39,17 @@ class QqPlatformSettingsProjectionTest {
     fun projectsOnlyTheVerifiedAccountOfTheSameInstallation() = runBlocking {
         val identity = ToolInstallationIdentity("qq", "installation-1")
         val runtime = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "a"))
-        val directory = MutableStateFlow(QqAccountDirectorySnapshot(1, emptyList(), "a"))
         val owners = listOf(
-            PlatformOwnerBindingEntity("qq", "installation-1", "qq", "a", "private:x", "x", updatedAtEpochMillis = 1),
-            PlatformOwnerBindingEntity("qq", "installation-1", "qq", "b", "private:y", "y", updatedAtEpochMillis = 1),
+            PlatformOwnerBindingEntity("qq", "installation-1", "qq", "a", "private:x", "x", updatedAtEpochMillis = 2),
             PlatformOwnerBindingEntity("qq", "other-installation", "qq", "b", "private:z", "z", updatedAtEpochMillis = 1),
         )
         val host = projectQqPlatformSettings(identity, true, owners, runtime,
-            flowOf(QqPlatformSettingsSnapshot(1, QqPlatformSettings())), flowOf(null), flowOf(null), directory)
+            flowOf(QqPlatformSettingsSnapshot(1, QqPlatformSettings())), flowOf(null), flowOf(null))
         assertEquals("x", host.first().ownerBinding?.userId)
         runtime.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "b")
         assertNull(host.first().ownerBinding)
-        assertNull(host.first().snapshot)
-        directory.value = directory.value.copy(revision = 2, activeAccountId = "b")
-        assertEquals("y", host.first().ownerBinding?.userId)
         runtime.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
         assertNull(host.first().ownerBinding)
-        runtime.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "a")
-        directory.value = directory.value.copy(revision = 3, activeAccountId = "a")
-        assertEquals("x", host.first().ownerBinding?.userId)
     }
 
     @Test
@@ -88,7 +62,7 @@ class QqPlatformSettingsProjectionTest {
         assertTrue(hasStaleAutomaticOwnerGrant(listOf(old), identity, "a", "x", "private:x", true))
         assertFalse(hasStaleAutomaticOwnerGrant(listOf(old), identity, "b", "x", "private:x", true))
         assertTrue(hasStaleAutomaticOwnerGrant(listOf(old), identity, "b", "x", "private:x", false))
-        val confirmed = old.copy(installationInstanceId = "current")
+        val confirmed = old.copy(installationInstanceId = "current", updatedAtEpochMillis = 2)
         assertFalse(hasStaleAutomaticOwnerGrant(listOf(old, confirmed), identity, "a", "x", "private:x", true))
         assertTrue(hasStaleAutomaticOwnerGrant(listOf(confirmed.copy(ownerBound = false)), identity, "a", "x", "private:x", true))
     }

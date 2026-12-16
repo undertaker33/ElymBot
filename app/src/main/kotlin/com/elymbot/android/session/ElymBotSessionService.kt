@@ -179,13 +179,11 @@ import com.elymbot.core.contract.QqPlatformCommandSettingsHandle
 import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformCommandSettingsUpdateResult
 import com.elymbot.core.contract.QqAutoLoginSettingsHandle
-import com.elymbot.core.contract.QqAccountActionResult
-import com.elymbot.core.contract.QqAccountDirectorySnapshot
-import com.elymbot.core.contract.QqAccountManagementHandle
 import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
 import com.elymbot.core.contract.QqAutoLoginSettingsUpdateResult
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsHandle
+import com.elymbot.core.contract.QqAccountScopedSettingsHandle
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
@@ -2011,9 +2009,9 @@ class ElymBotSessionService internal constructor(
                         enabled = projection.enabled,
                         availability = projection.availability,
                         runtime = runtimes[index],
-                        ownerBinding = projection.ownerBindings.singleOrNull { owner ->
+                        ownerBinding = projection.ownerBindings.currentOwnerBinding()?.takeIf { owner ->
                             val runtime = runtimes[index]
-                            runtime.phase == PlatformRuntimePhase.CONNECTED && owner.ownerBound &&
+                            runtime.phase == PlatformRuntimePhase.CONNECTED &&
                                 owner.installationInstanceId == projection.identity?.instanceId && owner.accountId == runtime.accountId
                         }?.toQqOwnerBinding(active = true),
                     )
@@ -2054,7 +2052,6 @@ class ElymBotSessionService internal constructor(
                                 settings = settings,
                                 commands = commandSettings ?: flowOf(null),
                                 autoLogin = autoLoginSettings ?: flowOf(null),
-                                accounts = activeQqAccountDirectory(identity) ?: flowOf(null),
                             )
                         }
                     }
@@ -2177,11 +2174,11 @@ class ElymBotSessionService internal constructor(
     }
 
     override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult =
-        platformAction(sessionId, pluginId) { _, handle -> handle.refreshLogin() }
+        platformAction(sessionId, pluginId) { handle -> handle.refreshLogin() }
 
     override suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
         awaitScheduledServiceReady()
-        val result = platformAction(sessionId, pluginId, markRunning = true) { _, handle -> handle.reconnect() }
+        val result = platformAction(sessionId, pluginId, markRunning = true) { handle -> handle.reconnect() }
         if (result == PlatformUiActionResult.Completed) {
             signalPlatformChanged()
             drainPlatformOutbox()
@@ -2189,149 +2186,8 @@ class ElymBotSessionService internal constructor(
         return result
     }
 
-    override suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
-        return platformAction(sessionId, pluginId) { identity, handle ->
-            handle.logout()
-            Unit
-        }
-    }
-
-    override suspend fun switchQqAccount(
-        sessionId: String,
-        expectedInstallation: ToolInstallationIdentity,
-        recordId: String,
-        expectedRevision: Long,
-    ): PlatformUiActionResult = qqAccountAction(sessionId, expectedInstallation, startPlatformOnAcceptance = true) {
-        val directory = it.accountDirectory.value
-        val record = directory.accounts.singleOrNull { record -> record.recordId == recordId }
-        when {
-            directory.revision != expectedRevision -> QqAccountActionResult.Conflict
-            record == null || record.accountId == directory.activeAccountId -> QqAccountActionResult.Rejected
-            else -> it.switchAccount(recordId, expectedRevision)
-        }
-    }
-
-    override suspend fun addQqAccountByQr(
-        sessionId: String,
-        expectedInstallation: ToolInstallationIdentity,
-        expectedRevision: Long,
-    ): PlatformUiActionResult = qqAccountAction(sessionId, expectedInstallation, startPlatformOnAcceptance = true) {
-        it.addAccountByQr(expectedRevision)
-    }
-
-    override suspend fun removeQqAccountRecord(
-        sessionId: String,
-        expectedInstallation: ToolInstallationIdentity,
-        recordId: String,
-        expectedRevision: Long,
-    ): PlatformUiActionResult = qqAccountAction(
-        sessionId, expectedInstallation, startPlatformOnAcceptance = false,
-        removal = recordId to expectedRevision,
-    ) { it.removeAccountRecord(recordId, expectedRevision) }
-
-    private suspend fun qqAccountAction(
-        sessionId: String,
-        identity: ToolInstallationIdentity,
-        startPlatformOnAcceptance: Boolean,
-        removal: Pair<String, Long>? = null,
-        action: suspend (QqAccountManagementHandle) -> QqAccountActionResult,
-    ): PlatformUiActionResult {
-        if (!isAuthorizedMainSession(sessionId)) {
-            return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
-        }
-        if (identity.pluginId != QQ_PLATFORM_ID) return PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-        return try {
-            var startAfterAcceptance = false
-            val result = platformOperationLocks.computeIfAbsent(QQ_PLATFORM_ID) { Mutex() }.withLock {
-                pluginRuntimeManager?.withActivePluginHandle(
-                pluginId = QQ_PLATFORM_ID,
-                installationIdentity = identity,
-                handleType = QqAccountManagementHandle::class.java,
-            ) { handle ->
-                if (!isAuthorizedMainSession(sessionId)) {
-                    return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
-                }
-                val settings = handle as? QqPlatformSettingsHandle
-                    ?: return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-                val platform = handle as? PlatformPluginHandle
-                    ?: return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-                val wasStopped = platform.state.value.phase !in PLATFORM_START_IN_PROGRESS_PHASES
-                val routes = repository.database.platformRouteDao()
-                val removedBinding = if (removal != null) {
-                    val directory = handle.accountDirectory.value
-                    if (directory.revision != removal.second) {
-                        return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
-                    }
-                    val record = directory.accounts.singleOrNull { it.recordId == removal.first }
-                        ?: return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
-                    if (record.accountId == directory.activeAccountId || record.accountId == platform.state.value.accountId) {
-                        return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
-                    }
-                    routes.getOwnerBinding(identity, record.accountId)
-                } else null
-                val actionResult = if (removal == null) {
-                    action(handle)
-                } else {
-                    // Once isolation begins, finish the local removal and reconciliation even if the caller cancels.
-                    currentCoroutineContext().ensureActive()
-                    withContext(NonCancellable) {
-                        val markedAt = System.currentTimeMillis()
-                        if (removedBinding?.ownerBound == true) {
-                            routes.markOwnerUnbound(
-                                removedBinding.pluginId, removedBinding.installationInstanceId, removedBinding.accountId,
-                                autoGrantedPrivatePermission = removedBinding.autoGrantedPrivatePermission,
-                                now = markedAt,
-                            )
-                        }
-                        val result = action(handle)
-                        if (removedBinding != null && removedBinding.ownerBound) {
-                            repository.database.withTransaction {
-                                val live = routes.getOwnerBinding(removedBinding.pluginId, removedBinding.installationInstanceId, removedBinding.accountId)
-                                if (live != null && !live.ownerBound && live.actorId == removedBinding.actorId &&
-                                    live.updatedAtEpochMillis == markedAt
-                                ) {
-                                    if (result == QqAccountActionResult.Accepted) routes.deleteOwnerBinding(live)
-                                    else routes.upsertOwnerBinding(removedBinding)
-                                }
-                            }
-                        } else if (result == QqAccountActionResult.Accepted && removedBinding != null) {
-                            routes.deleteOwnerBinding(removedBinding)
-                        }
-                        result
-                    }
-                }
-                val outcome = completeQqAccountAction(actionResult)
-                if (outcome == PlatformUiActionResult.Completed && startPlatformOnAcceptance) {
-                    if (!savePlatformRunIntent(QQ_PLATFORM_ID, identity)) {
-                        withContext(NonCancellable) { platform.stop() }
-                        return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.RuntimeFailure)
-                    }
-                    observePlatformAccount(identity, platform.state)
-                    startAfterAcceptance = wasStopped
-                }
-                outcome
-            } ?: PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-            }
-            if (result == PlatformUiActionResult.Completed && startAfterAcceptance) {
-                val started = startActivePlatform(QQ_PLATFORM_ID, restoring = true)
-                if (started != PlatformUiActionResult.Completed) return started
-                drainAllPlatformInboundQueues()
-                drainPlatformOutbox()
-            }
-            signalPlatformChanged()
-            result
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            PlatformUiActionResult.Rejected(PlatformUiFailure.RuntimeFailure)
-        }
-    }
-
-    internal fun completeQqAccountAction(result: QqAccountActionResult): PlatformUiActionResult = when (result) {
-        QqAccountActionResult.Accepted -> PlatformUiActionResult.Completed
-        QqAccountActionResult.Conflict -> PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
-        QqAccountActionResult.Rejected -> PlatformUiActionResult.Rejected(PlatformUiFailure.RuntimeFailure)
-    }
+    override suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
+        platformAction(sessionId, pluginId) { handle -> handle.logout() }
 
     override suspend fun bindQqOwnerPrivate(
         sessionId: String,
@@ -2355,6 +2211,8 @@ class ElymBotSessionService internal constructor(
             ) { handle ->
                 if (handle.platformId != QQ_PLATFORM_ID) return@withActivePluginHandle false
                 val settings = handle as? QqPlatformSettingsHandle ?: return@withActivePluginHandle false
+                if (handle.verifiedQqAccountId() != normalizedAccount) return@withActivePluginHandle false
+                reconcileOwnerBinding(identity, normalizedAccount, settings)
                 if (handle.verifiedQqAccountId() != normalizedAccount) return@withActivePluginHandle false
                 persistOwnerBinding(identity, normalizedAccount, normalizedUser, settings)
             } ?: false
@@ -2540,7 +2398,8 @@ class ElymBotSessionService internal constructor(
     ): Boolean {
         if (!binding.autoGrantedPrivatePermission) return true
         val platform = settingsHandle as? PlatformPluginHandle
-        if (platform != null && platform.verifiedQqAccountId() != binding.accountId) return false
+        val currentAccount = platform?.verifiedQqAccountId() ?: return false
+        if (settingsHandle is QqAccountScopedSettingsHandle && currentAccount != binding.accountId) return false
         val current = settingsHandle.settings.value
         if (binding.actorId !in current.settings.allowedPrivateUserIds) return true
         val result = settingsHandle.updateSettings(
@@ -2568,11 +2427,12 @@ class ElymBotSessionService internal constructor(
         ) { platform ->
             val handle = platform as? QqPlatformSettingsHandle ?: return@withActivePluginHandle null
             editedAccount = platform.verifiedQqAccountId()
-            if (platform is QqAccountManagementHandle && editedAccount == null) return@withActivePluginHandle null
             handle.updateSettings(expectedRevision, settings)
         } ?: return QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.SettingsConflict)
         if (result is QqPlatformSettingsUpdateResult.Saved) {
-            val owner = repository.database.platformRouteDao().getOwnerBinding(identity, editedAccount)
+            val owner = repository.database.platformRouteDao().listOwnerBindings(identity.pluginId).currentOwnerBinding()?.takeIf {
+                it.installationInstanceId == identity.instanceId && (editedAccount == null || it.accountId == editedAccount)
+            }
             if (owner?.ownerBound == true && owner.autoGrantedPrivatePermission &&
                 owner.actorId !in result.snapshot.settings.allowedPrivateUserIds &&
                 owner.actorId !in result.snapshot.settings.allowedUserIds
@@ -2620,9 +2480,6 @@ class ElymBotSessionService internal constructor(
                 return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
             }
             val platform = handle as? PlatformPluginHandle
-            if (handle is QqAccountManagementHandle && platform?.verifiedQqAccountId() == null) {
-                return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
-            }
             when (handle.updateCommandSettings(expectedRevision, settings)) {
                 is QqPlatformCommandSettingsUpdateResult.Saved -> PlatformUiActionResult.Completed
                 is QqPlatformCommandSettingsUpdateResult.Conflict ->
@@ -2784,7 +2641,8 @@ class ElymBotSessionService internal constructor(
                                 ?.let { settings ->
                                     QqHistoryScopeResolver(
                                         identity, repository.database, manager::isActive, handle.state,
-                                        settings.settings, accountScoped = handle is QqAccountManagementHandle,
+                                        settings.settings,
+                                        accountScopedSettings = settings is QqAccountScopedSettingsHandle,
                                         inboundPolicyAllows = ::inboundPolicyAllows,
                                     )
                                 }
@@ -2857,15 +2715,61 @@ class ElymBotSessionService internal constructor(
 
     internal fun observePlatformAccount(identity: ToolInstallationIdentity, state: StateFlow<PlatformRuntimeState>) {
         val watcher = scope.launch {
-            state.map { it.phase to it.accountId }.distinctUntilChanged().collect {
+            state.map { it.phase to it.accountId }.distinctUntilChanged().collect { (phase, observedAccount) ->
                 if (!isInboundPlatformInstanceActive(identity)) return@collect
-                if (identity.pluginId == QQ_PLATFORM_ID) requestInvalidContextMediaCleanup()
+                if (identity.pluginId == QQ_PLATFORM_ID) {
+                    if (phase == PlatformRuntimePhase.CONNECTED && observedAccount != null) {
+                        platformOperationLocks.computeIfAbsent(QQ_PLATFORM_ID) { Mutex() }.withLock {
+                            withActiveInboundPlatformHandle(identity) { handle ->
+                                val settings = handle as? QqPlatformSettingsHandle ?: return@withActiveInboundPlatformHandle
+                                if (handle.verifiedQqAccountId() == observedAccount) {
+                                    reconcileOwnerBinding(identity, observedAccount, settings)
+                                }
+                            }
+                        }
+                    }
+                    requestInvalidContextMediaCleanup()
+                }
                 signalPlatformChanged()
                 platformDeliveryWake.update { it + 1L }
                 scope.launch { drainAllPlatformInboundQueues() }
             }
         }
         platformAccountObservers.put(identity.pluginId, watcher)?.cancel()
+    }
+
+    /** Retire old account or installation grants after a different account is verified. */
+    private suspend fun reconcileOwnerBinding(
+        identity: ToolInstallationIdentity,
+        accountId: String,
+        settings: QqPlatformSettingsHandle,
+    ) {
+        val platform = settings as? PlatformPluginHandle ?: return
+        if (platform.verifiedQqAccountId() != accountId) return
+        val routes = repository.database.platformRouteDao()
+        val bindings = routes.listOwnerBindings(identity.pluginId)
+        val current = bindings.currentOwnerBinding()?.takeIf {
+            it.installationInstanceId == identity.instanceId && it.accountId == accountId
+        }
+        repository.database.withTransaction {
+            for (binding in bindings) {
+                if (binding != current && binding.ownerBound) {
+                    routes.markOwnerUnbound(
+                        binding.pluginId, binding.installationInstanceId, binding.accountId,
+                        binding.autoGrantedPrivatePermission, System.currentTimeMillis(),
+                    )
+                }
+            }
+        }
+        for (binding in bindings) {
+            if (platform.verifiedQqAccountId() != accountId) return
+            if (binding == current) continue
+            if ((binding.accountId == accountId || settings !is QqAccountScopedSettingsHandle) && binding.autoGrantedPrivatePermission &&
+                current?.actorId != binding.actorId && removeAutomaticOwnerGrant(binding, settings)
+            ) {
+                routes.deleteOwnerBinding(binding)
+            }
+        }
     }
 
     private fun requestInvalidContextMediaCleanup() {
@@ -2928,7 +2832,7 @@ class ElymBotSessionService internal constructor(
         sessionId: String,
         pluginId: String,
         markRunning: Boolean = false,
-        action: suspend (ToolInstallationIdentity, PlatformPluginHandle) -> Result,
+        action: suspend (PlatformPluginHandle) -> Result,
     ): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) {
             return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
@@ -2964,7 +2868,7 @@ class ElymBotSessionService internal constructor(
                         Unit
                     }
                     try {
-                        action(identity, handle)
+                        action(handle)
                         actionCompleted = true
                         if (markRunning && !savePlatformRunIntent(pluginId, identity)) {
                             rollbackReconnect()
@@ -3042,14 +2946,6 @@ class ElymBotSessionService internal constructor(
         installationIdentity = identity,
         handleType = PlatformPluginHandle::class.java,
     ) { handle -> handle.state.takeIf { handle.platformId.isNotBlank() } }
-
-    private suspend fun activeQqAccountDirectory(
-        identity: ToolInstallationIdentity,
-    ): StateFlow<QqAccountDirectorySnapshot>? = pluginRuntimeManager?.withActivePluginHandle(
-        pluginId = QQ_PLATFORM_ID,
-        installationIdentity = identity,
-        handleType = QqAccountManagementHandle::class.java,
-    ) { it.accountDirectory }
 
     private suspend fun activeQqSettings(
         identity: ToolInstallationIdentity,
@@ -3531,9 +3427,7 @@ class ElymBotSessionService internal constructor(
                     val accountAtAuthorization = handle.state.value.accountId
                     val settingsAtAuthorization = settingsHandle.settings.value
                     val revision = settingsAtAuthorization.revision
-                    if (accountAtAuthorization != accountId ||
-                        handle is QqAccountManagementHandle && handle.verifiedQqAccountId() != accountId
-                    ) {
+                    if (accountAtAuthorization != accountId || handle.verifiedQqAccountId() != accountId) {
                         return@withActiveInboundPlatformHandle InboundAcceptResult(
                             PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
                         )
@@ -3541,7 +3435,7 @@ class ElymBotSessionService internal constructor(
                     suspend fun stillAuthorized(): Boolean {
                         val settingsBeforeRouteCheck = settingsHandle.settings.value
                         if (!isInboundPlatformInstanceActive(identity) || handle.state.value.accountId != accountAtAuthorization ||
-                            handle is QqAccountManagementHandle && handle.verifiedQqAccountId() != accountId ||
+                            handle.verifiedQqAccountId() != accountId ||
                             backfill && handle.state.value.phase != PlatformRuntimePhase.CONNECTED ||
                             settingsBeforeRouteCheck.revision != revision
                         ) {
@@ -3550,7 +3444,7 @@ class ElymBotSessionService internal constructor(
                         if (backfill) {
                             val scopes = QqHistoryScopeResolver(
                                 identity, repository.database, ::isInboundPlatformInstanceActive,
-                                handle.state, settingsHandle.settings, accountScoped = handle is QqAccountManagementHandle,
+                                handle.state, settingsHandle.settings, accountScopedSettings = settingsHandle is QqAccountScopedSettingsHandle,
                                 inboundPolicyAllows = ::inboundPolicyAllows,
                             )
                             if (!scopes.verifyBackfillScope(origin, envelope.historyVisibility, requireNotNull(backfillRevision))) {
@@ -3562,13 +3456,13 @@ class ElymBotSessionService internal constructor(
                             envelope,
                             settingsBeforeRouteCheck.settings,
                             backfill,
-                            accountScoped = handle is QqAccountManagementHandle,
+                            settingsHandle is QqAccountScopedSettingsHandle,
                         )
                         val activeAfterRouteCheck = isInboundPlatformInstanceActive(identity)
                         val accountAfterRouteCheck = handle.state.value.accountId
                         val settingsAfterRouteCheck = settingsHandle.settings.value
                         return routeAuthorized && activeAfterRouteCheck && accountAfterRouteCheck == accountAtAuthorization &&
-                            (handle !is QqAccountManagementHandle || handle.verifiedQqAccountId() == accountId) &&
+                            handle.verifiedQqAccountId() == accountId &&
                             settingsAfterRouteCheck.revision == revision
                     }
                     val routes = repository.database.platformRouteDao()
@@ -3704,7 +3598,7 @@ class ElymBotSessionService internal constructor(
                             )
                         }
                         val persisted = persistPlatformInbound(
-                            identity, envelope, text, revision, stagedSegments, handle is QqAccountManagementHandle,
+                            identity, envelope, text, revision, stagedSegments, settingsHandle is QqAccountScopedSettingsHandle,
                         )
                         if (persisted.result == PlatformInboundResult.Accepted && persisted.inboxId != null) {
                             if (envelope.processing == PlatformInboundProcessing.CONTEXT_ONLY) {
@@ -3978,7 +3872,7 @@ class ElymBotSessionService internal constructor(
         envelope: PlatformInboundEnvelope,
         settings: QqPlatformSettings,
         backfill: Boolean = false,
-        accountScoped: Boolean = false,
+        accountScopedSettings: Boolean = false,
     ): Boolean {
         val message = envelope.message
         val origin = message.origin
@@ -3998,7 +3892,7 @@ class ElymBotSessionService internal constructor(
             null
         }
         if (envelope.historyVisibility == PlatformHistoryVisibility.PRIVATE && hasStaleAutomaticOwnerGrant(
-                routes.listOwnerBindings(identity.pluginId), identity, accountId, actorId, origin.conversationId, accountScoped,
+                routes.listOwnerBindings(identity.pluginId), identity, accountId, actorId, origin.conversationId, accountScopedSettings,
             )
         ) {
             return false
@@ -4081,7 +3975,7 @@ class ElymBotSessionService internal constructor(
         text: String,
         policyRevision: Long,
         segments: List<PlatformInboundSegmentEntity>,
-        accountScoped: Boolean,
+        accountScopedSettings: Boolean,
     ): InboundAcceptResult {
         val origin = envelope.message.origin
         val accountId = origin.accountId.orEmpty()
@@ -4122,7 +4016,7 @@ class ElymBotSessionService internal constructor(
                     null
                 }
                 if (envelope.historyVisibility == PlatformHistoryVisibility.PRIVATE && hasStaleAutomaticOwnerGrant(
-                        routes.listOwnerBindings(identity.pluginId), identity, accountId, actorId, origin.conversationId, accountScoped,
+                        routes.listOwnerBindings(identity.pluginId), identity, accountId, actorId, origin.conversationId, accountScopedSettings,
                     )
                 ) {
                     return@withTransaction InboundAcceptResult(
@@ -4401,7 +4295,7 @@ class ElymBotSessionService internal constructor(
                                 QueuedPlatformInboundAuthorization.REJECTED
                             } else {
                                 val owner = if (item.sessionId == MAIN_SESSION_ID) {
-                                    routes.getOwnerBinding(QQ_PLATFORM_ID, item.installationInstanceId, item.accountId)
+                                    routes.getOwnerBinding(identity, item.accountId)
                                 } else {
                                     null
                                 }
@@ -7367,7 +7261,7 @@ class ElymBotSessionService internal constructor(
             if (inbound.historyVisibility == PlatformHistoryVisibility.PRIVATE.name) {
                 if (hasStaleAutomaticOwnerGrant(
                         repository.database.platformRouteDao().listOwnerBindings(identity.pluginId), identity,
-                        inbound.accountId, inbound.actorId, inbound.conversationId, platform is QqAccountManagementHandle,
+                        inbound.accountId, inbound.actorId, inbound.conversationId, platform is QqAccountScopedSettingsHandle,
                     )
                 ) return false
             }
