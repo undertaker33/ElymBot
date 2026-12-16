@@ -1,7 +1,7 @@
 # ElymBot
 
 ![Stable](https://img.shields.io/badge/stable-v0.2.0-f59e0b)
-![Alpha](https://img.shields.io/badge/alpha-v0.3.0--alpha.1-0ea5e9)
+![Alpha](https://img.shields.io/badge/alpha-v0.3.0--alpha.3-0ea5e9)
 ![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.4.21-7F52FF?logo=kotlin&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
@@ -32,7 +32,7 @@ ElymBot 是独立运行的原生 Android 个人助手，基于 Kotlin 与 Jetpac
 
 > 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传；QQ 插件运行环境目前面向 ARM64 设备。
 
-表中仅列已公开发行版本。Alpha.3 已公开部分 T03 能力；T03 整包仍在验证。旧聊天存储升级影响、已知限制和待验范围见 Alpha.3 更新说明。QQ 在线收发和息屏自然唤醒仍待完整验收。
+表中仅列已公开发行版本。Alpha.3 已公开部分 T03 能力。T03 原始 Checklist 已完成 36/36，Stable 候选尚未正式发行。旧聊天存储升级影响、已知限制和当时的待验范围见 Alpha.3 更新说明，后续验证见[当前上下文](docs/Context-Index.md#t03-实施进度)。
 
 ## 快速上手
 
@@ -44,6 +44,8 @@ ElymBot 是独立运行的原生 Android 个人助手，基于 Kotlin 与 Jetpac
 4. **按需安装插件**：前往「插件」安装 QQ 或定时任务插件，并在「平台」或主会话中按需启用。
 
 > API Key 仅保存在设备本地配置中，请勿将真实密钥写入源码、README、测试输入或日志文件。
+
+当前源码中的 Stable 候选提供两页首次配置，先配置模型与主会话，再设置通知和后台权限。模型尚未就绪时可选择「稍后」进入第二页，第二页也可稍后退出，返回可回到模型页。已配置完成时可进入下一页并开始对话。该候选为 `0.3.0`（`versionCode=9`），正式发行状态见[当前发布](docs/Context-Index.md#当前发布)。
 
 ## 项目架构
 

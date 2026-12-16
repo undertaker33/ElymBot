@@ -5,9 +5,11 @@
 | 关注范围 | 当前入口 |
 | --- | --- |
 | Android 入口与基础界面 | [MainActivity](../app/src/main/kotlin/com/elymbot/android/MainActivity.kt) · [界面约束](rules/界面约束.md) |
+| 首次配置与后台权限 | [配置引导](../app/src/main/kotlin/com/elymbot/android/ui/ElymBotHelp.kt) · [后台权限步骤](../app/src/main/kotlin/com/elymbot/android/ui/ElymBotBackgroundSettings.kt) |
 | 会话、人格与上下文 | [会话服务](../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) · [历史存储](../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt) · [上下文编译](../core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt) |
 | 工具调用与权限 | [ReAct 循环](../core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt) · [工具注册表](../core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt) · [宿主准入](../app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt) |
 | 平台与插件 | [平台契约](../core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt) · [平台宿主](../app/src/main/kotlin/com/elymbot/android/session/AppPlatformRuntimeHost.kt) · [插件运行时](../app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginRuntimeManager.kt) · [QQ](../plugins/qq/) · [定时任务](../plugins/scheduled-tasks/) |
+| QQ 历史授权与截断 | [宿主范围解析](../app/src/main/kotlin/com/elymbot/android/session/QqHistoryScopeResolver.kt) · [OneBot 历史窗口](../plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqOneBotHistory.kt) |
 | 后台与诊断 | [前台运行](../app/src/main/kotlin/com/elymbot/android/runtime/background/PlatformForegroundRuntime.kt) · [诊断服务](../app/src/main/kotlin/com/elymbot/android/diagnostics/AndroidDiagnosticService.kt) |
 | App、Core 和插件的实际构建边界 | [模块注册](../settings.gradle.kts) · [App 依赖](../app/build.gradle.kts) · [Core 配置](../core/build.gradle.kts) |
 | 工具链、构建和检查 | [版本目录](../gradle/libs.versions.toml) · [构建入口](../README.md#构建与测试) |
@@ -21,11 +23,13 @@
 | --- | --- | --- | --- |
 | T01 | [Core 和基础 App 重构](work/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `implemented_unarchived` | 2026-11-22 实体设备验收通过。[Checklist](work/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) · [交付回顾与补验边界](work/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭) |
 | T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `implemented_unarchived` | 2026-12-05 结项，PR #2、#3 先后合入。[验收汇总](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-final-checklist-2026-12-05) · [Stable 发行](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-stable-publication-2026-12-05) |
-| T03 | [会话运行可靠性与诊断](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `not_implemented` | 2026-12-16 [实施进度与证据](#t03-实施进度) |
+| T03 | [会话运行可靠性与诊断](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `implemented_unarchived` | 2026-12-16 [实施进度与证据](#t03-实施进度) |
 
 ### T03 实施进度
 
-[T03 原始 Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 是唯一总进度口径：当前 **36/36**。整包用户验收、PR 和正式发行分别确认。[A2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23** 仅作增量验证记录。单账号真实登录、心跳计数、授权历史窗口与候选集成已复核，多账号切换已撤销。现场证据见 [W07](work/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#真实下线回码与历史边界复验) 与 [W04](work/T03-会话运行可靠性与诊断/feedback/W04-Stable-登录恢复-feedback.md#过期回码与历史窗口真机复验)，独立包级审核见 [W08](work/T03-会话运行可靠性与诊断/feedback/W08-独立包级审核-feedback.md#最终单账号集成复核)。
+[T03 原始 Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 是唯一总进度口径：当前 **36/36**。实施与证据已闭合，工作包未归档。PR 和正式发行分别办理。[A2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23** 仅作增量验证记录。单账号真实登录、心跳计数、授权历史窗口与候选集成已复核，多账号切换已撤销。现场证据见 [W07](work/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#真实下线回码与历史边界复验) 与 [W04](work/T03-会话运行可靠性与诊断/feedback/W04-Stable-登录恢复-feedback.md#过期回码与历史窗口真机复验)，独立包级审核见 [W08](work/T03-会话运行可靠性与诊断/feedback/W08-独立包级审核-feedback.md#最终单账号集成复核)。
+
+Stable `0.3.0`（`versionCode=9`）为本地候选。候选包含两页首次配置引导，完成范围与现场证据见 [W07 候选验收](work/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#首次配置两步引导)。正式发布版本仍见下方发布表。
 
 [W07 集成与分批验收记录](work/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) · [Alpha.3 候选验收](work/T03-会话运行可靠性与诊断/feedback/W07-A3-候选验收-feedback.md) · [Alpha.3 同轮控制界面复验](work/T03-会话运行可靠性与诊断/feedback/W06-A3-同轮控制-feedback.md)
 
