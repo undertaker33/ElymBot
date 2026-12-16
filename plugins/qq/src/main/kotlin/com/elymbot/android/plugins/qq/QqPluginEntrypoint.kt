@@ -131,6 +131,45 @@ internal class QqStartupProgressTracker {
     }
 }
 
+/** Bounds first-run guest preparation independently of the login-service reconnect window. */
+internal class QqGuestPreparationWindow {
+    private var startedNanos: Long? = null
+    private var lastProgressNanos: Long? = null
+    private var lastProgress: Int? = null
+    private var finished = false
+
+    fun begin(nowNanos: Long) {
+        startedNanos = nowNanos
+        lastProgressNanos = null
+        lastProgress = null
+        finished = false
+    }
+
+    fun observe(nowNanos: Long, progress: Int?): Decision {
+        val started = startedNanos ?: return Decision.NOT_PREPARING
+        if (progress != null && progress >= 96) finished = true
+        if (finished) return Decision.NOT_PREPARING
+        if (progress != null && progress != lastProgress) {
+            lastProgress = progress
+            lastProgressNanos = nowNanos
+        }
+        val last = lastProgressNanos ?: return Decision.INITIAL
+        return if (nowNanos - started >= MAX_PREPARATION_NANOS || nowNanos - last >= MAX_IDLE_NANOS) {
+            Decision.EXHAUSTED
+        } else {
+            Decision.WAIT
+        }
+    }
+
+    enum class Decision { INITIAL, NOT_PREPARING, WAIT, EXHAUSTED }
+
+    private companion object {
+        // The guest can download and install several packages, including mirror fallback.
+        const val MAX_PREPARATION_NANOS = 45L * 60 * 1_000 * 1_000_000
+        const val MAX_IDLE_NANOS = 10L * 60 * 1_000 * 1_000_000
+    }
+}
+
 private data class QqOneBotTransportHealth(
     val attempt: Long,
     val server: QqOneBotReverseWebSocketServer,
@@ -193,6 +232,7 @@ internal class QqPlatformPluginHandleImpl(
     private val oneBotPortOverride: Int? = null,
     private val recoveryDelayOverride: (suspend (Long) -> Unit)? = null,
     private val beforeRecoveryScheduleOverride: (suspend () -> Unit)? = null,
+    private val preparationNowNanos: () -> Long = System::nanoTime,
 ) : PlatformPluginHandle, QqPlatformSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle,
     QqAccountManagementHandle {
     private val dataDirectory = context.dataDirectory.canonicalFile
@@ -241,6 +281,8 @@ internal class QqPlatformPluginHandleImpl(
     private val startupStateLock = Any()
     private val historyBackfillLock = Any()
     private val startupProgress = QqStartupProgressTracker()
+    private val guestPreparationWindow = QqGuestPreparationWindow()
+    private var loginServiceReached = false
     private val closed = AtomicBoolean(false)
     private val mutableState = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.STOPPED))
     private var loginObservationRevision = 0L
@@ -824,6 +866,7 @@ internal class QqPlatformPluginHandleImpl(
         val attempt = synchronized(startupStateLock) {
             check(!closed.get()) { "QQ plugin installation is closed" }
             val currentAttempt = startupProgress.begin()
+            loginServiceReached = false
             loginPollingEpisodeAttempt = null
             quickLoginAttempt = null
             quickLoginListChecks = 0
@@ -863,6 +906,7 @@ internal class QqPlatformPluginHandleImpl(
             if (!startupProgress.isCurrent(attempt)) {
                 throw CancellationException("QQ runtime startup attempt is no longer active")
             }
+            guestPreparationWindow.begin(preparationNowNanos())
             mutableState.value = PlatformRuntimeState(
                 phase = PlatformRuntimePhase.STARTING,
                 progressPercent = maxOf(guestStartProgress, startupProgress.current(attempt) ?: guestStartProgress),
@@ -1247,7 +1291,20 @@ internal class QqPlatformPluginHandleImpl(
                 if (connected) {
                     reportStartupProgress(observation.attempt, QqStartupProgressTracker.CONNECTING_PERCENT)
                 }
-                val expired = connectionRecheckExpired()
+                val preparation = if (!loginServiceReached && !connected) {
+                    guestPreparationWindow.observe(preparationNowNanos(), readGuestProgress())
+                } else QqGuestPreparationWindow.Decision.NOT_PREPARING
+                val expired = when (preparation) {
+                    QqGuestPreparationWindow.Decision.WAIT -> false
+                    QqGuestPreparationWindow.Decision.EXHAUSTED -> true
+                    QqGuestPreparationWindow.Decision.INITIAL,
+                    QqGuestPreparationWindow.Decision.NOT_PREPARING -> connectionRecheckExpired()
+                }
+                val waitingForPreparation = !expired && (
+                    preparation == QqGuestPreparationWindow.Decision.WAIT ||
+                        preparation == QqGuestPreparationWindow.Decision.INITIAL
+                    )
+                if (preparation == QqGuestPreparationWindow.Decision.WAIT) connectionRecheckStartedNanos = null
                 loginPollingEpisodeAttempt = observation.attempt.takeUnless { expired }
                 mutableState.value = mutableState.value.copy(
                     phase = when {
@@ -1261,7 +1318,8 @@ internal class QqPlatformPluginHandleImpl(
                     ),
                     accountId = null,
                     loginChallenge = null,
-                    failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
+                    failure = if (waitingForPreparation) null else
+                        PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
                 )
             }
         }
@@ -1608,6 +1666,9 @@ internal class QqPlatformPluginHandleImpl(
     ) {
         val currentObservation = observation ?: return
         if (!loginApi.isReachable()) throw IOException("NapCat login service is not available")
+        synchronized(startupStateLock) {
+            if (isCurrentLoginObservation(currentObservation)) loginServiceReached = true
+        }
         var login = loginApi.status()
         if (!login.isLoggedIn && !login.isOffline && (login.qrContent != null ||
                 login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode"))) {
@@ -1895,13 +1956,14 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     private fun readProgress(attempt: Long): Int? {
-        val guestProgress = runCatching {
-            val file = assets.guestProgressFile()
-            if (!file.isFile || file.length() > MAX_PROGRESS_FILE_BYTES) null
-            else file.readText(Charsets.UTF_8).trim().toIntOrNull()?.coerceIn(0, 100)
-        }.getOrNull()
-        return reportGuestProgress(attempt, guestProgress)
+        return reportGuestProgress(attempt, readGuestProgress())
     }
+
+    private fun readGuestProgress(): Int? = runCatching {
+        val file = assets.guestProgressFile()
+        if (!file.isFile || file.length() > MAX_PROGRESS_FILE_BYTES) null
+        else file.readText(Charsets.UTF_8).trim().toIntOrNull()?.coerceIn(0, 100)
+    }.getOrNull()
 
     private fun reportStartupProgress(attempt: Long, candidatePercent: Int): Int? = synchronized(startupStateLock) {
         val progress = startupProgress.report(attempt, candidatePercent) ?: return@synchronized null

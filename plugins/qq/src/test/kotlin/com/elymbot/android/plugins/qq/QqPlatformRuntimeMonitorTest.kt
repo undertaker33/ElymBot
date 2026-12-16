@@ -29,6 +29,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -60,6 +61,107 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QqPlatformRuntimeMonitorTest {
+    @Test
+    fun guestPreparationHasIdleAndAbsoluteBoundsAndCannotReopenAfterLaunch() {
+        val window = QqGuestPreparationWindow()
+        val minute = 60_000_000_000L
+        window.begin(0)
+        assertEquals(QqGuestPreparationWindow.Decision.INITIAL, window.observe(0, null))
+        assertEquals(QqGuestPreparationWindow.Decision.WAIT, window.observe(0, 65))
+        assertEquals(QqGuestPreparationWindow.Decision.WAIT, window.observe(7 * minute, 65))
+        assertEquals(QqGuestPreparationWindow.Decision.EXHAUSTED, window.observe(10 * minute, 65))
+        window.begin(0)
+        for (step in 0..6) {
+            assertEquals(QqGuestPreparationWindow.Decision.WAIT, window.observe(step * 7 * minute, 60 + step))
+        }
+        assertEquals(QqGuestPreparationWindow.Decision.EXHAUSTED, window.observe(45 * minute, 67))
+        window.begin(0)
+        assertEquals(QqGuestPreparationWindow.Decision.WAIT, window.observe(0, 90))
+        assertEquals(QqGuestPreparationWindow.Decision.NOT_PREPARING, window.observe(minute, 96))
+        assertEquals(QqGuestPreparationWindow.Decision.NOT_PREPARING, window.observe(2 * minute, 65))
+    }
+
+    @Test
+    fun slowFirstPreparationWaitsForServiceAndNetworkRecoveryThenShowsQr() = runBlocking {
+        val directory = Files.createTempDirectory("qq-slow-preparation").toFile()
+        val clock = AtomicLong(0)
+        val reachable = AtomicBoolean(false)
+        val checks = AtomicInteger()
+        val progress = File(directory, "runtime/rootfs/ubuntu/root/.elymbot/runtime/run/napcat_progress")
+        val host = TestRuntimeHost {
+            checkNotNull(progress.parentFile).mkdirs()
+            progress.writeText("65")
+        }
+        val api = QqNapCatLoginApi(
+            secretFile = File(directory, "secrets.env").apply {
+                writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-webui-secret\n")
+            },
+            connectionFactory = { url ->
+                if (!reachable.get()) {
+                    checks.incrementAndGet()
+                    throw IOException("synthetic service starting")
+                }
+                val response = when (url.path) {
+                    "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                    "/api/QQLogin/CheckLoginStatus" -> loggedOutStatus("synthetic-ready-qr")
+                    else -> "{}"
+                }
+                QqNapCatFixedResponseConnection(url, response)
+            },
+        )
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "slow-preparation"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = freeLoopbackPort(),
+            preparationNowNanos = clock::get,
+        )
+        try {
+            handle.start(host, acceptingSink())
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(1) }
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (checks.get() == 0) delay(10) }
+            clock.set(7 * 60_000_000_000L)
+            val before = checks.get()
+            assertTrue(host.emitNetworkRestored())
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (checks.get() <= before) delay(10) }
+            assertEquals(PlatformRuntimePhase.STARTING, handle.state.value.phase)
+            assertNull(handle.state.value.failure)
+            progress.writeText("96")
+            reachable.set(true)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null }
+            }
+            handle.stop()
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(0) }
+            assertTrue(host.emitNetworkRestored())
+            assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+
+            // A stalled preparation fails within the idle bound and can be retried.
+            reachable.set(false)
+            val previousChecks = checks.get()
+            handle.start(host, acceptingSink())
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.STARTING && it.progressPercent == 81 }
+            }
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (checks.get() <= previousChecks) delay(10) }
+            delay(100)
+            clock.addAndGet(11 * 60_000_000_000L)
+            assertTrue(host.emitNetworkRestored())
+            withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.FAILED } }
+            val failedGuestCount = host.processes.size
+            reachable.set(true)
+            handle.start(host, acceptingSink())
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null }
+            }
+            assertEquals(failedGuestCount + 1, host.processes.size)
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun outboundRequiresTheVerifiedConnectionForRepliesAndManagement() = runBlocking {
         val directory = Files.createTempDirectory("qq-verified-send").toFile()
