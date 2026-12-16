@@ -47,8 +47,8 @@ internal data class QqQrRefreshResult(val content: String?, val restarting: Bool
 /** A valid WebUI response explicitly rejected the request. */
 internal class QqNapCatRequestRejected : IOException("NapCat API rejected the request")
 internal class QqNapCatStatusNotReady : IOException("NapCat login status is not ready")
-internal class QqNapCatAccessRestricted(val retryAfterSeconds: Long?) : IOException("NapCat API access is restricted")
-private class QqNapCatUnauthorized : IOException("NapCat API authentication is required")
+internal class QqNapCatAccessRestricted(val statusCode: Int, val retryAfterSeconds: Long?) : IOException("NapCat API access is restricted")
+internal class QqNapCatUnauthorized : IOException("NapCat API authentication is required")
 
 /** Implements the login API used by the validated ON-04 local NapCat WebUI. */
 internal class QqNapCatLoginApi(
@@ -223,7 +223,7 @@ internal class QqNapCatLoginApi(
             if (responseCode == 401) throw QqNapCatUnauthorized()
             if (responseCode == 403 || responseCode == 429) {
                 val retryAfter = retryAfterSeconds(connection.getHeaderField("Retry-After"), System.currentTimeMillis())
-                throw QqNapCatAccessRestricted(retryAfter)
+                throw QqNapCatAccessRestricted(responseCode, retryAfter)
             }
             if (responseCode != HttpURLConnection.HTTP_OK) {
                 throw IOException("NapCat API request failed")

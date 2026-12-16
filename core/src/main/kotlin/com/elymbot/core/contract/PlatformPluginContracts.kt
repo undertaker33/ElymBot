@@ -296,6 +296,11 @@ enum class PlatformRuntimeFailureReason {
     INTERNAL,
 }
 
+/** A manual login operation was rejected. Only a known cooldown carries a delay, rounded up. */
+class PlatformLoginException(val reason: Reason, val retryAfterSeconds: Long? = null) : Exception() {
+    enum class Reason { COOLDOWN, STORAGE, BUSY, NOT_READY, RATE_LIMITED, ACCESS_DENIED, REJECTED, UNKNOWN }
+}
+
 sealed interface PlatformMediaReadResult {
     data class Copied(
         val contentType: String,

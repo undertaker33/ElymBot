@@ -180,6 +180,22 @@
     <string name="elym_qq_start_failed">Could not start QQ</string>
     <string name="elym_qq_login_failed">QQ sign-in failed</string>
     <string name="elym_qq_connect_failed">QQ connection failed</string>
+    <string name="elym_qq_login_busy">A QQ sign-in action is already in progress.</string>
+    <string name="elym_qq_login_cooldown">Sign-in is on hold. Please try again manually later.</string>
+    <string name="elym_qq_login_access_denied">The QQ sign-in service denied access. Please try again manually later.</string>
+    <string name="elym_qq_login_rate_limited">QQ sign-in requests are too frequent. Please try again manually later.</string>
+    <string name="elym_qq_login_request_rejected">QQ did not accept the sign-in request. Please try again manually later.</string>
+    <string name="elym_qq_login_outcome_unknown">The sign-in result is unconfirmed. Check the QQ status before taking manual action.</string>
+    <string name="elym_qq_login_not_ready">QQ is not ready to sign in. Please try again manually later.</string>
+    <string name="elym_qq_login_state_unavailable">Could not read or save the QQ sign-in state. Check app storage and try again.</string>
+    <plurals name="elym_qq_login_retry_after">
+        <item quantity="one">Sign-in is on hold. Try again manually in %1$d second.</item>
+        <item quantity="other">Sign-in is on hold. Try again manually in %1$d seconds.</item>
+    </plurals>
+    <plurals name="elym_qq_login_rate_retry_after">
+        <item quantity="one">QQ sign-in requests are too frequent. Try again manually in %1$d second.</item>
+        <item quantity="other">QQ sign-in requests are too frequent. Try again manually in %1$d seconds.</item>
+    </plurals>
     <string name="elym_qq_start">Start QQ</string>
     <string name="elym_qq_stop">Stop QQ</string>
     <string name="elym_qq_refresh_login">Refresh sign-in code</string>

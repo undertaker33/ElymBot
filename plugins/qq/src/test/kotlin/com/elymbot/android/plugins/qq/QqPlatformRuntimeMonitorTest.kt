@@ -1,5 +1,7 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformLoginException
+import com.elymbot.core.contract.PlatformLoginException.Reason
 import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.MessageRoute
@@ -83,6 +85,45 @@ class QqPlatformRuntimeMonitorTest {
             assertEquals(1, host.processes.size)
         } finally {
             occupied.close()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun initialEmptyWaitingPhaseDoesNotSpendRefreshBeforeNaturalQr() = runBlocking {
+        val directory = Files.createTempDirectory("qq-natural-qr").toFile()
+        val refreshCalls = AtomicInteger()
+        val api = loginApi(
+            directory, AtomicInteger(),
+            refreshQrResponse = {
+                refreshCalls.incrementAndGet()
+                """{"code":0,"data":{"qrcodeurl":"synthetic-updated"}}"""
+            },
+            statusResponse = { count ->
+                if (count <= 3) """{"code":0,"data":{"isLogin":false,"coreReady":false,"loginPhase":"waiting_qrcode","qrcodeurl":""}}"""
+                else loggedOutStatus("synthetic-natural")
+            },
+        )
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "natural-qr"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = freeLoopbackPort(),
+        )
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            withTimeout(30_000) {
+                handle.state.first { it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-natural") }
+            }
+            assertEquals(0, refreshCalls.get())
+            handle.refreshLogin()
+            assertEquals(1, refreshCalls.get())
+            val duplicate = runCatching { handle.refreshLogin() }.exceptionOrNull()
+            assertEquals(Reason.COOLDOWN, (duplicate as? PlatformLoginException)?.reason)
+            assertEquals(1, refreshCalls.get())
+        } finally {
             handle.stop()
             handle.close()
             directory.deleteRecursively()
@@ -942,7 +983,8 @@ class QqPlatformRuntimeMonitorTest {
             }
 
             val baseline = statusCalls.get()
-            handle.refreshLogin()
+            val failure = runCatching { handle.refreshLogin() }.exceptionOrNull()
+            assertEquals(Reason.NOT_READY, (failure as? PlatformLoginException)?.reason)
             assertEquals(0, refreshQrCalls.get())
             assertEquals(baseline, statusCalls.get())
             assertEquals(PlatformRuntimePhase.CONNECTED, handle.state.value.phase)

@@ -1,5 +1,7 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformLoginException
+import com.elymbot.core.contract.PlatformLoginException.Reason
 import java.io.File
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -13,6 +15,7 @@ internal class QqLoginThrottle(
     private val cooldownFile = directory?.let { File(it, "qq-login-cooldown") }
     private var pendingManual = false
     private var persistedUntil = 0L
+    private var readFailed = false
     private var nextCheck = 0L
     private var lastCheck: Long? = null
     private var checkStep = 0
@@ -34,7 +37,7 @@ internal class QqLoginThrottle(
                 val fields = runCatching {
                     require(file.isFile && !Files.isSymbolicLink(file.toPath()) && file.length() <= 64)
                     file.readText(Charsets.UTF_8).trim().split('|').also { require(it.size == 2) }
-                }.getOrNull()
+                }.onFailure { readFailed = true }.getOrNull()
                 persistedUntil = fields?.get(0)?.toLongOrNull()?.takeIf { it >= 0 } ?: (wallMillis() + 300_000)
                 pendingManual = fields?.get(1) != "0"
             }
@@ -46,8 +49,16 @@ internal class QqLoginThrottle(
             wallMillis() >= persistedUntil && (!pendingManual || explicit)
 
     @Synchronized fun newIntent(now: Long, explicit: Boolean = false): Boolean {
-        if (!canStartIntent(now, explicit)) return false
-        if (!persist(0, false)) return false
+        if (!canStartIntent(now, explicit)) {
+            if (!explicit) return false
+            if (readFailed) throw PlatformLoginException(Reason.STORAGE)
+            throw PlatformLoginException(Reason.COOLDOWN, remainingSeconds(now))
+        }
+        if ((pendingManual || persistedUntil != 0L) && !persist(0, false)) {
+            if (explicit) throw PlatformLoginException(Reason.STORAGE)
+            return false
+        }
+        readFailed = false
         pendingManual = false
         persistedUntil = 0
         quickUsed = false
@@ -117,18 +128,26 @@ internal class QqLoginThrottle(
         return true
     }
 
-    @Synchronized fun reserveManualQr(now: Long): Boolean {
-        if (blocked || !eligibleForManual ||
-            lastAction?.let { now - it < ACTION_COOLDOWN } == true
-        ) return false
-        if (!persistPending(60_000)) return false
+    @Synchronized fun reserveManualQr(now: Long) {
+        if (blocked) {
+            val seconds = remainingSeconds(now)
+            if (seconds > 0) throw PlatformLoginException(Reason.COOLDOWN, seconds)
+        }
+        if (blocked || !eligibleForManual) throw PlatformLoginException(Reason.NOT_READY)
+        val remaining = lastAction?.let { ACTION_COOLDOWN - (now - it) } ?: 0
+        if (remaining > 0) throw PlatformLoginException(Reason.COOLDOWN, (remaining - 1) / SECOND + 1)
+        if (!persistPending(60_000)) throw PlatformLoginException(Reason.STORAGE)
         qrUsed = true
         quickUsed = true
         lastAction = now
-        return true
     }
 
-    @Synchronized fun block(now: Long, restricted: Boolean = false, retryAfterSeconds: Long? = null) {
+    private fun remainingSeconds(now: Long): Long = maxOf(
+        (persistedUntil - wallMillis()).takeIf { it > 0 }?.let { (it - 1) / 1_000 + 1 } ?: 0,
+        blockedUntil?.minus(now)?.takeIf { it > 0 }?.let { (it - 1) / SECOND + 1 } ?: 0,
+    )
+
+    @Synchronized fun block(now: Long, restricted: Boolean = false, retryAfterSeconds: Long? = null): Long {
         blocked = true
         val duration = if (restricted) {
             maxOf(RESTRICTED_TIME, (retryAfterSeconds ?: 0).coerceIn(0, 31_536_000) * SECOND)
@@ -136,6 +155,7 @@ internal class QqLoginThrottle(
         val previous = blockedUntil
         if (previous == null || previous - now < duration) blockedUntil = now + duration
         persistPending(duration / 1_000_000L)
+        return remainingSeconds(now)
     }
 
     @Synchronized fun connected(now: Long) {

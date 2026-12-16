@@ -1,5 +1,7 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformLoginException
+import com.elymbot.core.contract.PlatformLoginException.Reason
 import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.PlatformDeliveryFailure
 import com.elymbot.core.contract.PlatformDeliveryResult
@@ -399,12 +401,12 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     override suspend fun refreshLogin() {
-        if (!manualRefreshMutex.tryLock()) return
+        if (!manualRefreshMutex.tryLock()) throw PlatformLoginException(Reason.BUSY)
         try {
             coroutineScope {
                 manualRefreshJob.set(currentCoroutineContext()[Job])
                 try {
-                    if (guestProcess?.isAlive == true && !loginThrottle.reserveManualQr(System.nanoTime())) return@coroutineScope
+                    if (guestProcess?.isAlive == true) loginThrottle.reserveManualQr(System.nanoTime())
                     refreshLoginExclusive()
                 } finally {
                     manualRefreshJob.compareAndSet(currentCoroutineContext()[Job], null)
@@ -427,10 +429,10 @@ internal class QqPlatformPluginHandleImpl(
                     requestedManualLoginWaitGeneration != manualLoginWaitGeneration ||
                     mutableState.value.phase != PlatformRuntimePhase.WAITING_FOR_LOGIN
                 ) {
-                    throw IllegalStateException("QQ runtime is not waiting for manual login")
+                    throw PlatformLoginException(Reason.NOT_READY)
                 }
-                val host = runtimeHost ?: throw IllegalStateException("QQ runtime host is unavailable")
-                check(loginThrottle.newIntent(System.nanoTime(), explicit = true)) { "QQ login is temporarily restricted" }
+                val host = runtimeHost ?: throw PlatformLoginException(Reason.NOT_READY)
+                loginThrottle.newIntent(System.nanoTime(), explicit = true)
                 manualLoginWaitGeneration = null
                 synchronized(startupStateLock) {
                     automaticRecoveryGeneration += 1
@@ -444,13 +446,13 @@ internal class QqPlatformPluginHandleImpl(
             }
         }
         if (startedForManualLogin) return
-        val attempt = activeAttempt ?: return
+        val attempt = activeAttempt ?: throw PlatformLoginException(Reason.NOT_READY)
         clearQrChallengeCache()
         inboundAdapter.clearStashes()
         val observation = synchronized(startupStateLock) {
             if (!startupProgress.isCurrent(attempt) || guestProcess?.isAlive != true ||
                 manualLoginWaitGeneration != null
-            ) return
+            ) throw PlatformLoginException(Reason.NOT_READY)
             loginObservationRevision += 1
             quickLoginAttempt = attempt // An explicit QR refresh takes precedence.
             quickSubmissionNanos = null
@@ -491,12 +493,20 @@ internal class QqPlatformPluginHandleImpl(
             withContext(NonCancellable) { publishLoginBlocked(observation) }
             throw cancelled
         } catch (failure: IOException) {
-            loginThrottle.block(
+            val seconds = loginThrottle.block(
                 System.nanoTime(), restricted = failure is QqNapCatAccessRestricted,
                 retryAfterSeconds = (failure as? QqNapCatAccessRestricted)?.retryAfterSeconds,
             )
             publishLoginBlocked(observation)
-            throw failure
+            throw when (failure) {
+                is QqNapCatAccessRestricted -> if (failure.statusCode == 429) {
+                    PlatformLoginException(Reason.RATE_LIMITED, seconds)
+                } else PlatformLoginException(Reason.ACCESS_DENIED)
+                is QqNapCatUnauthorized -> PlatformLoginException(Reason.ACCESS_DENIED)
+                is QqNapCatRequestRejected -> PlatformLoginException(Reason.REJECTED)
+                is QqNapCatStatusNotReady -> PlatformLoginException(Reason.NOT_READY)
+                else -> PlatformLoginException(Reason.UNKNOWN)
+            }
         } finally {
             val observationCurrent = synchronized(startupStateLock) {
                 isCurrentLoginObservation(observation) && guestProcess?.isAlive == true
@@ -1697,12 +1707,13 @@ internal class QqPlatformPluginHandleImpl(
                     nativeQrGraceStarted = true
                     nativeQrGraceUntilNanos = System.nanoTime() + NATIVE_QR_GRACE_MILLIS * NANOS_PER_MILLISECOND
                 }
+                // WebUI reports waiting_qrcode even before the native refresh callback is bound.
                 val nativeReady = !login.isOffline && (login.isLoggedIn || login.qrContent != null ||
-                    login.loginPhase == null || login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode"))
+                    login.loginPhase == null || login.loginPhase == "ready")
                 if (nativeReady) {
                     nativeLoginReady = true
                     nativeInitializationStartedNanos = null
-                } else {
+                } else if (login.isOffline || login.loginPhase !in setOf("waiting_qrcode", "generating_qrcode")) {
                     nativeQrGraceUntilNanos = null
                 }
             }
@@ -1740,6 +1751,11 @@ internal class QqPlatformPluginHandleImpl(
                     if (result == QqQuickLoginResult.REJECTED_OR_UNKNOWN) loginThrottle.block(System.nanoTime())
                     if (result == QqQuickLoginResult.REJECTED_OR_UNKNOWN) throw QqLoginActionBlocked()
                     if (result == QqQuickLoginResult.SUBMITTED) quickSubmissionNanos = System.nanoTime()
+                    if (result == QqQuickLoginResult.SUBMITTED || result == QqQuickLoginResult.FINISHED) {
+                        synchronized(startupStateLock) {
+                            if (isCurrentLoginObservation(currentObservation)) nativeLoginReady = true
+                        }
+                    }
                     if ((result == QqQuickLoginResult.LIST_PENDING || result == QqQuickLoginResult.NOT_SUBMITTED) &&
                         quickLoginListChecks < MAX_QUICK_LOGIN_LIST_CHECKS &&
                         synchronized(startupStateLock) {
@@ -1764,7 +1780,7 @@ internal class QqPlatformPluginHandleImpl(
                     System.nanoTime() - it < QUICK_LOGIN_GRACE_MILLIS * NANOS_PER_MILLISECOND
                 } == true
                 val coolingDown = qrNextRefreshNanos?.let { System.nanoTime() < it } == true
-                if (!phaseReady || waitingForNativeQr || quickPending || coolingDown ||
+                if (!nativeLoginReady || !phaseReady || waitingForNativeQr || quickPending || coolingDown ||
                     automaticQrRefreshAttempts >= MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS ||
                     !loginThrottle.reserveAutomaticQr(System.nanoTime())
                 ) false

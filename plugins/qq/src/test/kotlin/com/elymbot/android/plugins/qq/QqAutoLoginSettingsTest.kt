@@ -1,5 +1,7 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformLoginException
+import com.elymbot.core.contract.PlatformLoginException.Reason
 import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSink
@@ -105,7 +107,7 @@ class QqAutoLoginSettingsTest {
             handle.stop()
             val refreshFailure = runCatching { handle.refreshLogin() }.exceptionOrNull()
 
-            assertTrue(refreshFailure is IllegalStateException)
+            assertEquals(Reason.NOT_READY, (refreshFailure as? PlatformLoginException)?.reason)
             assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
             assertTrue(host.processes.isEmpty())
             assertEquals(0, statusCalls.get())

@@ -2,6 +2,7 @@
 
 package com.elymbot.android.ui
 
+import com.elymbot.core.contract.PlatformLoginException.Reason
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
@@ -36,6 +37,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -576,7 +578,7 @@ internal fun QqPlatformPage(
     policyState: QqPlatformSettingsUiState? = null,
 ) {
     var working by remember(sessionId) { mutableStateOf(false) }
-    var failure by remember(sessionId) { mutableStateOf<PlatformUiFailure?>(null) }
+    var failure by remember(sessionId) { mutableStateOf<PlatformUiActionResult.Rejected?>(null) }
     var chooseBinding by remember(sessionId) { mutableStateOf(false) }
     var confirmation by remember(sessionId) { mutableStateOf<QqConfirmation?>(null) }
     var editingSettings by remember(sessionId) { mutableStateOf<QqPlatformSettingsSnapshot?>(null) }
@@ -604,7 +606,7 @@ internal fun QqPlatformPage(
         model.perform {
             try {
                 val result = model.service.request(sessionId)
-                if (result is PlatformUiActionResult.Rejected) failure = result.reason
+                if (result is PlatformUiActionResult.Rejected) failure = result
             } finally {
                 working = false
             }
@@ -848,10 +850,24 @@ internal fun QqPlatformPage(
             onDismissAction = { confirmation = null },
         )
     }
-    failure?.takeIf { current }?.let { reason ->
+    failure?.takeIf { current }?.let { rejected ->
+        val seconds = rejected.retryAfterSeconds?.takeIf { it in 1L..31_536_000L }?.toInt()
+        val message = when (rejected.loginReason) {
+            Reason.COOLDOWN -> if (seconds == null) stringResource(R.string.elym_qq_login_cooldown)
+                else pluralStringResource(R.plurals.elym_qq_login_retry_after, seconds, seconds)
+            Reason.RATE_LIMITED -> if (seconds == null) stringResource(R.string.elym_qq_login_rate_limited)
+                else pluralStringResource(R.plurals.elym_qq_login_rate_retry_after, seconds, seconds)
+            Reason.STORAGE -> stringResource(R.string.elym_qq_login_state_unavailable)
+            Reason.BUSY -> stringResource(R.string.elym_qq_login_busy)
+            Reason.NOT_READY -> stringResource(R.string.elym_qq_login_not_ready)
+            Reason.ACCESS_DENIED -> stringResource(R.string.elym_qq_login_access_denied)
+            Reason.REJECTED -> stringResource(R.string.elym_qq_login_request_rejected)
+            Reason.UNKNOWN -> stringResource(R.string.elym_qq_login_outcome_unknown)
+            null -> stringResource(rejected.reason.label)
+        }
         ElymDialog(
             onDismissRequest = { failure = null },
-            message = stringResource(reason.label),
+            message = message,
             confirmLabel = stringResource(R.string.elym_close),
             onConfirm = { failure = null },
         )
@@ -1166,6 +1182,7 @@ private val PlatformRuntimeFailureReason.label: Int get() = when (this) {
 internal val PlatformUiFailure.label: Int get() = when (this) {
     PlatformUiFailure.UnauthorizedSession, PlatformUiFailure.PluginUnavailable -> R.string.elym_qq_unavailable
     PlatformUiFailure.RuntimeFailure -> R.string.elym_qq_failed
+    PlatformUiFailure.LoginFailed -> R.string.elym_qq_login_failed
     PlatformUiFailure.InvalidBinding -> R.string.elym_qq_invalid_binding
     PlatformUiFailure.SettingsUnavailable -> R.string.elym_qq_settings_unavailable
     PlatformUiFailure.SettingsConflict -> R.string.elym_qq_settings_conflict

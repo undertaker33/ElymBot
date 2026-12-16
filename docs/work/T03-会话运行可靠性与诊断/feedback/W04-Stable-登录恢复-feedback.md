@@ -117,3 +117,31 @@
 
 - 保留单账号登录与退出，删除多账号目录及切换操作。策略只向匹配的已核验账号投影，旧全局策略仅迁移给可信原账号。旧多账号目录只读取明确选中的记录，退出后的空选择阻止回退。
 - 单账号插件通过可选策略能力标识区分按账号保存与旧版全局策略。宿主在账号变化时撤销旧绑定及自动授权，重新登录须重新绑定。插件定向合成测试 32/32 通过，未发起真实登录。
+
+## 手动登录与刷新提示
+
+- 保留原有登录时机、限流条件和冷却文件格式，无待清除记录时免写。手动登录与刷新按拒绝原因提示，冷却按生效期限向上取整。旧弹窗无法确认现场是否命中冷却。
+- 离线 `./gradlew.bat --offline :plugins:qq:testDebugUnitTest --tests "*QqLoginThrottleTest" --tests "*QqNapCatLoginApiTest" --tests "*QqAutoLoginSettingsTest" --tests "*QqPlatformRuntimeMonitorTest.connectedAccountDoesNotRefreshQrOnManualClick"` 合成 JVM 17/17 通过。沿用 `:app:compileDebugAndroidTestKotlin` 编译证据，未执行设备测试或真实登录。
+
+## 首次出码前的自动刷新
+
+- WebUI 初始 `waiting_qrcode` 或 `generating_qrcode` 且二维码为空时，不凭阶段名自动补码。保留已有快登查询、手动刷新和 60 秒等待上限。此改动不解决原生登录连接事件缺失。
+- 离线 `:plugins:qq:testDebugUnitTest` 定向合成 12/12 通过。覆盖 QqLoginThrottleTest，以及 QqPlatformRuntimeMonitorTest 的首次自然出码与手动限次、已保存账号单次快登、初始化期限、远端退出补码和重启响应。未在设备上验证修复。
+
+## 启动停在 93% 的定点对照
+
+- 设备对照中，仅隔离登录目录和数据库仍未连接。仅把 `nt_mmkv_msf_united_config` 与同名 `.crc` 映射为空文件时保留快登资格并恢复连接。该结果将影响范围缩小到此文件对，未确定具体配置项。
+- 启动器仅在目标文件对齐全时保留首次备份并重建两个空文件，其余 MMKV 与账号数据保持原位。回退时先停用该启动处理，停止运行环境后从同级 `.elymbot-msf-backup` 成对恢复。首次备份失败可能中断该次启动。
+- 离线 `:plugins:qq:testDebugUnitTest` 运行 `QqRuntimeDownloadTest.startupResetsOnlyTheMsfPairAndPreservesTheFirstBackup` 和 `bundledLauncherBytesMatchTheRuntimePin`，2/2 通过。合成覆盖缺失、缺一项、首次备份、再次启动及同目录其他文件保留。签名包验证另见 W07。
+
+## 单账号手动登录与启动现场
+
+- 本轮现场使用无观测注入的 `.local.15`。当时启动脚本 SHA-256 为 `2920c320459cbd1bbf46fb13aae802bd5edd23024b4f3e7b5047535ef325ca20`，与当时签名包一致。此摘要不代表后续备份失败修正版。
+- 自动登录开启时，启动先显示等待登录。点击一次登录 QQ 后短暂显示等待扫码，用户未扫码即连接成功。正常停止后两个端口均释放。随后再次启动显示等待登录，稍后仅点击一次登录 QQ，未扫码再次连接成功。现场核对连接端口双端建立连接。
+- 第二次等待发生在本地冷却时间窗口内。现场没有采集拒绝原因，不能据此确认当次等待由冷却导致。端口连接也不能证明稳定心跳或登录查询次数。
+- 后续正常停止后再次启动，自动登录开启时约 8 秒连接，期间未点击登录或扫码。随后仍在线，前台服务在运行。该现场未发送消息。
+
+## 启动备份失败保护
+
+- `.local.15` 的现场结果和启动脚本摘要为修正前证据。新脚本先在同目录创建临时文件并复制原件，成功后再移入备份位置；复制失败保留原文件，后续启动可重试。空文件逐项替换，避免截断共享硬链接的原 inode。
+- 新脚本版本 `31_080L`，SHA-256 `8030cc9fd68db41e373950f567514ece8715b053c62280b96ccb6999186e8292`。定向 JVM 2/2 通过，覆盖复制中断后重试、硬链接和首次备份。`bash -n` 与 diff 检查通过。此修正仅有本地合成证据，尚无新签名包现场验收。

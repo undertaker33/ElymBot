@@ -1,5 +1,9 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformLoginException
+import com.elymbot.core.contract.PlatformLoginException.Reason
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -7,6 +11,44 @@ import java.nio.file.Files
 
 class QqLoginThrottleTest {
     private fun seconds(value: Long) = value * 1_000_000_000L
+
+    @Test fun explicitLoginReportsEffectiveCooldownAndReadFailure() {
+        val directory = Files.createTempDirectory("qq-login-test").toFile()
+        try {
+            var wall = 1_000L
+            val throttle = QqLoginThrottle(directory) { wall }
+            assertTrue(throttle.newIntent(0, explicit = true))
+            val file = directory.resolve("qq-login-cooldown")
+            assertFalse(file.exists())
+            assertEquals(300L, throttle.block(0, restricted = true, retryAfterSeconds = 2))
+            wall += 1_001L
+            val restored = QqLoginThrottle(directory) { wall }
+            val failure = assertThrows(PlatformLoginException::class.java) { restored.newIntent(0, explicit = true) }
+            assertEquals(Reason.COOLDOWN, failure.reason)
+            assertEquals(299L, failure.retryAfterSeconds)
+            assertTrue(file.delete() && file.mkdir())
+            val unreadable = QqLoginThrottle(directory) { wall }
+            val storage = assertThrows(PlatformLoginException::class.java) { unreadable.newIntent(0, explicit = true) }
+            assertEquals(Reason.STORAGE, storage.reason)
+            assertEquals(null, storage.retryAfterSeconds)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun failedPersistenceBlocksSubmissionWithoutInventingCooldown() {
+        val directory = Files.createTempDirectory("qq-login-test").toFile()
+        try {
+            val throttle = QqLoginThrottle(directory.resolve("missing"))
+            throttle.newIntent(0)
+            throttle.observeLogin(false, false)
+            val failure = assertThrows(PlatformLoginException::class.java) { throttle.reserveManualQr(0) }
+            assertEquals(Reason.STORAGE, failure.reason)
+            assertEquals(null, failure.retryAfterSeconds)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
 
     @Test fun checksBackOffAndSignalsCannotBypassTheBudget() {
         val throttle = QqLoginThrottle()
@@ -42,11 +84,11 @@ class QqLoginThrottleTest {
         assertTrue(throttle.reserveAutomaticQr(seconds(15)))
         assertFalse(throttle.reserveAutomaticQr(seconds(30)))
         throttle.observeLogin(loggedIn = false, offline = false)
-        assertFalse(throttle.reserveManualQr(seconds(29)))
-        assertTrue(throttle.reserveManualQr(seconds(30)))
-        assertFalse(throttle.reserveManualQr(seconds(31)))
+        assertThrows(PlatformLoginException::class.java) { throttle.reserveManualQr(seconds(29)) }
+        throttle.reserveManualQr(seconds(30))
+        assertThrows(PlatformLoginException::class.java) { throttle.reserveManualQr(seconds(31)) }
         throttle.block(seconds(31), restricted = true)
-        assertFalse(throttle.reserveManualQr(seconds(100)))
+        assertThrows(PlatformLoginException::class.java) { throttle.reserveManualQr(seconds(100)) }
         throttle.newIntent(seconds(100))
         assertFalse(throttle.reserveQuick(seconds(100)))
         assertTrue(throttle.newIntent(seconds(331), explicit = true))
@@ -62,7 +104,7 @@ class QqLoginThrottleTest {
             assertTrue(first.reserveQuick(0))
             first.block(0, restricted = true, retryAfterSeconds = 600)
             val restored = QqLoginThrottle(directory) { wall }
-            assertFalse(restored.newIntent(0, explicit = true))
+            assertThrows(PlatformLoginException::class.java) { restored.newIntent(0, explicit = true) }
             wall += 600_000
             assertFalse(restored.newIntent(seconds(600)))
             assertTrue(restored.newIntent(seconds(600), explicit = true))
@@ -89,13 +131,13 @@ class QqLoginThrottleTest {
     @Test fun manualRefreshRequiresAnEligibleObservedState() {
         val throttle = QqLoginThrottle()
         throttle.newIntent(0)
-        assertFalse(throttle.reserveManualQr(0))
+        assertThrows(PlatformLoginException::class.java) { throttle.reserveManualQr(0) }
         throttle.observeLogin(loggedIn = true, offline = false)
-        assertFalse(throttle.reserveManualQr(0))
+        assertThrows(PlatformLoginException::class.java) { throttle.reserveManualQr(0) }
         throttle.observeLogin(loggedIn = false, offline = true)
-        assertFalse(throttle.reserveManualQr(0))
+        assertThrows(PlatformLoginException::class.java) { throttle.reserveManualQr(0) }
         throttle.observeLogin(loggedIn = false, offline = false)
-        assertTrue(throttle.reserveManualQr(0))
+        throttle.reserveManualQr(0)
         assertFalse(throttle.reserveQuick(seconds(20)))
     }
 }

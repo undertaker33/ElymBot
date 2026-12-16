@@ -1,5 +1,6 @@
 package com.elymbot.android
 
+import com.elymbot.core.contract.PlatformLoginException.Reason
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -176,6 +177,45 @@ class QqPlatformUiTest {
         }
         compose.onNodeWithContentDescription(label(R.string.elym_qq_login_qr)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_qq_refresh_login)).assertIsDisplayed()
+    }
+
+    @Test
+    fun manualLoginShowsSpecificRejectionAndOnlyKnownDelay() {
+        val requests = AtomicInteger()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult =
+                    when (requests.incrementAndGet()) {
+                        1 -> PlatformUiActionResult.Rejected(PlatformUiFailure.LoginFailed, Reason.COOLDOWN, 12)
+                        2 -> PlatformUiActionResult.Rejected(PlatformUiFailure.LoginFailed, Reason.ACCESS_DENIED)
+                        else -> PlatformUiActionResult.Rejected(PlatformUiFailure.LoginFailed)
+                    }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false) {
+                    QqPlatformPage(
+                        model, "main", PlatformConnectionState(
+                            QqPluginId, true, PlatformAvailability.Active,
+                            PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN),
+                        ), current = true, back = {}, onPlugins = null,
+                    )
+                }
+            }
+        }
+        val login = compose.onNodeWithText(label(R.string.elym_qq_login))
+        val close = compose.onNodeWithText(label(R.string.elym_close))
+        val timed = compose.activity.resources.getQuantityString(R.plurals.elym_qq_login_retry_after, 12, 12)
+        login.performScrollTo().performClick()
+        compose.onNodeWithText(timed).assertIsDisplayed()
+        close.performClick()
+        login.performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.elym_qq_login_access_denied)).assertIsDisplayed()
+        close.performClick()
+        login.performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.elym_qq_login_failed)).assertIsDisplayed()
+        assertEquals(3, requests.get())
     }
 
     @Test

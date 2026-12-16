@@ -554,8 +554,8 @@ internal class QqRuntimeAssets(
         const val ROOTFS_SIZE_BYTES = 64_133_552L
         const val ROOTFS_SHA256 = "91acaa786b8e2fbba56a9fd0f8a1188cee482b5c7baeed707b29ddaa9a294daa"
         const val ROOT_LAUNCHER_RESOURCE_PATH = "runtime/root_launcher.sh"
-        const val ROOT_LAUNCHER_SIZE_BYTES = 29_783L
-        const val ROOT_LAUNCHER_SHA256 = "dfde19f0bdbe063ca6a76a87399f506dd778c8cd77993dca79df657601644d5b"
+        const val ROOT_LAUNCHER_SIZE_BYTES = 31_080L
+        const val ROOT_LAUNCHER_SHA256 = "8030cc9fd68db41e373950f567514ece8715b053c62280b96ccb6999186e8292"
         const val ROOT_LAUNCHER_GUEST_PATH = "elymbot_napcat_entry.sh"
         const val GUEST_ENTRY_PATH = "elymbot_qq_guest_entry.sh"
         const val COPY_BUFFER_BYTES = 16 * 1024

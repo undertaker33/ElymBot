@@ -1,5 +1,6 @@
 package com.elymbot.android.ui
 
+import com.elymbot.core.contract.PlatformLoginException.Reason
 import com.elymbot.android.data.ToolPermissionCatalogItem
 import com.elymbot.android.data.ToolPermissionKey
 import com.elymbot.android.data.ToolPermissionLevel
@@ -466,6 +467,7 @@ enum class PlatformUiFailure {
     UnauthorizedSession,
     PluginUnavailable,
     RuntimeFailure,
+    LoginFailed,
     InvalidBinding,
     SettingsUnavailable,
     SettingsConflict,
@@ -474,7 +476,11 @@ enum class PlatformUiFailure {
 sealed interface PlatformUiActionResult {
     data object Completed : PlatformUiActionResult
 
-    data class Rejected(val reason: PlatformUiFailure) : PlatformUiActionResult
+    data class Rejected(
+        val reason: PlatformUiFailure,
+        val loginReason: Reason? = null,
+        val retryAfterSeconds: Long? = null,
+    ) : PlatformUiActionResult
 }
 
 enum class PlatformBatchAction { Start, Stop }

@@ -1,5 +1,6 @@
 package com.elymbot.android.session
 
+import com.elymbot.core.contract.PlatformLoginException
 import com.elymbot.android.data.AppToolPermissionStore
 import com.elymbot.android.data.AppToolPermissionMatrix
 import com.elymbot.android.data.ToolPermissionCatalogItem
@@ -2174,7 +2175,7 @@ class ElymBotSessionService internal constructor(
     }
 
     override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult =
-        platformAction(sessionId, pluginId) { handle -> handle.refreshLogin() }
+        platformAction(sessionId, pluginId, fallback = PlatformUiFailure.LoginFailed) { handle -> handle.refreshLogin() }
 
     override suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
         awaitScheduledServiceReady()
@@ -2832,6 +2833,7 @@ class ElymBotSessionService internal constructor(
         sessionId: String,
         pluginId: String,
         markRunning: Boolean = false,
+        fallback: PlatformUiFailure = PlatformUiFailure.RuntimeFailure,
         action: suspend (PlatformPluginHandle) -> Result,
     ): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) {
@@ -2887,9 +2889,12 @@ class ElymBotSessionService internal constructor(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (failure: PlatformLoginException) {
+            signalPlatformChanged()
+            PlatformUiActionResult.Rejected(fallback, failure.reason, failure.retryAfterSeconds)
         } catch (_: Exception) {
             signalPlatformChanged()
-            PlatformUiActionResult.Rejected(PlatformUiFailure.RuntimeFailure)
+            PlatformUiActionResult.Rejected(fallback)
         }
     }
 
