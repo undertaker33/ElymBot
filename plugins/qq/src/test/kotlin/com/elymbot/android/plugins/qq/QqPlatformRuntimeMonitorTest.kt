@@ -1105,6 +1105,46 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
+    fun rejectedQrRefreshCanRecoverFromOfflinePhaseWithoutSubmittingQuickLogin() = runBlocking {
+        val directory = Files.createTempDirectory("qq-qr-offline-recovery").toFile()
+        val refreshCalls = AtomicInteger()
+        val quickCalls = AtomicInteger()
+        val api = loginApi(
+            directory, AtomicInteger(),
+            refreshQrResponse = {
+                if (refreshCalls.incrementAndGet() == 1) """{"code":-1,"data":null}"""
+                else """{"code":0,"data":{"qrcodeurl":"synthetic-recovered-qr"}}"""
+            },
+            quickCalls = quickCalls,
+            statusResponse = {
+                val phase = if (refreshCalls.get() == 0) "waiting_qrcode" else "offline"
+                """{"code":0,"data":{"isLogin":false,"isOffline":false,"coreReady":false,"loginPhase":"$phase","qrcodeurl":""}}"""
+            },
+        )
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "qr-offline-recovery"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = freeLoopbackPort(),
+        )
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            withTimeout(20_000) {
+                handle.state.first {
+                    it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN &&
+                        it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-recovered-qr")
+                }
+            }
+            assertEquals(2, refreshCalls.get())
+            assertEquals(0, quickCalls.get())
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun startupWaitsThroughReconnectingWithoutSpendingQrAttempts() = runBlocking {
         val directory = Files.createTempDirectory("qq-startup-reconnecting").toFile()
         val refreshCalls = AtomicInteger()

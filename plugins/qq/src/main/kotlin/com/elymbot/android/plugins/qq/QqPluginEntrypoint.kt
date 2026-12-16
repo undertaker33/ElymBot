@@ -323,6 +323,7 @@ internal class QqPlatformPluginHandleImpl(
     private var automaticQrRefreshAttempts = 0
     private var qrWaitStartedNanos: Long? = null
     private var qrNextRefreshNanos: Long? = null
+    private var qrRejectedAttempt: Long? = null
     private var connectionRecheckStartedNanos: Long? = null
     @Volatile private var quickLoginSuppressed = false
 
@@ -439,6 +440,7 @@ internal class QqPlatformPluginHandleImpl(
             automaticQrRefreshAttempts = 0
             qrWaitStartedNanos = null
             qrNextRefreshNanos = null
+            qrRejectedAttempt = null
             connectionRecheckStartedNanos = null
             loginPollingEpisodeAttempt = attempt
             verifiedOutboundAccount = null
@@ -874,6 +876,7 @@ internal class QqPlatformPluginHandleImpl(
             automaticQrRefreshAttempts = 0
             qrWaitStartedNanos = null
             qrNextRefreshNanos = null
+            qrRejectedAttempt = null
             connectionRecheckStartedNanos = null
             newAccountQrObserved = false
             quickLoginSuppressed = false
@@ -1703,7 +1706,11 @@ internal class QqPlatformPluginHandleImpl(
             val shouldRefresh = synchronized(startupStateLock) {
                 if (!isCurrentLoginObservation(currentObservation) || guestProcess?.isAlive != true) return
                 if (qrWaitStartedNanos == null) qrWaitStartedNanos = System.nanoTime()
-                val phaseReady = login.loginPhase == null || login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode")
+                // NapCat may mark the QR phase offline after a rejected refresh even
+                // while CheckLoginStatus reports neither logged in nor offline.
+                val phaseReady = login.loginPhase == null ||
+                    login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode") ||
+                    (login.loginPhase == "offline" && qrRejectedAttempt == attempt)
                 val quickPending = quickSubmissionNanos?.let {
                     System.nanoTime() - it < QUICK_LOGIN_GRACE_MILLIS * NANOS_PER_MILLISECOND
                 } == true
@@ -1720,12 +1727,19 @@ internal class QqPlatformPluginHandleImpl(
             if (shouldRefresh) {
                 try {
                     val result = loginApi.refreshQr()
+                    synchronized(startupStateLock) {
+                        if (isCurrentLoginObservation(currentObservation)) qrRejectedAttempt = null
+                    }
                     if (result.content != null) login = login.copy(qrContent = result.content)
                     else if (result.restarting) synchronized(startupStateLock) {
                         if (isCurrentLoginObservation(currentObservation)) automaticQrRefreshAttempts--
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: QqNapCatRequestRejected) {
+                    synchronized(startupStateLock) {
+                        if (isCurrentLoginObservation(currentObservation)) qrRejectedAttempt = attempt
+                    }
                 } catch (_: IOException) {
                     // A timeout or restart is not evidence that the login service is ready.
                 }
@@ -1781,6 +1795,7 @@ internal class QqPlatformPluginHandleImpl(
                     automaticQrRefreshAttempts = 0
                     qrWaitStartedNanos = null
                     qrNextRefreshNanos = null
+                    qrRejectedAttempt = null
                 }
                 val qrRefreshExhausted = !login.isLoggedIn && !login.isOffline && challenge == null &&
                     qrWaitStartedNanos?.let {

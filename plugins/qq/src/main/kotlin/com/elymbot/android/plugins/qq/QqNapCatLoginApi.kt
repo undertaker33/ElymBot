@@ -41,6 +41,9 @@ internal enum class QqQuickLoginResult {
 
 internal data class QqQrRefreshResult(val content: String?, val restarting: Boolean)
 
+/** A valid WebUI response explicitly rejected the request. */
+internal class QqNapCatRequestRejected : IOException("NapCat API rejected the request")
+
 /** Implements the login API used by the validated ON-04 local NapCat WebUI. */
 internal class QqNapCatLoginApi(
     private val secretFile: File,
@@ -221,8 +224,11 @@ internal class QqNapCatLoginApi(
             val response = runCatching {
                 Json.parseToJsonElement(responseBytes.toString(UTF8.name())).jsonObject
             }.getOrElse { throw IOException("NapCat API response is invalid", it) }
-            if (response["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() != 0) {
-                throw IOException("NapCat API rejected the request")
+            val code = response["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            if (code != 0) {
+                if (code != null && path == "QQLogin/RefreshQRcode") throw QqNapCatRequestRejected()
+                if (code != null) throw IOException("NapCat API rejected the request")
+                throw IOException("NapCat API response is invalid")
             }
             return response
         } catch (failure: IOException) {
