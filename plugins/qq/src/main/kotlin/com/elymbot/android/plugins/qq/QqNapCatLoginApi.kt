@@ -7,6 +7,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.Charset
 import java.security.MessageDigest
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -36,6 +38,7 @@ internal enum class QqQuickLoginResult {
     LIST_PENDING,
     NOT_SUBMITTED,
     SUBMITTED,
+    REJECTED_OR_UNKNOWN,
     FINISHED,
 }
 
@@ -43,6 +46,8 @@ internal data class QqQrRefreshResult(val content: String?, val restarting: Bool
 
 /** A valid WebUI response explicitly rejected the request. */
 internal class QqNapCatRequestRejected : IOException("NapCat API rejected the request")
+internal class QqNapCatAccessRestricted(val retryAfterSeconds: Long?) : IOException("NapCat API access is restricted")
+private class QqNapCatUnauthorized : IOException("NapCat API authentication is required")
 
 /** Implements the login API used by the validated ON-04 local NapCat WebUI. */
 internal class QqNapCatLoginApi(
@@ -123,6 +128,10 @@ internal class QqNapCatLoginApi(
         if (!QqSavedLoginAccount.isValid(accountId)) return@withContext QqQuickLoginResult.FINISHED
         val accounts = try {
             authorizedPost("QQLogin/GetQuickLoginList") as? JsonArray
+        } catch (_: QqNapCatRequestRejected) {
+            return@withContext QqQuickLoginResult.REJECTED_OR_UNKNOWN
+        } catch (restricted: QqNapCatAccessRestricted) {
+            throw restricted
         } catch (_: IOException) {
             null
         }
@@ -134,8 +143,10 @@ internal class QqNapCatLoginApi(
         // A failed or interrupted submission may already have reached NapCat. Never submit it again.
         try {
             authorizedPost("QQLogin/SetQuickLogin", buildJsonObject { put("uin", accountId) })
+        } catch (restricted: QqNapCatAccessRestricted) {
+            throw restricted
         } catch (_: IOException) {
-            // The existing QR flow remains available.
+            return@withContext QqQuickLoginResult.REJECTED_OR_UNKNOWN
         }
         QqQuickLoginResult.SUBMITTED
     }
@@ -148,7 +159,7 @@ internal class QqNapCatLoginApi(
         val currentCredential = credential ?: authenticate(observeConnection)
         return try {
             post(path, body, currentCredential, observeConnection)["data"] ?: throw IOException("NapCat API response is invalid")
-        } catch (failure: IOException) {
+        } catch (failure: QqNapCatUnauthorized) {
             credential = null
             throw failure
         }
@@ -206,7 +217,13 @@ internal class QqNapCatLoginApi(
             val requestBytes = body.toString().toByteArray(Charsets.UTF_8)
             connection.setFixedLengthStreamingMode(requestBytes.size)
             connection.outputStream.use { it.write(requestBytes) }
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+            val responseCode = connection.responseCode
+            if (responseCode == 401) throw QqNapCatUnauthorized()
+            if (responseCode == 403 || responseCode == 429) {
+                val retryAfter = retryAfterSeconds(connection.getHeaderField("Retry-After"), System.currentTimeMillis())
+                throw QqNapCatAccessRestricted(retryAfter)
+            }
+            if (responseCode != HttpURLConnection.HTTP_OK) {
                 throw IOException("NapCat API request failed")
             }
             val responseBytes = ByteArrayOutputStream()
@@ -226,8 +243,7 @@ internal class QqNapCatLoginApi(
             }.getOrElse { throw IOException("NapCat API response is invalid", it) }
             val code = response["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
             if (code != 0) {
-                if (code != null && path == "QQLogin/RefreshQRcode") throw QqNapCatRequestRejected()
-                if (code != null) throw IOException("NapCat API rejected the request")
+                if (code != null) throw QqNapCatRequestRejected()
                 throw IOException("NapCat API response is invalid")
             }
             return response
@@ -267,4 +283,13 @@ internal class QqNapCatLoginApi(
         const val COPY_BUFFER_BYTES = 4 * 1024
         val UTF8: Charset = Charsets.UTF_8
     }
+}
+
+internal fun retryAfterSeconds(header: String?, nowMillis: Long): Long? {
+    val value = header?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    value.toLongOrNull()?.let { return it.takeIf { seconds -> seconds > 0 } }
+    return runCatching {
+        val target = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+        ((target - nowMillis).coerceAtLeast(0) + 999) / 1_000
+    }.getOrNull()?.takeIf { it > 0 }
 }

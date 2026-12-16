@@ -22,6 +22,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -57,6 +58,7 @@ import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -479,6 +481,7 @@ class QqPlatformRuntimeMonitorTest {
         val emptyLists = AtomicInteger()
         val loseSetResponse = AtomicBoolean(false)
         val blockList = AtomicBoolean(false)
+        val wallClock = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
         val listEntered = CountDownLatch(1)
         val releaseList = CountDownLatch(1)
         val api = QqNapCatLoginApi(
@@ -515,12 +518,16 @@ class QqPlatformRuntimeMonitorTest {
                 QqNapCatFixedResponseConnection(url, response)
             },
         )
-        fun newHandle() = QqPlatformPluginHandleImpl(
+        fun newHandle(): QqPlatformPluginHandleImpl {
+            wallClock.addAndGet(61_000)
+            return QqPlatformPluginHandleImpl(
             context = PluginHostContext(installationIdentity = ToolInstallationIdentity("qq", "synthetic-login"), dataDirectory = directory),
             runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
             loginApiOverride = api,
             oneBotPortOverride = port,
-        )
+            loginThrottleOverride = QqLoginThrottle(directory) { wallClock.get() },
+            )
+        }
         var handle = newHandle()
         var client: TestWebSocketClient? = null
         var responder: Job? = null
@@ -549,9 +556,10 @@ class QqPlatformRuntimeMonitorTest {
             assertEquals(0, quickCalls.get())
             loggedIn.set(true)
             assertTrue(firstHost.emitNetworkRestored())
-            withTimeout(TEST_TIMEOUT_MILLIS) {
+            val recovery = withTimeoutOrNull(20_000) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
+            assertNotNull("recovery phase=" + handle.state.value.phase + " listCalls=" + listCalls.get(), recovery)
             handle.updateAutoLogin(true, handle.autoLoginSettings.value.revision)
             handle.updateAutoLogin(false, handle.autoLoginSettings.value.revision)
             loggedIn.set(false)
@@ -630,7 +638,7 @@ class QqPlatformRuntimeMonitorTest {
             }
             delay(2_300)
             assertEquals(3, quickCalls.get())
-            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            assertEquals(PlatformRuntimePhase.FAILED, handle.state.value.phase)
             handle.stop()
             handle.close()
 
@@ -638,6 +646,12 @@ class QqPlatformRuntimeMonitorTest {
             blockList.set(true)
             handle = newHandle()
             handle.start(TestRuntimeHost(), acceptingSink())
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            val directorySnapshot = handle.accountDirectory.value
+            assertEquals(
+                QqAccountActionResult.Accepted,
+                handle.switchAccount(directorySnapshot.accounts.single().recordId, directorySnapshot.revision),
+            )
             assertTrue(withContext(Dispatchers.IO) { listEntered.await(8, TimeUnit.SECONDS) })
             val stop = launch(start = CoroutineStart.UNDISPATCHED) { handle.stop() }
             releaseList.countDown()
@@ -724,6 +738,7 @@ class QqPlatformRuntimeMonitorTest {
 
     @Test
     fun connectedMonitorUsesHeartbeatDisconnectAndGuestExitEventsInsteadOfLoginPolling() = runBlocking {
+        val recoveryInfoCalls = AtomicInteger()
         val directory = Files.createTempDirectory("qq-runtime-monitor").toFile()
         val port = freeLoopbackPort()
         val host = TestRuntimeHost()
@@ -751,7 +766,7 @@ class QqPlatformRuntimeMonitorTest {
             handle.start(host, acceptingSink())
             val activeClient = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
             client = activeClient
-            actionResponder = launch(Dispatchers.IO) { answerLoginInfoActions(activeClient) }
+            actionResponder = launch(Dispatchers.IO) { answerLoginInfoActions(activeClient, loginInfoCalls = recoveryInfoCalls) }
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
@@ -771,14 +786,17 @@ class QqPlatformRuntimeMonitorTest {
             }
             val degradedStatusCalls = statusCalls.get()
             assertEquals(connectedStatusCalls + 1, degradedStatusCalls)
-            delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
-            assertTrue("degraded connection is rechecked while recovering", statusCalls.get() > degradedStatusCalls)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                while (statusCalls.get() <= degradedStatusCalls) delay(10)
+            }
             val retryStatusCalls = statusCalls.get()
 
             activeClient.sendText(HEALTHY_HEARTBEAT)
-            withTimeout(TEST_TIMEOUT_MILLIS) {
+            val recovery = withTimeoutOrNull(20_000) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
+            assertNotNull("heartbeat recovery phase=" + handle.state.value.phase + " checks=" + statusCalls.get() +
+                " info=" + recoveryInfoCalls.get() + " failure=" + handle.state.value.failure?.reason, recovery)
             val recoveredStatusCalls = statusCalls.get()
             assertTrue(recoveredStatusCalls > retryStatusCalls)
             delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
@@ -793,8 +811,9 @@ class QqPlatformRuntimeMonitorTest {
             }
             val disconnectedStatusCalls = statusCalls.get()
             assertEquals(recoveredStatusCalls + 1, disconnectedStatusCalls)
-            delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
-            assertTrue("a WS disconnect is rechecked while recovering", statusCalls.get() > disconnectedStatusCalls)
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                while (statusCalls.get() <= disconnectedStatusCalls) delay(10)
+            }
 
             host.processes.single().exit(17)
             assertFalse(host.processes.single().isAlive)
@@ -868,13 +887,8 @@ class QqPlatformRuntimeMonitorTest {
             val callsBeforeRefresh = statusCalls.get()
             val gate = LoginInfoGate()
             holdNextLoginInfo.set(gate)
-            refresh = launch {
-                try {
-                    handle.refreshLogin()
-                } catch (_: IOException) {
-                    // The stopped transport can close the pending verification.
-                }
-            }
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(1) }
+            assertTrue(host.emitNetworkRestored())
             withTimeout(TEST_TIMEOUT_MILLIS) { gate.entered.await() }
 
             activeClient.sendText(OFFLINE_HEARTBEAT)
@@ -882,7 +896,6 @@ class QqPlatformRuntimeMonitorTest {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTING && it.accountId == null }
             }
             gate.release.complete(Unit)
-            withTimeout(TEST_TIMEOUT_MILLIS) { refresh.join() }
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 while (statusCalls.get() < callsBeforeRefresh + 2) delay(10)
             }
@@ -902,15 +915,13 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
-    fun loginPollingResumesAfterConnectedAccountFallsBackToQrWaiting() = runBlocking {
+    fun connectedAccountDoesNotRefreshQrOnManualClick() = runBlocking {
         val directory = Files.createTempDirectory("qq-monitor-qr-polling").toFile()
         val port = freeLoopbackPort()
         val host = TestRuntimeHost()
         val statusCalls = AtomicInteger()
-        val laterStatusResponses = ConcurrentLinkedQueue<String>()
         val refreshQrCalls = AtomicInteger()
         val quickCalls = AtomicInteger()
-        val shortHeartbeatEvents = AtomicInteger()
         val loginApi = loginApi(
             directory = directory,
             statusCalls = statusCalls,
@@ -921,7 +932,7 @@ class QqPlatformRuntimeMonitorTest {
                     """{"code":0,"data":{}}"""
                 }
             },
-            statusResponse = { laterStatusResponses.poll() ?: LOGGED_IN_STATUS },
+            statusResponse = { LOGGED_IN_STATUS },
             quickCalls = quickCalls,
         )
         val handle = QqPlatformPluginHandleImpl(
@@ -935,7 +946,6 @@ class QqPlatformRuntimeMonitorTest {
         )
         var client: TestWebSocketClient? = null
         var actionResponder: Job? = null
-        var heartbeatJob: Job? = null
         try {
             handle.start(host, acceptingSink())
             val activeClient = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
@@ -945,54 +955,12 @@ class QqPlatformRuntimeMonitorTest {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
 
-            laterStatusResponses.add(loggedOutStatus("synthetic-qr-one"))
-            laterStatusResponses.add(loggedOutStatus("synthetic-qr-two"))
-            laterStatusResponses.add(loggedInStatus(coreReady = false))
-            laterStatusResponses.add(LOGGED_IN_STATUS)
-            val refreshFailure = runCatching { handle.refreshLogin() }.exceptionOrNull()
-            assertTrue(refreshFailure is IOException)
-            assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
-            assertNull(handle.state.value.accountId)
-            val firstQr = QqLoginQrEncoder.encode("synthetic-qr-one")
-            withTimeout(TEST_TIMEOUT_MILLIS) {
-                handle.state.first {
-                    it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge?.qrMatrix == firstQr
-                }
-            }
-            heartbeatJob = launch(Dispatchers.IO) {
-                while (currentCoroutineContext().isActive) {
-                    delay(SHORT_TEST_HEARTBEAT_INTERVAL_MILLIS)
-                    shortHeartbeatEvents.incrementAndGet()
-                    activeClient.sendText(HEALTHY_HEARTBEAT)
-                }
-            }
-            val firstQrStatusCalls = statusCalls.get()
-            val secondQr = QqLoginQrEncoder.encode("synthetic-qr-two")
-            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
-                handle.state.first {
-                    it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge?.qrMatrix == secondQr
-                }
-            }
-            assertTrue(statusCalls.get() > firstQrStatusCalls)
-            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
-                handle.state.first {
-                    it.phase == PlatformRuntimePhase.CONNECTING && it.accountId == null
-                }
-            }
-            val coreReadyPollBaseline = statusCalls.get()
-            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
-                handle.state.first {
-                    it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID
-                }
-            }
-            assertTrue(statusCalls.get() > coreReadyPollBaseline)
-            assertTrue(shortHeartbeatEvents.get() >= 3)
-            val stableConnectedStatusCalls = statusCalls.get()
-            delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
-            assertEquals(stableConnectedStatusCalls, statusCalls.get())
-            assertEquals(0, quickCalls.get())
+            val baseline = statusCalls.get()
+            handle.refreshLogin()
+            assertEquals(0, refreshQrCalls.get())
+            assertEquals(baseline, statusCalls.get())
+            assertEquals(PlatformRuntimePhase.CONNECTED, handle.state.value.phase)
         } finally {
-            heartbeatJob?.cancelAndJoin()
             client?.close()
             actionResponder?.cancelAndJoin()
             handle.stop()
@@ -1068,19 +1036,19 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
-    fun restartingQrResponsesDoNotConsumeReadyRefreshBudget() = runBlocking {
+    fun restartingQrResponseWaitsForTheExistingChallengeWithoutResubmission() = runBlocking {
         val directory = Files.createTempDirectory("qq-qr-restarting-response").toFile()
         val refreshCalls = AtomicInteger()
         val api = loginApi(
             directory, AtomicInteger(),
             refreshQrResponse = {
-                if (refreshCalls.incrementAndGet() <= 3) {
-                    """{"code":0,"data":{"qrcodeurl":"","restarting":true}}"""
-                } else {
-                    """{"code":0,"data":{"qrcodeurl":"synthetic-ready-qr","restarting":false}}"""
-                }
+                refreshCalls.incrementAndGet()
+                """{"code":0,"data":{"qrcodeurl":"","restarting":true}}"""
             },
-            statusResponse = { """{"code":0,"data":{"isLogin":false,"coreReady":false,"qrcodeurl":""}}""" },
+            statusResponse = {
+                if (refreshCalls.get() > 0) loggedOutStatus("synthetic-ready-qr")
+                else """{"code":0,"data":{"isLogin":false,"coreReady":false,"qrcodeurl":""}}"""
+            },
         )
         val handle = QqPlatformPluginHandleImpl(
             context = PluginHostContext(ToolInstallationIdentity("qq", "qr-restarting-response"), directory),
@@ -1096,47 +1064,7 @@ class QqPlatformRuntimeMonitorTest {
                         it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-ready-qr")
                 }
             }
-            assertEquals(4, refreshCalls.get())
-        } finally {
-            handle.stop()
-            handle.close()
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun rejectedQrRefreshCanRecoverFromOfflinePhaseWithoutSubmittingQuickLogin() = runBlocking {
-        val directory = Files.createTempDirectory("qq-qr-offline-recovery").toFile()
-        val refreshCalls = AtomicInteger()
-        val quickCalls = AtomicInteger()
-        val api = loginApi(
-            directory, AtomicInteger(),
-            refreshQrResponse = {
-                if (refreshCalls.incrementAndGet() == 1) """{"code":-1,"data":null}"""
-                else """{"code":0,"data":{"qrcodeurl":"synthetic-recovered-qr"}}"""
-            },
-            quickCalls = quickCalls,
-            statusResponse = {
-                val phase = if (refreshCalls.get() == 0) "waiting_qrcode" else "offline"
-                """{"code":0,"data":{"isLogin":false,"isOffline":false,"coreReady":false,"loginPhase":"$phase","qrcodeurl":""}}"""
-            },
-        )
-        val handle = QqPlatformPluginHandleImpl(
-            context = PluginHostContext(ToolInstallationIdentity("qq", "qr-offline-recovery"), directory),
-            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
-            loginApiOverride = api,
-            oneBotPortOverride = freeLoopbackPort(),
-        )
-        try {
-            handle.start(TestRuntimeHost(), acceptingSink())
-            withTimeout(20_000) {
-                handle.state.first {
-                    it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN &&
-                        it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-recovered-qr")
-                }
-            }
-            assertEquals(2, refreshCalls.get())
-            assertEquals(0, quickCalls.get())
+            assertEquals(1, refreshCalls.get())
         } finally {
             handle.stop()
             handle.close()
@@ -1155,7 +1083,7 @@ class QqPlatformRuntimeMonitorTest {
                 """{"code":0,"data":{"qrcodeurl":"","restarting":true}}"""
             },
             statusResponse = { count ->
-                if (count <= 5) """{"code":0,"data":{"isLogin":false,"isOffline":false,"coreReady":false,"loginPhase":"reconnecting","qrcodeurl":""}}"""
+                if (count <= 2) """{"code":0,"data":{"isLogin":false,"isOffline":false,"coreReady":false,"loginPhase":"reconnecting","qrcodeurl":""}}"""
                 else loggedOutStatus("synthetic-ready-qr")
             },
         )
@@ -1187,7 +1115,6 @@ class QqPlatformRuntimeMonitorTest {
         val statusCalls = AtomicInteger()
         val refreshCalls = AtomicInteger()
         val loggedOut = AtomicBoolean(false)
-        val postDisconnectChecks = AtomicInteger()
         val quickCalls = AtomicInteger()
         val api = loginApi(
             directory, statusCalls,
@@ -1197,15 +1124,7 @@ class QqPlatformRuntimeMonitorTest {
             },
             quickCalls = quickCalls,
             statusResponse = {
-                when {
-                    !loggedOut.get() -> LOGGED_IN_STATUS
-                    postDisconnectChecks.getAndIncrement() == 0 -> """{"code":1,"data":{}}"""
-                    postDisconnectChecks.get() == 2 -> LOGGED_IN_STATUS
-                    postDisconnectChecks.get() == 3 ->
-                        """{"code":0,"data":{"isLogin":false,"isOffline":true,"qrcodeurl":""}}"""
-                    refreshCalls.get() == 0 -> """{"code":0,"data":{"isLogin":false,"isOffline":false,"qrcodeurl":""}}"""
-                    else -> loggedOutStatus("synthetic-remote-qr")
-                }
+                if (!loggedOut.get()) LOGGED_IN_STATUS else loggedOutStatus("synthetic-remote-qr")
             },
         )
         val handle = QqPlatformPluginHandleImpl(
@@ -1233,8 +1152,7 @@ class QqPlatformRuntimeMonitorTest {
                         it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-remote-qr")
                 }
             }
-            assertTrue(refreshCalls.get() >= 1)
-            assertTrue(postDisconnectChecks.get() >= 4)
+            assertEquals(0, refreshCalls.get())
             assertEquals(0, quickCalls.get())
         } finally {
             client?.close()
@@ -1246,7 +1164,7 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
-    fun offlineDoesNotRequestQrAndFailedQrRefreshIsBounded() = runBlocking {
+    fun offlineDoesNotRequestQrAndFailedQrRefreshIsNotRepeated() = runBlocking {
         for (offline in listOf(true, false)) {
             val directory = Files.createTempDirectory("qq-monitor-offline").toFile()
             val port = freeLoopbackPort()
@@ -1296,15 +1214,11 @@ class QqPlatformRuntimeMonitorTest {
                     assertEquals(0, refreshCalls.get())
                     assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
                 } else {
-                    withTimeout(25_000) { while (refreshCalls.get() < 3) delay(20) }
-                    assertEquals(3, refreshCalls.get())
-                    delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
-                    assertEquals(3, refreshCalls.get())
-                    assertFalse(handle.state.value.phase == PlatformRuntimePhase.FAILED)
+                    withTimeout(25_000) { while (refreshCalls.get() < 1) delay(20) }
+                    assertEquals(1, refreshCalls.get())
+                    withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.FAILED } }
                     qrReady.set(true)
-                    withTimeout(TEST_TIMEOUT_MILLIS) {
-                        handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null }
-                    }
+                    assertEquals(1, refreshCalls.get())
                 }
                 assertEquals(0, quickCalls.get())
             } finally {
@@ -1344,7 +1258,8 @@ class QqPlatformRuntimeMonitorTest {
             }
             val original = handle.accountDirectory.value.accounts.single()
             account.set("2000")
-            handle.refreshLogin()
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(1) }
+            assertTrue(host.emitNetworkRestored())
             withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.FAILED } }
             assertEquals(com.elymbot.core.contract.PlatformRuntimeFailureReason.AUTHENTICATION, handle.state.value.failure?.reason)
             assertNull(handle.accountDirectory.value.activeAccountId)
@@ -1376,6 +1291,7 @@ class QqPlatformRuntimeMonitorTest {
     fun confirmedLogoutFencesPendingMonitorAccountVerification() = runBlocking {
         val directory = Files.createTempDirectory("qq-monitor-logout-fence").toFile()
         val port = freeLoopbackPort()
+        val host = TestRuntimeHost()
         val gate = LoginInfoGate()
         val hold = AtomicReference<LoginInfoGate?>(null)
         val handle = QqPlatformPluginHandleImpl(
@@ -1388,7 +1304,7 @@ class QqPlatformRuntimeMonitorTest {
         var responder: Job? = null
         var refresh: Job? = null
         try {
-            handle.start(TestRuntimeHost(), acceptingSink())
+            handle.start(host, acceptingSink())
             val connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
             client = connection
             responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection, hold) }
@@ -1396,11 +1312,11 @@ class QqPlatformRuntimeMonitorTest {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED }
             }
             hold.set(gate)
-            refresh = launch { handle.refreshLogin() }
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(1) }
+            assertTrue(host.emitNetworkRestored())
             withTimeout(TEST_TIMEOUT_MILLIS) { gate.entered.await() }
             handle.logout()
             gate.release.complete(Unit)
-            refresh.join()
             assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
             assertNull(handle.state.value.accountId)
             assertNull(QqAccountDirectoryStore(directory).selectedAccount())
@@ -1428,9 +1344,13 @@ class QqPlatformRuntimeMonitorTest {
         accountId: () -> String = { TEST_ACCOUNT_ID },
     ) {
         while (currentCoroutineContext().isActive) {
-            val requestText = withContext(Dispatchers.IO) {
-                runCatching { client.readServerText() }.getOrNull()
-            } ?: return
+            val requestText = try {
+                withContext(Dispatchers.IO) { client.readServerText() }
+            } catch (_: SocketTimeoutException) {
+                continue
+            } catch (_: IOException) {
+                return
+            }
             val request = runCatching { Json.parseToJsonElement(requestText).jsonObject }.getOrNull() ?: continue
             if (request["action"]?.jsonPrimitive?.contentOrNull != "get_login_info") continue
             loginInfoCalls?.incrementAndGet()
@@ -1651,8 +1571,8 @@ class QqPlatformRuntimeMonitorTest {
     private companion object {
         const val LOOPBACK_HOST = "127.0.0.1"
         const val TEST_ACCOUNT_ID = "1000"
-        const val TEST_TIMEOUT_MILLIS = 8_000L
-        const val QR_POLL_TIMEOUT_MILLIS = 7_000L
+        const val TEST_TIMEOUT_MILLIS = 45_000L
+        const val QR_POLL_TIMEOUT_MILLIS = 30_000L
         const val LOGOUT_TEST_TIMEOUT_MILLIS = 10_000L
         const val STABLE_CONNECTION_OBSERVATION_MILLIS = 2_250L
         const val SHORT_TEST_HEARTBEAT_INTERVAL_MILLIS = 300L

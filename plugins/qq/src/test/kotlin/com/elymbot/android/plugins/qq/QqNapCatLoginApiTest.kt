@@ -15,6 +15,45 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QqNapCatLoginApiTest {
+    @Test fun retryAfterAcceptsSecondsAndHttpDate() {
+        assertEquals(120L, retryAfterSeconds("120", 0))
+        assertEquals(120L, retryAfterSeconds("Thu, 01 Jan 1970 00:02:00 GMT", 0))
+        assertNull(retryAfterSeconds("invalid", 0))
+    }
+
+    @Test
+    fun failedOrRestrictedQuickSubmissionIsNeverReportedAsSuccessful() = runBlocking {
+        val directory = kotlin.io.path.createTempDirectory("qq-quick-failure").toFile()
+        try {
+            val secret = File(directory, "secrets.env").apply {
+                writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+            }
+            var restricted = false
+            var submissions = 0
+            val api = QqNapCatLoginApi(secret) { url ->
+                when (url.path) {
+                    "/api/auth/login" -> QqNapCatFixedResponseConnection(
+                        url, """{"code":0,"data":{"Credential":"synthetic"}}""",
+                    )
+                    "/api/QQLogin/GetQuickLoginList" -> QqNapCatFixedResponseConnection(url, """{"code":0,"data":["1000"]}""")
+                    "/api/QQLogin/SetQuickLogin" -> {
+                        submissions++
+                        if (restricted) object : QqNapCatFixedResponseConnection(url, "") {
+                            override fun getResponseCode() = 429
+                        } else QqNapCatFixedResponseConnection(url, """{"code":-1,"data":null}""")
+                    }
+                    else -> error("Unexpected endpoint")
+                }
+            }
+            assertEquals(QqQuickLoginResult.REJECTED_OR_UNKNOWN, api.quickLogin("1000"))
+            restricted = true
+            assertTrue(runCatching { api.quickLogin("1000") }.exceptionOrNull() is QqNapCatAccessRestricted)
+            assertEquals(2, submissions)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun quickLoginRequiresTheExactEligibleAccountAndUsesAuthenticatedPost() = runBlocking {
         val directory = kotlin.io.path.createTempDirectory("qq-quick-login").toFile()
