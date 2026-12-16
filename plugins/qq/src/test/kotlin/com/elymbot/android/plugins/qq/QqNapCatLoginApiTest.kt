@@ -7,6 +7,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
@@ -15,6 +16,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QqNapCatLoginApiTest {
+    @Test fun onlyConfirmedKickAfterReconnectingEnablesQrRecovery() = runBlocking {
+        val directory = Files.createTempDirectory("qq-offline-phase").toFile()
+        try {
+            var phase = "reconnecting"
+            var error = "[KickedOffLine] synthetic"
+            val api = QqNapCatLoginApi(File(directory, "secrets.env").apply {
+                writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+            }) { url ->
+                val body = if (url.path == "/api/auth/login") {
+                    """{"code":0,"data":{"Credential":"synthetic"}}"""
+                } else {
+                    """{"code":0,"data":{"isLogin":false,"isOffline":false,"loginPhase":"$phase","loginError":"$error"}}"""
+                }
+                QqNapCatFixedResponseConnection(url, body)
+            }
+            assertFalse(api.status().kickedOffline)
+            phase = "offline"
+            assertTrue(api.status().kickedOffline)
+            error = "[SelfOffline] synthetic"
+            assertFalse(api.status().kickedOffline)
+            error = ""
+            assertFalse(api.status().kickedOffline)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun retryAfterAcceptsSecondsAndHttpDate() {
         assertEquals(120L, retryAfterSeconds("120", 0))
         assertEquals(120L, retryAfterSeconds("Thu, 01 Jan 1970 00:02:00 GMT", 0))
@@ -29,6 +57,7 @@ class QqNapCatLoginApiTest {
                 writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
             }
             var restricted = false
+            var lostResponse = false
             var submissions = 0
             val api = QqNapCatLoginApi(secret) { url ->
                 when (url.path) {
@@ -38,17 +67,21 @@ class QqNapCatLoginApiTest {
                     "/api/QQLogin/GetQuickLoginList" -> QqNapCatFixedResponseConnection(url, """{"code":0,"data":["1000"]}""")
                     "/api/QQLogin/SetQuickLogin" -> {
                         submissions++
-                        if (restricted) object : QqNapCatFixedResponseConnection(url, "") {
+                        if (lostResponse) object : QqNapCatFixedResponseConnection(url, "") {
+                            override fun getResponseCode(): Int = throw java.io.IOException("synthetic timeout")
+                        } else if (restricted) object : QqNapCatFixedResponseConnection(url, "") {
                             override fun getResponseCode() = 429
                         } else QqNapCatFixedResponseConnection(url, """{"code":-1,"data":null}""")
                     }
                     else -> error("Unexpected endpoint")
                 }
             }
-            assertEquals(QqQuickLoginResult.REJECTED_OR_UNKNOWN, api.quickLogin("1000"))
+            assertEquals(QqQuickLoginResult.SUBMISSION_REJECTED, api.quickLogin("1000"))
             restricted = true
             assertTrue(runCatching { api.quickLogin("1000") }.exceptionOrNull() is QqNapCatAccessRestricted)
-            assertEquals(2, submissions)
+            lostResponse = true
+            assertEquals(QqQuickLoginResult.REJECTED_OR_UNKNOWN, api.quickLogin("1000"))
+            assertEquals(3, submissions)
         } finally {
             directory.deleteRecursively()
         }

@@ -318,8 +318,10 @@ internal class QqPlatformPluginHandleImpl(
 
     // At most one automatic quick-login request per guest startup.
     private var quickLoginAttempt: Long? = null
+    private var verifiedLoginAttempt: Long? = null
     private var quickLoginListChecks = 0
     private var quickSubmissionNanos: Long? = null
+    private var awaitingQuickFallbackQr = false
     private var automaticQrRefreshAttempts = 0
     private var qrWaitStartedNanos: Long? = null
     private var qrNextRefreshNanos: Long? = null
@@ -456,6 +458,7 @@ internal class QqPlatformPluginHandleImpl(
             loginObservationRevision += 1
             quickLoginAttempt = attempt // An explicit QR refresh takes precedence.
             quickSubmissionNanos = null
+            awaitingQuickFallbackQr = false
             automaticQrRefreshAttempts = 0
             qrWaitStartedNanos = null
             qrNextRefreshNanos = null
@@ -801,6 +804,7 @@ internal class QqPlatformPluginHandleImpl(
 
     private suspend fun startGuestLocked(
         host: PlatformRuntimeHost,
+        scanOnly: Boolean = false,
         onAttemptStarted: ((Long) -> Unit)? = null,
     ) {
         if (guestProcess != null) throw IOException("Previous QQ guest has not been stopped")
@@ -817,11 +821,12 @@ internal class QqPlatformPluginHandleImpl(
             quickLoginAttempt = null
             quickLoginListChecks = 0
             quickSubmissionNanos = null
+            awaitingQuickFallbackQr = false
             automaticQrRefreshAttempts = 0
             qrWaitStartedNanos = null
             qrNextRefreshNanos = null
             connectionRecheckStartedNanos = null
-            quickLoginSuppressed = false
+            quickLoginSuppressed = scanOnly
             mutableState.value = PlatformRuntimeState(
                 phase = PlatformRuntimePhase.PREPARING,
                 progressPercent = QqStartupProgressTracker.PREPARATION_START_PERCENT,
@@ -1434,7 +1439,7 @@ internal class QqPlatformPluginHandleImpl(
                         ?: return@withLock QqAutomaticRecoveryStartResult.Stop
                     try {
                         recoveryStartupInProgress = true
-                        startGuestLocked(host) { attempt -> recoveryAttempt = attempt }
+                        startGuestLocked(host, scanOnly = quickLoginSuppressed) { attempt -> recoveryAttempt = attempt }
                         recoveryStartupInProgress = false
                         QqAutomaticRecoveryStartResult.Started(
                             recoveryAttempt ?: return@withLock QqAutomaticRecoveryStartResult.Stop,
@@ -1718,10 +1723,13 @@ internal class QqPlatformPluginHandleImpl(
                 }
             }
         }
+        if (login.kickedOffline && !login.isLoggedIn && !login.isOffline && login.qrContent == null &&
+            restartForScanAfterKick(currentObservation)
+        ) return
+        val phaseReady = login.loginPhase in setOf(null, "ready", "waiting_qrcode", "generating_qrcode")
         loginThrottle.observeLogin(
             loggedIn = login.isLoggedIn,
-            offline = login.isOffline || (login.qrContent == null &&
-                login.loginPhase !in setOf(null, "ready", "waiting_qrcode", "generating_qrcode")),
+            offline = login.isOffline || (login.qrContent == null && !phaseReady),
         )
         if (loginThrottle.canLookUpQuick() && !quickLoginSuppressed && !login.isLoggedIn && !login.isOffline && (login.qrContent != null ||
                 login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode"))) {
@@ -1750,6 +1758,14 @@ internal class QqPlatformPluginHandleImpl(
                     }
                     if (result == QqQuickLoginResult.REJECTED_OR_UNKNOWN) loginThrottle.block(System.nanoTime())
                     if (result == QqQuickLoginResult.REJECTED_OR_UNKNOWN) throw QqLoginActionBlocked()
+                    if (result == QqQuickLoginResult.SUBMISSION_REJECTED) {
+                        // NapCat requests a new QR itself. Discard the pre-submission snapshot.
+                        synchronized(startupStateLock) {
+                            if (!isCurrentLoginObservation(currentObservation)) return
+                            awaitingQuickFallbackQr = true
+                            login = login.copy(qrContent = null)
+                        }
+                    }
                     if (result == QqQuickLoginResult.SUBMITTED) quickSubmissionNanos = System.nanoTime()
                     if (result == QqQuickLoginResult.SUBMITTED || result == QqQuickLoginResult.FINISHED) {
                         synchronized(startupStateLock) {
@@ -1767,6 +1783,7 @@ internal class QqPlatformPluginHandleImpl(
                 }
             }
         }
+        if (awaitingQuickFallbackQr && login.hasLoginError) login = login.copy(qrContent = null)
         if (!login.isLoggedIn && !login.isOffline && login.qrContent == null) {
             val shouldRefresh = synchronized(startupStateLock) {
                 if (!isCurrentLoginObservation(currentObservation) || guestProcess?.isAlive != true) return
@@ -1774,13 +1791,11 @@ internal class QqPlatformPluginHandleImpl(
                 val graceUntil = nativeQrGraceUntilNanos
                 val waitingForNativeQr = graceUntil != null && System.nanoTime() < graceUntil
                 if (!waitingForNativeQr) nativeQrGraceUntilNanos = null
-                val phaseReady = login.loginPhase == null ||
-                    login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode")
                 val quickPending = quickSubmissionNanos?.let {
                     System.nanoTime() - it < QUICK_LOGIN_GRACE_MILLIS * NANOS_PER_MILLISECOND
                 } == true
                 val coolingDown = qrNextRefreshNanos?.let { System.nanoTime() < it } == true
-                if (!nativeLoginReady || !phaseReady || waitingForNativeQr || quickPending || coolingDown ||
+                if (awaitingQuickFallbackQr || !nativeLoginReady || !phaseReady || waitingForNativeQr || quickPending || coolingDown ||
                     automaticQrRefreshAttempts >= MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS ||
                     !loginThrottle.reserveAutomaticQr(System.nanoTime())
                 ) false
@@ -1843,6 +1858,8 @@ internal class QqPlatformPluginHandleImpl(
                     settingsStore.activate(checkNotNull(preparedPolicy))
                     quickLoginAttempt = attempt
                     savedLoginAccount.save(accountId)
+                    verifiedLoginAttempt = attempt
+                    quickLoginSuppressed = false
                 }
                 if (accountId == null) clearAccountProjection()
                 val challenge = if (login.isLoggedIn) {
@@ -1851,6 +1868,7 @@ internal class QqPlatformPluginHandleImpl(
                 } else {
                     loginChallenge(login.qrContent.takeUnless { login.isOffline })
                 }
+                if (login.isLoggedIn || challenge != null) awaitingQuickFallbackQr = false
                 if (login.isLoggedIn || login.isOffline || challenge != null) {
                     nativeQrGraceUntilNanos = null
                     automaticQrRefreshAttempts = 0
@@ -1913,6 +1931,39 @@ internal class QqPlatformPluginHandleImpl(
         mutableState.value.accountId?.takeIf(::isCurrentAccount)?.let { accountId ->
             scheduleHistoryBackfill(attempt, accountId)
         }
+    }
+
+    // Single-process NapCat cannot restart its worker after a kick. Never join the monitor from itself.
+    private fun restartForScanAfterKick(observation: QqLoginObservationSnapshot): Boolean {
+        val generation = synchronized(startupStateLock) {
+            if (!isCurrentLoginObservation(observation) || verifiedLoginAttempt != observation.attempt ||
+                automaticRecoverySuppressed
+            ) return false
+            quickLoginSuppressed = true
+            verifiedOutboundAccount = null
+            clearAccountProjection()
+            mutableState.value = recoveryPendingState()
+            automaticRecoveryGeneration
+        }
+        runtimeScope.launch {
+            operationMutex.withLock {
+                val host = runtimeHost ?: return@withLock
+                if (!isRecoveryGenerationCurrent(generation) ||
+                    !synchronized(startupStateLock) { isCurrentLoginObservation(observation) }
+                ) return@withLock
+                try {
+                    stopGuestLocked(recoveryPendingState())
+                    if (isRecoveryGenerationCurrent(generation)) {
+                        startGuestWithFailureHandlingLocked(host, scanOnly = true)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Both lifecycle operations already publish the failed state.
+                }
+            }
+        }
+        return true
     }
 
     private fun captureLoginObservation(attempt: Long): QqLoginObservationSnapshot? =
@@ -2003,9 +2054,9 @@ internal class QqPlatformPluginHandleImpl(
         }
     }
 
-    private suspend fun startGuestWithFailureHandlingLocked(host: PlatformRuntimeHost) {
+    private suspend fun startGuestWithFailureHandlingLocked(host: PlatformRuntimeHost, scanOnly: Boolean = false) {
         try {
-            startGuestLocked(host)
+            startGuestLocked(host, scanOnly = scanOnly)
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) { stopGuestLocked() }
             throw cancelled

@@ -3,6 +3,7 @@ package com.elymbot.android.plugins.qq
 import com.elymbot.core.contract.PlatformHistoryVisibility
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -186,6 +187,64 @@ class QqOneBotHistoryTest {
             listOf("response-first", "response-second", "response-third"),
             result.records.map { it.event.message.messageId },
         )
+    }
+
+    @Test
+    fun sentHistoryTrimsBothScopesWithoutRequiringAPrivatePeerField() = runBlocking {
+        for (scope in listOf(privateScope(), groupScope())) {
+            val sent = sentMessage(scope)
+            val client = QqOneBotHistoryClient { _, _ ->
+                QqOneBotActionResult.Response(historyResponse(listOf(
+                    historyMessage("older", 1, PEER_ID, 100),
+                    sent,
+                    historyMessage("newer", 3, PEER_ID, 100),
+                )))
+            }
+            val result = client.fetch(scope) as QqOneBotHistoryResult.Fetched
+            assertTrue(result.trimmedThroughOwnReply)
+            assertEquals(listOf("newer"), result.records.map { it.event.message.messageId })
+            assertEquals(OneBotPayloadParseResult.Ignored, OneBotMessageParser().parse(sent.toString()))
+        }
+    }
+
+    @Test
+    fun sentHistoryRejectsMissingOrConflictingAccountSenderAndConversation() {
+        val parser = OneBotMessageParser()
+        val scope = privateScope()
+        val sent = sentMessage(scope)
+        fun invalid(row: JsonObject, target: OneBotHistoryScope = scope) =
+            assertEquals(OneBotHistoryItemParseResult.Invalid, parser.parseHistoryItem(row, target))
+        for (field in listOf("self_id", "user_id", "sender", "message_type")) {
+            invalid(JsonObject(sent - field))
+        }
+        for (field in listOf("self_id", "account_id", "user_id", "sender_id", "target_id", "peer_id", "group_id")) {
+            invalid(JsonObject(sent + (field to JsonPrimitive(GROUP_ID))))
+        }
+        invalid(JsonObject(sent + ("sender" to buildJsonObject { put("user_id", PEER_ID) })))
+        val group = sentMessage(groupScope())
+        invalid(JsonObject(group - "group_id"), groupScope())
+        invalid(JsonObject(group + ("group_id" to JsonPrimitive(PEER_ID))), groupScope())
+        invalid(group)
+        invalid(sent, groupScope())
+    }
+
+    private fun groupScope() = OneBotHistoryScope(
+        accountId = ACCOUNT_ID,
+        conversationKind = OneBotConversationKind.GROUP,
+        conversationId = GROUP_ID,
+        historyVisibility = PlatformHistoryVisibility.GROUP_PUBLIC,
+    )
+
+    private fun sentMessage(scope: OneBotHistoryScope) = buildJsonObject {
+        put("post_type", "message_sent")
+        put("message_type", if (scope.conversationKind == OneBotConversationKind.GROUP) "group" else "private")
+        if (scope.conversationKind == OneBotConversationKind.GROUP) put("group_id", GROUP_ID.toLong())
+        put("self_id", ACCOUNT_ID.toLong())
+        put("user_id", ACCOUNT_ID.toLong())
+        put("sender", buildJsonObject { put("user_id", ACCOUNT_ID.toLong()) })
+        put("message_id", "own")
+        put("real_seq", "2")
+        put("raw_message", "synthetic")
     }
 
     @Test

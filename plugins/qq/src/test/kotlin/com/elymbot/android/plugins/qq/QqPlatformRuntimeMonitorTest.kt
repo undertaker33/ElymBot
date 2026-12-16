@@ -998,6 +998,56 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
+    fun expiredSavedLoginWaitsForCurrentNaturalQrWithoutRepeatingSubmission() = runBlocking {
+        val directory = Files.createTempDirectory("qq-expired-saved").toFile()
+        QqSavedLoginAccount(directory).save(TEST_ACCOUNT_ID)
+        val submissions = AtomicInteger()
+        val refreshes = AtomicInteger()
+        val checks = AtomicInteger()
+        val api = QqNapCatLoginApi(File(directory, "secrets.env").apply {
+            writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+        }) { url ->
+            val body = when (url.path) {
+                "/" -> "{}"
+                "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic"}}"""
+                "/api/QQLogin/CheckLoginStatus" -> when (checks.incrementAndGet()) {
+                    1 -> loggedOutStatus("old")
+                    2 -> """{"code":0,"data":{"isLogin":false,"qrcodeurl":"old","loginError":"synthetic"}}"""
+                    else -> loggedOutStatus("current")
+                }
+                "/api/QQLogin/GetQuickLoginList" -> """{"code":0,"data":["$TEST_ACCOUNT_ID"]}"""
+                "/api/QQLogin/SetQuickLogin" -> """{"code":-1,"message":"synthetic"}""".also { submissions.incrementAndGet() }
+                "/api/QQLogin/RefreshQRcode" -> "{}".also { refreshes.incrementAndGet() }
+                else -> error("Unexpected endpoint")
+            }
+            QqNapCatFixedResponseConnection(url, body)
+        }
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "expired-saved"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = freeLoopbackPort(),
+        )
+        try {
+            handle.updateAutoLogin(false, handle.autoLoginSettings.value.revision)
+            handle.start(TestRuntimeHost(), acceptingSink())
+            assertEquals(0, submissions.get())
+            handle.refreshLogin()
+            val observed = withTimeout(25_000) {
+                handle.state.first { it.loginChallenge != null || it.phase == PlatformRuntimePhase.FAILED }
+            }
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, observed.phase)
+            assertEquals(QqLoginQrEncoder.encode("current"), observed.loginChallenge?.qrMatrix)
+            assertEquals(1, submissions.get())
+            assertEquals(0, refreshes.get())
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun quickLoginRechecksListAfterTransportChangesBeforeSubmission() = runBlocking {
         val directory = Files.createTempDirectory("qq-quick-transport-change").toFile()
         QqSavedLoginAccount(directory).save(TEST_ACCOUNT_ID)
@@ -1137,12 +1187,35 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
-    fun remoteLogoutAfterConnectionRequestsQrAndResumesPolling() = runBlocking {
+    fun remoteLogoutAfterConnectionRequestsQrAndResumesPolling() = checkRemoteLogout(false)
+
+    @Test
+    fun kickedOfflineRecreatesGuestOnceForNaturalQrWithoutQuickLogin() = checkRemoteLogout(true)
+
+    @Test
+    fun explicitStopDuringKickPreventsReplacementGuest() = checkRemoteLogout(true, stopDuringKick = true)
+
+    @Test
+    fun guestExitBeforeScanCannotRetryTheKickedAccount() = checkRemoteLogout(true, exitBeforeScan = true)
+
+    private fun checkRemoteLogout(
+        kicked: Boolean,
+        stopDuringKick: Boolean = false,
+        exitBeforeScan: Boolean = false,
+    ) = runBlocking {
         val directory = Files.createTempDirectory("qq-monitor-remote-logout").toFile()
         val port = freeLoopbackPort()
         val statusCalls = AtomicInteger()
         val refreshCalls = AtomicInteger()
         val loggedOut = AtomicBoolean(false)
+        val stopping = CompletableDeferred<Unit>()
+        val releaseStop = CompletableDeferred<Unit>()
+        val recreated = AtomicBoolean(false)
+        val recovered = AtomicBoolean(false)
+        val host = TestRuntimeHost { launch ->
+            if (launch == 2) recreated.set(true)
+            if (launch == 3) recovered.set(true)
+        }
         val quickCalls = AtomicInteger()
         val api = loginApi(
             directory, statusCalls,
@@ -1152,7 +1225,12 @@ class QqPlatformRuntimeMonitorTest {
             },
             quickCalls = quickCalls,
             statusResponse = {
-                if (!loggedOut.get()) LOGGED_IN_STATUS else loggedOutStatus("synthetic-remote-qr")
+                when {
+                    !loggedOut.get() -> LOGGED_IN_STATUS
+                    recovered.get() -> loggedOutStatus("synthetic-after-exit")
+                    !kicked || recreated.get() -> loggedOutStatus("synthetic-remote-qr")
+                    else -> """{"code":0,"data":{"isLogin":false,"isOffline":false,"loginPhase":"offline","qrcodeurl":"","loginError":"[KickedOffLine] synthetic"}}"""
+                }
             },
         )
         val handle = QqPlatformPluginHandleImpl(
@@ -1164,25 +1242,63 @@ class QqPlatformRuntimeMonitorTest {
         var client: TestWebSocketClient? = null
         var responder: Job? = null
         try {
-            handle.start(TestRuntimeHost(), acceptingSink())
+            handle.start(host, acceptingSink())
             val connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
             client = connection
             responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection) }
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED }
             }
+            if (stopDuringKick) host.processes.single().beforeStop = {
+                stopping.complete(Unit)
+                releaseStop.await()
+            }
             loggedOut.set(true)
-            connection.close()
-            client = null
+            if (stopDuringKick) {
+                // Detect the kick while the original WebSocket still appears healthy.
+                withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(1) }
+                assertTrue(host.emitNetworkRestored())
+            } else if (kicked) {
+                connection.sendText(OFFLINE_HEARTBEAT)
+            } else {
+                connection.close()
+                client = null
+            }
+            if (stopDuringKick) {
+                withTimeout(TEST_TIMEOUT_MILLIS) { stopping.await() }
+                assertNull(handle.state.value.accountId)
+                assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
+                val stop = launch(start = CoroutineStart.UNDISPATCHED) { handle.stop() }
+                releaseStop.complete(Unit)
+                withTimeout(TEST_TIMEOUT_MILLIS) { stop.join() }
+                assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+                assertFalse(host.processes.single().isAlive)
+                assertEquals(0, refreshCalls.get())
+                assertEquals(0, quickCalls.get())
+                return@runBlocking
+            }
             withTimeout(TEST_TIMEOUT_MILLIS + 7_000) {
                 handle.state.first {
                     it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN &&
                         it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-remote-qr")
                 }
             }
+            assertEquals(if (kicked) 2 else 1, host.processes.size)
+            if (exitBeforeScan) {
+                host.processes.last().exit(137)
+                withTimeout(TEST_TIMEOUT_MILLIS) {
+                    handle.state.first {
+                        it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-after-exit")
+                    }
+                }
+                assertEquals(3, host.processes.size)
+            }
+            assertEquals(!kicked, host.processes.first().isAlive)
+            assertTrue(host.processes.last().isAlive)
             assertEquals(0, refreshCalls.get())
             assertEquals(0, quickCalls.get())
         } finally {
+            releaseStop.complete(Unit)
             client?.close()
             responder?.cancelAndJoin()
             handle.stop()
@@ -1494,7 +1610,10 @@ class QqPlatformRuntimeMonitorTest {
             exitCode.complete(code)
         }
 
+        @Volatile var beforeStop: suspend () -> Unit = {}
+
         override suspend fun stop() {
+            beforeStop()
             isAlive = false
             exitCode.complete(0)
         }

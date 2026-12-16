@@ -25,7 +25,7 @@
 
 ### T03 实施进度
 
-[T03 原始 Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 是唯一总进度口径：当前 **31/36**，剩余第 21、22、23、34、36 项。[A2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23** 仅作增量验证记录。单账号方案的插件 JVM 32/32、App JVM 26/26 和设备定向 7 项通过。多账号切换已撤销，真实登录、在线计数与历史边界仍待验证。候选和现场恢复见 [W07](work/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#单账号候选与恢复现场) 与 [W08](work/T03-会话运行可靠性与诊断/feedback/W08-独立包级审核-feedback.md#单账号候选核验范围)。
+[T03 原始 Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 是唯一总进度口径：当前 **36/36**。整包用户验收、PR 和正式发行分别确认。[A2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23** 仅作增量验证记录。单账号真实登录、心跳计数、授权历史窗口与候选集成已复核，多账号切换已撤销。现场证据见 [W07](work/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#真实下线回码与历史边界复验) 与 [W04](work/T03-会话运行可靠性与诊断/feedback/W04-Stable-登录恢复-feedback.md#过期回码与历史窗口真机复验)，独立包级审核见 [W08](work/T03-会话运行可靠性与诊断/feedback/W08-独立包级审核-feedback.md#最终单账号集成复核)。
 
 [W07 集成与分批验收记录](work/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) · [Alpha.3 候选验收](work/T03-会话运行可靠性与诊断/feedback/W07-A3-候选验收-feedback.md) · [Alpha.3 同轮控制界面复验](work/T03-会话运行可靠性与诊断/feedback/W06-A3-同轮控制-feedback.md)
 

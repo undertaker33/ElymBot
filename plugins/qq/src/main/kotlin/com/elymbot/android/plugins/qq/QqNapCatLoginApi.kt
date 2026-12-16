@@ -32,12 +32,15 @@ internal data class QqNapCatLoginStatus(
     val coreReady: Boolean,
     val isOffline: Boolean = false,
     val loginPhase: String? = null,
+    val kickedOffline: Boolean = false,
+    val hasLoginError: Boolean = false,
 )
 
 internal enum class QqQuickLoginResult {
     LIST_PENDING,
     NOT_SUBMITTED,
     SUBMITTED,
+    SUBMISSION_REJECTED,
     REJECTED_OR_UNKNOWN,
     FINISHED,
 }
@@ -45,7 +48,7 @@ internal enum class QqQuickLoginResult {
 internal data class QqQrRefreshResult(val content: String?, val restarting: Boolean)
 
 /** A valid WebUI response explicitly rejected the request. */
-internal class QqNapCatRequestRejected : IOException("NapCat API rejected the request")
+internal class QqNapCatRequestRejected(val code: Int) : IOException("NapCat API rejected the request")
 internal class QqNapCatStatusNotReady : IOException("NapCat login status is not ready")
 internal class QqNapCatAccessRestricted(val statusCode: Int, val retryAfterSeconds: Long?) : IOException("NapCat API access is restricted")
 internal class QqNapCatUnauthorized : IOException("NapCat API authentication is required")
@@ -100,6 +103,10 @@ internal class QqNapCatLoginApi(
             coreReady = coreReady,
             isOffline = data.boolean("isOffline"),
             loginPhase = data.string("loginPhase"),
+            hasLoginError = !data.string("loginError").isNullOrBlank(),
+            // NapCat 4.18.42 distinguishes a remote sign-out from a network outage in loginError.
+            kickedOffline = data.string("loginPhase") == "offline" &&
+                data.string("loginError")?.startsWith("[KickedOffLine]") == true,
         )
     }
 
@@ -147,6 +154,9 @@ internal class QqNapCatLoginApi(
             authorizedPost("QQLogin/SetQuickLogin", buildJsonObject { put("uin", accountId) })
         } catch (restricted: QqNapCatAccessRestricted) {
             throw restricted
+        } catch (rejected: QqNapCatRequestRejected) {
+            return@withContext if (rejected.code == -1) QqQuickLoginResult.SUBMISSION_REJECTED
+            else QqQuickLoginResult.REJECTED_OR_UNKNOWN
         } catch (_: IOException) {
             return@withContext QqQuickLoginResult.REJECTED_OR_UNKNOWN
         }
@@ -245,7 +255,7 @@ internal class QqNapCatLoginApi(
             }.getOrElse { throw IOException("NapCat API response is invalid", it) }
             val code = response["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
             if (code != 0) {
-                if (code != null) throw QqNapCatRequestRejected()
+                if (code != null) throw QqNapCatRequestRejected(code)
                 throw IOException("NapCat API response is invalid")
             }
             return response

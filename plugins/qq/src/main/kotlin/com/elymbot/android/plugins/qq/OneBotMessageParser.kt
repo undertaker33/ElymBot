@@ -237,16 +237,27 @@ internal class OneBotMessageParser(
         scope: OneBotHistoryScope,
     ): OneBotHistoryItemParseResult {
         val postType = message.scalar("post_type")
-        if (postType != null && postType != "message") return OneBotHistoryItemParseResult.Ignored
+        val sent = postType == "message_sent"
+        if (postType != null && postType != "message" && !sent) return OneBotHistoryItemParseResult.Ignored
         val messageType = message.scalar("message_type")
-        if (messageType != null && messageType !in setOf("private", "group")) {
+        if (!sent && messageType != null && messageType !in setOf("private", "group")) {
             return OneBotHistoryItemParseResult.Ignored
         }
         val expectedType = when (scope.conversationKind) {
             OneBotConversationKind.PRIVATE -> "private"
             OneBotConversationKind.GROUP -> "group"
         }
-        if (messageType != null && messageType != expectedType) return OneBotHistoryItemParseResult.Invalid
+        if ((sent || messageType != null) && messageType != expectedType) return OneBotHistoryItemParseResult.Invalid
+        // NapCat omits the private peer on sent history. The scoped action supplies it.
+        if (sent) {
+            if (message.scalar("self_id") != scope.accountId ||
+                message.scalar("user_id") != scope.accountId ||
+                (message["sender"] as? JsonObject)?.scalar("user_id") != scope.accountId ||
+                ("sender_id" in message && message.scalar("sender_id") != scope.accountId) ||
+                ("target_id" in message && message.scalar("target_id") != scope.conversationId) ||
+                (scope.conversationKind == OneBotConversationKind.GROUP && message.scalar("group_id") != scope.conversationId)
+            ) return OneBotHistoryItemParseResult.Invalid
+        }
         return parseHistoryMessage(message, scope)
             ?.let(OneBotHistoryItemParseResult::Message)
             ?: OneBotHistoryItemParseResult.Invalid
