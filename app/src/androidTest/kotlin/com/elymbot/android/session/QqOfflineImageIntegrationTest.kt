@@ -17,6 +17,9 @@ import com.elymbot.android.runtime.background.PlatformMessageNotificationEvent
 import com.elymbot.android.ui.ModelRole
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.contract.*
+import com.elymbot.core.agent.ReActAgentRuntime
+import com.elymbot.core.context.ContextCompiler
+import com.elymbot.core.contract.ModelRole as CoreModelRole
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
@@ -31,6 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
@@ -221,10 +225,85 @@ class QqOfflineImageIntegrationTest {
             assertNull(service.readAuthorizedHistoryImage(readRequest(groupRun.request, privateLocator)))
             assertNull(service.readAuthorizedHistoryImage(readRequest(privateRun.request, privateLocator).copy(historyUpperBoundExclusive = 0)))
 
-            handle.updateSettings(
-                handle.settings.value.revision,
-                handle.settings.value.settings.copy(allowedPrivateUserIds = setOf("20"), publicGroupHistoryGroupIds = emptySet()),
+            // Exercise the same reader and tool registration used by the application. The
+            // scripted gateway never contacts a model service or submits an external reply.
+            suspend fun project(
+                request: AgentRequest,
+                locators: List<String>,
+                primaryVision: CapabilityStatus,
+                revokeAfterRead: Boolean = false,
+            ): ImageProjectionGateway {
+                val gateway = ImageProjectionGateway(locators, red, blue)
+                val reader = AppAuthorizedHistoryReader(repository.historyStore) { imageRequest ->
+                    val image = service.readAuthorizedHistoryImage(imageRequest)
+                    if (revokeAfterRead && image != null) {
+                        handle.updateSettings(
+                            handle.settings.value.revision,
+                            handle.settings.value.settings.copy(
+                                allowedPrivateUserIds = setOf("20"), publicGroupHistoryGroupIds = emptySet(),
+                            ),
+                        )
+                    }
+                    image
+                }
+                fun selection(id: String, vision: CapabilityStatus): ModelSelection {
+                    val reference = ModelReference("test", id)
+                    return ModelSelection(
+                        reference, ModelCapabilityReport(reference, CapabilityStatus.SUPPORTED, vision, CapabilityStatus.SUPPORTED),
+                    )
+                }
+                val runtime = ReActAgentRuntime(
+                    gateway, ContextCompiler(reader, repository.historyStore, gateway), reader,
+                )
+                val events = runtime.run(
+                    request.copy(
+                        primaryModel = selection("primary", primaryVision),
+                        visionModel = selection("vision", CapabilityStatus.SUPPORTED),
+                        toolSources = emptyList(),
+                        replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },
+                    ),
+                ).toList()
+                assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+                return gateway
+            }
+
+            val privateProjection = project(
+                privateRun.request, listOf(privateLocator, privateLocator2, groupLocator), CapabilityStatus.SUPPORTED,
             )
+            val privateDelivery = privateProjection.primaryRequests[1].messages
+            val privateImages = privateDelivery.flatMap { it.content }.filterIsInstance<ModelContentPart.Image>()
+            assertEquals(2, privateImages.size)
+            assertArrayEquals(red, privateImages[0].bytes)
+            assertArrayEquals(blue, privateImages[1].bytes)
+            assertTrue(privateDelivery.any { it.role == CoreModelRole.TOOL &&
+                it.content.contains(ModelContentPart.Text("The historical image is unavailable or unauthorized.")) })
+            assertTrue(privateProjection.visionRequests.isEmpty())
+
+            val groupProjection = project(
+                groupRun.request, listOf(groupLocator, groupLocator2, privateLocator), CapabilityStatus.UNSUPPORTED,
+            )
+            val groupDelivery = groupProjection.primaryRequests[1].messages
+            assertTrue(groupDelivery.flatMap { it.content }.none { it is ModelContentPart.Image })
+            assertEquals(
+                listOf("Historical image description:\nblue", "Historical image description:\nred"),
+                groupDelivery.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>()
+                    .map { it.value }.filter { it.startsWith("Historical image description:") },
+            )
+            val visionImages = groupProjection.visionBeforeDelivery.map {
+                it.messages.flatMap { message -> message.content }.filterIsInstance<ModelContentPart.Image>().single()
+            }
+            assertEquals(2, visionImages.size)
+            assertArrayEquals(blue, visionImages[0].bytes)
+            assertArrayEquals(red, visionImages[1].bytes)
+            assertTrue(groupDelivery.any { it.role == CoreModelRole.TOOL &&
+                it.content.contains(ModelContentPart.Text("The historical image is unavailable or unauthorized.")) })
+
+            val revokedProjection = project(
+                privateRun.request, listOf(privateLocator), CapabilityStatus.SUPPORTED, revokeAfterRead = true,
+            )
+            val revokedDelivery = revokedProjection.primaryRequests[1].messages.flatMap { it.content }
+            assertTrue(revokedDelivery.none { it is ModelContentPart.Image })
+            assertTrue(revokedDelivery.contains(ModelContentPart.Text("Historical image unavailable or outside the attachment limit.")))
             assertNull(service.readAuthorizedHistoryImage(readRequest(privateRun.request, privateLocator)))
             assertNull(service.readAuthorizedHistoryImage(readRequest(groupRun.request, groupLocator)))
             assertEquals(
@@ -253,6 +332,50 @@ class QqOfflineImageIntegrationTest {
             output.toByteArray()
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    private class ImageProjectionGateway(
+        private val locators: List<String>,
+        private val red: ByteArray,
+        private val blue: ByteArray,
+    ) : ModelGateway {
+        val primaryRequests = CopyOnWriteArrayList<ModelRequest>()
+        val visionRequests = CopyOnWriteArrayList<ModelRequest>()
+        var visionBeforeDelivery: List<ModelRequest> = emptyList()
+            private set
+
+        override suspend fun listModels(serviceId: String): List<String> = emptyList()
+        override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
+            model, CapabilityStatus.UNKNOWN, CapabilityStatus.UNKNOWN, CapabilityStatus.UNKNOWN,
+        )
+
+        override suspend fun complete(request: ModelRequest): ModelResponse {
+            if (request.model.modelId == "vision") {
+                visionRequests += request
+                val image = request.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Image>().single()
+                val description = when {
+                    image.bytes.contentEquals(red) -> "red"
+                    image.bytes.contentEquals(blue) -> "blue"
+                    else -> error("Unexpected synthetic image")
+                }
+                return ModelResponse(description, ModelFinishReason.STOP)
+            }
+            if (primaryRequests.size == 1) visionBeforeDelivery = visionRequests.toList()
+            primaryRequests += request
+            return when (primaryRequests.size) {
+                1 -> ModelResponse(
+                    "", ModelFinishReason.TOOL_CALLS,
+                    locators.mapIndexed { index, locator ->
+                        ModelToolCall("image-$index", "HistoryRead", """{"imageLocator":"$locator"}""")
+                    },
+                )
+                2 -> ModelResponse(
+                    "", ModelFinishReason.TOOL_CALLS,
+                    listOf(ModelToolCall("reply", "reply", """{"messages":[{"text":"Done."}]}""")),
+                )
+                else -> ModelResponse("", ModelFinishReason.STOP)
+            }
         }
     }
 

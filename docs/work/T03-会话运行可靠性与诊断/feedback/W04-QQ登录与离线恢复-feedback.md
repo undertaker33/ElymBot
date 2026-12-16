@@ -82,3 +82,8 @@
 - **2026-12-09，W04 bridge 生产修复。** 公共群授权 scope 仍使用 actor 为空的 host canonical route。入站 adapter 已从通过账号、群 ID、公共群开关与 whitelist 校验的历史记录生成 sender route；bridge 交付时仅在 QQ channel、已核验 account、conversation ID 与 canonical route 完全一致且 sender actor 是有效 QQ ID 时，将该 actor 补到 canonical route。群/会话/账号 ID 均保留 host route 的原值。私聊仍直接使用 host canonical route。
 - sink 继续拒绝非 `CONTEXT_ONLY`、`GROUP_MEMBER`、无效 route 与非当前账号；snapshot verified account、policy revision、当前设置复核及 App 的安装/账号/route grant/policy 复核均未改。CONNECTED 后历史任务的既有代次键和并发收敛未改。群回归夹具开启公共群历史并启用 whitelist，只允许一个群成员；断言该成员带 sender actor 进入 `GROUP_PUBLIC`/`BACKFILL` 上下文，未授权 sender 不到达 sink，消息 target 为空。既有私聊 canonical route 测试继续通过。
 - 此次仅验证 QQ 插件 bridge 的合成 source-aware sink。W02 尚待完成真实 App host 接线与 A03 端到端验收；本记录不代表宿主或真实 QQ A03 闭环。
+
+## 离线图片授权交付的合成端到端补验
+
+- 在 `QqOfflineImageIntegrationTest` 使用内存生成的两种 PNG，经真实宿主缓存、授权读取器、HistoryRead 和 ReAct 投影，核对私聊与公共群图片归属、跨会话拒绝、视觉模型降级及读取后撤权。脚本网关仅在本地处理合成数据，不发送消息或调用外部模型。
+- Debug 与 AndroidTest 离线编译成功。独立临时用户运行指定用例 1/1 通过。首轮将后续主模型请求重新投影产生的视觉调用一并计数，已改为核对第二次主模型请求前的调用快照，复编后通过。真实上游 50 条边界和跨端本人截断仍受既有样本范围限制。
