@@ -14,6 +14,7 @@ import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PlatformAssetImportResult
 import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.android.data.PlatformInboundSegmentEntity
+import com.elymbot.android.data.PlatformOwnerBindingEntity
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.PlatformTurnRouteEntity
@@ -41,6 +42,7 @@ import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.QqPlatformSettings
+import com.elymbot.core.contract.QqAccountActionResult
 import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
@@ -79,6 +81,47 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PlatformHostSafetyTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun accountSwitchOutcomesPreserveEachInstallationAccountBinding() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries().build()
+        val assetsRoot = File(context.cacheDir, "qq-account-boundary-${System.nanoTime()}")
+        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
+        repository.initialize()
+        val job = SupervisorJob()
+        val service = ElymBotSessionService(
+            context = context,
+            repository = repository,
+            connectionProvider = RoomModelServiceConnectionProvider(repository),
+            modelGateway = UnusedModelGateway,
+            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
+            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+            scope = CoroutineScope(job + Dispatchers.IO),
+        )
+        val routes = database.platformRouteDao()
+        val first = PlatformOwnerBindingEntity("qq", "instance-1", "qq", "account-a", "private:a", "a", updatedAtEpochMillis = 1)
+        val second = PlatformOwnerBindingEntity("qq", "instance-1", "qq", "account-b", "private:b", "b", updatedAtEpochMillis = 1)
+        try {
+            routes.upsertOwnerBinding(first)
+            routes.upsertOwnerBinding(second)
+            service.completeQqAccountAction(QqAccountActionResult.Conflict)
+            service.completeQqAccountAction(QqAccountActionResult.Rejected)
+            service.completeQqAccountAction(QqAccountActionResult.Accepted)
+            assertEquals(first, routes.getOwnerBinding("qq", "instance-1", "account-a"))
+            assertEquals(second, routes.getOwnerBinding("qq", "instance-1", "account-b"))
+            assertNull(routes.getOwnerBinding("qq", "instance-2", "account-a"))
+            routes.deleteOwnerBinding("qq", "instance-1", "account-b")
+            assertEquals(first, routes.getOwnerBinding("qq", "instance-1", "account-a"))
+            assertNull(routes.getOwnerBinding("qq", "instance-1", "account-b"))
+        } finally {
+            withContext(NonCancellable) {
+                job.cancelAndJoin()
+                database.close()
+                assetsRoot.deleteRecursively()
+            }
+        }
+    }
 
     @Test
     fun qqMemberOriginAuthorizesPlainGroupTargetAndKeepsReferenceOnTarget() {
@@ -144,7 +187,7 @@ class PlatformHostSafetyTest {
             }
 
             assertTrue(settings.settings.value.settings.allowedPrivateUserIds.isEmpty())
-            assertEquals(null, database.platformRouteDao().getOwnerBinding("qq"))
+            assertEquals(null, database.platformRouteDao().getOwnerBinding("qq", "instance-1", "bot-account"))
         } finally {
             withContext(NonCancellable) {
                 serviceJob.cancelAndJoin()
@@ -189,7 +232,7 @@ class PlatformHostSafetyTest {
             }
 
             assertTrue("The uncertain permission remains in plugin state", "owner-user" in settings.settings.value.settings.allowedPrivateUserIds)
-            val binding = database.platformRouteDao().getOwnerBinding("qq")
+            val binding = database.platformRouteDao().getOwnerBinding("qq", "instance-1", "bot-account")
             assertFalse(binding?.ownerBound ?: true)
             assertTrue(binding?.autoGrantedPrivatePermission ?: false)
         } finally {

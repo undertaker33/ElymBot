@@ -250,7 +250,7 @@ class AppTurnControlIntegrationTest {
             val pendingOwnerDelivery = fixture.database.replyDeliveryDao().pendingPlatformSnapshot()
                 .single { it.delivery.id == ownerDelivery.id }
             assertTrue(fixture.service.isPlatformDeliveryStillAuthorized(pendingOwnerDelivery, identity, route, handle))
-            routes.deleteOwnerBinding("qq")
+            routes.deleteOwnerBinding("qq", identity.instanceId, "bot-account")
             assertFalse(fixture.service.isPlatformDeliveryStillAuthorized(pendingOwnerDelivery, identity, route, handle))
             assertEquals(
                 ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED),

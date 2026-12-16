@@ -1390,7 +1390,7 @@ class ScheduledTaskHostIntegrationTest {
                     }
                     3 -> {
                         assertTrue(request.toolResultText("restored-query").contains("\"status\":\"available\""))
-                        routes.deleteOwnerBinding("qq")
+                        routes.deleteOwnerBinding(ownerBinding.pluginId, ownerBinding.installationInstanceId, ownerBinding.accountId)
                         toolCall("revoke-create", "ScheduledTasks", forbiddenCreate())
                     }
                     4 -> {

@@ -119,6 +119,8 @@ class QqHistoryScopeResolverTest {
 
             database.platformRouteDao().markOwnerUnbound(
                 pluginId = PLUGIN_ID,
+                installationInstanceId = INSTALLATION_ID,
+                accountId = ACCOUNT_ID,
                 autoGrantedPrivatePermission = true,
                 now = 20L,
             )

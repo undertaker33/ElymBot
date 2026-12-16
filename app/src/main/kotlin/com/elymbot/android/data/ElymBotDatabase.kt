@@ -38,7 +38,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 13,
+    version = 14,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -473,6 +473,35 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """CREATE TABLE `platform_owner_bindings_new` (
+                        `pluginId` TEXT NOT NULL,
+                        `installationInstanceId` TEXT NOT NULL,
+                        `channelId` TEXT NOT NULL,
+                        `accountId` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `actorId` TEXT NOT NULL,
+                        `ownerBound` INTEGER NOT NULL DEFAULT 1,
+                        `autoGrantedPrivatePermission` INTEGER NOT NULL DEFAULT 0,
+                        `updatedAtEpochMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`pluginId`, `installationInstanceId`, `accountId`)
+                    )""".trimIndent(),
+                )
+                database.execSQL(
+                    """INSERT INTO `platform_owner_bindings_new` (
+                        `pluginId`, `installationInstanceId`, `channelId`, `accountId`, `conversationId`,
+                        `actorId`, `ownerBound`, `autoGrantedPrivatePermission`, `updatedAtEpochMillis`
+                    ) SELECT `pluginId`, `installationInstanceId`, `channelId`, `accountId`, `conversationId`,
+                        `actorId`, `ownerBound`, `autoGrantedPrivatePermission`, `updatedAtEpochMillis`
+                    FROM `platform_owner_bindings`""".trimIndent(),
+                )
+                database.execSQL("DROP TABLE `platform_owner_bindings`")
+                database.execSQL("ALTER TABLE `platform_owner_bindings_new` RENAME TO `platform_owner_bindings`")
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -490,6 +519,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_10_11,
                     MIGRATION_11_12,
                     MIGRATION_12_13,
+                    MIGRATION_13_14,
                 )
                 .build()
     }

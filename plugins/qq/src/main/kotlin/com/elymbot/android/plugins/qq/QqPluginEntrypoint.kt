@@ -29,6 +29,8 @@ import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
 import com.elymbot.core.contract.QqAutoLoginSettingsHandle
 import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
 import com.elymbot.core.contract.QqAutoLoginSettingsUpdateResult
+import com.elymbot.core.contract.QqAccountActionResult
+import com.elymbot.core.contract.QqAccountManagementHandle
 import com.elymbot.core.contract.QqInboundCandidateObservationSink
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformCommandSettingsHandle
@@ -64,6 +66,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -190,11 +193,23 @@ internal class QqPlatformPluginHandleImpl(
     private val oneBotPortOverride: Int? = null,
     private val recoveryDelayOverride: (suspend (Long) -> Unit)? = null,
     private val beforeRecoveryScheduleOverride: (suspend () -> Unit)? = null,
-) : PlatformPluginHandle, QqPlatformSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle {
+) : PlatformPluginHandle, QqPlatformSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle,
+    QqAccountManagementHandle {
     private val dataDirectory = context.dataDirectory.canonicalFile
     private val assets = QqRuntimeAssets(dataDirectory, resourceLoader)
-    private val settingsStore = QqPlatformSettingsStore(dataDirectory)
-    private val savedLoginAccount = QqSavedLoginAccount(dataDirectory)
+    private val accountStore = QqAccountDirectoryStore(dataDirectory)
+    private val settingsStore = QqAccountSettingsStore(
+        dataDirectory,
+        accountStore.state.value.accounts.singleOrNull()?.accountId?.takeIf { it == accountStore.selectedAccount() },
+        accountStore.state.value.accounts.map { it.accountId }.toSet().takeIf { accountStore.isUsable() },
+    )
+    override val accountDirectory = accountStore.state
+    private var accountActionGeneration = 0L
+    private var explicitLaunchPending = false
+    private var allowNewAccount = accountStore.selectedAccount() == null && !accountStore.requiresManual()
+    private var requireQrForNewAccount = false
+    private var newAccountQrObserved = false
+    @Volatile private var guestVerifiedAccount: String? = null
     private val loginApi = loginApiOverride ?: QqNapCatLoginApi(assets.runtimeSecretFile())
     private val mediaSources = QqMediaSourceRegistry()
     private val operationMutex = Mutex()
@@ -323,12 +338,13 @@ internal class QqPlatformPluginHandleImpl(
                 consecutiveGuestFailureCount = 0
                 automaticRecoverySuppressed = false
             }
-            if (!settingsStore.autoLoginSettings.value.enabled) {
+            if (!explicitLaunchPending && (accountStore.requiresManual() || !settingsStore.autoLoginSettings.value.enabled)) {
                 manualLoginWaitGeneration = ++nextManualLoginWaitGeneration
                 mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN)
                 return@withLock
             }
             manualLoginWaitGeneration = null
+            explicitLaunchPending = false
             startGuestWithFailureHandlingLocked(runtimeHost)
         }
     }
@@ -348,6 +364,10 @@ internal class QqPlatformPluginHandleImpl(
                     throw IllegalStateException("QQ runtime is not waiting for manual login")
                 }
                 val host = runtimeHost ?: throw IllegalStateException("QQ runtime host is unavailable")
+                if (accountStore.selectedAccount() == null) {
+                    allowNewAccount = true
+                    requireQrForNewAccount = true
+                }
                 manualLoginWaitGeneration = null
                 synchronized(startupStateLock) {
                     automaticRecoveryGeneration += 1
@@ -373,6 +393,8 @@ internal class QqPlatformPluginHandleImpl(
             automaticQrRefreshAttempts = 0
             connectionRecheckStartedNanos = null
             loginPollingEpisodeAttempt = attempt
+            verifiedOutboundAccount = null
+            clearAccountProjection()
             if (mutableState.value.accountId != null) cancelHistoryBackfill()
             mutableState.value = mutableState.value.copy(
                 phase = PlatformRuntimePhase.CONNECTING,
@@ -410,6 +432,8 @@ internal class QqPlatformPluginHandleImpl(
         invalidateAutomaticRecovery(suppress = true)
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
+            accountActionGeneration++
+            explicitLaunchPending = false
             stopGuestLocked()
         }
     }
@@ -420,6 +444,11 @@ internal class QqPlatformPluginHandleImpl(
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
             val host = runtimeHost ?: throw IllegalStateException("QQ runtime has not been started")
+            if (accountStore.requiresManual() && !allowNewAccount && accountStore.selectedAccount() == null) {
+                manualLoginWaitGeneration = ++nextManualLoginWaitGeneration
+                mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN)
+                return@withLock
+            }
             try {
                 stopGuestLocked()
                 synchronized(startupStateLock) {
@@ -458,91 +487,114 @@ internal class QqPlatformPluginHandleImpl(
         invalidateAutomaticRecovery(suppress = true)
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
-            savedLoginAccount.clear()
+            if (!settingsStore.ensureMigrated()) throw IOException("QQ account settings could not be migrated")
+            if (!accountStore.select(null, manualRequired = true)) throw IOException("QQ account selection could not be saved")
+            accountActionGeneration++
+            explicitLaunchPending = false
+            allowNewAccount = false
+            requireQrForNewAccount = false
             inboundAdapter.clearStashes()
-            if (guestProcess?.isAlive != true) {
-                finishLogoutWithoutLiveGuest()
-                return@withLock
-            }
-
-            val host = runtimeHost
-            if (host == null) {
-                loginApi.invalidateCredential()
-                stopGuestLocked(
-                    PlatformRuntimeState(
-                        phase = PlatformRuntimePhase.FAILED,
-                        failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
-                    ),
-                )
-                return@withLock
-            }
-
             stopGuestLocked()
             loginApi.invalidateCredential()
-            delay(LOGOUT_RESTART_DELAY_MILLIS)
-            try {
-                startGuestLocked(host)
-                synchronized(startupStateLock) {
-                    consecutiveGuestFailureCount = 0
-                    automaticRecoverySuppressed = false
-                }
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { stopGuestLocked() }
-                throw cancelled
-            } catch (failure: Exception) {
-                cleanupAfterFailure()
-                synchronized(startupStateLock) {
-                    if (!closed.get()) {
-                        mutableState.value = PlatformRuntimeState(
-                            phase = PlatformRuntimePhase.FAILED,
-                            failure = PlatformRuntimeFailure(
-                                if (failure is QqRuntimePreparationException) {
-                                    PlatformRuntimeFailureReason.ASSET_PREPARATION
-                                } else {
-                                    PlatformRuntimeFailureReason.STARTUP
-                                },
-                                retryable = true,
-                            ),
-                        )
-                    }
-                }
-                throw IOException("QQ logout restart failed", failure)
-            }
-
-            repeat(LOGOUT_STATUS_ATTEMPTS) {
-                delay(LOGOUT_STATUS_INTERVAL_MILLIS)
-                val login = try {
-                    loginApi.status()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    null
-                }
-                if (guestProcess?.isAlive == true && login != null && !login.isLoggedIn) {
-                    val attempt = startupProgress.currentAttempt() ?: return@withLock
-                    val challenge = loginChallenge(login.qrContent)
-                    readProgress(attempt)
-                    synchronized(startupStateLock) {
-                        if (!startupProgress.isCurrent(attempt)) return@withLock
-                        loginObservationRevision += 1
-                        val currentProgress = if (challenge != null) {
-                            reportStartupProgress(attempt, QqStartupProgressTracker.COMPLETE_PERCENT)
-                        } else {
-                            startupProgress.current(attempt)
-                        } ?: return@withLock
-                        mutableState.value = PlatformRuntimeState(
-                            phase = PlatformRuntimePhase.WAITING_FOR_LOGIN,
-                            progressPercent = currentProgress,
-                            loginChallenge = challenge,
-                        )
-                    }
-                    return@withLock
-                }
-            }
-            throw IOException("QQ logout could not be confirmed after runtime restart")
+            clearAccountProjection()
+            manualLoginWaitGeneration = ++nextManualLoginWaitGeneration
+            mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN)
         }
     }
 
+    override suspend fun switchAccount(recordId: String, expectedRevision: Long): QqAccountActionResult =
+        accountAction(expectedRevision, recordId, add = false)
+
+    override suspend fun addAccountByQr(expectedRevision: Long): QqAccountActionResult =
+        accountAction(expectedRevision, null, add = true)
+
+    override suspend fun removeAccountRecord(recordId: String, expectedRevision: Long): QqAccountActionResult =
+        operationMutex.withLock {
+            if (closed.get()) return@withLock QqAccountActionResult.Rejected
+            val snapshot = accountDirectory.value
+            if (snapshot.revision != expectedRevision) return@withLock QqAccountActionResult.Conflict
+            val record = snapshot.accounts.find { it.recordId == recordId }
+                ?: return@withLock QqAccountActionResult.Rejected
+            val selected = accountStore.selectedAccount() == record.accountId
+            if (mutableState.value.phase == PlatformRuntimePhase.STOPPING ||
+                record.accountId == guestVerifiedAccount || (selected && guestProcess != null)
+            ) return@withLock QqAccountActionResult.Rejected
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                if (!settingsStore.stageRemoval(record.accountId)) {
+                    return@withContext QqAccountActionResult.Rejected
+                }
+                val removed = accountStore.remove(recordId)
+                val cleaned = settingsStore.finishRemoval(record.accountId, committed = removed)
+                // A committed directory removal stays accepted. Staged policy is inaccessible
+                // and will be deleted when the next instance reconciles the directory.
+                if (!removed && !cleaned) {
+                    throw IOException("QQ account removal cleanup could not be completed")
+                }
+                if (!removed) return@withContext QqAccountActionResult.Rejected
+                if (selected) {
+                    invalidateAutomaticRecovery(suppress = true)
+                    accountActionGeneration++
+                    explicitLaunchPending = false
+                    allowNewAccount = false
+                    requireQrForNewAccount = false
+                }
+                QqAccountActionResult.Accepted
+            }
+        }
+
+    private suspend fun accountAction(expectedRevision: Long, recordId: String?, add: Boolean): QqAccountActionResult =
+        operationMutex.withLock {
+            if (closed.get()) return@withLock QqAccountActionResult.Rejected
+            val snapshot = accountDirectory.value
+            if (snapshot.revision != expectedRevision) return@withLock QqAccountActionResult.Conflict
+            if (!add && snapshot.accounts.none { it.recordId == recordId }) return@withLock QqAccountActionResult.Rejected
+            if (!add && snapshot.accounts.find { it.recordId == recordId }?.accountId == snapshot.activeAccountId &&
+                snapshot.activeAccountId != null
+            ) return@withLock QqAccountActionResult.Accepted
+            if (!settingsStore.ensureMigrated()) return@withLock QqAccountActionResult.Rejected
+            if (!accountStore.select(recordId, manualRequired = add)) return@withLock QqAccountActionResult.Rejected
+            allowNewAccount = add
+            requireQrForNewAccount = add
+            explicitLaunchPending = true
+            val generation = ++accountActionGeneration
+            val host = runtimeHost
+            val phase = mutableState.value.phase
+            if (host != null && phase != PlatformRuntimePhase.STOPPED) {
+                quickLoginSuppressed = true
+                invalidateAutomaticRecovery(suppress = true)
+                synchronized(startupStateLock) {
+                    loginObservationRevision++
+                    verifiedOutboundAccount = null
+                    clearAccountProjection()
+                    cancelHistoryBackfill()
+                    mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPING)
+                }
+                inboundAdapter.clearStashes()
+                runtimeScope.launch {
+                    operationMutex.withLock {
+                        if (closed.get() || generation != accountActionGeneration) return@withLock
+                        try {
+                            stopGuestLocked()
+                            clearAccountProjection()
+                            manualLoginWaitGeneration = null
+                            synchronized(startupStateLock) {
+                                automaticRecoveryGeneration++
+                                automaticRecoverySuppressed = false
+                                consecutiveGuestFailureCount = 0
+                            }
+                            explicitLaunchPending = false
+                            startGuestWithFailureHandlingLocked(host)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            synchronized(startupStateLock) { mutableState.value = recoveryFailedState() }
+                        }
+                    }
+                }
+            }
+            QqAccountActionResult.Accepted
+        }
     override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {
         val verified = synchronized(startupStateLock) {
             verifiedOutboundAccount?.takeIf {
@@ -711,6 +763,8 @@ internal class QqPlatformPluginHandleImpl(
         synchronized(startupStateLock) {
             startupProgress.invalidate()
             loginPollingEpisodeAttempt = null
+            verifiedOutboundAccount = null
+            clearAccountProjection()
             mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPING)
         }
         manualLoginWaitGeneration = null
@@ -769,6 +823,7 @@ internal class QqPlatformPluginHandleImpl(
             quickLoginListChecks = 0
             automaticQrRefreshAttempts = 0
             connectionRecheckStartedNanos = null
+            newAccountQrObserved = false
             quickLoginSuppressed = false
             mutableState.value = PlatformRuntimeState(
                 phase = PlatformRuntimePhase.PREPARING,
@@ -851,6 +906,16 @@ internal class QqPlatformPluginHandleImpl(
         QqOneBotRuntimeEventParser.heartbeat(payload)?.let { heartbeat ->
             observeOneBotHeartbeat(attempt, server, connectionRevision, heartbeat)
         }
+        val eventAccount = runCatching {
+            (Json.parseToJsonElement(payload) as? JsonObject)?.get("self_id") as? JsonPrimitive
+        }.getOrNull()?.contentOrNull ?: return
+        val verified = synchronized(startupStateLock) {
+            verifiedOutboundAccount?.takeIf {
+                it.accountId == eventAccount && mutableState.value.phase == PlatformRuntimePhase.CONNECTED &&
+                    mutableState.value.accountId == eventAccount && isCurrentOneBotAccount(it)
+            }
+        } ?: return
+        if (verified.server !== server || verified.connectionRevision != connectionRevision) return
         acceptOneBotPayload(payload)
     }
 
@@ -1169,6 +1234,7 @@ internal class QqPlatformPluginHandleImpl(
                 val currentProgress = startupProgress.current(observation.attempt) ?: return@withLock
                 val connected = oneBotServer?.isConnected == true
                 if (mutableState.value.accountId != null) cancelHistoryBackfill()
+                clearAccountProjection()
                 if (connected) {
                     reportStartupProgress(observation.attempt, QqStartupProgressTracker.CONNECTING_PERCENT)
                 }
@@ -1241,6 +1307,8 @@ internal class QqPlatformPluginHandleImpl(
             oneBotTransportHealth = null
             pendingGuestExit = null
             guestProcess = null
+            guestVerifiedAccount = null
+            clearAccountProjection()
             if (recoveryRequest != null) {
                 beforeRecoveryScheduleOverride?.invoke()
                 scheduleAutomaticRecovery(checkNotNull(recoveryRequest))
@@ -1398,28 +1466,6 @@ internal class QqPlatformPluginHandleImpl(
         }
     }
 
-    private suspend fun finishLogoutWithoutLiveGuest() {
-        loginApi.invalidateCredential()
-        val currentState = mutableState.value
-        val resultingState = when (currentState.phase) {
-            PlatformRuntimePhase.STOPPED,
-            PlatformRuntimePhase.STOPPING,
-            PlatformRuntimePhase.WAITING_FOR_LOGIN,
-            -> currentState
-            else -> PlatformRuntimeState(
-                phase = PlatformRuntimePhase.FAILED,
-                failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true),
-            )
-        }
-        if (startupProgress.currentAttempt() != null || oneBotServer != null || guestProcess != null) {
-            stopGuestLocked(resultingState)
-        } else {
-            synchronized(startupStateLock) {
-                if (!closed.get()) mutableState.value = resultingState
-            }
-        }
-    }
-
     private suspend fun waitForAutomaticRecovery(delayMillis: Long) {
         val delayOverride = recoveryDelayOverride
         if (delayOverride == null) delay(delayMillis) else delayOverride(delayMillis)
@@ -1536,6 +1582,8 @@ internal class QqPlatformPluginHandleImpl(
         loginObservationRevision += 1
         cancelHistoryBackfill()
         inboundAdapter.clearStashes()
+        verifiedOutboundAccount = null
+        clearAccountProjection()
         mutableState.value = current.copy(
             phase = PlatformRuntimePhase.CONNECTING,
             accountId = null,
@@ -1582,7 +1630,7 @@ internal class QqPlatformPluginHandleImpl(
                         quickLoginAttempt == attempt
                     ) return@withLock
                     quickLoginAttempt = attempt
-                    savedLoginAccount.read()
+                    accountStore.selectedAccount()
                 }
                 if (selected != null) {
                     quickLoginListChecks += 1
@@ -1601,22 +1649,43 @@ internal class QqPlatformPluginHandleImpl(
         }
         val verifiedAccount = if (allowVerifiedAccount) resolveOneBotAccount(login) else null
         operationMutex.withLock {
+            val candidateId = synchronized(startupStateLock) {
+                if (!isCurrentLoginObservation(currentObservation)) return@withLock
+                verifiedAccount?.accountId?.takeIf {
+                    isCurrentOneBotAccount(verifiedAccount) &&
+                        (allowNewAccount && (!requireQrForNewAccount || newAccountQrObserved) ||
+                            accountStore.selectedAccount() == it)
+                }
+            }
+            val preparedPolicy = candidateId?.let { settingsStore.prepareAccount(it) }
             synchronized(startupStateLock) {
                 if (!isCurrentLoginObservation(currentObservation)) return@withLock
                 val latestHealth = currentOneBotTransportHealth(attempt)
-                val accountId = verifiedAccount?.takeIf { verified ->
+                val verifiedId = verifiedAccount?.takeIf { verified ->
                     val heartbeat = latestHealth?.heartbeat
                     latestHealth != null && heartbeat?.isHealthy != false &&
                         (heartbeat?.accountId == null || heartbeat.accountId == verified.accountId) &&
                         isCurrentOneBotAccount(verified)
                 }?.accountId
+                if (!login.isLoggedIn && !login.isOffline && login.qrContent != null) newAccountQrObserved = true
+                val acceptedIdentity = verifiedId != null &&
+                    ((allowNewAccount && (!requireQrForNewAccount || newAccountQrObserved)) ||
+                        accountStore.selectedAccount() == verifiedId) &&
+                    preparedPolicy?.accountId == verifiedId &&
+                    accountStore.verified(verifiedId)
+                val accountId = verifiedId?.takeIf { acceptedIdentity }
+                val identityRejected = verifiedId != null && !acceptedIdentity
                 val accountVerificationRejected = login.isLoggedIn && allowVerifiedAccount &&
                     verifiedAccount != null && accountId == null
                 verifiedOutboundAccount = verifiedAccount?.takeIf { accountId != null }
                 if (accountId != null) {
+                    settingsStore.activate(checkNotNull(preparedPolicy))
                     quickLoginAttempt = attempt
-                    runCatching { savedLoginAccount.save(accountId) }
+                    guestVerifiedAccount = accountId
+                    allowNewAccount = false
+                    requireQrForNewAccount = false
                 }
+                if (accountId == null) clearAccountProjection() else accountStore.active(accountId)
                 val challenge = if (login.isLoggedIn) {
                     clearQrChallengeCache()
                     null
@@ -1642,7 +1711,7 @@ internal class QqPlatformPluginHandleImpl(
                 } ?: return@withLock
                 val nextPhase = when {
                     accountId != null -> PlatformRuntimePhase.CONNECTED
-                    qrRefreshExhausted || connectionRecheckExhausted -> PlatformRuntimePhase.FAILED
+                    qrRefreshExhausted || connectionRecheckExhausted || identityRejected -> PlatformRuntimePhase.FAILED
                     login.isOffline -> PlatformRuntimePhase.CONNECTING
                     login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
                     login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
@@ -1663,7 +1732,7 @@ internal class QqPlatformPluginHandleImpl(
                     progressPercent = currentProgress,
                     accountId = accountId,
                     loginChallenge = challenge,
-                    failure = if (qrRefreshExhausted || connectionRecheckExhausted || login.isOffline ||
+                    failure = if (qrRefreshExhausted || connectionRecheckExhausted || identityRejected || login.isOffline ||
                         ((!allowVerifiedAccount || accountVerificationRejected) && login.isLoggedIn)
                     ) {
                         PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true)
@@ -1723,6 +1792,8 @@ internal class QqPlatformPluginHandleImpl(
                 process.stop()
                 guestProcess = null
             }
+            guestVerifiedAccount = null
+            clearAccountProjection()
             stopped = true
         } finally {
             clearQrChallengeCache()
@@ -1834,6 +1905,7 @@ internal class QqPlatformPluginHandleImpl(
         synchronized(startupStateLock) {
             if (!isCurrentOneBotTransport(attempt, server, connectionRevision, connected)) return
             verifiedOutboundAccount = null
+            clearAccountProjection()
             loginObservationRevision += 1
             if (connected) connectionRecheckStartedNanos = null
             if (!connected) cancelHistoryBackfill()
@@ -1898,6 +1970,7 @@ internal class QqPlatformPluginHandleImpl(
             if (healthBecameUnhealthy || accountMismatch) loginObservationRevision += 1
             if (!heartbeat.isHealthy || accountMismatch) {
                 verifiedOutboundAccount = null
+                clearAccountProjection()
                 cancelHistoryBackfill()
                 inboundAdapter.clearStashes()
                 if (current.phase == PlatformRuntimePhase.CONNECTED || current.accountId != null) {
@@ -1953,6 +2026,11 @@ internal class QqPlatformPluginHandleImpl(
             current.accountId == accountId && guestProcess?.isAlive == true && oneBotServer?.isConnected == true
     }
 
+    private fun clearAccountProjection() {
+        settingsStore.deactivate()
+        accountStore.active(null)
+    }
+
     private fun clearStashesForAccountChange(isLoggedIn: Boolean, accountId: String?) {
         val currentAccount = mutableState.value.accountId
         if (!isLoggedIn || currentAccount != accountId) {
@@ -2000,9 +2078,6 @@ internal class QqPlatformPluginHandleImpl(
         const val MAX_HEARTBEAT_INTERVAL_MILLIS = 300_000L
         const val HEARTBEAT_TIMEOUT_MULTIPLIER = 3L
         const val NANOS_PER_MILLISECOND = 1_000_000L
-        const val LOGOUT_RESTART_DELAY_MILLIS = 1_500L
-        const val LOGOUT_STATUS_INTERVAL_MILLIS = 3_000L
-        const val LOGOUT_STATUS_ATTEMPTS = 12
         const val STASH_REPLAY_POLL_INTERVAL_MILLIS = 100L
         const val MAX_PROGRESS_FILE_BYTES = 16L
     }

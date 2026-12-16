@@ -25,6 +25,7 @@ internal class QqHistoryScopeResolver(
     private val isInstallationActive: (ToolInstallationIdentity) -> Boolean = { false },
     private val runtimeState: StateFlow<PlatformRuntimeState>,
     private val settingsState: StateFlow<QqPlatformSettingsSnapshot>,
+    private val accountScoped: Boolean = false,
     private val inboundPolicyAllows: (
         conversationId: String,
         actorId: String,
@@ -78,7 +79,8 @@ internal class QqHistoryScopeResolver(
 
     private suspend fun readRoomSnapshot(live: LiveState): RoomSnapshot {
         val routes = database.platformRouteDao()
-        val owner = routes.getOwnerBinding(identity.pluginId)
+        val owner = routes.getOwnerBinding(identity.pluginId, identity.instanceId, live.accountId)
+        val ownerBindings = routes.listOwnerBindings(identity.pluginId)
         val main = database.conversationDao().getMain()
         val mainIsValid = database.conversationDao().countMain() == 1 &&
             main != null && main.id == MAIN_SESSION_ID && main.kind == MAIN_SESSION_KIND &&
@@ -94,7 +96,9 @@ internal class QqHistoryScopeResolver(
             if (mainIsValid) owner?.toOwnerCandidate(live)?.let { add(it) }
             dedicatedBindings.forEach { binding -> binding.toDedicatedCandidate(live)?.let(::add) }
         }.filter { candidate ->
-            !hasStaleAutomaticOwnerGrant(owner, candidate) &&
+            !(candidate.privatePeerId?.let { actor ->
+                hasStaleAutomaticOwnerGrant(ownerBindings, identity, live.accountId, actor, candidate.route.conversationId, accountScoped)
+            } ?: false) &&
                 inboundPolicyAllows(
                     candidate.route.conversationId,
                     candidate.route.actorId.orEmpty(),
@@ -158,17 +162,6 @@ internal class QqHistoryScopeResolver(
             }
             else -> null
         }
-    }
-
-    private fun hasStaleAutomaticOwnerGrant(
-        owner: PlatformOwnerBindingEntity?,
-        candidate: ScopeCandidate,
-    ): Boolean {
-        val peerId = candidate.privatePeerId ?: return false
-        if (owner?.autoGrantedPrivatePermission != true || owner.actorId != peerId) return false
-        return !owner.ownerBound || owner.installationInstanceId != identity.instanceId ||
-            owner.channelId != candidate.route.channelId || owner.accountId != candidate.route.accountId ||
-            owner.conversationId != candidate.route.conversationId
     }
 
     private suspend fun latestOwnReplyMessageId(route: MessageRoute): String? {

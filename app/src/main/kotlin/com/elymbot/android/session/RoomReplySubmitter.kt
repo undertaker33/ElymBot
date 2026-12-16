@@ -245,7 +245,7 @@ internal class RoomReplySubmitter(
         if (context.sessionId == "main") {
             val owner = routes.activeOwnerTakeover(context.sessionId, context.turnSequence, context.executionId, context.attemptId)
             if (owner != null) {
-                val binding = routes.getOwnerBinding(owner.pluginId) ?: return false
+                val binding = routes.getOwnerBinding(owner.pluginId, owner.installationInstanceId, owner.accountId) ?: return false
                 val target = snapshot.targets.singleOrNull() ?: return false
                 val origin = MessageRoute(owner.channelId, owner.conversationId, owner.accountId, owner.actorId)
                 return binding.ownerBound && binding.installationInstanceId == owner.installationInstanceId &&

@@ -43,23 +43,33 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
+internal interface QqPolicyStore {
+    val settings: StateFlow<QqPlatformSettingsSnapshot>
+    val commandSettings: StateFlow<QqPlatformCommandSettingsSnapshot>
+    suspend fun updateSettings(expectedRevision: Long, settings: QqPlatformSettings): QqPlatformSettingsUpdateResult
+    suspend fun updateCommandSettings(
+        expectedRevision: Long,
+        settings: QqPlatformCommandSettings,
+    ): QqPlatformCommandSettingsUpdateResult
+}
+
 /** Persists the QQ-specific policy only inside this plugin installation's private data directory. */
-internal class QqPlatformSettingsStore(dataDirectory: File) {
-    private val settingsFile = File(dataDirectory.canonicalFile, SETTINGS_FILE_NAME).canonicalFile
+internal class QqPlatformSettingsStore(dataDirectory: File, private val fileName: String = SETTINGS_FILE_NAME) : QqPolicyStore {
+    private val settingsFile = File(dataDirectory.canonicalFile, fileName).canonicalFile
     private val mutex = Mutex()
     private val mutableSettings = MutableStateFlow(loadSnapshot())
     private val mutableCommandSettings = MutableStateFlow(loadCommandSettingsSnapshot())
     private val mutableAutoLoginSettings = MutableStateFlow(loadAutoLoginSettingsSnapshot())
 
-    val settings: StateFlow<QqPlatformSettingsSnapshot> = mutableSettings.asStateFlow()
-    val commandSettings: StateFlow<QqPlatformCommandSettingsSnapshot> = mutableCommandSettings.asStateFlow()
+    override val settings: StateFlow<QqPlatformSettingsSnapshot> = mutableSettings.asStateFlow()
+    override val commandSettings: StateFlow<QqPlatformCommandSettingsSnapshot> = mutableCommandSettings.asStateFlow()
     val autoLoginSettings: StateFlow<QqAutoLoginSettingsSnapshot> = mutableAutoLoginSettings.asStateFlow()
 
     init {
         require(settingsFile.parentFile == dataDirectory.canonicalFile)
     }
 
-    suspend fun updateSettings(
+    override suspend fun updateSettings(
         expectedRevision: Long,
         settings: QqPlatformSettings,
     ): QqPlatformSettingsUpdateResult = withContext(Dispatchers.IO) {
@@ -86,7 +96,7 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
         }
     }
 
-    suspend fun updateCommandSettings(
+    override suspend fun updateCommandSettings(
         expectedRevision: Long,
         settings: QqPlatformCommandSettings,
     ): QqPlatformCommandSettingsUpdateResult = withContext(Dispatchers.IO) {
@@ -218,7 +228,7 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
         require(!Files.isSymbolicLink(settingsFile.toPath()))
         val parent = settingsFile.parentFile ?: throw IllegalStateException("QQ settings directory is unavailable")
         if (!parent.isDirectory) throw IllegalStateException("QQ settings directory is unavailable")
-        val temporary = File(parent, ".$SETTINGS_FILE_NAME-${UUID.randomUUID()}$TEMP_FILE_SUFFIX")
+        val temporary = File(parent, ".$fileName-${UUID.randomUUID()}$TEMP_FILE_SUFFIX")
         try {
             val bytes = snapshot.toJson(commandSettings, autoLoginSettings).toString().toByteArray(Charsets.UTF_8)
             if (bytes.size > MAX_SETTINGS_BYTES) throw IllegalStateException("QQ settings exceed the size limit")

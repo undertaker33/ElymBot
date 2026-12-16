@@ -61,7 +61,10 @@ import com.elymbot.android.ui.ProbeStatus
 import com.elymbot.android.ui.QqPlatformAutoLoginSettingsUiState
 import com.elymbot.android.ui.QqPlatformCommandSettingsUiState
 import com.elymbot.android.ui.QqPlatformPage
+import com.elymbot.android.ui.QqAccountManagementUiState
 import com.elymbot.android.ui.QqPlatformSettingsUiState
+import com.elymbot.core.contract.QqAccountDirectorySnapshot
+import com.elymbot.core.contract.QqAccountRecord
 import com.elymbot.android.ui.QqPlatformSettingsUiResult
 import com.elymbot.android.ui.QqPluginId
 import com.elymbot.android.ui.QqPolicyEditor
@@ -402,6 +405,103 @@ class QqPlatformUiTest {
             assertEquals(initial.copy(settings = initial.settings.copy(allowedUserIds = setOf("1000"))), request.get())
         } finally {
             compose.runOnIdle { modelOwner.viewModelStore.clear() }
+        }
+    }
+
+    @Test
+    fun accountActionsFollowCapabilityAndRetryWithCurrentDirectory() {
+        val identity = ToolInstallationIdentity(QqPluginId, "test-installation")
+        val first = QqAccountRecord("first", "10001")
+        val second = QqAccountRecord("second", "10002")
+        val directory = QqAccountDirectorySnapshot(4, listOf(first, second), first.accountId)
+        val policy = MutableStateFlow(QqPlatformSettingsUiState(available = true))
+        val calls = mutableListOf<String>()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override suspend fun switchQqAccount(
+                    sessionId: String, expectedInstallation: ToolInstallationIdentity,
+                    recordId: String, expectedRevision: Long,
+                ): PlatformUiActionResult {
+                    assertEquals("main", sessionId)
+                    assertEquals(identity, expectedInstallation)
+                    calls += "switch:$recordId:$expectedRevision"
+                    if (expectedRevision == 4L) {
+                        policy.value = policy.value.copy(
+                            accountManagement = QqAccountManagementUiState(identity, directory.copy(revision = 5)),
+                        )
+                        return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
+                    }
+                    return PlatformUiActionResult.Completed
+                }
+
+                override suspend fun addQqAccountByQr(
+                    sessionId: String, expectedInstallation: ToolInstallationIdentity, expectedRevision: Long,
+                ): PlatformUiActionResult {
+                    assertEquals(identity, expectedInstallation)
+                    calls += "add:$expectedRevision"
+                    return PlatformUiActionResult.Completed
+                }
+
+                override suspend fun removeQqAccountRecord(
+                    sessionId: String, expectedInstallation: ToolInstallationIdentity,
+                    recordId: String, expectedRevision: Long,
+                ): PlatformUiActionResult {
+                    assertEquals(identity, expectedInstallation)
+                    calls += "remove:$recordId:$expectedRevision"
+                    return PlatformUiActionResult.Completed
+                }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false) {
+                    QqPlatformPage(
+                        model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
+                        current = true, back = {}, onPlugins = null, policyState = policy.collectAsState().value,
+                    )
+                }
+            }
+        }
+        val open = compose.onNodeWithText(label(R.string.elym_qq_switch_account))
+        val remove = compose.onNodeWithText(label(R.string.elym_qq_remove_record))
+        val select = compose.onNodeWithText(compose.activity.getString(R.string.elym_qq_account, second.accountId))
+        open.assertDoesNotExist()
+        compose.runOnIdle {
+            policy.value = policy.value.copy(
+                available = false,
+                accountManagement = QqAccountManagementUiState(identity, directory),
+                autoLoginSettings = QqPlatformAutoLoginSettingsUiState(identity, QqAutoLoginSettingsSnapshot(1, true)),
+            )
+        }
+        compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(label(R.string.elym_qq_auto_login)).assertIsEnabled().assertIsOn()
+        compose.runOnIdle {
+            policy.value = policy.value.copy(
+                available = true,
+                snapshot = QqPlatformSettingsSnapshot(3, QqPlatformSettings()),
+            )
+        }
+        compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).assertDoesNotExist()
+        open.performClick()
+        compose.onNodeWithText(compose.activity.getString(R.string.elym_qq_current_account, first.accountId))
+            .assertIsDisplayed()
+        remove.assertIsDisplayed()
+        select.performClick()
+        compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_close)).performClick()
+        open.performClick()
+        select.performClick()
+        open.performClick()
+        compose.onNodeWithText(label(R.string.elym_qq_add_qr)).performClick()
+        open.performClick()
+        remove.performClick()
+        compose.onNodeWithText(compose.activity.getString(R.string.elym_qq_remove_local, second.accountId))
+            .assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_cancel)).performClick()
+        remove.performClick()
+        remove.performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("switch:second:4", "switch:second:5", "add:5", "remove:second:5"), calls)
         }
     }
 

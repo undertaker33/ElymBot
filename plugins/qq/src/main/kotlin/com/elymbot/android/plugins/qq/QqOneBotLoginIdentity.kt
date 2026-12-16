@@ -15,10 +15,8 @@ internal fun QqNapCatLoginStatus.resolveAccountId(result: QqOneBotActionResult):
         ?.json
         ?.toQqLoginAccountId()
         ?: return null
-    val webUiAccountId = accountId
-    if (webUiAccountId != null &&
-        (!QQ_ID_PATTERN.matches(webUiAccountId) || webUiAccountId != oneBotAccountId)
-    ) return null
+    val webUiAccountId = accountId ?: return null
+    if (!QQ_ID_PATTERN.matches(webUiAccountId) || webUiAccountId != oneBotAccountId) return null
     return oneBotAccountId
 }
 

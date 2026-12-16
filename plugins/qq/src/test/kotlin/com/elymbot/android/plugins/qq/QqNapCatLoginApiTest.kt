@@ -52,7 +52,7 @@ class QqNapCatLoginApiTest {
     }
 
     @Test
-    fun preservesLoginReadinessWhenWebUiOmitsUin() = runBlocking {
+    fun readsIdentityOnlyAfterLoginIsReadyWhenStatusOmitsUin() = runBlocking {
         val directory = kotlin.io.path.createTempDirectory("qq-login-status").toFile()
         val secretFile = File(directory, "secrets.env").apply {
             writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
@@ -61,6 +61,7 @@ class QqNapCatLoginApiTest {
             val body = when (url.path) {
                 "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
                 "/api/QQLogin/CheckLoginStatus" -> """{"code":0,"data":{"isLogin":true,"coreReady":true}}"""
+                "/api/QQLogin/GetQQLoginInfo" -> """{"code":0,"data":{"uin":"1000","online":true}}"""
                 else -> error("Unexpected endpoint")
             }
             QqNapCatFixedResponseConnection(url, body)
@@ -70,7 +71,7 @@ class QqNapCatLoginApiTest {
             val status = api.status()
             assertTrue(status.isLoggedIn)
             assertTrue(status.coreReady)
-            assertNull(status.accountId)
+            assertEquals("1000", status.accountId)
             assertFalse(status.qrContent != null)
         } finally {
             directory.deleteRecursively()

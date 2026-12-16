@@ -11,6 +11,7 @@ import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PluginHostContext
+import com.elymbot.core.contract.QqAccountActionResult
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -226,7 +227,7 @@ class QqPlatformRuntimeMonitorTest {
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
-            assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
+            assertEquals(TEST_ACCOUNT_ID, QqAccountDirectoryStore(directory).selectedAccount())
             loggedIn.set(false)
             children.single().destroyForcibly()
             assertEquals(1_000L, withTimeout(TEST_TIMEOUT_MILLIS) { recoveryDelay.await() })
@@ -259,7 +260,7 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
-    fun verifiedAccountChangeReplacesSavedSelectionAndRestartUsesOnlyTheNewAccount() = runBlocking {
+    fun explicitAddSwitchLogoutAndRemovePreserveOnlySelectedAccounts() = runBlocking {
         val directory = Files.createTempDirectory("qq-account-change").toFile()
         val port = freeLoopbackPort()
         val webAccount = AtomicReference(TEST_ACCOUNT_ID)
@@ -303,48 +304,59 @@ class QqPlatformRuntimeMonitorTest {
             loginApiOverride = api,
             oneBotPortOverride = port,
         )
+        val host = TestRuntimeHost { launch -> if (launch > 1) loggedIn.set(false) }
         var handle = newHandle()
         var client: TestWebSocketClient? = null
         var responder: Job? = null
         try {
-            handle.start(TestRuntimeHost(), acceptingSink())
+            handle.start(host, acceptingSink())
             val first = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
             client = first
             responder = launch(Dispatchers.IO) { answerLoginInfoActions(first, accountId = oneBotAccount::get) }
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
-            assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
+            assertEquals(TEST_ACCOUNT_ID, QqAccountDirectoryStore(directory).selectedAccount())
 
-            webAccount.set("2000")
-            handle.refreshLogin()
-            assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
-            assertNull(handle.state.value.accountId)
-            oneBotAccount.set("2000")
-            handle.refreshLogin()
-            withTimeout(TEST_TIMEOUT_MILLIS) {
-                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == "2000" }
-            }
-            assertEquals("2000", QqSavedLoginAccount(directory).read())
-            handle.stop()
+            val firstRecord = handle.accountDirectory.value.accounts.single()
+            assertEquals(QqAccountActionResult.Accepted, handle.addAccountByQr(handle.accountDirectory.value.revision))
             first.close()
             responder.cancelAndJoin()
-            handle.close()
-
-            loggedIn.set(false)
-            handle = newHandle()
-            handle.start(TestRuntimeHost(), acceptingSink())
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null }
+            }
+            webAccount.set("2000")
+            oneBotAccount.set("2000")
+            loggedIn.set(true)
             val second = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
             client = second
             responder = launch(Dispatchers.IO) { answerLoginInfoActions(second, accountId = oneBotAccount::get) }
             withTimeout(QR_POLL_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == "2000" }
             }
-            assertEquals(listOf("2000"), submitted.toList())
-            assertEquals("2000", QqSavedLoginAccount(directory).read())
-            handle.stop()
+            assertEquals(setOf(TEST_ACCOUNT_ID, "2000"), handle.accountDirectory.value.accounts.map { it.accountId }.toSet())
+            assertEquals(QqAccountActionResult.Rejected,
+                handle.removeAccountRecord(handle.accountDirectory.value.accounts.single { it.accountId == "2000" }.recordId,
+                    handle.accountDirectory.value.revision))
+            assertEquals(QqAccountActionResult.Accepted, handle.switchAccount(firstRecord.recordId, handle.accountDirectory.value.revision))
+            second.close()
+            responder.cancelAndJoin()
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (host.processes.size < 3) delay(20) }
+            val third = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = third
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(third, accountId = oneBotAccount::get) }
+            withTimeout(QR_POLL_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
+            }
+            assertEquals(listOf(TEST_ACCOUNT_ID), submitted.toList())
+            assertEquals(TEST_ACCOUNT_ID, QqAccountDirectoryStore(directory).selectedAccount())
             handle.logout()
-            assertNull(QqSavedLoginAccount(directory).read())
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            assertNull(QqAccountDirectoryStore(directory).selectedAccount())
+            assertEquals(2, handle.accountDirectory.value.accounts.size)
+            assertEquals(QqAccountActionResult.Accepted,
+                handle.removeAccountRecord(firstRecord.recordId, handle.accountDirectory.value.revision))
+            assertEquals(listOf("2000"), QqAccountDirectoryStore(directory).state.value.accounts.map { it.accountId })
         } finally {
             client?.close()
             responder?.cancelAndJoin()
@@ -358,7 +370,7 @@ class QqPlatformRuntimeMonitorTest {
     fun verifiedLoginSurvivesStopAndCanBeManuallyResumedWhenAutoLoginIsDisabled() = runBlocking {
         val directory = Files.createTempDirectory("qq-saved-login").toFile()
         val port = freeLoopbackPort()
-        val loggedIn = AtomicBoolean(true)
+        val loggedIn = AtomicBoolean(false)
         val quickCalls = AtomicInteger()
         val listCalls = AtomicInteger()
         val emptyLists = AtomicInteger()
@@ -414,13 +426,17 @@ class QqPlatformRuntimeMonitorTest {
             handle.updateAutoLogin(false, handle.autoLoginSettings.value.revision)
             handle.start(firstHost, acceptingSink())
             handle.refreshLogin()
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null }
+            }
+            loggedIn.set(true)
             var connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
             client = connection
             responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection) }
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
-            assertEquals(TEST_ACCOUNT_ID, QqSavedLoginAccount(directory).read())
+            assertEquals(TEST_ACCOUNT_ID, QqAccountDirectoryStore(directory).selectedAccount())
             withTimeout(TEST_TIMEOUT_MILLIS) { firstHost.awaitNetworkListeners(1) }
             loggedIn.set(false)
             assertTrue(firstHost.emitNetworkRestored())
@@ -526,7 +542,7 @@ class QqPlatformRuntimeMonitorTest {
             assertEquals(3, quickCalls.get())
             assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
             handle.logout()
-            assertNull(QqSavedLoginAccount(directory).read())
+            assertNull(QqAccountDirectoryStore(directory).selectedAccount())
         } finally {
             releaseList.countDown()
             client?.close()
@@ -749,7 +765,13 @@ class QqPlatformRuntimeMonitorTest {
             val callsBeforeRefresh = statusCalls.get()
             val gate = LoginInfoGate()
             holdNextLoginInfo.set(gate)
-            refresh = launch { handle.refreshLogin() }
+            refresh = launch {
+                try {
+                    handle.refreshLogin()
+                } catch (_: IOException) {
+                    // The stopped transport can close the pending verification.
+                }
+            }
             withTimeout(TEST_TIMEOUT_MILLIS) { gate.entered.await() }
 
             activeClient.sendText(OFFLINE_HEARTBEAT)
@@ -1009,82 +1031,107 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
-    fun confirmedLogoutFencesPendingMonitorAccountVerification() = runBlocking {
-        val directory = Files.createTempDirectory("qq-monitor-logout-fence").toFile()
+    fun unselectedAccountOnSameTransportCanBeReplacedByExplicitSelection() = runBlocking {
+        val directory = Files.createTempDirectory("qq-unselected-account").toFile()
         val port = freeLoopbackPort()
-        val secondLaunchEntered = CompletableDeferred<Unit>()
-        val releaseSecondLaunch = CompletableDeferred<Unit>()
-        val host = TestRuntimeHost { launchNumber ->
-            if (launchNumber == 2) {
-                secondLaunchEntered.complete(Unit)
-                releaseSecondLaunch.await()
-            }
-        }
-        val statusCalls = AtomicInteger()
-        val holdNextLoginInfo = AtomicReference<LoginInfoGate?>()
-        val logoutConfirmed = AtomicBoolean(false)
+        val account = AtomicReference(TEST_ACCOUNT_ID)
+        val host = TestRuntimeHost { launch -> if (launch > 1) account.set(TEST_ACCOUNT_ID) }
+        val api = loginApi(directory, AtomicInteger(), statusResponse = {
+            """{"code":0,"data":{"isLogin":true,"coreReady":true,"uin":"${account.get()}"}}"""
+        })
         val handle = QqPlatformPluginHandleImpl(
-            context = PluginHostContext(
-                installationIdentity = ToolInstallationIdentity("qq", "monitor-logout-fence"),
-                dataDirectory = directory,
-            ),
+            context = PluginHostContext(ToolInstallationIdentity("qq", "unselected-account"), directory),
             runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
-            loginApiOverride = loginApi(directory, statusCalls) { _ ->
-                if (logoutConfirmed.get()) loggedOutStatus("synthetic-logout-qr") else LOGGED_IN_STATUS
-            },
+            loginApiOverride = api,
             oneBotPortOverride = port,
         )
-        var firstClient: TestWebSocketClient? = null
-        var secondClient: TestWebSocketClient? = null
-        var firstResponder: Job? = null
-        var secondResponder: Job? = null
-        var logoutJob: Job? = null
-        val accountGate = LoginInfoGate()
+        var client: TestWebSocketClient? = null
+        var responder: Job? = null
         try {
             handle.start(host, acceptingSink())
-            val firstConnection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
-            firstClient = firstConnection
-            firstResponder = launch(Dispatchers.IO) { answerLoginInfoActions(firstConnection) }
+            val first = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = first
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(first, accountId = account::get) }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED }
+            }
+            val original = handle.accountDirectory.value.accounts.single()
+            account.set("2000")
+            handle.refreshLogin()
+            withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.FAILED } }
+            assertNull(handle.accountDirectory.value.activeAccountId)
+            assertEquals(listOf(original), handle.accountDirectory.value.accounts)
+            assertEquals(QqAccountActionResult.Rejected,
+                handle.removeAccountRecord(original.recordId, handle.accountDirectory.value.revision))
+            assertEquals(QqAccountActionResult.Accepted,
+                handle.switchAccount(original.recordId, handle.accountDirectory.value.revision))
+            first.close()
+            responder.cancelAndJoin()
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (host.processes.size < 2) delay(20) }
+            val second = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = second
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(second, accountId = account::get) }
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
-
-            val activeLogoutJob = launch { handle.logout() }
-            logoutJob = activeLogoutJob
-            withTimeout(TEST_TIMEOUT_MILLIS) { secondLaunchEntered.await() }
-            firstConnection.close()
-            firstClient = null
-            firstResponder.cancelAndJoin()
-            firstResponder = null
-
-            holdNextLoginInfo.set(accountGate)
-            val secondConnection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
-            secondClient = secondConnection
-            secondResponder = launch(Dispatchers.IO) { answerLoginInfoActions(secondConnection, holdNextLoginInfo) }
-            releaseSecondLaunch.complete(Unit)
-            withTimeout(TEST_TIMEOUT_MILLIS) { accountGate.entered.await() }
-
-            logoutConfirmed.set(true)
-            withTimeout(LOGOUT_TEST_TIMEOUT_MILLIS) { activeLogoutJob.join() }
-            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
-            accountGate.release.complete(Unit)
-            delay(250)
-
-            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
-            assertNull(handle.state.value.accountId)
+            assertEquals(TEST_ACCOUNT_ID, handle.accountDirectory.value.activeAccountId)
         } finally {
-            releaseSecondLaunch.complete(Unit)
-            accountGate.release.complete(Unit)
-            logoutJob?.cancelAndJoin()
-            firstClient?.close()
-            secondClient?.close()
-            firstResponder?.cancelAndJoin()
-            secondResponder?.cancelAndJoin()
+            client?.close()
+            responder?.cancelAndJoin()
             handle.stop()
             handle.close()
             directory.deleteRecursively()
         }
     }
+
+    @Test
+    fun confirmedLogoutFencesPendingMonitorAccountVerification() = runBlocking {
+        val directory = Files.createTempDirectory("qq-monitor-logout-fence").toFile()
+        val port = freeLoopbackPort()
+        val gate = LoginInfoGate()
+        val hold = AtomicReference<LoginInfoGate?>(null)
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "monitor-logout-fence"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = loginApi(directory, AtomicInteger()),
+            oneBotPortOverride = port,
+        )
+        var client: TestWebSocketClient? = null
+        var responder: Job? = null
+        var refresh: Job? = null
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            val connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = connection
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection, hold) }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED }
+            }
+            hold.set(gate)
+            refresh = launch { handle.refreshLogin() }
+            withTimeout(TEST_TIMEOUT_MILLIS) { gate.entered.await() }
+            handle.logout()
+            gate.release.complete(Unit)
+            refresh.join()
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            assertNull(handle.state.value.accountId)
+            assertNull(QqAccountDirectoryStore(directory).selectedAccount())
+            assertEquals(listOf(TEST_ACCOUNT_ID), handle.accountDirectory.value.accounts.map { it.accountId })
+            handle.stop()
+            handle.start(TestRuntimeHost(), acceptingSink())
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+        } finally {
+            gate.release.complete(Unit)
+            refresh?.cancelAndJoin()
+            client?.close()
+            responder?.cancelAndJoin()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+    internal suspend fun answerLoginInfoActionsForPolicyTest(client: TestWebSocketClient) =
+        answerLoginInfoActions(client)
 
     private suspend fun answerLoginInfoActions(
         client: TestWebSocketClient,
@@ -1104,14 +1151,18 @@ class QqPlatformRuntimeMonitorTest {
                 gate.entered.complete(Unit)
                 gate.release.await()
             }
-            client.sendText(
-                buildJsonObject {
-                    put("status", "ok")
-                    put("retcode", 0)
-                    put("data", buildJsonObject { put("user_id", accountId().toLong()) })
-                    put("echo", echo)
-                }.toString(),
-            )
+            try {
+                client.sendText(
+                    buildJsonObject {
+                        put("status", "ok")
+                        put("retcode", 0)
+                        put("data", buildJsonObject { put("user_id", accountId().toLong()) })
+                        put("echo", echo)
+                    }.toString(),
+                )
+            } catch (_: IOException) {
+                return
+            }
         }
     }
 
@@ -1231,7 +1282,7 @@ class QqPlatformRuntimeMonitorTest {
         }
     }
 
-    private class TestWebSocketClient private constructor(
+    internal class TestWebSocketClient private constructor(
         private val socket: Socket,
         private val input: java.io.BufferedInputStream,
     ) : AutoCloseable {

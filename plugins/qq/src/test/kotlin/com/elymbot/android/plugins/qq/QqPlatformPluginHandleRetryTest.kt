@@ -27,6 +27,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -327,12 +328,13 @@ class QqPlatformPluginHandleRetryTest {
             handle.logout()
             withTimeout(TEST_TIMEOUT_MILLIS) { delayCancelled.await() }
 
-            assertEquals(PlatformRuntimePhase.FAILED, handle.state.value.phase)
-            assertEquals(PlatformRuntimeFailureReason.CONNECTION, handle.state.value.failure?.reason)
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
             assertNull(handle.state.value.progressPercent)
             assertNull(handle.state.value.startupStage)
 
             handle.start(host, sink)
+            assertEquals(1, host.processes.size)
+            handle.refreshLogin()
             awaitProcessCount(host, 2)
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 while (authCalls.get() < 2) delay(5)
@@ -487,7 +489,13 @@ class QqPlatformPluginHandleRetryTest {
     fun stashedEventReplaysAfterWindowWithoutAnotherInboundEventUsingCurrentSink() = runBlocking {
         val directory = Files.createTempDirectory("qq-stash-replay").toFile()
         val host = TestRuntimeHost()
-        val handle = newHandle(directory, loggedInApi(directory))
+        val port = freeLoopbackPort()
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "synthetic-instance"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = loggedInApi(directory),
+            oneBotPortOverride = port,
+        )
         val firstSinkMessages = CopyOnWriteArrayList<String>()
         val replayedMessage = CompletableDeferred<String>()
         val firstSink = PlatformInboundSink { envelope ->
@@ -501,9 +509,18 @@ class QqPlatformPluginHandleRetryTest {
             replayedMessage.complete(text)
             PlatformInboundResult.Accepted
         }
-        val currentSettings = handle.settings.value
+        var client: QqPlatformRuntimeMonitorTest.TestWebSocketClient? = null
+        var responder: Job? = null
 
         try {
+            handle.start(host, firstSink)
+            val connection = withContext(Dispatchers.IO) { QqPlatformRuntimeMonitorTest.TestWebSocketClient.connect(port) }
+            client = connection
+            responder = launch(Dispatchers.IO) {
+                QqPlatformRuntimeMonitorTest().answerLoginInfoActionsForPolicyTest(connection)
+            }
+            withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED } }
+            val currentSettings = handle.settings.value
             assertTrue(
                 handle.updateCommandSettings(
                     handle.commandSettings.value.revision,
@@ -527,7 +544,6 @@ class QqPlatformPluginHandleRetryTest {
             )
             assertTrue(save is QqPlatformSettingsUpdateResult.Saved)
 
-            handle.start(host, firstSink)
             handle.acceptOneBotPayload(privatePayload("1", "first"))
             handle.start(host, currentSink)
             handle.acceptOneBotPayload(privatePayload("2", "/alias argument"))
@@ -541,6 +557,8 @@ class QqPlatformPluginHandleRetryTest {
             assertEquals("/reset argument", withTimeout(TEST_TIMEOUT_MILLIS) { replayedMessage.await() })
             assertEquals(listOf("1"), firstSinkMessages)
         } finally {
+            client?.close()
+            responder?.cancel()
             handle.stop()
             handle.close()
             directory.deleteRecursively()
@@ -639,6 +657,7 @@ class QqPlatformPluginHandleRetryTest {
             val body = when (url.path) {
                 "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
                 "/api/QQLogin/CheckLoginStatus" -> """{"code":0,"data":{"isLogin":true,"coreReady":true}}"""
+                "/api/QQLogin/GetQQLoginInfo" -> """{"code":0,"data":{"uin":"1000","online":true}}"""
                 else -> "{}"
             }
             QqNapCatFixedResponseConnection(url, body)

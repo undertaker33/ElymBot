@@ -185,6 +185,12 @@
     <string name="elym_qq_refresh_login">Refresh sign-in code</string>
     <string name="elym_qq_login">Sign in to QQ</string>
     <string name="elym_qq_reconnect">Reconnect</string>
+    <string name="elym_qq_switch_account">Switch account</string>
+    <string name="elym_qq_add_qr">Add by QR code</string>
+    <string name="elym_qq_current_account">QQ %1$s · Current account</string>
+    <string name="elym_qq_remove_record">Remove record</string>
+    <string name="elym_qq_remove_local">Remove the sign-in record, QQ settings and owner binding for QQ %1$s from ElymBot. Chat history will be kept.</string>
+    <string name="elym_qq_logout_effect">Signing out ends this session and stops automatic sign-in. The sign-in record and QQ settings for this account will be kept.</string>
     <string name="elym_qq_logout">Sign out</string>
     <string name="elym_qq_binding">Main conversation direct chat</string>
     <string name="elym_qq_binding_values">Signed-in account %1$s · Direct chat with %2$s</string>

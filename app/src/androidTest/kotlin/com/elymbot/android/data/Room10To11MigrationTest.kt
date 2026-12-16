@@ -394,14 +394,45 @@ class Room10To11MigrationTest {
                 SQLiteDatabase.OPEN_READWRITE,
             )
             try {
-                assertEquals(12, userVersion(sqliteDatabase))
+                assertEquals(14, userVersion(sqliteDatabase))
                 assertTrue(hasColumn(sqliteDatabase, "conversations", "historyRestoreCheckpointId"))
                 assertTrue(hasTable(sqliteDatabase, "session_control_intents"))
-                // Version 10 predates both the restore marker and session control intents.
+                // Recreate the version 10 schema for the tables changed after version 10.
+                sqliteDatabase.execSQL("DROP TABLE `session_continuation_chunks`")
+                sqliteDatabase.execSQL("DROP TABLE `session_continuations`")
                 sqliteDatabase.execSQL("ALTER TABLE `conversations` DROP COLUMN `historyRestoreCheckpointId`")
                 sqliteDatabase.execSQL("DROP TABLE `session_control_intents`")
+                sqliteDatabase.execSQL(
+                    """CREATE TABLE `platform_owner_bindings_v10` (
+                        `pluginId` TEXT NOT NULL, `installationInstanceId` TEXT NOT NULL,
+                        `channelId` TEXT NOT NULL, `accountId` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL, `actorId` TEXT NOT NULL,
+                        `ownerBound` INTEGER NOT NULL DEFAULT 1,
+                        `autoGrantedPrivatePermission` INTEGER NOT NULL DEFAULT 0,
+                        `updatedAtEpochMillis` INTEGER NOT NULL, PRIMARY KEY(`pluginId`)
+                    )""".trimIndent(),
+                )
+                sqliteDatabase.execSQL(
+                    """INSERT INTO `platform_owner_bindings_v10`
+                        SELECT `pluginId`, `installationInstanceId`, `channelId`, `accountId`, `conversationId`,
+                            `actorId`, `ownerBound`, `autoGrantedPrivatePermission`, `updatedAtEpochMillis`
+                        FROM `platform_owner_bindings`""".trimIndent(),
+                )
+                sqliteDatabase.execSQL("DROP TABLE `platform_owner_bindings`")
+                sqliteDatabase.execSQL("ALTER TABLE `platform_owner_bindings_v10` RENAME TO `platform_owner_bindings`")
+                sqliteDatabase.rawQuery("PRAGMA table_info(`platform_owner_bindings`)", null).use { cursor ->
+                    val primaryKeyColumns = mutableListOf<String>()
+                    while (cursor.moveToNext()) {
+                        if (cursor.getInt(cursor.getColumnIndexOrThrow("pk")) > 0) {
+                            primaryKeyColumns += cursor.getString(cursor.getColumnIndexOrThrow("name"))
+                        }
+                    }
+                    assertEquals(listOf("pluginId"), primaryKeyColumns)
+                }
                 assertFalse(hasColumn(sqliteDatabase, "conversations", "historyRestoreCheckpointId"))
                 assertFalse(hasTable(sqliteDatabase, "session_control_intents"))
+                assertFalse(hasTable(sqliteDatabase, "session_continuations"))
+                assertFalse(hasTable(sqliteDatabase, "session_continuation_chunks"))
                 sqliteDatabase.execSQL("PRAGMA user_version = 10")
                 assertEquals(10, userVersion(sqliteDatabase))
             } finally {
@@ -414,7 +445,12 @@ class Room10To11MigrationTest {
                 assertTrue(cursor.moveToFirst())
                 cursor.getInt(0)
             }
-            assertEquals(12, currentVersion)
+            assertEquals(14, currentVersion)
+            for (table in listOf("session_continuations", "session_continuation_chunks")) {
+                migratedDatabase.openHelper.readableDatabase.query(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", arrayOf(table),
+                ).use { assertTrue(it.moveToFirst()) }
+            }
             val conversation = migratedDatabase.conversationDao().get(sessionId)
             val platformConversation = migratedDatabase.conversationDao().get(platformSessionId)
             val retiredRunningTurn = migratedDatabase.turnDao().get(sessionId, 5)
@@ -555,7 +591,12 @@ class Room10To11MigrationTest {
                 migratedDatabase.platformRouteDao()
                     .getBinding(pluginId, channelId, accountId, conversationId)?.historyVisibility,
             )
-            assertEquals("test-owner", migratedDatabase.platformRouteDao().getOwnerBinding(pluginId)?.actorId)
+            assertEquals(
+                PlatformOwnerBindingEntity(
+                    pluginId, installationId, channelId, accountId, conversationId, "test-owner", true, false, now,
+                ),
+                migratedDatabase.platformRouteDao().getOwnerBinding(pluginId, installationId, accountId),
+            )
             assertEquals(
                 "Fixture model service",
                 migratedDatabase.modelConfigurationDao().getService("migration-model-$token")?.name,

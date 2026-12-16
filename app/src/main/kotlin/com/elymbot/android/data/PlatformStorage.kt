@@ -39,9 +39,12 @@ data class PlatformConversationBindingEntity(
     val updatedAtEpochMillis: Long,
 )
 
-@Entity(tableName = "platform_owner_bindings")
+@Entity(
+    tableName = "platform_owner_bindings",
+    primaryKeys = ["pluginId", "installationInstanceId", "accountId"],
+)
 data class PlatformOwnerBindingEntity(
-    @PrimaryKey val pluginId: String,
+    val pluginId: String,
     val installationInstanceId: String,
     val channelId: String,
     val accountId: String,
@@ -250,11 +253,21 @@ interface PlatformRouteDao {
         conversationId: String,
     ): PlatformConversationBindingEntity?
 
-    @Query("SELECT * FROM platform_owner_bindings WHERE pluginId = :pluginId LIMIT 1")
-    suspend fun getOwnerBinding(pluginId: String): PlatformOwnerBindingEntity?
+    @Query(
+        "SELECT * FROM platform_owner_bindings WHERE pluginId = :pluginId " +
+            "AND installationInstanceId = :installationInstanceId AND accountId = :accountId",
+    )
+    suspend fun getOwnerBinding(
+        pluginId: String,
+        installationInstanceId: String,
+        accountId: String,
+    ): PlatformOwnerBindingEntity?
 
-    @Query("SELECT * FROM platform_owner_bindings WHERE pluginId = :pluginId LIMIT 1")
-    fun observeOwnerBinding(pluginId: String): Flow<PlatformOwnerBindingEntity?>
+    @Query("SELECT * FROM platform_owner_bindings WHERE pluginId = :pluginId ORDER BY installationInstanceId, accountId")
+    suspend fun listOwnerBindings(pluginId: String): List<PlatformOwnerBindingEntity>
+
+    @Query("SELECT * FROM platform_owner_bindings WHERE pluginId = :pluginId ORDER BY installationInstanceId, accountId")
+    fun observeOwnerBindings(pluginId: String): Flow<List<PlatformOwnerBindingEntity>>
 
     @Query("SELECT * FROM platform_conversation_bindings WHERE sessionId = :sessionId LIMIT 1")
     suspend fun getForSession(sessionId: String): PlatformConversationBindingEntity?
@@ -311,14 +324,24 @@ interface PlatformRouteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertOwnerBinding(item: PlatformOwnerBindingEntity)
 
-    @Query("DELETE FROM platform_owner_bindings WHERE pluginId = :pluginId")
-    suspend fun deleteOwnerBinding(pluginId: String): Int
+    @Query(
+        "DELETE FROM platform_owner_bindings WHERE pluginId = :pluginId " +
+            "AND installationInstanceId = :installationInstanceId AND accountId = :accountId",
+    )
+    suspend fun deleteOwnerBinding(pluginId: String, installationInstanceId: String, accountId: String): Int
 
     @Query(
         "UPDATE platform_owner_bindings SET ownerBound = 0, autoGrantedPrivatePermission = :autoGrantedPrivatePermission, " +
-            "updatedAtEpochMillis = :now WHERE pluginId = :pluginId",
+            "updatedAtEpochMillis = :now WHERE pluginId = :pluginId " +
+            "AND installationInstanceId = :installationInstanceId AND accountId = :accountId",
     )
-    suspend fun markOwnerUnbound(pluginId: String, autoGrantedPrivatePermission: Boolean, now: Long): Int
+    suspend fun markOwnerUnbound(
+        pluginId: String,
+        installationInstanceId: String,
+        accountId: String,
+        autoGrantedPrivatePermission: Boolean,
+        now: Long,
+    ): Int
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertInbound(item: PlatformInboundInboxEntity): Long

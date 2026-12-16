@@ -34,7 +34,7 @@ internal class AppMainWorkspaceAccess(
         val routes = database.platformRouteDao()
         val turnRoute = routes.getTurnRoute(context.sessionId, context.turnSequence) ?: return false
         val inbound = routes.getTriggeredInboundForTurn(context.sessionId, context.turnSequence) ?: return false
-        val owner = routes.getOwnerBinding(QQ_ID) ?: return false
+        val owner = routes.getOwnerBinding(QQ_ID, turnRoute.installationInstanceId, account) ?: return false
         if (turnRoute.pluginId != QQ_ID || turnRoute.channelId != route.channelId ||
             turnRoute.accountId != account || turnRoute.conversationId != route.conversationId ||
             turnRoute.actorId != actor || inbound.status != "RUNNING" || inbound.historyVisibility != "PRIVATE" ||

@@ -64,11 +64,21 @@ internal class QqNapCatLoginApi(
 
     suspend fun status(): QqNapCatLoginStatus = withContext(Dispatchers.IO) {
         val data = authorizedPost("QQLogin/CheckLoginStatus").jsonObject
+        val isLoggedIn = data.boolean("isLogin")
+        val coreReady = data.boolean("coreReady")
+        val accountId = if (isLoggedIn && coreReady) {
+            data.string("uin") ?: run {
+                val info = authorizedPost("QQLogin/GetQQLoginInfo") as? JsonObject
+                    ?: throw IOException("NapCat login identity response is invalid")
+                (info["uin"] as? JsonPrimitive)?.contentOrNull?.takeIf(QqSavedLoginAccount::isValid)
+                    ?: throw IOException("NapCat login identity is unavailable")
+            }
+        } else null
         QqNapCatLoginStatus(
-            isLoggedIn = data.boolean("isLogin"),
+            isLoggedIn = isLoggedIn,
             qrContent = data.string("qrcodeurl")?.takeIf(String::isNotBlank),
-            accountId = data.string("uin")?.takeIf(String::isNotBlank),
-            coreReady = data.boolean("coreReady"),
+            accountId = accountId,
+            coreReady = coreReady,
             isOffline = data.boolean("isOffline"),
         )
     }
