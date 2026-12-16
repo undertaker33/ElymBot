@@ -688,6 +688,7 @@ internal fun PluginDetailPage(
                 Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .then(LocalPageBodyMotion.current)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 18.dp)
                     .padding(top = 6.dp, bottom = 28.dp),

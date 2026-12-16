@@ -10,6 +10,9 @@ import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
 import com.elymbot.core.contract.QqPlatformSettingsRejection
+import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
+import com.elymbot.core.contract.QqAutoLoginSettingsUpdateResult
+import com.elymbot.core.contract.QqAutoLoginSettingsRejection
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -40,21 +43,33 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
+internal interface QqPolicyStore {
+    val settings: StateFlow<QqPlatformSettingsSnapshot>
+    val commandSettings: StateFlow<QqPlatformCommandSettingsSnapshot>
+    suspend fun updateSettings(expectedRevision: Long, settings: QqPlatformSettings): QqPlatformSettingsUpdateResult
+    suspend fun updateCommandSettings(
+        expectedRevision: Long,
+        settings: QqPlatformCommandSettings,
+    ): QqPlatformCommandSettingsUpdateResult
+}
+
 /** Persists the QQ-specific policy only inside this plugin installation's private data directory. */
-internal class QqPlatformSettingsStore(dataDirectory: File) {
-    private val settingsFile = File(dataDirectory.canonicalFile, SETTINGS_FILE_NAME).canonicalFile
+internal class QqPlatformSettingsStore(dataDirectory: File, private val fileName: String = SETTINGS_FILE_NAME) : QqPolicyStore {
+    private val settingsFile = File(dataDirectory.canonicalFile, fileName).canonicalFile
     private val mutex = Mutex()
     private val mutableSettings = MutableStateFlow(loadSnapshot())
     private val mutableCommandSettings = MutableStateFlow(loadCommandSettingsSnapshot())
+    private val mutableAutoLoginSettings = MutableStateFlow(loadAutoLoginSettingsSnapshot())
 
-    val settings: StateFlow<QqPlatformSettingsSnapshot> = mutableSettings.asStateFlow()
-    val commandSettings: StateFlow<QqPlatformCommandSettingsSnapshot> = mutableCommandSettings.asStateFlow()
+    override val settings: StateFlow<QqPlatformSettingsSnapshot> = mutableSettings.asStateFlow()
+    override val commandSettings: StateFlow<QqPlatformCommandSettingsSnapshot> = mutableCommandSettings.asStateFlow()
+    val autoLoginSettings: StateFlow<QqAutoLoginSettingsSnapshot> = mutableAutoLoginSettings.asStateFlow()
 
     init {
         require(settingsFile.parentFile == dataDirectory.canonicalFile)
     }
 
-    suspend fun updateSettings(
+    override suspend fun updateSettings(
         expectedRevision: Long,
         settings: QqPlatformSettings,
     ): QqPlatformSettingsUpdateResult = withContext(Dispatchers.IO) {
@@ -72,7 +87,7 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
                 settings = settings.frozenCopy(),
             )
             try {
-                writeSnapshot(next, mutableCommandSettings.value)
+                writeSnapshot(next, mutableCommandSettings.value, mutableAutoLoginSettings.value)
             } catch (_: Exception) {
                 return@withLock QqPlatformSettingsUpdateResult.Rejected(QqPlatformSettingsRejection.STORE_UNAVAILABLE)
             }
@@ -81,7 +96,7 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
         }
     }
 
-    suspend fun updateCommandSettings(
+    override suspend fun updateCommandSettings(
         expectedRevision: Long,
         settings: QqPlatformCommandSettings,
     ): QqPlatformCommandSettingsUpdateResult = withContext(Dispatchers.IO) {
@@ -96,12 +111,37 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
                 settings = settings,
             )
             try {
-                writeSnapshot(mutableSettings.value, next)
+                writeSnapshot(mutableSettings.value, next, mutableAutoLoginSettings.value)
             } catch (_: Exception) {
                 return@withLock QqPlatformCommandSettingsUpdateResult.Rejected
             }
             mutableCommandSettings.value = next
             QqPlatformCommandSettingsUpdateResult.Saved(next)
+        }
+    }
+
+    suspend fun updateAutoLogin(
+        enabled: Boolean,
+        expectedRevision: Long,
+    ): QqAutoLoginSettingsUpdateResult = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val current = mutableAutoLoginSettings.value
+            if (expectedRevision != current.revision) {
+                return@withLock QqAutoLoginSettingsUpdateResult.Conflict(current)
+            }
+            val next = QqAutoLoginSettingsSnapshot(
+                revision = current.revision + 1,
+                enabled = enabled,
+            )
+            try {
+                writeSnapshot(mutableSettings.value, mutableCommandSettings.value, next)
+            } catch (_: Exception) {
+                return@withLock QqAutoLoginSettingsUpdateResult.Rejected(
+                    QqAutoLoginSettingsRejection.STORE_UNAVAILABLE,
+                )
+            }
+            mutableAutoLoginSettings.value = next
+            QqAutoLoginSettingsUpdateResult.Saved(next)
         }
     }
 
@@ -163,16 +203,34 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
         }
     }
 
+    private fun loadAutoLoginSettingsSnapshot(): QqAutoLoginSettingsSnapshot {
+        if (!settingsFile.isFile || Files.isSymbolicLink(settingsFile.toPath())) {
+            return QqAutoLoginSettingsSnapshot(0, enabled = true)
+        }
+        return runCatching {
+            require(settingsFile.length() <= MAX_SETTINGS_BYTES)
+            val root = JSON.parseToJsonElement(settingsFile.readText(Charsets.UTF_8)).jsonObject
+            require(root.long("schemaVersion") == SCHEMA_VERSION.toLong())
+            val revision = root["autoLoginRevision"]?.jsonPrimitive?.longOrNull ?: 0L
+            require(revision >= 0)
+            val enabled = root["autoLoginEnabled"]?.jsonPrimitive?.booleanOrNull ?: true
+            QqAutoLoginSettingsSnapshot(revision = revision, enabled = enabled)
+        }.getOrElse {
+            QqAutoLoginSettingsSnapshot(0, enabled = true)
+        }
+    }
+
     private fun writeSnapshot(
         snapshot: QqPlatformSettingsSnapshot,
         commandSettings: QqPlatformCommandSettingsSnapshot,
+        autoLoginSettings: QqAutoLoginSettingsSnapshot,
     ) {
         require(!Files.isSymbolicLink(settingsFile.toPath()))
         val parent = settingsFile.parentFile ?: throw IllegalStateException("QQ settings directory is unavailable")
         if (!parent.isDirectory) throw IllegalStateException("QQ settings directory is unavailable")
-        val temporary = File(parent, ".$SETTINGS_FILE_NAME-${UUID.randomUUID()}$TEMP_FILE_SUFFIX")
+        val temporary = File(parent, ".$fileName-${UUID.randomUUID()}$TEMP_FILE_SUFFIX")
         try {
-            val bytes = snapshot.toJson(commandSettings).toString().toByteArray(Charsets.UTF_8)
+            val bytes = snapshot.toJson(commandSettings, autoLoginSettings).toString().toByteArray(Charsets.UTF_8)
             if (bytes.size > MAX_SETTINGS_BYTES) throw IllegalStateException("QQ settings exceed the size limit")
             temporary.outputStream().buffered().use { output ->
                 output.write(bytes)
@@ -191,10 +249,13 @@ internal class QqPlatformSettingsStore(dataDirectory: File) {
 
     private fun QqPlatformSettingsSnapshot.toJson(
         commandSettings: QqPlatformCommandSettingsSnapshot,
+        autoLoginSettings: QqAutoLoginSettingsSnapshot,
     ) = buildJsonObject {
         put("schemaVersion", SCHEMA_VERSION)
         put("revision", revision)
         put("commandRevision", commandSettings.revision)
+        put("autoLoginRevision", autoLoginSettings.revision)
+        put("autoLoginEnabled", autoLoginSettings.enabled)
         put("commandSettings", commandSettings.settings.toJson())
         put("settings", settings.toJson())
     }

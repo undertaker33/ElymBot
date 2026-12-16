@@ -1,7 +1,13 @@
 package com.elymbot.android.ui
 
+import com.elymbot.core.contract.PlatformLoginException.Reason
+import com.elymbot.android.data.ToolPermissionCatalogItem
+import com.elymbot.android.data.ToolPermissionKey
+import com.elymbot.android.data.ToolPermissionLevel
 import android.net.Uri
 import android.content.Intent
+import com.elymbot.core.contract.AgentExecutionSnapshot
+import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformCommandSettings
 import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
 import com.elymbot.core.contract.QqDirectoryFailure
@@ -15,10 +21,17 @@ import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskSnapshotResult
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.context.ContextBudget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 
 interface ElymBotUiService {
+    val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> get() = flowOf(emptyMap())
+    val toolPermissionCatalog: Flow<List<ToolPermissionCatalogItem>> get() = flowOf(emptyList())
+    suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
+        throw UnsupportedOperationException("Tool permission storage is unavailable")
+    }
+    val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>> get() = flowOf(emptyMap())
     val personas: Flow<List<PersonaCard>>
     val personaTags: Flow<List<String>>
     val activePersonaId: Flow<String?>
@@ -33,11 +46,17 @@ interface ElymBotUiService {
 
     fun sessions(personaId: String): Flow<List<ConversationSummary>>
     fun conversation(sessionId: String): Flow<Conversation>
+
+    /** Reads a bounded, redacted preview of a retained tool result in this session. */
+    suspend fun readToolArtifactPreview(sessionId: String, refId: String): String? = null
+
+    suspend fun loadOlderMessages(sessionId: String) = Unit
     fun checkpoints(sessionId: String): Flow<List<ChatCheckpoint>>
     suspend fun saveCheckpoint(sessionId: String)
     suspend fun restoreCheckpoint(sessionId: String, displayNumber: Int, expectedCheckpointId: String)
     suspend fun setViewedConversation(sessionId: String?)
     suspend fun newSession(personaId: String): String
+    suspend fun resolveSessionOwner(sessionId: String): String? = null
     suspend fun activatePersona(personaId: String)
     suspend fun savePersona(persona: PersonaCard, makeGlobal: Boolean = false, createMissingTags: Boolean = true): String
     suspend fun createPersonaTag(tag: String)
@@ -47,6 +66,9 @@ interface ElymBotUiService {
     suspend fun deleteSessions(personaId: String, sessionIds: Set<String>)
     suspend fun send(sessionId: String, text: String, image: Uri?)
     suspend fun stop(sessionId: String)
+    suspend fun pauseTurn(sessionId: String)
+    suspend fun resumeTurn(sessionId: String)
+    suspend fun steerTurn(sessionId: String, text: String)
     suspend fun retry(sessionId: String)
     suspend fun retryDelivery(messageId: String, deliveryId: String)
     suspend fun skipAppGuide()
@@ -126,6 +148,12 @@ interface ElymBotUiService {
         expectedRevision: Long,
         settings: QqPlatformCommandSettings,
     ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    suspend fun updateQqAutoLoginSettings(
+        sessionId: String,
+        expectedInstallation: ToolInstallationIdentity,
+        expectedRevision: Long,
+        enabled: Boolean,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     suspend fun saveModelService(service: ModelServiceDraft)
     suspend fun deleteModelService(serviceId: String)
     suspend fun fetchModels(service: ModelServiceDraft): List<String>
@@ -173,6 +201,13 @@ data class Conversation(
     val platformChannelId: String? = null,
     val externalConversationId: String? = null,
     val externalConversationKind: ExternalConversationKind? = null,
+    val canAnswerAskUser: Boolean = false,
+    val canPauseTurn: Boolean = false,
+    val canResumeTurn: Boolean = false,
+    val canSteerTurn: Boolean = false,
+    val compacting: Boolean = false,
+    val canStopCompaction: Boolean = false,
+    val hasOlderMessages: Boolean = false,
 )
 
 enum class ExternalConversationKind { PRIVATE, GROUP }
@@ -187,6 +222,26 @@ data class ChatMessage(
     val localReceipt: Boolean = false,
     val deliveryTargets: List<ChatDeliveryTarget> = emptyList(),
     val scheduledTaskId: String? = null,
+    val timestampEpochMillis: Long? = null,
+    val statusReceipt: ChatStatusReceipt? = null,
+    val toolTrace: ChatToolTrace? = null,
+)
+
+data class ChatToolTrace(
+    val title: String,
+    val state: ChatToolTraceState,
+    val steps: List<ChatToolTraceStep>,
+)
+
+enum class ChatToolTraceState { Running, Paused, Succeeded, Failed }
+
+data class ChatToolTraceStep(
+    val id: String,
+    val toolName: String,
+    val state: ChatToolTraceState,
+    val argumentsSummary: String? = null,
+    val resultSummary: String? = null,
+    val artifactRefId: String? = null,
 )
 
 data class ChatDeliveryTarget(
@@ -244,7 +299,7 @@ enum class UiIssue {
 class UiServiceException(val issue: UiIssue) : RuntimeException()
 
 enum class ChatCommand(val defaultName: String) {
-    Help("help"), Persona("persona"), Checkpoint("checkpoint"), Reset("reset"), Mark("mark"),
+    Help("help"), Persona("persona"), Checkpoint("checkpoint"), Reset("reset"), Mark("mark"), Status("status"), Compact("compact"),
 }
 
 enum class ModelRole { Text, Vision }
@@ -395,6 +450,7 @@ data class QqPlatformSettingsUiState(
     val snapshot: QqPlatformSettingsSnapshot? = null,
     val ownerBinding: QqOwnerBinding? = null,
     val commandSettings: QqPlatformCommandSettingsUiState? = null,
+    val autoLoginSettings: QqPlatformAutoLoginSettingsUiState? = null,
 )
 
 data class QqPlatformCommandSettingsUiState(
@@ -402,10 +458,16 @@ data class QqPlatformCommandSettingsUiState(
     val snapshot: QqPlatformCommandSettingsSnapshot,
 )
 
+data class QqPlatformAutoLoginSettingsUiState(
+    val installationIdentity: ToolInstallationIdentity,
+    val snapshot: QqAutoLoginSettingsSnapshot,
+)
+
 enum class PlatformUiFailure {
     UnauthorizedSession,
     PluginUnavailable,
     RuntimeFailure,
+    LoginFailed,
     InvalidBinding,
     SettingsUnavailable,
     SettingsConflict,
@@ -414,7 +476,11 @@ enum class PlatformUiFailure {
 sealed interface PlatformUiActionResult {
     data object Completed : PlatformUiActionResult
 
-    data class Rejected(val reason: PlatformUiFailure) : PlatformUiActionResult
+    data class Rejected(
+        val reason: PlatformUiFailure,
+        val loginReason: Reason? = null,
+        val retryAfterSeconds: Long? = null,
+    ) : PlatformUiActionResult
 }
 
 enum class PlatformBatchAction { Start, Stop }
@@ -466,6 +532,7 @@ data class ModelConfiguration(
     val services: List<ModelServiceItem> = emptyList(),
     val text: ModelChoice? = null,
     val vision: ModelChoice? = null,
+    val contextBudget: ContextBudget? = null,
 )
 
 data class ModelServiceItem(

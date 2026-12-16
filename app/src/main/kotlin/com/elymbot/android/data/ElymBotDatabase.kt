@@ -13,6 +13,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ConversationEntity::class,
         TurnEntity::class,
         MessageEntity::class,
+        SessionControlIntentEntity::class,
+        SessionContinuationEntity::class,
+        SessionContinuationChunkEntity::class,
         AttachmentEntity::class,
         CheckpointEntity::class,
         HistorySummaryEntity::class,
@@ -35,7 +38,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 10,
+    version = 14,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -44,6 +47,8 @@ abstract class ElymBotDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
     abstract fun turnDao(): TurnDao
     abstract fun messageDao(): MessageDao
+    abstract fun sessionControlIntentDao(): SessionControlIntentDao
+    abstract fun sessionContinuationDao(): SessionContinuationDao
     abstract fun attachmentDao(): AttachmentDao
     abstract fun checkpointDao(): CheckpointDao
     abstract fun historySummaryDao(): HistorySummaryDao
@@ -394,6 +399,109 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE `conversations` ADD COLUMN `historyRestoreCheckpointId` TEXT")
+                database.execSQL("UPDATE `reply_deliveries` SET `status` = 'UNKNOWN', `updatedAtEpochMillis` = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE `status` = 'SENDING'")
+                database.execSQL("UPDATE `reply_deliveries` SET `status` = 'STALE', `failureCode` = COALESCE(`failureCode`, 'history-retired'), `updatedAtEpochMillis` = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE `status` IN ('PENDING', 'FAILED')")
+                database.execSQL("DELETE FROM `attachments`")
+                database.execSQL("DELETE FROM `history_summaries`")
+                database.execSQL("DELETE FROM `checkpoints`")
+                database.execSQL("UPDATE `messages` SET `text` = '', `category` = 'RETIRED', `status` = NULL, `author` = NULL, `scheduledTaskId` = NULL WHERE `id` IN (SELECT `messageId` FROM `reply_submissions`)")
+                database.execSQL("DELETE FROM `messages` WHERE `id` NOT IN (SELECT `messageId` FROM `reply_submissions`)")
+                database.execSQL("UPDATE `turns` SET `status` = 'RETIRED', `finishedAt` = CASE WHEN `status` = 'RUNNING' AND `finishedAt` IS NULL THEN CAST(strftime('%s', 'now') AS INTEGER) * 1000 ELSE `finishedAt` END, `failureKind` = NULL, `retryable` = 0, `successfulSilence` = 0, `personaPrompt` = ''")
+                database.execSQL("UPDATE `conversations` SET `currentCheckpointId` = 'empty:' || `id`, `unread` = 0, `historyRestoreCheckpointId` = NULL")
+                database.execSQL("DELETE FROM `platform_inbound_segments`")
+                database.execSQL("UPDATE `platform_inbound_inbox` SET `text` = '', `commandReceiptText` = NULL, `status` = CASE WHEN `status` IN ('STORED_CONTEXT', 'QUEUED', 'RUNNING', 'COMMAND_REPLY_PENDING') THEN 'STALE' WHEN `status` = 'COMMAND_REPLY_SENDING' THEN 'COMMAND_REPLY_UNKNOWN' ELSE `status` END, `updatedAtEpochMillis` = CASE WHEN `status` IN ('STORED_CONTEXT', 'QUEUED', 'RUNNING', 'COMMAND_REPLY_PENDING', 'COMMAND_REPLY_SENDING') THEN CAST(strftime('%s', 'now') AS INTEGER) * 1000 ELSE `updatedAtEpochMillis` END")
+            }
+        }
+
+        private val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `session_control_intents` (
+                        `controlId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `executionId` TEXT NOT NULL,
+                        `attemptId` TEXT NOT NULL,
+                        `turnSequence` INTEGER NOT NULL,
+                        `principalChannelId` TEXT NOT NULL,
+                        `principalConversationId` TEXT NOT NULL,
+                        `principalAccountId` TEXT,
+                        `principalActorId` TEXT,
+                        `action` TEXT NOT NULL,
+                        `messageText` TEXT,
+                        `createdAtEpochMillis` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `resultCode` TEXT,
+                        `updatedAtEpochMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`controlId`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                database.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_session_control_intents_sessionId_status_createdAtEpochMillis` " +
+                        "ON `session_control_intents` (`sessionId`, `status`, `createdAtEpochMillis`)",
+                )
+                database.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_session_control_intents_sessionId_executionId_attemptId_turnSequence` " +
+                        "ON `session_control_intents` (`sessionId`, `executionId`, `attemptId`, `turnSequence`)",
+                )
+            }
+        }
+
+        internal val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `session_continuations` (
+                        `sessionId` TEXT NOT NULL, `executionId` TEXT NOT NULL,
+                        `attemptId` TEXT NOT NULL, `turnSequence` INTEGER NOT NULL,
+                        `checkpointId` TEXT NOT NULL, `suspension` TEXT NOT NULL,
+                        `platformInboxId` TEXT, PRIMARY KEY(`sessionId`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent(),
+                )
+                database.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `session_continuation_chunks` (
+                        `sessionId` TEXT NOT NULL, `position` INTEGER NOT NULL, `bytes` BLOB NOT NULL,
+                        PRIMARY KEY(`sessionId`, `position`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `session_continuations`(`sessionId`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )""".trimIndent(),
+                )
+            }
+        }
+
+        internal val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """CREATE TABLE `platform_owner_bindings_new` (
+                        `pluginId` TEXT NOT NULL,
+                        `installationInstanceId` TEXT NOT NULL,
+                        `channelId` TEXT NOT NULL,
+                        `accountId` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `actorId` TEXT NOT NULL,
+                        `ownerBound` INTEGER NOT NULL DEFAULT 1,
+                        `autoGrantedPrivatePermission` INTEGER NOT NULL DEFAULT 0,
+                        `updatedAtEpochMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`pluginId`, `installationInstanceId`, `accountId`)
+                    )""".trimIndent(),
+                )
+                database.execSQL(
+                    """INSERT INTO `platform_owner_bindings_new` (
+                        `pluginId`, `installationInstanceId`, `channelId`, `accountId`, `conversationId`,
+                        `actorId`, `ownerBound`, `autoGrantedPrivatePermission`, `updatedAtEpochMillis`
+                    ) SELECT `pluginId`, `installationInstanceId`, `channelId`, `accountId`, `conversationId`,
+                        `actorId`, `ownerBound`, `autoGrantedPrivatePermission`, `updatedAtEpochMillis`
+                    FROM `platform_owner_bindings`""".trimIndent(),
+                )
+                database.execSQL("DROP TABLE `platform_owner_bindings`")
+                database.execSQL("ALTER TABLE `platform_owner_bindings_new` RENAME TO `platform_owner_bindings`")
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -408,6 +516,10 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_7_8,
                     MIGRATION_8_9,
                     MIGRATION_9_10,
+                    MIGRATION_10_11,
+                    MIGRATION_11_12,
+                    MIGRATION_12_13,
+                    MIGRATION_13_14,
                 )
                 .build()
     }

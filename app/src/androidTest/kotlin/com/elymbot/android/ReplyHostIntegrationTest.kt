@@ -1,7 +1,9 @@
 package com.elymbot.android
 
-import android.security.NetworkSecurityPolicy
 import androidx.activity.compose.setContent
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -10,12 +12,13 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.ModelAssignmentEntity
 import com.elymbot.android.data.ModelProbeEntity
 import com.elymbot.android.data.ModelServiceEntity
-import com.elymbot.android.data.RoomHistoryStore
+import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.ui.ChatDeliveryStatus
 import com.elymbot.android.ui.ChatDeliveryTarget
 import com.elymbot.android.ui.ChatMessage
@@ -26,11 +29,13 @@ import com.elymbot.android.ui.ElymBotTheme
 import com.elymbot.android.ui.ElymBotUiService
 import com.elymbot.android.ui.ElymBotViewModel
 import com.elymbot.android.ui.PersonaCard
-import com.elymbot.core.tool.ReplyToolSource
 import com.elymbot.core.contract.HistoryDirection
 import com.elymbot.core.contract.HistoryReadRequest
+import com.elymbot.core.contract.HistoryRole
+import com.elymbot.core.tool.ReplyToolSource
 import java.io.BufferedInputStream
 import java.io.DataInputStream
+import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -47,7 +52,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -148,7 +155,7 @@ class ReplyHostIntegrationTest {
         val firstPrompt = "prior-turn-${UUID.randomUUID().toString().take(8)}"
         sendPromptThroughMainActivity(firstPrompt)
         val session = replyFixtureRule.awaitSession(firstPrompt)
-        replyFixtureRule.server.awaitInitialRequest(0)
+        replyFixtureRule.awaitInitialRequest(session.id)
         replyFixtureRule.server.awaitFollowUpRequest(0)
         replyFixtureRule.server.releaseFinalResponse(0)
         val firstTurn = replyFixtureRule.awaitCompleted(session.id)
@@ -237,7 +244,111 @@ class ReplyHostIntegrationTest {
         assertMessageOrder(first, text)
         assertEquals("Delivery must not start another model request", 2, replyFixtureRule.server.receivedRequests)
         assertEquals(turn.sequence, replyFixtureRule.latestTurn(session.id).sequence)
-        assertEquals(1, replyFixtureRule.messages(session.id, turn.sequence).count { it.message.role == "USER" })
+        assertEquals(1, history.count { it.role == HistoryRole.USER })
+    }
+
+    @Test
+    fun detailedMultiMessageReplyAndEmbeddedAskUserSurviveReopeningTheChat() {
+        val firstReply = """## 行程方案
+
+我会先核对出发地、可用时间和同行者。
+
+- 比较交通路线与行程长度
+- 为休息和临时调整留出时间
+
+参考：[路线信息](https://example.org/route)"""
+        val secondReply = "后续会把路线和每日安排放在一起比较。\n\n```kotlin\nval route = compare(options)\n```"
+        val askQuestion = """选哪种安排？
+A. 出城短途（把路线和行程细节一起安排）
+B. 城市内休闲
+C. 暂不安排
+告诉我你更看重什么。"""
+        replyFixtureRule.server.prepareAskUserAfterReply(
+            items = listOf(ReplyItem(firstReply, 0), ReplyItem(secondReply, 0)),
+            question = askQuestion,
+            options = listOf("A 出城短途", "B 城市内休闲", "C 暂不安排"),
+        )
+
+        val prompt = "安排一次周末出行-${UUID.randomUUID().toString().take(8)}"
+        sendPromptThroughMainActivity(prompt)
+
+        val session = replyFixtureRule.awaitSession(prompt)
+        val initialRequest = replyFixtureRule.awaitInitialRequest(session.id)
+        assertTrue(initialRequest.contains("\"name\":\"reply\""))
+        val askRequest = replyFixtureRule.server.awaitFollowUpRequest()
+        assertTrue(
+            "The follow-up must contain the durable delivery result",
+            askRequest.contains("Reply accepted for durable delivery"),
+        )
+        val turn = replyFixtureRule.awaitTurnStarted(session.id)
+        replyFixtureRule.awaitDeliveryStatusForText(session.id, turn.sequence, askQuestion, "DELIVERED")
+
+        val service = (activityRule.activity.application as ElymBotApplication).uiService
+        runBlocking {
+            withTimeout(20_000) {
+                service.conversation(session.id).first { it.canAnswerAskUser }
+            }
+        }
+        waitForText(activityRule, "行程方案")
+        waitForText(activityRule, "交通路线与行程长度")
+        waitForText(activityRule, "https://example.org/route")
+        waitForText(activityRule, "val route = compare(options)")
+        waitForText(activityRule, "选哪种安排？")
+        waitForText(activityRule, "A. 出城短途")
+        waitForText(activityRule, "B. 城市内休闲")
+        waitForText(activityRule, "C. 暂不安排")
+        assertMessageOrder("行程方案", "后续会把路线")
+        assertMessageOrder("后续会把路线", "选哪种安排？")
+
+        val initialRows = replyFixtureRule.messages(session.id, replyFixtureRule.latestTurn(session.id).sequence)
+            .filter { it.message.role == "ASSISTANT" }
+            .map { it.message }
+        assertEquals(listOf(firstReply, secondReply, askQuestion), initialRows.map { it.text })
+        val initialHistory = replyFixtureRule.history(session.id, replyFixtureRule.latestTurn(session.id).sequence)
+        assertEquals(
+            listOf(firstReply, secondReply, askQuestion),
+            initialHistory.filter { it.role == HistoryRole.ASSISTANT }.map { it.text },
+        )
+        assertEquals(1, Regex(Regex.escape("A. 出城短途（把路线和行程细节一起安排）"))
+            .findAll(initialHistory.single { it.role == HistoryRole.ASSISTANT && it.text == askQuestion }.text).count())
+        assertFalse(initialHistory.any { it.text.contains("Suggested options") })
+        assertFalse(initialHistory.any { it.text.contains("1. 出城短途") })
+        assertEquals(1, activityRule.onAllNodesWithText("选哪种安排？", substring = true).fetchSemanticsNodes().size)
+        assertNoText(activityRule, "Suggested options")
+
+        activityRule.runOnUiThread { activityRule.activity.onBackPressedDispatcher.onBackPressed() }
+        waitForText(activityRule, activityRule.activity.getString(R.string.elym_sessions))
+        val sessionTitle = requireNotNull(session.title)
+        waitForText(activityRule, sessionTitle)
+        activityRule.onNodeWithText(sessionTitle).performClick()
+
+        waitForText(activityRule, "行程方案")
+        waitForText(activityRule, "val route = compare(options)")
+        waitForText(activityRule, "选哪种安排？")
+        val reopenedRows = replyFixtureRule.messages(session.id, replyFixtureRule.latestTurn(session.id).sequence)
+            .filter { it.message.role == "ASSISTANT" }
+            .map { it.message }
+        assertEquals(initialRows.map { it.id }, reopenedRows.map { it.id })
+        assertEquals(initialRows.map { it.text }, reopenedRows.map { it.text })
+        assertEquals(1, activityRule.onAllNodesWithText("选哪种安排？", substring = true).fetchSemanticsNodes().size)
+        assertMessageOrder("行程方案", "后续会把路线")
+        assertMessageOrder("后续会把路线", "选哪种安排？")
+        assertNoText(activityRule, "Suggested options")
+        assertEquals(
+            initialHistory.map { it.messageId },
+            replyFixtureRule.history(session.id, replyFixtureRule.latestTurn(session.id).sequence).map { it.messageId },
+        )
+        assertEquals(
+            1,
+            replyFixtureRule.history(session.id, replyFixtureRule.latestTurn(session.id).sequence)
+                .count { it.role == HistoryRole.USER && it.text == prompt },
+        )
+        runBlocking {
+            withTimeout(20_000) {
+                service.conversation(session.id).first { it.canAnswerAskUser }
+            }
+        }
+        assertEquals(2, replyFixtureRule.server.receivedRequests)
     }
 
     @Test
@@ -254,10 +365,11 @@ class ReplyHostIntegrationTest {
         assertEquals("FAILED", failedTurn.status)
         assertEquals("MODEL_REJECTED", failedTurn.failureKind)
         assertTrue("Retryable failure kind was ${failedTurn.failureKind}", failedTurn.retryable)
-        val originalUser = replyFixtureRule.messages(session.id, failedTurn.sequence)
-            .single { it.message.role == "USER" }.message
+        val failedHistory = replyFixtureRule.history(session.id, failedTurn.sequence)
+            .filter { it.turnSequence == failedTurn.sequence }
+        val originalUser = failedHistory.single { it.role == HistoryRole.USER }
         assertEquals(prompt, originalUser.text)
-        assertTrue(replyFixtureRule.messages(session.id, failedTurn.sequence).none { it.message.role == "ASSISTANT" })
+        assertFalse(failedHistory.any { it.role == HistoryRole.ASSISTANT })
         assertEquals(1, replyFixtureRule.server.receivedRequests)
 
         waitForText(activityRule, activityRule.activity.getString(R.string.elym_retry))
@@ -266,17 +378,321 @@ class ReplyHostIntegrationTest {
         val retriedRequest = replyFixtureRule.server.awaitRetryInitialRequest()
         assertTrue(retriedRequest.contains("\"stream\":false"))
         assertTrue(retriedRequest.contains(prompt))
-        replyFixtureRule.server.awaitFollowUpRequest()
+        assertTrue("The retry request must still include the Reply tool", retriedRequest.contains("\"name\":\"reply\""))
+        val replyFollowUp = replyFixtureRule.server.awaitFollowUpRequest()
+        assertTrue(
+            "The real Reply submission must be acknowledged before completion",
+            replyFollowUp.contains("Reply accepted for durable delivery"),
+        )
         replyFixtureRule.server.releaseFinalResponse()
         val completedTurn = replyFixtureRule.awaitCompleted(session.id)
         assertEquals(failedTurn.sequence, completedTurn.sequence)
         assertTrue("Retry must create a new execution attempt", failedTurn.attemptId != completedTurn.attemptId)
         waitForText(activityRule, reply)
 
-        val stored = replyFixtureRule.messages(session.id, completedTurn.sequence)
-        assertEquals(1, stored.count { it.message.role == "USER" })
-        assertEquals(originalUser.id, stored.single { it.message.role == "USER" }.message.id)
-        assertEquals(listOf(prompt, reply), replyFixtureRule.history(session.id, completedTurn.sequence).map { it.text })
+        val completedHistory = replyFixtureRule.history(session.id, completedTurn.sequence)
+            .filter { it.turnSequence == completedTurn.sequence }
+        val finalUsers = completedHistory.filter { it.role == HistoryRole.USER }
+        val finalReplies = completedHistory.filter { it.role == HistoryRole.ASSISTANT }
+        assertEquals(1, finalUsers.size)
+        assertEquals(originalUser.messageId, finalUsers.single().messageId)
+        assertEquals(prompt, finalUsers.single().text)
+        assertEquals(1, finalReplies.size)
+        assertEquals(reply, finalReplies.single().text)
+        assertEquals("DELIVERED", replyFixtureRule.deliveryStatus(finalReplies.single().messageId))
+        assertEquals(listOf(prompt, reply), completedHistory.map { it.text })
+    }
+
+    @Test
+    fun missingTextModelPersistsThreeInputsAndOneRetryUsesEachOnce() {
+        val prompts = listOf(
+            "missing-model-first-${UUID.randomUUID().toString().take(8)}",
+            "missing-model-second-${UUID.randomUUID().toString().take(8)}",
+            "missing-model-third-${UUID.randomUUID().toString().take(8)}",
+        )
+        val unrelatedPrompt = "missing-model-other-${UUID.randomUUID().toString().take(8)}"
+        val reply = "missing-model-reply-${UUID.randomUUID().toString().take(8)}"
+        val database = appFixtureRule.fixture.database
+        val application = activityRule.activity.application as ElymBotApplication
+        val service = application.uiService
+        val textAssignment = runBlocking {
+            withContext(Dispatchers.IO) { database.modelConfigurationDao().getAssignment("Text") }
+        }
+        val savedTextAssignment = requireNotNull(textAssignment)
+
+        try {
+            runBlocking {
+                withContext(Dispatchers.IO) { database.modelConfigurationDao().deleteAssignment("Text") }
+            }
+            sendPromptThroughMainActivity(prompts.first())
+            val session = replyFixtureRule.awaitSession(prompts.first())
+            var failedTurn = replyFixtureRule.awaitFinished(session.id)
+            val failedTurnSequences = mutableListOf(failedTurn.sequence)
+            assertEquals("FAILED", failedTurn.status)
+            assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
+            assertTrue(failedTurn.retryable)
+            assertEquals(0, replyFixtureRule.server.receivedRequests)
+            assertEquals(
+                listOf(prompts.first()),
+                replyFixtureRule.history(session.id, failedTurn.sequence)
+                    .filter { it.role == HistoryRole.USER }
+                    .map { it.text },
+            )
+            waitForComposerCleared()
+
+            prompts.drop(1).forEachIndexed { index, prompt ->
+                activityRule.onNodeWithContentDescription(
+                    activityRule.activity.getString(R.string.elym_type_message),
+                ).performTextInput(prompt)
+                activityRule.onNodeWithContentDescription(
+                    activityRule.activity.getString(R.string.elym_send),
+                ).performClick()
+                failedTurn = replyFixtureRule.awaitFinished(session.id, failedTurn.sequence)
+                assertTrue("Each new input must start a distinct later turn", failedTurn.sequence > failedTurnSequences.last())
+                failedTurnSequences += failedTurn.sequence
+                assertEquals("FAILED", failedTurn.status)
+                assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
+                assertTrue(failedTurn.retryable)
+                assertEquals(0, replyFixtureRule.server.receivedRequests)
+                assertEquals(
+                    prompts.take(index + 2),
+                    replyFixtureRule.history(session.id, failedTurn.sequence)
+                        .filter { it.role == HistoryRole.USER }
+                        .map { it.text },
+                )
+                waitForComposerCleared()
+            }
+
+            val failureLabel = activityRule.activity.getString(R.string.elym_reply_failed)
+            activityRule.waitUntil(timeoutMillis = 20_000) {
+                activityRule.onAllNodesWithText(failureLabel, useUnmergedTree = true)
+                    .fetchSemanticsNodes().size == 1
+            }
+            val failedUsers = replyFixtureRule.history(session.id, failedTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(prompts, failedUsers.map { it.text })
+            assertEquals(
+                "Each backlog input must belong to its own failed turn",
+                failedTurnSequences,
+                failedUsers.map { it.turnSequence },
+            )
+            assertTrue(failedUsers.all { it.answeredByReplyTurnSequence == null })
+            val failedUserIds = failedUsers.map { it.messageId }
+            assertEquals(3, failedUserIds.toSet().size)
+
+            val otherSessionId = runBlocking {
+                withContext(Dispatchers.IO) { service.newSession(appFixtureRule.fixture.personaId) }
+            }
+            runBlocking {
+                withContext(Dispatchers.IO) { service.send(otherSessionId, unrelatedPrompt, null) }
+            }
+            val otherTurn = replyFixtureRule.awaitFinished(otherSessionId)
+            val otherUsers = replyFixtureRule.history(otherSessionId, otherTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(listOf(unrelatedPrompt), otherUsers.map { it.text })
+            assertFalse(replyFixtureRule.history(session.id, failedTurn.sequence).any { it.text == unrelatedPrompt })
+
+            runBlocking {
+                withContext(Dispatchers.IO) {
+                    database.modelConfigurationDao().upsertAssignment(savedTextAssignment)
+                }
+            }
+            replyFixtureRule.server.prepare(listOf(ReplyItem(reply, 0)))
+            waitForText(activityRule, activityRule.activity.getString(R.string.elym_retry))
+            activityRule.onNodeWithText(activityRule.activity.getString(R.string.elym_retry)).performClick()
+            val retryRequest = replyFixtureRule.server.awaitInitialRequest()
+            assertTrue("The single retry request must include the Reply tool", retryRequest.contains("\"name\":\"reply\""))
+            prompts.forEach { prompt ->
+                assertEquals(
+                    "Each persisted input must appear once in the single retry request",
+                    1,
+                    Regex(Regex.escape(prompt)).findAll(retryRequest).count(),
+                )
+            }
+            assertFalse("A different session's input must not enter this request", retryRequest.contains(unrelatedPrompt))
+            replyFixtureRule.server.awaitFollowUpRequest()
+            replyFixtureRule.server.releaseFinalResponse()
+
+            val completedTurn = replyFixtureRule.awaitCompleted(session.id)
+            assertEquals(failedTurn.sequence, completedTurn.sequence)
+            assertTrue(failedTurn.attemptId != completedTurn.attemptId)
+            assertEquals(savedTextAssignment.serviceId, completedTurn.primaryServiceId)
+            assertEquals(savedTextAssignment.modelId, completedTurn.primaryModelId)
+            waitForText(activityRule, reply)
+            assertEquals(2, replyFixtureRule.server.receivedRequests)
+            val completedUsers = replyFixtureRule.history(session.id, completedTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(prompts, completedUsers.map { it.text })
+            assertEquals(
+                "Retry must retain the original turn boundaries",
+                failedTurnSequences,
+                completedUsers.map { it.turnSequence },
+            )
+            assertEquals(failedUserIds, completedUsers.map { it.messageId })
+            failedTurnSequences.dropLast(1).forEach { coveredSequence ->
+                val coveredUser = completedUsers.single { it.turnSequence == coveredSequence }
+                assertEquals(completedTurn.sequence, coveredUser.answeredByReplyTurnSequence)
+                assertFalse("Coverage must not rewrite successful-silence state", coveredUser.successfulSilence)
+            }
+            assertTrue(
+                completedUsers.single { it.turnSequence == completedTurn.sequence }.answeredByReplyTurnSequence == null,
+            )
+        } finally {
+            runBlocking {
+                withContext(Dispatchers.IO) {
+                    database.modelConfigurationDao().upsertAssignment(savedTextAssignment)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun missingModelBacklogSurvivesSessionReopenAndNewInputCompletesThroughReply() {
+        val previousPrompts = listOf(
+            "missing-model-reopen-first-${UUID.randomUUID().toString().take(8)}",
+            "missing-model-reopen-second-${UUID.randomUUID().toString().take(8)}",
+            "missing-model-reopen-third-${UUID.randomUUID().toString().take(8)}",
+        )
+        val newPrompt = "missing-model-reopen-new-${UUID.randomUUID().toString().take(8)}"
+        val reply = "missing-model-reopen-reply-${UUID.randomUUID().toString().take(8)}"
+        val database = appFixtureRule.fixture.database
+        val textAssignment = requireNotNull(runBlocking {
+            withContext(Dispatchers.IO) { database.modelConfigurationDao().getAssignment("Text") }
+        })
+
+        try {
+            runBlocking {
+                withContext(Dispatchers.IO) { database.modelConfigurationDao().deleteAssignment("Text") }
+            }
+            sendPromptThroughMainActivity(previousPrompts.first())
+
+            val session = replyFixtureRule.awaitSession(previousPrompts.first())
+            var failedTurn = replyFixtureRule.awaitFinished(session.id)
+            val failedTurnSequences = mutableListOf(failedTurn.sequence)
+            assertEquals("FAILED", failedTurn.status)
+            assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
+            assertTrue(failedTurn.retryable)
+            assertEquals(0, replyFixtureRule.server.receivedRequests)
+            waitForComposerCleared()
+
+            previousPrompts.drop(1).forEach { prompt ->
+                activityRule.onNodeWithContentDescription(
+                    activityRule.activity.getString(R.string.elym_type_message),
+                ).performTextInput(prompt)
+                activityRule.onNodeWithContentDescription(
+                    activityRule.activity.getString(R.string.elym_send),
+                ).performClick()
+                failedTurn = replyFixtureRule.awaitFinished(session.id, failedTurn.sequence)
+                assertTrue("Each new input must start a distinct later turn", failedTurn.sequence > failedTurnSequences.last())
+                failedTurnSequences += failedTurn.sequence
+                assertEquals("FAILED", failedTurn.status)
+                assertEquals("UI_ISSUE_MainModelMissing", failedTurn.failureKind)
+                assertTrue(failedTurn.retryable)
+                assertEquals(0, replyFixtureRule.server.receivedRequests)
+                waitForComposerCleared()
+            }
+
+            val beforeReopen = replyFixtureRule.history(session.id, failedTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(previousPrompts, beforeReopen.map { it.text })
+            assertEquals(
+                "The reopened backlog must preserve its failed turn boundaries",
+                failedTurnSequences,
+                beforeReopen.map { it.turnSequence },
+            )
+            assertTrue(beforeReopen.all { it.answeredByReplyTurnSequence == null })
+            val previousMessageIds = beforeReopen.map { it.messageId }
+            assertEquals(previousPrompts.size, previousMessageIds.toSet().size)
+
+            activityRule.runOnUiThread { activityRule.activity.onBackPressedDispatcher.onBackPressed() }
+            waitForText(activityRule, activityRule.activity.getString(R.string.elym_sessions))
+            activityRule.onNodeWithText(requireNotNull(session.title)).performClick()
+            waitForText(activityRule, previousPrompts.last())
+
+            val reopenedUsers = replyFixtureRule.history(session.id, failedTurn.sequence)
+                .filter { it.role == HistoryRole.USER }
+            assertEquals(previousPrompts, reopenedUsers.map { it.text })
+            assertEquals(
+                "Reopening must preserve each failed turn sequence",
+                failedTurnSequences,
+                reopenedUsers.map { it.turnSequence },
+            )
+            assertEquals(
+                "Reopening the session must preserve the JSONL message IDs",
+                previousMessageIds,
+                reopenedUsers.map { it.messageId },
+            )
+
+            runBlocking {
+                withContext(Dispatchers.IO) {
+                    database.modelConfigurationDao().upsertAssignment(textAssignment)
+                }
+            }
+            replyFixtureRule.server.prepare(listOf(ReplyItem(reply, 0)))
+            activityRule.onNodeWithContentDescription(
+                activityRule.activity.getString(R.string.elym_type_message),
+            ).performTextInput(newPrompt)
+            activityRule.onNodeWithContentDescription(
+                activityRule.activity.getString(R.string.elym_send),
+            ).performClick()
+
+            val initialRequest = replyFixtureRule.awaitInitialRequest(session.id)
+            val expectedInputs = previousPrompts + newPrompt
+            var previousInputIndex = -1
+            expectedInputs.forEach { prompt ->
+                assertEquals(
+                    "Each persisted and new input must appear once in the initial request",
+                    1,
+                    Regex(Regex.escape(prompt)).findAll(initialRequest).count(),
+                )
+                val inputIndex = initialRequest.indexOf(prompt)
+                assertTrue("Inputs must remain in user order", inputIndex > previousInputIndex)
+                previousInputIndex = inputIndex
+            }
+            assertTrue("The initial request must include the Reply tool", initialRequest.contains("\"name\":\"reply\""))
+
+            replyFixtureRule.server.awaitFollowUpRequest()
+            replyFixtureRule.server.releaseFinalResponse()
+            val completedTurn = replyFixtureRule.awaitCompleted(session.id)
+            assertTrue("The new input must complete in a later turn", completedTurn.sequence > failedTurn.sequence)
+            assertEquals(
+                "The recovery reply must land after every failed turn",
+                failedTurnSequences.last() + 1,
+                completedTurn.sequence,
+            )
+            assertEquals("COMPLETED", completedTurn.status)
+
+            waitForText(activityRule, reply)
+            val completedHistory = replyFixtureRule.history(session.id, completedTurn.sequence)
+            val completedUsers = completedHistory.filter { it.role == HistoryRole.USER }
+            assertEquals(expectedInputs, completedUsers.map { it.text })
+            assertEquals(
+                "Recovery must preserve historical turn boundaries",
+                failedTurnSequences + completedTurn.sequence,
+                completedUsers.map { it.turnSequence },
+            )
+            assertEquals(previousMessageIds, completedUsers.take(previousPrompts.size).map { it.messageId })
+            assertEquals(completedUsers.size, completedUsers.map { it.messageId }.toSet().size)
+            failedTurnSequences.forEach { coveredSequence ->
+                val coveredUser = completedUsers.single { it.turnSequence == coveredSequence }
+                assertEquals(completedTurn.sequence, coveredUser.answeredByReplyTurnSequence)
+                assertFalse("Coverage must not rewrite successful-silence state", coveredUser.successfulSilence)
+            }
+            assertTrue(
+                completedUsers.single { it.turnSequence == completedTurn.sequence }.answeredByReplyTurnSequence == null,
+            )
+            val completedReplies = completedHistory.filter { it.role == HistoryRole.ASSISTANT }
+            assertEquals(1, completedReplies.size)
+            assertEquals(reply, completedReplies.single().text)
+            assertEquals("DELIVERED", replyFixtureRule.deliveryStatus(completedReplies.single().messageId))
+            assertEquals(2, replyFixtureRule.server.receivedRequests)
+        } finally {
+            runBlocking {
+                withContext(Dispatchers.IO) {
+                    database.modelConfigurationDao().upsertAssignment(textAssignment)
+                }
+            }
+        }
     }
 
     @Test
@@ -337,14 +753,52 @@ class ReplyHostIntegrationTest {
         val compose = activityRule
         val strings = compose.activity
         waitForText(compose, replyFixtureRule.personaName)
+        waitForActiveMainSession(compose, appFixtureRule.fixture.personaId)
         compose.onNodeWithText(replyFixtureRule.personaName).performClick()
-        waitForDescription(compose, strings.getString(R.string.elym_chat_menu))
-        compose.onNodeWithContentDescription(strings.getString(R.string.elym_chat_menu)).performClick()
+        val chatMenuLabel = strings.getString(R.string.elym_chat_menu)
+        waitForEnabledContentDescription(compose, chatMenuLabel)
+        compose.onNode(hasContentDescription(chatMenuLabel) and isEnabled()).performClick()
+        waitForText(compose, strings.getString(R.string.elym_sessions))
+        compose.waitForIdle()
         compose.onNodeWithText(strings.getString(R.string.elym_sessions)).performClick()
         waitForText(compose, strings.getString(R.string.elym_sessions))
         openNewSession(compose, strings.getString(R.string.elym_new_session))
-        compose.onNodeWithContentDescription(strings.getString(R.string.elym_type_message)).performTextInput(prompt)
-        compose.onNodeWithContentDescription(strings.getString(R.string.elym_send)).performClick()
+        val inputLabel = strings.getString(R.string.elym_type_message)
+        waitForEnabledContentDescription(compose, inputLabel)
+        compose.onNode(hasContentDescription(inputLabel) and isEnabled()).performTextInput(prompt)
+        val sendLabel = strings.getString(R.string.elym_send)
+        waitForEnabledContentDescription(compose, sendLabel)
+        compose.onNode(hasContentDescription(sendLabel) and isEnabled()).performClick()
+    }
+
+    private fun waitForComposerCleared() {
+        val input = activityRule.onNodeWithContentDescription(
+            activityRule.activity.getString(R.string.elym_type_message),
+        )
+        activityRule.waitUntil(timeoutMillis = 20_000) {
+            runCatching {
+                input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text.isEmpty()
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun waitForActiveMainSession(compose: ComposeContentTestRule, personaId: String) {
+        val service = (activityRule.activity.application as ElymBotApplication).uiService
+        runBlocking {
+            withContext(Dispatchers.IO) {
+                val activePersonaId = service.activePersonaId.first { it == personaId }
+                val mainSession = requireNotNull(service.mainSession.first { it?.personaId == activePersonaId })
+                check(!service.conversation(mainSession.id).first().readOnly)
+            }
+        }
+    }
+
+    private fun waitForEnabledContentDescription(compose: ComposeContentTestRule, label: String) {
+        val enabledNode = hasContentDescription(label) and isEnabled()
+        compose.waitUntil(timeoutMillis = 20_000) {
+            compose.onAllNodes(enabledNode).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(enabledNode).assertIsEnabled()
     }
 
     private fun openNewSession(compose: ComposeContentTestRule, label: String) {
@@ -464,27 +918,10 @@ internal class ReplyHostFixtureRule(
         }
     }
 
-    fun awaitInitialRequest(sessionId: String, turnIndex: Int = 0): String = try {
-        server.awaitInitialRequest(turnIndex)
-    } catch (failure: AssertionError) {
-        val turn = runBlocking {
-            withContext(Dispatchers.IO) {
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                var latest = database.turnDao().latest(sessionId)
-                while (latest?.status == "RUNNING" && System.nanoTime() < deadline) {
-                    Thread.sleep(25)
-                    latest = database.turnDao().latest(sessionId)
-                }
-                latest
-            }
-        }
-        throw AssertionError(
-            "Local model request failed: receivedRequests=${server.receivedRequests}, " +
-                "turnStatus=${turn?.status}, failureKind=${turn?.failureKind}, " +
-                "localhostCleartext=${NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("localhost")}.",
-            failure,
-        )
-    }
+    fun awaitInitialRequest(
+        @Suppress("UNUSED_PARAMETER") sessionId: String,
+        turnIndex: Int = 0,
+    ): String = server.awaitInitialRequest(turnIndex)
 
     fun awaitCompleted(sessionId: String) = runBlocking {
         withContext(Dispatchers.IO) {
@@ -514,11 +951,14 @@ internal class ReplyHostFixtureRule(
         withContext(Dispatchers.IO) { requireNotNull(database.turnDao().latest(sessionId)) }
     }
 
-    fun awaitFinished(sessionId: String) = runBlocking {
+    fun awaitFinished(sessionId: String, afterSequence: Long? = null) = runBlocking {
         withContext(Dispatchers.IO) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
             var turn = database.turnDao().latest(sessionId)
-            while ((turn == null || turn.status == "RUNNING") && System.nanoTime() < deadline) {
+            while ((turn == null || turn.status == "RUNNING" ||
+                    (afterSequence != null && turn.sequence <= afterSequence)
+                ) && System.nanoTime() < deadline
+            ) {
                 Thread.sleep(25)
                 turn = database.turnDao().latest(sessionId)
             }
@@ -563,7 +1003,8 @@ internal class ReplyHostFixtureRule(
 
     fun history(sessionId: String, sequence: Long) = runBlocking {
         withContext(Dispatchers.IO) {
-            RoomHistoryStore(database).read(
+            val context = appFixture().context.applicationContext
+            JsonlSessionHistoryStore(File(context.filesDir, "session-history")).read(
                 HistoryReadRequest(
                     sessionId = sessionId,
                     upperBoundExclusive = sequence + 1,
@@ -595,6 +1036,7 @@ internal class ReplyHostFixtureRule(
             if (::server.isInitialized) server.close()
         }
     }
+
 }
 
 internal class LocalCompleteReplyServer : AutoCloseable {
@@ -621,9 +1063,20 @@ internal class LocalCompleteReplyServer : AutoCloseable {
 
     val port: Int get() = serverSocket.localPort
     val receivedRequests: Int get() = requestOrdinal.get()
-
     fun prepare(items: List<ReplyItem>): Int {
         return prepare(items, failFirstRequest = false)
+    }
+
+    fun prepareAskUserAfterReply(items: List<ReplyItem>, question: String, options: List<String>): Int {
+        require(items.isNotEmpty())
+        val id = nextPlanId.getAndIncrement()
+        plans += ReplyPlan(
+            id = id,
+            items = items,
+            failFirstRequest = false,
+            followUpAskUser = FollowUpAskUser(question, options),
+        )
+        return id
     }
 
     fun prepareFailFirstRequest(items: List<ReplyItem>): Int = prepare(items, failFirstRequest = true)
@@ -726,8 +1179,15 @@ internal class LocalCompleteReplyServer : AutoCloseable {
                 RequestStage.FOLLOW_UP -> {
                     followUpRequestBodies.computeIfAbsent(turnIndex) { AtomicReference<String?>(null) }.set(body)
                     followUpRequestReceived.computeIfAbsent(turnIndex) { CountDownLatch(1) }.countDown()
-                    check(routed.plan.allowFinalResponse.await(30, TimeUnit.SECONDS)) { "The final completion was not released." }
-                    writeResponse(socket, emptyStopCompletion())
+                    val askUser = routed.plan.followUpAskUser
+                    if (askUser == null) {
+                        check(routed.plan.allowFinalResponse.await(30, TimeUnit.SECONDS)) {
+                            "The final completion was not released."
+                        }
+                        writeResponse(socket, emptyStopCompletion())
+                    } else {
+                        writeResponse(socket, askUserCompletion(askUser))
+                    }
                     synchronized(routeLock) {
                         if (activePlan === routed.plan) activePlan = null
                     }
@@ -803,6 +1263,27 @@ internal class LocalCompleteReplyServer : AutoCloseable {
             .toString()
     }
 
+    private fun askUserCompletion(prompt: FollowUpAskUser): String {
+        val arguments = JSONObject()
+            .put("question", prompt.question)
+            .put("options", JSONArray().apply { prompt.options.forEach { put(it) } })
+            .toString()
+        val call = JSONObject()
+            .put("id", "ask-user-call-1")
+            .put("type", "function")
+            .put("function", JSONObject().put("name", "AskUserQuestion").put("arguments", arguments))
+        val choice = JSONObject()
+            .put("index", 0)
+            .put("message", JSONObject().put("role", "assistant").put("content", JSONObject.NULL)
+                .put("tool_calls", JSONArray().put(call)))
+            .put("finish_reason", "tool_calls")
+        return JSONObject()
+            .put("id", "ask-user-completion-1")
+            .put("object", "chat.completion")
+            .put("choices", JSONArray().put(choice))
+            .toString()
+    }
+
     private fun writeResponse(socket: Socket, body: String, statusCode: Int = 200) {
         val bytes = body.toByteArray(UTF_8)
         val reason = if (statusCode == 200) "OK" else "Service Unavailable"
@@ -840,10 +1321,13 @@ internal class LocalCompleteReplyServer : AutoCloseable {
 
     private data class RoutedRequest(val plan: ReplyPlan, val stage: RequestStage)
 
+    private data class FollowUpAskUser(val question: String, val options: List<String>)
+
     private data class ReplyPlan(
         val id: Int,
         val items: List<ReplyItem>,
         val failFirstRequest: Boolean,
+        val followUpAskUser: FollowUpAskUser? = null,
         val allowFinalResponse: CountDownLatch = CountDownLatch(1),
     ) {
         var firstFailureSent = false

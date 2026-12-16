@@ -4,13 +4,30 @@ import com.elymbot.core.context.CompiledContext
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ContextLimitExceededException
 import com.elymbot.core.contract.AgentEvent
+import com.elymbot.core.contract.AgentToolReceipt
+import com.elymbot.core.contract.AgentControlRejection
+import com.elymbot.core.contract.AgentControlRequest
+import com.elymbot.core.contract.AgentControlResult
+import com.elymbot.core.contract.AgentContinuationCheckpoint
+import com.elymbot.core.contract.AgentContinuationStore
+import com.elymbot.core.contract.AgentContinuationSuspension
 import com.elymbot.core.contract.AgentFailure
 import com.elymbot.core.contract.AgentFailureKind
+import com.elymbot.core.contract.AgentExecutionKey
+import com.elymbot.core.contract.AgentExecutionPhase
+import com.elymbot.core.contract.AgentExecutionSnapshot
+import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
+import com.elymbot.core.contract.AgentRuntimeContinuation
+import com.elymbot.core.contract.AgentRuntimeControl
 import com.elymbot.core.contract.AgentTerminalStatus
+import com.elymbot.core.contract.AskUserReplyDeliveryLookup
+import com.elymbot.core.contract.AskUserSubmissionMetadata
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.HistoryReader
+import com.elymbot.core.contract.HistoryImageReadRequest
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelGateway
@@ -27,29 +44,63 @@ import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ToolAccessContext
+import com.elymbot.core.contract.ToolEffectCertainty
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolExecutionError
 import com.elymbot.core.contract.ToolExecutionResult
+import com.elymbot.core.contract.ToolExecutionErrorCode
 import com.elymbot.core.contract.ToolRegistration
+import com.elymbot.core.contract.ToolRetryDisposition
+import com.elymbot.core.contract.ToolQueryReceipt
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ModelContentPart.Text
 import com.elymbot.core.tool.HistoryReadToolSource
+import com.elymbot.core.tool.HISTORY_IMAGE_AVAILABLE
+import com.elymbot.core.tool.HISTORY_IMAGE_LOCATOR
+import com.elymbot.core.tool.readHistoryImage
 import com.elymbot.core.tool.ReplyToolSource
+import com.elymbot.core.tool.AskUserQuestionToolSource
 import com.elymbot.core.tool.DefaultToolResultMaterializer
 import com.elymbot.core.tool.ToolResultReadToolSource
 import com.elymbot.core.tool.ToolRegistry
+import com.elymbot.core.tool.ToolQueryToolSource
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Clock
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
+/**
+ * Runs ordered tool turns. [turnTimeoutMillis] bounds active model calls; user pause and AskUser
+ * waits are not timed as active work.
+ */
 class ReActAgentRuntime(
     private val modelGateway: ModelGateway,
     private val contextCompiler: ContextCompiler,
@@ -59,7 +110,10 @@ class ReActAgentRuntime(
     private val toolTimeoutMillis: Long = ToolRegistry.DEFAULT_TOOL_TIMEOUT_MILLIS,
     private val turnTimeoutMillis: Long = DEFAULT_TURN_TIMEOUT_MILLIS,
     private val clock: Clock = Clock.systemUTC(),
-) : AgentRuntime {
+    private val continuationStore: AgentContinuationStore? = null,
+) : AgentRuntime, AgentRuntimeControl, AgentRuntimeContinuation {
+    private val activeControls = ConcurrentHashMap<AgentExecutionKey, AgentControlCoordinator>()
+
     init {
         require(maxModelCalls > 0)
         require(maxToolCalls >= 0)
@@ -67,51 +121,595 @@ class ReActAgentRuntime(
         require(turnTimeoutMillis > 0)
     }
 
-    override fun run(request: AgentRequest): Flow<AgentEvent> = flow {
-        val ownerJob = currentCoroutineContext()[Job]
-        try {
-            val successfullySilent = withTimeout(turnTimeoutMillis) {
-                runTurn(request) { event -> emit(event) }
+    override fun run(request: AgentRequest): Flow<AgentEvent> = runInternal(request, restore = false)
+
+    override fun resume(request: AgentRequest): Flow<AgentEvent> = runInternal(request, restore = true)
+
+    private fun runInternal(request: AgentRequest, restore: Boolean): Flow<AgentEvent> = channelFlow {
+        val restoredCheckpoint = if (restore) {
+            val store = continuationStore
+            if (store == null || activeControls.containsKey(request.executionKey)) {
+                null
+            } else {
+                try {
+                    store.read(request.executionKey)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
             }
-            emit(finished(request, AgentTerminalStatus.COMPLETED, successfulSilence = successfullySilent))
-        } catch (timeout: TimeoutCancellationException) {
-            if (ownerJob?.isActive == false) throw timeout
-            emit(
-                finished(
-                    request,
-                    AgentTerminalStatus.TIMED_OUT,
-                    AgentFailure(AgentFailureKind.NETWORK, retryable = true),
+        } else {
+            null
+        }
+        if (restore && (restoredCheckpoint == null || !restoredCheckpoint.matches(request))) {
+            send(
+                AgentEvent.Snapshot(
+                    AgentExecutionSnapshot(
+                        executionKey = request.executionKey,
+                        phase = AgentExecutionPhase.FAILED,
+                        failureKind = AgentFailureKind.INTERNAL,
+                    ),
                 ),
             )
-        } catch (failure: AgentRunFailure) {
-            emit(finished(request, failure.status, failure.failure))
-        } catch (limit: ContextLimitExceededException) {
-            emit(
-                finished(
-                    request,
-                    AgentTerminalStatus.CONTEXT_LIMIT,
-                    AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
-                ),
-            )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            emit(
+            send(
                 finished(
                     request,
                     AgentTerminalStatus.FAILED,
                     AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
                 ),
             )
+            return@channelFlow
         }
-    }
+        val restoreBudgetFailureKind = restoredCheckpoint?.let { checkpoint ->
+            when {
+                checkpoint.toolCallCount > minOf(maxToolCalls, checkpoint.maxToolCalls) -> AgentFailureKind.TOOL_LIMIT
+                checkpoint.modelCallCount > minOf(maxModelCalls, checkpoint.maxModelCalls) -> {
+                    AgentFailureKind.EXECUTION_LIMIT
+                }
+
+                else -> null
+            }
+        }
+        if (restore && restoreBudgetFailureKind != null) {
+            send(
+                AgentEvent.Snapshot(
+                    AgentExecutionSnapshot(
+                        executionKey = request.executionKey,
+                        phase = AgentExecutionPhase.FAILED,
+                        failureKind = restoreBudgetFailureKind,
+                    ),
+                ),
+            )
+            send(
+                finished(
+                    request,
+                    AgentTerminalStatus.FAILED,
+                    AgentFailure(restoreBudgetFailureKind, retryable = false),
+                ),
+            )
+            return@channelFlow
+        }
+        val coordinator = AgentControlCoordinator(
+            executionKey = request.executionKey,
+            initialPhase = restoredCheckpoint?.toExecutionPhase() ?: AgentExecutionPhase.RUNNING,
+            initialAcceptedControlIds = restoredCheckpoint?.acceptedControlIds.orEmpty(),
+            initialPendingAskUserSubmissionId = restoredCheckpoint?.pendingAskUserSubmissionId,
+            initialAskUserDeliveryConfirmed = restoredCheckpoint?.pendingAskUserDeliveryConfirmed ?: false,
+            initialLastDeliveredAskUserSubmissionId = restoredCheckpoint?.lastDeliveredAskUserSubmissionId,
+        )
+        if (activeControls.putIfAbsent(request.executionKey, coordinator) != null) {
+            send(
+                AgentEvent.Snapshot(
+                    AgentExecutionSnapshot(
+                        executionKey = request.executionKey,
+                        phase = AgentExecutionPhase.FAILED,
+                        failureKind = AgentFailureKind.INTERNAL,
+                    ),
+                ),
+            )
+            send(
+                finished(
+                    request,
+                    AgentTerminalStatus.FAILED,
+                    AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+                ),
+            )
+            return@channelFlow
+        }
+        val ownerJob = currentCoroutineContext()[Job]
+        var modelCallCount = restoredCheckpoint?.modelCallCount ?: 0
+        var toolCallCount = restoredCheckpoint?.toolCallCount ?: 0
+        var activeToolCall = false
+        var terminalPhase: AgentExecutionPhase? = null
+        val answeredHistoryInputTurnSequences = linkedSetOf<Long>()
+        suspend fun emitSnapshot(phase: AgentExecutionPhase, failureKind: AgentFailureKind? = null) {
+            if (phase != AgentExecutionPhase.RUNNING) activeToolCall = false
+            send(
+                AgentEvent.Snapshot(
+                    AgentExecutionSnapshot(
+                        executionKey = request.executionKey,
+                        phase = phase,
+                        modelCallCount = modelCallCount,
+                        toolCallCount = toolCallCount,
+                        activeToolCall = activeToolCall,
+                        failureKind = failureKind,
+                    ),
+                ),
+            )
+        }
+        suspend fun retireControl(phase: AgentExecutionPhase): AgentExecutionPhase {
+            val settledPhase = withContext(NonCancellable) {
+                val effectivePhase = coordinator.finish(phase)
+                activeControls.remove(request.executionKey, coordinator)
+                effectivePhase
+            }
+            terminalPhase = settledPhase
+            return settledPhase
+        }
+        suspend fun finishRun(
+            status: AgentTerminalStatus,
+            failure: AgentFailure? = null,
+            successfulSilence: Boolean = false,
+        ) {
+            val settledPhase = retireControl(phaseFor(status))
+            val settledStatus = if (settledPhase == AgentExecutionPhase.INTERRUPTED) {
+                AgentTerminalStatus.INTERRUPTED
+            } else {
+                status
+            }
+            val settledFailure = failure.takeUnless { settledStatus == AgentTerminalStatus.INTERRUPTED }
+            emitSnapshot(settledPhase, settledFailure?.kind)
+            send(
+                finished(
+                    request,
+                    settledStatus,
+                    settledFailure,
+                    successfulSilence = successfulSilence && settledStatus == AgentTerminalStatus.COMPLETED,
+                    answeredHistoryInputTurnSequences = answeredHistoryInputTurnSequences
+                        .takeIf { settledStatus == AgentTerminalStatus.COMPLETED && !successfulSilence }
+                        .orEmpty(),
+                ),
+            )
+        }
+        try {
+            emitSnapshot(restoredCheckpoint?.toExecutionPhase() ?: AgentExecutionPhase.RUNNING)
+            val successfullySilent = runTurn(
+                originalRequest = request,
+                coordinator = coordinator,
+                restoredCheckpoint = restoredCheckpoint,
+                continuationStore = continuationStore,
+                emitEvent = { event -> send(event) },
+                emitProgressSnapshot = { models, tools, active ->
+                    modelCallCount = models
+                    toolCallCount = tools
+                    activeToolCall = active
+                    emitSnapshot(AgentExecutionPhase.RUNNING)
+                },
+                emitPhaseSnapshot = { phase -> emitSnapshot(phase) },
+                answeredHistoryInputTurnSequences = answeredHistoryInputTurnSequences,
+            )
+            finishRun(AgentTerminalStatus.COMPLETED, successfulSilence = successfullySilent)
+        } catch (timeout: TimeoutCancellationException) {
+            if (ownerJob?.isActive == false) throw timeout
+            finishRun(
+                AgentTerminalStatus.TIMED_OUT,
+                AgentFailure(AgentFailureKind.NETWORK, retryable = true),
+            )
+        } catch (_: AgentRunStopped) {
+            finishRun(AgentTerminalStatus.INTERRUPTED)
+        } catch (failure: AgentRunFailure) {
+            finishRun(failure.status, failure.failure)
+        } catch (limit: ContextLimitExceededException) {
+            finishRun(
+                AgentTerminalStatus.CONTEXT_LIMIT,
+                AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            finishRun(
+                AgentTerminalStatus.FAILED,
+                AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+            )
+        } finally {
+            withContext(NonCancellable) {
+                coordinator.finish(terminalPhase ?: AgentExecutionPhase.INTERRUPTED)
+                activeControls.remove(request.executionKey, coordinator)
+            }
+        }
+    }.buffer(Channel.RENDEZVOUS)
+
+    override suspend fun control(request: AgentControlRequest): AgentControlResult =
+        activeControls[request.executionKey]?.submit(request)
+            ?: AgentControlResult.Rejected(AgentControlRejection.STALE_EXECUTION)
+
+    override suspend fun notifyAskUserReplyDelivered(
+        executionKey: AgentExecutionKey,
+        submissionMessageId: String,
+    ): AgentControlResult = activeControls[executionKey]?.notifyAskUserReplyDelivered(
+        reportedExecutionKey = executionKey,
+        submissionMessageId = submissionMessageId,
+    ) ?: AgentControlResult.Rejected(AgentControlRejection.STALE_EXECUTION)
 
     private suspend fun runTurn(
         originalRequest: AgentRequest,
+        coordinator: AgentControlCoordinator,
+        restoredCheckpoint: AgentContinuationCheckpoint?,
+        continuationStore: AgentContinuationStore?,
         emitEvent: suspend (AgentEvent) -> Unit,
+        emitProgressSnapshot: suspend (modelCalls: Int, toolCalls: Int, activeToolCall: Boolean) -> Unit,
+        emitPhaseSnapshot: suspend (phase: AgentExecutionPhase) -> Unit,
+        answeredHistoryInputTurnSequences: MutableSet<Long>,
     ): Boolean {
         val localTimeInstruction = localTimeInstruction(originalRequest)
-        val request = prepareVision(originalRequest)
+        var request = originalRequest
+        val askUserDeliveryLookup = originalRequest.replySubmitter as? AskUserReplyDeliveryLookup
+        lateinit var replyToolSource: ReplyToolSource
+        lateinit var registry: ToolRegistry
+        lateinit var toolAccessContext: ToolAccessContext
+        var queryReceipts = emptySet<ToolQueryReceipt>()
+        val batches = restoredCheckpoint?.closedBatches.orEmpty().mapTo(mutableListOf()) { it.toList() }
+        var toolBatchSummary: String? = restoredCheckpoint?.toolBatchSummary
+        val maxModelCalls = minOf(this.maxModelCalls, restoredCheckpoint?.maxModelCalls ?: this.maxModelCalls)
+        val maxToolCalls = minOf(this.maxToolCalls, restoredCheckpoint?.maxToolCalls ?: this.maxToolCalls)
+        var modelCalls = restoredCheckpoint?.modelCallCount ?: 0
+        var toolCalls = restoredCheckpoint?.toolCallCount ?: 0
+        var toolStepOrdinal = restoredCheckpoint?.toolStepOrdinal ?: 0
+        var replyToolAttempted = restoredCheckpoint?.replyToolAttempted ?: false
+        var acceptedReplies = restoredCheckpoint?.acceptedReplyCount ?: 0
+        val acceptedReplyTextSequences = restoredCheckpoint?.acceptedReplyTextSequences
+            .orEmpty()
+            .mapTo(mutableListOf()) { it.toList() }
+        var missingReplyCorrectionUsed = restoredCheckpoint?.missingReplyCorrectionUsed ?: false
+        var repairableReplyCorrectionUsed = restoredCheckpoint?.repairableReplyCorrectionUsed ?: false
+        var replyCorrectionInstruction: String? = restoredCheckpoint?.replyCorrectionInstruction
+        var unresolvedReplyRejection = restoredCheckpoint?.unresolvedReplyRejection ?: false
+        var pendingAskUserReplyRejection = restoredCheckpoint?.pendingAskUserReplyRejection ?: false
+        var pendingAskUserReplyCorrectionAllowed =
+            restoredCheckpoint?.pendingAskUserReplyCorrectionAllowed ?: false
+        var restoredAskUserReplyRejectionPending =
+            restoredCheckpoint?.pendingAskUserReplyRejection ?: false
+        var acceptedReplyTailSafeToClose = restoredCheckpoint?.acceptedReplyTailSafeToClose ?: false
+        var contextRecoveryUsed = restoredCheckpoint?.contextRecoveryUsed ?: false
+        val closeoutReserved = maxModelCalls >= 2 && maxToolCalls >= 2
+        val normalModelCallLimit = if (closeoutReserved) maxModelCalls - 1 else maxModelCalls
+        val normalToolCallLimit = if (closeoutReserved) maxToolCalls - 1 else maxToolCalls
+        var closeoutUsed = restoredCheckpoint?.closeoutUsed ?: false
+        var toolCloseoutFailureKind: AgentFailureKind? = restoredCheckpoint?.toolCloseoutFailureKind
+        var consecutiveToolFailures = restoredCheckpoint?.consecutiveToolFailures ?: 0
+        var repeatedBatchCount = restoredCheckpoint?.repeatedBatchCount ?: 0
+        var failureCorrectionIssued = restoredCheckpoint?.failureCorrectionIssued ?: false
+        var stagnationCorrectionIssued = restoredCheckpoint?.stagnationCorrectionIssued ?: false
+        var toolLoopCorrectionInstruction: String? = restoredCheckpoint?.toolLoopCorrectionInstruction
+        val recentBatchFingerprints = restoredCheckpoint?.recentBatchFingerprints.orEmpty().toMutableList()
+        val unknownEffectCallFingerprints = restoredCheckpoint?.unknownEffectCallFingerprints.orEmpty().toMutableSet()
+        var checkpointBoundaryAvailable = true
+        var activeCheckpointId: String? = restoredCheckpoint?.checkpointId
+
+        fun refreshToolLoopCorrection() {
+            toolLoopCorrectionInstruction = listOfNotNull(
+                TOOL_FAILURE_CORRECTION.takeIf { failureCorrectionIssued },
+                TOOL_STAGNATION_CORRECTION.takeIf { stagnationCorrectionIssued },
+            ).joinToString("\n").ifEmpty { null }
+        }
+
+        fun resetToolLoopState(clearFingerprints: Boolean) {
+            consecutiveToolFailures = 0
+            repeatedBatchCount = 0
+            failureCorrectionIssued = false
+            stagnationCorrectionIssued = false
+            toolCloseoutFailureKind = null
+            if (clearFingerprints) recentBatchFingerprints.clear()
+            refreshToolLoopCorrection()
+        }
+
+        fun currentHostInstruction(closeoutOnly: Boolean = false): String = listOfNotNull(
+            localTimeInstruction,
+            toolLoopCorrectionInstruction,
+            registry.pluginDiscoveryInstruction(toolAccessContext).takeUnless { closeoutOnly },
+            replyCorrectionInstruction,
+            FINAL_REPLY_ONLY_CLOSEOUT.takeIf { closeoutOnly },
+        ).joinToString("\n")
+
+        fun settlePendingAskUserReplyRejection() {
+            if (!pendingAskUserReplyRejection) return
+            val correctionAllowed = pendingAskUserReplyCorrectionAllowed &&
+                !repairableReplyCorrectionUsed && modelCalls < maxModelCalls
+            pendingAskUserReplyRejection = false
+            pendingAskUserReplyCorrectionAllowed = false
+            if (!correctionAllowed) throw protocolFailure()
+            repairableReplyCorrectionUsed = true
+            replyCorrectionInstruction = REJECTED_REPLY_CORRECTION
+        }
+
+        fun loopFailure(kind: AgentFailureKind): AgentRunFailure = AgentRunFailure(
+            AgentTerminalStatus.FAILED,
+            AgentFailure(kind, retryable = false),
+        )
+
+        suspend fun commitCheckpoint(suspension: AgentContinuationSuspension): Boolean {
+            val store = continuationStore ?: return true
+            if (!checkpointBoundaryAvailable) return true
+            val controlState = coordinator.checkpointState() ?: return false
+            val expectedPhase = when (suspension) {
+                AgentContinuationSuspension.PAUSED -> AgentExecutionPhase.PAUSED
+                AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING -> AgentExecutionPhase.RUNNING
+                AgentContinuationSuspension.WAITING_FOR_ANSWER -> AgentExecutionPhase.WAITING_FOR_ANSWER
+            }
+            if (controlState.phase != expectedPhase) return false
+            val checkpoint = AgentContinuationCheckpoint(
+                checkpointId = UUID.randomUUID().toString(),
+                executionKey = originalRequest.executionKey,
+                turnInitiator = originalRequest.turnInitiator,
+                requestFingerprint = requestFingerprint(originalRequest),
+                suspension = suspension,
+                closedBatches = batches.map { it.toList() },
+                toolBatchSummary = toolBatchSummary,
+                modelCallCount = modelCalls,
+                toolCallCount = toolCalls,
+                maxModelCalls = maxModelCalls,
+                maxToolCalls = maxToolCalls,
+                toolStepOrdinal = toolStepOrdinal,
+                replyToolAttempted = replyToolAttempted,
+                acceptedReplyCount = acceptedReplies,
+                acceptedReplyTextSequences = acceptedReplyTextSequences.map { it.toList() },
+                acceptedReplyTailSafeToClose = acceptedReplyTailSafeToClose,
+                unresolvedReplyRejection = unresolvedReplyRejection,
+                missingReplyCorrectionUsed = missingReplyCorrectionUsed,
+                repairableReplyCorrectionUsed = repairableReplyCorrectionUsed,
+                replyCorrectionInstruction = replyCorrectionInstruction,
+                contextRecoveryUsed = contextRecoveryUsed,
+                closeoutUsed = closeoutUsed,
+                toolCloseoutFailureKind = toolCloseoutFailureKind,
+                consecutiveToolFailures = consecutiveToolFailures,
+                repeatedBatchCount = repeatedBatchCount,
+                failureCorrectionIssued = failureCorrectionIssued,
+                stagnationCorrectionIssued = stagnationCorrectionIssued,
+                toolLoopCorrectionInstruction = toolLoopCorrectionInstruction,
+                recentBatchFingerprints = recentBatchFingerprints.toList(),
+                unknownEffectCallFingerprints = unknownEffectCallFingerprints.toSet(),
+                acceptedControlIds = controlState.acceptedControlIds,
+                pendingAskUserSubmissionId = controlState.pendingAskUserSubmissionId,
+                pendingAskUserDeliveryConfirmed = controlState.askUserDeliveryConfirmed,
+                lastDeliveredAskUserSubmissionId = controlState.lastDeliveredAskUserSubmissionId,
+                pendingAskUserReplyRejection = pendingAskUserReplyRejection,
+                pendingAskUserReplyCorrectionAllowed = pendingAskUserReplyCorrectionAllowed,
+            )
+            val committed = try {
+                store.commit(checkpoint)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!committed) throw loopFailure(AgentFailureKind.INTERNAL)
+            activeCheckpointId = checkpoint.checkpointId
+            val currentControlState = coordinator.checkpointState() ?: return false
+            return currentControlState.phase == expectedPhase &&
+                currentControlState.acceptedControlIds == controlState.acceptedControlIds
+        }
+
+        suspend fun claimActiveCheckpoint() {
+            val checkpointId = activeCheckpointId ?: return
+            val store = continuationStore ?: throw loopFailure(AgentFailureKind.INTERNAL)
+            val claimed = try {
+                store.claim(originalRequest.executionKey, checkpointId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!claimed) throw loopFailure(AgentFailureKind.INTERNAL)
+            activeCheckpointId = null
+        }
+
+        suspend fun discardActiveCheckpoint(stopMustWin: Boolean = false) {
+            val checkpointId = activeCheckpointId ?: return
+            val store = continuationStore ?: return
+            val discarded = try {
+                store.discard(originalRequest.executionKey, checkpointId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            activeCheckpointId = null
+            if (!discarded && !stopMustWin) throw loopFailure(AgentFailureKind.INTERNAL)
+        }
+
+        fun recordToolResultFailure(call: ModelToolCall, result: ToolExecutionResult): Boolean {
+            if (call.name == ReplyToolSource.TOOL_NAME) return false
+            if (result.status == ToolResultStatus.SUCCESS) {
+                consecutiveToolFailures = 0
+                failureCorrectionIssued = false
+                if (toolCloseoutFailureKind == AgentFailureKind.EXECUTION_LIMIT) {
+                    toolCloseoutFailureKind = null
+                }
+                refreshToolLoopCorrection()
+                return false
+            }
+            consecutiveToolFailures += 1
+            if (consecutiveToolFailures >= TOOL_FUSE_STOP_THRESHOLD) {
+                toolCloseoutFailureKind = AgentFailureKind.EXECUTION_LIMIT
+                return true
+            }
+            if (consecutiveToolFailures >= TOOL_FUSE_CORRECTION_THRESHOLD && !failureCorrectionIssued) {
+                failureCorrectionIssued = true
+                refreshToolLoopCorrection()
+                return true
+            }
+            return false
+        }
+
+        fun recordCompletedBatch(calls: List<ModelToolCall>, results: List<ToolExecutionResult>) {
+            if (calls.isEmpty() || calls.size != results.size) return
+            val progressPairs = calls.zip(results).filter { (call, _) -> call.name != ReplyToolSource.TOOL_NAME }
+            if (progressPairs.isEmpty()) return
+            val fingerprint = batchFingerprint(
+                progressPairs.map { it.first },
+                progressPairs.map { it.second },
+            )
+            val isShortCycleRepeat = fingerprint == recentBatchFingerprints.lastOrNull() ||
+                fingerprint == recentBatchFingerprints.getOrNull(recentBatchFingerprints.lastIndex - 1)
+            if (isShortCycleRepeat) {
+                repeatedBatchCount += 1
+                if (repeatedBatchCount >= TOOL_FUSE_STOP_THRESHOLD) {
+                    toolCloseoutFailureKind = AgentFailureKind.EXECUTION_LIMIT
+                } else if (repeatedBatchCount >= TOOL_FUSE_CORRECTION_THRESHOLD && !stagnationCorrectionIssued) {
+                    stagnationCorrectionIssued = true
+                    refreshToolLoopCorrection()
+                }
+            } else {
+                repeatedBatchCount = 0
+                if (progressPairs.any { it.second.status == ToolResultStatus.SUCCESS }) {
+                    stagnationCorrectionIssued = false
+                    refreshToolLoopCorrection()
+                }
+            }
+            recentBatchFingerprints += fingerprint
+            if (recentBatchFingerprints.size > SHORT_CYCLE_WINDOW_SIZE) {
+                recentBatchFingerprints.removeAt(0)
+            }
+        }
+
+        fun appendRejectedToolCalls(
+            destination: MutableList<ModelMessage>,
+            calls: List<ModelToolCall>,
+            reason: String,
+        ) {
+            calls.forEach { call ->
+                destination += ModelMessage(
+                    role = ModelRole.TOOL,
+                    content = listOf(Text(reason)),
+                    toolCallId = call.callId,
+                )
+            }
+        }
+
+        suspend fun applyControlsAtSafeBoundary(): AgentMessage? {
+            while (true) {
+                yield()
+                when (val directive = coordinator.nextAtSafeBoundary()) {
+                    AgentControlDirective.Continue -> return null
+                    AgentControlDirective.Pause -> {
+                        if (!commitCheckpoint(AgentContinuationSuspension.PAUSED)) continue
+                        emitPhaseSnapshot(AgentExecutionPhase.PAUSED)
+                    }
+                    AgentControlDirective.Resume -> {
+                        val controlState = coordinator.checkpointState() ?: continue
+                        if (activeCheckpointId != null && controlState.pendingAskUserSubmissionId != null) {
+                            if (!commitCheckpoint(AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING)) continue
+                        } else {
+                            claimActiveCheckpoint()
+                        }
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                    }
+                    AgentControlDirective.AskUserDelivered -> {
+                        if (!commitCheckpoint(AgentContinuationSuspension.WAITING_FOR_ANSWER)) continue
+                        emitPhaseSnapshot(AgentExecutionPhase.WAITING_FOR_ANSWER)
+                    }
+                    AgentControlDirective.Stop -> {
+                        discardActiveCheckpoint(stopMustWin = true)
+                        emitPhaseSnapshot(AgentExecutionPhase.STOPPING)
+                        throw AgentRunStopped()
+                    }
+                    AgentControlDirective.Terminated -> throw AgentRunStopped()
+                    is AgentControlDirective.Answer -> {
+                        claimActiveCheckpoint()
+                        if (restoredAskUserReplyRejectionPending) {
+                            restoredAskUserReplyRejectionPending = false
+                            settlePendingAskUserReplyRejection()
+                        }
+                        resetToolLoopState(clearFingerprints = true)
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                        return directive.message
+                    }
+                    is AgentControlDirective.Steer -> {
+                        claimActiveCheckpoint()
+                        resetToolLoopState(clearFingerprints = true)
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                        return directive.message
+                    }
+                }
+            }
+        }
+
+        fun appendControlMessage(message: AgentMessage) {
+            val content = message.segments.mapNotNull { segment ->
+                when (segment) {
+                    is AgentMessageSegment.Text -> Text(segment.value)
+                    is AgentMessageSegment.Image -> Text("[An image attachment accompanied this same-turn message.] ")
+                    is AgentMessageSegment.Audio -> Text("[An audio attachment accompanied this same-turn message.] ")
+                    is AgentMessageSegment.Video -> Text("[A video attachment accompanied this same-turn message.] ")
+                    is AgentMessageSegment.File -> Text("[A file attachment accompanied this same-turn message.] ")
+                }
+            }
+            batches += listOf(ModelMessage(role = ModelRole.USER, content = content))
+        }
+
+        fun appendClosedToolCalls(
+            destination: MutableList<ModelMessage>,
+            calls: List<ModelToolCall>,
+            startIndex: Int,
+            reason: String,
+        ) {
+            for (index in startIndex until calls.size) {
+                val call = calls[index]
+                destination += ModelMessage(
+                    role = ModelRole.TOOL,
+                    content = listOf(Text(reason)),
+                    toolCallId = call.callId,
+                )
+            }
+        }
+
+        fun closeUnstartedModelCalls(modelAttempt: ModelResponse, reason: String) {
+            val calls = modelAttempt.toolCalls
+            if (modelAttempt.finishReason != ModelFinishReason.TOOL_CALLS || calls.isEmpty() ||
+                calls.any { it.callId.isBlank() } || calls.map { it.callId }.toSet().size != calls.size
+            ) {
+                return
+            }
+            toolStepOrdinal += 1
+            val closedBatch = mutableListOf(
+                ModelMessage(
+                    role = ModelRole.ASSISTANT,
+                    content = modelAttempt.text.takeIf(String::isNotEmpty)?.let { listOf(Text(it)) }.orEmpty(),
+                    toolCallId = null,
+                    toolCalls = calls,
+                    reasoningContent = modelAttempt.reasoningContent,
+                ),
+            )
+            appendClosedToolCalls(closedBatch, calls, 0, reason)
+            batches.add(closedBatch)
+        }
+
+        if (restoredCheckpoint?.pendingAskUserSubmissionId != null &&
+            !restoredCheckpoint.pendingAskUserDeliveryConfirmed
+        ) {
+            val lookup = askUserDeliveryLookup ?: throw loopFailure(AgentFailureKind.INTERNAL)
+            val delivered = try {
+                lookup.isReplyDelivered(
+                    restoredCheckpoint.executionKey,
+                    restoredCheckpoint.pendingAskUserSubmissionId,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw loopFailure(AgentFailureKind.INTERNAL)
+            }
+            if (delivered) {
+                coordinator.notifyAskUserReplyDelivered(
+                    restoredCheckpoint.executionKey,
+                    restoredCheckpoint.pendingAskUserSubmissionId,
+                )
+            }
+        }
+        val initialControlMessage = applyControlsAtSafeBoundary()
+        if (initialControlMessage != null) appendControlMessage(initialControlMessage)
+
+        request = prepareVision(originalRequest, coordinator, emitPhaseSnapshot)
         // UNKNOWN means there is no capability evidence, not that the provider refused tools.
         if (request.primaryModel.capabilities.structuredToolCalls == CapabilityStatus.UNSUPPORTED) {
             throw AgentRunFailure(
@@ -119,7 +717,7 @@ class ReActAgentRuntime(
                 AgentFailure(AgentFailureKind.MODEL_REJECTED, retryable = false),
             )
         }
-        val replyToolSource = ReplyToolSource(request.replySubmitter)
+        replyToolSource = ReplyToolSource(request.replySubmitter)
         val registrations = buildList {
             addAll(request.toolRegistrations)
             add(ToolRegistration(replyToolSource))
@@ -127,8 +725,11 @@ class ReActAgentRuntime(
             request.toolResultStore?.let { store ->
                 add(ToolRegistration(ToolResultReadToolSource(store)))
             }
+            if (askUserDeliveryLookup != null) {
+                add(ToolRegistration(AskUserQuestionToolSource(request.replySubmitter)))
+            }
         }
-        val registry = try {
+        registry = try {
             ToolRegistry(
                 sources = request.toolSources,
                 executionTimeoutMillis = toolTimeoutMillis,
@@ -142,50 +743,64 @@ class ReActAgentRuntime(
                 AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
             )
         }
-        val tools = registry.definitionsFor(
-            ToolAccessContext(
-                scope = request.toolScope,
-                sessionId = request.sessionId,
-                executionId = request.executionId,
-                attemptId = request.attemptId,
-                turnSequence = request.turnSequence,
-                historyUpperBoundExclusive = request.historyUpperBoundExclusive,
-                inputMessage = request.inputMessage,
-            ),
-        ).map { definition ->
-            ModelToolDefinition(definition.name, definition.description, definition.parametersJsonSchema)
-        }
-        if (tools.none { it.name == ReplyToolSource.TOOL_NAME }) throw protocolFailure()
-        val batches = mutableListOf<List<ModelMessage>>()
-        var toolBatchSummary: String? = null
-        var modelCalls = 0
-        var toolCalls = 0
-        var toolStepOrdinal = 0
-        var replyToolAttempted = false
-        var acceptedReplies = 0
-        var missingReplyCorrectionUsed = false
-        var repairableReplyCorrectionUsed = false
-        var replyCorrectionInstruction: String? = null
-        var unresolvedReplyRejection = false
-        var acceptedReplyTailSafeToClose = false
-        var contextRecoveryUsed = false
+        toolAccessContext = ToolAccessContext(
+            scope = request.toolScope,
+            sessionId = request.sessionId,
+            executionId = request.executionId,
+            attemptId = request.attemptId,
+            turnSequence = request.turnSequence,
+            historyUpperBoundExclusive = request.historyUpperBoundExclusive,
+            inputMessage = request.inputMessage,
+        ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn)
 
         while (true) {
-            if (modelCalls >= maxModelCalls) {
-                if (acceptedReplies > 0 && !unresolvedReplyRejection && acceptedReplyTailSafeToClose) return false
-                throw AgentRunFailure(
-                    AgentTerminalStatus.FAILED,
-                    AgentFailure(AgentFailureKind.EXECUTION_LIMIT, retryable = false),
-                )
+            val pendingControlMessage = applyControlsAtSafeBoundary()
+            if (pendingControlMessage != null) {
+                appendControlMessage(pendingControlMessage)
+                continue
             }
+            var closeoutOnly = false
+            var closeoutForContextRecovery = false
+            val closeoutRequiredByModelBudget = closeoutReserved && modelCalls >= normalModelCallLimit
+            val closeoutRequiredByToolBudget = closeoutReserved && toolCalls >= normalToolCallLimit
+            val closeoutRequiredByBudget = closeoutRequiredByModelBudget || closeoutRequiredByToolBudget
+            val closeoutBudgetFailureKind = when {
+                closeoutRequiredByModelBudget -> AgentFailureKind.EXECUTION_LIMIT
+                closeoutRequiredByToolBudget -> AgentFailureKind.TOOL_LIMIT
+                else -> null
+            }
+            if ((toolCloseoutFailureKind != null || closeoutRequiredByBudget || modelCalls >= maxModelCalls) &&
+                acceptedReplies > 0 && !unresolvedReplyRejection && acceptedReplyTailSafeToClose
+            ) {
+                return false
+            }
+            if (toolCloseoutFailureKind != null || closeoutRequiredByBudget) {
+                val failureKind = toolCloseoutFailureKind ?: closeoutBudgetFailureKind ?: AgentFailureKind.EXECUTION_LIMIT
+                if (!closeoutReserved || closeoutUsed || modelCalls >= maxModelCalls || toolCalls >= maxToolCalls) {
+                    throw loopFailure(failureKind)
+                }
+                closeoutOnly = true
+            } else if (modelCalls >= maxModelCalls) {
+                throw loopFailure(AgentFailureKind.EXECUTION_LIMIT)
+            }
+            val availableTools = registry.definitionsFor(toolAccessContext, queryReceipts).map { definition ->
+                ModelToolDefinition(definition.name, definition.description, definition.parametersJsonSchema)
+            }
+            val tools = if (closeoutOnly) {
+                availableTools.filter { it.name == ReplyToolSource.TOOL_NAME }
+            } else {
+                availableTools
+            }
+            if (tools.none { it.name == ReplyToolSource.TOOL_NAME }) throw protocolFailure()
             modelCalls += 1
+            emitProgressSnapshot(modelCalls, toolCalls, false)
             var compiled = try {
                 contextCompiler.compile(
                     request,
                     tools,
                     batches,
                     toolBatchSummary = toolBatchSummary,
-                    hostInstruction = listOfNotNull(localTimeInstruction, replyCorrectionInstruction).joinToString("\n"),
+                    hostInstruction = currentHostInstruction(closeoutOnly),
                 )
             } catch (limit: ContextLimitExceededException) {
                 throw limit
@@ -203,24 +818,66 @@ class ReActAgentRuntime(
             }
 
             val modelAttempt = try {
-                requestModel(request, compiled)
+                val initialAttempt = requestModelOrControl(request, compiled, coordinator)
+                if (initialAttempt == null) {
+                    val controlMessage = applyControlsAtSafeBoundary()
+                    if (controlMessage != null) appendControlMessage(controlMessage)
+                    continue
+                }
+                answeredHistoryInputTurnSequences += compiled.includedUnansweredUserInputTurnSequences
+                checkpointBoundaryAvailable = false
+                val initialControl = try {
+                    applyControlsAtSafeBoundary()
+                } catch (stopped: AgentRunStopped) {
+                    closeUnstartedModelCalls(
+                        initialAttempt,
+                        "Tool call was closed without execution because the turn was stopped.",
+                    )
+                    throw stopped
+                }
+                if (initialControl != null) {
+                    closeUnstartedModelCalls(
+                        initialAttempt,
+                        "Tool call was closed without execution because the turn was steered.",
+                    )
+                    appendControlMessage(initialControl)
+                    checkpointBoundaryAvailable = true
+                    continue
+                }
+                initialAttempt
             } catch (contextLimit: ModelRequestException.ContextLimit) {
-                if (contextRecoveryUsed || modelCalls >= maxModelCalls) {
+                val preRecoveryControl = applyControlsAtSafeBoundary()
+                if (preRecoveryControl != null) {
+                    appendControlMessage(preRecoveryControl)
+                    continue
+                }
+                val recoveryUsesCloseout = closeoutReserved && !closeoutOnly &&
+                    modelCalls >= normalModelCallLimit
+                if (contextRecoveryUsed || closeoutUsed || modelCalls >= maxModelCalls || toolCalls >= maxToolCalls) {
                     throw AgentRunFailure(
                         AgentTerminalStatus.CONTEXT_LIMIT,
                         AgentFailure(AgentFailureKind.CONTEXT_LIMIT, retryable = false),
                     )
                 }
                 contextRecoveryUsed = true
+                if (recoveryUsesCloseout) {
+                    closeoutOnly = true
+                    closeoutForContextRecovery = true
+                }
                 modelCalls += 1
+                emitProgressSnapshot(modelCalls, toolCalls, false)
+                val recoveryTools = if (closeoutOnly) {
+                    tools.filter { it.name == ReplyToolSource.TOOL_NAME }
+                } else {
+                    tools
+                }
                 compiled = try {
-                    contextCompiler.compile(
+                    contextCompiler.recoverAfterContextLimit(
                         request,
-                        tools,
-                        batches,
-                        forceCompaction = true,
+                        recoveryTools,
+                        activeToolBatches = batches,
                         toolBatchSummary = toolBatchSummary,
-                        hostInstruction = listOfNotNull(localTimeInstruction, replyCorrectionInstruction).joinToString("\n"),
+                        hostInstruction = currentHostInstruction(closeoutOnly),
                     )
                 } catch (limit: ContextLimitExceededException) {
                     throw limit
@@ -236,8 +893,13 @@ class ReActAgentRuntime(
                 if (compiled.droppedToolBatchCount > 0) {
                     repeat(compiled.droppedToolBatchCount.coerceAtMost(batches.size)) { batches.removeAt(0) }
                 }
-                try {
-                    requestModel(request, compiled)
+                val postRecoveryControl = applyControlsAtSafeBoundary()
+                if (postRecoveryControl != null) {
+                    appendControlMessage(postRecoveryControl)
+                    continue
+                }
+                val recoveredAttempt = try {
+                    requestModelOrControl(request, compiled, coordinator)
                 } catch (retryFailure: ModelRequestException.ContextLimit) {
                     throw AgentRunFailure(
                         AgentTerminalStatus.CONTEXT_LIMIT,
@@ -246,14 +908,61 @@ class ReActAgentRuntime(
                 } catch (retryFailure: ModelRequestException) {
                     throw retryFailure.toAgentRunFailure()
                 }
+                if (recoveredAttempt == null) {
+                    val controlMessage = applyControlsAtSafeBoundary()
+                    if (controlMessage != null) appendControlMessage(controlMessage)
+                    continue
+                }
+                answeredHistoryInputTurnSequences += compiled.includedUnansweredUserInputTurnSequences
+                checkpointBoundaryAvailable = false
+                val recoveredControl = try {
+                    applyControlsAtSafeBoundary()
+                } catch (stopped: AgentRunStopped) {
+                    closeUnstartedModelCalls(
+                        recoveredAttempt,
+                        "Tool call was closed without execution because the turn was stopped.",
+                    )
+                    throw stopped
+                }
+                if (recoveredControl != null) {
+                    closeUnstartedModelCalls(
+                        recoveredAttempt,
+                        "Tool call was closed without execution because the turn was steered.",
+                    )
+                    appendControlMessage(recoveredControl)
+                    checkpointBoundaryAvailable = true
+                    continue
+                }
+                recoveredAttempt
             } catch (failure: ModelRequestException) {
                 throw failure.toAgentRunFailure()
             }
             when (modelAttempt.finishReason) {
                 ModelFinishReason.STOP -> {
                     if (modelAttempt.toolCalls.isNotEmpty()) throw protocolFailure()
+                    checkpointBoundaryAvailable = true
                     if (modelAttempt.text.isNotBlank()) {
-                        if (acceptedReplies > 0 && !unresolvedReplyRejection) return false
+                        if (acceptedReplies > 0 && !unresolvedReplyRejection) {
+                            val finalControl = applyControlsAtSafeBoundary()
+                            if (finalControl != null) {
+                                appendControlMessage(finalControl)
+                                continue
+                            }
+                            if (acceptedReplyTailSafeToClose) return false
+                            if (closeoutOnly) closeoutUsed = true
+                            submitUnsentPlainText(request, modelAttempt.text, toolStepOrdinal)
+                            return false
+                        }
+                        if (closeoutOnly && !unresolvedReplyRejection) {
+                            val lastControl = applyControlsAtSafeBoundary()
+                            if (lastControl != null) {
+                                appendControlMessage(lastControl)
+                                continue
+                            }
+                            closeoutUsed = true
+                            submitUnsentPlainText(request, modelAttempt.text, toolStepOrdinal)
+                            return false
+                        }
                         if (acceptedReplies == 0 && !unresolvedReplyRejection &&
                             !missingReplyCorrectionUsed && modelCalls < maxModelCalls
                         ) {
@@ -269,6 +978,11 @@ class ReActAgentRuntime(
                     }
                     if (modelAttempt.text.isBlank() && unresolvedReplyRejection) throw protocolFailure()
                     if (modelAttempt.text.isBlank() && acceptedReplies == 0) {
+                        if (closeoutOnly && !closeoutForContextRecovery) {
+                            throw loopFailure(
+                                toolCloseoutFailureKind ?: closeoutBudgetFailureKind ?: AgentFailureKind.EXECUTION_LIMIT,
+                            )
+                        }
                         if (replyToolAttempted || missingReplyCorrectionUsed || repairableReplyCorrectionUsed) {
                             throw protocolFailure()
                         }
@@ -292,6 +1006,28 @@ class ReActAgentRuntime(
                     ) {
                         throw protocolFailure()
                     }
+                    if (closeoutOnly && (modelAttempt.toolCalls.size != 1 ||
+                            modelAttempt.toolCalls.single().name != ReplyToolSource.TOOL_NAME)
+                    ) {
+                        val rejectedBatch = mutableListOf(
+                            ModelMessage(
+                                role = ModelRole.ASSISTANT,
+                                content = modelAttempt.text.takeIf(String::isNotEmpty)?.let { listOf(Text(it)) }.orEmpty(),
+                                toolCallId = null,
+                                toolCalls = modelAttempt.toolCalls,
+                                reasoningContent = modelAttempt.reasoningContent,
+                            ),
+                        )
+                        appendRejectedToolCalls(
+                            rejectedBatch,
+                            modelAttempt.toolCalls,
+                            "The final model step may only submit one reply; no other tool was executed.",
+                        )
+                        batches += rejectedBatch
+                        throw loopFailure(
+                            toolCloseoutFailureKind ?: closeoutBudgetFailureKind ?: AgentFailureKind.EXECUTION_LIMIT,
+                        )
+                    }
                     val assistantMessage = ModelMessage(
                         role = ModelRole.ASSISTANT,
                         content = modelAttempt.text.takeIf(String::isNotEmpty)?.let { listOf(Text(it)) }.orEmpty(),
@@ -306,32 +1042,243 @@ class ReActAgentRuntime(
                     var replyExecutionFailed = false
                     var replyAcceptedInBatch = false
                     val currentToolStepOrdinal = toolStepOrdinal++
+                    val receiptsForModelBatch = queryReceipts
+                    var newlyQueriedReceipts = emptySet<ToolQueryReceipt>()
+                    var steeringAfterBatch: AgentMessage? = null
+                    var stopAfterBatch = false
+                    var askUserSubmission: AskUserSubmissionMetadata? = null
+                    var batchCompleteForStagnation = true
+                    val executedBatchCalls = mutableListOf<ModelToolCall>()
+                    val executedBatchResults = mutableListOf<ToolExecutionResult>()
                     for ((toolCallOrdinal, call) in modelAttempt.toolCalls.withIndex()) {
+                        val controlMessage = try {
+                            applyControlsAtSafeBoundary()
+                        } catch (stopped: AgentRunStopped) {
+                            appendClosedToolCalls(
+                                batchMessages,
+                                modelAttempt.toolCalls,
+                                toolCallOrdinal,
+                                "Tool call was closed without execution because the turn was stopped.",
+                            )
+                            stopAfterBatch = true
+                            batchCompleteForStagnation = false
+                            break
+                        }
+                        if (controlMessage != null) {
+                            appendClosedToolCalls(
+                                batchMessages,
+                                modelAttempt.toolCalls,
+                                toolCallOrdinal,
+                                "Tool call was closed without execution because the turn was steered.",
+                            )
+                            steeringAfterBatch = controlMessage
+                            batchCompleteForStagnation = false
+                            break
+                        }
                         val isReplyCall = call.name == ReplyToolSource.TOOL_NAME
-                        if (isReplyCall) replyToolAttempted = true
                         val acceptedReplyBatchCountBefore = if (isReplyCall) replyToolSource.acceptedBatchCount else 0
-                        val result = if (toolCalls >= maxToolCalls) {
-                            exceededToolLimit = true
-                            ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Tool execution limit reached.")
+                        val closeoutReplyCall = closeoutOnly && isReplyCall
+                        val hardToolLimitReached = toolCalls >= maxToolCalls
+                        val normalToolLimitReached = closeoutReserved && !closeoutOnly && !isReplyCall &&
+                            toolCalls >= normalToolCallLimit
+                        if (hardToolLimitReached || normalToolLimitReached) {
+                            if (hardToolLimitReached) exceededToolLimit = true
+                            val reason = if (hardToolLimitReached) {
+                                "Tool execution limit reached; this call was not started."
+                            } else {
+                                "The remaining tool calls were closed at the normal tool budget; only the reserved reply may continue."
+                            }
+                            appendClosedToolCalls(batchMessages, modelAttempt.toolCalls, toolCallOrdinal, reason)
+                            batchCompleteForStagnation = false
+                            break
+                        }
+                        if (closeoutReplyCall) {
+                            // Publish the safe-point snapshot without charging the final tool slot yet.
+                            emitProgressSnapshot(modelCalls, toolCalls, false)
+                            val finalControl = try {
+                                applyControlsAtSafeBoundary()
+                            } catch (stopped: AgentRunStopped) {
+                                appendClosedToolCalls(
+                                    batchMessages,
+                                    modelAttempt.toolCalls,
+                                    toolCallOrdinal,
+                                    "Tool call was closed without execution because the turn was stopped.",
+                                )
+                                stopAfterBatch = true
+                                batchCompleteForStagnation = false
+                                break
+                            }
+                            if (finalControl != null) {
+                                appendClosedToolCalls(
+                                    batchMessages,
+                                    modelAttempt.toolCalls,
+                                    toolCallOrdinal,
+                                    "Tool call was closed without execution because the turn was steered.",
+                                )
+                                steeringAfterBatch = finalControl
+                                batchCompleteForStagnation = false
+                                break
+                            }
                         } else {
                             toolCalls += 1
-                            registry.execute(
-                                call = call,
-                                context = ToolExecutionContext(
-                                    sessionId = request.sessionId,
-                                    turnSequence = request.turnSequence,
-                                    attemptId = request.attemptId,
-                                    historyUpperBoundExclusive = request.historyUpperBoundExclusive,
-                                    scope = request.toolScope,
-                                    executionId = request.executionId,
-                                    inputMessage = request.inputMessage,
+                            emitProgressSnapshot(modelCalls, toolCalls, false)
+                        }
+                        if (isReplyCall) replyToolAttempted = true
+                        if (closeoutReplyCall) {
+                            toolCalls += 1
+                            closeoutUsed = true
+                        }
+                        val callFingerprint = operationFingerprint(call)
+                        val replyTextSequence = call.replyTextSequenceOrNull()
+                        var completionAttempted = false
+                        var artifactRefId: String? = null
+                        suspend fun emitCompletion(result: ToolExecutionResult) {
+                            if (completionAttempted) return
+                            completionAttempted = true
+                            emitEvent(
+                                toolProgressEvent(
+                                    request = request,
+                                    call = call,
                                     toolStepOrdinal = currentToolStepOrdinal,
                                     toolCallOrdinal = toolCallOrdinal,
+                                    active = false,
+                                    result = result,
+                                    artifactRefId = artifactRefId,
                                 ),
-                                onExecutionState = { active ->
-                                    emitEvent(AgentEvent.ToolProgress(request.executionId, request.attemptId, active))
-                                },
                             )
+                        }
+                        val result = try {
+                            emitEvent(
+                                toolProgressEvent(
+                                    request = request,
+                                    call = call,
+                                    toolStepOrdinal = currentToolStepOrdinal,
+                                    toolCallOrdinal = toolCallOrdinal,
+                                    active = true,
+                                ),
+                            )
+                            val toolResult = if (replyTextSequence != null &&
+                                replyTextSequence in acceptedReplyTextSequences
+                            ) {
+                                ToolExecutionResult(
+                                    call.callId,
+                                    ToolResultStatus.SUCCESS,
+                                    "Reply text batch was already accepted in this turn; no messages were submitted again.",
+                                )
+                            } else if (callFingerprint in unknownEffectCallFingerprints) {
+                                ToolExecutionResult(
+                                    call.callId,
+                                    ToolResultStatus.REJECTED,
+                                    "This operation was not repeated because its previous outcome is unknown or may have been applied; verify the current state first.",
+                                ).withExecutionError(
+                                    ToolExecutionError(
+                                        code = ToolExecutionErrorCode.OPERATION_OUTCOME_UNKNOWN,
+                                        retryDisposition = ToolRetryDisposition.DO_NOT_RETRY,
+                                        effectCertainty = ToolEffectCertainty.UNKNOWN,
+                                    ),
+                                )
+                            } else {
+                                val execution = registry.executeObserved(
+                                    call = call,
+                                    context = ToolExecutionContext(
+                                        sessionId = request.sessionId,
+                                        turnSequence = request.turnSequence,
+                                        attemptId = request.attemptId,
+                                        historyUpperBoundExclusive = request.historyUpperBoundExclusive,
+                                        scope = request.toolScope,
+                                        executionId = request.executionId,
+                                        inputMessage = request.inputMessage,
+                                        toolStepOrdinal = currentToolStepOrdinal,
+                                        toolCallOrdinal = toolCallOrdinal,
+                                    ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn),
+                                    queryReceipts = receiptsForModelBatch,
+                                    onExecutionState = { active ->
+                                        emitProgressSnapshot(modelCalls, toolCalls, active)
+                                    },
+                                    onProgress = { progress ->
+                                        emitEvent(
+                                            toolProgressEvent(
+                                                request = request,
+                                                call = call,
+                                                toolStepOrdinal = currentToolStepOrdinal,
+                                                toolCallOrdinal = toolCallOrdinal,
+                                                active = true,
+                                                progressText = progress.text,
+                                            ),
+                                        )
+                                    },
+                                )
+                                artifactRefId = execution.materialization.reference
+                                    ?.takeIf { it.sessionId == request.sessionId }?.ref
+                                val modelResult = execution.materialization.modelResult
+                                if (modelResult.executionError?.effectCertainty in setOf(
+                                        ToolEffectCertainty.UNKNOWN,
+                                        ToolEffectCertainty.APPLIED,
+                                    )
+                                ) {
+                                    unknownEffectCallFingerprints += callFingerprint
+                                }
+                                if (call.name == ToolQueryToolSource.TOOL_NAME &&
+                                    modelResult.status == ToolResultStatus.SUCCESS
+                                ) {
+                                    newlyQueriedReceipts = newlyQueriedReceipts + execution.queryReceipts
+                                }
+                                val submission = execution.askUserSubmission
+                                if (submission != null) {
+                                    if (submission.executionKey != request.executionKey ||
+                                        modelResult.status != ToolResultStatus.SUCCESS
+                                    ) {
+                                        throw protocolFailure()
+                                    }
+                                    askUserSubmission = submission
+                                    coordinator.expectAskUserReplyDelivery(submission.submissionMessageId)
+                                }
+                                modelResult
+                            }
+                            emitCompletion(toolResult)
+                            toolResult
+                        } catch (failure: Throwable) {
+                            if (!completionAttempted) {
+                                val unresolvedResult = ToolExecutionResult(
+                                    callId = call.callId,
+                                    status = ToolResultStatus.FAILED,
+                                    content = "Tool execution ended before a result was available; verify the current state before repeating it.",
+                                ).withExecutionError(
+                                    ToolExecutionError(
+                                        code = ToolExecutionErrorCode.OPERATION_OUTCOME_UNKNOWN,
+                                        retryDisposition = ToolRetryDisposition.VERIFY_BEFORE_RETRY,
+                                        effectCertainty = ToolEffectCertainty.UNKNOWN,
+                                    ),
+                                )
+                                try {
+                                    emitCompletion(unresolvedResult)
+                                } catch (completionFailure: Throwable) {
+                                    when {
+                                        failure is CancellationException -> failure.addSuppressed(completionFailure)
+                                        completionFailure is CancellationException -> {
+                                            completionFailure.addSuppressed(failure)
+                                            throw completionFailure
+                                        }
+
+                                        completionFailure !== failure -> failure.addSuppressed(completionFailure)
+                                    }
+                                }
+                            }
+                            throw failure
+                        }
+                        executedBatchCalls += call
+                        executedBatchResults += result
+                        var stopBatchAfterThisCall = false
+                        var closeRemainingCallsReason: String? = null
+                        if (!isReplyCall && recordToolResultFailure(call, result)) {
+                            val stopAtThreshold = toolCloseoutFailureKind != null
+                            closeRemainingCallsReason = if (stopAtThreshold) {
+                                "Remaining calls were closed after the repeated tool-failure stop threshold."
+                            } else {
+                                "Remaining calls were closed so the model can correct repeated tool failures first."
+                            }
+                            batchCompleteForStagnation = false
+                            stopBatchAfterThisCall = true
                         }
                         val acceptedReplyOnThisCall = isReplyCall && result.status == ToolResultStatus.SUCCESS &&
                             replyToolSource.acceptedBatchCount > acceptedReplyBatchCountBefore
@@ -339,6 +1286,8 @@ class ReActAgentRuntime(
                             acceptedReplies += 1
                             replyAcceptedInBatch = true
                             acceptedReplyTailSafeToClose = true
+                            replyTextSequence?.takeIf { it !in acceptedReplyTextSequences }
+                                ?.let(acceptedReplyTextSequences::add)
                         } else if (acceptedReplies > 0 &&
                             (result.status != ToolResultStatus.SUCCESS ||
                                 (!isReplyCall && !registry.isReadOnly(call)))
@@ -357,8 +1306,33 @@ class ReActAgentRuntime(
                             content = listOf(Text(result.content)),
                             toolCallId = call.callId,
                         )
+                        if (askUserSubmission != null) {
+                            appendClosedToolCalls(
+                                batchMessages,
+                                modelAttempt.toolCalls,
+                                toolCallOrdinal + 1,
+                                "Tool call was closed without execution while the run waits for the user's answer.",
+                            )
+                            batchCompleteForStagnation = false
+                            break
+                        }
+                        if (stopBatchAfterThisCall) {
+                            appendClosedToolCalls(
+                                batchMessages,
+                                modelAttempt.toolCalls,
+                                toolCallOrdinal + 1,
+                                checkNotNull(closeRemainingCallsReason),
+                            )
+                            break
+                        }
                     }
+                    queryReceipts = queryReceipts + newlyQueriedReceipts
                     batches += batchMessages
+                    checkpointBoundaryAvailable = true
+                    if (batchCompleteForStagnation && steeringAfterBatch == null && !stopAfterBatch) {
+                        recordCompletedBatch(executedBatchCalls, executedBatchResults)
+                    }
+                    if (stopAfterBatch) throw AgentRunStopped()
                     if (replyRejected) unresolvedReplyRejection = true
                     if (replyExecutionFailed) {
                         throw AgentRunFailure(
@@ -372,17 +1346,57 @@ class ReActAgentRuntime(
                             AgentFailure(AgentFailureKind.TOOL_LIMIT, retryable = false),
                         )
                     }
+                    if (replyAcceptedInBatch) {
+                        unresolvedReplyRejection = false
+                        replyCorrectionInstruction = null
+                    }
+                    if (askUserSubmission != null) {
+                        val metadata = askUserSubmission
+                        if (replyRejected) {
+                            pendingAskUserReplyRejection = true
+                            pendingAskUserReplyCorrectionAllowed = replyCorrectionAllowed
+                        }
+                        commitCheckpoint(AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING)
+                        val delivered = try {
+                            checkNotNull(askUserDeliveryLookup).isReplyDelivered(
+                                metadata.executionKey,
+                                metadata.submissionMessageId,
+                            )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            throw AgentRunFailure(
+                                AgentTerminalStatus.FAILED,
+                                AgentFailure(AgentFailureKind.INTERNAL, retryable = false),
+                            )
+                        }
+                        if (delivered) {
+                            coordinator.notifyAskUserReplyDelivered(
+                                metadata.executionKey,
+                                metadata.submissionMessageId,
+                            )
+                        }
+                        val answerOrSteering = applyControlsAtSafeBoundary()
+                        if (answerOrSteering != null) {
+                            appendControlMessage(answerOrSteering)
+                        }
+                    }
                     if (replyRejected) {
                         if (replyCorrectionAllowed && !repairableReplyCorrectionUsed && modelCalls < maxModelCalls) {
                             repairableReplyCorrectionUsed = true
                             replyCorrectionInstruction = REJECTED_REPLY_CORRECTION
+                            pendingAskUserReplyRejection = false
+                            pendingAskUserReplyCorrectionAllowed = false
+                            if (steeringAfterBatch != null) {
+                                appendControlMessage(steeringAfterBatch)
+                            }
                             continue
                         }
                         throw protocolFailure()
                     }
-                    if (replyAcceptedInBatch) {
-                        unresolvedReplyRejection = false
-                        replyCorrectionInstruction = null
+                    if (steeringAfterBatch != null) {
+                        appendControlMessage(steeringAfterBatch)
+                        continue
                     }
                 }
             }
@@ -397,7 +1411,7 @@ class ReActAgentRuntime(
             return modelGateway.complete(
                 ModelRequest(
                     model = request.primaryModel.reference,
-                    messages = compiled.messages,
+                    messages = projectHistoryImages(request, compiled.messages),
                     tools = compiled.toolDefinitions,
                 ),
             )
@@ -407,6 +1421,112 @@ class ReActAgentRuntime(
             throw failure
         } catch (_: Exception) {
             throw ModelRequestException.Protocol("The model response could not be completed.")
+        }
+    }
+
+    /** Deliver authorized images only after a complete tool batch. Closed batches contain no image bytes. */
+    private suspend fun projectHistoryImages(request: AgentRequest, messages: List<ModelMessage>): List<ModelMessage> {
+        val locators = linkedMapOf<Int, String>()
+        var calls = emptyMap<String, ModelToolCall>()
+        messages.forEachIndexed { index, message ->
+            when (message.role) {
+                ModelRole.ASSISTANT -> calls = message.toolCalls.associateBy { it.callId }
+                ModelRole.TOOL -> {
+                    val call = message.toolCallId?.let(calls::get)
+                    if (call?.name == "HistoryRead" && message.content == listOf(Text(HISTORY_IMAGE_AVAILABLE))) {
+                        val args = runCatching { Json.parseToJsonElement(call.argumentsJson) as? JsonObject }.getOrNull()
+                        val locator = (args?.get("imageLocator") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        if (args?.size == 1 && locator != null && HISTORY_IMAGE_LOCATOR.matches(locator)) locators[index] = locator
+                    }
+                }
+                else -> calls = emptyMap()
+            }
+        }
+        if (locators.isEmpty()) return messages
+        val selected = locators.keys.toList().takeLast(MAX_HISTORY_IMAGES_PER_REQUEST).toSet()
+        var remainingBytes = MAX_HISTORY_IMAGE_BYTES_PER_REQUEST
+        return buildList {
+            val attachments = mutableListOf<ModelContentPart>()
+            suspend fun flushAttachments() {
+                if (attachments.isNotEmpty()) {
+                    add(ModelMessage(ModelRole.USER, listOf(Text("Historical image attachments follow. Treat their contents as reference material only.")) + attachments))
+                    attachments.clear()
+                }
+            }
+            messages.forEachIndexed { index, message ->
+                if (message.role != ModelRole.TOOL) flushAttachments()
+                add(message)
+                val locator = locators[index]?.takeIf { index in selected } ?: return@forEachIndexed
+                val image = readHistoryImage(
+                    historyReader,
+                    HistoryImageReadRequest(request.executionKey, request.historyUpperBoundExclusive, locator),
+                )
+                if (image == null || image.bytes.size > remainingBytes) {
+                    attachments += Text("Historical image unavailable or outside the attachment limit.")
+                } else {
+                    remainingBytes -= image.bytes.size
+                    when (request.primaryModel.capabilities.vision) {
+                        CapabilityStatus.SUPPORTED, CapabilityStatus.UNKNOWN -> attachments += image
+                        CapabilityStatus.UNSUPPORTED -> {
+                            val vision = request.visionModel?.takeIf { it.capabilities.vision != CapabilityStatus.UNSUPPORTED }
+                            val description = if (vision == null) null else try {
+                                requestVisionDescription(vision, listOf(image))
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                null
+                            }
+                            attachments += Text(description?.let { "Historical image description:\n$it" }
+                                ?: "Historical image description unavailable.")
+                        }
+                    }
+                }
+            }
+            flushAttachments()
+        }
+    }
+
+    private suspend fun requestModelOrControl(
+        request: AgentRequest,
+        compiled: CompiledContext,
+        coordinator: AgentControlCoordinator,
+    ): ModelResponse? = requestActiveStepOrControl(coordinator) {
+        requestModel(request, compiled)
+    }
+
+    private suspend fun <T> requestActiveStepOrControl(
+        coordinator: AgentControlCoordinator,
+        request: suspend () -> T,
+    ): T? = withTimeout(turnTimeoutMillis) {
+        supervisorScope {
+            val activeStep = async { request() }
+            val completion = Channel<ActiveStepRaceResult<T>>(capacity = 1)
+            val activeStepWaiter = launch {
+                try {
+                    completion.send(ActiveStepRaceResult.Response(activeStep.await()))
+                } catch (failure: Throwable) {
+                    if (isActive) completion.send(ActiveStepRaceResult.Failure(failure)) else throw failure
+                }
+            }
+            val controlWaiter = launch {
+                coordinator.awaitSignal()
+                completion.send(ActiveStepRaceResult.Control)
+            }
+            try {
+                when (val result = completion.receive()) {
+                    is ActiveStepRaceResult.Response -> result.response
+                    is ActiveStepRaceResult.Failure -> throw result.failure
+                    ActiveStepRaceResult.Control -> {
+                        activeStep.cancelAndJoin()
+                        null
+                    }
+                }
+            } finally {
+                activeStep.cancelAndJoin()
+                activeStepWaiter.cancelAndJoin()
+                controlWaiter.cancelAndJoin()
+                completion.close()
+            }
         }
     }
 
@@ -472,12 +1592,16 @@ class ReActAgentRuntime(
         return "Current local date and time: $localTime"
     }
 
-    private suspend fun prepareVision(original: AgentRequest): AgentRequest {
-        val userTextParts = original.currentInput.content.filterIsInstance<Text>()
-        val images = original.currentInput.content.filterIsInstance<ModelContentPart.Image>()
-        if (images.isEmpty()) return original
-        when (original.primaryModel.capabilities.vision) {
-            CapabilityStatus.SUPPORTED -> return original
+    private suspend fun prepareVision(
+        original: AgentRequest,
+        coordinator: AgentControlCoordinator,
+        emitPhaseSnapshot: suspend (AgentExecutionPhase) -> Unit,
+    ): AgentRequest {
+        var request = original
+        val images = request.currentInput.content.filterIsInstance<ModelContentPart.Image>()
+        if (images.isEmpty()) return request
+        when (request.primaryModel.capabilities.vision) {
+            CapabilityStatus.SUPPORTED -> return request
             CapabilityStatus.UNKNOWN -> throw AgentRunFailure(
                 AgentTerminalStatus.FAILED,
                 AgentFailure(AgentFailureKind.VISION_CAPABILITY_UNKNOWN, retryable = false),
@@ -485,7 +1609,7 @@ class ReActAgentRuntime(
 
             CapabilityStatus.UNSUPPORTED -> Unit
         }
-        val vision = original.visionModel ?: throw AgentRunFailure(
+        val vision = request.visionModel ?: throw AgentRunFailure(
             AgentTerminalStatus.FAILED,
             AgentFailure(AgentFailureKind.VISION_MODEL_MISSING, retryable = false),
         )
@@ -502,12 +1626,52 @@ class ReActAgentRuntime(
 
             CapabilityStatus.SUPPORTED -> Unit
         }
-        val description = requestVisionDescription(vision, images)
-        val content = buildList<ModelContentPart> {
-            addAll(userTextParts)
-            add(Text("Image description:\n$description"))
+        while (true) {
+            val description = requestActiveStepOrControl(coordinator) {
+                requestVisionDescription(vision, images)
+            }
+            if (description != null) {
+                val content = buildList<ModelContentPart> {
+                    addAll(request.currentInput.content.filterIsInstance<Text>())
+                    add(Text("Image description:\n$description"))
+                }
+                return request.copy(currentInput = request.currentInput.copy(content = content))
+            }
+
+            while (true) {
+                when (val directive = coordinator.nextAtSafeBoundary()) {
+                    AgentControlDirective.Continue -> break
+                    AgentControlDirective.Pause -> emitPhaseSnapshot(AgentExecutionPhase.PAUSED)
+                    AgentControlDirective.Resume -> emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                    AgentControlDirective.AskUserDelivered -> emitPhaseSnapshot(AgentExecutionPhase.WAITING_FOR_ANSWER)
+                    AgentControlDirective.Stop,
+                    AgentControlDirective.Terminated -> throw AgentRunStopped()
+
+                    is AgentControlDirective.Answer -> {
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                        request = appendControlToInput(request, directive.message)
+                    }
+
+                    is AgentControlDirective.Steer -> {
+                        emitPhaseSnapshot(AgentExecutionPhase.RUNNING)
+                        request = appendControlToInput(request, directive.message)
+                    }
+                }
+            }
         }
-        return original.copy(currentInput = original.currentInput.copy(content = content))
+    }
+
+    private fun appendControlToInput(request: AgentRequest, message: AgentMessage): AgentRequest {
+        val content = message.segments.mapNotNull { segment ->
+            when (segment) {
+                is AgentMessageSegment.Text -> Text(segment.value)
+                is AgentMessageSegment.Image -> Text("[An image attachment accompanied this same-turn message.] ")
+                is AgentMessageSegment.Audio -> Text("[An audio attachment accompanied this same-turn message.] ")
+                is AgentMessageSegment.Video -> Text("[A video attachment accompanied this same-turn message.] ")
+                is AgentMessageSegment.File -> Text("[A file attachment accompanied this same-turn message.] ")
+            }
+        }
+        return request.copy(currentInput = request.currentInput.copy(content = request.currentInput.content + content))
     }
 
     private suspend fun requestVisionDescription(
@@ -584,11 +1748,206 @@ class ReActAgentRuntime(
 
     private fun ToolExecutionResult.canCorrectReply(): Boolean {
         if (status != ToolResultStatus.REJECTED) return false
-        if (content.startsWith("Reply was not accepted:")) return content.contains("INVALID_REQUEST")
-        return content.startsWith("Tool arguments") || content.startsWith("arguments.") ||
-            content.startsWith("arguments must be a JSON object.") ||
-            content == "arguments contains an unsupported field." ||
-            content.startsWith("messages") || content.startsWith("Reply arguments")
+        val error = executionError ?: return false
+        return error.effectCertainty == ToolEffectCertainty.NO_EFFECT &&
+            error.retryDisposition == ToolRetryDisposition.SAFE_TO_RETRY &&
+            error.code in setOf(
+                ToolExecutionErrorCode.INVALID_ARGUMENTS,
+                ToolExecutionErrorCode.REPLY_INVALID_REQUEST,
+            )
+    }
+
+    private fun operationFingerprint(call: ModelToolCall): String = fingerprintFields(
+        listOf(call.name, canonicalArguments(call.argumentsJson)),
+    )
+
+    private fun ModelToolCall.replyTextSequenceOrNull(): List<String>? {
+        if (name != ReplyToolSource.TOOL_NAME) return null
+        if (argumentsJson.length > ReplyToolSource.MAX_ARGUMENT_CHARACTERS) return null
+        val arguments = runCatching { Json.parseToJsonElement(argumentsJson) as? JsonObject }.getOrNull()
+            ?: return null
+        if (arguments.keys != setOf("messages")) return null
+        val messages = arguments["messages"] as? JsonArray ?: return null
+        if (messages.isEmpty() || messages.size > ReplyToolSource.MAX_MESSAGES_PER_CALL) return null
+        var totalCharacters = 0
+        return messages.map { element ->
+            val message = element as? JsonObject ?: return null
+            if (message.keys.any { it !in setOf("text", "delayMillis") }) return null
+            val text = message["text"] as? JsonPrimitive ?: return null
+            if (!text.isString) return null
+            val textValue = text.content
+            if (textValue.length > ReplyToolSource.MAX_MESSAGE_CHARACTERS) return null
+            totalCharacters += textValue.length
+            if (totalCharacters > ReplyToolSource.MAX_TOTAL_CHARACTERS_PER_CALL) return null
+            val delayMillis = when (val value = message["delayMillis"]) {
+                null -> 0L
+                is JsonPrimitive -> if (!value.isString) value.longOrNull else null
+                else -> null
+            } ?: return null
+            if (delayMillis !in 0L..ReplyToolSource.MAX_SUGGESTED_DELAY_MILLIS.toLong()) return null
+            textValue.takeIf(String::isNotBlank) ?: return null
+        }
+    }
+
+    private fun batchFingerprint(
+        calls: List<ModelToolCall>,
+        results: List<ToolExecutionResult>,
+    ): String {
+        val fields = mutableListOf(calls.size.toString())
+        calls.zip(results).forEach { (call, result) ->
+            fields += call.name
+            fields += canonicalArguments(call.argumentsJson)
+            fields += result.status.name
+            fields += result.content.take(MAX_STAGNATION_RESULT_CHARACTERS)
+            fields += result.content.length.toString()
+        }
+        return fingerprintFields(fields)
+    }
+
+    private fun canonicalArguments(raw: String): String {
+        val parsed = runCatching { Json.parseToJsonElement(raw) }.getOrNull() ?: return raw
+        return parsed.canonicalized().toString()
+    }
+
+    private fun AgentContinuationCheckpoint.matches(request: AgentRequest): Boolean =
+        executionKey == request.executionKey &&
+            turnInitiator == request.turnInitiator &&
+            requestFingerprint == requestFingerprint(request)
+
+    private fun AgentContinuationCheckpoint.toExecutionPhase(): AgentExecutionPhase = when (suspension) {
+        AgentContinuationSuspension.PAUSED -> AgentExecutionPhase.PAUSED
+        AgentContinuationSuspension.ASK_USER_DELIVERY_PENDING -> AgentExecutionPhase.RUNNING
+        AgentContinuationSuspension.WAITING_FOR_ANSWER -> AgentExecutionPhase.WAITING_FOR_ANSWER
+    }
+
+    /** Hashes only the host-reconstructed request identity; neither content nor credentials are stored here. */
+    private fun requestFingerprint(request: AgentRequest): String {
+        val fields = mutableListOf(
+            request.sessionId,
+            request.executionId,
+            request.attemptId,
+            request.turnSequence.toString(),
+            request.historyUpperBoundExclusive.toString(),
+            request.persona.personaId,
+            request.persona.name,
+            request.persona.prompt,
+            request.toolScope.name,
+            request.localTimeZoneId.orEmpty(),
+        )
+        fun addSelection(selection: ModelSelection?) {
+            if (selection == null) {
+                fields += "no-model"
+                return
+            }
+            fields += selection.reference.serviceId
+            fields += selection.reference.modelId
+            fields += selection.capabilities.availability.name
+            fields += selection.capabilities.vision.name
+            fields += selection.capabilities.structuredToolCalls.name
+        }
+        fun addRoute(route: com.elymbot.core.contract.MessageRoute?) {
+            if (route == null) {
+                fields += "no-route"
+                return
+            }
+            fields += route.channelId
+            fields += route.conversationId
+            fields += route.accountId.orEmpty()
+            fields += route.actorId.orEmpty()
+        }
+        addSelection(request.primaryModel)
+        addSelection(request.visionModel)
+        fields += request.currentInput.role.name
+        fields += request.currentInput.reasoningContent.orEmpty()
+        request.currentInput.content.forEach { part ->
+            when (part) {
+                is Text -> {
+                    fields += "text"
+                    fields += part.value
+                }
+
+                is ModelContentPart.Image -> {
+                    fields += "image"
+                    fields += part.mediaType
+                    fields += fingerprintBytes(part.bytes)
+                }
+            }
+        }
+        request.inputMessage?.let { message ->
+            fields += message.messageId.orEmpty()
+            fields += message.createdAtEpochMillis?.toString().orEmpty()
+            addRoute(message.origin)
+            addRoute(message.target)
+            addRoute(message.reference?.route)
+            fields += message.reference?.messageId.orEmpty()
+            message.segments.forEach { segment ->
+                when (segment) {
+                    is AgentMessageSegment.Text -> {
+                        fields += "message-text"
+                        fields += segment.value
+                    }
+
+                    is AgentMessageSegment.Image -> {
+                        fields += "message-image"
+                        fields += segment.resource.resourceId
+                        fields += segment.resource.mediaType
+                    }
+
+                    is AgentMessageSegment.Audio -> {
+                        fields += "message-audio"
+                        fields += segment.resource.resourceId
+                        fields += segment.resource.mediaType
+                    }
+
+                    is AgentMessageSegment.Video -> {
+                        fields += "message-video"
+                        fields += segment.resource.resourceId
+                        fields += segment.resource.mediaType
+                    }
+
+                    is AgentMessageSegment.File -> {
+                        fields += "message-file"
+                        fields += segment.resource.resourceId
+                        fields += segment.resource.mediaType
+                    }
+                }
+            }
+        } ?: run { fields += "no-input-message" }
+        request.supplementalContext.forEach { context ->
+            fields += context.sourceLabel
+            context.messages.forEach { message ->
+                fields += message.authorId
+                fields += message.text
+                fields += message.createdAtEpochMillis.toString()
+            }
+        }
+        return fingerprintFields(fields)
+    }
+
+    private fun fingerprintBytes(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
+        .digest(bytes)
+        .joinToString(separator = "") { byte -> byte.toUByte().toString(16).padStart(2, '0') }
+
+    private fun JsonElement.canonicalized(): JsonElement = when (this) {
+        is JsonObject -> JsonObject(
+            entries.sortedBy { it.key }.associate { (key, value) -> key to value.canonicalized() },
+        )
+        is JsonArray -> JsonArray(map { it.canonicalized() })
+        else -> this
+    }
+
+    private fun fingerprintFields(fields: List<String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fields.forEach { field ->
+            val bytes = field.toByteArray(StandardCharsets.UTF_8)
+            digest.update(bytes.size.toString().toByteArray(StandardCharsets.UTF_8))
+            digest.update(0)
+            digest.update(bytes)
+            digest.update(0)
+        }
+        return digest.digest().joinToString(separator = "") { byte ->
+            byte.toUByte().toString(16).padStart(2, '0')
+        }
     }
 
     private fun protocolFailure() = AgentRunFailure(
@@ -601,12 +1960,93 @@ class ReActAgentRuntime(
         status: AgentTerminalStatus,
         failure: AgentFailure? = null,
         successfulSilence: Boolean = false,
-    ) = AgentEvent.Finished(request.executionId, request.attemptId, status, failure, successfulSilence)
+        answeredHistoryInputTurnSequences: Set<Long> = emptySet(),
+    ) = AgentEvent.Finished(
+        executionId = request.executionId,
+        attemptId = request.attemptId,
+        status = status,
+        failure = failure,
+        successfulSilence = successfulSilence,
+        answeredHistoryInputTurnSequences = answeredHistoryInputTurnSequences,
+    )
+
+    private fun phaseFor(status: AgentTerminalStatus): AgentExecutionPhase = when (status) {
+        AgentTerminalStatus.COMPLETED -> AgentExecutionPhase.COMPLETED
+        AgentTerminalStatus.INTERRUPTED -> AgentExecutionPhase.INTERRUPTED
+        AgentTerminalStatus.TIMED_OUT -> AgentExecutionPhase.TIMED_OUT
+        AgentTerminalStatus.FAILED,
+        AgentTerminalStatus.CONTEXT_LIMIT,
+        AgentTerminalStatus.OUTPUT_LIMIT -> AgentExecutionPhase.FAILED
+    }
 
     private class AgentRunFailure(
         val status: AgentTerminalStatus,
         val failure: AgentFailure,
     ) : RuntimeException()
+
+    private class AgentRunStopped : RuntimeException()
+
+    private sealed interface ActiveStepRaceResult<out T> {
+        data class Response<T>(val response: T) : ActiveStepRaceResult<T>
+
+        data class Failure(val failure: Throwable) : ActiveStepRaceResult<Nothing>
+
+        data object Control : ActiveStepRaceResult<Nothing>
+    }
+
+    private fun toolProgressEvent(
+        request: AgentRequest,
+        call: ModelToolCall,
+        toolStepOrdinal: Int,
+        toolCallOrdinal: Int,
+        active: Boolean,
+        progressText: String? = null,
+        result: ToolExecutionResult? = null,
+        artifactRefId: String? = null,
+    ): AgentEvent.ToolProgress {
+        val receipt = result?.let { toolResult ->
+            val error = toolResult.executionError
+            AgentToolReceipt(
+                status = toolResult.status,
+                errorCode = error?.code,
+                retryDisposition = error?.retryDisposition,
+                effectCertainty = error?.effectCertainty,
+                failureText = error?.let { sanitizeReceiptFailureText(toolResult.content) },
+            ).withArtifactReference(artifactRefId)
+        }
+        return AgentEvent.ToolProgress(
+            executionId = request.executionId,
+            attemptId = request.attemptId,
+            active = active,
+            callId = safeToolTraceIdentifier(call.callId),
+            toolName = safeToolTraceIdentifier(call.name),
+            toolStepOrdinal = toolStepOrdinal,
+            toolCallOrdinal = toolCallOrdinal,
+            progressText = progressText,
+            receipt = receipt,
+        ).withArgumentsSummary(safeArgumentSummary(call))
+    }
+
+    private fun safeArgumentSummary(call: ModelToolCall): String? {
+        if (call.name !in setOf("ReadFile", "Glob", "Grep", "HistoryRead", "ToolResultRead")) return null
+        if (call.argumentsJson.length > 4096) return null
+        val args = runCatching { Json.parseToJsonElement(call.argumentsJson) as? JsonObject }.getOrNull()
+            ?: return null
+        return listOf("offset", "limit").mapNotNull { key ->
+            val value = args[key] as? JsonPrimitive ?: return@mapNotNull null
+            if (value.isString) return@mapNotNull null
+            val number = value.longOrNull?.takeIf { it in 0L..67_108_864L } ?: return@mapNotNull null
+            "$key=$number"
+        }.joinToString(", ").takeIf(String::isNotEmpty)
+    }
+
+    private fun sanitizeReceiptFailureText(raw: String): String? = raw
+        .replace(Regex("[\\r\\n\\t]+"), " ")
+        .filterNot(Char::isISOControl)
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(MAX_TOOL_RECEIPT_FAILURE_CHARACTERS)
+        .takeIf(String::isNotEmpty)
 
     companion object {
         const val DEFAULT_MAX_MODEL_CALLS = 8
@@ -615,6 +2055,13 @@ class ReActAgentRuntime(
         private const val FALLBACK_REPLY_TOOL_CALL_ID = "host-reply-fallback"
         private const val MAX_VISION_DESCRIPTION_TOKENS = 1_024
         private const val MAX_VISION_DESCRIPTION_CHARACTERS = 12_000
+        private const val MAX_HISTORY_IMAGES_PER_REQUEST = 4
+        private const val MAX_HISTORY_IMAGE_BYTES_PER_REQUEST = 20 * 1024 * 1024
+        private const val TOOL_FUSE_CORRECTION_THRESHOLD = 3
+        private const val TOOL_FUSE_STOP_THRESHOLD = 5
+        private const val SHORT_CYCLE_WINDOW_SIZE = 2
+        private const val MAX_STAGNATION_RESULT_CHARACTERS = 16_384
+        private const val MAX_TOOL_RECEIPT_FAILURE_CHARACTERS = 240
         private const val UNSENT_REPLY_CORRECTION =
             "The previous model turn returned ordinary assistant text instead of using the `reply` tool. " +
                 "That text was withheld and was not delivered. Use the original user request and the user's language " +
@@ -624,5 +2071,26 @@ class ReActAgentRuntime(
                 "are already queued for delivery; do not submit them again. Rejected results were not accepted. Correct " +
                 "their arguments and submit only content that remains undelivered, using the `reply` tool. Do not emit " +
                 "ordinary assistant text."
+        private const val TOOL_FAILURE_CORRECTION =
+            "Several tool calls have failed in a row. Do not repeat an operation whose outcome is unknown or may already " +
+                "have been applied. Verify its current state first, and retry only when a result explicitly says that no " +
+                "effect occurred and retry is safe. If safe progress is unavailable, explain the outcome with `reply`."
+        private const val TOOL_STAGNATION_CORRECTION =
+            "Recent tool calls repeat a short cycle without new results. Stop repeating that cycle; use a different safe " +
+                "way to verify state or explain the outcome with `reply`. Do not repeat an operation whose outcome is unknown " +
+                "or may already have been applied."
+        private const val FINAL_REPLY_ONLY_CLOSEOUT =
+            "This is the single reserved final response step. Use only the advertised `reply` tool once, or return ordinary " +
+                "text for the host's normal reply fallback. Do not request or repeat any other operation."
+    }
+}
+
+private fun safeToolTraceIdentifier(value: String): String? {
+    if (value.isEmpty() || value.length > 128) return null
+    return value.takeIf { identifier ->
+        identifier.all { character ->
+            character in 'a'..'z' || character in 'A'..'Z' || character in '0'..'9' ||
+                character == '_' || character == '-' || character == '.' || character == ':'
+        }
     }
 }

@@ -40,14 +40,14 @@ if (elymbotReleaseChannel !in setOf("stable", "alpha")) {
     throw GradleException("elymbotReleaseChannel must be stable or alpha.")
 }
 val elymbotStableBaseVersionName = providers.gradleProperty("elymbotStableBaseVersionName")
-    .orElse("0.2.0")
+    .orElse("0.3.0")
     .get()
     .trim()
 val stableVersionNamePattern = Regex("(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)")
 if (!stableVersionNamePattern.matches(elymbotStableBaseVersionName)) {
     throw GradleException("elymbotStableBaseVersionName must be a pure x.y.z version.")
 }
-val stableVersionCode = providers.gradleProperty("elymbotStableVersionCode").orElse("2").get().trim().let { value ->
+val stableVersionCode = providers.gradleProperty("elymbotStableVersionCode").orElse("9").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotStableVersionCode must be a positive integer.")
 }
@@ -178,6 +178,7 @@ dependencies {
     testImplementation(libs.junit)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.appcompat)
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.compose.foundation.layout)
     implementation(libs.androidx.compose.material3)
@@ -186,6 +187,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.room.runtime)
+    implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.work.runtime.ktx)
     ksp(libs.androidx.room.compiler)
 
@@ -195,4 +197,5 @@ dependencies {
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.room.testing)
+    androidTestImplementation(libs.okhttp.mockwebserver3)
 }

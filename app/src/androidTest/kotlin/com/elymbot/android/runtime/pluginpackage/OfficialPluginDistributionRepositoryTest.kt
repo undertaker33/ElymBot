@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.elymbot.android.diagnostics.CacheCleanupResult
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.android.ui.ArtifactTransferPhase
 import com.elymbot.android.ui.PluginDistributionStatus
 import com.elymbot.android.ui.PluginManagementActionResult
@@ -15,7 +17,9 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -365,6 +369,94 @@ class OfficialPluginDistributionRepositoryTest {
         } finally {
             server.close()
             context.close()
+        }
+    }
+
+    @Test
+    fun legacyDirectoryCacheIsCleanedOnlyWhenMatchingVerifiedIndexCanReplaceIt() = runBlocking {
+        isolatedContext().use { context ->
+            LocalHttpServer().use { server ->
+                val rootKey = newKeyPair()
+                val otherRootKey = newKeyPair()
+                val publisherKey = newKeyPair()
+                val packageBytes = "synthetic signed plugin bytes".toByteArray(UTF_8)
+                val directory = signedDirectory(
+                    rootKey,
+                    listOf(release("1.0.0", publisherKey, packageBytes, "http://localhost:1/plugin")),
+                )
+                val config = configuration(rootKey, server.port)
+                val provider = releaseIndexProvider(context, rootKey, server.port, pluginConfiguration = config)
+                val repository = OfficialPluginDistributionRepository(context, config, provider)
+                val owner = repository.directoryIndexCacheCleanupOwner()
+                val cacheDirectory = File(context.filesDir, "plugin-distribution")
+
+                assertEquals(CacheOwnerUsage(0, 0, 0, 0), owner.inspect(emptySet()))
+                assertFalse("Inspect must not create the cache directory", cacheDirectory.exists())
+
+                val legacyFile = writeLegacyDirectoryCache(context, directory)
+                val legacyBytes = legacyFile.length()
+                assertEquals(CacheOwnerUsage(0, 0, 1, legacyBytes), owner.inspect(emptySet()))
+                assertEquals(CacheCleanupResult(protectedItems = 1), owner.clean(emptySet()))
+                assertTrue(legacyFile.isFile)
+
+                val refreshGate = server.respondUntilReleased("/latest", 200, releaseApi(server.port, directory))
+                val pendingRefresh = async(Dispatchers.IO) { repository.refreshPluginDirectory() }
+                try {
+                    withTimeout(5_000) {
+                        while (server.requestCount("/latest") == 0) delay(10)
+                    }
+                    assertEquals(CacheOwnerUsage(0, 0, 1, legacyBytes), owner.inspect(emptySet()))
+                    assertEquals(CacheCleanupResult(protectedItems = 1), owner.clean(emptySet()))
+                    assertTrue(legacyFile.isFile)
+                } finally {
+                    refreshGate.countDown()
+                }
+                assertEquals(PluginDirectoryStatus.READY, pendingRefresh.await().status)
+
+                val mismatchedRootRepository = OfficialPluginDistributionRepository(
+                    context,
+                    configuration(otherRootKey, server.port),
+                    provider,
+                )
+                assertEquals(
+                    CacheOwnerUsage(0, 0, 1, legacyBytes),
+                    mismatchedRootRepository.directoryIndexCacheCleanupOwner().inspect(emptySet()),
+                )
+
+                val wrongChannelProvider = releaseIndexProvider(
+                    context,
+                    rootKey,
+                    server.port,
+                    OfficialReleaseChannel.ALPHA,
+                    config,
+                )
+                val wrongChannelRepository = OfficialPluginDistributionRepository(context, config, wrongChannelProvider)
+                assertEquals(
+                    CacheOwnerUsage(0, 0, 1, legacyBytes),
+                    wrongChannelRepository.directoryIndexCacheCleanupOwner().inspect(emptySet()),
+                )
+
+                assertEquals(CacheOwnerUsage(1, legacyBytes, 0, 0), owner.inspect(emptySet()))
+                assertEquals(CacheCleanupResult(removedItems = 1, reclaimedBytes = legacyBytes), owner.clean(emptySet()))
+                assertFalse(legacyFile.exists())
+                assertTrue(File(cacheDirectory, "verified-release-index-v1.bin").isFile)
+
+                val requestCount = server.requestCount("/latest")
+                server.close()
+                val offlineRepository = OfficialPluginDistributionRepository(
+                    context,
+                    config,
+                    releaseIndexProvider(
+                        context,
+                        rootKey,
+                        server.port,
+                        OfficialReleaseChannel.STABLE,
+                        config,
+                    ),
+                )
+                assertNotNull(offlineRepository.resolveExpectation(PluginPackageReference(PLUGIN_ID, PUBLISHER_ID, "1.0.0")))
+                assertEquals(requestCount, server.requestCount("/latest"))
+            }
         }
     }
 
@@ -909,6 +1001,21 @@ class OfficialPluginDistributionRepositoryTest {
         )
     }
 
+    private fun writeLegacyDirectoryCache(context: Context, directory: SignedDirectory): File {
+        val cacheDirectory = File(context.filesDir, "plugin-distribution")
+        check(cacheDirectory.mkdirs() || cacheDirectory.isDirectory)
+        val file = File(cacheDirectory, "verified-directory.bin")
+        DataOutputStream(FileOutputStream(file)).use { output ->
+            output.writeInt(LEGACY_DIRECTORY_CACHE_MAGIC)
+            output.writeInt(LEGACY_DIRECTORY_CACHE_VERSION)
+            output.writeInt(directory.bytes.size)
+            output.writeInt(directory.signature.size)
+            output.write(directory.bytes)
+            output.write(directory.signature)
+        }
+        return file
+    }
+
     private fun signedDexPackage(publisherKey: KeyPair, version: String, dexBytes: ByteArray): ByteArray {
         val pluginJar = createPluginJar(dexBytes)
         val manifest = JSONObject()
@@ -1091,6 +1198,8 @@ class OfficialPluginDistributionRepositoryTest {
         const val SYNTHETIC_ENTRY_CLASS = "com.elymbot.testfixture.SignedDexPluginEntrypoint"
         const val SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY = "elymbot.test.dex.prepare-attempts"
         const val SYNTHETIC_PREPARE_FAIL_PROPERTY = "elymbot.test.dex.fail-prepare"
+        const val LEGACY_DIRECTORY_CACHE_MAGIC = 0x454C5044
+        const val LEGACY_DIRECTORY_CACHE_VERSION = 1
     }
 
     private class LocalHttpServer : Closeable {

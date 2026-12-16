@@ -2,8 +2,13 @@ package com.elymbot.android.runtime.pluginpackage
 
 import android.content.Context
 import com.elymbot.core.contract.PluginHandle
+import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PluginToolAvailability
+import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolRegistration
+import com.elymbot.core.contract.ToolScope
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -14,6 +19,8 @@ import java.util.Properties
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -47,16 +54,35 @@ internal data class PluginRuntimeStatus(
     val cleanupPending: Boolean = false,
 )
 
+internal data class PluginToolRuntimeSnapshot(
+    val definition: ToolDefinition,
+    val installationIdentity: ToolInstallationIdentity?,
+    val availability: PluginToolAvailability,
+)
+
+internal enum class PluginToolAccessState {
+    RESTORING,
+    ACTIVE,
+    DISABLED,
+    UNINSTALLED,
+    REPLACED,
+    UNAVAILABLE,
+}
+
 /** Host-owned install, activation and revocation boundary for verified plugin runtimes. */
 internal class PluginRuntimeManager(context: Context) {
     private val appContext = context.applicationContext
     private val packageStager = PluginPackageStager(appContext)
     private val runtimeLoader = PluginRuntimeLoader(appContext)
+    private val directoryCleaner = PluginOwnedDirectoryCleaner(appContext.filesDir)
     private val stateLock = Any()
     private val restoreLock = Mutex()
     private val operationLocks = ConcurrentHashMap<String, Mutex>()
+    private val handleLocks = ConcurrentHashMap<String, Mutex>()
+    private val retiring = mutableSetOf<ToolInstallationIdentity>()
     private val installed = LinkedHashMap<String, InstalledPlugin>()
     private val active = LinkedHashMap<String, LoadedPluginRuntime>()
+    private val lastKnownToolDefinitions = LinkedHashMap<String, KnownToolDefinitions>()
 
     @Volatile
     var isRestorationComplete: Boolean = false
@@ -105,6 +131,20 @@ internal class PluginRuntimeManager(context: Context) {
                 installed.putAll(restoredInstalled)
                 active.clear()
                 active.putAll(restoredActive)
+                lastKnownToolDefinitions.clear()
+                restoredInstalled.forEach { (pluginId, record) ->
+                    val definitions = restoredActive[pluginId]
+                        ?.registrations
+                        ?.map { it.source.definition }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: record.toolDefinitions
+                    if (definitions.isNotEmpty()) {
+                        lastKnownToolDefinitions[pluginId] = KnownToolDefinitions(
+                            version = record.version,
+                            definitions = definitions,
+                        )
+                    }
+                }
                 isRestorationComplete = true
             }
             committed = true
@@ -162,17 +202,29 @@ internal class PluginRuntimeManager(context: Context) {
                     enabled = shouldEnable,
                     expectation = expectation,
                     manifest = staged.manifest,
+                    toolDefinitions = candidateRuntime?.registrations?.map { it.source.definition }
+                        ?: previous?.toolDefinitions.orEmpty(),
                 )
                 val readyRuntime = candidateRuntime
-                val previousRuntime = withContext(NonCancellable) {
+                val previousRuntime = withRetiringRuntime(synchronized(stateLock) { active[pluginId] }) {
                     persistState(next)
                     val oldRuntime = synchronized(stateLock) {
                         val previousRuntime = active[pluginId]
                         installed[pluginId] = next
                         if (readyRuntime != null) {
                             active[pluginId] = readyRuntime
+                            rememberToolDefinitions(
+                                pluginId,
+                                readyRuntime.manifest.version,
+                                readyRuntime.registrations.map { it.source.definition },
+                            )
                         } else {
                             active.remove(pluginId)
+                            if (shouldEnable) {
+                                lastKnownToolDefinitions.remove(pluginId)
+                            } else {
+                                rememberToolDefinitions(pluginId, next.version, next.toolDefinitions)
+                            }
                         }
                         previousRuntime
                     }
@@ -181,7 +233,7 @@ internal class PluginRuntimeManager(context: Context) {
                     oldRuntime
                 }
 
-                val cleanupPending = retirePrevious(previousRuntime, previous?.packageDirectory)
+                val cleanupPending = retirePrevious(previousRuntime, previous)
                 val final = if (cleanupPending) next.copy(cleanupPending = true) else next
                 if (cleanupPending) synchronized(stateLock) { installed[pluginId] = final }
                 status(final)
@@ -189,7 +241,7 @@ internal class PluginRuntimeManager(context: Context) {
                 if (!committed) {
                     candidateRuntime?.let { closeUncommittedRuntime(it) }
                     withContext(NonCancellable + Dispatchers.IO) {
-                        destination?.deleteRecursively()
+                        destination?.let { directoryCleaner.deletePackage(pluginId, packageId, it) }
                         staged.directory.deleteRecursively()
                     }
                 }
@@ -229,14 +281,16 @@ internal class PluginRuntimeManager(context: Context) {
                     enabled = true,
                     expectation = expectation,
                     manifest = verified.manifest,
+                    toolDefinitions = readyRuntime.registrations.map { it.source.definition },
                     cleanupPending = false,
                 )
-                val previousRuntime = withContext(NonCancellable) {
+                val previousRuntime = withRetiringRuntime(synchronized(stateLock) { active[pluginId] }) {
                     if (identity != previous.installationIdentity || !previous.enabled) persistState(next)
                     val oldRuntime = synchronized(stateLock) {
                         val previousRuntime = active[pluginId]
                         installed[pluginId] = next
                         active[pluginId] = readyRuntime
+                        rememberToolDefinitions(pluginId, readyRuntime.manifest.version, next.toolDefinitions)
                         previousRuntime
                     }
                     candidateRuntime = null
@@ -262,13 +316,24 @@ internal class PluginRuntimeManager(context: Context) {
                 ?: throw PluginRuntimeManagerException("Plugin is not installed")
             if (!previous.enabled) return@withLock status(previous)
 
-            val disabled = previous.copy(enabled = false, cleanupPending = false)
+            val toolDefinitions = synchronized(stateLock) {
+                active[pluginId]?.registrations?.map { it.source.definition }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: previous.toolDefinitions
+            }
+            val disabled = previous.copy(
+                enabled = false,
+                toolDefinitions = toolDefinitions,
+                cleanupPending = false,
+            )
             currentCoroutineContext().ensureActive()
-            val previousRuntime = withContext(NonCancellable) {
+            val previousRuntime = withRetiringRuntime(synchronized(stateLock) { active[pluginId] }) {
                 persistState(disabled)
                 synchronized(stateLock) {
                     installed[pluginId] = disabled
-                    active.remove(pluginId)
+                    val previousRuntime = active.remove(pluginId)
+                    rememberToolDefinitions(pluginId, disabled.version, disabled.toolDefinitions)
+                    previousRuntime
                 }
             }
             val cleanupPending = retirePrevious(previousRuntime, null)
@@ -285,18 +350,17 @@ internal class PluginRuntimeManager(context: Context) {
         return operationLock(pluginId).withLock {
             val previous = synchronized(stateLock) { installed[pluginId] } ?: return@withLock true
             currentCoroutineContext().ensureActive()
-            val previousRuntime = withContext(NonCancellable) {
+            val previousRuntime = withRetiringRuntime(synchronized(stateLock) { active[pluginId] }) {
                 deletePersistedState(pluginId)
                 synchronized(stateLock) {
                     installed.remove(pluginId)
                     active.remove(pluginId)
                 }
             }
-            var cleanupPending = retirePrevious(previousRuntime, previous.packageDirectory)
+            var cleanupPending = retirePrevious(previousRuntime, previous)
             if (deleteData) {
                 val deleted = withContext(NonCancellable + Dispatchers.IO) {
-                    val dataDirectory = existingPluginDataDirectory(pluginId)
-                    dataDirectory == null || dataDirectory.deleteRecursively()
+                    directoryCleaner.deleteData(pluginId)
                 }
                 cleanupPending = cleanupPending || !deleted
             }
@@ -307,17 +371,18 @@ internal class PluginRuntimeManager(context: Context) {
     /** A fresh host-owned snapshot for the next Agent request. */
     fun activeRegistrations(): List<ToolRegistration> = synchronized(stateLock) {
         if (!isRestorationComplete) return@synchronized emptyList()
-        active.values.flatMap { it.registrations }.toList()
+        active.values.filter { it.installationIdentity !in retiring }.flatMap { it.registrations }
     }
 
     fun isActive(identity: ToolInstallationIdentity): Boolean = synchronized(stateLock) {
-        isRestorationComplete && active[identity.pluginId]?.installationIdentity == identity
+        isRestorationComplete && identity !in retiring && active[identity.pluginId]?.installationIdentity == identity
     }
 
     fun instanceAvailability(identity: ToolInstallationIdentity): PluginInstanceAvailability = synchronized(stateLock) {
         if (!isRestorationComplete) return@synchronized PluginInstanceAvailability.RESTORING
         val record = installed[identity.pluginId]
         when {
+            identity in retiring -> PluginInstanceAvailability.UNAVAILABLE
             record == null || !record.enabled || record.installationIdentity != identity ->
                 PluginInstanceAvailability.INVALIDATED
             active[identity.pluginId]?.installationIdentity == identity -> PluginInstanceAvailability.ACTIVE
@@ -325,10 +390,76 @@ internal class PluginRuntimeManager(context: Context) {
         }
     }
 
+    /** Resolves exact plugin ownership and lifecycle state without consulting tool names. */
+    fun toolAccessState(identity: ToolInstallationIdentity): PluginToolAccessState = synchronized(stateLock) {
+        if (!isRestorationComplete) return@synchronized PluginToolAccessState.RESTORING
+        val record = installed[identity.pluginId] ?: return@synchronized PluginToolAccessState.UNINSTALLED
+        when {
+            identity in retiring -> PluginToolAccessState.UNAVAILABLE
+            record.installationIdentity != identity -> PluginToolAccessState.REPLACED
+            !record.enabled -> PluginToolAccessState.DISABLED
+            active[identity.pluginId]?.installationIdentity == identity -> PluginToolAccessState.ACTIVE
+            else -> PluginToolAccessState.UNAVAILABLE
+        }
+    }
+
+    /** Rebuilds an exact-name catalog from active host-verified sources and retained lifecycle metadata. */
+    fun pluginToolDiscoverySnapshot(): List<PluginToolRuntimeSnapshot> = synchronized(stateLock) {
+        if (!isRestorationComplete) return@synchronized emptyList()
+
+        buildList {
+            for (record in installed.values) {
+                val runtime = active[record.pluginId]
+                    ?.takeIf { it.installationIdentity == record.installationIdentity }
+                val known = runtime?.let {
+                    KnownToolDefinitions(
+                        version = it.manifest.version,
+                        definitions = it.registrations.map { registration -> registration.source.definition },
+                    )
+                } ?: lastKnownToolDefinitions[record.pluginId]
+                    ?.takeIf { !record.enabled || it.version == record.version }
+                    ?: record.toolDefinitions.takeIf { it.isNotEmpty() }
+                        ?.let { KnownToolDefinitions(record.version, it) }
+                    ?: continue
+                val definitions = known.definitions
+                if (definitions.isEmpty()) continue
+                val availability = when {
+                    known.version != record.version -> PluginToolAvailability.INSTALLATION_UNAVAILABLE
+                    !record.enabled -> PluginToolAvailability.DISABLED
+                    runtime != null -> PluginToolAvailability.AVAILABLE
+                    else -> PluginToolAvailability.INSTALLATION_UNAVAILABLE
+                }
+                definitions.forEach { definition ->
+                    add(
+                        PluginToolRuntimeSnapshot(
+                            definition = definition,
+                            installationIdentity = record.installationIdentity,
+                            availability = availability,
+                        ),
+                    )
+                }
+            }
+
+            val installedPluginIds = installed.keys
+            for ((pluginId, known) in lastKnownToolDefinitions) {
+                if (pluginId in installedPluginIds) continue
+                known.definitions.forEach { definition ->
+                    add(
+                        PluginToolRuntimeSnapshot(
+                            definition = definition,
+                            installationIdentity = null,
+                            availability = PluginToolAvailability.UNINSTALLED,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     /** Returns the loader-resolved private directory only while this exact instance is active. */
     fun activePluginDataDirectory(identity: ToolInstallationIdentity): File? = synchronized(stateLock) {
         val runtime = active[identity.pluginId]
-            ?.takeIf { it.installationIdentity == identity }
+            ?.takeIf { it.installationIdentity == identity && identity !in retiring }
             ?: return@synchronized null
         val directory = runtime.dataDirectory
         val canonical = runCatching { directory.canonicalFile }.getOrNull()
@@ -355,13 +486,32 @@ internal class PluginRuntimeManager(context: Context) {
         action: suspend (T) -> Result,
     ): Result? {
         if (!isRestorationComplete || pluginId != installationIdentity.pluginId) return null
-        return operationLock(pluginId).withLock {
+        if (synchronized(stateLock) { installationIdentity in retiring }) return null
+        return handleLock(pluginId).withLock {
             val runtime = synchronized(stateLock) {
-                active[pluginId]?.takeIf { it.installationIdentity == installationIdentity }
+                active[pluginId]?.takeIf { it.installationIdentity == installationIdentity && installationIdentity !in retiring }
             } ?: return@withLock null
             if (!handleType.isInstance(runtime.pluginHandle)) return@withLock null
             val handle = handleType.cast(runtime.pluginHandle) ?: return@withLock null
             action(handle)
+        }
+    }
+
+    private suspend fun <T> withRetiringRuntime(runtime: LoadedPluginRuntime?, action: suspend () -> T): T {
+        val identity = runtime?.installationIdentity
+        if (identity == null) {
+            currentCoroutineContext().ensureActive()
+            return withContext(NonCancellable) { action() }
+        }
+        synchronized(stateLock) { retiring.add(identity) }
+        try {
+            // Drain existing actions. New callbacks see the marker and return without waiting for stop.
+            handleLock(identity.pluginId).withLock { }
+            stopPlatformBeforeRetirement(runtime)
+            currentCoroutineContext().ensureActive()
+            return withContext(NonCancellable) { action() }
+        } finally {
+            synchronized(stateLock) { retiring.remove(identity) }
         }
     }
 
@@ -391,7 +541,7 @@ internal class PluginRuntimeManager(context: Context) {
 
     private suspend fun retirePrevious(
         runtime: LoadedPluginRuntime?,
-        packageDirectory: File?,
+        record: InstalledPlugin?,
     ): Boolean = withContext(NonCancellable + Dispatchers.IO) {
         if (runtime != null) {
             try {
@@ -400,10 +550,29 @@ internal class PluginRuntimeManager(context: Context) {
                 return@withContext true
             }
         }
-        if (packageDirectory != null && packageDirectory.exists() && !packageDirectory.deleteRecursively()) {
+        if (record != null && !directoryCleaner.deletePackage(record.pluginId, record.packageId, record.packageDirectory)) {
             return@withContext true
         }
         false
+    }
+
+    /** The per-plugin operation lock stays held until the live platform confirms its stop. */
+    private suspend fun stopPlatformBeforeRetirement(runtime: LoadedPluginRuntime?) {
+        val platform = runtime?.pluginHandle as? PlatformPluginHandle ?: return
+        withContext(Dispatchers.IO) {
+            try {
+                if (platform.state.value.phase != PlatformRuntimePhase.STOPPED) platform.stop()
+                if (platform.state.value.phase != PlatformRuntimePhase.STOPPED) {
+                    throw PluginPlatformStopException()
+                }
+            } catch (failure: PluginPlatformStopException) {
+                throw failure
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                throw PluginPlatformStopException(failure)
+            }
+        }
     }
 
     private suspend fun closeUncommittedRuntime(runtime: LoadedPluginRuntime) {
@@ -425,6 +594,8 @@ internal class PluginRuntimeManager(context: Context) {
                 setProperty("packageId", record.packageId)
                 setProperty("instanceId", record.installationIdentity.instanceId)
                 setProperty("enabled", record.enabled.toString())
+                val toolDefinitions = encodeToolDefinitions(record.toolDefinitions)
+                if (toolDefinitions.isNotEmpty()) setProperty("toolDefinitions", toolDefinitions)
             }
             try {
                 FileOutputStream(temporary).use { values.store(it, null) }
@@ -488,6 +659,7 @@ internal class PluginRuntimeManager(context: Context) {
                     enabled = enabled,
                     expectation = null,
                     manifest = null,
+                    toolDefinitions = decodeToolDefinitions(properties.getProperty("toolDefinitions")),
                 )
             } catch (_: Exception) {
                 null
@@ -515,19 +687,6 @@ internal class PluginRuntimeManager(context: Context) {
             throw PluginRuntimeManagerException("Plugin package path escapes private storage")
         }
         return directory
-    }
-
-    private fun existingPluginDataDirectory(pluginId: String): File? {
-        val dataRoot = File(appContext.filesDir, "$PACKAGE_ROOT_NAME/$DATA_DIRECTORY_NAME").canonicalFile
-        val directory = File(dataRoot, pluginId)
-        if (!directory.exists()) return null
-        val canonical = directory.canonicalFile
-        if (!directory.isDirectory || Files.isSymbolicLink(directory.toPath()) ||
-            !canonical.toPath().startsWith(dataRoot.toPath())
-        ) {
-            throw PluginRuntimeManagerException("Plugin data path is invalid")
-        }
-        return canonical
     }
 
     private fun stateDirectoryOnIo(): File {
@@ -577,7 +736,75 @@ internal class PluginRuntimeManager(context: Context) {
             expectation.publisherId == record.publisherId &&
             expectation.version == record.version
 
+    private fun rememberToolDefinitions(pluginId: String, version: String, definitions: List<ToolDefinition>) {
+        if (definitions.isEmpty()) {
+            lastKnownToolDefinitions.remove(pluginId)
+        } else {
+            lastKnownToolDefinitions[pluginId] = KnownToolDefinitions(version, definitions)
+        }
+    }
+
+    private fun encodeToolDefinitions(definitions: List<ToolDefinition>): String {
+        if (definitions.isEmpty() || definitions.size > MAX_DISCOVERY_TOOL_COUNT) return ""
+        val encoded = JSONArray().apply {
+            definitions.forEach { definition ->
+                put(
+                    JSONObject()
+                        .put("id", definition.id)
+                        .put("name", definition.name)
+                        .put("description", definition.description)
+                        .put("schema", definition.parametersJsonSchema)
+                        .put("scopes", JSONArray().apply {
+                            definition.scopes.forEach { scope -> put(scope.name) }
+                        }),
+                )
+            }
+        }.toString()
+        return encoded.takeIf {
+            it.toByteArray(Charsets.UTF_8).size <= MAX_DISCOVERY_METADATA_BYTES
+        }.orEmpty()
+    }
+
+    private fun decodeToolDefinitions(encoded: String?): List<ToolDefinition> {
+        if (encoded.isNullOrEmpty() ||
+            encoded.toByteArray(Charsets.UTF_8).size > MAX_DISCOVERY_METADATA_BYTES
+        ) {
+            return emptyList()
+        }
+        return runCatching {
+            val values = JSONArray(encoded)
+            if (values.length() !in 1..MAX_DISCOVERY_TOOL_COUNT) return emptyList()
+            buildList {
+                for (index in 0 until values.length()) {
+                    val value = values.getJSONObject(index)
+                    val scopesJson = value.getJSONArray("scopes")
+                    val scopes = buildSet {
+                        for (scopeIndex in 0 until scopesJson.length()) {
+                            add(ToolScope.valueOf(scopesJson.getString(scopeIndex)))
+                        }
+                    }
+                    val definition = ToolDefinition(
+                        id = value.getString("id"),
+                        name = value.getString("name"),
+                        description = value.getString("description"),
+                        parametersJsonSchema = value.getString("schema"),
+                        scopes = scopes,
+                    )
+                    require(definition.id.isNotBlank() && definition.name.isNotBlank() && scopes.isNotEmpty())
+                    require(definition.name.length <= MAX_TOOL_NAME_CHARACTERS)
+                    require(definition.description.length <= MAX_TOOL_DESCRIPTION_CHARACTERS)
+                    require(definition.parametersJsonSchema.length <= MAX_TOOL_SCHEMA_CHARACTERS)
+                    add(definition)
+                }
+            }.takeIf { definitions ->
+                definitions.map(ToolDefinition::id).distinct().size == definitions.size
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
     private fun operationLock(pluginId: String): Mutex = operationLocks.computeIfAbsent(pluginId) { Mutex() }
+
+    private fun handleLock(pluginId: String): Mutex = handleLocks.computeIfAbsent(pluginId) { Mutex() }
 
     private fun requireRestored() {
         check(isRestorationComplete) { "Plugin runtime restoration has not completed" }
@@ -595,7 +822,13 @@ internal class PluginRuntimeManager(context: Context) {
         val enabled: Boolean,
         val expectation: PluginPackageExpectation?,
         val manifest: PluginPackageManifest?,
+        val toolDefinitions: List<ToolDefinition> = emptyList(),
         val cleanupPending: Boolean = false,
+    )
+
+    private data class KnownToolDefinitions(
+        val version: String,
+        val definitions: List<ToolDefinition>,
     )
 
     private companion object {
@@ -606,7 +839,12 @@ internal class PluginRuntimeManager(context: Context) {
         const val STATE_EXTENSION = ".properties"
         const val TEMP_EXTENSION = ".tmp"
         const val STATE_FORMAT_VERSION = 1
-        const val MAX_STATE_FILE_BYTES = 16 * 1024L
+        const val MAX_STATE_FILE_BYTES = 384 * 1024L
+        const val MAX_DISCOVERY_METADATA_BYTES = 48 * 1024
+        const val MAX_DISCOVERY_TOOL_COUNT = 64
+        const val MAX_TOOL_NAME_CHARACTERS = 128
+        const val MAX_TOOL_DESCRIPTION_CHARACTERS = 2_048
+        const val MAX_TOOL_SCHEMA_CHARACTERS = 16_384
         val PLUGIN_ID_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         val IDENTIFIER_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         val TOKEN_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._+-]{0,79}")
@@ -615,3 +853,6 @@ internal class PluginRuntimeManager(context: Context) {
 }
 
 internal class PluginRuntimeManagerException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+internal class PluginPlatformStopException(cause: Throwable? = null) :
+    Exception("Platform resources could not be confirmed stopped", cause)

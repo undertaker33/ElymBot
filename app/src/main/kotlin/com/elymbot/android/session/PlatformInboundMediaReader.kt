@@ -1,6 +1,7 @@
 package com.elymbot.android.session
 
 import com.elymbot.android.data.PlatformAssetImportResult
+import com.elymbot.android.data.AssetReferenceLease
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.StoredAsset
 import com.elymbot.core.contract.MediaResourceReference
@@ -37,6 +38,7 @@ internal class PlatformInboundMediaReader(private val assets: PrivateAssetStore)
         if (!stillAuthorized()) return PlatformInboundImageResult.Unauthorized
 
         var pendingAssetPath: String? = null
+        var pendingAssetLease: AssetReferenceLease? = null
         try {
             var authorizedBeforeCopy = true
             val imported = assets.importPlatformMedia(maxBytes) { output ->
@@ -49,6 +51,7 @@ internal class PlatformInboundMediaReader(private val assets: PrivateAssetStore)
             }
             if (imported is PlatformAssetImportResult.Stored) {
                 pendingAssetPath = imported.asset.relativePath
+                pendingAssetLease = imported.asset.referenceLease
             }
             if (!authorizedBeforeCopy || !stillAuthorized()) return PlatformInboundImageResult.Unauthorized
 
@@ -59,6 +62,7 @@ internal class PlatformInboundMediaReader(private val assets: PrivateAssetStore)
                         PlatformInboundImageResult.Rejected(PlatformInboundImageResult.Status.UNSUPPORTED)
                     } else {
                         pendingAssetPath = null
+                        pendingAssetLease = null
                         PlatformInboundImageResult.Stored(imported.asset, mediaType)
                     }
                 }
@@ -72,6 +76,7 @@ internal class PlatformInboundMediaReader(private val assets: PrivateAssetStore)
             }
         } finally {
             withContext(NonCancellable) {
+                pendingAssetLease?.close()
                 pendingAssetPath?.let { assets.delete(it) }
             }
         }

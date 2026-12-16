@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="elym_persona_basic_information">Basic info</string>
+    <string name="elym_persona_images">Images</string>
+    <string name="elym_persona_usage">Usage</string>
+</resources>

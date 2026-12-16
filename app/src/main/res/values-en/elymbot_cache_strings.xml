@@ -1,0 +1,25 @@
+<resources>
+    <string name="cache_title">Storage and cache</string>
+    <string name="cache_total">Reclaimable cache</string>
+    <string name="cache_busy">Working…</string>
+    <string name="cache_unavailable">Unavailable</string>
+    <string name="cache_partial">Measured %1$s</string>
+    <string name="cache_clean">Clear cache</string>
+    <string name="cache_clean_failed">Cleanup failed</string>
+    <string name="cache_done">Freed %1$s</string>
+    <string name="cache_some_failed">Partial cleanup · Freed %1$s</string>
+    <string name="cache_retry">Measure again</string>
+    <string name="cache_details">Reclaimable by category</string>
+    <string name="cache_measure_failed">Measurement failed</string>
+    <string name="cache_protected">Protected resources</string>
+    <string name="cache_count">%1$d · %2$s</string>
+    <string name="cache_container">Container logs</string>
+    <string name="cache_directory">Plugin directory index</string>
+    <string name="cache_temp">Container temporary files</string>
+    <string name="cache_downloads">Downloads</string>
+    <string name="cache_tools">Tool results</string>
+    <string name="cache_events">Runtime logs</string>
+    <string name="cache_media">Media</string>
+    <string name="cache_exports">Diagnostic exports</string>
+    <string name="cache_other">Other cache</string>
+</resources>

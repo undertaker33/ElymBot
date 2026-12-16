@@ -3,6 +3,7 @@ agp = "9.5.1"
 kotlin = "2.4.21"
 compose-bom = "2026.09.00"
 activity = "1.13.0"
+appcompat = "1.7.0"
 core-splashscreen = "1.2.0"
 android-compileSdk = "37"
 android-targetSdk = "37"
@@ -22,9 +23,11 @@ androidx-work = "2.9.1"
 zxing = "3.5.3"
 commons-compress = "1.28.0"
 xz = "1.10"
+re2j = "1.8"
 
 [libraries]
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
+androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "appcompat" }
 androidx-core-splashscreen = { module = "androidx.core:core-splashscreen", version.ref = "core-splashscreen" }
 androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose-bom" }
 androidx-compose-foundation-layout = { module = "androidx.compose.foundation:foundation-layout" }
@@ -51,6 +54,7 @@ junit = { module = "junit:junit", version.ref = "junit" }
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 commons-compress = { module = "org.apache.commons:commons-compress", version.ref = "commons-compress" }
 xz = { module = "org.tukaani:xz", version.ref = "xz" }
+re2j = { module = "com.google.re2j:re2j", version.ref = "re2j" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

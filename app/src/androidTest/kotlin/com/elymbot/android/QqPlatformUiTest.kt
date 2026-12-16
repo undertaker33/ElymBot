@@ -1,5 +1,6 @@
 package com.elymbot.android
 
+import com.elymbot.core.contract.PlatformLoginException.Reason
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -10,6 +11,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -56,6 +59,7 @@ import com.elymbot.android.ui.PluginManagementState
 import com.elymbot.android.ui.PluginRuntimeAvailability
 import com.elymbot.android.ui.PluginTrustConfigurationStatus
 import com.elymbot.android.ui.ProbeStatus
+import com.elymbot.android.ui.QqPlatformAutoLoginSettingsUiState
 import com.elymbot.android.ui.QqPlatformCommandSettingsUiState
 import com.elymbot.android.ui.QqPlatformPage
 import com.elymbot.android.ui.QqPlatformSettingsUiState
@@ -67,6 +71,7 @@ import com.elymbot.core.contract.PlatformLoginChallenge
 import com.elymbot.core.contract.PlatformQrMatrix
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
 import com.elymbot.core.contract.QqDirectoryEntry
 import com.elymbot.core.contract.QqDirectoryFailure
 import com.elymbot.core.contract.QqDirectoryResult
@@ -128,6 +133,89 @@ class QqPlatformUiTest {
         compose.onNodeWithText(label(R.string.elym_platform_find_plugins)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.elym_guide_activate_persona)).performClick()
         compose.onNodeWithContentDescription(label(R.string.elym_create_persona)).assertIsDisplayed()
+    }
+
+    @Test
+    fun manualLoginWaitUsesLoginActionWhileQrWaitKeepsRefresh() {
+        val runtime = mutableStateOf(PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN))
+        val requested = AtomicReference<String?>(null)
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult {
+                    requested.set("$sessionId:$pluginId")
+                    return PlatformUiActionResult.Completed
+                }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false) {
+                    QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active, runtime.value),
+                        current = true, back = {}, onPlugins = null)
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.elym_qq_waiting_manual_login)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_refresh_login)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.elym_qq_login)).performClick()
+        compose.waitUntil("manual login is requested", timeoutMillis = 5_000) { requested.get() != null }
+        assertEquals("main:$QqPluginId", requested.get())
+
+        compose.runOnIdle {
+            runtime.value = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN, progressPercent = 100)
+        }
+        compose.onNodeWithText(label(R.string.elym_qq_waiting_login)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_refresh_login)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_login)).assertDoesNotExist()
+
+        compose.runOnIdle {
+            runtime.value = PlatformRuntimeState(
+                PlatformRuntimePhase.WAITING_FOR_LOGIN,
+                progressPercent = 100,
+                loginChallenge = PlatformLoginChallenge(PlatformQrMatrix.copyOf(21, List(21 * 21) { it % 9 == 0 })),
+            )
+        }
+        compose.onNodeWithContentDescription(label(R.string.elym_qq_login_qr)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_qq_refresh_login)).assertIsDisplayed()
+    }
+
+    @Test
+    fun manualLoginShowsSpecificRejectionAndOnlyKnownDelay() {
+        val requests = AtomicInteger()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult =
+                    when (requests.incrementAndGet()) {
+                        1 -> PlatformUiActionResult.Rejected(PlatformUiFailure.LoginFailed, Reason.COOLDOWN, 12)
+                        2 -> PlatformUiActionResult.Rejected(PlatformUiFailure.LoginFailed, Reason.ACCESS_DENIED)
+                        else -> PlatformUiActionResult.Rejected(PlatformUiFailure.LoginFailed)
+                    }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false) {
+                    QqPlatformPage(
+                        model, "main", PlatformConnectionState(
+                            QqPluginId, true, PlatformAvailability.Active,
+                            PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN),
+                        ), current = true, back = {}, onPlugins = null,
+                    )
+                }
+            }
+        }
+        val login = compose.onNodeWithText(label(R.string.elym_qq_login))
+        val close = compose.onNodeWithText(label(R.string.elym_close))
+        val timed = compose.activity.resources.getQuantityString(R.plurals.elym_qq_login_retry_after, 12, 12)
+        login.performScrollTo().performClick()
+        compose.onNodeWithText(timed).assertIsDisplayed()
+        close.performClick()
+        login.performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.elym_qq_login_access_denied)).assertIsDisplayed()
+        close.performClick()
+        login.performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.elym_qq_login_failed)).assertIsDisplayed()
+        assertEquals(3, requests.get())
     }
 
     @Test
@@ -428,6 +516,177 @@ class QqPlatformUiTest {
             )
             assertEquals(rules, policy.value.snapshot)
         }
+    }
+
+    @Test
+    fun autoLoginSwitchRequiresCapabilityFollowsPersistentSnapshotAndTracksRevisionAndInstallation() {
+        data class AutoLoginRequest(
+            val sessionId: String,
+            val installation: ToolInstallationIdentity,
+            val revision: Long,
+            val enabled: Boolean,
+        )
+
+        val identity1 = ToolInstallationIdentity(QqPluginId, "test-installation-1")
+        val identity2 = ToolInstallationIdentity(QqPluginId, "test-installation-2")
+        val rules = QqPlatformSettingsSnapshot(3, QqPlatformSettings())
+        val commandSnapshot = QqPlatformCommandSettingsSnapshot(7, QqPlatformCommandSettings())
+        val staleInitial = QqAutoLoginSettingsSnapshot(revision = 5, enabled = true)
+        var currentIdentity = identity1
+        var stored = QqAutoLoginSettingsSnapshot(revision = 6, enabled = true)
+        val policy = MutableStateFlow(
+            QqPlatformSettingsUiState(
+                available = true,
+                snapshot = rules,
+                commandSettings = QqPlatformCommandSettingsUiState(identity1, commandSnapshot),
+                autoLoginSettings = null,
+            ),
+        )
+        val requests = mutableListOf<AutoLoginRequest>()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override suspend fun updateQqAutoLoginSettings(
+                    sessionId: String,
+                    expectedInstallation: ToolInstallationIdentity,
+                    expectedRevision: Long,
+                    enabled: Boolean,
+                ): PlatformUiActionResult {
+                    requests += AutoLoginRequest(sessionId, expectedInstallation, expectedRevision, enabled)
+                    val accepted = expectedInstallation == currentIdentity && expectedRevision == stored.revision
+                    if (accepted) stored = QqAutoLoginSettingsSnapshot(expectedRevision + 1, enabled)
+                    policy.value = policy.value.copy(
+                        autoLoginSettings = QqPlatformAutoLoginSettingsUiState(currentIdentity, stored),
+                    )
+                    return if (accepted) PlatformUiActionResult.Completed
+                    else PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
+                }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false) {
+                    QqPlatformPage(
+                        model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
+                        current = true, back = {}, onPlugins = null,
+                        policyState = policy.collectAsState().value,
+                    )
+                }
+            }
+        }
+
+        val denied = compose.onNodeWithContentDescription(label(R.string.elym_qq_reply_permission_denied))
+        val autoLogin = compose.onNodeWithContentDescription(label(R.string.elym_qq_auto_login))
+        compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).performScrollTo().assertIsDisplayed()
+        denied.performScrollTo().assertIsDisplayed()
+        autoLogin.assertDoesNotExist()
+
+        compose.runOnIdle {
+            policy.value = policy.value.copy(
+                autoLoginSettings = QqPlatformAutoLoginSettingsUiState(identity1, staleInitial),
+            )
+        }
+        autoLogin.performScrollTo().assertIsDisplayed().assertIsOn()
+        val deniedBounds = denied.getUnclippedBoundsInRoot()
+        val autoLoginBounds = autoLogin.getUnclippedBoundsInRoot()
+        assertTrue(deniedBounds.bottom <= autoLoginBounds.top)
+
+        autoLogin.performClick()
+        compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_close)).performClick()
+        autoLogin.performScrollTo().assertIsOn()
+
+        autoLogin.performClick()
+        autoLogin.performScrollTo().assertIsOff()
+
+        compose.runOnIdle {
+            currentIdentity = identity2
+            stored = QqAutoLoginSettingsSnapshot(revision = 1, enabled = false)
+            policy.value = policy.value.copy(
+                commandSettings = null,
+                autoLoginSettings = QqPlatformAutoLoginSettingsUiState(identity2, stored),
+            )
+        }
+        autoLogin.performScrollTo().assertIsDisplayed().assertIsOff()
+        autoLogin.performClick()
+        autoLogin.performScrollTo().assertIsOn()
+
+        compose.runOnIdle {
+            policy.value = policy.value.copy(available = false)
+        }
+        compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).assertDoesNotExist()
+        autoLogin.performScrollTo().assertIsDisplayed().assertIsOn().assertIsEnabled()
+        compose.runOnIdle {
+            policy.value = policy.value.copy(autoLoginSettings = null)
+        }
+        autoLogin.assertDoesNotExist()
+
+        compose.runOnIdle {
+            assertEquals(
+                listOf(
+                    AutoLoginRequest("main", identity1, 5L, false),
+                    AutoLoginRequest("main", identity1, 6L, false),
+                    AutoLoginRequest("main", identity2, 1L, true),
+                ),
+                requests,
+            )
+        }
+    }
+
+    @Test
+    fun autoLoginSwitchDeduplicatesInFlightSubmitAndKeepsHostSnapshotOnRejection() {
+        val identity = ToolInstallationIdentity(QqPluginId, "test-installation")
+        val initial = QqAutoLoginSettingsSnapshot(revision = 2, enabled = true)
+        val policy = MutableStateFlow(
+            QqPlatformSettingsUiState(
+                available = false,
+                autoLoginSettings = QqPlatformAutoLoginSettingsUiState(identity, initial),
+            ),
+        )
+        val pendingResult = CompletableDeferred<PlatformUiActionResult>()
+        val requestCount = AtomicInteger()
+        val lastEnabled = AtomicReference<Boolean?>()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override suspend fun updateQqAutoLoginSettings(
+                    sessionId: String,
+                    expectedInstallation: ToolInstallationIdentity,
+                    expectedRevision: Long,
+                    enabled: Boolean,
+                ): PlatformUiActionResult {
+                    assertEquals("main", sessionId)
+                    assertEquals(identity, expectedInstallation)
+                    assertEquals(initial.revision, expectedRevision)
+                    lastEnabled.set(enabled)
+                    requestCount.incrementAndGet()
+                    return pendingResult.await()
+                }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false) {
+                    QqPlatformPage(
+                        model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
+                        current = true, back = {}, onPlugins = null,
+                        policyState = policy.collectAsState().value,
+                    )
+                }
+            }
+        }
+
+        val autoLogin = compose.onNodeWithContentDescription(label(R.string.elym_qq_auto_login))
+        autoLogin.performScrollTo().assertIsDisplayed().assertIsOn().assertIsEnabled().performClick()
+        compose.waitUntil("auto-login request is in flight", timeoutMillis = 5_000) { requestCount.get() == 1 }
+
+        autoLogin.assertIsOn().assertIsNotEnabled()
+        assertEquals(false, lastEnabled.get())
+        assertEquals(1, requestCount.get())
+
+        pendingResult.complete(PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable))
+        compose.onNodeWithText(label(R.string.elym_qq_settings_unavailable)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_close)).performClick()
+        autoLogin.performScrollTo().assertIsOn().assertIsEnabled()
+        assertEquals(1, requestCount.get())
     }
 
     @Test

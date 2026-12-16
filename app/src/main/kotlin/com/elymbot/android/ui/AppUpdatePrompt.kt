@@ -108,16 +108,17 @@ internal fun AppUpdatePrompt(
         }
     }
 
+    val installedVersionInfo = rememberInstalledVersionInfo()
     val transferProgress = update.transferProgress
     val transferActive = downloading || transferProgress != null
-    val currentVersionLabel = update.installedVersionName?.takeIf { it.isNotBlank() }?.let {
-        formatFullVersionLabel(
-            versionName = it,
-            versionCode = update.installedVersionCode,
-            releaseChannel = BuildConfig.RELEASE_CHANNEL,
-            isDebug = BuildConfig.DEBUG,
-        )
-    }
+    val currentVersionLabel = resolveCurrentVersionLabel(
+        installedVersionName = update.installedVersionName,
+        installedVersionCode = update.installedVersionCode,
+        fallbackVersionName = installedVersionInfo?.versionName,
+        fallbackVersionCode = installedVersionInfo?.versionCode,
+        releaseChannel = BuildConfig.RELEASE_CHANNEL,
+        isDebug = BuildConfig.DEBUG,
+    )
     val activeCandidate = candidate ?: update.availableUpdate?.takeIf {
         manualOpen && update.status == AppUpdateUiStatus.UpdateAvailable
     }
@@ -230,6 +231,11 @@ internal fun AppUpdatePrompt(
             }
 
             activeCandidate != null -> {
+                val candidateVersionLabel = formatUpdateCandidateVersionLabel(
+                    versionName = activeCandidate.versionName,
+                    versionCode = activeCandidate.versionCode,
+                    releaseChannel = BuildConfig.RELEASE_CHANNEL,
+                )
                 Group {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
@@ -249,7 +255,7 @@ internal fun AppUpdatePrompt(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = stringResource(R.string.elym_about_version, activeCandidate.versionName),
+                                text = stringResource(R.string.elym_about_version, candidateVersionLabel),
                                 color = Accent,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -271,7 +277,7 @@ internal fun AppUpdatePrompt(
                                 transferProgress?.phaseLabelRes(isUpdate = true)
                                     ?: R.string.elym_update_downloading_verifying,
                             ),
-                            versionTag = activeCandidate.versionName,
+                            versionTag = candidateVersionLabel,
                             reduced = reduced,
                             transferProgress = transferProgress,
                         )
@@ -308,7 +314,7 @@ internal fun AppUpdatePrompt(
                 Group {
                     UpdateProgressPanel(
                         label = stringResource(R.string.elym_update_checking),
-                        versionTag = update.installedVersionName?.takeIf { it.isNotBlank() },
+                        versionTag = currentVersionLabel,
                         reduced = reduced,
                     )
                 }

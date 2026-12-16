@@ -3,6 +3,7 @@ package com.elymbot.core.contract
 import java.io.OutputStream
 import java.util.ArrayList
 import java.util.Collections
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /** A plugin that owns one host-managed messaging platform connection. */
@@ -42,6 +43,16 @@ interface PlatformRuntimeHost {
     ): PlatformGuestProcess
 }
 
+/** Optional per-start host signal for recovery from an unavailable default network. */
+interface PlatformNetworkRecoveryProvider {
+    /**
+     * A cold flow that emits only when the default network changes from unavailable to available.
+     * Collecting it must observe no initial availability event, and cancellation must unregister
+     * any platform listener owned by that collection.
+     */
+    fun networkRestoredEvents(): Flow<Unit>
+}
+
 /** Host-owned process control without exposing Android or java.lang.Process types to a plugin. */
 interface PlatformGuestProcess {
     val isAlive: Boolean
@@ -55,6 +66,77 @@ fun interface PlatformInboundSink {
     /** The host rechecks active installation identity and route authorization before accepting. */
     suspend fun accept(message: PlatformInboundEnvelope): PlatformInboundResult
 }
+
+/** Whether normalized platform input came from a live event or a bounded history pull. */
+enum class PlatformInboundSource {
+    REAL_TIME,
+    BACKFILL,
+}
+
+/** Optional source-aware extension; legacy sinks continue to receive live input through [accept]. */
+interface PlatformInboundSourceAwareSink : PlatformInboundSink {
+    /**
+     * The host must recheck the active installation, authenticated account, route grants, and
+     * current policy before accepting each item. A BACKFILL revision must match the policy snapshot
+     * used to fetch it. BACKFILL is context only and must never trigger an Agent turn.
+     *
+     * Any plugin media source lease used to resolve references in [message] must remain active
+     * until this call returns so the host can copy referenced media into host-owned storage.
+     */
+    suspend fun accept(
+        message: PlatformInboundEnvelope,
+        source: PlatformInboundSource,
+        policyRevision: String?,
+    ): PlatformInboundResult
+
+    /** Existing plugin code keeps the original live-input call shape. */
+    override suspend fun accept(message: PlatformInboundEnvelope): PlatformInboundResult =
+        accept(message, PlatformInboundSource.REAL_TIME, policyRevision = null)
+
+    /** Explicit history-pull entry point; callers cannot omit the snapshot revision. */
+    suspend fun acceptBackfill(
+        message: PlatformInboundEnvelope,
+        policyRevision: String,
+    ): PlatformInboundResult {
+        require(policyRevision.isNotBlank()) { "Backfill policy revision must not be blank" }
+        require(message.processing == PlatformInboundProcessing.CONTEXT_ONLY) {
+            "Backfill input must be context only"
+        }
+        require(message.historyVisibility != PlatformHistoryVisibility.GROUP_MEMBER) {
+            "Backfill input cannot use member-only history visibility"
+        }
+        return accept(message, PlatformInboundSource.BACKFILL, policyRevision)
+    }
+}
+
+/** Optional host capability used by plugins that can fetch bounded platform history. */
+interface PlatformHistoryScopeProvider {
+    /** Returns the authorized scopes for the host-verified account and current policy snapshot. */
+    suspend fun historyScopeSnapshot(): PlatformHistoryScopeSnapshot
+}
+
+/** A point-in-time view of routes the host currently permits for a history pull. */
+data class PlatformHistoryScopeSnapshot(
+    /** Verified by the host; plugins must match it to the account authenticated by the platform. */
+    val verifiedAccountId: String,
+    /** Opaque current binding/policy revision that must accompany each accepted backfill item. */
+    val policyRevision: String,
+    /** Only explicitly authorized private routes and public-history group routes. */
+    val scopes: List<PlatformHistoryScope>,
+)
+
+/** One host-authorized route that a platform adapter may query for bounded history. */
+data class PlatformHistoryScope(
+    /** Canonical host route, not a platform-supplied or plugin-constructed authorization claim. */
+    val route: MessageRoute,
+    val historyVisibility: PlatformHistoryVisibility,
+    /** Owner peer ID for a bound private route; null for public group history. */
+    val privatePeerId: String? = null,
+    /** Last message ID delivered as a reply by the verified account, if one is known. */
+    val lastOwnReplyMessageId: String? = null,
+    /** Optional sequence form of [lastOwnReplyMessageId] for APIs that support it. */
+    val lastOwnReplyMessageSequence: Long? = null,
+)
 
 /** Normalized input plus the platform policy outcome needed by the host's history boundary. */
 data class PlatformInboundEnvelope(
@@ -212,6 +294,11 @@ enum class PlatformRuntimeFailureReason {
     CONNECTION,
     PROTOCOL,
     INTERNAL,
+}
+
+/** A manual login operation was rejected. Only a known cooldown carries a delay, rounded up. */
+class PlatformLoginException(val reason: Reason, val retryAfterSeconds: Long? = null) : Exception() {
+    enum class Reason { COOLDOWN, STORAGE, BUSY, NOT_READY, RATE_LIMITED, ACCESS_DENIED, REJECTED, UNKNOWN }
 }
 
 sealed interface PlatformMediaReadResult {

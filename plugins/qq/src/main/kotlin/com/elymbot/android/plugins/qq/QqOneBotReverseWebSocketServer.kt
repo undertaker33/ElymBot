@@ -73,8 +73,13 @@ internal class QqOneBotReverseWebSocketServer(
         if (acceptJob?.isActive == true) return
         require(eventQueueCapacity > 0)
         val listeningSocket = ServerSocket()
-        listeningSocket.reuseAddress = true
-        listeningSocket.bind(InetSocketAddress(InetAddress.getByName(LOOPBACK_HOST), port), 1)
+        try {
+            listeningSocket.reuseAddress = true
+            listeningSocket.bind(InetSocketAddress(InetAddress.getByName(LOOPBACK_HOST), port), 1)
+        } catch (failure: Throwable) {
+            runCatching { listeningSocket.close() }
+            throw failure
+        }
         serverSocket = listeningSocket
         acceptJob = runtimeScope.launch(Dispatchers.IO) {
             while (isActive) {
@@ -90,9 +95,14 @@ internal class QqOneBotReverseWebSocketServer(
         }
     }
 
-    suspend fun sendAction(action: String, params: JsonObject): QqOneBotActionResult {
-        val connection = currentConnection?.takeIf { it.isOpen } ?: return QqOneBotActionResult.NotConnected
-        val revision = currentConnectionRevision
+    suspend fun sendAction(action: String, params: JsonObject, expectedRevision: Long? = null): QqOneBotActionResult {
+        val (connection, revision) = synchronized(this) {
+            if (expectedRevision != null && expectedRevision != currentConnectionRevision) {
+                return QqOneBotActionResult.NotConnected
+            }
+            val current = currentConnection?.takeIf { it.isOpen } ?: return QqOneBotActionResult.NotConnected
+            current to currentConnectionRevision
+        }
         val result = connection.sendAction(action, params)
         return if (currentConnection === connection && connection.isOpen && currentConnectionRevision == revision) {
             result

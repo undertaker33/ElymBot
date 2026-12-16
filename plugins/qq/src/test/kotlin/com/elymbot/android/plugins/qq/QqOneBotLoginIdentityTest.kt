@@ -8,17 +8,15 @@ import org.junit.Test
 
 class QqOneBotLoginIdentityTest {
     @Test
-    fun resolvesLoggedInAccountFromAuthenticatedOneBotWhenWebUiHasNoUin() {
+    fun rejectsLoggedInAccountWhenWebUiHasNoUin() {
         val login = QqNapCatLoginStatus(isLoggedIn = true, qrContent = null, accountId = null, coreReady = true)
 
-        assertEquals(
-            "12345678901234567890",
+        assertNull(
             login.resolveAccountId(
                 response("""{"status":"ok","retcode":0,"data":{"user_id":12345678901234567890}}"""),
             ),
         )
-        assertEquals(
-            "12345678901234567890",
+        assertNull(
             login.resolveAccountId(
                 response("""{"status":"ok","retcode":0,"data":{"user_id":"12345678901234567890"}}"""),
             ),

@@ -168,6 +168,9 @@ internal class AppHostManagementUiService(
         PluginManagementActionResult.Completed
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (_: PluginPlatformStopException) {
+        publishPluginManagementState()
+        PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
     } catch (_: Exception) {
         PluginManagementActionResult.Rejected(PluginManagementFailure.PluginNotInstalled)
     }
@@ -182,6 +185,9 @@ internal class AppHostManagementUiService(
         else PluginManagementActionResult.Rejected(PluginManagementFailure.UninstallCleanupPending)
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (_: PluginPlatformStopException) {
+        publishPluginManagementState()
+        PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
     } catch (_: Exception) {
         PluginManagementActionResult.Rejected(PluginManagementFailure.PluginNotInstalled)
     }

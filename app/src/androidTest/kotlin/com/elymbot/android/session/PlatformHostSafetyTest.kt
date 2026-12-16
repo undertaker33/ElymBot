@@ -14,9 +14,13 @@ import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PlatformAssetImportResult
 import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.android.data.PlatformInboundSegmentEntity
+import com.elymbot.android.data.PlatformOwnerBindingEntity
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.PlatformTurnRouteEntity
+import com.elymbot.android.data.TurnEntity
+import com.elymbot.android.ui.PlatformUiActionResult
+import com.elymbot.android.ui.PlatformUiFailure
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.CommandParseResult
@@ -54,6 +58,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -75,6 +80,27 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PlatformHostSafetyTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun ownerBindingsRemainScopedToInstallationAndAccount() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries().build()
+        val routes = database.platformRouteDao()
+        val first = PlatformOwnerBindingEntity("qq", "instance-1", "qq", "account-a", "private:a", "a", updatedAtEpochMillis = 1)
+        val second = PlatformOwnerBindingEntity("qq", "instance-1", "qq", "account-b", "private:b", "b", updatedAtEpochMillis = 1)
+        try {
+            routes.upsertOwnerBinding(first)
+            routes.upsertOwnerBinding(second)
+            assertEquals(first, routes.getOwnerBinding("qq", "instance-1", "account-a"))
+            assertEquals(second, routes.getOwnerBinding("qq", "instance-1", "account-b"))
+            assertNull(routes.getOwnerBinding("qq", "instance-2", "account-a"))
+            routes.deleteOwnerBinding("qq", "instance-1", "account-b")
+            assertEquals(first, routes.getOwnerBinding("qq", "instance-1", "account-a"))
+            assertNull(routes.getOwnerBinding("qq", "instance-1", "account-b"))
+        } finally {
+            database.close()
+        }
+    }
 
     @Test
     fun qqMemberOriginAuthorizesPlainGroupTargetAndKeepsReferenceOnTarget() {
@@ -140,7 +166,7 @@ class PlatformHostSafetyTest {
             }
 
             assertTrue(settings.settings.value.settings.allowedPrivateUserIds.isEmpty())
-            assertEquals(null, database.platformRouteDao().getOwnerBinding("qq"))
+            assertEquals(null, database.platformRouteDao().getOwnerBinding("qq", "instance-1", "bot-account"))
         } finally {
             withContext(NonCancellable) {
                 serviceJob.cancelAndJoin()
@@ -185,9 +211,162 @@ class PlatformHostSafetyTest {
             }
 
             assertTrue("The uncertain permission remains in plugin state", "owner-user" in settings.settings.value.settings.allowedPrivateUserIds)
-            val binding = database.platformRouteDao().getOwnerBinding("qq")
+            val binding = database.platformRouteDao().getOwnerBinding("qq", "instance-1", "bot-account")
             assertFalse(binding?.ownerBound ?: true)
             assertTrue(binding?.autoGrantedPrivatePermission ?: false)
+        } finally {
+            withContext(NonCancellable) {
+                serviceJob.cancelAndJoin()
+                database.close()
+                assetsRoot.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun qqAutoLoginActionRequiresMainSessionAndReportsUnavailableRuntime() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val assetsRoot = File(context.cacheDir, "qq-auto-login-host-safety-${System.nanoTime()}")
+        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
+        database.personaDao().insert(
+            PersonaEntity(
+                id = "qq-auto-login-persona-${System.nanoTime()}",
+                name = "QQ auto-login host test",
+                description = "",
+                tagsValue = "",
+                prompt = "",
+                favorite = false,
+                coverPath = null,
+                atlasTile = 0,
+                coverX = 0.5f,
+                coverY = 0.5f,
+                avatarX = 0.5f,
+                avatarY = 0.5f,
+                sortOrder = Int.MIN_VALUE,
+            ),
+        )
+        repository.initialize()
+        val serviceJob = SupervisorJob()
+        val service = ElymBotSessionService(
+            context = context,
+            repository = repository,
+            connectionProvider = RoomModelServiceConnectionProvider(repository),
+            modelGateway = UnusedModelGateway,
+            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
+            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+            scope = CoroutineScope(serviceJob + Dispatchers.IO),
+        )
+
+        try {
+            val identity = ToolInstallationIdentity("qq", "expected-installation")
+            val main = requireNotNull(database.conversationDao().getMain())
+            val dedicatedSessionId = service.newSession(main.personaId)
+            assertEquals(
+                PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession),
+                service.updateQqAutoLoginSettings(
+                    sessionId = dedicatedSessionId,
+                    expectedInstallation = identity,
+                    expectedRevision = 0,
+                    enabled = false,
+                ),
+            )
+            assertEquals(
+                PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable),
+                service.updateQqAutoLoginSettings(
+                    sessionId = main.id,
+                    expectedInstallation = identity,
+                    expectedRevision = 0,
+                    enabled = false,
+                ),
+            )
+        } finally {
+            withContext(NonCancellable) {
+                serviceJob.cancelAndJoin()
+                database.close()
+                assetsRoot.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun resolveSessionOwnerUsesAccessiblePersistedSessionAndPersona() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val assetsRoot = File(context.cacheDir, "session-owner-lookup-${System.nanoTime()}")
+        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
+        val serviceJob = SupervisorJob()
+        val service = ElymBotSessionService(
+            context = context,
+            repository = repository,
+            connectionProvider = RoomModelServiceConnectionProvider(repository),
+            modelGateway = UnusedModelGateway,
+            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
+            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
+            scope = CoroutineScope(serviceJob + Dispatchers.IO),
+        )
+
+        try {
+            assertNull(service.resolveSessionOwner("main"))
+            val ownerId = service.savePersona(
+                com.elymbot.android.ui.PersonaCard(name = "Session owner test"),
+            )
+            val dedicatedSessionId = service.newSession(ownerId)
+            assertEquals(ownerId, service.resolveSessionOwner("main"))
+            assertEquals(ownerId, service.resolveSessionOwner(dedicatedSessionId))
+            assertNull(service.resolveSessionOwner("missing-session"))
+
+            val unsupportedSessionId = "unsupported-session-${System.nanoTime()}"
+            database.conversationDao().insert(
+                ConversationEntity(
+                    id = unsupportedSessionId,
+                    kind = "UNSUPPORTED",
+                    personaId = ownerId,
+                    title = null,
+                    mainKey = null,
+                    currentCheckpointId = "unused-checkpoint",
+                    nextTurnSequence = 1,
+                    unread = false,
+                    createdAt = 1,
+                    lastActivityAt = 1,
+                ),
+            )
+            assertNull(service.resolveSessionOwner(unsupportedSessionId))
+
+            val invalidDedicatedId = "invalid-dedicated-session-${System.nanoTime()}"
+            database.conversationDao().insert(
+                ConversationEntity(
+                    id = invalidDedicatedId,
+                    kind = "DEDICATED",
+                    personaId = ownerId,
+                    title = null,
+                    mainKey = "unexpected-main-key",
+                    currentCheckpointId = "unused-checkpoint",
+                    nextTurnSequence = 1,
+                    unread = false,
+                    createdAt = 1,
+                    lastActivityAt = 1,
+                ),
+            )
+            assertNull(service.resolveSessionOwner(invalidDedicatedId))
+
+            database.conversationDao().insert(
+                ConversationEntity(
+                    id = "duplicate-main-${System.nanoTime()}",
+                    kind = "MAIN",
+                    personaId = ownerId,
+                    title = null,
+                    mainKey = null,
+                    currentCheckpointId = "unused-checkpoint",
+                    nextTurnSequence = 1,
+                    unread = false,
+                    createdAt = 1,
+                    lastActivityAt = 1,
+                ),
+            )
+            assertNull(service.resolveSessionOwner("main"))
         } finally {
             withContext(NonCancellable) {
                 serviceJob.cancelAndJoin()
@@ -230,16 +409,20 @@ class PlatformHostSafetyTest {
                 PlatformMediaReadResult.Copied("application/octet-stream", imageBytes.size.toLong())
             }
             assertTrue(stored is PlatformAssetImportResult.Stored)
-            val relativePath = (stored as PlatformAssetImportResult.Stored).asset.relativePath
+            val storedAsset = (stored as PlatformAssetImportResult.Stored).asset
+            val relativePath = storedAsset.relativePath
             assertTrue(assets.file(relativePath).readBytes().contentEquals(imageBytes))
             assertEquals("image/png", detectPlatformImageMimeType(assets.file(relativePath)))
+            storedAsset.referenceLease?.close()
 
             val forgedImage = assets.importPlatformMedia(maxBytes = 4) { output ->
                 output.write(byteArrayOf(5, 6, 7, 8))
                 PlatformMediaReadResult.Copied("image/png", 4)
             }
             assertTrue(forgedImage is PlatformAssetImportResult.Stored)
-            val forgedPath = (forgedImage as PlatformAssetImportResult.Stored).asset.relativePath
+            val forgedAsset = (forgedImage as PlatformAssetImportResult.Stored).asset
+            val forgedPath = forgedAsset.relativePath
+            forgedAsset.referenceLease?.close()
             assertNull(detectPlatformImageMimeType(assets.file(forgedPath)))
             assets.delete(forgedPath)
 
@@ -255,6 +438,137 @@ class PlatformHostSafetyTest {
             assertEquals(1, root.walkTopDown().count { it.isFile })
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cleanupCannotDeleteAnAssetAcrossTheCopyToRoomReferenceWindow() = runBlocking {
+        val root = File(context.cacheDir, "platform-media-cleanup-race-${System.nanoTime()}")
+        val assets = PrivateAssetStore(context, root = root)
+        val cleanupSnapshotBeforeImport = assets.beginCleanupSnapshot()
+        val copyStarted = CompletableDeferred<Unit>()
+        val finishCopy = CompletableDeferred<Unit>()
+        val bytes = byteArrayOf(1, 3, 5, 7)
+
+        try {
+            val importing = async(Dispatchers.IO) {
+                assets.importPlatformMedia(maxBytes = bytes.size.toLong()) { output ->
+                    output.write(bytes)
+                    copyStarted.complete(Unit)
+                    finishCopy.await()
+                    PlatformMediaReadResult.Copied("image/png", bytes.size.toLong())
+                }
+            }
+            copyStarted.await()
+            assets.removeUnreferenced(emptySet(), expectedGeneration = cleanupSnapshotBeforeImport)
+            assertEquals(1, root.walkTopDown().count { it.isFile })
+
+            finishCopy.complete(Unit)
+            val stored = importing.await() as PlatformAssetImportResult.Stored
+            val asset = stored.asset
+            val assetFile = assets.file(asset.relativePath)
+            assertTrue(assetFile.exists())
+
+            val referencedSnapshot = assets.beginCleanupSnapshot()
+            assets.removeUnreferenced(setOf(asset.relativePath), expectedGeneration = referencedSnapshot)
+            assertTrue(assetFile.exists())
+
+            asset.referenceLease?.close()
+            val stillReferencedSnapshot = assets.beginCleanupSnapshot()
+            assets.removeUnreferenced(setOf(asset.relativePath), expectedGeneration = stillReferencedSnapshot)
+            assertTrue(assetFile.exists())
+
+            val unreferencedSnapshot = assets.beginCleanupSnapshot()
+            assets.removeUnreferenced(emptySet(), expectedGeneration = unreferencedSnapshot)
+            assertFalse(assetFile.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runningPlatformTurnUsesInboxReceivedTimeAndIgnoresOlderSameSequenceRows() = runBlocking {
+        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val persona = PersonaEntity(
+                id = "timestamp-persona",
+                name = "Timestamp persona",
+                description = "",
+                tagsValue = "",
+                prompt = "",
+                favorite = false,
+                coverPath = null,
+                atlasTile = 0,
+                coverX = 0f,
+                coverY = 0f,
+                avatarX = 0f,
+                avatarY = 0f,
+                sortOrder = 0,
+            )
+            database.personaDao().insert(persona)
+            database.conversationDao().insert(
+                ConversationEntity(
+                    id = "timestamp-session",
+                    kind = "DEDICATED",
+                    personaId = persona.id,
+                    title = null,
+                    mainKey = null,
+                    currentCheckpointId = "timestamp-checkpoint",
+                    nextTurnSequence = 2,
+                    unread = false,
+                    createdAt = 1,
+                    lastActivityAt = 1,
+                ),
+            )
+            database.turnDao().insert(
+                TurnEntity(
+                    sessionId = "timestamp-session",
+                    sequence = 1,
+                    executionId = "timestamp-execution",
+                    attemptId = "timestamp-attempt",
+                    status = "RUNNING",
+                    startedAt = 500,
+                    finishedAt = null,
+                    personaId = persona.id,
+                    personaName = persona.name,
+                    personaPrompt = persona.prompt,
+                    primaryServiceId = null,
+                    primaryModelId = null,
+                    visionServiceId = null,
+                    visionModelId = null,
+                    failureKind = null,
+                    retryable = false,
+                ),
+            )
+            val oldInbox = timestampInbox(id = "old-inbox", status = "COMPLETED", receivedAt = 100)
+            val runningInbox = timestampInbox(id = "running-inbox", status = "RUNNING", receivedAt = 250)
+            database.platformRouteDao().insertInbound(oldInbox)
+            database.platformRouteDao().insertInbound(runningInbox)
+            database.platformRouteDao().insertTurnRoute(
+                PlatformTurnRouteEntity(
+                    sessionId = "timestamp-session",
+                    turnSequence = 1,
+                    pluginId = "qq",
+                    installationInstanceId = "timestamp-installation",
+                    channelId = "qq",
+                    accountId = "timestamp-account",
+                    conversationId = "private:timestamp-user",
+                    actorId = "timestamp-user",
+                    targetChannelId = "qq",
+                    targetConversationId = "private:timestamp-user",
+                    targetAccountId = "timestamp-account",
+                    targetActorId = "timestamp-user",
+                    referenceMessageId = null,
+                ),
+            )
+
+            assertEquals(250L, database.platformRouteDao().runningTriggeredTurnReceivedAt("timestamp-session", 1))
+            database.platformRouteDao().updateInboundStatus(runningInbox.id, "COMPLETED", 600)
+            assertEquals(null, database.platformRouteDao().runningTriggeredTurnReceivedAt("timestamp-session", 1))
+        } finally {
+            database.close()
         }
     }
 
@@ -329,6 +643,7 @@ class PlatformHostSafetyTest {
             val permitted = reader.copyImage(permittedHandle, reference, maxBytes = 1024) { authorized }
             assertTrue(permitted is PlatformInboundImageResult.Stored)
             assertEquals("image/png", (permitted as PlatformInboundImageResult.Stored).mediaType)
+            permitted.asset.referenceLease?.close()
             assets.delete(permitted.asset.relativePath)
             assertEquals(0, root.walkTopDown().count { it.isFile })
         } finally {
@@ -541,6 +856,32 @@ class PlatformHostSafetyTest {
             targetAccountId = requireNotNull(target.accountId),
             targetActorId = target.actorId.orEmpty(),
             referenceMessageId = "remote-message",
+        )
+
+    private fun timestampInbox(id: String, status: String, receivedAt: Long) =
+        PlatformInboundInboxEntity(
+            id = id,
+            pluginId = "qq",
+            installationInstanceId = "timestamp-installation",
+            channelId = "qq",
+            accountId = "timestamp-account",
+            conversationId = "private:timestamp-user",
+            actorId = "timestamp-user",
+            messageId = id,
+            sessionId = "timestamp-session",
+            processing = "TRIGGER_AGENT",
+            historyVisibility = "PRIVATE",
+            policyRevision = 1,
+            status = status,
+            text = "timestamp input",
+            targetChannelId = "qq",
+            targetConversationId = "private:timestamp-user",
+            targetAccountId = "timestamp-account",
+            targetActorId = "timestamp-user",
+            referenceMessageId = null,
+            turnSequence = 1,
+            receivedAtEpochMillis = receivedAt,
+            updatedAtEpochMillis = receivedAt,
         )
 
     private class PersistThenCancelSettingsHandle(

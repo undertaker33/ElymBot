@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="platform_message_notification_channel_name">会话通知</string>
+    <string name="platform_message_notification_channel_description">会话和定时任务的新动态。</string>
+    <string name="platform_message_notification_title">ElymBot</string>
+    <string name="platform_message_notification_conversation_title">%1$s · %2$s</string>
+    <string name="platform_message_notification_contact">联系人</string>
+    <string name="platform_message_notification_group">群聊</string>
+    <string name="platform_message_notification_group_sender">群成员</string>
+    <string name="platform_message_notification_scheduled_result">定时任务结果</string>
+    <string name="platform_message_notification_message_text">%1$s：%2$s</string>
+    <string name="platform_message_notification_new_message">新消息</string>
+    <string name="platform_message_notification_attachment_image">图片</string>
+    <string name="platform_message_notification_attachment_audio">音频</string>
+    <string name="platform_message_notification_attachment_video">视频</string>
+    <string name="platform_message_notification_attachment_file">文件</string>
+    <plurals name="platform_message_notification_count">
+        <item quantity="one">%d 条新动态</item>
+        <item quantity="other">%d 条新动态</item>
+    </plurals>
+</resources>

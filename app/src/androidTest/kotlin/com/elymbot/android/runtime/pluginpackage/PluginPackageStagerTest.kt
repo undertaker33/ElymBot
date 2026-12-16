@@ -4,6 +4,13 @@ import android.content.Context
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.core.contract.ToolRegistrationOwner
+import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.PlatformRuntimeHost
+import com.elymbot.core.contract.PlatformInboundSink
+import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.ToolSource
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -19,6 +26,11 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,6 +42,107 @@ import org.junit.runner.RunWith
 class PluginPackageStagerTest {
     private val context: Context
         get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test
+    fun platformStopMustSucceedBeforeReplacementDisableOrUninstall() = withPackageFixture { fixture ->
+        val packageFile = fixture.createPackage(readTestDex())
+        val update = fixture.createPackage(readTestDex(), version = "2.0.0")
+        val manager = PluginRuntimeManager(context)
+        runBlocking {
+            manager.restore { null }
+            val installed = manager.install(packageFile, fixture.expectation())
+            val identity = installed.installationIdentity
+            val probe = ProbePlatformHandle()
+            replaceActiveHandleForTest(manager, identity, probe)
+            val marker = File(context.filesDir, "plugin-packages/data/$PLUGIN_ID/retained-marker").apply { writeText("synthetic") }
+            try {
+                for (throws in listOf(false, true)) {
+                    probe.throws = throws
+                    for (operation in listOf<suspend () -> Unit>(
+                        { manager.install(update, fixture.expectation(version = "2.0.0")); Unit },
+                        { manager.disable(PLUGIN_ID); Unit },
+                        { manager.uninstall(PLUGIN_ID, deleteData = true); Unit },
+                    )) {
+                        probe.state.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED)
+                        val failure = runCatching { operation() }.exceptionOrNull()
+                        assertTrue(failure is PluginPlatformStopException)
+                        assertTrue(manager.isActive(identity))
+                        assertEquals(identity, manager.statusSnapshot().single { it.pluginId == PLUGIN_ID }.installationIdentity)
+                        assertTrue(marker.isFile)
+                        assertFalse(probe.closed)
+                    }
+                }
+                probe.throws = false
+                probe.stopGate = CompletableDeferred()
+                probe.stopEntered = CompletableDeferred()
+                val cancelledUninstall = async { manager.uninstall(PLUGIN_ID, deleteData = true) }
+                withTimeout(5_000) { probe.stopEntered.await() }
+                cancelledUninstall.cancelAndJoin()
+                assertTrue(manager.isActive(identity))
+                assertEquals(identity, manager.statusSnapshot().single { it.pluginId == PLUGIN_ID }.installationIdentity)
+                assertTrue(marker.isFile)
+                assertFalse(probe.closed)
+                probe.stopGate = CompletableDeferred()
+                probe.stopEntered = CompletableDeferred()
+                val disabling = async { manager.disable(PLUGIN_ID) }
+                withTimeout(5_000) { probe.stopEntered.await() }
+                assertFalse(manager.isActive(identity))
+                assertEquals(null, withTimeout(5_000) {
+                    manager.withActivePluginHandle(PLUGIN_ID, identity, PlatformPluginHandle::class.java) { true }
+                })
+                probe.stopGate?.complete(Unit)
+                val disabled = disabling.await()
+                assertFalse(disabled.enabled)
+                assertTrue(probe.closed)
+                assertTrue(marker.isFile)
+            } finally {
+                probe.stopGate?.complete(Unit)
+                runCatching { manager.uninstall(PLUGIN_ID, deleteData = true) }
+            }
+        }
+    }
+
+    private fun replaceActiveHandleForTest(
+        manager: PluginRuntimeManager,
+        identity: ToolInstallationIdentity,
+        handle: PlatformPluginHandle,
+    ) {
+        val field = PluginRuntimeManager::class.java.getDeclaredField("active").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val active = field.get(manager) as MutableMap<String, LoadedPluginRuntime>
+        val original = requireNotNull(active[identity.pluginId])
+        val replacement = LoadedPluginRuntime(
+            manifest = original.manifest, installationIdentity = identity,
+            packageDirectory = original.packageDirectory, dataDirectory = original.dataDirectory,
+            registrations = emptyList(), pluginHandle = handle, classLoader = original.classLoader,
+            optimizedDirectory = File(context.cacheDir, "synthetic-platform-optimized"),
+        )
+        original.close()
+        active[identity.pluginId] = replacement
+    }
+
+    private class ProbePlatformHandle : PlatformPluginHandle {
+        override val platformId = PLUGIN_ID
+        override val toolSources: List<ToolSource> = emptyList()
+        override val state = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.CONNECTED))
+        var throws = false
+        var closed = false
+        var stopGate: CompletableDeferred<Unit>? = null
+        var stopEntered = CompletableDeferred<Unit>()
+        override suspend fun stop() {
+            stopEntered.complete(Unit)
+            stopGate?.await()
+            if (throws) throw IllegalStateException("Synthetic stop failure")
+            state.value = PlatformRuntimeState(if (stopGate == null) PlatformRuntimePhase.FAILED else PlatformRuntimePhase.STOPPED)
+        }
+        override fun close() { closed = true }
+        override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) = error("Unexpected start")
+        override suspend fun refreshLogin() = error("Unexpected login")
+        override suspend fun reconnect() = error("Unexpected reconnect")
+        override suspend fun logout() = error("Unexpected logout")
+        override suspend fun send(request: com.elymbot.core.contract.PlatformOutboundMessage): com.elymbot.core.contract.PlatformDeliveryResult = error("Unexpected send")
+        override suspend fun copyMedia(reference: com.elymbot.core.contract.MediaResourceReference, destination: java.io.OutputStream, maxBytes: Long): com.elymbot.core.contract.PlatformMediaReadResult = error("Unexpected media")
+    }
 
     @Test
     fun stagesSignedReleaseIntoPrivateDirectory() = withPackageFixture { fixture ->
@@ -105,6 +218,29 @@ class PluginPackageStagerTest {
         assertRejected(unsafePathPackage, fixture.expectation())
         assertFalse(File(fixture.root, "escape.dex").exists())
         assertNoStagedPackage()
+    }
+
+    @Test
+    fun unavailableInstalledPluginCanBeReplacedByVerifiedUpdate() = withPackageFixture { fixture ->
+        val manager = PluginRuntimeManager(context)
+        try {
+            runBlocking {
+                manager.restore { null }
+                System.setProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY, "true")
+                val initial = manager.install(fixture.createPackage(readTestDex()), fixture.expectation())
+                assertEquals(PluginInstanceAvailability.UNAVAILABLE, initial.availability)
+                System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+                val update = fixture.createPackage(readTestDex(), version = "2.0.0")
+                val installed = manager.install(update, fixture.expectation(version = "2.0.0"))
+                assertEquals(PluginInstanceAvailability.ACTIVE, installed.availability)
+                assertEquals("2.0.0", installed.version)
+                assertTrue(installed.installationIdentity != initial.installationIdentity)
+                assertTrue(manager.isActive(installed.installationIdentity))
+            }
+        } finally {
+            System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+            runBlocking { if (manager.isRestorationComplete) manager.uninstall(PLUGIN_ID, deleteData = true) }
+        }
     }
 
     @Test

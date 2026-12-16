@@ -14,6 +14,10 @@ import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+internal const val MESSAGE_CATEGORY_PROJECTION_OUTBOX = "PROJECTION_OUTBOX"
+internal const val MESSAGE_CATEGORY_POSITION_ANCHOR = "POSITION_ANCHOR"
+internal const val MESSAGE_CATEGORY_PROJECTED_REPLY = "PROJECTED_REPLY"
+
 @Entity(
     tableName = "messages",
     foreignKeys = [
@@ -129,7 +133,58 @@ data class HistoryMessageCountByTurn(
 @Dao
 interface MessageDao {
     @Transaction
-    @Query("SELECT * FROM messages WHERE sessionId = :sessionId AND NOT (role = 'USER' AND messageIndex = 0 AND turnSequence IN (SELECT turnSequence FROM scheduled_task_run_inbox WHERE sessionId = :sessionId AND origin = 'SCHEDULED' AND turnSequence IS NOT NULL)) AND (NOT EXISTS (SELECT 1 FROM reply_submissions rs WHERE rs.messageId = messages.id) OR EXISTS (SELECT 1 FROM reply_deliveries rd WHERE rd.messageId = messages.id AND rd.targetKind = 'APP_TRANSCRIPT' AND rd.status = 'DELIVERED') OR EXISTS (SELECT 1 FROM reply_deliveries rd WHERE rd.messageId = messages.id AND rd.historyVisibilityGate = 1 AND rd.status = 'DELIVERED')) ORDER BY turnSequence, messageIndex")
+    @Query(
+        """
+        SELECT messages.*
+        FROM messages
+        INNER JOIN turns ON turns.sessionId = messages.sessionId AND turns.sequence = messages.turnSequence
+        WHERE ((messages.category = 'OUTBOX' AND messages.role = 'USER')
+            OR messages.category = 'PROJECTION_OUTBOX')
+            AND turns.status <> 'RETIRED'
+        ORDER BY messages.sessionId, messages.turnSequence, messages.messageIndex
+        """,
+    )
+    suspend fun pendingHistoryProjectionOutbox(): List<MessageWithAttachments>
+
+    @Transaction
+    @Query(
+        """
+        SELECT messages.*
+        FROM messages
+        INNER JOIN turns ON turns.sessionId = messages.sessionId AND turns.sequence = messages.turnSequence
+        WHERE ((messages.category = 'OUTBOX' AND messages.role = 'USER')
+            OR messages.category = 'PROJECTION_OUTBOX')
+            AND turns.status = 'RETIRED'
+        ORDER BY messages.sessionId, messages.turnSequence, messages.messageIndex
+        """,
+    )
+    suspend fun retiredHistoryProjectionOutbox(): List<MessageWithAttachments>
+
+    @Query(
+        "UPDATE messages SET category = 'POSITION_ANCHOR', role = 'ANCHOR', text = '', status = NULL, author = NULL, scheduledTaskId = NULL " +
+            "WHERE id = :id AND category IN ('OUTBOX', 'PROJECTION_OUTBOX') " +
+            "AND NOT EXISTS (SELECT 1 FROM reply_submissions WHERE reply_submissions.messageId = messages.id)",
+    )
+    suspend fun completeHistoryProjectionOutbox(id: String): Int
+
+    @Query("SELECT * FROM messages WHERE sessionId = :sessionId AND turnSequence = :sequence AND messageIndex = :index LIMIT 1")
+    suspend fun atPosition(sessionId: String, sequence: Long, index: Int): MessageEntity?
+
+    @Query(
+        "UPDATE messages SET category = 'PROJECTED_REPLY' " +
+            "WHERE id = :id AND role = 'ASSISTANT' AND category = 'OUTBOX' " +
+            "AND EXISTS (SELECT 1 FROM reply_submissions rs " +
+            "INNER JOIN reply_deliveries rd ON rd.messageId = rs.messageId " +
+            "WHERE rs.messageId = messages.id AND rd.historyVisibilityGate = 1 AND rd.status = 'DELIVERED') " +
+            "AND NOT EXISTS (SELECT 1 FROM reply_submissions rs " +
+            "INNER JOIN retired_reply_executions retired ON retired.sessionId = rs.sessionId " +
+            "AND retired.executionId = rs.executionId AND retired.attemptId = rs.attemptId " +
+            "WHERE rs.messageId = messages.id)",
+    )
+    suspend fun markReplyHistoryProjected(id: String): Int
+
+    @Transaction
+    @Query("SELECT * FROM messages WHERE sessionId = :sessionId AND category <> 'POSITION_ANCHOR' AND NOT (role = 'USER' AND messageIndex = 0 AND turnSequence IN (SELECT turnSequence FROM scheduled_task_run_inbox WHERE sessionId = :sessionId AND origin = 'SCHEDULED' AND turnSequence IS NOT NULL)) AND (NOT EXISTS (SELECT 1 FROM reply_submissions rs WHERE rs.messageId = messages.id) OR EXISTS (SELECT 1 FROM reply_deliveries rd WHERE rd.messageId = messages.id AND rd.targetKind = 'APP_TRANSCRIPT' AND rd.status = 'DELIVERED') OR EXISTS (SELECT 1 FROM reply_deliveries rd WHERE rd.messageId = messages.id AND rd.historyVisibilityGate = 1 AND rd.status = 'DELIVERED')) ORDER BY turnSequence, messageIndex")
     fun observeForSession(sessionId: String): Flow<List<MessageWithAttachments>>
 
     @Query(
@@ -277,6 +332,12 @@ interface AttachmentDao {
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(item: AttachmentEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAll(items: List<AttachmentEntity>)
+
+    @Query("DELETE FROM attachments WHERE messageId = :messageId")
+    suspend fun deleteForMessage(messageId: String): Int
 }
 
 @Dao

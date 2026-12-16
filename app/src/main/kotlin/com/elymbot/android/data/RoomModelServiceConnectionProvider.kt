@@ -31,6 +31,30 @@ class RoomModelServiceConnectionProvider(
         return lease(connection)
     }
 
+    /** Recreates a host-issued lease identity for a verified continuation. */
+    suspend fun restoreSnapshot(
+        serviceId: String,
+        expectedBaseUrl: String,
+        expectedCredential: CredentialEntity?,
+        snapshotId: String,
+    ): ModelConnectionLease? {
+        val uuid = snapshotId.removePrefix("snapshot-")
+        if (snapshotId != "snapshot-$uuid" ||
+            runCatching { UUID.fromString(uuid).toString() }.getOrNull() != uuid
+        ) return null
+        repository.initialize()
+        val saved = readSavedSnapshot(serviceId) ?: return null
+        if (saved.service.baseUrl != expectedBaseUrl || !saved.credential.sameEncryptedValueAs(expectedCredential)) return null
+        val connection = TemporaryConnection(
+            persistedServiceId = serviceId,
+            baseUrl = saved.service.baseUrl,
+            apiKey = repository.credentials.resolveSnapshot(saved.credential),
+            savedCredential = saved.credential,
+            canPersistSavedIdentity = true,
+        )
+        return tryRegister(connection, snapshotId)
+    }
+
     override suspend fun resolve(serviceId: String): ModelServiceConnection? {
         repository.initialize()
         temporaryConnections[serviceId]?.let { return it.toConnection() }
@@ -124,10 +148,16 @@ class RoomModelServiceConnectionProvider(
             SavedConnectionSnapshot(service, repository.database.credentialDao().get(serviceId))
         }
 
-    private fun register(connection: TemporaryConnection, serviceId: String): ModelConnectionLease {
-        temporaryConnections[serviceId] = connection
+    private fun register(connection: TemporaryConnection, serviceId: String): ModelConnectionLease =
+        checkNotNull(tryRegister(connection, serviceId))
+
+    private fun tryRegister(connection: TemporaryConnection, serviceId: String): ModelConnectionLease? {
+        if (temporaryConnections.putIfAbsent(serviceId, connection) != null) {
+            connection.clear()
+            return null
+        }
         return ModelConnectionLease(serviceId) {
-            temporaryConnections.remove(serviceId)
+            temporaryConnections.remove(serviceId, connection)
             connection.clear()
         }
     }

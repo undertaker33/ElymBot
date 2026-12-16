@@ -8,12 +8,11 @@ import com.elymbot.core.contract.ScheduledTask
 import com.elymbot.core.contract.ScheduledTaskAccessContext
 import com.elymbot.core.contract.ScheduledTaskAccessOrigin
 import com.elymbot.core.contract.ScheduledTaskAction
-import com.elymbot.core.contract.ScheduledTaskActionKind
 import com.elymbot.core.contract.ScheduledTaskActionResult
-import com.elymbot.core.contract.ScheduledTaskConfirmationSummary
 import com.elymbot.core.contract.ScheduledTaskCreationSource
 import com.elymbot.core.contract.ScheduledTaskDraft as ApiTaskDraft
 import com.elymbot.core.contract.ScheduledTaskEndCondition as ApiEndCondition
+import com.elymbot.core.contract.ScheduledTaskManagementOrigin
 import com.elymbot.core.contract.ScheduledTaskRejection
 import com.elymbot.core.contract.ScheduledTaskRepeatRule as ApiRepeatRule
 import com.elymbot.core.contract.ScheduledTaskRunFailureKind as ApiRunFailureKind
@@ -46,7 +45,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -61,13 +59,15 @@ import kotlinx.serialization.json.put
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Clock
-import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+
+private const val MAIN_SESSION_ID = "main"
+private const val APP_USER_ID = "local-user"
 
 /** Public no-argument entrypoint declared by the signed plugin package manifest. */
 class ScheduledTasksPluginEntrypoint : PluginEntrypoint {
@@ -81,10 +81,9 @@ internal class ScheduledTasksPluginHandleImpl(
     repository: ScheduledTaskRepository,
     private val installationIdentity: ToolInstallationIdentity,
     private val clock: Clock = Clock.systemUTC(),
-    confirmationTtl: Duration = Duration.ofMinutes(5),
     private val systemZoneIdProvider: () -> ZoneId = ZoneId::systemDefault,
 ) : ScheduledTasksPluginHandle, ScheduledTasksUiHandle {
-    private val service = ScheduledTasksService(repository, installationIdentity, clock, confirmationTtl)
+    private val service = ScheduledTasksService(repository, installationIdentity, clock)
     private val scheduler = ScheduledTaskScheduler(repository, installationIdentity)
 
     override val toolSources: List<ToolSource> = listOf(ScheduledTasksToolSource(this, systemZoneIdProvider))
@@ -116,7 +115,7 @@ internal class ScheduledTasksPluginHandleImpl(
         accessRejection(access, requireUi = true)?.let { return ScheduledTaskUiStateResult.Rejected(it) }
         return try {
             withContext(Dispatchers.IO) {
-                service.skipFirstTaskGuide(access, clock.instant())
+                service.skipFirstTaskGuide(clock.instant())
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -132,18 +131,13 @@ internal class ScheduledTasksPluginHandleImpl(
     ): ScheduledTaskActionResult {
         accessRejection(access, requireUi = false)?.let { return ScheduledTaskActionResult.Rejected(it) }
         return try {
-            if (access.origin == ScheduledTaskAccessOrigin.APP_AGENT_MAIN) {
-                withContext(Dispatchers.IO) {
-                    if (action is ScheduledTaskAction.Create) {
-                        service.apply(requestId, action, TaskCreationSource.AGENT, clock.instant())
-                    } else {
-                        service.propose(access, requestId, action, clock.instant())
-                    }
+            withContext(Dispatchers.IO) {
+                val creationSource = if (access.origin == ScheduledTaskAccessOrigin.APP_UI_MAIN) {
+                    TaskCreationSource.APP
+                } else {
+                    TaskCreationSource.AGENT
                 }
-            } else {
-                withContext(Dispatchers.IO) {
-                    service.apply(requestId, action, TaskCreationSource.APP, clock.instant())
-                }
+                service.apply(requestId, action, creationSource, clock.instant())
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -152,6 +146,7 @@ internal class ScheduledTasksPluginHandleImpl(
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     override suspend fun confirmAction(
         accessNow: ScheduledTaskAccessContext,
         confirmationId: String,
@@ -159,15 +154,7 @@ internal class ScheduledTasksPluginHandleImpl(
         approved: Boolean,
     ): ScheduledTaskActionResult {
         accessRejection(accessNow, requireUi = true)?.let { return ScheduledTaskActionResult.Rejected(it) }
-        return try {
-            withContext(Dispatchers.IO) {
-                service.confirm(accessNow, confirmationId, initiatingExecutionId, approved, clock.instant())
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.STORE_UNAVAILABLE)
-        }
+        return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_EXPIRED)
     }
 
     internal suspend fun validationErrorForTool(action: ScheduledTaskAction): String? = try {
@@ -211,14 +198,15 @@ internal class ScheduledTasksPluginHandleImpl(
         if (access.installationIdentity != installationIdentity) {
             return ScheduledTaskRejection.INACTIVE_INSTALLATION
         }
-        if (access.sessionId.isBlank() || access.userId.isBlank() ||
+        if (access.sessionId != MAIN_SESSION_ID || access.userId != APP_USER_ID ||
             access.sessionScope != ToolScope.MAIN_SESSION
         ) {
             return ScheduledTaskRejection.UNAUTHORIZED
         }
         return when (access.origin) {
             ScheduledTaskAccessOrigin.APP_UI_MAIN -> null
-            ScheduledTaskAccessOrigin.APP_AGENT_MAIN -> {
+            ScheduledTaskAccessOrigin.APP_AGENT_MAIN,
+            ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE -> {
                 if (requireUi || access.executionId.isNullOrBlank()) {
                     ScheduledTaskRejection.UNAUTHORIZED
                 } else {
@@ -234,11 +222,7 @@ private class ScheduledTasksService(
     private val repository: ScheduledTaskRepository,
     private val installationIdentity: ToolInstallationIdentity,
     private val clock: Clock,
-    private val confirmationTtl: Duration,
 ) {
-    private val pendingMonitor = Any()
-    private val pendingById = linkedMapOf<String, PendingTaskAction>()
-    private val pendingByRequestId = mutableMapOf<String, String>()
     private val uiRevision = MutableStateFlow(0L)
     @Volatile
     private var closed = false
@@ -263,7 +247,7 @@ private class ScheduledTasksService(
             val beforeUiRevision = uiRevision.value
             val now = clock.instant()
             val result = try {
-                uiState(access, taskId, now)
+                uiState(taskId, now)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -281,27 +265,18 @@ private class ScheduledTasksService(
             if (result is ScheduledTaskUiStateResult.Rejected) return@flow
             if (closed || beforeDataRevision != afterDataRevision || beforeUiRevision != afterUiRevision) continue
 
-            val nextExpiry = nextConfirmationExpiry()
-            if (nextExpiry == null) {
-                awaitUiChange(afterDataRevision, afterUiRevision)
-            } else {
-                val timeoutMillis = Duration.between(clock.instant(), nextExpiry).toMillis().coerceAtLeast(0L)
-                withTimeoutOrNull(timeoutMillis) {
-                    awaitUiChange(afterDataRevision, afterUiRevision)
-                }
-            }
+            awaitUiChange(afterDataRevision, afterUiRevision)
         }
     }
 
     fun skipFirstTaskGuide(
-        access: ScheduledTaskAccessContext,
         now: Instant,
     ): ScheduledTaskUiStateResult {
         repository.transact { state ->
             val nextState = if (state.guideSkipped) state else state.copy(guideSkipped = true)
             nextState to Unit
         }
-        return uiState(access, taskId = null, now)
+        return uiState(taskId = null, now = now)
     }
 
     fun snapshot(
@@ -339,7 +314,6 @@ private class ScheduledTasksService(
     }
 
     private fun uiState(
-        access: ScheduledTaskAccessContext,
         taskId: String?,
         now: Instant,
     ): ScheduledTaskUiStateResult {
@@ -348,20 +322,10 @@ private class ScheduledTasksService(
             is ScheduledTaskSnapshotResult.Visible -> result.snapshot
             is ScheduledTaskSnapshotResult.Rejected -> return ScheduledTaskUiStateResult.Rejected(result.reason)
         }
-        val pending = synchronized(pendingMonitor) {
-            discardExpired(now)
-            pendingById.values.asSequence()
-                .filter { it.sessionId == access.sessionId && it.userId == access.userId &&
-                    it.installationIdentity == installationIdentity
-                }
-                .sortedBy(PendingTaskAction::createdAt)
-                .map { it.asResult() }
-                .toList()
-        }
         return ScheduledTaskUiStateResult.Visible(
             ScheduledTaskUiState(
                 snapshot = snapshot,
-                pendingConfirmations = pending,
+                pendingConfirmations = emptyList(),
                 firstTaskCreated = state.firstTaskCreated,
                 guideSkipped = state.guideSkipped,
                 dataRevision = repository.dataRevision.value,
@@ -373,13 +337,10 @@ private class ScheduledTasksService(
         closed -> ScheduledTaskRejection.INACTIVE_INSTALLATION
         access.installationIdentity != installationIdentity -> ScheduledTaskRejection.INACTIVE_INSTALLATION
         access.origin != ScheduledTaskAccessOrigin.APP_UI_MAIN -> ScheduledTaskRejection.UNAUTHORIZED
-        access.sessionId.isBlank() || access.userId.isBlank() || access.sessionScope != ToolScope.MAIN_SESSION ->
+        access.sessionId != MAIN_SESSION_ID || access.userId != APP_USER_ID ||
+            access.sessionScope != ToolScope.MAIN_SESSION ->
             ScheduledTaskRejection.UNAUTHORIZED
         else -> null
-    }
-
-    private fun nextConfirmationExpiry(): Instant? = synchronized(pendingMonitor) {
-        pendingById.values.minOfOrNull(PendingTaskAction::expiresAt)
     }
 
     private suspend fun awaitUiChange(dataRevision: Long, observedUiRevision: Long) {
@@ -416,116 +377,10 @@ private class ScheduledTasksService(
         return if (field == null) this else "$field: $this"
     }
 
-    fun propose(
-        access: ScheduledTaskAccessContext,
-        requestId: String,
-        action: ScheduledTaskAction,
-        now: Instant,
-    ): ScheduledTaskActionResult {
-        if (closed) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INACTIVE_INSTALLATION)
-        if (requestId.isBlank() || requestId.length > MAX_REQUEST_ID_LENGTH) {
-            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
-        }
-        val executionId = access.executionId
-            ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
-        val fingerprint = action.fingerprint()
-        synchronized(pendingMonitor) {
-            discardExpired(now)
-            val state = repository.snapshot()
-            state.mutationReceipts[requestId]?.let { receipt ->
-                return resultFromReceipt(state, receipt, fingerprint)
-            }
-            pendingByRequestId[requestId]?.let { confirmationId ->
-                val existing = pendingById[confirmationId]
-                if (existing != null) {
-                    return if (existing.fingerprint == fingerprint) {
-                        existing.asResult()
-                    } else {
-                        ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.IDEMPOTENCY_CONFLICT)
-                    }
-                }
-            }
-            validateActionForProposal(action, now)?.let { reason ->
-                return ScheduledTaskActionResult.Rejected(reason)
-            }
-            if (pendingById.size >= MAX_PENDING_CONFIRMATIONS) {
-                val oldest = pendingById.values.minByOrNull(PendingTaskAction::createdAt)
-                oldest?.let(::removePending)
-            }
-            val confirmationId = UUID.randomUUID().toString()
-            val pending = PendingTaskAction(
-                confirmationId = confirmationId,
-                requestId = requestId,
-                action = action,
-                fingerprint = fingerprint,
-                sessionId = access.sessionId,
-                userId = access.userId,
-                installationIdentity = access.installationIdentity,
-                initiatingExecutionId = executionId,
-                summary = action.toSummary(state),
-                createdAt = now,
-                expiresAt = now.plus(confirmationTtl),
-            )
-            pendingById[confirmationId] = pending
-            pendingByRequestId[requestId] = confirmationId
-            uiRevision.value += 1L
-            return pending.asResult()
-        }
-    }
-
-    fun confirm(
-        accessNow: ScheduledTaskAccessContext,
-        confirmationId: String,
-        initiatingExecutionId: String,
-        approved: Boolean,
-        now: Instant,
-    ): ScheduledTaskActionResult {
-        if (closed) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INACTIVE_INSTALLATION)
-        val pending = synchronized(pendingMonitor) {
-            discardExpired(now)
-            pendingById[confirmationId]
-        }
-        if (pending == null) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_EXPIRED)
-        if (pending.expiresAt <= now) {
-            synchronized(pendingMonitor) { removePending(pending) }
-            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_EXPIRED)
-        }
-        if (accessNow.origin != ScheduledTaskAccessOrigin.APP_UI_MAIN ||
-            accessNow.sessionScope != ToolScope.MAIN_SESSION ||
-            accessNow.sessionId != pending.sessionId ||
-            accessNow.userId != pending.userId ||
-            accessNow.installationIdentity != pending.installationIdentity ||
-            accessNow.installationIdentity != installationIdentity ||
-            initiatingExecutionId != pending.initiatingExecutionId
-        ) {
-            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
-        }
-        if (!approved) {
-            synchronized(pendingMonitor) { removePending(pending) }
-            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_DECLINED)
-        }
-
-        val result = apply(
-            requestId = pending.requestId,
-            action = pending.action,
-            creationSource = TaskCreationSource.AGENT,
-            now = now,
-            expectedFingerprint = pending.fingerprint,
-        )
-        if (result !is ScheduledTaskActionResult.Rejected ||
-            result.reason != ScheduledTaskRejection.STORE_UNAVAILABLE
-        ) {
-            synchronized(pendingMonitor) { removePending(pending) }
-        }
-        return result
-    }
-
     fun close() {
-        synchronized(pendingMonitor) {
+        synchronized(this) {
             if (closed) return
             closed = true
-            pendingById.clear()
-            pendingByRequestId.clear()
             uiRevision.value += 1L
         }
     }
@@ -535,15 +390,11 @@ private class ScheduledTasksService(
         action: ScheduledTaskAction,
         creationSource: TaskCreationSource,
         now: Instant,
-        expectedFingerprint: String? = null,
     ): ScheduledTaskActionResult {
         if (requestId.isBlank() || requestId.length > MAX_REQUEST_ID_LENGTH) {
             return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
         }
         val fingerprint = action.fingerprint()
-        if (expectedFingerprint != null && expectedFingerprint != fingerprint) {
-            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.IDEMPOTENCY_CONFLICT)
-        }
         return repository.transact { state ->
             state.mutationReceipts[requestId]?.let { receipt ->
                 val prior = resultFromReceipt(state, receipt, fingerprint)
@@ -899,88 +750,6 @@ private class ScheduledTasksService(
         .digest(toString().toByteArray(StandardCharsets.UTF_8))
         .joinToString("") { byte -> "%02x".format(byte) }
 
-    private fun validateActionForProposal(
-        action: ScheduledTaskAction,
-        now: Instant,
-    ): ScheduledTaskRejection? {
-        val state = repository.snapshot()
-        return when (action) {
-            is ScheduledTaskAction.Create -> {
-                if (TaskDraftValidator.validationError(action.draft.toDomain(), now) == null) null
-                else ScheduledTaskRejection.INVALID_INPUT
-            }
-            is ScheduledTaskAction.Update -> {
-                val task = state.tasks[action.taskId]
-                    ?: return ScheduledTaskRejection.TASK_NOT_FOUND
-                if (task.revision != action.expectedRevision) return ScheduledTaskRejection.REVISION_CONFLICT
-                if (TaskDraftValidator.validationError(action.draft.toDomain(), now, task) == null) null
-                else ScheduledTaskRejection.INVALID_INPUT
-            }
-            is ScheduledTaskAction.Pause -> validateTaskRevision(state, action.taskId, action.expectedRevision)
-            is ScheduledTaskAction.Resume -> validateTaskRevision(state, action.taskId, action.expectedRevision)
-            is ScheduledTaskAction.Delete -> validateTaskRevision(state, action.taskId, action.expectedRevision)
-            is ScheduledTaskAction.RunNow -> validateTaskRevision(state, action.taskId, action.expectedRevision)
-        }
-    }
-
-    private fun validateTaskRevision(
-        state: TaskStoreState,
-        taskId: String,
-        expectedRevision: Long,
-    ): ScheduledTaskRejection? {
-        val task = state.tasks[taskId] ?: return ScheduledTaskRejection.TASK_NOT_FOUND
-        return if (task.revision == expectedRevision) null else ScheduledTaskRejection.REVISION_CONFLICT
-    }
-
-    private fun ScheduledTaskAction.toSummary(state: TaskStoreState): ScheduledTaskConfirmationSummary {
-        val task = when (this) {
-            is ScheduledTaskAction.Create -> null
-            is ScheduledTaskAction.Update -> state.tasks[taskId]
-            is ScheduledTaskAction.Pause -> state.tasks[taskId]
-            is ScheduledTaskAction.Resume -> state.tasks[taskId]
-            is ScheduledTaskAction.Delete -> state.tasks[taskId]
-            is ScheduledTaskAction.RunNow -> state.tasks[taskId]
-        }
-        val title = when (this) {
-            is ScheduledTaskAction.Create -> draft.title.trim()
-            is ScheduledTaskAction.Update -> draft.title.trim()
-            else -> task?.title.orEmpty()
-        }
-        return ScheduledTaskConfirmationSummary(kind(), title)
-    }
-
-    private fun ScheduledTaskAction.kind(): ScheduledTaskActionKind = when (this) {
-        is ScheduledTaskAction.Create -> ScheduledTaskActionKind.CREATE
-        is ScheduledTaskAction.Update -> ScheduledTaskActionKind.UPDATE
-        is ScheduledTaskAction.Pause -> ScheduledTaskActionKind.PAUSE
-        is ScheduledTaskAction.Resume -> ScheduledTaskActionKind.RESUME
-        is ScheduledTaskAction.Delete -> ScheduledTaskActionKind.DELETE
-        is ScheduledTaskAction.RunNow -> ScheduledTaskActionKind.RUN_NOW
-    }
-
-    private fun PendingTaskAction.asResult(): ScheduledTaskActionResult.ConfirmationRequired =
-        ScheduledTaskActionResult.ConfirmationRequired(
-            confirmationId = confirmationId,
-            requestId = requestId,
-            initiatingExecutionId = initiatingExecutionId,
-            requestedAction = action,
-            summary = summary,
-            expiresAt = expiresAt,
-        )
-
-    private fun discardExpired(now: Instant) {
-        val expired = pendingById.values.filter { it.expiresAt <= now }
-        expired.forEach(::removePending)
-    }
-
-    private fun removePending(pending: PendingTaskAction) {
-        val removed = pendingById.remove(pending.confirmationId) != null
-        if (pendingByRequestId[pending.requestId] == pending.confirmationId) {
-            pendingByRequestId.remove(pending.requestId)
-        }
-        if (removed) uiRevision.value += 1L
-    }
-
     private fun scheduledExecutionCount(state: TaskStoreState, taskId: String): Int =
         state.runs.values.count { run ->
             run.taskId == taskId && run.origin == TaskRunOrigin.SCHEDULED &&
@@ -988,24 +757,9 @@ private class ScheduledTasksService(
                 (run.status != TaskRunStatus.QUEUED || run.installationIdentity == installationIdentity)
         }
 
-    private data class PendingTaskAction(
-        val confirmationId: String,
-        val requestId: String,
-        val action: ScheduledTaskAction,
-        val fingerprint: String,
-        val sessionId: String,
-        val userId: String,
-        val installationIdentity: ToolInstallationIdentity,
-        val initiatingExecutionId: String,
-        val summary: ScheduledTaskConfirmationSummary,
-        val createdAt: Instant,
-        val expiresAt: Instant,
-    )
-
     private companion object {
         const val RUN_HISTORY_LIMIT = 6
         const val MAX_REQUEST_ID_LENGTH = 256
-        const val MAX_PENDING_CONFIRMATIONS = 100
     }
 }
 
@@ -1016,7 +770,7 @@ private class ScheduledTasksToolSource(
     override val definition = ToolDefinition(
         id = "elymbot.scheduled-tasks",
         name = "ScheduledTasks",
-        description = "For the App main session. list is read-only and returns the current local time and time zone. A create action saves immediately and returns SAVED; other changes and immediate runs require user confirmation and return PENDING_CONFIRMATION. Reply from SAVED or PENDING_CONFIRMATION directly; do not poll with list.",
+        description = "For the App main session or the bound owner's private QQ conversation. list is read-only and returns the current local time and time zone. Authorized changes apply directly; reply from the action result and do not poll with list.",
         parametersJsonSchema = PARAMETERS_SCHEMA,
         scopes = setOf(ToolScope.MAIN_SESSION),
     )
@@ -1027,7 +781,11 @@ private class ScheduledTasksToolSource(
         onProgress: suspend (ToolProgress) -> Unit,
     ): ToolExecutionResult {
         val access = context.toTaskAccessContext()
-            ?: return rejected(call.callId, "Scheduled task access is limited to the App main session.")
+            ?: return if (context.installationIdentity == null) {
+                rejected(call.callId, "Tool plugin installation is inactive.")
+            } else {
+                rejected(call.callId, ScheduledTaskRejection.UNAUTHORIZED)
+            }
         val args = try {
             Json.parseToJsonElement(call.argumentsJson).jsonObject
         } catch (_: Exception) {
@@ -1071,6 +829,8 @@ private class ScheduledTasksToolSource(
                 }
                 rejected(call.callId, validationError ?: result.reason.message())
             }
+            is ScheduledTaskActionResult.ConfirmationRequired ->
+                rejected(call.callId, ScheduledTaskRejection.CONFIRMATION_EXPIRED)
             else -> ToolExecutionResult(
                 callId = call.callId,
                 status = ToolResultStatus.SUCCESS,
@@ -1080,14 +840,16 @@ private class ScheduledTasksToolSource(
     }
 
     private fun ToolExecutionContext.toTaskAccessContext(): ScheduledTaskAccessContext? {
-        val message = inputMessage ?: return null
         val identity = installationIdentity ?: return null
-        val isAppMain = scope == ToolScope.MAIN_SESSION &&
-            message.origin.channelId == APP_CHANNEL_ID && message.origin.actorId == APP_USER_ID
+        val origin = when (scheduledTaskManagementOrigin) {
+            ScheduledTaskManagementOrigin.APP_MAIN -> ScheduledTaskAccessOrigin.APP_AGENT_MAIN
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE
+            null -> ScheduledTaskAccessOrigin.OTHER
+        }
         return ScheduledTaskAccessContext(
-            origin = if (isAppMain) ScheduledTaskAccessOrigin.APP_AGENT_MAIN else ScheduledTaskAccessOrigin.OTHER,
+            origin = origin,
             sessionId = sessionId,
-            userId = message.origin.actorId.orEmpty(),
+            userId = APP_USER_ID,
             sessionScope = scope,
             installationIdentity = identity,
             executionId = executionId,
@@ -1198,13 +960,13 @@ private class ScheduledTasksToolSource(
     private fun rejected(callId: String, reason: ScheduledTaskRejection) = rejected(callId, reason.message())
 
     private fun ScheduledTaskRejection.message(): String = when (this) {
-        ScheduledTaskRejection.UNAUTHORIZED -> "Scheduled task access is limited to the App main session."
+        ScheduledTaskRejection.UNAUTHORIZED -> "Scheduled task access is limited to the App main session or the bound owner's private QQ conversation."
         ScheduledTaskRejection.INACTIVE_INSTALLATION -> "The scheduled tasks plugin is no longer active."
         ScheduledTaskRejection.TASK_NOT_FOUND -> "The requested task does not exist."
         ScheduledTaskRejection.REVISION_CONFLICT -> "The task changed; list it again before applying the change."
         ScheduledTaskRejection.INVALID_INPUT -> "The scheduled task input is invalid."
         ScheduledTaskRejection.TASK_NOT_ENABLED -> "The task is paused and cannot be run by its schedule."
-        ScheduledTaskRejection.CONFIRMATION_EXPIRED -> "The confirmation expired; submit the action again."
+        ScheduledTaskRejection.CONFIRMATION_EXPIRED -> "No pending scheduled task confirmation is available."
         ScheduledTaskRejection.CONFIRMATION_DECLINED -> "The requested change was declined."
         ScheduledTaskRejection.IDEMPOTENCY_CONFLICT -> "This request ID was already used for a different action."
         ScheduledTaskRejection.STORE_UNAVAILABLE -> "The scheduled task store is unavailable; no result was confirmed."
@@ -1266,16 +1028,8 @@ private class ScheduledTasksToolSource(
             put("status", "RUN_QUEUED")
             put("run", run.toJson())
         }
-        is ScheduledTaskActionResult.ConfirmationRequired -> buildJsonObject {
-            put("status", "PENDING_CONFIRMATION")
-            put("confirmationId", confirmationId)
-            put("requestId", requestId)
-            put("initiatingExecutionId", initiatingExecutionId)
-            put("requestedAction", requestedAction.toJson())
-            put("action", summary.action.name)
-            put("title", summary.title)
-            put("expiresAt", expiresAt.toString())
-        }
+        is ScheduledTaskActionResult.ConfirmationRequired ->
+            error("Direct scheduled task actions cannot require confirmation.")
         is ScheduledTaskActionResult.Rejected -> buildJsonObject {
             put("status", "REJECTED")
             put("reason", reason.name)
@@ -1295,71 +1049,15 @@ private class ScheduledTasksToolSource(
         put("origin", origin.name)
     }
 
-    private fun ScheduledTaskAction.toJson() = when (this) {
-        is ScheduledTaskAction.Create -> buildJsonObject {
-            put("kind", "CREATE")
-            put("draft", draft.toJson())
-        }
-        is ScheduledTaskAction.Update -> buildJsonObject {
-            put("kind", "UPDATE")
-            put("taskId", taskId)
-            put("expectedRevision", expectedRevision)
-            put("draft", draft.toJson())
-        }
-        is ScheduledTaskAction.Pause -> taskActionJson("PAUSE", taskId, expectedRevision)
-        is ScheduledTaskAction.Resume -> taskActionJson("RESUME", taskId, expectedRevision)
-        is ScheduledTaskAction.Delete -> taskActionJson("DELETE", taskId, expectedRevision)
-        is ScheduledTaskAction.RunNow -> taskActionJson("RUN_NOW", taskId, expectedRevision)
-    }
-
-    private fun ApiTaskDraft.toJson() = buildJsonObject {
-        put("title", title)
-        put("prompt", prompt)
-        put("startLocalDateTime", startLocalDateTime.toString())
-        put("timeZoneId", timeZoneId)
-        put("repeatRule", repeatRule.toJson())
-        put("endCondition", endCondition.toJson())
-    }
-
-    private fun ApiRepeatRule.toJson() = when (this) {
-        ApiRepeatRule.Once -> buildJsonObject { put("kind", "ONCE") }
-        ApiRepeatRule.Daily -> buildJsonObject { put("kind", "DAILY") }
-        ApiRepeatRule.Weekly -> buildJsonObject { put("kind", "WEEKLY") }
-        is ApiRepeatRule.IntervalHours -> buildJsonObject {
-            put("kind", "INTERVAL_HOURS")
-            put("hours", hours)
-        }
-    }
-
-    private fun ApiEndCondition.toJson() = when (this) {
-        ApiEndCondition.Never -> buildJsonObject { put("kind", "NEVER") }
-        is ApiEndCondition.OnDate -> buildJsonObject {
-            put("kind", "DATE")
-            put("date", date.toString())
-        }
-        is ApiEndCondition.AfterOccurrences -> buildJsonObject {
-            put("kind", "COUNT")
-            put("count", count)
-        }
-    }
-
-    private fun taskActionJson(kind: String, taskId: String, expectedRevision: Long) = buildJsonObject {
-        put("kind", kind)
-        put("taskId", taskId)
-        put("expectedRevision", expectedRevision)
-    }
-
     private companion object {
-        const val APP_CHANNEL_ID = "app"
-        const val APP_USER_ID = "local-user"
         val LOCAL_DATE_TIME_PATTERN = Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$")
         val LOCAL_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm")
         private const val PARAMETERS_SCHEMA = """
             {
               "type": "object",
-              "description": "Use create for an immediate save. Required fields by action are enforced below; endCondition defaults to NEVER for create/update when omitted.",
+              "description": "Authorized actions apply immediately. Required fields by action are enforced below; endCondition defaults to NEVER for create/update when omitted.",
               "properties": {
-                "action": {"type":"string","enum":["list","create","update","pause","resume","delete","run_now"],"description":"list is read-only. create saves directly. update, pause, resume, delete, and run_now require user confirmation."},
+                "action": {"type":"string","enum":["list","create","update","pause","resume","delete","run_now"],"description":"list is read-only. Authorized create, update, pause, resume, delete, and run_now actions apply directly."},
                 "taskId": {"type":"string","minLength":1,"description":"Required for update, pause, resume, delete, and run_now. Optional for list to request one task and its history."},
                 "expectedRevision": {"type":"integer","minimum":1,"description":"Required for update, pause, resume, delete, and run_now."},
                 "title": {"type":"string","minLength":1,"maxLength":40,"description":"Required for create and update; at most 40 characters."},

@@ -50,6 +50,10 @@ data class ToolResultPage(
 interface ToolResultStore {
     suspend fun persist(sessionId: String, content: String): ToolResultReference
 
+    /** Associates a result with its originating turn when the host supports rollback. */
+    suspend fun persist(sessionId: String, turnSequence: Long, content: String): ToolResultReference =
+        persist(sessionId, content)
+
     suspend fun readPage(
         sessionId: String,
         ref: String,

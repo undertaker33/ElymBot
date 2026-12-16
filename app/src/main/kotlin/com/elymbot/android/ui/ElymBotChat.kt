@@ -9,8 +9,10 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -18,10 +20,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -33,11 +40,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.elymbot.android.R
 import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskRejection
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
+import java.time.ZoneId
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.flowOf
 
 @Composable
@@ -65,8 +77,9 @@ internal fun ChatPage(
     }
     val loaded = observedConversation != null
     val conversation = observedConversation ?: Conversation()
-    val writable = current && observedConversation?.readOnly == false
-    val showComposerChrome = main || observedConversation?.readOnly == false
+    val isWritableConversation = observedConversation?.readOnly == false
+    val writable = current && isWritableConversation
+    val showComposerChrome = isWritableConversation || (main && !loaded)
     val sessionList by remember(persona.id, main) {
         if (main) kotlinx.coroutines.flow.flowOf(emptyList()) else service.sessions(persona.id)
     }.collectAsStateWithLifecycle(emptyList())
@@ -79,7 +92,8 @@ internal fun ChatPage(
     var showCheckpoints by remember { mutableStateOf(false) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     var image by rememberSaveable { mutableStateOf<String?>(null) }
-    var submitting by remember { mutableStateOf(false) }
+    var submitting by remember(id) { mutableStateOf(false) }
+    var controlling by remember(id) { mutableStateOf(false) }
     var stopping by remember(id) { mutableStateOf(false) }
     var showMissingMainModel by remember { mutableStateOf(false) }
     var scheduledTaskDetailId by remember(id, current) { mutableStateOf<String?>(null) }
@@ -103,6 +117,20 @@ internal fun ChatPage(
         if (uri != null) image = uri.toString()
     }
     val last = conversation.messages.lastOrNull()
+    var timeRefreshTick by remember { mutableIntStateOf(0) }
+    var timeZoneId by remember { mutableStateOf(ZoneId.systemDefault()) }
+    LifecycleStartEffect(Unit) {
+        timeRefreshTick += 1
+        timeZoneId = ZoneId.systemDefault()
+        onStopOrDispose {}
+    }
+    val timeHeaders = remember(conversation.messages, timeZoneId, timeRefreshTick) {
+        computeChatTimeGroupHeaders(
+            messages = conversation.messages,
+            nowEpochMillis = System.currentTimeMillis(),
+            zoneId = timeZoneId,
+        )
+    }
     var follow by remember(id) { mutableStateOf(true) }
     var pendingSendScroll by remember(id) { mutableStateOf<SentDraft?>(null) }
     val pending = conversation.pendingDeliveries
@@ -112,27 +140,54 @@ internal fun ChatPage(
         message.deliveryTargets.any { it.status.inFlight }
     }
     val waitingForChatMessage = pending.any { it.releasesChatMessage && it.status.inFlight }
-    val showTyping = (conversation.generating && pendingTask == null) || waitingForChatMessage
+    val controls = resolveChatComposerControlState(
+        conversation = conversation,
+        isWritableConversation = isWritableConversation,
+        writable = writable,
+        hasActiveDelivery = hasActiveDelivery,
+        draftText = draft.text,
+        hasImage = image != null,
+        commandNames = commandNames,
+        submitting = submitting,
+        controlling = controlling,
+        stopping = stopping,
+    )
+    val activeTurn = controls.activeTurn
+    val sessionBusy = controls.blocksSessionMutation
+    val showTyping = (controls.mode == ChatTurnMode.Running && pendingTask == null) ||
+        (waitingForChatMessage && controls.mode != ChatTurnMode.Paused && controls.mode != ChatTurnMode.Compacting)
     val showEmpty = loaded && conversation.messages.isEmpty() && unreleasedReceipts.isEmpty() && receipts.isEmpty() && pendingTask == null &&
-        !conversation.generating && !hasActiveDelivery && conversation.issue == null
-    val itemCount = conversation.messages.size + unreleasedReceipts.size + receipts.size +
-        listOf(showEmpty, pendingTask != null, conversation.issue != null).count { it }
+        !sessionBusy && !hasActiveDelivery && conversation.issue == null
+    val tailItemCount = unreleasedReceipts.size + receipts.size +
+        listOf(pendingTask != null, conversation.issue != null).count { it }
+    val itemCount = conversation.messages.size + tailItemCount + if (showEmpty) 1 else 0
     val replyFade = if (reduced) snap<Float>() else tween<Float>(ElymBotMotion.BubbleInMillis, easing = ElymBotMotion.SmoothDecelEasing)
     val revealedSend = pendingSendScroll?.takeIf { it.hasNewEcho(conversation.messages) }
     val seenMessageIds = remember(id) { mutableStateOf<Set<String>?>(null) }
+    val popInPreviousIds = remember(id) { mutableStateOf<List<String>?>(null) }
     val popInIds = remember(id) { mutableStateListOf<String>() }
     LaunchedEffect(observedConversation?.messages) {
         val currentMessages = observedConversation?.messages ?: return@LaunchedEffect
-        val ids = currentMessages.mapTo(mutableSetOf()) { it.id }
+        val currentIds = currentMessages.map(ChatMessage::id)
+        val ids = currentIds.toSet()
         val known = seenMessageIds.value
+        val update = classifyChatTimelineUpdate(popInPreviousIds.value, currentIds)
+        popInPreviousIds.value = currentIds
         if (known == null) {
             seenMessageIds.value = ids
         } else {
-            val newlyAdded = ids - known
+            val newlyAdded = when (update) {
+                is ChatTimelineUpdate.Prepended -> if (update.tailAppendedCount > 0) {
+                    currentIds.takeLast(update.tailAppendedCount).filterTo(mutableSetOf()) { it !in known }
+                } else {
+                    emptySet()
+                }
+                else -> ids - known
+            }
             if (newlyAdded.isNotEmpty()) {
                 popInIds.addAll(newlyAdded)
-                seenMessageIds.value = known + newlyAdded
             }
+            seenMessageIds.value = known + ids
         }
     }
     val menuIconRotation by animateFloatAsState(
@@ -157,20 +212,64 @@ internal fun ChatPage(
             }
         }
     }
+    fun pauseReply() {
+        if (!writable || controlling || submitting || stopping || !conversation.canPauseTurn) return
+        controlling = true
+        model.perform {
+            try {
+                service.pauseTurn(id)
+            } finally {
+                controlling = false
+            }
+        }
+    }
+    fun resumeReply() {
+        if (!writable || controlling || submitting || stopping || !conversation.canResumeTurn) return
+        controlling = true
+        model.perform {
+            try {
+                service.resumeTurn(id)
+            } finally {
+                controlling = false
+            }
+        }
+    }
+    fun steerReply(text: String) {
+        if (!writable || controlling || submitting || stopping || !conversation.canSteerTurn) return
+        if (text.isBlank()) return
+        val sentDraft = SentDraft(text, hasAttachment = false).watchNewEcho(conversation.messages, pendingSendScroll)
+        controlling = true
+        model.perform {
+            try {
+                service.steerTurn(id, text)
+                pendingSendScroll = sentDraft
+                if (text == draft.text.trim()) {
+                    draft = TextFieldValue()
+                }
+            } finally {
+                controlling = false
+            }
+        }
+    }
     fun retryDelivery(messageId: String, deliveryId: String) {
         if (writable) model.perform { service.retryDelivery(messageId, deliveryId) }
     }
-    fun submit(text: String, attachment: Uri?) {
-        if (!writable || submitting || stopping) return
+    fun submit(text: String, attachment: Uri?, clearAttachment: Boolean = true) {
+        if (!writable || submitting || controlling || stopping) return
+        if (text.isBlank() && attachment == null) return
         val sentDraft = SentDraft(text, attachment != null).watchNewEcho(conversation.messages, pendingSendScroll)
         submitting = true
         model.perform {
             try {
                 service.send(id, text, attachment)
                 pendingSendScroll = sentDraft
-                if (text == draft.text.trim() && attachment?.toString() == image) {
+                if (clearAttachment) {
+                    if (text == draft.text.trim() && attachment?.toString() == image) {
+                        draft = TextFieldValue()
+                        image = null
+                    }
+                } else if (text == draft.text.trim()) {
                     draft = TextFieldValue()
-                    image = null
                 }
             } catch (failure: UiServiceException) {
                 if (failure.issue != UiIssue.MainModelMissing) throw failure
@@ -178,6 +277,31 @@ internal fun ChatPage(
             } finally {
                 submitting = false
             }
+        }
+    }
+    fun dispatchComposerAction(kind: ChatComposerActionKind) {
+        when (kind) {
+            ChatComposerActionKind.SendMessage -> submit(
+                text = draft.text.trim(),
+                attachment = image?.let(Uri::parse),
+                clearAttachment = true,
+            )
+            ChatComposerActionKind.SendAskUserAnswer,
+            ChatComposerActionKind.SendStatusCommand,
+            -> submit(
+                text = draft.text.trim(),
+                attachment = null,
+                clearAttachment = false,
+            )
+            ChatComposerActionKind.StopTurn,
+            ChatComposerActionKind.StopDelivery,
+            ChatComposerActionKind.CancelCompaction,
+            -> stopReply()
+            ChatComposerActionKind.PauseTurn -> pauseReply()
+            ChatComposerActionKind.ResumeTurn -> resumeReply()
+            ChatComposerActionKind.SteerTurn,
+            ChatComposerActionKind.ResumeAndSteerTurn,
+            -> steerReply(draft.text.trim())
         }
     }
 
@@ -212,6 +336,25 @@ internal fun ChatPage(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                        current && controls.mode == ChatTurnMode.Compacting -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            ) {
+                                TypingDots(dotSize = 4.dp, spacing = 3.dp)
+                                Text(
+                                    stringResource(R.string.elym_chat_compacting),
+                                    color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        current && controls.mode == ChatTurnMode.Paused -> {
+                            ChatHeaderStatusBadge(stringResource(R.string.elym_chat_paused))
+                        }
+                        current && controls.mode == ChatTurnMode.WaitingAnswer && !waitingForChatMessage -> {
+                            ChatHeaderStatusBadge(stringResource(R.string.elym_chat_waiting_answer))
                         }
                         current && showTyping -> {
                             Row(
@@ -258,7 +401,7 @@ internal fun ChatPage(
                                     onOpenTasks()
                                 }
                             }
-                            if (conversation.generating) {
+                            if (activeTurn) {
                                 FlClashMenuItem(stringResource(R.string.elym_other_sessions), R.drawable.elym_person, itemIndex++) {
                                     menu = false
                                     chooseSessions = true
@@ -278,7 +421,7 @@ internal fun ChatPage(
                             stringResource(R.string.elym_checkpoints),
                             R.drawable.elym_clock,
                             itemIndex++,
-                            enabled = !conversation.generating && !submitting,
+                            enabled = !sessionBusy && !submitting && !controlling,
                         ) {
                             menu = false
                             showCheckpoints = true
@@ -306,23 +449,140 @@ internal fun ChatPage(
                 val list = rememberLazyListState(
                     initialFirstVisibleItemIndex = itemCount.coerceAtLeast(0),
                 )
+                val currentMessageIds = remember(conversation.messages) { conversation.messages.map(ChatMessage::id) }
+                val scrollState = remember(id) { ChatScrollAnchorState() }
+                val paginationState = remember(id) { ChatHistoryPaginationState() }
+                var userDragging by remember(id) { mutableStateOf(false) }
+                var anchorRestorePending by remember(id) { mutableStateOf(false) }
+                var loadingOlderMessages by remember(id) { mutableStateOf(false) }
+                var topOverscrollSignal by remember(id) { mutableIntStateOf(0) }
+                val currentState = rememberUpdatedState(current)
+                val hasOlderMessagesState = rememberUpdatedState(conversation.hasOlderMessages)
+                val oldestMessageIdState = rememberUpdatedState(currentMessageIds.firstOrNull())
+                val hasPendingSendScrollState = rememberUpdatedState(pendingSendScroll != null)
+                val topOverscrollConnection = remember(id) {
+                    object : NestedScrollConnection {
+                        override fun onPostScroll(
+                            consumed: Offset,
+                            available: Offset,
+                            source: NestedScrollSource,
+                        ): Offset {
+                            if (
+                                source == NestedScrollSource.UserInput &&
+                                available.y > 0f &&
+                                currentState.value &&
+                                hasOlderMessagesState.value &&
+                                !loadingOlderMessages
+                            ) {
+                                topOverscrollSignal += 1
+                            }
+                            return Offset.Zero
+                        }
+                    }
+                }
+                SideEffect {
+                    scrollState.onMessagesCommitted(
+                        currentIds = currentMessageIds,
+                        captureVisibleAnchor = { previousIds ->
+                            Snapshot.withoutReadObservation {
+                                captureVisibleMessageAnchor(list, previousIds)
+                            }
+                        },
+                    )
+                    anchorRestorePending = scrollState.pendingAnchor != null
+                }
                 LaunchedEffect(list) {
                     snapshotFlow { list.isScrollInProgress to !list.canScrollForward }.collect { (scrolling, atEnd) ->
                         if (scrolling) follow = atEnd
                     }
                 }
-                LaunchedEffect(current, last?.id, last?.text, itemCount, revealedSend, bottomPadding) {
+                LaunchedEffect(list, scrollState) {
+                    val activeDrags = mutableSetOf<DragInteraction.Start>()
+                    try {
+                        list.interactionSource.interactions.collect { interaction ->
+                            when (interaction) {
+                                is DragInteraction.Start -> {
+                                    activeDrags += interaction
+                                    scrollState.onUserDragStarted()
+                                    userDragging = true
+                                    anchorRestorePending = false
+                                }
+                                is DragInteraction.Stop -> {
+                                    activeDrags -= interaction.start
+                                    if (activeDrags.isEmpty()) {
+                                        scrollState.onUserDragEnded()
+                                        userDragging = false
+                                    }
+                                }
+                                is DragInteraction.Cancel -> {
+                                    activeDrags -= interaction.start
+                                    if (activeDrags.isEmpty()) {
+                                        scrollState.onUserDragEnded()
+                                        userDragging = false
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        scrollState.onUserDragEnded()
+                        userDragging = false
+                    }
+                }
+                LaunchedEffect(current, currentMessageIds, last?.id, last?.text, tailItemCount, revealedSend, bottomPadding) {
                     if (!current) return@LaunchedEffect
-                    if (revealedSend != null && pendingSendScroll == revealedSend) {
-                        pendingSendScroll = null
-                        follow = true
-                        list.requestScrollToItem(itemCount)
-                    } else if (follow && itemCount > 0) {
-                        list.requestScrollToItem(itemCount)
+                    val hasRevealedSend = revealedSend != null && pendingSendScroll == revealedSend
+                    try {
+                        executeChatScrollAction(
+                            scrollState = scrollState,
+                            currentIds = currentMessageIds,
+                            itemCount = itemCount,
+                            follow = follow,
+                            hasRevealedSend = hasRevealedSend,
+                            onConsumeRevealedSend = { pendingSendScroll = null },
+                            onFollowChanged = { follow = it },
+                            scrollToAnchor = { index, offset ->
+                                list.scrollToItem(index, offset)
+                                list.canScrollForward
+                            },
+                            requestScrollToBottom = { index ->
+                                list.requestScrollToItem(index)
+                            },
+                        )
+                    } finally {
+                        anchorRestorePending = scrollState.pendingAnchor != null
+                    }
+                }
+                LaunchedEffect(id, list, paginationState) {
+                    snapshotFlow {
+                        ChatPaginationObservation(
+                            current = currentState.value,
+                            hasOlderMessages = hasOlderMessagesState.value,
+                            oldestMessageId = oldestMessageIdState.value,
+                            firstLaidOutVisibleIndex = list.layoutInfo.visibleItemsInfo.firstOrNull()?.index,
+                            canScrollBackward = list.canScrollBackward,
+                            isScrollInProgress = list.isScrollInProgress,
+                            isUserDragging = userDragging,
+                            hasPendingAnchor = anchorRestorePending,
+                            hasPendingSendScroll = hasPendingSendScrollState.value,
+                            isLoading = loadingOlderMessages,
+                            topOverscrollSignal = topOverscrollSignal,
+                        )
+                    }.collect { observation ->
+                        if (!paginationState.shouldTriggerLoadOlder(observation)) return@collect
+                        loadingOlderMessages = true
+                        try {
+                            service.loadOlderMessages(id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Keep pagination idle until the user scrolls or pulls at top again.
+                        } finally {
+                            loadingOlderMessages = false
+                        }
                     }
                 }
                 LazyColumn(
-                    Modifier.fillMaxSize(), state = list,
+                    Modifier.fillMaxSize().nestedScroll(topOverscrollConnection), state = list,
                     contentPadding = PaddingValues(start = 17.dp, end = 17.dp, top = 19.dp, bottom = bottomPadding),
                     verticalArrangement = Arrangement.spacedBy(15.dp),
                 ) {
@@ -330,19 +590,44 @@ internal fun ChatPage(
                         EmptyMessage(stringResource(R.string.elym_no_messages), R.drawable.elym_chat)
                     }
                     items(conversation.messages, key = { it.id }) { message ->
+                        val timeLabel = timeHeaders[message.id]
                         val taskId = message.scheduledTaskId
-                        if (taskId != null) {
-                            ScheduledTaskChatEntry(message.text, enabled = current) { scheduledTaskDetailId = taskId }
-                        } else if (message.localReceipt) LocalChatReceipt(message.text)
-                        else MessageBubble(
-                            message, persona.name,
-                            modifier = if (!reduced && message.assistant && message.deliveryTargets.isNotEmpty()) {
-                                Modifier.animateItem(fadeInSpec = replyFade, placementSpec = null, fadeOutSpec = null)
-                            } else Modifier,
-                            onRetryDelivery = if (writable) ({ deliveryId -> retryDelivery(message.id, deliveryId) }) else null,
-                            readOnlyExternal = conversation.readOnly,
-                            popIn = message.id in popInIds,
-                        )
+                        val itemModifier = if (
+                            !reduced &&
+                            taskId == null &&
+                            !message.localReceipt &&
+                            message.assistant &&
+                            message.deliveryTargets.isNotEmpty()
+                        ) {
+                            Modifier.fillMaxWidth().animateItem(fadeInSpec = replyFade, placementSpec = null, fadeOutSpec = null)
+                        } else {
+                            Modifier.fillMaxWidth()
+                        }
+                        Column(itemModifier) {
+                            if (timeLabel != null) {
+                                ChatTimeGroupHeader(timeLabel)
+                            }
+                            val trace = message.toolTrace
+                            if (trace != null) {
+                                ChatToolTraceCard(id, message.id, trace, service::readToolArtifactPreview)
+                            } else if (taskId != null) {
+                                ScheduledTaskChatEntry(message.text, enabled = current) { scheduledTaskDetailId = taskId }
+                            } else if (message.localReceipt) {
+                                val statusReceipt = message.statusReceipt
+                                if (statusReceipt != null && !conversation.readOnly) {
+                                    ChatStatusCard(message.id, statusReceipt)
+                                } else {
+                                    LocalChatReceipt(message.text)
+                                }
+                            } else {
+                                MessageBubble(
+                                    message, persona.name,
+                                    onRetryDelivery = if (writable) ({ deliveryId -> retryDelivery(message.id, deliveryId) }) else null,
+                                    readOnlyExternal = conversation.readOnly,
+                                    popIn = message.id in popInIds,
+                                )
+                            }
+                        }
                     }
                     items(receipts, key = { "detached:${it.id}" }) { receipt ->
                         val status = if (receipt.status == ChatDeliveryStatus.Sending) ChatDeliveryStatus.Unknown else receipt.status
@@ -375,7 +660,7 @@ internal fun ChatPage(
                             ) {
                                 Text(stringResource(R.string.elym_reply_failed), color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                 Text(stringResource(issueLabel(issue)), color = Accent, fontSize = 13.sp)
-                                if (writable && conversation.canRetry) Action(stringResource(R.string.elym_retry), { model.perform { service.retry(id) } })
+                                if (writable && conversation.canRetry && !sessionBusy) Action(stringResource(R.string.elym_retry), { model.perform { service.retry(id) } })
                             }
                         }
                     }
@@ -415,15 +700,11 @@ internal fun ChatPage(
                 }
             } else {
                 Box(Modifier.fillMaxWidth().padding(horizontal = FloatingComposerHorizontalMargin, vertical = 8.dp)) {
-                    val running = conversation.generating
-                    val canSend = writable && !running && !submitting && !stopping &&
-                        (draft.text.isNotBlank() || image != null)
-                    val sendScale by animateFloatAsState(
-                        targetValue = if (canSend) 1f else 0.92f,
+                    val rightScale by animateFloatAsState(
+                        targetValue = if (controls.rightAction?.enabled == true) 1f else 0.92f,
                         animationSpec = if (reduced) snap() else ElymBotMotion.bouncySpring(),
-                        label = "Send scale",
+                        label = "Composer right action scale",
                     )
-                    val sendDraft = { if (canSend) submit(draft.text.trim(), image?.let(Uri::parse)) }
                     ChatComposer(
                         draft = draft,
                         onDraftChange = { draft = it },
@@ -431,28 +712,27 @@ internal fun ChatPage(
                         main = main,
                         enabled = writable,
                         image = image,
-                        onRemoveImage = { image = null },
-                        onPickImage = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                        onSend = sendDraft,
+                        onRemoveImage = { if (controls.attachmentsEnabled) image = null },
+                        onPickImage = {
+                            if (controls.attachmentsEnabled) {
+                                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            }
+                        },
+                        onSend = { controls.imeSubmitAction?.let(::dispatchComposerAction) },
+                        attachmentsEnabled = controls.attachmentsEnabled,
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (running || hasActiveDelivery) {
-                                RoundAction(
-                                    R.drawable.elym_stop,
-                                    stringResource(if (running) R.string.elym_stop else R.string.elym_stop_delivery),
-                                    ::stopReply,
-                                    primary = running,
-                                    enabled = current && !stopping,
+                            controls.leftAction?.let { action ->
+                                ComposerTurnActionButton(
+                                    action = action,
+                                    onClick = { dispatchComposerAction(action.kind) },
                                 )
                             }
-                            if (!running) {
-                                RoundAction(
-                                    R.drawable.elym_arrow_up,
-                                    stringResource(R.string.elym_send),
-                                    sendDraft,
-                                    primary = true,
-                                    enabled = canSend,
-                                    modifier = Modifier.graphicsLayer { scaleX = sendScale; scaleY = sendScale },
+                            controls.rightAction?.let { action ->
+                                ComposerTurnActionButton(
+                                    action = action,
+                                    onClick = { dispatchComposerAction(action.kind) },
+                                    modifier = Modifier.graphicsLayer { scaleX = rightScale; scaleY = rightScale },
                                 )
                             }
                         }
@@ -514,11 +794,28 @@ internal fun ChatPage(
         model.perform { service.renameSession(id, edited); onRename(edited); rename = false }
     }
     if (writable && showCheckpoints) {
-        CheckpointsSheet(model, id, conversation.generating, { showCheckpoints = false })
+        CheckpointsSheet(model, id, sessionBusy, { showCheckpoints = false })
     }
     if (writable && delete) ConfirmSessionDelete(
-        conversation.generating, stringResource(R.string.elym_confirm_session, displayTitle), { delete = false },
+        sessionBusy, stringResource(R.string.elym_confirm_session, displayTitle), { delete = false },
     ) { model.perform { service.deleteSessions(persona.id, setOf(id)); delete = false; back() } }
+}
+
+@Composable
+private fun ChatHeaderStatusBadge(label: String) {
+    Text(
+        text = label,
+        color = ElymColors.warning,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .padding(top = 2.dp)
+            .background(ElymColors.warningBackground, CircleShape)
+            .padding(horizontal = 7.dp, vertical = 2.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    )
 }
 
 internal fun externalChannelLabelRes(channelId: String?, kind: ExternalConversationKind?): Int = when {
@@ -551,6 +848,323 @@ private data class SentDraft(
 
     private fun matches(message: ChatMessage): Boolean =
         !message.assistant && message.text == text && (message.image != null) == hasAttachment
+}
+
+internal data class CapturedMessageAnchor(
+    val messageId: String,
+    val scrollOffset: Int,
+)
+
+internal data class PendingChatScrollAnchor(
+    val messageId: String,
+    val scrollOffset: Int,
+    val purePrepend: Boolean,
+)
+
+internal sealed interface ChatScrollAction {
+    data object None : ChatScrollAction
+
+    data object ScrollToSentEcho : ChatScrollAction
+
+    data class RestoreAnchor(
+        val anchor: PendingChatScrollAnchor,
+        val targetIndex: Int,
+        val timelineVersion: Long,
+    ) : ChatScrollAction
+
+    data object FollowBottom : ChatScrollAction
+}
+
+internal class ChatScrollAnchorState {
+    var previousMessageIds: List<String>? = null
+        private set
+    var timelineVersion: Long = 0L
+        private set
+    var pendingAnchor: PendingChatScrollAnchor? = null
+        private set
+    var isUserDragging: Boolean = false
+        private set
+
+    fun onUserDragStarted() {
+        isUserDragging = true
+        pendingAnchor = null
+    }
+
+    fun onUserDragEnded() {
+        isUserDragging = false
+    }
+
+    fun clearPendingAnchor() {
+        pendingAnchor = null
+    }
+
+    fun consumePendingAnchor(expected: PendingChatScrollAnchor, expectedVersion: Long) {
+        if (pendingAnchor == expected && timelineVersion == expectedVersion) {
+            pendingAnchor = null
+        }
+    }
+
+    fun onMessagesCommitted(
+        currentIds: List<String>,
+        captureVisibleAnchor: (previousIds: List<String>) -> CapturedMessageAnchor?,
+    ) {
+        val previous = previousMessageIds
+        if (previous === currentIds || previous == currentIds) return
+        val update = classifyChatTimelineUpdate(previous, currentIds)
+        previousMessageIds = currentIds
+        timelineVersion += 1L
+        if (isUserDragging) {
+            pendingAnchor = null
+            return
+        }
+        val existing = pendingAnchor
+        pendingAnchor = when (update) {
+            ChatTimelineUpdate.Initial -> null
+            is ChatTimelineUpdate.Prepended -> {
+                val purePrepend = update.tailAppendedCount == 0
+                if (existing != null && existing.messageId in currentIds) {
+                    existing.copy(purePrepend = existing.purePrepend && purePrepend)
+                } else {
+                    val captured = previous?.let(captureVisibleAnchor)
+                    if (captured != null && captured.messageId in currentIds) {
+                        PendingChatScrollAnchor(
+                            messageId = captured.messageId,
+                            scrollOffset = captured.scrollOffset.coerceAtLeast(0),
+                            purePrepend = purePrepend,
+                        )
+                    } else {
+                        null
+                    }
+                }
+            }
+            is ChatTimelineUpdate.Appended -> {
+                if (existing != null && existing.messageId in currentIds) {
+                    existing.copy(purePrepend = false)
+                } else {
+                    null
+                }
+            }
+            ChatTimelineUpdate.Other -> null
+        }
+    }
+
+    fun decideScrollAction(
+        currentIds: List<String>,
+        itemCount: Int,
+        follow: Boolean,
+        hasRevealedSend: Boolean,
+    ): ChatScrollAction {
+        if (hasRevealedSend) {
+            return ChatScrollAction.ScrollToSentEcho
+        }
+        if (isUserDragging) {
+            return ChatScrollAction.None
+        }
+        val anchor = pendingAnchor
+        if (anchor != null) {
+            val targetIndex = currentIds.indexOf(anchor.messageId)
+            if (targetIndex < 0) {
+                pendingAnchor = null
+            } else if (anchor.purePrepend || !follow) {
+                return ChatScrollAction.RestoreAnchor(
+                    anchor = anchor,
+                    targetIndex = targetIndex,
+                    timelineVersion = timelineVersion,
+                )
+            }
+        }
+        if (follow && itemCount > 0) {
+            return ChatScrollAction.FollowBottom
+        }
+        return ChatScrollAction.None
+    }
+}
+
+internal suspend fun executeChatScrollAction(
+    scrollState: ChatScrollAnchorState,
+    currentIds: List<String>,
+    itemCount: Int,
+    follow: Boolean,
+    hasRevealedSend: Boolean,
+    onConsumeRevealedSend: () -> Unit,
+    onFollowChanged: (Boolean) -> Unit,
+    scrollToAnchor: suspend (index: Int, scrollOffset: Int) -> Boolean,
+    requestScrollToBottom: (index: Int) -> Unit,
+) {
+    when (val action = scrollState.decideScrollAction(currentIds, itemCount, follow, hasRevealedSend)) {
+        ChatScrollAction.None -> Unit
+        ChatScrollAction.ScrollToSentEcho -> {
+            scrollState.clearPendingAnchor()
+            onConsumeRevealedSend()
+            onFollowChanged(true)
+            requestScrollToBottom(itemCount)
+        }
+        is ChatScrollAction.RestoreAnchor -> {
+            val canScrollForwardAfterRestore = try {
+                scrollToAnchor(action.targetIndex, action.anchor.scrollOffset)
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                scrollState.consumePendingAnchor(action.anchor, action.timelineVersion)
+                return
+            }
+            scrollState.consumePendingAnchor(action.anchor, action.timelineVersion)
+            if (canScrollForwardAfterRestore) onFollowChanged(false)
+        }
+        ChatScrollAction.FollowBottom -> {
+            scrollState.clearPendingAnchor()
+            requestScrollToBottom(itemCount)
+        }
+    }
+}
+
+private fun captureVisibleMessageAnchor(
+    list: LazyListState,
+    previousIds: List<String>,
+): CapturedMessageAnchor? {
+    if (previousIds.isEmpty()) return null
+    val firstIndex = list.firstVisibleItemIndex
+    val firstOffset = list.firstVisibleItemScrollOffset.coerceAtLeast(0)
+    val visibleKey = list.layoutInfo.visibleItemsInfo
+        .firstOrNull { it.index == firstIndex }
+        ?.key as? String
+    if (visibleKey != null && (previousIds.getOrNull(firstIndex) == visibleKey || visibleKey in previousIds)) {
+        return CapturedMessageAnchor(
+            messageId = visibleKey,
+            scrollOffset = firstOffset,
+        )
+    }
+    val indexedId = previousIds.getOrNull(firstIndex)
+    if (indexedId != null) {
+        return CapturedMessageAnchor(
+            messageId = indexedId,
+            scrollOffset = firstOffset,
+        )
+    }
+    return CapturedMessageAnchor(
+        messageId = previousIds.last(),
+        scrollOffset = 0,
+    )
+}
+
+internal sealed interface ChatTimelineUpdate {
+    data object Initial : ChatTimelineUpdate
+
+    data class Prepended(val prependedCount: Int, val tailAppendedCount: Int) : ChatTimelineUpdate
+
+    data class Appended(val tailAppendedCount: Int) : ChatTimelineUpdate
+
+    data object Other : ChatTimelineUpdate
+}
+
+internal fun classifyChatTimelineUpdate(
+    previousIds: List<String>?,
+    currentIds: List<String>,
+): ChatTimelineUpdate {
+    if (previousIds == null) return ChatTimelineUpdate.Initial
+    if (previousIds.isEmpty() || currentIds.size <= previousIds.size) return ChatTimelineUpdate.Other
+    val anchorIndex = currentIds.indexOf(previousIds.first())
+    if (anchorIndex < 0) return ChatTimelineUpdate.Other
+    val endIndex = anchorIndex + previousIds.size
+    if (endIndex > currentIds.size) return ChatTimelineUpdate.Other
+    for (i in previousIds.indices) {
+        if (currentIds[anchorIndex + i] != previousIds[i]) return ChatTimelineUpdate.Other
+    }
+    val tailAppendedCount = currentIds.size - endIndex
+    return if (anchorIndex > 0) {
+        ChatTimelineUpdate.Prepended(
+            prependedCount = anchorIndex,
+            tailAppendedCount = tailAppendedCount,
+        )
+    } else {
+        ChatTimelineUpdate.Appended(tailAppendedCount = tailAppendedCount)
+    }
+}
+
+internal data class ChatPaginationObservation(
+    val current: Boolean,
+    val hasOlderMessages: Boolean,
+    val oldestMessageId: String?,
+    val firstLaidOutVisibleIndex: Int?,
+    val canScrollBackward: Boolean,
+    val isScrollInProgress: Boolean,
+    val isUserDragging: Boolean,
+    val hasPendingAnchor: Boolean,
+    val hasPendingSendScroll: Boolean,
+    val isLoading: Boolean,
+    val topOverscrollSignal: Int,
+)
+
+internal class ChatHistoryPaginationState {
+    var seenIndexAboveZero: Boolean = false
+        private set
+    var seenScrollableBackward: Boolean = false
+        private set
+    var hasPendingTopPull: Boolean = false
+        private set
+    var blockedOldestMessageId: String? = null
+        private set
+    private var lastConsumedTopOverscrollSignal: Int = 0
+
+    fun shouldTriggerLoadOlder(observation: ChatPaginationObservation): Boolean {
+        if (observation.topOverscrollSignal != lastConsumedTopOverscrollSignal) {
+            lastConsumedTopOverscrollSignal = observation.topOverscrollSignal
+            hasPendingTopPull = true
+            blockedOldestMessageId = null
+        }
+
+        if (!observation.hasOlderMessages || observation.oldestMessageId == null) {
+            seenIndexAboveZero = false
+            seenScrollableBackward = false
+            hasPendingTopPull = false
+            blockedOldestMessageId = null
+            return false
+        }
+
+        if (blockedOldestMessageId != null && observation.oldestMessageId != blockedOldestMessageId) {
+            blockedOldestMessageId = null
+        }
+
+        val firstVisibleIndex = observation.firstLaidOutVisibleIndex ?: return false
+        if (firstVisibleIndex > 0) {
+            seenIndexAboveZero = true
+            seenScrollableBackward = true
+            hasPendingTopPull = false
+            blockedOldestMessageId = null
+            return false
+        }
+
+        if (observation.canScrollBackward) {
+            seenScrollableBackward = true
+        }
+
+        if (
+            !observation.current ||
+            observation.isLoading ||
+            observation.isUserDragging ||
+            observation.isScrollInProgress ||
+            observation.hasPendingAnchor ||
+            observation.hasPendingSendScroll
+        ) {
+            return false
+        }
+
+        if (blockedOldestMessageId == observation.oldestMessageId) {
+            return false
+        }
+
+        val reachedTop = seenIndexAboveZero ||
+            (seenScrollableBackward && !observation.canScrollBackward) ||
+            (hasPendingTopPull && !observation.canScrollBackward)
+        if (!reachedTop) {
+            return false
+        }
+
+        seenIndexAboveZero = false
+        seenScrollableBackward = false
+        hasPendingTopPull = false
+        blockedOldestMessageId = observation.oldestMessageId
+        return true
+    }
 }
 
 @Composable

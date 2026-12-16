@@ -2,24 +2,38 @@ package com.elymbot.android.plugins.qq
 
 import java.util.LinkedHashMap
 
-/** Bounded in-memory duplicate guard; completion follows explicit host acceptance. */
+/** Bounded in-memory duplicate guard; live receipts can supersede context-only backfill receipts. */
 internal class QqEventDeduplicator(
     private val capacity: Int = DEFAULT_CAPACITY,
 ) {
     private val lock = Any()
-    private val completed = LinkedHashMap<String, Unit>(16, 0.75f, true)
+    private val completed = LinkedHashMap<String, OneBotInboundSource>(16, 0.75f, true)
     private val inFlight = mutableMapOf<String, Reservation>()
 
     init {
         require(capacity > 0)
     }
 
-    fun reserve(eventKey: String): ReservationResult = synchronized(lock) {
+    fun reserve(
+        eventKey: String,
+        source: OneBotInboundSource = OneBotInboundSource.LIVE,
+    ): ReservationResult = synchronized(lock) {
         if (eventKey.isBlank()) return@synchronized ReservationResult.Invalid
-        if (completed.containsKey(eventKey) || inFlight.containsKey(eventKey)) {
+        when (completed[eventKey]) {
+            OneBotInboundSource.LIVE -> return@synchronized ReservationResult.Duplicate
+            OneBotInboundSource.BACKFILL -> {
+                if (source == OneBotInboundSource.BACKFILL) return@synchronized ReservationResult.Duplicate
+                completed.remove(eventKey)
+            }
+            null -> Unit
+        }
+        val existing = inFlight[eventKey]
+        if (existing != null &&
+            !(existing.source == OneBotInboundSource.BACKFILL && source == OneBotInboundSource.LIVE)
+        ) {
             return@synchronized ReservationResult.Duplicate
         }
-        Reservation(eventKey).also { reservation -> inFlight[eventKey] = reservation }
+        Reservation(eventKey, source).also { reservation -> inFlight[eventKey] = reservation }
             .let(ReservationResult::Reserved)
     }
 
@@ -28,7 +42,7 @@ internal class QqEventDeduplicator(
         inFlight.remove(reservation.eventKey)
         if (!accepted) return@synchronized
 
-        completed[reservation.eventKey] = Unit
+        completed[reservation.eventKey] = reservation.source
         while (completed.size > capacity) {
             val oldest = completed.entries.iterator()
             if (oldest.hasNext()) {
@@ -46,7 +60,10 @@ internal class QqEventDeduplicator(
         data object Invalid : ReservationResult
     }
 
-    internal inner class Reservation internal constructor(internal val eventKey: String) {
+    internal inner class Reservation internal constructor(
+        internal val eventKey: String,
+        internal val source: OneBotInboundSource,
+    ) {
         private var finished = false
 
         fun complete() = finish(accepted = true)

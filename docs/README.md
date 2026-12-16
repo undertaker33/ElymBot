@@ -13,11 +13,11 @@
 | [子代理协作规则](rules/子代理协作规则.md) | 分派、模型选择、审核与 Gemini 调用 |
 | [发布与签名规则](rules/发布与签名规则.md) | Alpha / Stable 交付、插件版本与签名目录、GitHub 发布交接及 Gitee 镜像 |
 | [当前上下文与工作包状态](Context-Index.md) | 当前源码入口、工作包状态和验收证据 |
+| [界面约束](rules/界面约束.md) | 页面、导航、动效、交互与文案 |
 | [能力欠账](OutstandingDebtList.md) | 工作包因后置依赖而明确暂缓的事项 |
 | [重构待办清单](重构待办清单.md) | F001–F059 的新版状态及新旧行为差异 |
 | [工作记录](records/工作记录.md) | 项目文件改动记录与工作包起止时间 |
-| [Stable v0.2.0 更新日志](../updates/stable/v0.2.0/CHANGELOG.md) | 当前公开 Stable 版记录（GitHub/Gitee 已发布，双源索引已核验） |
-| [Alpha v0.2.0-alpha.3 更新日志](../updates/alpha/v0.2.0-alpha.3/CHANGELOG.md) | 当前公开 Alpha 版记录（GitHub/Gitee 已发布，双源索引已核验） |
+| [当前发布](Context-Index.md#当前发布) | Stable 与 Alpha 的发行链接、更新日志及核验状态 |
 
 ## 产品与架构
 
@@ -28,6 +28,8 @@
 
 ## 按场景读取
 
-- **探索** · 从 [工作包流程](../AGENTS.md#工作包流程) 和 [当前上下文](Context-Index.md) 出发，结合任务涉及的产品决定、架构、源码和测试验证关键前提。
+从[源码入口](Context-Index.md)定位改动，按需对照相关决定与当前工作包条目。工具权限查 D01、D04 和宿主准入，平台接入查 D05–D07 与插件契约，会话与历史查 D02、D08，定时任务查 D11 及后续增补。页面改动结合界面约束与对应页面 Spec。
+
+- **探索** · 按[工作包流程](../AGENTS.md#工作包流程)沿实际调用链核对关键前提。
 - **拆包** · 读取用户交付的任务书、探索证据、[工作包规则](rules/WorkPackageRules.md)、[状态索引](Context-Index.md#current-status) 和 [能力欠账](OutstandingDebtList.md)。
 - **实施和验收** · 按 Worker Prompt 读取对应任务书、Spec、Tasks、Checklist 和源码。包级验收同时核对 Feedback，并按改动同步 README、产品决定、架构文档和当前上下文中受影响的内容。

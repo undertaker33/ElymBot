@@ -1,7 +1,9 @@
 package com.elymbot.core.contract
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -59,5 +61,196 @@ class CoreContractsTest {
         assertNotEquals(first, later)
         assertEquals(first.toolCallId, later.toolCallId)
         assertTrue(result is ReplySubmissionResult.Accepted)
+    }
+
+    @Test
+    fun executionControlAndSnapshotRetainStableHostIdentity() {
+        val route = MessageRoute("qq", "private:friend-8", "account-2", "friend-8")
+        val key = AgentExecutionKey(
+            sessionId = "session-3",
+            executionId = "execution-5",
+            attemptId = "attempt-2",
+            turnSequence = 17,
+        )
+        val initiator = AgentTurnInitiator(route, "message-19")
+        val answer = AgentMessage(
+            messageId = "message-20",
+            origin = route,
+            segments = listOf(AgentMessageSegment.Text("Continue")),
+        )
+        val control = AgentControlRequest(
+            executionKey = key,
+            controlId = "message-20",
+            principal = route,
+            action = AgentControlAction.Answer(answer),
+        )
+        val event = AgentEvent.Snapshot(
+            AgentExecutionSnapshot(
+                executionKey = key,
+                phase = AgentExecutionPhase.WAITING_FOR_ANSWER,
+                modelCallCount = 2,
+                toolCallCount = 3,
+            ),
+        )
+
+        assertEquals(route, initiator.route)
+        assertEquals("message-19", initiator.messageId)
+        assertEquals(key, control.executionKey)
+        assertEquals("message-20", control.controlId)
+        assertEquals(key.executionId, event.executionId)
+        assertEquals(key.attemptId, event.attemptId)
+        assertEquals(AgentExecutionPhase.WAITING_FOR_ANSWER, event.value.phase)
+        assertEquals(2, event.value.modelCallCount)
+        assertEquals(3, event.value.toolCallCount)
+    }
+
+    @Test
+    fun scheduledTaskOriginIsHostStampedProjectedWithoutRouteAndFailsClosedOnCopies() {
+        val route = MessageRoute("qq", "private:friend-8", "account-2", "friend-8")
+        val plain = AgentTurnInitiator(route, "message-19")
+        assertNull(plain.scheduledTaskManagementOrigin)
+
+        val authorized = plain.withHostScheduledTaskManagementOrigin(
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE,
+        )
+        assertEquals(ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE, authorized.scheduledTaskManagementOrigin)
+        assertNull(plain.scheduledTaskManagementOrigin)
+        assertNull(authorized.copy().scheduledTaskManagementOrigin)
+        assertEquals(
+            ScheduledTaskManagementOrigin.APP_MAIN,
+            plain.withHostScheduledTaskManagementOrigin(ScheduledTaskManagementOrigin.APP_MAIN)
+                .scheduledTaskManagementOrigin,
+        )
+        assertEquals(
+            2,
+            AgentTurnInitiator::class.java.getConstructor(MessageRoute::class.java, String::class.java).parameterCount,
+        )
+
+        val baseContext = ToolExecutionContext(
+            sessionId = "main",
+            turnSequence = 1,
+            attemptId = "attempt-1",
+            historyUpperBoundExclusive = 2,
+            scope = ToolScope.MAIN_SESSION,
+            executionId = "execution-1",
+        )
+        assertNull(baseContext.scheduledTaskManagementOrigin)
+        val enriched = baseContext.withTurnInitiator(authorized)
+        assertEquals(ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE, enriched.scheduledTaskManagementOrigin)
+        assertEquals(
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE,
+            enriched.withInstallation(ToolInstallationIdentity("scheduled-tasks", "instance-1"))
+                .scheduledTaskManagementOrigin,
+        )
+        assertNull(enriched.copy().scheduledTaskManagementOrigin)
+
+        val plainAccess = ToolAccessContext(ToolScope.MAIN_SESSION, sessionId = "main")
+            .withTurnInitiator(plain)
+        assertNull(plainAccess.scheduledTaskManagementOrigin)
+        val authorizedAccess = ToolAccessContext(ToolScope.MAIN_SESSION, sessionId = "main")
+            .withTurnInitiator(authorized)
+        assertEquals(
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE,
+            authorizedAccess.scheduledTaskManagementOrigin,
+        )
+        assertNull(authorizedAccess.copy().scheduledTaskManagementOrigin)
+        assertEquals(
+            ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE,
+            authorizedAccess.withInstallation(ToolInstallationIdentity("scheduled-tasks", "instance-1"))
+                .scheduledTaskManagementOrigin,
+        )
+    }
+
+    @Test
+    fun legacyPlatformSinkKeepsLiveCallShapeAndBackfillIsExplicit() = runBlocking {
+        val route = MessageRoute("qq", "private:friend-8", "account-2", "friend-8")
+        val message = AgentMessage(
+            messageId = "message-21",
+            origin = route,
+            segments = listOf(AgentMessageSegment.Text("history")),
+        )
+        val envelope = PlatformInboundEnvelope(
+            message = message,
+            processing = PlatformInboundProcessing.TRIGGER_AGENT,
+            historyVisibility = PlatformHistoryVisibility.PRIVATE,
+        )
+        val legacySink: PlatformInboundSink = PlatformInboundSink { PlatformInboundResult.Accepted }
+        assertEquals(PlatformInboundResult.Accepted, legacySink.accept(envelope))
+
+        val calls = mutableListOf<Pair<PlatformInboundSource, String?>>()
+        val sourceAwareSink = object : PlatformInboundSourceAwareSink {
+            override suspend fun accept(
+                message: PlatformInboundEnvelope,
+                source: PlatformInboundSource,
+                policyRevision: String?,
+            ): PlatformInboundResult {
+                calls += source to policyRevision
+                return PlatformInboundResult.Accepted
+            }
+        }
+
+        assertEquals(PlatformInboundResult.Accepted, sourceAwareSink.accept(envelope))
+        assertEquals(
+            listOf(PlatformInboundSource.REAL_TIME to null),
+            calls,
+        )
+
+        val backfillEnvelope = envelope.copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
+        assertEquals(
+            PlatformInboundResult.Accepted,
+            sourceAwareSink.acceptBackfill(backfillEnvelope, "policy-7"),
+        )
+        assertEquals(
+            listOf(
+                PlatformInboundSource.REAL_TIME to null,
+                PlatformInboundSource.BACKFILL to "policy-7",
+            ),
+            calls,
+        )
+
+        var missingRevisionRejected = false
+        try {
+            sourceAwareSink.acceptBackfill(backfillEnvelope, " ")
+        } catch (_: IllegalArgumentException) {
+            missingRevisionRejected = true
+        }
+        assertTrue(missingRevisionRejected)
+
+        var triggerBackfillRejected = false
+        try {
+            sourceAwareSink.acceptBackfill(envelope, "policy-7")
+        } catch (_: IllegalArgumentException) {
+            triggerBackfillRejected = true
+        }
+        assertTrue(triggerBackfillRejected)
+
+        val publicGroupScope = PlatformHistoryScope(
+            route = MessageRoute("qq", "group:group-4", "account-2"),
+            historyVisibility = PlatformHistoryVisibility.GROUP_PUBLIC,
+            lastOwnReplyMessageId = "reply-18",
+            lastOwnReplyMessageSequence = 37,
+        )
+        val scopeSnapshot = PlatformHistoryScopeSnapshot(
+            verifiedAccountId = "account-2",
+            policyRevision = "policy-7",
+            scopes = listOf(publicGroupScope),
+        )
+        assertEquals("account-2", scopeSnapshot.verifiedAccountId)
+        assertEquals("policy-7", scopeSnapshot.policyRevision)
+        assertEquals("reply-18", scopeSnapshot.scopes.single().lastOwnReplyMessageId)
+        assertEquals(37L, scopeSnapshot.scopes.single().lastOwnReplyMessageSequence)
+    }
+
+    @Test
+    fun optionalQqAutoLoginSettingsDefaultsEnabledWithoutChangingLegacySettingsShape() {
+        val legacySettings = QqPlatformSettings(
+            allowedPrivateUserIds = setOf("friend-8"),
+        )
+        val legacySnapshot = QqPlatformSettingsSnapshot(revision = 3, settings = legacySettings)
+        val autoLoginSnapshot = QqAutoLoginSettingsSnapshot(revision = 0)
+
+        assertEquals(legacySettings, legacySnapshot.settings)
+        assertEquals(3L, legacySnapshot.revision)
+        assertTrue(autoLoginSnapshot.enabled)
     }
 }

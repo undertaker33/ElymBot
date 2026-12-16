@@ -23,6 +23,13 @@ data class ContextBudget(
     val compressionTriggerTokens: Int
         get() = (inputLimitTokens * compressionTriggerRatio).toInt()
 
+    /** Scales the default compaction target with smaller effective input windows. */
+    val effectiveCompactionTargetTokens: Int
+        get() = minOf(
+            DEFAULT_COMPACTION_TARGET_TOKENS,
+            (DEFAULT_COMPACTION_TARGET_TOKENS.toLong() * inputLimitTokens / DEFAULT_INPUT_LIMIT_TOKENS).toInt(),
+        ).coerceAtLeast(1)
+
     init {
         require(contextWindowTokens > 0)
         require(outputReserveTokens >= 0)
@@ -37,15 +44,17 @@ data class ContextBudget(
     }
 
     companion object {
-        const val DEFAULT_CONTEXT_WINDOW_TOKENS = 64 * 1024
-        const val DEFAULT_OUTPUT_RESERVE_TOKENS = 4 * 1024
-        const val DEFAULT_SAFETY_MARGIN_TOKENS = 2 * 1024
-        const val DEFAULT_COMPRESSION_TRIGGER_RATIO = 0.8
+        const val DEFAULT_CONTEXT_WINDOW_TOKENS = 256_000
+        const val DEFAULT_OUTPUT_RESERVE_TOKENS = 48_000
+        const val DEFAULT_SAFETY_MARGIN_TOKENS = 0
+        const val DEFAULT_INPUT_LIMIT_TOKENS = DEFAULT_CONTEXT_WINDOW_TOKENS - DEFAULT_OUTPUT_RESERVE_TOKENS - DEFAULT_SAFETY_MARGIN_TOKENS
+        const val DEFAULT_COMPRESSION_TRIGGER_RATIO = 1.0
+        const val DEFAULT_COMPACTION_TARGET_TOKENS = 96_000
         const val DEFAULT_RECENT_COMPLETE_TURNS = 2
-        const val DEFAULT_MAX_HISTORY_TOKENS_TO_READ = 256 * 1024
+        const val DEFAULT_MAX_HISTORY_TOKENS_TO_READ = 256_000
         const val DEFAULT_MAX_HISTORY_PAGES = 64
         const val DEFAULT_HISTORY_PAGE_SIZE = 64
-        const val DEFAULT_MAX_SUMMARY_OUTPUT_TOKENS = 1024
+        const val DEFAULT_MAX_SUMMARY_OUTPUT_TOKENS = 4_096
     }
 }
 

@@ -1,24 +1,59 @@
 package com.elymbot.android.plugins.tasks
 
+import com.elymbot.core.agent.ReActAgentRuntime
+import com.elymbot.core.context.ContextCompiler
+import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.AgentRequest
+import com.elymbot.core.contract.AgentTerminalStatus
+import com.elymbot.core.contract.CapabilityStatus
+import com.elymbot.core.contract.HistoryReadPage
+import com.elymbot.core.contract.HistoryReadRequest
+import com.elymbot.core.contract.HistoryReader
+import com.elymbot.core.contract.HistorySummary
+import com.elymbot.core.contract.HistorySummaryCandidate
+import com.elymbot.core.contract.HistorySummaryStore
 import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.ModelCapabilityReport
+import com.elymbot.core.contract.ModelContentPart
+import com.elymbot.core.contract.ModelFinishReason
+import com.elymbot.core.contract.ModelGateway
+import com.elymbot.core.contract.ModelMessage
+import com.elymbot.core.contract.ModelReference
+import com.elymbot.core.contract.ModelRequest
+import com.elymbot.core.contract.ModelResponse
+import com.elymbot.core.contract.ModelRole
+import com.elymbot.core.contract.ModelSelection
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.PersonaPrompt
+import com.elymbot.core.contract.ReplySubmitter
+import com.elymbot.core.contract.ReplySubmissionResult
 import com.elymbot.core.contract.ScheduledTaskAccessContext
 import com.elymbot.core.contract.ScheduledTaskAccessOrigin
 import com.elymbot.core.contract.ScheduledTaskAction
 import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskDraft
 import com.elymbot.core.contract.ScheduledTaskEndCondition
+import com.elymbot.core.contract.ScheduledTaskManagementOrigin
 import com.elymbot.core.contract.ScheduledTaskRejection
 import com.elymbot.core.contract.ScheduledTaskRepeatRule
 import com.elymbot.core.contract.ScheduledTaskRunStatus
 import com.elymbot.core.contract.ScheduledTaskSnapshotResult
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ScheduledTasksUiHandle
-import com.elymbot.core.contract.ToolInstallationIdentity
-import com.elymbot.core.contract.ToolScope
+import com.elymbot.core.contract.SummaryCommitResult
+import com.elymbot.core.contract.ToolAccessContext
+import com.elymbot.core.contract.ToolAccessDecision
+import com.elymbot.core.contract.ToolAccessDenial
+import com.elymbot.core.contract.ToolAccessPolicy
+import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.ToolRegistration
+import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolResultStatus
+import com.elymbot.core.contract.ToolScope
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -37,7 +72,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Clock
-import java.time.Duration
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -95,38 +129,74 @@ class ScheduledTasksHandleTest {
     }
 
     @Test
-    fun agentUpdatePauseResumeDeleteAndRunNowStillRequireConfirmation() = runBlocking {
+    fun authorizedAppAndBoundOwnerActionsApplyImmediatelyWithIdempotencyAndRevisions() = runBlocking {
         val repository = InMemoryScheduledTaskRepository()
         val handle = handle(repository)
         val task = (handle.requestAction(
             uiAccess(),
-            requestId = "create-confirmation-target",
+            requestId = "create-authorized-target",
             action = ScheduledTaskAction.Create(draft("Original task")),
         ) as ScheduledTaskActionResult.Saved).task
-        val actions = listOf(
-            ScheduledTaskAction.Update(task.id, task.revision, draft("Updated task")),
+        val update = ScheduledTaskAction.Update(task.id, task.revision, draft("Updated task"))
+        val updateRequestId = "execution-update:call-1"
+        val updated = handle.requestAction(
+            agentAccess(executionId = "execution-update"),
+            updateRequestId,
+            update,
+        ) as ScheduledTaskActionResult.Saved
+        val replay = handle.requestAction(agentAccess("execution-update"), updateRequestId, update)
+            as ScheduledTaskActionResult.Saved
+        assertEquals(2L, updated.task.revision)
+        assertEquals(updated.task.id, replay.task.id)
+        assertEquals(updated.task.revision, replay.task.revision)
+
+        val conflict = handle.requestAction(
+            agentAccess("execution-update"),
+            updateRequestId,
+            ScheduledTaskAction.Update(task.id, task.revision, draft("Different body")),
+        ) as ScheduledTaskActionResult.Rejected
+        assertEquals(ScheduledTaskRejection.IDEMPOTENCY_CONFLICT, conflict.reason)
+        val stale = handle.requestAction(
+            agentAccess("execution-stale"),
+            "execution-stale:call-1",
             ScheduledTaskAction.Pause(task.id, task.revision),
-            ScheduledTaskAction.Resume(task.id, task.revision),
-            ScheduledTaskAction.Delete(task.id, task.revision),
-            ScheduledTaskAction.RunNow(task.id, task.revision),
-        )
+        ) as ScheduledTaskActionResult.Rejected
+        assertEquals(ScheduledTaskRejection.REVISION_CONFLICT, stale.reason)
 
-        actions.forEachIndexed { index, action ->
-            val result = handle.requestAction(
-                agentAccess(executionId = "execution-change-$index"),
-                requestId = "execution-change-$index:call-1",
-                action = action,
-            )
-            assertTrue("$action must require confirmation", result is ScheduledTaskActionResult.ConfirmationRequired)
-        }
+        val paused = handle.requestAction(
+            boundOwnerAccess("execution-pause"),
+            "execution-pause:call-1",
+            ScheduledTaskAction.Pause(task.id, updated.task.revision),
+        ) as ScheduledTaskActionResult.Saved
+        assertFalse(paused.task.enabled)
+        val resumed = handle.requestAction(
+            boundOwnerAccess("execution-resume"),
+            "execution-resume:call-1",
+            ScheduledTaskAction.Resume(task.id, paused.task.revision),
+        ) as ScheduledTaskActionResult.Saved
+        assertTrue(resumed.task.enabled)
+        val run = handle.requestAction(
+            boundOwnerAccess("execution-run-now"),
+            "execution-run-now:call-1",
+            ScheduledTaskAction.RunNow(task.id, resumed.task.revision),
+        ) as ScheduledTaskActionResult.RunQueued
+        assertEquals(1, repository.snapshot().runs.size)
+        assertEquals(run.run.runId, repository.snapshot().runs.values.single().runId)
+        val deleted = handle.requestAction(
+            agentAccess("execution-delete"),
+            "execution-delete:call-1",
+            ScheduledTaskAction.Delete(task.id, resumed.task.revision),
+        ) as ScheduledTaskActionResult.Deleted
 
-        assertEquals(1, repository.snapshot().tasks.size)
-        assertEquals(task.revision, repository.snapshot().tasks.getValue(task.id).revision)
+        assertEquals(task.id, deleted.taskId)
+        assertTrue(repository.snapshot().tasks.isEmpty())
         assertTrue(repository.snapshot().runs.isEmpty())
+        val state = (handle.observeMainUiState(uiAccess()).first() as ScheduledTaskUiStateResult.Visible).state
+        assertTrue(state.pendingConfirmations.isEmpty())
     }
 
     @Test
-    fun approvedModelRunNowReplayReturnsTheSameQueuedRun() = runBlocking {
+    fun authorizedRunNowReplayReturnsTheSameQueuedRun() = runBlocking {
         val repository = InMemoryScheduledTaskRepository()
         val handle = handle(repository)
         val task = (handle.requestAction(
@@ -137,11 +207,7 @@ class ScheduledTasksHandleTest {
         val access = agentAccess(executionId = "execution-run-now")
         val requestId = "execution-run-now:call-1"
         val action = ScheduledTaskAction.RunNow(task.id, task.revision)
-        val pending = handle.requestAction(access, requestId, action)
-            as ScheduledTaskActionResult.ConfirmationRequired
-
-        val first = handle.confirmAction(uiAccess(), pending, approved = true)
-            as ScheduledTaskActionResult.RunQueued
+        val first = handle.requestAction(access, requestId, action) as ScheduledTaskActionResult.RunQueued
         val replay = handle.requestAction(access, requestId, action)
             as ScheduledTaskActionResult.RunQueued
 
@@ -150,7 +216,7 @@ class ScheduledTasksHandleTest {
     }
 
     @Test
-    fun mainUiStateFlowStreamsConfirmationsAndClosesWithInactiveIdentity() = runBlocking<Unit> {
+    fun mainUiStateFlowStreamsDirectChangesWithoutPendingConfirmationsAndCloses() = runBlocking<Unit> {
         val repository = InMemoryScheduledTaskRepository()
         val handle = handle(repository)
         val uiHandle = handle as ScheduledTasksUiHandle
@@ -178,70 +244,29 @@ class ScheduledTasksHandleTest {
             expectedRevision = created.task.revision,
             draft = draft("Check the project in detail"),
         )
-        val pending = handle.requestAction(agentAccess(), "execution-1:call-ui-flow", action)
-            as ScheduledTaskActionResult.ConfirmationRequired
-        val pendingState = states.visibleWhen {
-            it.pendingConfirmations.singleOrNull()?.confirmationId == pending.confirmationId
-        }
-        assertEquals(action, pendingState.pendingConfirmations.single().requestedAction)
-        assertTrue(pendingState.firstTaskCreated)
-
-        handle.confirmAction(uiAccess(), pending, approved = true)
+        val updated = handle.requestAction(boundOwnerAccess(), "execution-1:call-ui-flow", action)
+            as ScheduledTaskActionResult.Saved
+        assertEquals(2L, updated.task.revision)
         val updatedState = states.visibleWhen {
             it.pendingConfirmations.isEmpty() && it.snapshot.tasks.singleOrNull()?.revision == 2L
         }
-        assertTrue(updatedState.dataRevision > pendingState.dataRevision)
+        assertTrue(updatedState.firstTaskCreated)
+        assertTrue(updatedState.dataRevision > createdState.dataRevision)
+
+        val legacyCallback = handle.confirmAction(
+            uiAccess(),
+            confirmationId = "legacy-confirmation",
+            initiatingExecutionId = "execution-1",
+            approved = true,
+        ) as ScheduledTaskActionResult.Rejected
+        assertEquals(ScheduledTaskRejection.CONFIRMATION_EXPIRED, legacyCallback.reason)
+        assertEquals("Check the project in detail", repository.snapshot().tasks.getValue(created.task.id).prompt)
 
         handle.close()
         val invalidated = withTimeout(2_000L) {
             states.receiveAsFlow().first { it is ScheduledTaskUiStateResult.Rejected }
         } as ScheduledTaskUiStateResult.Rejected
         assertEquals(ScheduledTaskRejection.INACTIVE_INSTALLATION, invalidated.reason)
-        observer.cancelAndJoin()
-        states.close()
-    }
-
-    @Test
-    fun mainUiStateFlowExpiresPendingConfirmationWithoutAnotherAction() = runBlocking<Unit> {
-        val repository = InMemoryScheduledTaskRepository()
-        val handle = handle(
-            repository,
-            clock = Clock.systemUTC(),
-            confirmationTtl = Duration.ofMillis(250),
-        )
-        val futureStart = LocalDateTime.now(ZoneId.of("UTC")).plusDays(1).withSecond(0).withNano(0)
-        val created = handle.requestAction(
-            uiAccess(),
-            "expiry-target",
-            ScheduledTaskAction.Create(draft("Original prompt").copy(startLocalDateTime = futureStart)),
-        ) as ScheduledTaskActionResult.Saved
-        val uiHandle = handle as ScheduledTasksUiHandle
-        val states = Channel<ScheduledTaskUiStateResult>(Channel.UNLIMITED)
-        val observer = launch {
-            uiHandle.observeMainUiState(uiAccess()).collect { states.send(it) }
-        }
-        states.visibleWhen { it.pendingConfirmations.isEmpty() }
-
-        val action = ScheduledTaskAction.Update(
-            taskId = created.task.id,
-            expectedRevision = created.task.revision,
-            draft = draft("Expired request").copy(startLocalDateTime = futureStart),
-        )
-        val pending = handle.requestAction(agentAccess(), "execution-expire:call-1", action)
-            as ScheduledTaskActionResult.ConfirmationRequired
-        val visiblePending = states.visibleWhen {
-            it.pendingConfirmations.singleOrNull()?.confirmationId == pending.confirmationId
-        }
-        assertEquals(pending.confirmationId, visiblePending.pendingConfirmations.single().confirmationId)
-        val cleared = states.visibleWhen {
-            it.pendingConfirmations.none { confirmation -> confirmation.confirmationId == pending.confirmationId }
-        }
-        assertTrue(cleared.pendingConfirmations.isEmpty())
-        assertEquals("Original prompt", repository.snapshot().tasks.getValue(created.task.id).prompt)
-        val result = handle.confirmAction(uiAccess(), pending, approved = true)
-            as ScheduledTaskActionResult.Rejected
-        assertEquals(ScheduledTaskRejection.CONFIRMATION_EXPIRED, result.reason)
-
         observer.cancelAndJoin()
         states.close()
     }
@@ -262,11 +287,21 @@ class ScheduledTasksHandleTest {
             action = ScheduledTaskAction.Create(draft("Keep the guide complete")),
         ) as ScheduledTaskActionResult.Saved
         assertTrue(repository.snapshot().firstTaskCreated)
+        val updated = handle.requestAction(
+            uiAccess(),
+            requestId = "guide-update",
+            action = ScheduledTaskAction.Update(
+                created.task.id,
+                created.task.revision,
+                draft("Keep the guide and edit working"),
+            ),
+        ) as ScheduledTaskActionResult.Saved
+        assertEquals(2L, updated.task.revision)
 
         handle.requestAction(
             uiAccess(),
             requestId = "guide-delete",
-            action = ScheduledTaskAction.Delete(created.task.id, created.task.revision),
+            action = ScheduledTaskAction.Delete(updated.task.id, updated.task.revision),
         )
         val afterDelete = uiHandle.observeMainUiState(uiAccess()).first()
             as ScheduledTaskUiStateResult.Visible
@@ -276,43 +311,25 @@ class ScheduledTasksHandleTest {
     }
 
     @Test
-    fun refusalAndExpiredConfirmationNeverWrite() = runBlocking {
+    fun legacyConfirmationCallbackCannotWriteOrCreatePendingUiState() = runBlocking {
         val repository = InMemoryScheduledTaskRepository()
-        val clock = MutableClock(now)
-        val handle = handle(repository, clock)
+        val handle = handle(repository)
         val created = handle.requestAction(
             uiAccess(),
-            requestId = "confirmation-target",
+            requestId = "legacy-confirmation-target",
             action = ScheduledTaskAction.Create(draft("Original prompt")),
         ) as ScheduledTaskActionResult.Saved
-        val pending = handle.requestAction(
-            agentAccess(executionId = "execution-2"),
-            requestId = "execution-2:call-1",
-            action = ScheduledTaskAction.Update(
-                created.task.id,
-                created.task.revision,
-                draft("Do not save"),
-            ),
-        ) as ScheduledTaskActionResult.ConfirmationRequired
+        val callback = handle.confirmAction(
+            uiAccess(),
+            confirmationId = "old-confirmation-id",
+            initiatingExecutionId = "execution-2",
+            approved = true,
+        ) as ScheduledTaskActionResult.Rejected
 
-        val declined = handle.confirmAction(uiAccess(), pending, approved = false)
-        assertEquals(ScheduledTaskRejection.CONFIRMATION_DECLINED, (declined as ScheduledTaskActionResult.Rejected).reason)
+        assertEquals(ScheduledTaskRejection.CONFIRMATION_EXPIRED, callback.reason)
         assertEquals("Original prompt", repository.snapshot().tasks.getValue(created.task.id).prompt)
-
-        val another = handle.requestAction(
-            agentAccess(executionId = "execution-3"),
-            requestId = "execution-3:call-1",
-            action = ScheduledTaskAction.Update(
-                created.task.id,
-                created.task.revision,
-                draft("Expire"),
-            ),
-        ) as ScheduledTaskActionResult.ConfirmationRequired
-        clock.current = another.expiresAt
-        val expired = handle.confirmAction(uiAccess(), another, approved = true)
-
-        assertEquals(ScheduledTaskRejection.CONFIRMATION_EXPIRED, (expired as ScheduledTaskActionResult.Rejected).reason)
-        assertEquals("Original prompt", repository.snapshot().tasks.getValue(created.task.id).prompt)
+        val uiState = (handle.observeMainUiState(uiAccess()).first() as ScheduledTaskUiStateResult.Visible).state
+        assertTrue(uiState.pendingConfirmations.isEmpty())
     }
 
     @Test
@@ -367,97 +384,243 @@ class ScheduledTasksHandleTest {
     }
 
     @Test
-    fun nonAppMainSourceCannotQueryOrCreateTasksEvenWithMainScope() = runBlocking {
+    fun toolSourceDoesNotInferTaskAuthorityFromInputRoute() = runBlocking {
         val repository = InMemoryScheduledTaskRepository()
         val handle = handle(repository)
         val source = handle.toolSources.single()
-        val result = source.execute(
-            call = ModelToolCall("call-qq", source.definition.name, "{\"action\":\"list\"}"),
-            context = toolContext(channel = "qq", actor = "qq-user"),
+        val routes = listOf(
+            toolContext(channel = "app", actor = "local-user", conversation = "main"),
+            toolContext(channel = "qq", actor = "owner", conversation = "private:owner"),
+            toolContext(channel = "qq", actor = "member", conversation = "group:42"),
+            toolContext(channel = "scheduled-task", actor = "scheduled-task", conversation = "main"),
+            toolContext(channel = "unknown", actor = "owner", conversation = "main"),
+        )
+        routes.forEachIndexed { index, context ->
+            val list = source.execute(
+                call = ModelToolCall("call-list-$index", source.definition.name, "{\"action\":\"list\"}"),
+                context = context,
+                onProgress = {},
+            )
+            val create = source.execute(
+                call = ModelToolCall(
+                    "call-create-$index",
+                    source.definition.name,
+                    """{"action":"create","title":"Review","prompt":"Review the day","startLocalDateTime":"2026-11-23T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"}}""",
+                ),
+                context = context,
+                onProgress = {},
+            )
+            assertEquals(ToolResultStatus.REJECTED, list.status)
+            assertEquals(ToolResultStatus.REJECTED, create.status)
+            assertTrue(create.content.contains("scheduled task access", ignoreCase = true))
+        }
+        val missingInstallation = source.execute(
+            call = ModelToolCall("call-missing-installation", source.definition.name, "{\"action\":\"list\"}"),
+            context = toolContext(channel = "app", actor = "local-user", conversation = "main")
+                .copy(installationIdentity = null),
             onProgress = {},
         )
-        val create = source.execute(
-            call = ModelToolCall(
-                "call-qq-create",
-                source.definition.name,
-                """{"action":"create","title":"Review","prompt":"Review the day","startLocalDateTime":"2026-11-23T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"}}""",
-            ),
-            context = toolContext(channel = "qq", actor = "qq-user"),
-            onProgress = {},
-        )
-
-        assertEquals(ToolResultStatus.REJECTED, result.status)
-        assertEquals(ToolResultStatus.REJECTED, create.status)
+        assertEquals(ToolResultStatus.REJECTED, missingInstallation.status)
+        assertEquals("Tool plugin installation is inactive.", missingInstallation.content)
         assertTrue(repository.snapshot().tasks.isEmpty())
     }
 
     @Test
-    fun appMainToolListsLocalTimeAndCreateReturnsSavedTaskWithoutPolling() = runBlocking {
+    fun hostStampedAppMainRunsToolQueryJsonActionsAndRequestReplayThroughCore() = runBlocking {
         val repository = InMemoryScheduledTaskRepository()
-        val clock = MutableClock(now)
-        var currentZone = ZoneId.of("Asia/Shanghai")
-        val handle = handle(repository, clock = clock, systemZoneIdProvider = { currentZone })
+        val handle = handle(repository)
         val source = handle.toolSources.single()
-        val list = source.execute(
-            call = ModelToolCall("call-list", source.definition.name, "{\"action\":\"list\"}"),
-            context = toolContext(channel = "app", actor = "local-user"),
-            onProgress = {},
-        )
-        val createJson = """
-            {
-              "action":"create",
-              "title":"Review",
-              "prompt":"Review the day",
-              "startLocalDateTime":"2026-11-23T11:00",
-              "timeZoneId":"UTC",
-              "repeatRule":{"kind":"ONCE"}
+        val appRoute = MessageRoute("app", "main", actorId = "local-user")
+        val observedOrigins = mutableListOf<String>()
+        val toolAccessPolicy = object : ToolAccessPolicy {
+            private fun allowed(owner: ToolRegistrationOwner, context: ToolAccessContext): Boolean = when (owner) {
+                ToolRegistrationOwner.Host -> true
+                is ToolRegistrationOwner.Plugin ->
+                    owner.installation == identity &&
+                        context.scope == ToolScope.MAIN_SESSION &&
+                        context.sessionId == "main" &&
+                        context.inputMessage?.origin == appRoute &&
+                        context.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.APP_MAIN
             }
-        """.trimIndent()
-        val create = source.execute(
-            call = ModelToolCall("call-create", source.definition.name, createJson),
-            context = toolContext(channel = "app", actor = "local-user"),
-            onProgress = {},
+
+            override fun canAdvertise(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): Boolean {
+                if (owner is ToolRegistrationOwner.Plugin) {
+                    observedOrigins += context.scheduledTaskManagementOrigin?.name ?: "missing"
+                }
+                return allowed(owner, context)
+            }
+
+            override suspend fun authorize(
+                definition: ToolDefinition,
+                owner: ToolRegistrationOwner,
+                context: ToolAccessContext,
+            ): ToolAccessDecision {
+                if (owner is ToolRegistrationOwner.Plugin) {
+                    observedOrigins += context.scheduledTaskManagementOrigin?.name ?: "missing"
+                }
+                return if (allowed(owner, context)) {
+                    ToolAccessDecision.Allowed
+                } else {
+                    ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED)
+                }
+            }
+        }
+        val savedTaskIds = mutableListOf<String>()
+        var modelCallIndex = 0
+        fun toolResponse(callId: String, name: String, arguments: String) = ModelResponse(
+            text = "",
+            finishReason = ModelFinishReason.TOOL_CALLS,
+            toolCalls = listOf(ModelToolCall(callId, name, arguments)),
+        )
+        fun toolResultText(request: ModelRequest, callId: String): String {
+            val result = request.messages.lastOrNull {
+                it.role == ModelRole.TOOL && it.toolCallId == callId
+            } ?: error("Tool result $callId was not carried into the next model request")
+            return result.content.filterIsInstance<ModelContentPart.Text>().joinToString("\n") { it.value }
+        }
+
+        val modelGateway = object : ModelGateway {
+            override suspend fun listModels(serviceId: String): List<String> = listOf("scheduled-probe-model")
+
+            override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
+                model = model,
+                availability = CapabilityStatus.SUPPORTED,
+                vision = CapabilityStatus.UNSUPPORTED,
+                structuredToolCalls = CapabilityStatus.SUPPORTED,
+            )
+
+            override suspend fun complete(request: ModelRequest): ModelResponse {
+                val step = modelCallIndex++ % 6
+                return when (step) {
+                    0 -> {
+                        assertTrue(request.tools.any { it.name == "ToolQuery" })
+                        toolResponse(
+                            "scheduled-query",
+                            "ToolQuery",
+                            """{"toolName":"ScheduledTasks"}""",
+                        )
+                    }
+                    1 -> {
+                        assertTrue(toolResultText(request, "scheduled-query").contains("available"))
+                        assertTrue(request.tools.any { it.name == "ScheduledTasks" })
+                        toolResponse("list-call", "ScheduledTasks", """{"action":"list"}""")
+                    }
+                    2 -> {
+                        val tasks = Json.parseToJsonElement(toolResultText(request, "list-call"))
+                            .jsonObject.getValue("tasks").jsonArray
+                        assertEquals(savedTaskIds.size, tasks.size)
+                        if (savedTaskIds.isNotEmpty()) {
+                            assertEquals(
+                                savedTaskIds.single(),
+                                tasks.single().jsonObject.getValue("id").jsonPrimitive.content,
+                            )
+                        }
+                        toolResponse(
+                            "invalid-create",
+                            "ScheduledTasks",
+                            """{"action":"create","title":"Invalid once task","prompt":"Rejected count end condition","startLocalDateTime":"2026-11-24T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"},"endCondition":{"kind":"COUNT","count":2}}""",
+                        )
+                    }
+                    3 -> {
+                        assertTrue(toolResultText(request, "invalid-create").contains("endCondition"))
+                        assertEquals(savedTaskIds.size, repository.snapshot().tasks.size)
+                        toolResponse(
+                            "create-call",
+                            "ScheduledTasks",
+                            """{"action":"create","title":"Created through Core","prompt":"Persist this tool task","startLocalDateTime":"2026-11-24T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"},"endCondition":{"kind":"NEVER"}}""",
+                        )
+                    }
+                    4 -> {
+                        val result = Json.parseToJsonElement(toolResultText(request, "create-call")).jsonObject
+                        assertEquals("SAVED", result.getValue("status").jsonPrimitive.content)
+                        val task = result.getValue("task").jsonObject
+                        assertEquals("Created through Core", task.getValue("title").jsonPrimitive.content)
+                        val taskId = task.getValue("id").jsonPrimitive.content
+                        if (savedTaskIds.isEmpty()) {
+                            savedTaskIds += taskId
+                        } else {
+                            assertEquals("The replay must return the original task ID", savedTaskIds.single(), taskId)
+                        }
+                        toolResponse(
+                            "reply-call",
+                            "reply",
+                            """{"messages":[{"text":"Task action completed."}]}""",
+                        )
+                    }
+                    else -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                }
+            }
+        }
+        val historyReader = HistoryReader { HistoryReadPage(emptyList(), null, false) }
+        val summaryStore = object : HistorySummaryStore {
+            override suspend fun read(sessionId: String, upperBoundExclusive: Long): List<HistorySummary> = emptyList()
+
+            override suspend fun commit(candidate: HistorySummaryCandidate) = SummaryCommitResult.RejectedStaleCoverage
+        }
+        val runtime = ReActAgentRuntime(
+            modelGateway = modelGateway,
+            contextCompiler = ContextCompiler(historyReader, summaryStore, modelGateway),
+            historyReader = historyReader,
+        )
+        val request = AgentRequest(
+            sessionId = "main",
+            executionId = "scheduled-tool-replay-execution",
+            attemptId = "scheduled-tool-replay-attempt",
+            turnSequence = 1,
+            historyUpperBoundExclusive = 1,
+            persona = PersonaPrompt("test-persona", "Test", ""),
+            primaryModel = ModelSelection(
+                ModelReference("scheduled-test", "scheduled-probe-model"),
+                ModelCapabilityReport(
+                    ModelReference("scheduled-test", "scheduled-probe-model"),
+                    CapabilityStatus.SUPPORTED,
+                    CapabilityStatus.UNSUPPORTED,
+                    CapabilityStatus.SUPPORTED,
+                ),
+            ),
+            currentInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("Create a task."))),
+            toolScope = ToolScope.MAIN_SESSION,
+            toolRegistrations = listOf(
+                ToolRegistration(source, ToolRegistrationOwner.Plugin(identity)),
+            ),
+            toolAccessPolicy = toolAccessPolicy,
+            replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(emptyList()) },
+            inputMessage = AgentMessage(
+                messageId = "scheduled-tool-replay-message",
+                origin = appRoute,
+                segments = listOf(AgentMessageSegment.Text("Create a task.")),
+            ),
+            turnInitiator = com.elymbot.core.contract.AgentTurnInitiator(
+                route = appRoute,
+                messageId = "scheduled-tool-replay-message",
+            ).withHostScheduledTaskManagementOrigin(ScheduledTaskManagementOrigin.APP_MAIN),
         )
 
-        assertEquals(ToolResultStatus.SUCCESS, list.status)
-        assertEquals(ToolResultStatus.SUCCESS, create.status)
-        val listObject = Json.parseToJsonElement(list.content).jsonObject
-        assertEquals("Asia/Shanghai", listObject.getValue("currentTimeZoneId").jsonPrimitive.content)
-        assertEquals("2026-11-23T18:00", listObject.getValue("currentLocalDateTime").jsonPrimitive.content)
+        suspend fun runTurn() {
+            val events = mutableListOf<AgentEvent>()
+            runtime.run(request).collect(events::add)
+            val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+            assertEquals(AgentTerminalStatus.COMPLETED, finished.status)
+        }
 
-        val saved = Json.parseToJsonElement(create.content).jsonObject
-        assertEquals("SAVED", saved.getValue("status").jsonPrimitive.content)
-        val task = saved.getValue("task").jsonObject
-        assertTrue(task.getValue("id").jsonPrimitive.content.isNotBlank())
-        assertEquals("Review", task.getValue("title").jsonPrimitive.content)
-        assertEquals("Never", task.getValue("endCondition").jsonPrimitive.content)
-        assertEquals(1, repository.snapshot().tasks.size)
-        assertEquals(TaskCreationSource.AGENT, repository.snapshot().tasks.values.single().creationSource)
+        runTurn()
+        val savedState = repository.snapshot()
+        assertEquals(1, savedState.tasks.size)
+        assertEquals(1, savedTaskIds.size)
+        runTurn()
 
-        clock.current = Instant.parse("2026-11-23T11:01:00Z")
-        val replay = source.execute(
-            call = ModelToolCall("call-create", source.definition.name, createJson),
-            context = toolContext(channel = "app", actor = "local-user"),
-            onProgress = {},
-        )
-        val replayTask = Json.parseToJsonElement(replay.content).jsonObject.getValue("task").jsonObject
-        assertEquals("SAVED", Json.parseToJsonElement(replay.content).jsonObject.getValue("status").jsonPrimitive.content)
-        assertEquals(task.getValue("id").jsonPrimitive.content, replayTask.getValue("id").jsonPrimitive.content)
-        assertEquals(1, repository.snapshot().tasks.size)
-
-        currentZone = ZoneId.of("UTC")
-        val refreshedList = source.execute(
-            call = ModelToolCall("call-list-refresh", source.definition.name, "{\"action\":\"list\"}"),
-            context = toolContext(channel = "app", actor = "local-user"),
-            onProgress = {},
-        )
-        val refreshed = Json.parseToJsonElement(refreshedList.content).jsonObject
-        assertEquals("UTC", refreshed.getValue("currentTimeZoneId").jsonPrimitive.content)
-        assertEquals("2026-11-23T11:01", refreshed.getValue("currentLocalDateTime").jsonPrimitive.content)
+        assertEquals("The same Core tool call must replay without mutating stored task state", savedState, repository.snapshot())
+        assertEquals(2, modelCallIndex / 6)
+        assertTrue(observedOrigins.isNotEmpty())
+        assertTrue(observedOrigins.all { it == ScheduledTaskManagementOrigin.APP_MAIN.name })
     }
 
     @Test
-    fun scheduledTaskToolReportsSchemaRequirementsAndSafeFieldErrors() = runBlocking {
+    fun scheduledTaskToolSchemaAndDirectValidationRemainBounded() = runBlocking {
         val handle = handle(InMemoryScheduledTaskRepository())
         val source = handle.toolSources.single()
         val schema = Json.parseToJsonElement(source.definition.parametersJsonSchema).jsonObject
@@ -473,56 +636,15 @@ class ScheduledTasksHandleTest {
         assertTrue(timePattern.matches("2026-11-23T09:00"))
         assertFalse(timePattern.matches("2026-11-23T09:00+08:00"))
 
-        val missingTitle = source.execute(
-            call = ModelToolCall(
-                "call-missing-title",
-                source.definition.name,
-                """{"action":"create","prompt":"Review the day","startLocalDateTime":"2026-11-23T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"}}""",
+        val invalidCount = handle.validationErrorForTool(
+            ScheduledTaskAction.Create(
+                draft("Sensitive prompt").copy(endCondition = ScheduledTaskEndCondition.AfterOccurrences(1)),
             ),
-            context = toolContext(channel = "app", actor = "local-user"),
-            onProgress = {},
         )
-        assertEquals(ToolResultStatus.REJECTED, missingTitle.status)
-        assertTrue(missingTitle.content.contains("title is required for create"))
-
-        val invalidCount = source.execute(
-            call = ModelToolCall(
-                "call-invalid-count",
-                source.definition.name,
-                """{"action":"create","title":"Review","prompt":"Sensitive prompt","startLocalDateTime":"2026-11-23T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"},"endCondition":{"kind":"COUNT","count":1}}""",
-            ),
-            context = toolContext(channel = "app", actor = "local-user"),
-            onProgress = {},
-        )
-        assertEquals(ToolResultStatus.REJECTED, invalidCount.status)
-        assertTrue(invalidCount.content.contains("endCondition: One-time tasks cannot have a repeat end condition."))
-        assertFalse(invalidCount.content.contains("Sensitive prompt"))
-
-        val offsetTime = source.execute(
-            call = ModelToolCall(
-                "call-offset-time",
-                source.definition.name,
-                """{"action":"create","title":"Review","prompt":"Review the day","startLocalDateTime":"2026-11-23T11:00+08:00","timeZoneId":"Asia/Shanghai","repeatRule":{"kind":"ONCE"}}""",
-            ),
-            context = toolContext(channel = "app", actor = "local-user"),
-            onProgress = {},
-        )
-        assertEquals(ToolResultStatus.REJECTED, offsetTime.status)
-        assertTrue(offsetTime.content.contains("startLocalDateTime"))
-        assertTrue(offsetTime.content.contains("without an offset"))
-
-        val offsetZone = source.execute(
-            call = ModelToolCall(
-                "call-offset-zone",
-                source.definition.name,
-                """{"action":"create","title":"Review","prompt":"Review the day","startLocalDateTime":"2026-11-23T11:00","timeZoneId":"+08:00","repeatRule":{"kind":"ONCE"}}""",
-            ),
-            context = toolContext(channel = "app", actor = "local-user"),
-            onProgress = {},
-        )
-        assertEquals(ToolResultStatus.REJECTED, offsetZone.status)
-        assertTrue(offsetZone.content.contains("timeZoneId must be a valid IANA time zone ID"))
-        assertTrue(handle.toolSources.single().definition.description.contains("do not poll with list"))
+        assertTrue(invalidCount?.contains("endCondition: One-time tasks cannot have a repeat end condition.") == true)
+        assertFalse(invalidCount.orEmpty().contains("Sensitive prompt"))
+        assertTrue(source.definition.description.contains("apply directly"))
+        assertFalse(source.definition.description.contains("PENDING_CONFIRMATION"))
     }
 
     @Test
@@ -535,21 +657,39 @@ class ScheduledTasksHandleTest {
         val wrongInstallation = handle.snapshot(
             access = uiAccess().copy(installationIdentity = ToolInstallationIdentity("scheduled-tasks", "old")),
         )
+        val wrongSession = handle.requestAction(
+            agentAccess().copy(sessionId = "persona-session"),
+            requestId = "wrong-session",
+            action = ScheduledTaskAction.Create(draft("Must not save")),
+        ) as ScheduledTaskActionResult.Rejected
+        val wrongUser = handle.requestAction(
+            boundOwnerAccess().copy(userId = "qq-owner"),
+            requestId = "wrong-user",
+            action = ScheduledTaskAction.Create(draft("Must not save")),
+        ) as ScheduledTaskActionResult.Rejected
+        val unknownOrigin = handle.requestAction(
+            boundOwnerAccess().copy(origin = ScheduledTaskAccessOrigin.OTHER),
+            requestId = "unknown-origin",
+            action = ScheduledTaskAction.Create(draft("Must not save")),
+        ) as ScheduledTaskActionResult.Rejected
         val modelObserver = uiHandle.observeMainUiState(agentAccess()).first()
         val modelSkip = uiHandle.skipFirstTaskGuide(agentAccess())
 
         assertEquals(ScheduledTaskRejection.UNAUTHORIZED, (nonMain as ScheduledTaskSnapshotResult.Rejected).reason)
         assertEquals(ScheduledTaskRejection.INACTIVE_INSTALLATION, (wrongInstallation as ScheduledTaskSnapshotResult.Rejected).reason)
+        assertEquals(ScheduledTaskRejection.UNAUTHORIZED, wrongSession.reason)
+        assertEquals(ScheduledTaskRejection.UNAUTHORIZED, wrongUser.reason)
+        assertEquals(ScheduledTaskRejection.UNAUTHORIZED, unknownOrigin.reason)
         assertEquals(ScheduledTaskRejection.UNAUTHORIZED, (modelObserver as ScheduledTaskUiStateResult.Rejected).reason)
         assertEquals(ScheduledTaskRejection.UNAUTHORIZED, (modelSkip as ScheduledTaskUiStateResult.Rejected).reason)
+        assertTrue((handle.snapshot(uiAccess()) as ScheduledTaskSnapshotResult.Visible).snapshot.tasks.isEmpty())
     }
 
     private fun handle(
         repository: ScheduledTaskRepository,
         clock: Clock = Clock.fixed(now, ZoneId.of("UTC")),
-        confirmationTtl: Duration = Duration.ofMinutes(5),
         systemZoneIdProvider: () -> ZoneId = ZoneId::systemDefault,
-    ) = ScheduledTasksPluginHandleImpl(repository, identity, clock, confirmationTtl, systemZoneIdProvider)
+    ) = ScheduledTasksPluginHandleImpl(repository, identity, clock, systemZoneIdProvider)
 
     private fun draft(prompt: String) = ScheduledTaskDraft(
         title = "Review",
@@ -562,7 +702,7 @@ class ScheduledTasksHandleTest {
 
     private fun uiAccess(userId: String = "local-user") = ScheduledTaskAccessContext(
         origin = ScheduledTaskAccessOrigin.APP_UI_MAIN,
-        sessionId = "primary-session",
+        sessionId = "main",
         userId = userId,
         sessionScope = ToolScope.MAIN_SESSION,
         installationIdentity = identity,
@@ -570,21 +710,28 @@ class ScheduledTasksHandleTest {
 
     private fun agentAccess(executionId: String = "execution-1") = ScheduledTaskAccessContext(
         origin = ScheduledTaskAccessOrigin.APP_AGENT_MAIN,
-        sessionId = "primary-session",
+        sessionId = "main",
         userId = "local-user",
         sessionScope = ToolScope.MAIN_SESSION,
         installationIdentity = identity,
         executionId = executionId,
     )
 
-    private suspend fun ScheduledTasksPluginHandleImpl.confirmAction(
-        access: ScheduledTaskAccessContext,
-        pending: ScheduledTaskActionResult.ConfirmationRequired,
-        approved: Boolean,
-    ) = confirmAction(access, pending.confirmationId, pending.initiatingExecutionId, approved)
+    private fun boundOwnerAccess(executionId: String = "execution-1") = ScheduledTaskAccessContext(
+        origin = ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE,
+        sessionId = "main",
+        userId = "local-user",
+        sessionScope = ToolScope.MAIN_SESSION,
+        installationIdentity = identity,
+        executionId = executionId,
+    )
 
-    private fun toolContext(channel: String, actor: String): ToolExecutionContext = ToolExecutionContext(
-        sessionId = "primary-session",
+    private fun toolContext(
+        channel: String,
+        actor: String,
+        conversation: String = "conversation",
+    ): ToolExecutionContext = ToolExecutionContext(
+        sessionId = "main",
         turnSequence = 1,
         attemptId = "attempt-1",
         historyUpperBoundExclusive = 2,
@@ -592,18 +739,10 @@ class ScheduledTasksHandleTest {
         executionId = "execution-1",
         installationIdentity = identity,
         inputMessage = AgentMessage(
-            origin = MessageRoute(channelId = channel, conversationId = "conversation", actorId = actor),
+            origin = MessageRoute(channelId = channel, conversationId = conversation, actorId = actor),
             segments = emptyList(),
         ),
     )
-
-    private class MutableClock(var current: Instant) : Clock() {
-        override fun getZone(): ZoneId = ZoneId.of("UTC")
-
-        override fun withZone(zone: ZoneId): Clock = this
-
-        override fun instant(): Instant = current
-    }
 
     private suspend fun Channel<ScheduledTaskUiStateResult>.visibleWhen(
         predicate: (com.elymbot.core.contract.ScheduledTaskUiState) -> Boolean,

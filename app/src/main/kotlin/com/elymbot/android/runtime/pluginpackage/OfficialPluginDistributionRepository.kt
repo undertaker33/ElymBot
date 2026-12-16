@@ -3,14 +3,23 @@ package com.elymbot.android.runtime.pluginpackage
 import android.content.Context
 import android.util.JsonReader
 import android.util.JsonToken
+import com.elymbot.android.BuildConfig
+import com.elymbot.android.diagnostics.CacheCleanupOwner
+import com.elymbot.android.diagnostics.CacheCleanupResult
+import com.elymbot.android.diagnostics.CacheOwnerUsage
+import com.elymbot.android.ui.ArtifactTransferProgress
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.IOException
 import java.io.StringReader
 import java.net.URI
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.Signature
@@ -18,13 +27,13 @@ import java.security.interfaces.RSAPublicKey
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
-import com.elymbot.android.BuildConfig
-import com.elymbot.android.ui.ArtifactTransferProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal data class PluginDistributionConfiguration(
@@ -126,18 +135,33 @@ internal class OfficialPluginDistributionRepository(
         pluginDirectoryValidator = if (configuration == null) null else ::validateDirectoryForIndex,
     )
 
+    private val directoryCacheMutex = Mutex()
+
     @Volatile
     private var currentDirectory: VerifiedDirectory? = null
+
+    internal fun directoryIndexCacheCleanupOwner(): CacheCleanupOwner = object : CacheCleanupOwner {
+        override val cleanupOwnerId: String = DIRECTORY_CACHE_OWNER_ID
+
+        override suspend fun inspect(protectedResourceIds: Set<String>): CacheOwnerUsage =
+            inspectLegacyDirectoryCache()
+
+        override suspend fun clean(protectedResourceIds: Set<String>): CacheCleanupResult =
+            cleanLegacyDirectoryCache()
+    }
 
     suspend fun refreshPluginDirectory(forceRefresh: Boolean = true): PluginDirectorySnapshot {
         val config = configuration ?: return PluginDirectorySnapshot(PluginDirectoryStatus.NOT_CONFIGURED)
         return withContext(Dispatchers.IO) {
-            if (currentDirectory == null) currentDirectory = readLastGoodDirectory(config)
+            directoryCacheMutex.withLock {
+                if (currentDirectory == null) currentDirectory = readLastGoodDirectory(config)
+            }
             val result = releaseIndexProvider.load(forceRefresh)
             val directoryJson = result.index?.pluginDirectoryJson
             if (directoryJson != null) {
                 try {
-                    currentDirectory = VerifiedDirectory(parseDirectory(directoryJson, config))
+                    val verified = VerifiedDirectory(parseDirectory(directoryJson, config))
+                    directoryCacheMutex.withLock { currentDirectory = verified }
                 } catch (_: Exception) {
                     return@withContext snapshot(
                         PluginDirectoryStatus.INVALID_DIRECTORY,
@@ -252,12 +276,16 @@ internal class OfficialPluginDistributionRepository(
     }
 
     private suspend fun verifiedDirectory(config: PluginDistributionConfiguration): VerifiedDirectory? {
-        currentDirectory?.let { return it }
+        directoryCacheMutex.withLock { currentDirectory?.let { return it } }
         val cachedFromIndex = releaseIndexProvider.loadVerifiedCache()
             ?.index?.pluginDirectoryJson
             ?.let { raw -> runCatching { VerifiedDirectory(parseDirectory(raw, config)) }.getOrNull() }
-        val directory = cachedFromIndex ?: withContext(Dispatchers.IO) { readLastGoodDirectory(config) }
-        return (currentDirectory ?: directory)?.also { currentDirectory = it }
+        val directory = cachedFromIndex ?: withContext(Dispatchers.IO) {
+            directoryCacheMutex.withLock { readLastGoodDirectory(config) }
+        }
+        return directoryCacheMutex.withLock {
+            (currentDirectory ?: directory)?.also { currentDirectory = it }
+        }
     }
 
     internal fun validateDirectoryForIndex(bytes: ByteArray) {
@@ -419,10 +447,16 @@ internal class OfficialPluginDistributionRepository(
     }
 
     private fun readLastGoodDirectory(config: PluginDistributionConfiguration): VerifiedDirectory? {
-        val file = directoryCacheFile() ?: return null
-        if (!file.isFile || Files.isSymbolicLink(file.toPath()) || file.length() !in 1..MAX_CACHE_BYTES) return null
+        val file = try {
+            existingDirectoryCacheFile()
+        } catch (_: IOException) {
+            return null
+        } ?: return null
+        if (file.sizeBytes !in 1..MAX_CACHE_BYTES) return null
         return try {
-            DataInputStream(FileInputStream(file)).use { input ->
+            DataInputStream(
+                Files.newInputStream(file.path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS),
+            ).use { input ->
                 if (input.readInt() != CACHE_MAGIC || input.readInt() != DIRECTORY_FORMAT_VERSION) return null
                 val rawLength = input.readInt()
                 val signatureLength = input.readInt()
@@ -440,15 +474,95 @@ internal class OfficialPluginDistributionRepository(
         }
     }
 
-    private fun directoryCacheFile(): File? = cacheDirectory()?.let { File(it, DIRECTORY_CACHE_FILE) }
+    private suspend fun inspectLegacyDirectoryCache(): CacheOwnerUsage = withContext(Dispatchers.IO) {
+        val coroutineContext = currentCoroutineContext()
+        directoryCacheMutex.withLock {
+            coroutineContext.ensureActive()
+            val file = existingDirectoryCacheFile()
+                ?: return@withLock CacheOwnerUsage(0, 0, 0, 0)
+            val config = configuration
+                ?: return@withLock CacheOwnerUsage(0, 0, 1, file.sizeBytes)
 
-    private fun cacheDirectory(): File? {
-        val parent = appContext.filesDir.canonicalFile
-        val directory = File(parent, DIRECTORY_CACHE_DIRECTORY)
-        if (!directory.exists() && !directory.mkdir() && !directory.isDirectory) return null
-        if (!directory.isDirectory || Files.isSymbolicLink(directory.toPath()) || !directory.canonicalFile.toPath().startsWith(parent.toPath())) return null
-        return directory.canonicalFile
+            releaseIndexProvider.withPersistedPluginDirectoryFallback(config.trustedDirectoryKey) { directoryJson ->
+                coroutineContext.ensureActive()
+                val replacement = directoryJson?.let { parseVerifiedDirectory(it, config) }
+                if (replacement == null) {
+                    CacheOwnerUsage(0, 0, 1, file.sizeBytes)
+                } else {
+                    CacheOwnerUsage(1, file.sizeBytes, 0, 0)
+                }
+            }
+        }
     }
+
+    private suspend fun cleanLegacyDirectoryCache(): CacheCleanupResult = withContext(Dispatchers.IO) {
+        val coroutineContext = currentCoroutineContext()
+        directoryCacheMutex.withLock {
+            coroutineContext.ensureActive()
+            val file = existingDirectoryCacheFile()
+                ?: return@withLock CacheCleanupResult()
+            val config = configuration
+                ?: return@withLock CacheCleanupResult(protectedItems = 1)
+
+            releaseIndexProvider.withPersistedPluginDirectoryFallback(config.trustedDirectoryKey) { directoryJson ->
+                coroutineContext.ensureActive()
+                val replacement = directoryJson?.let { parseVerifiedDirectory(it, config) }
+                    ?: return@withPersistedPluginDirectoryFallback CacheCleanupResult(protectedItems = 1)
+                val attributes = readLegacyDirectoryAttributes(file.path)
+                    ?: return@withPersistedPluginDirectoryFallback CacheCleanupResult()
+                coroutineContext.ensureActive()
+                if (!Files.deleteIfExists(file.path)) return@withPersistedPluginDirectoryFallback CacheCleanupResult()
+
+                currentDirectory = replacement
+                CacheCleanupResult(removedItems = 1, reclaimedBytes = attributes.size())
+            }
+        }
+    }
+
+    private fun parseVerifiedDirectory(
+        bytes: ByteArray,
+        config: PluginDistributionConfiguration,
+    ): VerifiedDirectory? = try {
+        VerifiedDirectory(parseDirectory(bytes, config))
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun existingDirectoryCacheFile(): ExistingDirectoryCacheFile? {
+        val root = appContext.filesDir.canonicalFile.toPath()
+        val directory = root.resolve(DIRECTORY_CACHE_DIRECTORY)
+        val directoryAttributes = try {
+            Files.readAttributes(directory, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        }
+        if (!directoryAttributes.isDirectory || directoryAttributes.isSymbolicLink) {
+            throw IOException("Private plugin cache directory is unsafe")
+        }
+        val canonicalDirectory = directory.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        if (!canonicalDirectory.startsWith(root)) throw IOException("Private plugin cache directory escaped its root")
+
+        val path = canonicalDirectory.resolve(DIRECTORY_CACHE_FILE)
+        val attributes = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        }
+        if (!attributes.isRegularFile || attributes.isSymbolicLink) {
+            throw IOException("Private plugin directory cache file is unsafe")
+        }
+        return ExistingDirectoryCacheFile(path, attributes.size())
+    }
+
+    private fun readLegacyDirectoryAttributes(path: Path): BasicFileAttributes? = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).takeIf {
+            it.isRegularFile && !it.isSymbolicLink
+        }
+    } catch (_: NoSuchFileException) {
+        null
+    }
+
+    private data class ExistingDirectoryCacheFile(val path: Path, val sizeBytes: Long)
 
     private fun snapshot(
         status: PluginDirectoryStatus,
@@ -557,6 +671,7 @@ internal class OfficialPluginDistributionRepository(
     private class InvalidDistribution(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     private companion object {
+        const val DIRECTORY_CACHE_OWNER_ID = "plugin-directory-index"
         const val DIRECTORY_CACHE_DIRECTORY = "plugin-distribution"
         const val DIRECTORY_CACHE_FILE = "verified-directory.bin"
         const val PLUGIN_DOWNLOAD_DIRECTORY = "plugin-downloads"

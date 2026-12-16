@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.elymbot.android.diagnostics.CacheCleanupCoordinator
+import com.elymbot.android.diagnostics.CacheOwnerUsage
 import com.elymbot.android.ui.ArtifactTransferPhase
 import com.elymbot.android.ui.ArtifactTransferProgress
 import java.io.BufferedInputStream
@@ -15,16 +17,24 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -429,6 +439,109 @@ class ResumableArtifactTransferTest {
         }
     }
 
+    @Test
+    fun cacheOwnerInspectsOnlyInactivePartsAndProtectsLiveTransferAndHandoff() = runBlocking {
+        val bytes = artifactBytes(256 * 1024)
+        TestStorageContext(targetContext()).use { context ->
+            val coordinator = CacheCleanupCoordinator()
+            ResumableArtifactTransfer.registerCacheOwner(context, coordinator)
+            val transferDirectory = File(context.cacheDir, "resumable-artifacts")
+
+            assertEquals(CacheOwnerUsage(0, 0, 0, 0), coordinator.inspectAll().single().usage)
+            assertFalse(transferDirectory.exists())
+            assertTrue(transferDirectory.mkdirs())
+
+            val inactivePart = File(transferDirectory, "inactive.part").apply {
+                writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6, 7))
+            }
+            val inactivePartBytes = inactivePart.length()
+            val unrelatedFile = File(transferDirectory, "notes.bin").apply { writeText("not a transfer part") }
+            val nonRegularPart = File(transferDirectory, "directory.part").apply { assertTrue(mkdir()) }
+            val partReachedPause = CompletableDeferred<Unit>()
+            val releaseTransfer = CountDownLatch(1)
+
+            LocalHttpServer().use { server ->
+                server.respond("/artifact", HttpResponse(200, bytes, chunkBytes = 64 * 1024))
+                var callbackPaused = false
+                val transferJob = async(Dispatchers.IO) {
+                    transfer(
+                        context = context,
+                        server = server,
+                        bytes = bytes,
+                        onProgress = { progress ->
+                            if (!callbackPaused && progress.downloadedBytes >= 64 * 1024L) {
+                                callbackPaused = true
+                                partReachedPause.complete(Unit)
+                                releaseTransfer.await(10, TimeUnit.SECONDS)
+                            }
+                        },
+                    )
+                }
+                var output: File? = null
+                try {
+                    withTimeout(10_000) { partReachedPause.await() }
+                    val activePart = partFiles(context).single {
+                        it != inactivePart && Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS)
+                    }
+                    val outsideFile = File(context.cacheDir, "outside-part-target.bin").apply {
+                        writeText("outside target remains unchanged")
+                    }
+                    val linkedPart = File(transferDirectory, "linked.part")
+                    val hasSymlink = runCatching {
+                        Files.createSymbolicLink(linkedPart.toPath(), outsideFile.toPath())
+                    }.isSuccess
+                    val filesBeforeInspection = snapshotPartDirectory(transferDirectory)
+
+                    val inspection = coordinator.inspectAll().single()
+
+                    assertFalse(inspection.failed)
+                    assertEquals(
+                        CacheOwnerUsage(
+                            reclaimableItems = 1,
+                            reclaimableBytes = inactivePartBytes,
+                            protectedItems = 1,
+                            protectedBytes = activePart.length(),
+                        ),
+                        inspection.usage,
+                    )
+                    assertEquals(filesBeforeInspection, snapshotPartDirectory(transferDirectory))
+
+                    val cleanup = coordinator.cleanAll().single()
+
+                    assertFalse(cleanup.failed)
+                    assertEquals(1, cleanup.result?.removedItems)
+                    assertEquals(inactivePartBytes, cleanup.result?.reclaimedBytes)
+                    assertEquals(1, cleanup.result?.protectedItems)
+                    assertFalse(inactivePart.exists())
+                    assertTrue(activePart.isFile)
+                    assertTrue(unrelatedFile.isFile)
+                    assertTrue(nonRegularPart.isDirectory)
+                    if (hasSymlink) {
+                        assertTrue(Files.isSymbolicLink(linkedPart.toPath()))
+                        assertEquals("outside target remains unchanged", outsideFile.readText())
+                    }
+                    assertEquals(
+                        CacheOwnerUsage(0, 0, 1, activePart.length()),
+                        coordinator.inspectAll().single().usage,
+                    )
+
+                    releaseTransfer.countDown()
+                    val handedOffArtifact = transferJob.await()
+                    output = handedOffArtifact
+
+                    assertTrue(handedOffArtifact.isFile)
+                    assertEquals(CacheOwnerUsage(0, 0, 0, 0), coordinator.inspectAll().single().usage)
+                    assertEquals(0, coordinator.cleanAll().single().result?.removedItems)
+                    assertTrue("handed-off artifact is outside the partial cache owner", handedOffArtifact.isFile)
+                } finally {
+                    releaseTransfer.countDown()
+                    transferJob.cancelAndJoin()
+                    output?.delete()
+                }
+            }
+        }
+    }
+
     private suspend fun transfer(
         context: Context,
         server: LocalHttpServer,
@@ -491,6 +604,36 @@ class ResumableArtifactTransferTest {
 
     private fun outputFiles(context: Context): List<File> =
         File(context.cacheDir, "transfer-tests").listFiles().orEmpty().toList()
+
+    private fun snapshotPartDirectory(directory: File): Map<String, PartFileSnapshot> {
+        val root = directory.toPath()
+        val snapshot = linkedMapOf<String, PartFileSnapshot>()
+        Files.walk(root).use { paths ->
+            val iterator = paths.iterator()
+            while (iterator.hasNext()) {
+                val path = iterator.next()
+                val attributes = Files.readAttributes(
+                    path,
+                    java.nio.file.attribute.BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                snapshot[root.relativize(path).toString()] = PartFileSnapshot(
+                    isDirectory = attributes.isDirectory,
+                    sizeBytes = attributes.size(),
+                    modifiedMillis = attributes.lastModifiedTime().toMillis(),
+                    content = if (attributes.isRegularFile) Files.readAllBytes(path).toList() else null,
+                )
+            }
+        }
+        return snapshot
+    }
+
+    private data class PartFileSnapshot(
+        val isDirectory: Boolean,
+        val sizeBytes: Long,
+        val modifiedMillis: Long,
+        val content: List<Byte>?,
+    )
 
     private fun targetContext(): Context = InstrumentationRegistry.getInstrumentation().targetContext
 

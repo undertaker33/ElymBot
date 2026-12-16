@@ -132,6 +132,17 @@ data class PendingPlatformDelivery(
     val text: String,
 )
 
+data class DeliveredHistoryVisibilityMessage(
+    val sessionId: String,
+    val messageId: String,
+    val turnSequence: Long,
+    val messageIndex: Int,
+    val text: String,
+    val author: String?,
+    val acceptedAtEpochMillis: Long,
+    val deliveredAtEpochMillis: Long,
+)
+
 @Entity(
     tableName = "retired_reply_executions",
     primaryKeys = ["sessionId", "executionId", "attemptId"],
@@ -170,6 +181,15 @@ data class RetiredReplyReceiptEntity(
     val retiredAtEpochMillis: Long,
 )
 
+data class DeliveredPlatformReplyBoundary(
+    val remoteMessageId: String?,
+    val deliveredAtEpochMillis: Long,
+)
+
+data class RetiredPlatformReplyBoundary(
+    val remoteMessageId: String?,
+)
+
 data class ReplyExecutionIdentity(
     val sessionId: String,
     val turnSequence: Long,
@@ -195,6 +215,9 @@ data class RetirableReplyDelivery(
 
 @Dao
 interface ReplySubmissionDao {
+    @Query("SELECT * FROM reply_submissions WHERE messageId = :messageId LIMIT 1")
+    suspend fun get(messageId: String): ReplySubmissionEntity?
+
     @Query(
         """
         SELECT * FROM reply_submissions
@@ -335,6 +358,142 @@ interface ReplySubmissionDao {
 interface ReplyDeliveryDao {
     @Query(
         """
+        SELECT delivery.remoteMessageId AS remoteMessageId,
+            delivery.updatedAtEpochMillis AS deliveredAtEpochMillis
+        FROM reply_deliveries delivery
+        INNER JOIN reply_submissions submission ON submission.messageId = delivery.messageId
+        INNER JOIN messages ON messages.id = delivery.messageId
+        WHERE delivery.targetKind = 'PLATFORM'
+            AND delivery.status = 'DELIVERED'
+            AND delivery.remoteMessageId IS NOT NULL
+            AND LENGTH(TRIM(delivery.remoteMessageId)) > 0
+            AND messages.category = 'OUTBOX'
+            AND delivery.pluginId = :pluginId
+            AND delivery.installationInstanceId = :installationInstanceId
+            AND delivery.channelId = :channelId
+            AND delivery.accountId = :accountId
+            AND delivery.conversationId = :conversationId
+            AND (:includeAnyActor OR
+                ((:actorId IS NULL AND delivery.actorId IS NULL) OR delivery.actorId = :actorId))
+            AND delivery.updatedAtEpochMillis = (
+                SELECT MAX(candidate.updatedAtEpochMillis)
+                FROM reply_deliveries candidate
+                INNER JOIN reply_submissions candidateSubmission ON candidateSubmission.messageId = candidate.messageId
+                INNER JOIN messages candidateMessage ON candidateMessage.id = candidate.messageId
+                WHERE candidate.targetKind = 'PLATFORM'
+                    AND candidate.status = 'DELIVERED'
+                    AND candidate.remoteMessageId IS NOT NULL
+                    AND LENGTH(TRIM(candidate.remoteMessageId)) > 0
+                    AND candidateMessage.category = 'OUTBOX'
+                    AND candidate.pluginId = :pluginId
+                    AND candidate.installationInstanceId = :installationInstanceId
+                    AND candidate.channelId = :channelId
+                    AND candidate.accountId = :accountId
+                    AND candidate.conversationId = :conversationId
+                    AND (:includeAnyActor OR
+                        ((:actorId IS NULL AND candidate.actorId IS NULL) OR candidate.actorId = :actorId))
+            )
+        ORDER BY delivery.remoteMessageId
+        """,
+    )
+    suspend fun latestDeliveredPlatformReplyBoundaries(
+        pluginId: String,
+        installationInstanceId: String,
+        channelId: String,
+        accountId: String,
+        conversationId: String,
+        actorId: String?,
+        includeAnyActor: Boolean,
+    ): List<DeliveredPlatformReplyBoundary>
+
+    @Query(
+        """
+        SELECT reply_submissions.sessionId AS sessionId,
+            reply_submissions.messageId AS messageId,
+            reply_submissions.turnSequence AS turnSequence,
+            messages.messageIndex AS messageIndex,
+            messages.text AS text,
+            messages.author AS author,
+            reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
+            MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
+        FROM reply_deliveries
+        INNER JOIN reply_submissions ON reply_submissions.messageId = reply_deliveries.messageId
+        INNER JOIN messages ON messages.id = reply_submissions.messageId
+        WHERE reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
+            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND NOT EXISTS (
+                SELECT 1 FROM retired_reply_executions retired
+                WHERE retired.sessionId = reply_submissions.sessionId
+                    AND retired.executionId = reply_submissions.executionId
+                    AND retired.attemptId = reply_submissions.attemptId
+            )
+        GROUP BY reply_submissions.sessionId, reply_submissions.messageId
+        """,
+    )
+    suspend fun deliveredHistoryVisibilityMessages(): List<DeliveredHistoryVisibilityMessage>
+
+    @Query(
+        """
+        SELECT reply_submissions.sessionId AS sessionId,
+            reply_submissions.messageId AS messageId,
+            reply_submissions.turnSequence AS turnSequence,
+            messages.messageIndex AS messageIndex,
+            messages.text AS text,
+            messages.author AS author,
+            reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
+            MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
+        FROM reply_deliveries
+        INNER JOIN reply_submissions ON reply_submissions.messageId = reply_deliveries.messageId
+        INNER JOIN messages ON messages.id = reply_submissions.messageId
+        WHERE reply_submissions.sessionId = :sessionId
+            AND reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
+            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND NOT EXISTS (
+                SELECT 1 FROM retired_reply_executions retired
+                WHERE retired.sessionId = reply_submissions.sessionId
+                    AND retired.executionId = reply_submissions.executionId
+                    AND retired.attemptId = reply_submissions.attemptId
+            )
+        GROUP BY reply_submissions.sessionId, reply_submissions.messageId
+        """,
+    )
+    suspend fun deliveredHistoryVisibilityMessagesForSession(
+        sessionId: String,
+    ): List<DeliveredHistoryVisibilityMessage>
+
+    @Query(
+        """
+        SELECT reply_submissions.sessionId AS sessionId,
+            reply_submissions.messageId AS messageId,
+            reply_submissions.turnSequence AS turnSequence,
+            messages.messageIndex AS messageIndex,
+            messages.text AS text,
+            messages.author AS author,
+            reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
+            MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
+        FROM reply_deliveries
+        INNER JOIN reply_submissions ON reply_submissions.messageId = reply_deliveries.messageId
+        INNER JOIN messages ON messages.id = reply_submissions.messageId
+        WHERE reply_submissions.sessionId = :sessionId AND reply_submissions.messageId = :messageId
+            AND reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
+            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND NOT EXISTS (
+                SELECT 1 FROM retired_reply_executions retired
+                WHERE retired.sessionId = reply_submissions.sessionId
+                    AND retired.executionId = reply_submissions.executionId
+                    AND retired.attemptId = reply_submissions.attemptId
+            )
+        GROUP BY reply_submissions.sessionId, reply_submissions.messageId
+        LIMIT 1
+        """,
+    )
+    suspend fun deliveredHistoryVisibilityMessage(
+        sessionId: String,
+        messageId: String,
+    ): DeliveredHistoryVisibilityMessage?
+
+    @Query(
+        """
         SELECT reply_deliveries.*,
             reply_submissions.sessionId AS sessionId,
             reply_submissions.turnSequence AS turnSequence,
@@ -453,6 +612,12 @@ interface ReplyDeliveryDao {
     @Query("SELECT EXISTS(SELECT 1 FROM reply_submissions WHERE messageId = :messageId)")
     suspend fun isCanonicalReply(messageId: String): Boolean
 
+    @Query("SELECT EXISTS(SELECT 1 FROM reply_deliveries WHERE messageId = :messageId AND status = 'DELIVERED' AND (targetKind = 'APP_TRANSCRIPT' OR historyVisibilityGate = 1))")
+    suspend fun hasDeliveredTranscriptReply(messageId: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM reply_deliveries WHERE messageId = :messageId AND historyVisibilityGate = 1 AND status = 'DELIVERED')")
+    suspend fun hasDeliveredHistoryGate(messageId: String): Boolean
+
     @Query("UPDATE reply_deliveries SET status = 'SENDING', updatedAtEpochMillis = :now WHERE id = :id AND status = 'PENDING'")
     suspend fun markSending(id: String, now: Long): Int
 
@@ -510,8 +675,39 @@ interface ReplyDeliveryDao {
 
 @Dao
 interface RetiredReplyDao {
+    @Query(
+        """
+        SELECT DISTINCT receipt.remoteMessageId AS remoteMessageId
+        FROM retired_reply_receipts receipt
+        WHERE receipt.status = 'DELIVERED'
+            AND receipt.remoteMessageId IS NOT NULL
+            AND LENGTH(TRIM(receipt.remoteMessageId)) > 0
+            AND receipt.pluginId = :pluginId
+            AND receipt.installationInstanceId = :installationInstanceId
+            AND receipt.channelId = :channelId
+            AND receipt.accountId = :accountId
+            AND receipt.conversationId = :conversationId
+            AND (:includeAnyActor OR
+                ((:actorId IS NULL AND receipt.actorId IS NULL) OR receipt.actorId = :actorId))
+        ORDER BY receipt.remoteMessageId
+        LIMIT 2
+        """,
+    )
+    suspend fun deliveredPlatformReplyReceiptIds(
+        pluginId: String,
+        installationInstanceId: String,
+        channelId: String,
+        accountId: String,
+        conversationId: String,
+        actorId: String?,
+        includeAnyActor: Boolean,
+    ): List<RetiredPlatformReplyBoundary>
+
     @Query("SELECT EXISTS(SELECT 1 FROM retired_reply_executions WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId)")
     suspend fun isRetired(sessionId: String, executionId: String, attemptId: String): Boolean
+
+    @Query("SELECT * FROM retired_reply_executions WHERE sessionId = :sessionId ORDER BY turnSequence, retiredAtEpochMillis")
+    suspend fun executionsForSession(sessionId: String): List<RetiredReplyExecutionEntity>
 
     @Query("SELECT * FROM retired_reply_receipts WHERE sessionId = :sessionId ORDER BY turnSequence, messageId, targetKey")
     fun observeReceiptsForSession(sessionId: String): Flow<List<RetiredReplyReceiptEntity>>

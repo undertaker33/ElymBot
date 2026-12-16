@@ -14,6 +14,7 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
@@ -48,6 +49,7 @@ class FaqSettingsTest {
         configurationTab.performClick()
         tools.performClick().assertIsSelected()
         compose.onNode(hasText(label(R.string.elym_settings)) and hasClickAction()).performClick()
+        aboutEntry.performScrollTo()
         val faqBounds = faqEntry.assertIsDisplayed().getUnclippedBoundsInRoot()
         val aboutBounds = aboutEntry.assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue(aboutBounds.top - faqBounds.bottom in 0.dp..2.dp)
@@ -90,6 +92,8 @@ class FaqSettingsTest {
         compose.onNodeWithText(setupLink).performClick()
         compose.onNode(hasText(setupTitle) and heading).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_guide_later)).performClick()
+        compose.onNode(hasText(setupTitle) and heading).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_guide_later)).performClick()
         compose.onNode(hasText(faq) and heading).assertIsDisplayed()
         compose.onNodeWithText(setupLink).performClick()
         compose.onNode(hasText(setupTitle) and heading).assertIsDisplayed()
@@ -99,6 +103,23 @@ class FaqSettingsTest {
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         configurationTab.performClick()
         tools.assertIsSelected()
+    }
+
+    @Test
+    fun chatComposerHelpCanBeFoundAndExpanded() {
+        compose.onNode(hasText(label(R.string.elym_settings)) and hasClickAction()).performClick()
+        compose.onNode(hasText(label(R.string.elym_faq)) and hasClickAction())
+            .performScrollTo().performClick()
+        val search = compose.onNode(
+            hasContentDescription(label(R.string.elym_faq_search)) and hasSetTextAction(),
+        )
+        val question = label(R.string.elym_faq_composer_question)
+        val answer = label(R.string.elym_faq_composer_answer)
+        search.performTextReplacement(label(R.string.elym_stop_delivery))
+        compose.onNode(hasText(question) and hasClickAction()).performClick()
+        compose.onNodeWithText(answer).performScrollTo().assertIsDisplayed()
+        compose.onNode(hasText(question) and hasClickAction()).performClick()
+        compose.onNodeWithText(answer).assertDoesNotExist()
     }
 
     private fun label(resource: Int) = compose.activity.getString(resource)

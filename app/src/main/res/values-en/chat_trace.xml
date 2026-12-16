@@ -1,0 +1,10 @@
+<resources>
+    <string name="trace_title">Tool activity</string>
+    <string name="trace_running">Running</string>
+    <string name="trace_paused">Paused</string>
+    <string name="trace_success">Succeeded</string>
+    <string name="trace_failed">Failed</string>
+    <string name="trace_read">View artifact</string>
+    <string name="trace_hide">Hide artifact</string>
+    <string name="trace_unavailable">Artifact unavailable</string>
+</resources>

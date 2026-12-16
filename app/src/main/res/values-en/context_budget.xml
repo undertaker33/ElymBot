@@ -1,0 +1,10 @@
+<resources>
+    <string name="budget_title">Automatic compaction threshold</string>
+    <string name="budget_input">Effective input window</string>
+    <string name="budget_window">Context window</string>
+    <string name="budget_reserve">Output reserve</string>
+    <string name="budget_trigger">Compaction trigger</string>
+    <string name="budget_target">Compaction target</string>
+    <string name="budget_unavailable">No text model configured</string>
+    <string name="budget_tokens">%1$,d</string>
+</resources>

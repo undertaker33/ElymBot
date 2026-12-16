@@ -27,6 +27,7 @@
     <string name="elym_qq_preparing">正在准备运行环境</string>
     <string name="elym_qq_starting">正在启动 QQ</string>
     <string name="elym_qq_waiting_login">等待扫码登录</string>
+    <string name="elym_qq_waiting_manual_login">等待登录</string>
     <string name="elym_qq_connecting">正在连接 QQ</string>
     <string name="elym_qq_connected">已连接</string>
     <string name="elym_qq_stopping">正在停止 QQ</string>
@@ -35,10 +36,26 @@
     <string name="elym_qq_start_failed">无法启动 QQ</string>
     <string name="elym_qq_login_failed">QQ 登录失败</string>
     <string name="elym_qq_connect_failed">QQ 连接失败</string>
+    <string name="elym_qq_login_busy">QQ 登录操作正在进行。</string>
+    <string name="elym_qq_login_cooldown">登录操作暂缓，请稍后手动重试。</string>
+    <string name="elym_qq_login_access_denied">QQ 登录服务拒绝访问，请稍后手动重试。</string>
+    <string name="elym_qq_login_rate_limited">QQ 登录请求过于频繁，请稍后手动重试。</string>
+    <string name="elym_qq_login_request_rejected">QQ 未接受登录请求，请稍后手动重试。</string>
+    <string name="elym_qq_login_outcome_unknown">登录请求结果尚未确认，请先查看 QQ 状态再手动操作。</string>
+    <string name="elym_qq_login_not_ready">QQ 尚未准备好登录，请稍后手动重试。</string>
+    <string name="elym_qq_login_state_unavailable">无法读写 QQ 登录状态，请检查应用存储后重试。</string>
+    <plurals name="elym_qq_login_retry_after">
+        <item quantity="other">登录操作暂缓，请在 %1$d 秒后手动重试。</item>
+    </plurals>
+    <plurals name="elym_qq_login_rate_retry_after">
+        <item quantity="other">QQ 登录请求过于频繁，请在 %1$d 秒后手动重试。</item>
+    </plurals>
     <string name="elym_qq_start">启动 QQ</string>
     <string name="elym_qq_stop">停止 QQ</string>
     <string name="elym_qq_refresh_login">刷新登录二维码</string>
+    <string name="elym_qq_login">登录 QQ</string>
     <string name="elym_qq_reconnect">重新连接</string>
+    <string name="elym_qq_logout_effect">退出后将停止当前会话，不再自动登录。</string>
     <string name="elym_qq_logout">退出登录</string>
     <string name="elym_qq_binding">主会话私聊绑定</string>
     <string name="elym_qq_binding_values">登录账号 %1$s · 私聊对方 %2$s</string>
@@ -54,6 +71,7 @@
     <string name="elym_qq_edit_rules">编辑接入规则</string>
     <string name="elym_qq_plugin_commands_admin_only">仅管理员可用插件命令</string>
     <string name="elym_qq_reply_permission_denied">发送拒绝提示</string>
+    <string name="elym_qq_auto_login">自动登录</string>
     <string name="elym_qq_access">消息准入</string>
     <string name="elym_qq_ignore_self">忽略自身消息</string>
     <string name="elym_qq_ignore_at_all">忽略 @全体成员</string>
@@ -263,4 +281,23 @@
     <string name="elym_plugin_qq_risk_title">风险提示</string>
     <string name="elym_plugin_qq_risk_message">QQ 插件基于非官方协议接入，使用过程中可能触发账号安全风控，导致限制登录、功能受限或封号。请谨慎使用，建议优先使用备用账号。</string>
     <string name="elym_plugin_qq_risk_acknowledge">我已知晓</string>
+    <string name="elym_chat_weekday_monday">星期一</string>
+    <string name="elym_chat_weekday_tuesday">星期二</string>
+    <string name="elym_chat_weekday_wednesday">星期三</string>
+    <string name="elym_chat_weekday_thursday">星期四</string>
+    <string name="elym_chat_weekday_friday">星期五</string>
+    <string name="elym_chat_weekday_saturday">星期六</string>
+    <string name="elym_chat_weekday_sunday">星期日</string>
+    <string name="elym_chat_time_weekday">%1$s %2$s</string>
+    <string name="elym_chat_time_month_day">%1$d月%2$d日 %3$s</string>
+    <string name="elym_chat_time_year_month_day">%1$d年%2$d月%3$d日 %4$s</string>
+    <string name="elym_chat_copy_original">复制原文</string>
+    <string name="elym_pause_turn">暂停</string>
+    <string name="elym_resume_turn">继续</string>
+    <string name="elym_steer_send">同轮转向</string>
+    <string name="elym_steer_resume_send">恢复并同轮转向</string>
+    <string name="elym_cancel_compaction">取消压缩</string>
+    <string name="elym_chat_paused">已暂停</string>
+    <string name="elym_chat_waiting_answer">等待回答</string>
+    <string name="elym_chat_compacting">正在压缩上下文</string>
 </resources>

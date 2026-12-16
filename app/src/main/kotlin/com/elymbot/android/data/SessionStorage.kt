@@ -37,6 +37,7 @@ data class ConversationEntity(
     val unread: Boolean,
     val createdAt: Long,
     val lastActivityAt: Long,
+    val historyRestoreCheckpointId: String? = null,
 )
 
 @Entity(
@@ -198,6 +199,9 @@ interface ConversationDao {
 
 @Dao
 interface TurnDao {
+    @Query("SELECT * FROM turns ORDER BY sessionId, sequence")
+    suspend fun getAll(): List<TurnEntity>
+
     @Query("SELECT * FROM turns WHERE sessionId = :sessionId AND sequence = :sequence")
     suspend fun get(sessionId: String, sequence: Long): TurnEntity?
 

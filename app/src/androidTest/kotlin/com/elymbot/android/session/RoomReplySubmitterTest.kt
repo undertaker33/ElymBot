@@ -2,6 +2,7 @@ package com.elymbot.android.session
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
@@ -11,6 +12,7 @@ import com.elymbot.android.data.CheckpointEntity
 import com.elymbot.android.data.ConversationEntity
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.ElymBotDatabase
+import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.MessageEntity
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.PrivateAssetStore
@@ -18,6 +20,8 @@ import com.elymbot.android.data.ReplyDeliveryStatus
 import com.elymbot.android.data.ReplyDeliveryTargetKind
 import com.elymbot.android.data.RetiredReplyReceiptEntity
 import com.elymbot.android.data.RoomHistoryStore
+import com.elymbot.android.data.SessionHistoryAttachment
+import com.elymbot.android.data.SessionHistoryMessage
 import com.elymbot.android.data.TurnEntity
 import com.elymbot.android.ui.ChatDeliveryStatus
 import com.elymbot.android.ui.UiIssue
@@ -33,6 +37,7 @@ import com.elymbot.core.contract.HistoryMessageStatus
 import com.elymbot.core.contract.HistoryReadRequest
 import com.elymbot.core.contract.HistoryRole
 import com.elymbot.core.contract.HistorySummaryCandidate
+import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelGateway
@@ -49,22 +54,37 @@ import com.elymbot.core.contract.SummaryCommitResult
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RoomReplySubmitterTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
+    private val historyRoots = mutableListOf<File>()
+
+    @After
+    fun cleanupHistoryFiles() {
+        historyRoots.forEach { it.deleteRecursively() }
+    }
 
     @Test
     fun appTranscriptStoresTheCompleteLongReply() = runBlocking {
@@ -72,6 +92,8 @@ class RoomReplySubmitterTest {
         try {
             val turn = seedRunningTurn(database, sequence = 1)
             val longText = "复杂图片解析🙂。".repeat(1_100)
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
             val submitter = RoomReplySubmitter(database, appTranscriptTarget())
 
             val result = submitter.submit(submission(turn, 0, listOf(longText)))
@@ -87,11 +109,62 @@ class RoomReplySubmitterTest {
     }
 
     @Test
-    fun submissionsAreAtomicIdempotentAndHistoryWaitsForTheGate() = runBlocking {
+    fun askUserDeliveryLookupRequiresExactRunningExecutionAndVisibleDeliveredGate() = runBlocking {
         val database = newDatabase()
         try {
             val turn = seedRunningTurn(database, sequence = 1)
-            val submitter = RoomReplySubmitter(database, externalTargets("origin", "mirror"))
+            val submitter = RoomReplySubmitter(database, appTranscriptTarget())
+            val accepted = submitter.submit(submission(turn, 0, listOf("question"))) as ReplySubmissionResult.Accepted
+            val messageId = accepted.messageIds.single()
+            val key = AgentExecutionKey(turn.sessionId, turn.executionId, turn.attemptId, turn.sequence)
+
+            assertFalse(submitter.isReplyDelivered(key, messageId))
+            assertFalse(submitter.isReplyDelivered(key.copy(attemptId = "other-attempt"), messageId))
+
+            val delivery = database.replyDeliveryDao().forMessage(messageId).single()
+            val now = System.currentTimeMillis()
+            assertEquals(1, database.replyDeliveryDao().markSending(delivery.id, now))
+            assertEquals(
+                1,
+                database.replyDeliveryDao().resolveAttempt(
+                    id = delivery.id,
+                    status = ReplyDeliveryStatus.DELIVERED.name,
+                    remoteMessageId = "app:delivered",
+                    failureCode = null,
+                    now = now,
+                ),
+            )
+            assertFalse(submitter.isReplyDelivered(key, messageId))
+
+            val historyStore = newHistoryStore()
+            val repository = repository(database, historyStore)
+            assertTrue(repository.projectDeliveredHistoryMessage(turn.sessionId, messageId))
+            assertEquals("RUNNING", database.turnDao().get(turn.sessionId, turn.sequence)?.status)
+            assertTrue(database.messageDao().get(messageId)?.category == "PROJECTED_REPLY")
+            assertTrue(submitter.isReplyDelivered(key, messageId))
+
+            database.openHelper.writableDatabase.execSQL(
+                "UPDATE reply_deliveries SET historyVisibilityGate = 0 WHERE id = ?",
+                arrayOf(delivery.id),
+            )
+            assertFalse(submitter.isReplyDelivered(key, messageId))
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun submissionsAreAtomicIdempotentAndHistoryWaitsForTheGate() = runBlocking {
+        val database = newDatabase()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val turn = seedRunningTurn(database, sequence = 1)
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
+            val submitter = RoomReplySubmitter(
+                database,
+                externalTargets("origin", "mirror"),
+            )
             val submission = submission(turn, callOrdinal = 0, messages = listOf("first", "second"))
 
             val accepted = submitter.submit(submission) as ReplySubmissionResult.Accepted
@@ -123,7 +196,7 @@ class RoomReplySubmitterTest {
                 sameIdentityDifferentPayload,
             )
 
-            val history = RoomHistoryStore(database)
+            val history = historyStore
             val beforeDelivery = history.read(historyRequest(turn.sessionId))
             assertEquals(listOf(HistoryRole.USER), beforeDelivery.records.map { it.role })
             assertTrue(database.replySubmissionDao().hasIneligibleHistoryMessages(turn.sessionId, 1, 1))
@@ -142,20 +215,55 @@ class RoomReplySubmitterTest {
                 .single { it.targetKey == "origin" }
             resolve(database, secondGate.id, ReplyDeliveryStatus.DELIVERED)
             database.turnDao().update(turn.copy(status = "FAILED", finishedAt = 100L, failureKind = "MODEL"))
+            historyStore.appendTurnState(turn.sessionId, turn.sequence, "FAILED")
+
+            val beforeReconcile = history.read(historyRequest(turn.sessionId))
+            assertEquals(listOf(HistoryRole.USER), beforeReconcile.records.map { it.role })
+            var deliveredGateCount = 0
+            for (messageId in accepted.messageIds) {
+                deliveredGateCount += database.replyDeliveryDao().forMessage(messageId).count {
+                    it.historyVisibilityGate && it.status == ReplyDeliveryStatus.DELIVERED.name
+                }
+            }
+            assertEquals(
+                2,
+                deliveredGateCount,
+            )
+
+            val repository = repository(database, historyStore)
+            val projectionService = service(repository, scope)
+            projectionService.conversation(turn.sessionId).first { conversation ->
+                conversation.messages.count { it.assistant && it.text in setOf("first", "second") } == 2
+            }
             val afterDelivery = history.read(historyRequest(turn.sessionId))
             val assistantRows = afterDelivery.records.filter { it.role == HistoryRole.ASSISTANT }
             assertEquals(2, assistantRows.size)
+            assertEquals(accepted.messageIds, assistantRows.map { it.messageId })
             assertTrue(assistantRows.all { it.status == HistoryMessageStatus.COMPLETE })
             assertFalse(afterDelivery.records.first { it.role == HistoryRole.USER }.successfulSilence)
+            assertEquals("FAILED", database.turnDao().get(turn.sessionId, turn.sequence)?.status)
+            val reconciledMessages = historyStore.messages(turn.sessionId)
+            assertEquals(3, reconciledMessages.size)
+            assertTrue(accepted.messageIds.all { messageId ->
+                reconciledMessages.single { it.id == messageId }.historyVisible &&
+                    reconciledMessages.single { it.id == messageId }.status == "COMPLETED"
+            })
+
+            val repeatedReconcileService = service(repository, scope)
+            repeatedReconcileService.selectedLaunchPlatformIds.first()
+            assertEquals(reconciledMessages, historyStore.messages(turn.sessionId))
+            scope.coroutineContext[Job]?.cancelAndJoin()
 
             database.turnDao().update(turn.copy(status = "RUNNING", finishedAt = null, failureKind = null))
+            historyStore.appendTurnState(turn.sessionId, turn.sequence, "RUNNING")
             val pendingCall = submitter.submit(submission(turn, callOrdinal = 1, messages = listOf("canceled reply")))
                 as ReplySubmissionResult.Accepted
             assertTrue(database.replySubmissionDao().hasIneligibleHistoryMessages(turn.sessionId, 1, 1))
             database.replyDeliveryDao().cancelPendingForAttempt(turn.sessionId, turn.executionId, turn.attemptId, 70L)
             assertFalse(database.replySubmissionDao().hasIneligibleHistoryMessages(turn.sessionId, 1, 1))
             database.turnDao().update(turn.copy(status = "COMPLETED", finishedAt = 100L, failureKind = null))
-            val summary = RoomHistoryStore(database).commit(
+            historyStore.appendTurnState(turn.sessionId, turn.sequence, "COMPLETED")
+            val summary = historyStore.commit(
                 HistorySummaryCandidate(turn.sessionId, 1, 1, "delivered reply summary"),
             )
             assertTrue(summary is SummaryCommitResult.Committed)
@@ -169,15 +277,18 @@ class RoomReplySubmitterTest {
             )
 
             val silentTurn = insertRunningTurn(database, turn.sessionId, sequence = 2)
+            historyStore.seedRoomHistory(database, silentTurn.sessionId)
             database.turnDao().update(
                 silentTurn.copy(status = "COMPLETED", finishedAt = 101L, successfulSilence = true),
             )
+            historyStore.appendTurnState(turn.sessionId, silentTurn.sequence, "COMPLETED", successfulSilence = true)
             val silentHistory = history.read(historyRequest(turn.sessionId))
             val silentUser = silentHistory.records.single { it.turnSequence == 2L }
             assertEquals(HistoryRole.USER, silentUser.role)
             assertTrue(silentUser.successfulSilence)
             assertFalse(silentHistory.records.any { it.turnSequence == 2L && it.role == HistoryRole.ASSISTANT })
         } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -188,7 +299,13 @@ class RoomReplySubmitterTest {
         try {
             val turn = seedRunningTurn(database, sequence = 1)
             val clock = 1_000_000L
-            val submitter = RoomReplySubmitter(database, externalTargets("origin", "mirror"), now = { clock })
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
+            val submitter = RoomReplySubmitter(
+                database,
+                externalTargets("origin", "mirror"),
+                now = { clock },
+            )
             val messages = listOf(
                 ReplyMessage("opening", suggestedDelayMillis = 250L),
                 ReplyMessage("ordinary continuation", suggestedDelayMillis = 1_000L),
@@ -231,7 +348,13 @@ class RoomReplySubmitterTest {
         try {
             val turn = seedRunningTurn(database, sequence = 1)
             var clock = 1_000_000L
-            val submitter = RoomReplySubmitter(database, externalTargets("origin"), now = { clock })
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
+            val submitter = RoomReplySubmitter(
+                database,
+                externalTargets("origin"),
+                now = { clock },
+            )
             val firstCall = submission(turn, callOrdinal = 0, messages = listOf("first call"))
             val firstAccepted = submitter.submit(firstCall) as ReplySubmissionResult.Accepted
 
@@ -278,7 +401,12 @@ class RoomReplySubmitterTest {
                 .build()
             database = original
             val turn = seedRunningTurn(original, sequence = 1)
-            val accepted = RoomReplySubmitter(original, externalTargets("pending", "in-flight")).submit(
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(original, turn.sessionId)
+            val accepted = RoomReplySubmitter(
+                original,
+                externalTargets("pending", "in-flight"),
+            ).submit(
                 submission(turn, 0, listOf("survive process death")),
             ) as ReplySubmissionResult.Accepted
             val deliveries = original.replyDeliveryDao().forMessage(accepted.messageIds.single())
@@ -291,7 +419,11 @@ class RoomReplySubmitterTest {
             )
             original.conversationDao().insert(parallelSession)
             val finished = insertRunningTurn(original, parallelSession.id, sequence = 1)
-            val finishedReply = RoomReplySubmitter(original, externalTargets("waiting", "already-sent")).submit(
+            historyStore.seedRoomHistory(original, finished.sessionId)
+            val finishedReply = RoomReplySubmitter(
+                original,
+                externalTargets("waiting", "already-sent"),
+            ).submit(
                 submission(finished, 0, listOf("finish before the process reopens")),
             ) as ReplySubmissionResult.Accepted
             val finishedDeliveries = original.replyDeliveryDao().forMessage(finishedReply.messageIds.single())
@@ -340,8 +472,17 @@ class RoomReplySubmitterTest {
                     WHEN (SELECT COUNT(*) FROM reply_submissions WHERE toolCallId = 'call-0') > 0
                     BEGIN SELECT RAISE(ABORT, 'injected target failure'); END""".trimIndent(),
             )
-            val result = RoomReplySubmitter(database, externalTargets("origin")).submit(
-                submission(turn, callOrdinal = 0, messages = listOf("first", "second")),
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
+            var acceptedAt = 1_000L
+            val submitter = RoomReplySubmitter(
+                database,
+                externalTargets("origin"),
+                now = { acceptedAt },
+            )
+            val request = submission(turn, callOrdinal = 0, messages = listOf("first", "second"))
+            val result = submitter.submit(
+                request,
             )
 
             assertEquals(ReplySubmissionResult.Failed(com.elymbot.core.contract.ReplyFailureCode.PERSISTENCE), result)
@@ -355,6 +496,21 @@ class RoomReplySubmitterTest {
                 0,
             ).isEmpty())
             assertTrue(database.replyDeliveryDao().observePending().first().isEmpty())
+            assertEquals(listOf(HistoryRole.USER), historyStore.read(historyRequest(turn.sessionId)).records.map { it.role })
+
+            acceptedAt += 1_000L
+            database.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_second_reply_target")
+            val retried = submitter.submit(request) as ReplySubmissionResult.Accepted
+            assertEquals(2, retried.messageIds.size)
+            assertTrue(historyStore.read(historyRequest(turn.sessionId)).records.none { it.role == HistoryRole.ASSISTANT })
+            assertTrue(database.replySubmissionDao().forCall(
+                turn.sessionId,
+                turn.executionId,
+                turn.attemptId,
+                turn.sequence,
+                0,
+                0,
+            ).all { it.acceptedAtEpochMillis == acceptedAt })
         } finally {
             database.close()
         }
@@ -366,6 +522,9 @@ class RoomReplySubmitterTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val turn = seedRunningTurn(database, sequence = 1)
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
+            val repository = repository(database, historyStore)
             val submitter = RoomReplySubmitter(database, appTranscriptTarget())
             val submission = submission(turn, 0, listOf("delayed App reply")).copy(
                 messages = listOf(ReplyMessage("delayed App reply", suggestedDelayMillis = 30_000L)),
@@ -377,10 +536,9 @@ class RoomReplySubmitterTest {
                 turn.copy(status = "FAILED", finishedAt = 100L, failureKind = "MODEL", retryable = true),
             )
 
-            val history = RoomHistoryStore(database)
+            val history = historyStore
             assertEquals(listOf(HistoryRole.USER), history.read(historyRequest(turn.sessionId)).records.map { it.role })
             assertEquals(1, database.messageDao().observeForSession(turn.sessionId).first().size)
-            val repository = repository(database)
             val service = service(repository, scope)
             val beforeRelease = service.conversation(turn.sessionId).first()
             assertFalse(beforeRelease.messages.any { it.text == "delayed App reply" })
@@ -391,8 +549,25 @@ class RoomReplySubmitterTest {
             assertEquals(accepted.messageIds, duplicate.messageIds)
             assertEquals(2, database.messageDao().forTurn(turn.sessionId, turn.sequence).size)
 
-            assertEquals(1, database.replyDeliveryDao().releaseDueAppTranscript(delivery.id, System.currentTimeMillis() + 60_000L))
-            val afterRelease = history.read(historyRequest(turn.sessionId))
+            database.withTransaction {
+                database.openHelper.writableDatabase.execSQL(
+                    "UPDATE reply_deliveries SET availableAtEpochMillis = ? WHERE id = ?",
+                    arrayOf<Any>(System.currentTimeMillis() - 1L, delivery.id),
+                )
+            }
+            withTimeout<Unit>(10_000L) {
+                while (true) {
+                    val current = database.replyDeliveryDao().get(delivery.id)
+                    val records = historyStore.read(historyRequest(turn.sessionId)).records
+                    if (current?.status == ReplyDeliveryStatus.DELIVERED.name &&
+                        records.map { it.role } == listOf(HistoryRole.USER, HistoryRole.ASSISTANT)
+                    ) {
+                        return@withTimeout
+                    }
+                    delay(20L)
+                }
+            }
+            val afterRelease = historyStore.read(historyRequest(turn.sessionId))
             assertEquals(listOf(HistoryRole.USER, HistoryRole.ASSISTANT), afterRelease.records.map { it.role })
             assertEquals(HistoryMessageStatus.COMPLETE, afterRelease.records.last().status)
             assertTrue(database.replyDeliveryDao().hasVisibleOrPossibleEffectInTurn(turn.sessionId, turn.sequence))
@@ -403,7 +578,98 @@ class RoomReplySubmitterTest {
             assertTrue(retryFailure is UiServiceException)
             assertEquals(UiIssue.InvalidInput, (retryFailure as UiServiceException).issue)
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            database.close()
+        }
+    }
+
+    @Test
+    fun appNextTurnWaitsForDeliveredTranscriptAtContextCut() = runBlocking {
+        val database = newDatabase()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val deliveredBeforeProjection = CompletableDeferred<Unit>()
+        val resumeProjection = CompletableDeferred<Unit>()
+        val nextTurnHistory = CompletableDeferred<List<SessionHistoryMessage>>()
+        try {
+            val turn = seedRunningTurn(database, sequence = 1)
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
+            val repository = repository(database, historyStore)
+            val accepted = RoomReplySubmitter(database, appTranscriptTarget()).submit(
+                submission(turn, 0, listOf("previous confirmed reply")).copy(
+                    messages = listOf(ReplyMessage("previous confirmed reply", suggestedDelayMillis = 30_000L)),
+                ),
+            ) as ReplySubmissionResult.Accepted
+            val replyId = accepted.messageIds.single()
+            val delivery = database.replyDeliveryDao().forMessage(replyId).single()
+            database.turnDao().update(
+                turn.copy(status = "FAILED", finishedAt = 100L, failureKind = "MODEL", retryable = true),
+            )
+
+            database.modelConfigurationDao().upsertService(
+                com.elymbot.android.data.ModelServiceEntity(
+                    id = "history-cut-fixture-service",
+                    provider = "fixture",
+                    name = "History cut fixture",
+                    baseUrl = "http://127.0.0.1:1",
+                    modelId = "history-cut-fixture-model",
+                    catalogValue = "",
+                ),
+            )
+            database.modelConfigurationDao().upsertAssignment(
+                com.elymbot.android.data.ModelAssignmentEntity(
+                    role = com.elymbot.android.ui.ModelRole.Text.name,
+                    serviceId = "history-cut-fixture-service",
+                    modelId = "history-cut-fixture-model",
+                ),
+            )
+
+            val runtime = AgentRuntime { request ->
+                kotlinx.coroutines.flow.flow {
+                    nextTurnHistory.complete(historyStore.messages(turn.sessionId))
+                    emit(AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED))
+                }
+            }
+            val service = service(
+                repository = repository,
+                scope = scope,
+                agentRuntime = runtime,
+                afterAppTranscriptStateCommitted = {
+                    deliveredBeforeProjection.complete(Unit)
+                    resumeProjection.await()
+                },
+            )
+
+            val beforeRelease = service.conversation(turn.sessionId).first()
+            assertFalse(beforeRelease.messages.any { it.text == "previous confirmed reply" })
+            assertTrue(beforeRelease.canRetry)
+            assertEquals(listOf(HistoryRole.USER), historyStore.read(historyRequest(turn.sessionId)).records.map { it.role })
+
+            database.withTransaction {
+                database.openHelper.writableDatabase.execSQL(
+                    "UPDATE reply_deliveries SET availableAtEpochMillis = ? WHERE id = ?",
+                    arrayOf<Any>(System.currentTimeMillis() - 1L, delivery.id),
+                )
+            }
+            withTimeout(5_000L) { deliveredBeforeProjection.await() }
+            assertEquals(ReplyDeliveryStatus.DELIVERED.name, database.replyDeliveryDao().get(delivery.id)?.status)
+            assertEquals(null, historyStore.message(turn.sessionId, replyId))
+
+            val nextTurn = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                service.send(turn.sessionId, "next turn input", null)
+            }
+            assertFalse(nextTurn.isCompleted)
+            assertFalse(nextTurnHistory.isCompleted)
+
+            resumeProjection.complete(Unit)
+            val historyAtContext = withTimeout(10_000L) { nextTurnHistory.await() }
+            val priorReply = historyAtContext.single { it.id == replyId }
+            assertTrue(priorReply.historyVisible)
+            assertEquals("COMPLETED", priorReply.status)
+            nextTurn.join()
+        } finally {
+            resumeProjection.complete(Unit)
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -417,24 +683,30 @@ class RoomReplySubmitterTest {
             val submission = submission(turn, 0, listOf("must not be released")).copy(
                 messages = listOf(ReplyMessage("must not be released", suggestedDelayMillis = 30_000L)),
             )
-            val accepted = RoomReplySubmitter(database, appTranscriptTarget()).submit(submission)
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
+            val repository = repository(database, historyStore)
+            val accepted = RoomReplySubmitter(
+                database,
+                appTranscriptTarget(),
+            ).submit(submission)
                 as ReplySubmissionResult.Accepted
             database.turnDao().update(
                 turn.copy(status = "COMPLETED", finishedAt = 100L, retryable = true),
             )
-            val service = service(repository(database), scope)
+            val service = service(repository, scope)
 
             service.stop(turn.sessionId)
 
             assertEquals(1, database.replyDeliveryDao().forMessage(accepted.messageIds.single())
                 .count { it.status == ReplyDeliveryStatus.CANCELLED.name })
-            assertEquals(listOf(HistoryRole.USER), RoomHistoryStore(database).read(historyRequest(turn.sessionId)).records.map { it.role })
+            assertEquals(listOf(HistoryRole.USER), historyStore.read(historyRequest(turn.sessionId)).records.map { it.role })
             val conversation = service.conversation(turn.sessionId).first()
             assertFalse(conversation.messages.any { it.text == "must not be released" })
             assertTrue(conversation.pendingDeliveries.isEmpty())
             assertTrue(conversation.canRetry)
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -445,12 +717,21 @@ class RoomReplySubmitterTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val interruptedTurn = seedRunningTurn(database, sequence = 1)
-            val cancelledAppReply = RoomReplySubmitter(database, appTranscriptTarget()).submit(
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, interruptedTurn.sessionId)
+            val repository = repository(database, historyStore)
+            val cancelledAppReply = RoomReplySubmitter(
+                database,
+                appTranscriptTarget(),
+            ).submit(
                 submission(interruptedTurn, 0, listOf("old delayed App reply")).copy(
                     messages = listOf(ReplyMessage("old delayed App reply", suggestedDelayMillis = 30_000L)),
                 ),
             ) as ReplySubmissionResult.Accepted
-            val platformReply = RoomReplySubmitter(database, externalTargets("old-platform", "cancelled-platform")).submit(
+            val platformReply = RoomReplySubmitter(
+                database,
+                externalTargets("old-platform", "cancelled-platform"),
+            ).submit(
                 submission(interruptedTurn, 1, listOf("old platform reply")),
             ) as ReplySubmissionResult.Accepted
             val platformDeliveries = database.replyDeliveryDao().forMessage(platformReply.messageIds.single())
@@ -470,16 +751,22 @@ class RoomReplySubmitterTest {
                 database.replyDeliveryDao().cancelPendingForSession(interruptedTurn.sessionId, System.currentTimeMillis()),
             )
 
+            // Initialize recovery before creating the replacement turn so it remains an active pending delivery.
+            repository.initialize()
             val currentTurn = insertRunningTurn(database, interruptedTurn.sessionId, sequence = 2)
+            historyStore.seedRoomHistory(database, interruptedTurn.sessionId)
             val session = database.conversationDao().get(interruptedTurn.sessionId)!!
             database.conversationDao().update(session.copy(nextTurnSequence = 3))
-            val currentPendingReply = RoomReplySubmitter(database, appTranscriptTarget()).submit(
+            val currentPendingReply = RoomReplySubmitter(
+                database,
+                appTranscriptTarget(),
+            ).submit(
                 submission(currentTurn, 0, listOf("current pending reply")).copy(
                     messages = listOf(ReplyMessage("current pending reply", suggestedDelayMillis = 30_000L)),
                 ),
             ) as ReplySubmissionResult.Accepted
 
-            val service = service(repository(database), scope)
+            val service = service(repository, scope)
             val conversation = service.conversation(interruptedTurn.sessionId).first()
             val oldAppMessageId = cancelledAppReply.messageIds.single()
             val pendingByTarget = conversation.pendingDeliveries.associateBy { it.targetKey }
@@ -502,7 +789,7 @@ class RoomReplySubmitterTest {
                 pendingByTarget.values.map { it.messageId }.toSet(),
             )
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -543,7 +830,7 @@ class RoomReplySubmitterTest {
             assertEquals(UiIssue.OutputLimit, service.conversation(outputStatusFallback.sessionId).first().issue)
             assertEquals(UiIssue.ExecutionLimit, service.conversation(executionFailure.sessionId).first().issue)
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -558,6 +845,7 @@ class RoomReplySubmitterTest {
             repository.initialize()
             val session = database.conversationDao().getMain()!!
             insertCompletedTurn(database, session, sequence = 1)
+            repository.historyStore.seedRoomHistory(database, session.id)
             val service = service(repository, scope)
             database.retiredReplyDao().insertReceipts(
                 listOf(
@@ -583,8 +871,12 @@ class RoomReplySubmitterTest {
             val checkpoint = service.checkpoints(session.id).first().single { it.displayNumber == 2 }
 
             val removedTurn = insertRunningTurn(database, session.id, sequence = 2)
+            repository.historyStore.seedRoomHistory(database, session.id)
             val submission = submission(removedTurn, callOrdinal = 0, messages = listOf("private reply"))
-            val submitter = RoomReplySubmitter(database, externalTargets("delivered", "unknown", "pending", "failed"))
+            val submitter = RoomReplySubmitter(
+                database,
+                externalTargets("delivered", "unknown", "pending", "failed"),
+            )
             val accepted = submitter.submit(submission) as ReplySubmissionResult.Accepted
             val targets = database.replyDeliveryDao().forMessage(accepted.messageIds.single())
             resolve(database, targets.single { it.targetKey == "delivered" }.id, ReplyDeliveryStatus.DELIVERED)
@@ -614,7 +906,374 @@ class RoomReplySubmitterTest {
             )
             assertFalse(receipts.any { it.targetKey == "pending" || it.targetKey == "failed" })
         } finally {
-            scope.cancel()
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            database.close()
+        }
+    }
+
+    @Test
+    fun lateDeliveryCallbackAfterCheckpointRollbackAndReopenCannotReviveRetiredReply() = runBlocking {
+        val databaseName = "reply-retired-late-${UUID.randomUUID()}.db"
+        var database: ElymBotDatabase? = null
+        val originalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val reopenedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val historyStore = newHistoryStore()
+        try {
+            val original = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = original
+            original.personaDao().insert(testPersona())
+            val originalRepository = repository(original, historyStore)
+            originalRepository.initialize()
+            val session = requireNotNull(original.conversationDao().getMain())
+            insertCompletedTurn(original, session, sequence = 1)
+            historyStore.seedRoomHistory(original, session.id)
+            val originalService = service(originalRepository, originalScope)
+            originalService.saveCheckpoint(session.id)
+            val checkpoint = originalService.checkpoints(session.id).first().single { it.displayNumber == 2 }
+
+            val retiredTurn = insertRunningTurn(original, session.id, sequence = 2)
+            historyStore.seedRoomHistory(original, session.id)
+            val accepted = RoomReplySubmitter(original, externalTargets("late"))
+                .submit(submission(retiredTurn, callOrdinal = 0, messages = listOf("late external reply")))
+                as ReplySubmissionResult.Accepted
+            val delivery = original.replyDeliveryDao().forMessage(accepted.messageIds.single()).single()
+            assertEquals(1, original.replyDeliveryDao().markSending(delivery.id, System.currentTimeMillis()))
+            original.turnDao().update(
+                retiredTurn.copy(status = "COMPLETED", finishedAt = System.currentTimeMillis()),
+            )
+
+            originalService.restoreCheckpoint(session.id, checkpoint.displayNumber, checkpoint.id)
+
+            val retiredReceipt = original.retiredReplyDao().observeReceiptsForSession(session.id).first().single()
+            assertEquals(ReplyDeliveryStatus.UNKNOWN.name, retiredReceipt.status)
+            assertNull(retiredReceipt.remoteMessageId)
+            assertNull(original.replyDeliveryDao().get(delivery.id))
+            assertTrue(original.messageDao().forTurn(session.id, retiredTurn.sequence).isEmpty())
+
+            originalScope.coroutineContext[Job]?.cancelAndJoin()
+            original.close()
+            database = null
+
+            val reopened = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = reopened
+            val reopenedRepository = repository(reopened, historyStore)
+            reopenedRepository.initialize()
+
+            assertEquals(
+                0,
+                reopened.replyDeliveryDao().resolveAttempt(
+                    id = delivery.id,
+                    status = ReplyDeliveryStatus.DELIVERED.name,
+                    remoteMessageId = "late-remote-id",
+                    failureCode = null,
+                    now = System.currentTimeMillis(),
+                ),
+            )
+            assertNull(reopened.replyDeliveryDao().get(delivery.id))
+            val receipts = reopened.retiredReplyDao().observeReceiptsForSession(session.id).first()
+            assertEquals(1, receipts.size)
+            assertEquals(ReplyDeliveryStatus.UNKNOWN.name, receipts.single().status)
+            assertNull(receipts.single().remoteMessageId)
+            assertTrue(reopened.replyDeliveryDao().observePending().first().isEmpty())
+            assertTrue(reopened.replyDeliveryDao().pendingPlatformSnapshot().isEmpty())
+            assertTrue(reopened.replyDeliveryDao().pendingAppTranscriptSnapshot().isEmpty())
+            assertNull(reopened.replyDeliveryDao().deliveredHistoryVisibilityMessage(
+                session.id,
+                accepted.messageIds.single(),
+            ))
+            assertTrue(reopened.replyDeliveryDao().deliveredHistoryVisibilityMessages().isEmpty())
+            assertFalse(historyStore.messages(session.id).any { it.text == "late external reply" })
+
+            val reopenedService = service(reopenedRepository, reopenedScope)
+            val conversation = reopenedService.conversation(session.id).first()
+            assertFalse(conversation.messages.any { it.text == "late external reply" })
+            assertTrue(conversation.pendingDeliveries.none { it.messageId == accepted.messageIds.single() })
+            assertEquals(ChatDeliveryStatus.Unknown, conversation.detachedDeliveryReceipts.single().status)
+        } finally {
+            originalScope.coroutineContext[Job]?.cancelAndJoin()
+            reopenedScope.coroutineContext[Job]?.cancelAndJoin()
+            database?.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun reopenedServiceDrainsRecoveredPendingAppTranscriptExactlyOnce() = runBlocking {
+        val databaseName = "reply-app-drain-${UUID.randomUUID()}.db"
+        var database: ElymBotDatabase? = null
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val historyStore = newHistoryStore()
+        val messageText = "recovered App transcript reply"
+        try {
+            val original = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = original
+            val turn = seedRunningTurn(original, sequence = 1)
+            historyStore.seedRoomHistory(original, turn.sessionId)
+            val accepted = RoomReplySubmitter(original, appTranscriptTarget())
+                .submit(submission(turn, callOrdinal = 0, messages = listOf(messageText)))
+                as ReplySubmissionResult.Accepted
+            val messageId = accepted.messageIds.single()
+            val delivery = original.replyDeliveryDao().forMessage(messageId).single()
+            assertEquals(ReplyDeliveryStatus.PENDING.name, delivery.status)
+            original.turnDao().update(
+                turn.copy(status = "COMPLETED", finishedAt = System.currentTimeMillis()),
+            )
+            original.close()
+            database = null
+
+            val reopened = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = reopened
+            val repository = repository(reopened, historyStore)
+            repository.initialize()
+            val releaseObserved = CompletableDeferred<Unit>()
+            val releaseCount = AtomicInteger()
+            val service = service(
+                repository,
+                scope,
+                afterAppTranscriptStateCommitted = {
+                    if (releaseCount.incrementAndGet() == 1) releaseObserved.complete(Unit)
+                },
+            )
+
+            withTimeout(10_000L) { releaseObserved.await() }
+            withTimeout(10_000L) {
+                while (historyStore.messages(turn.sessionId).none { it.id == messageId }) delay(20L)
+            }
+            assertEquals(ReplyDeliveryStatus.DELIVERED.name, reopened.replyDeliveryDao().get(delivery.id)?.status)
+            assertTrue(reopened.replyDeliveryDao().pendingAppTranscriptSnapshot().isEmpty())
+            assertEquals(1, historyStore.messages(turn.sessionId).count { it.id == messageId })
+            val conversation = service.conversation(turn.sessionId).first()
+            assertEquals(1, conversation.messages.count { it.id == messageId && it.text == messageText })
+            assertFalse(conversation.pendingDeliveries.any { it.messageId == messageId })
+
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            assertEquals(1, releaseCount.get())
+        } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            database?.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun roomCommittedCheckpointProjectsAfterRestartAndRollbackDoesNotResurrectIt() = runBlocking {
+        val database = newDatabase()
+        try {
+            database.personaDao().insert(testPersona())
+            val historyStore = newHistoryStore()
+            repository(database, historyStore).initialize()
+            val session = database.conversationDao().getMain()!!
+            val initial = historyStore.checkpoints(session.id).single()
+            val marked = com.elymbot.android.data.SessionHistoryCheckpoint(
+                id = "checkpoint-${UUID.randomUUID()}",
+                sessionId = session.id,
+                displayNumber = 2,
+                boundaryTurnSequence = 0,
+                creationOrder = 2,
+                createdAtEpochMillis = System.currentTimeMillis(),
+            )
+
+            database.withTransaction {
+                database.checkpointDao().insert(
+                    CheckpointEntity(
+                        id = marked.id,
+                        sessionId = marked.sessionId,
+                        displayNumber = marked.displayNumber,
+                        boundaryTurnSequence = marked.boundaryTurnSequence,
+                        creationOrder = marked.creationOrder,
+                        createdAt = marked.createdAtEpochMillis,
+                    ),
+                )
+                val current = database.conversationDao().get(session.id)!!
+                database.conversationDao().update(current.copy(currentCheckpointId = marked.id))
+            }
+
+            repository(database, historyStore).initialize()
+            assertEquals(listOf(initial.id, marked.id), historyStore.checkpoints(session.id).map { it.id })
+            assertEquals(marked.id, database.conversationDao().get(session.id)?.currentCheckpointId)
+
+            database.withTransaction {
+                database.checkpointDao().deleteAfter(session.id, initial.creationOrder)
+                val current = database.conversationDao().get(session.id)!!
+                database.conversationDao().update(
+                    current.copy(
+                        currentCheckpointId = initial.id,
+                        historyRestoreCheckpointId = initial.id,
+                    ),
+                )
+            }
+            repository(database, historyStore).initialize()
+
+            assertEquals(listOf(initial.id), historyStore.checkpoints(session.id).map { it.id })
+            assertEquals(initial.id, database.conversationDao().get(session.id)?.currentCheckpointId)
+            assertEquals(null, database.conversationDao().get(session.id)?.historyRestoreCheckpointId)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun cancelledCheckpointRestoreCompletesBeforeNextSendAndCannotEraseItAfterRestart() = runBlocking {
+        val databaseName = "restore-cancel-${UUID.randomUUID()}.db"
+        var database: ElymBotDatabase? = null
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val intentCommitted = CompletableDeferred<Unit>()
+        val resumeRestore = CompletableDeferred<Unit>()
+        try {
+            val original = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = original
+            original.personaDao().insert(testPersona())
+            val historyStore = newHistoryStore()
+            val repository = repository(original, historyStore)
+            repository.initialize()
+            val session = requireNotNull(original.conversationDao().getMain())
+            insertCompletedTurn(original, session, sequence = 1)
+            historyStore.seedRoomHistory(original, session.id)
+
+            val service = service(
+                repository,
+                scope,
+                afterCheckpointRestoreIntentCommitted = {
+                    intentCommitted.complete(Unit)
+                    resumeRestore.await()
+                },
+            )
+            service.saveCheckpoint(session.id)
+            val checkpoint = service.checkpoints(session.id).first().single { it.displayNumber == 2 }
+
+            val postBoundary = insertRunningTurn(original, session.id, sequence = 2)
+            original.messageDao().insert(
+                MessageEntity(
+                    id = "assistant-after-boundary-${UUID.randomUUID()}",
+                    sessionId = session.id,
+                    turnSequence = postBoundary.sequence,
+                    messageIndex = 1,
+                    role = "ASSISTANT",
+                    text = "post-boundary transcript",
+                    category = "HISTORY",
+                    status = null,
+                    author = postBoundary.personaName,
+                ),
+            )
+            original.turnDao().update(postBoundary.copy(status = "COMPLETED", finishedAt = 200L))
+            val currentSession = requireNotNull(original.conversationDao().get(session.id))
+            original.conversationDao().update(currentSession.copy(nextTurnSequence = 3))
+            historyStore.seedRoomHistory(original, session.id)
+            assertTrue(historyStore.messages(session.id).any { it.turnSequence == 2L })
+
+            val restore = scope.launch {
+                service.restoreCheckpoint(session.id, checkpoint.displayNumber, checkpoint.id)
+            }
+            withTimeout(5_000L) { intentCommitted.await() }
+            assertEquals(checkpoint.id, original.conversationDao().get(session.id)?.historyRestoreCheckpointId)
+
+            restore.cancel()
+            assertFalse(restore.isCompleted)
+            resumeRestore.complete(Unit)
+            restore.join()
+
+            assertTrue(restore.isCancelled)
+            assertEquals(null, original.conversationDao().get(session.id)?.historyRestoreCheckpointId)
+            assertFalse(historyStore.messages(session.id).any { it.turnSequence == 2L })
+
+            original.modelConfigurationDao().upsertService(
+                com.elymbot.android.data.ModelServiceEntity(
+                    id = "restore-fixture-service",
+                    provider = "fixture",
+                    name = "Restore fixture",
+                    baseUrl = "http://127.0.0.1:1",
+                    modelId = "restore-fixture-model",
+                    catalogValue = "",
+                ),
+            )
+            original.modelConfigurationDao().upsertAssignment(
+                com.elymbot.android.data.ModelAssignmentEntity(
+                    role = com.elymbot.android.ui.ModelRole.Text.name,
+                    serviceId = "restore-fixture-service",
+                    modelId = "restore-fixture-model",
+                ),
+            )
+
+            // Simulate a committed restore intent recovered on the next normal App entry.
+            original.withTransaction {
+                val current = original.conversationDao().get(session.id) ?: error("Session disappeared")
+                original.conversationDao().update(current.copy(historyRestoreCheckpointId = checkpoint.id))
+            }
+            service.send(session.id, "post-restore input", null)
+            withTimeout(10_000L) {
+                while (true) {
+                    val turn = original.turnDao().get(session.id, 3)
+                    val message = historyStore.messages(session.id).firstOrNull {
+                        it.turnSequence == 3L && it.role == "USER" && it.text == "post-restore input"
+                    }
+                    if (turn?.status == "COMPLETED" && message != null) return@withTimeout
+                    delay(20L)
+                }
+            }
+            assertFalse(historyStore.messages(session.id).any { it.turnSequence == 2L })
+            assertEquals(null, original.conversationDao().get(session.id)?.historyRestoreCheckpointId)
+
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            original.close()
+            database = null
+            val reopened = Room.databaseBuilder(context, ElymBotDatabase::class.java, databaseName)
+                .allowMainThreadQueries()
+                .build()
+            database = reopened
+            repository(reopened, historyStore).initialize()
+
+            assertFalse(historyStore.messages(session.id).any { it.turnSequence == 2L })
+            assertEquals(
+                "post-restore input",
+                historyStore.messages(session.id).single { it.turnSequence == 3L && it.role == "USER" }.text,
+            )
+            assertEquals(null, reopened.conversationDao().get(session.id)?.historyRestoreCheckpointId)
+        } finally {
+            resumeRestore.complete(Unit)
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            database?.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun transcriptHidesHistoryMessageWithoutAVisibleProjectionEvenWhenNoDeliveryExists() = runBlocking {
+        val database = newDatabase()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val turn = seedRunningTurn(database, sequence = 1)
+            val historyStore = newHistoryStore()
+            historyStore.seedRoomHistory(database, turn.sessionId)
+            historyStore.appendMessage(
+                SessionHistoryMessage(
+                    id = "ungated-${UUID.randomUUID()}",
+                    sessionId = turn.sessionId,
+                    turnSequence = turn.sequence,
+                    messageIndex = 1,
+                    role = "ASSISTANT",
+                    text = "must stay hidden",
+                    category = "HISTORY",
+                    createdAtEpochMillis = System.currentTimeMillis(),
+                    author = turn.personaName,
+                    historyVisible = false,
+                ),
+            )
+            val repository = repository(database, historyStore)
+            val conversation = service(repository, scope).conversation(turn.sessionId).first()
+
+            assertFalse(conversation.messages.any { it.text == "must stay hidden" })
+        } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
             database.close()
         }
     }
@@ -693,24 +1352,64 @@ class RoomReplySubmitterTest {
         .allowMainThreadQueries()
         .build()
 
+    private fun newHistoryStore(): JsonlSessionHistoryStore = File(
+        context.cacheDir,
+        "reply-history-${UUID.randomUUID()}",
+    ).also(historyRoots::add).let(::JsonlSessionHistoryStore)
+
+    private suspend fun JsonlSessionHistoryStore.seedRoomHistory(database: ElymBotDatabase, sessionId: String) {
+        database.turnDao().before(sessionId, Long.MAX_VALUE).forEach { turn ->
+            database.messageDao().forTurn(sessionId, turn.sequence)
+                .filter { it.message.category == "HISTORY" }
+                .forEach { row ->
+                    val message = row.message
+                    appendMessage(
+                        SessionHistoryMessage(
+                            id = message.id,
+                            sessionId = message.sessionId,
+                            turnSequence = message.turnSequence,
+                            messageIndex = message.messageIndex,
+                            role = message.role,
+                            category = message.category,
+                            text = message.text,
+                            createdAtEpochMillis = turn.startedAt,
+                            status = message.status,
+                            author = message.author,
+                            scheduledTaskId = message.scheduledTaskId,
+                            attachments = row.attachments.map { attachment ->
+                                SessionHistoryAttachment(
+                                    id = attachment.id,
+                                    privatePath = attachment.privatePath,
+                                    mediaType = attachment.mediaType,
+                                    byteSize = attachment.byteSize,
+                                )
+                            },
+                        ),
+                    )
+                }
+            appendTurnState(sessionId, turn.sequence, turn.status, turn.successfulSilence)
+        }
+    }
+
     private suspend fun seedRunningTurn(database: ElymBotDatabase, sequence: Long): TurnEntity {
         val persona = testPersona()
         val now = System.currentTimeMillis()
         database.personaDao().insert(persona)
+        val checkpointId = "checkpoint-${UUID.randomUUID()}"
         val session = ConversationEntity(
             id = "session-${UUID.randomUUID()}",
             kind = "DEDICATED",
             personaId = persona.id,
             title = "Test",
             mainKey = null,
-            currentCheckpointId = "checkpoint",
+            currentCheckpointId = checkpointId,
             nextTurnSequence = sequence + 1,
             unread = false,
             createdAt = now,
             lastActivityAt = now,
         )
         database.conversationDao().insert(session)
-        database.checkpointDao().insert(CheckpointEntity("checkpoint", session.id, 1, 0, 1, now))
+        database.checkpointDao().insert(CheckpointEntity(checkpointId, session.id, 1, 0, 1, now))
         return insertRunningTurn(database, session.id, sequence)
     }
 
@@ -843,32 +1542,41 @@ class RoomReplySubmitterTest {
         sortOrder = 0,
     )
 
-    private fun repository(database: ElymBotDatabase) = ElymBotDataRepository(
+    private fun repository(
+        database: ElymBotDatabase,
+        historyStore: JsonlSessionHistoryStore = newHistoryStore(),
+    ) = ElymBotDataRepository(
         context = context,
         database = database,
         assets = PrivateAssetStore(context, root = File(context.cacheDir, "reply-test-${UUID.randomUUID()}")),
+        historyStore = historyStore,
     )
 
     private fun service(
         repository: ElymBotDataRepository,
         scope: CoroutineScope,
         toolResultFileStore: com.elymbot.android.data.ToolResultFileStore? = null,
+        afterCheckpointRestoreIntentCommitted: suspend () -> Unit = {},
+        agentRuntime: AgentRuntime = AgentRuntime { request ->
+            kotlinx.coroutines.flow.flowOf(
+                AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED),
+            )
+        },
+        afterAppTranscriptStateCommitted: suspend () -> Unit = {},
     ) = ElymBotSessionService(
         context = context,
         repository = repository,
         connectionProvider = com.elymbot.android.data.RoomModelServiceConnectionProvider(repository),
         modelGateway = TestModelGateway,
-        agentRuntime = AgentRuntime { request ->
-            kotlinx.coroutines.flow.flowOf(
-                AgentEvent.Finished(request.executionId, request.attemptId, AgentTerminalStatus.COMPLETED),
-            )
-        },
+        agentRuntime = agentRuntime,
         commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
         scope = scope,
         toolResultFileStore = toolResultFileStore ?: com.elymbot.android.data.ToolResultFileStore(
             rootDirectory = File(context.cacheDir, "reply-tool-results-${UUID.randomUUID()}"),
             sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
         ),
+        afterCheckpointRestoreIntentCommitted = afterCheckpointRestoreIntentCommitted,
+        afterAppTranscriptStateCommitted = afterAppTranscriptStateCommitted,
     )
 
     private object TestModelGateway : ModelGateway {

@@ -1,5 +1,7 @@
 package com.elymbot.android.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -17,6 +19,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.contextmenu.builder.item
+import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -34,7 +39,132 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 import kotlinx.coroutines.launch
+
+internal const val ChatTimeGroupGapMillis: Long = 5L * 60L * 1000L
+internal const val ChatTimeRecentCalendarDays: Long = 6L
+private val ChatTimeHourMinuteFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+
+internal sealed interface ChatTimeLabel {
+    val timeText: String
+
+    data class Weekday(val dayOfWeek: DayOfWeek, override val timeText: String) : ChatTimeLabel
+
+    data class MonthDay(val month: Int, val dayOfMonth: Int, override val timeText: String) : ChatTimeLabel
+
+    data class YearMonthDay(
+        val year: Int,
+        val month: Int,
+        val dayOfMonth: Int,
+        override val timeText: String,
+    ) : ChatTimeLabel
+}
+
+internal fun resolveChatTimeLabel(
+    timestampEpochMillis: Long,
+    nowEpochMillis: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): ChatTimeLabel {
+    val messageZoned = Instant.ofEpochMilli(timestampEpochMillis).atZone(zoneId)
+    val nowDate = Instant.ofEpochMilli(nowEpochMillis).atZone(zoneId).toLocalDate()
+    val messageDate = messageZoned.toLocalDate()
+    val timeText = ChatTimeHourMinuteFormatter.format(messageZoned)
+    val daysAgo = ChronoUnit.DAYS.between(messageDate, nowDate)
+    return when {
+        daysAgo in 0L..ChatTimeRecentCalendarDays -> ChatTimeLabel.Weekday(messageZoned.dayOfWeek, timeText)
+        messageDate.year == nowDate.year -> ChatTimeLabel.MonthDay(messageDate.monthValue, messageDate.dayOfMonth, timeText)
+        else -> ChatTimeLabel.YearMonthDay(messageDate.year, messageDate.monthValue, messageDate.dayOfMonth, timeText)
+    }
+}
+
+internal fun computeChatTimeGroupHeaders(
+    messages: List<ChatMessage>,
+    nowEpochMillis: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): Map<String, ChatTimeLabel> {
+    if (messages.isEmpty()) return emptyMap()
+    val headers = LinkedHashMap<String, ChatTimeLabel>()
+    var previousKnownTimestamp: Long? = null
+    for (message in messages) {
+        val timestamp = message.timestampEpochMillis
+        if (message.localReceipt || timestamp == null) continue
+        val previous = previousKnownTimestamp
+        if (previous == null || exceedsChatTimeGroupGap(previous, timestamp)) {
+            headers[message.id] = resolveChatTimeLabel(timestamp, nowEpochMillis, zoneId)
+        }
+        previousKnownTimestamp = timestamp
+    }
+    return headers
+}
+
+private fun exceedsChatTimeGroupGap(previous: Long, current: Long): Boolean {
+    val delta = if (current >= previous) {
+        current.toULong() - previous.toULong()
+    } else {
+        previous.toULong() - current.toULong()
+    }
+    return delta > ChatTimeGroupGapMillis.toULong()
+}
+
+internal fun DayOfWeek.chatWeekdayLabelRes(): Int = when (this) {
+    DayOfWeek.MONDAY -> R.string.elym_chat_weekday_monday
+    DayOfWeek.TUESDAY -> R.string.elym_chat_weekday_tuesday
+    DayOfWeek.WEDNESDAY -> R.string.elym_chat_weekday_wednesday
+    DayOfWeek.THURSDAY -> R.string.elym_chat_weekday_thursday
+    DayOfWeek.FRIDAY -> R.string.elym_chat_weekday_friday
+    DayOfWeek.SATURDAY -> R.string.elym_chat_weekday_saturday
+    DayOfWeek.SUNDAY -> R.string.elym_chat_weekday_sunday
+}
+
+@Composable
+internal fun formatChatTimeLabel(label: ChatTimeLabel): String = when (label) {
+    is ChatTimeLabel.Weekday -> stringResource(
+        R.string.elym_chat_time_weekday,
+        stringResource(label.dayOfWeek.chatWeekdayLabelRes()),
+        label.timeText,
+    )
+    is ChatTimeLabel.MonthDay -> stringResource(
+        R.string.elym_chat_time_month_day,
+        label.month,
+        label.dayOfMonth,
+        label.timeText,
+    )
+    is ChatTimeLabel.YearMonthDay -> stringResource(
+        R.string.elym_chat_time_year_month_day,
+        label.year,
+        label.month,
+        label.dayOfMonth,
+        label.timeText,
+    )
+}
+
+@Composable
+internal fun ChatTimeGroupHeader(
+    label: ChatTimeLabel,
+    modifier: Modifier = Modifier,
+) {
+    val text = formatChatTimeLabel(label)
+    Box(
+        modifier = modifier.fillMaxWidth().padding(top = 4.dp, bottom = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = Muted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
 
 @Composable
 internal fun LocalChatReceipt(text: String) {
@@ -161,7 +291,7 @@ internal fun MessageBubble(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             message.image?.let { Photo(it, Modifier.widthIn(max = 210.dp).heightIn(max = 175.dp).clip(RoundedCornerShape(10.dp))) }
-            if (message.text.isNotEmpty()) Text(message.text, color = Ink, fontSize = 15.sp, lineHeight = 24.sp)
+            if (message.text.isNotEmpty()) ChatMessageBody(message.text)
             else if (message.status == MessageStatus.Waiting) {
                 WaitingDots(Modifier.semanticsLabel(stringResource(R.string.elym_waiting)))
             }
@@ -178,6 +308,23 @@ internal fun MessageBubble(
             else -> null
         }
         if (status != null) Text(stringResource(status), Modifier.padding(horizontal = 4.dp, vertical = 5.dp), color = Muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun ChatMessageBody(source: String) {
+    val context = LocalContext.current
+    val label = stringResource(R.string.elym_chat_copy_original)
+    SelectionContainer(
+        Modifier.appendTextContextMenuComponents {
+            item(R.string.elym_chat_copy_original, label) {
+                context.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText(label, source))
+                close()
+            }
+        },
+    ) {
+        Text(source, color = Ink, fontSize = 15.sp, lineHeight = 24.sp)
     }
 }
 

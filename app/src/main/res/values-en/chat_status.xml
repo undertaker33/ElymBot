@@ -1,0 +1,12 @@
+<resources>
+    <string name="elym_chat_status_title">Session status</string>
+    <string name="elym_chat_status_plain">Plain text</string>
+    <string name="elym_chat_status_card">Card</string>
+    <string name="elym_chat_status_context">Context estimate</string>
+    <string name="elym_chat_status_phase">Run status</string>
+    <string name="elym_chat_status_checkpoint">Current checkpoint</string>
+    <string name="elym_chat_status_model">Text model</string>
+    <string name="elym_chat_status_persona">Persona</string>
+    <string name="elym_chat_status_compression">Compaction</string>
+    <string name="elym_chat_status_summaries">Summary coverage</string>
+</resources>

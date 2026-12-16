@@ -12,6 +12,7 @@ import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsHandle
+import com.elymbot.core.contract.QqAccountScopedSettingsHandle
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.nio.charset.StandardCharsets
@@ -20,9 +21,49 @@ import java.util.Base64
 /** Captures delivery routes once per execution attempt, then reuses them for every Reply call. */
 internal class AppReplyTargetSnapshotProvider(
     private val database: ElymBotDatabase,
-    private val pluginRuntimeManager: PluginRuntimeManager,
+    private val pluginRuntimeManager: PluginRuntimeManager? = null,
+    private val platformAccess: PlatformInboundRuntimeAccess? = null,
 ) : ReplyTargetSnapshotProvider {
+    private suspend fun <Result> withPlatform(
+        identity: ToolInstallationIdentity,
+        action: suspend (PlatformPluginHandle) -> Result,
+    ): Result? {
+        val access = platformAccess
+        if (access != null) {
+            if (!access.isActive(identity)) return null
+            return access.withActivePlatformHandle(identity, action)
+        }
+        return pluginRuntimeManager?.withActivePluginHandle(
+            pluginId = identity.pluginId,
+            installationIdentity = identity,
+            handleType = PlatformPluginHandle::class.java,
+            action = action,
+        )
+    }
+
     override suspend fun snapshot(context: ReplySubmissionContext): ReplyTargetSnapshot {
+        // A confirmed owner takeover supersedes even a pre-pause App-only snapshot.
+        if (context.sessionId == "main") {
+            val routes = database.platformRouteDao()
+            val source = routes.activeOwnerTakeover(context.sessionId, context.turnSequence, context.executionId, context.attemptId)
+            if (source != null) {
+                val identity = ToolInstallationIdentity(source.pluginId, source.installationInstanceId)
+                val route = withPlatform(identity) { platform ->
+                    source.authorizedOwnerRoute(identity, routes.getOwnerBinding(identity, source.accountId), platform)
+                } ?: throw ReplyTargetAuthorizationException()
+                val key = route.deliveryTargetKey(identity)
+                return ReplyTargetSnapshot(
+                    listOf(ReplyDeliveryTarget(key, ReplyDeliveryTargetKind.PLATFORM, route, identity)), key,
+                )
+            }
+            if (routes.ownerTakeover(context.sessionId, context.turnSequence, context.executionId, context.attemptId) != null) {
+                // The App explicitly resumed this attempt after an owner takeover.
+                return ReplyTargetSnapshot(
+                    listOf(ReplyDeliveryTarget(APP_TRANSCRIPT_TARGET_KEY, ReplyDeliveryTargetKind.APP_TRANSCRIPT)),
+                    APP_TRANSCRIPT_TARGET_KEY,
+                )
+            }
+        }
         val submissions = database.replySubmissionDao()
         val previous = submissions.firstSubmissionForAttempt(
             context.sessionId,
@@ -57,18 +98,19 @@ internal class AppReplyTargetSnapshotProvider(
             val targets = mutableListOf(
                 ReplyDeliveryTarget(APP_TRANSCRIPT_TARGET_KEY, ReplyDeliveryTargetKind.APP_TRANSCRIPT),
             )
-            for (status in pluginRuntimeManager.statusSnapshot()) {
-                if (!status.enabled || status.availability != PluginInstanceAvailability.ACTIVE || status.pluginId != QQ_PLUGIN_ID) {
-                    continue
+            val owners = database.platformRouteDao().listOwnerBindings(QQ_PLUGIN_ID)
+            for (owner in owners.filter { it.ownerBound }.distinctBy { it.installationInstanceId }) {
+                val identity = ToolInstallationIdentity(QQ_PLUGIN_ID, owner.installationInstanceId)
+                val ownerRoute = scheduledOwnerRoute(identity)
+                if (ownerRoute != null) {
+                    val key = ownerRoute.deliveryTargetKey(identity)
+                    targets += ReplyDeliveryTarget(
+                        targetKey = key,
+                        kind = ReplyDeliveryTargetKind.PLATFORM,
+                        route = ownerRoute,
+                        installationIdentity = identity,
+                    )
                 }
-                val ownerRoute = scheduledOwnerRoute(status.installationIdentity) ?: continue
-                val key = ownerRoute.deliveryTargetKey(status.installationIdentity)
-                targets += ReplyDeliveryTarget(
-                    targetKey = key,
-                    kind = ReplyDeliveryTargetKind.PLATFORM,
-                    route = ownerRoute,
-                    installationIdentity = status.installationIdentity,
-                )
             }
             return ReplyTargetSnapshot(targets, APP_TRANSCRIPT_TARGET_KEY)
         }
@@ -80,17 +122,13 @@ internal class AppReplyTargetSnapshotProvider(
     }
 
     private suspend fun scheduledOwnerRoute(identity: ToolInstallationIdentity): MessageRoute? =
-        pluginRuntimeManager.withActivePluginHandle(
-            pluginId = identity.pluginId,
-            installationIdentity = identity,
-            handleType = PlatformPluginHandle::class.java,
-        ) { platform ->
-            val owner = database.platformRouteDao().getOwnerBinding(identity.pluginId)
+        withPlatform(identity) { platform ->
+            val owner = database.platformRouteDao().getOwnerBinding(identity, platform.verifiedQqAccountId())
             val settings = (platform as? QqPlatformSettingsHandle)?.settings?.value
             if (platform.platformId != QQ_PLATFORM_ID || settings == null || owner == null || !owner.ownerBound ||
                 owner.installationInstanceId != identity.instanceId || owner.channelId != QQ_PLATFORM_ID ||
                 owner.accountId.isBlank() || owner.actorId.isBlank() ||
-                platformAccountGate(platform.state.value.accountId, owner.accountId) == PlatformAccountGate.ACCOUNT_CHANGED ||
+                platform.verifiedQqAccountId() != owner.accountId ||
                 !isAuthorizedQqRoute(owner.conversationId, owner.actorId, settings.settings)
             ) {
                 null
@@ -109,7 +147,9 @@ internal class AppReplyTargetSnapshotProvider(
         turn: PlatformTurnRouteEntity,
         inbound: PlatformInboundInboxEntity,
     ): Boolean {
-        if (pluginRuntimeManager.instanceAvailability(identity) != PluginInstanceAvailability.ACTIVE) return false
+        val active = platformAccess?.isActive(identity)
+            ?: (pluginRuntimeManager?.instanceAvailability(identity) == PluginInstanceAvailability.ACTIVE)
+        if (!active) return false
         val origin = turn.toOriginMessageRoute()
         val target = turn.toPlatformTargetRoute()
         if (inbound.pluginId != identity.pluginId || inbound.installationInstanceId != identity.instanceId ||
@@ -123,14 +163,17 @@ internal class AppReplyTargetSnapshotProvider(
             inbound.targetChannelId != target.channelId || inbound.targetConversationId != target.conversationId ||
             inbound.targetAccountId != target.accountId || inbound.targetActorId.orEmpty() != target.actorId.orEmpty()
         ) return false
-        return pluginRuntimeManager.withActivePluginHandle(
-            pluginId = identity.pluginId,
-            installationIdentity = identity,
-            handleType = PlatformPluginHandle::class.java,
-        ) { platform ->
-            val settings = (platform as? QqPlatformSettingsHandle)?.settings?.value ?: return@withActivePluginHandle false
-            val accountId = target.accountId ?: return@withActivePluginHandle false
+        return withPlatform(identity) { platform ->
+            val settings = (platform as? QqPlatformSettingsHandle)?.settings?.value ?: return@withPlatform false
+            val accountId = target.accountId ?: return@withPlatform false
+            val actor = origin.actorId
+            if (origin.conversationId.startsWith("private:") && actor != null && hasStaleAutomaticOwnerGrant(
+                    database.platformRouteDao().listOwnerBindings(identity.pluginId), identity, accountId,
+                    actor, origin.conversationId, platform is QqAccountScopedSettingsHandle,
+                )
+            ) return@withPlatform false
             platform.platformId == QQ_PLATFORM_ID &&
+                platform.verifiedQqAccountId() == accountId &&
                 platformAccountGate(platform.state.value.accountId, accountId) != PlatformAccountGate.ACCOUNT_CHANGED &&
                 isAuthorizedQqReplyRoute(origin, target, settings.settings)
         } ?: false
@@ -250,3 +293,22 @@ internal fun PlatformTurnRouteEntity.toPlatformTargetRoute() = MessageRoute(
 
 internal fun PlatformTurnRouteEntity.toPlatformReplyReference(): MessageReference? =
     referenceMessageId?.let { MessageReference(toPlatformTargetRoute(), it) }
+
+internal fun PlatformInboundInboxEntity.authorizedOwnerRoute(
+    identity: ToolInstallationIdentity,
+    owner: com.elymbot.android.data.PlatformOwnerBindingEntity?,
+    platform: PlatformPluginHandle,
+): MessageRoute? {
+    val settings = (platform as? QqPlatformSettingsHandle)?.settings?.value ?: return null
+    if (pluginId != "qq" || channelId != "qq" || platform.platformId != "qq" || identity.pluginId != pluginId ||
+        identity.instanceId != installationInstanceId || sessionId != "main" || processing != "TRIGGER_AGENT" ||
+        historyVisibility != "PRIVATE" || conversationId != "private:$actorId" || accountId.isBlank() ||
+        owner?.ownerBound != true || owner.pluginId != pluginId || owner.installationInstanceId != installationInstanceId ||
+        owner.channelId != channelId || owner.accountId != accountId || owner.conversationId != conversationId ||
+        owner.actorId != actorId || platform.verifiedQqAccountId() != accountId ||
+        targetChannelId != channelId || targetAccountId != accountId || targetConversationId != conversationId ||
+        targetActorId != null && targetActorId != actorId
+    ) return null
+    val route = MessageRoute(channelId, conversationId, accountId, actorId)
+    return route.takeIf { isAuthorizedQqReplyRoute(it, it, settings.settings) }
+}

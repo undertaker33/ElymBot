@@ -16,7 +16,7 @@ internal data class QqSlashCommandHandling(
 
 /** Applies the legacy QQ command gate and the QQ-owned admin/allowlist commands. */
 internal class QqManagementCommandHandler(
-    private val settingsStore: QqPlatformSettingsStore,
+    private val settingsStore: QqPolicyStore,
     private val operationMutex: Mutex? = null,
     private val isCurrentAccount: (String) -> Boolean = { true },
 ) {

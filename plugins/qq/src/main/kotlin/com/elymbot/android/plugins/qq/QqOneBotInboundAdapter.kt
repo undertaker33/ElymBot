@@ -78,7 +78,7 @@ internal class QqOneBotInboundAdapter(
             is OneBotPayloadParseResult.Invalid -> return QqOneBotIngressResult.Invalid(parsed.error)
             is OneBotPayloadParseResult.Message -> parsed.event
         }
-        val reservation = when (val result = deduplicator.reserve(event.eventKey)) {
+        val reservation = when (val result = deduplicator.reserve(event.eventKey, OneBotInboundSource.LIVE)) {
             is QqEventDeduplicator.ReservationResult.Reserved -> result.reservation
             QqEventDeduplicator.ReservationResult.Duplicate -> return QqOneBotIngressResult.Duplicate
             QqEventDeduplicator.ReservationResult.Invalid -> {
@@ -104,6 +104,42 @@ internal class QqOneBotInboundAdapter(
             }
             is QqInboundDecision.Trigger -> acceptTriggered(decision, event, configuration, reservation, sink)
         }
+    }
+
+    /** Submits a fetched record as context only; it cannot run commands or start an Agent turn. */
+    suspend fun acceptHistory(
+        record: OneBotHistoryRecord,
+        scope: OneBotHistoryScope,
+        fallbackConfiguration: QqPlatformSettings,
+        sink: PlatformInboundSink,
+    ): QqOneBotIngressResult {
+        if (record.source != OneBotInboundSource.BACKFILL ||
+            record.canonicalConversationId != scope.canonicalConversationId ||
+            record.event.accountId != scope.accountId
+        ) return QqOneBotIngressResult.Dropped(QqInboundDropReason.NOT_ALLOWED)
+        val configuration = currentSettingsProvider?.invoke() ?: fallbackConfiguration
+        if (!policy.allowsHistory(record.event, scope, configuration)) {
+            return QqOneBotIngressResult.Dropped(QqInboundDropReason.NOT_ALLOWED)
+        }
+        val reservation = when (val result = deduplicator.reserve(record.event.eventKey, record.source)) {
+            is QqEventDeduplicator.ReservationResult.Reserved -> result.reservation
+            QqEventDeduplicator.ReservationResult.Duplicate -> return QqOneBotIngressResult.Duplicate
+            QqEventDeduplicator.ReservationResult.Invalid -> {
+                return QqOneBotIngressResult.Invalid(OneBotPayloadError.MISSING_MESSAGE_ID)
+            }
+        }
+        val envelope = record.event.toEnvelope(
+            processing = com.elymbot.core.contract.PlatformInboundProcessing.CONTEXT_ONLY,
+            historyVisibility = scope.historyVisibility,
+        )
+        val result = dispatch(
+            pending = PendingQqInbound(record.event, reservation),
+            envelope = envelope,
+            event = record.event,
+            sink = sink,
+            allowCommands = false,
+        )
+        return result.toIngressResult()
     }
 
     private suspend fun observeCandidateSafely(
@@ -317,8 +353,9 @@ internal class QqOneBotInboundAdapter(
         envelope: PlatformInboundEnvelope,
         event: OneBotInboundEvent,
         sink: PlatformInboundSink,
+        allowCommands: Boolean = true,
     ): QqOneBotDispatchResult {
-        val command = commandHandler?.handle(event)
+        val command = if (allowCommands) commandHandler?.handle(event) else null
         if (command != null) {
             if (command.completeEvent) pending.reservation.complete() else pending.reservation.release()
             val replyResult = command.replyText?.let { commandReplySender(event, it) }
@@ -390,25 +427,38 @@ internal data class PendingQqInbound(
 /** Media source locators exist only for the duration of synchronous App ingestion. */
 internal class QqMediaSourceRegistry {
     private val lock = Any()
-    private val current = mutableMapOf<String, OneBotMediaSource>()
+    private val current = mutableMapOf<String, MutableList<LeasedSource>>()
 
-    fun find(resourceId: String): OneBotMediaSource? = synchronized(lock) { current[resourceId] }
+    fun find(resourceId: String): OneBotMediaSource? = synchronized(lock) {
+        current[resourceId]?.lastOrNull()?.source
+    }
 
     suspend fun <T> withEventSources(
         sources: List<OneBotMediaSource>,
         action: suspend () -> T,
     ): T {
-        val previous = synchronized(lock) {
-            sources.associate { source -> source.resourceId to current.put(source.resourceId, source) }
+        val lease = Any()
+        synchronized(lock) {
+            sources.forEach { source ->
+                current.getOrPut(source.resourceId) { mutableListOf() }
+                    .add(LeasedSource(lease, source))
+            }
         }
         try {
             return action()
         } finally {
             synchronized(lock) {
-                previous.forEach { (resourceId, priorSource) ->
-                    if (priorSource == null) current.remove(resourceId) else current[resourceId] = priorSource
+                sources.map(OneBotMediaSource::resourceId).toSet().forEach { resourceId ->
+                    val active = current[resourceId] ?: return@forEach
+                    active.removeAll { it.lease === lease }
+                    if (active.isEmpty()) current.remove(resourceId)
                 }
             }
         }
     }
+
+    private data class LeasedSource(
+        val lease: Any,
+        val source: OneBotMediaSource,
+    )
 }

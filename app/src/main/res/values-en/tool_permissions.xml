@@ -1,0 +1,30 @@
+<resources>
+    <string name="tp_title">Tool permissions</string>
+    <string name="tp_builtin">Built-in tools</string>
+    <string name="tp_plugins">Plugin tools</string>
+    <string name="tp_default">Default</string>
+    <string name="tp_limited">Restricted</string>
+    <string name="tp_blocked">Disabled</string>
+    <string name="tp_available">Plugin available</string>
+    <string name="tp_disabled">Plugin disabled</string>
+    <string name="tp_uninstalled">Plugin not installed</string>
+    <string name="tp_denied">Plugin access denied</string>
+    <string name="tp_unavailable">Plugin unavailable</string>
+    <string name="tp_missing">Prerequisites missing</string>
+    <string name="tp_main">Main session</string>
+    <string name="tp_persona">Persona session</string>
+    <string name="tp_owner">Linked QQ private chat</string>
+    <string name="tp_other">Other QQ private and group chats</string>
+    <string name="tp_scheduled">Scheduled tasks</string>
+    <string name="tp_allow">Session tool results and main session workspace</string>
+    <string name="tp_session">Session tool results only</string>
+    <string name="tp_deny">Deny</string>
+    <string name="tp_unsupported">Unsupported</string>
+    <string name="tp_error">Could not save permissions</string>
+    <string name="tp_mixed">Varies by source</string>
+    <string name="tp_empty">No tools</string>
+    <string name="tp_loading">Loading tool permissions</string>
+    <string name="tp_results">Session tool results</string>
+    <string name="tp_main_results">Main session tool results</string>
+    <string name="tp_choice">%1$s, %2$s</string>
+</resources>

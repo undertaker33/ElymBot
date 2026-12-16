@@ -1441,6 +1441,7 @@ class ElymBotStorageTest {
     @Test
     fun parallelSessionsKeepCancellationAndUnreadStateIsolated() = runBlocking {
         val fixture = Fixture(context)
+        val historySessionIds = mutableSetOf<String>()
         val firstStarted = CompletableDeferred<Unit>()
         val secondStarted = CompletableDeferred<Unit>()
         val finishSecond = CompletableDeferred<Unit>()
@@ -1448,6 +1449,8 @@ class ElymBotStorageTest {
             fixture.initializeTestState()
             val first = fixture.createSession(fixture.personaId(0))
             val second = fixture.createSession(fixture.personaId(1))
+            historySessionIds += first.id
+            historySessionIds += second.id
             val service = fixture.service(
                 runtime = AgentRuntime { request ->
                     flow {
@@ -1487,14 +1490,111 @@ class ElymBotStorageTest {
             val secondTurn = fixture.database.turnDao().latest(second.id)!!
             assertEquals("STOPPED", firstTurn.status)
             assertEquals("COMPLETED", secondTurn.status)
-            assertEquals(listOf("first question"), fixture.database.messageDao().forTurn(first.id, firstTurn.sequence).map { it.message.text })
-            assertEquals(listOf("second question", "reply"), fixture.database.messageDao().forTurn(second.id, secondTurn.sequence).map { it.message.text })
+
+            suspend fun historyMessages(sessionId: String): List<SessionHistoryMessage> =
+                fixture.repository.historyStore.messages(sessionId)
+                    .filter {
+                        it.category == "HISTORY" &&
+                            it.role in setOf("USER", "ASSISTANT")
+                    }
+                    .sortedWith(compareBy(SessionHistoryMessage::turnSequence, SessionHistoryMessage::messageIndex))
+
+            suspend fun awaitReplyProjection(sessionId: String, turnSequence: Long): SessionHistoryMessage =
+                withTimeout(15_000L) {
+                    while (true) {
+                        val replies = fixture.repository.historyStore.messages(sessionId).filter {
+                            it.turnSequence == turnSequence &&
+                                it.category == "HISTORY" &&
+                                it.role == "ASSISTANT" &&
+                                it.text == "reply"
+                        }
+                        assertTrue("Expected at most one delivered reply", replies.size <= 1)
+                        val reply = replies.singleOrNull()
+                        if (reply != null &&
+                            reply.historyVisible &&
+                            fixture.database.replyDeliveryDao().forMessage(reply.id).any {
+                                it.historyVisibilityGate && it.status == "DELIVERED"
+                            } &&
+                            fixture.database.messageDao().get(reply.id)?.category == "PROJECTED_REPLY"
+                        ) {
+                            return@withTimeout reply
+                        }
+                        delay(20L)
+                    }
+                    error("Reply projection wait exited unexpectedly")
+                }
+
+            val firstHistory = historyMessages(first.id)
+            val deliveredReply = awaitReplyProjection(second.id, secondTurn.sequence)
+            assertTrue(
+                fixture.database.replyDeliveryDao().forMessage(deliveredReply.id).any {
+                    it.historyVisibilityGate && it.status == "DELIVERED"
+                },
+            )
+            assertEquals("PROJECTED_REPLY", fixture.database.messageDao().get(deliveredReply.id)?.category)
+            val secondHistory = historyMessages(second.id)
+            assertTrue(firstHistory.all { it.historyVisible })
+            assertTrue(secondHistory.all { it.historyVisible })
+            assertEquals(listOf("first question"), firstHistory.map { it.text })
+            assertEquals(listOf("USER"), firstHistory.map { it.role })
+            assertEquals(listOf("second question", "reply"), secondHistory.map { it.text })
+            assertEquals(listOf("USER", "ASSISTANT"), secondHistory.map { it.role })
+            assertEquals(deliveredReply.id, secondHistory.last().id)
+            assertEquals(listOf(first.id), firstHistory.map { it.sessionId }.distinct())
+            assertEquals(listOf(second.id), secondHistory.map { it.sessionId }.distinct())
+            assertEquals(listOf(firstTurn.sequence), firstHistory.map { it.turnSequence }.distinct())
+            assertEquals(listOf(secondTurn.sequence), secondHistory.map { it.turnSequence }.distinct())
+            val firstHistoryIds = firstHistory.map { it.id }
+            val secondHistoryIds = secondHistory.map { it.id }
+            assertEquals(firstHistoryIds.size, firstHistoryIds.toSet().size)
+            assertEquals(secondHistoryIds.size, secondHistoryIds.toSet().size)
+            assertTrue(firstHistoryIds.toSet().intersect(secondHistoryIds.toSet()).isEmpty())
+
+            suspend fun assertAppTranscript(
+                sessionId: String,
+                expected: List<SessionHistoryMessage>,
+                excluded: List<SessionHistoryMessage>,
+            ) {
+                val expectedIds = expected.map { it.id }
+                val expectedIdSet = expectedIds.toSet()
+                val excludedIds = excluded.map { it.id }.toSet()
+                val excludedTexts = excluded.map { it.text }.toSet()
+                val transcript = withTimeout(10_000L) {
+                    service.conversation(sessionId).first { conversation ->
+                        expectedIds.all { id -> conversation.messages.any { it.id == id } }
+                    }
+                }
+                val displayed = transcript.messages.filter { it.id in expectedIdSet }
+                assertEquals(expectedIds, displayed.map { it.id })
+                assertEquals(expected.map { it.text }, displayed.map { it.text })
+                assertEquals(expected.map { it.role == "ASSISTANT" }, displayed.map { it.assistant })
+                assertTrue(transcript.messages.none { it.id in excludedIds })
+                assertTrue(transcript.messages.none { it.text in excludedTexts })
+            }
+
+            suspend fun awaitUnreadSummary(sessionId: String, personaId: String) {
+                val summary = withTimeout(10_000L) {
+                    service.sessions(personaId).first { summaries ->
+                        summaries.any { it.id == sessionId && it.unread }
+                    }.single { it.id == sessionId }
+                }
+                assertTrue(summary.unread)
+            }
+
+            assertAppTranscript(first.id, firstHistory, secondHistory)
+            assertAppTranscript(second.id, secondHistory, firstHistory)
             assertFalse(service.conversation(second.id).first().toolProgressActive)
             assertTrue(fixture.database.conversationDao().get(first.id)!!.unread)
             assertTrue(fixture.database.conversationDao().get(second.id)!!.unread)
+            awaitUnreadSummary(first.id, fixture.personaId(0))
+            awaitUnreadSummary(second.id, fixture.personaId(1))
         } finally {
             finishSecond.complete(Unit)
-            fixture.close()
+            try {
+                fixture.close()
+            } finally {
+                historySessionIds.forEach { fixture.repository.historyStore.deleteSession(it) }
+            }
         }
     }
 

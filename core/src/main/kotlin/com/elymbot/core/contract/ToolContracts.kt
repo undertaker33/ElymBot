@@ -37,6 +37,33 @@ data class ToolRegistration(
     val owner: ToolRegistrationOwner = ToolRegistrationOwner.Host,
 )
 
+/** Host-provided discovery metadata, which never grants execution authority. */
+data class PluginToolDiscovery(
+    val definition: ToolDefinition,
+    val installationIdentity: ToolInstallationIdentity?,
+    val availability: PluginToolAvailability = PluginToolAvailability.AVAILABLE,
+    val preconditions: List<String> = emptyList(),
+) {
+    init {
+        require(availability == PluginToolAvailability.UNINSTALLED || installationIdentity != null) {
+            "Installed plugin tool discovery metadata requires its verified installation identity."
+        }
+        require(availability != PluginToolAvailability.UNINSTALLED || installationIdentity == null) {
+            "Uninstalled plugin tool discovery metadata cannot carry an active installation identity."
+        }
+    }
+}
+
+/** Availability of a catalog item when it is not backed by this request's active ToolSource. */
+enum class PluginToolAvailability {
+    AVAILABLE,
+    DISABLED,
+    UNINSTALLED,
+    DENIED,
+    INSTALLATION_UNAVAILABLE,
+    PRECONDITION_MISSING,
+}
+
 /** Identity and request metadata available to the host authorization policy. */
 data class ToolAccessContext(
     val scope: ToolScope,
@@ -47,13 +74,44 @@ data class ToolAccessContext(
     val historyUpperBoundExclusive: Long? = null,
     val inputMessage: AgentMessage? = null,
     val installationIdentity: ToolInstallationIdentity? = null,
-)
+) {
+    /** Host-attested original turn owner; never reconstructed from later model or channel input. */
+    val turnInitiator: AgentTurnInitiator?
+        get() = hostTurnInitiator
+
+    val isScheduledTurn: Boolean get() = hostScheduledTurn
+
+    /** Narrow App policy projection; does not expose the initiator route or actor identity. */
+    val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
+        get() = hostTurnInitiator?.scheduledTaskManagementOrigin
+
+    @Volatile
+    private var hostTurnInitiator: AgentTurnInitiator? = null
+    private var hostScheduledTurn: Boolean = false
+
+    internal fun withTurnInitiator(initiator: AgentTurnInitiator?, scheduled: Boolean = false): ToolAccessContext =
+        copy().also { it.hostTurnInitiator = initiator; it.hostScheduledTurn = scheduled }
+
+    internal fun withInstallation(identity: ToolInstallationIdentity?): ToolAccessContext =
+        copy(installationIdentity = identity).also {
+            it.hostTurnInitiator = hostTurnInitiator
+            it.hostScheduledTurn = hostScheduledTurn
+        }
+}
 
 enum class ToolAccessDenial {
     HOST_AUTHORITY_REQUIRED,
+    CAPABILITY_UNDECLARED,
+    TOOL_QUERY_REQUIRED,
+    TOOL_UNINSTALLED,
+    TOOL_DISABLED,
     INSTALLATION_INACTIVE,
+    INSTALLATION_REPLACED,
+    INSTALLATION_UNAVAILABLE,
     ROUTE_NOT_AUTHORIZED,
     SESSION_NOT_AUTHORIZED,
+    /** Installation, session, and source access passed; a declared runtime precondition is missing. */
+    PRECONDITION_MISSING,
 }
 
 sealed interface ToolAccessDecision {
@@ -67,6 +125,16 @@ sealed interface ToolAccessDecision {
  * access. Authorization is rechecked immediately before invoking a source.
  */
 interface ToolAccessPolicy {
+    /** Whether the host can provide a plugin catalog even when this request has no active tools. */
+    fun supportsPluginToolDiscovery(): Boolean = false
+
+    /**
+     * Return host-verified plugin metadata visible to the current request context. Entries are
+     * descriptive only; ToolRegistry issues a query receipt only for an exact active registration
+     * that also passes current advertisement and execution authorization checks.
+     */
+    fun discoverPluginTools(context: ToolAccessContext): List<PluginToolDiscovery> = emptyList()
+
     fun canAdvertise(
         definition: ToolDefinition,
         owner: ToolRegistrationOwner,
@@ -113,7 +181,38 @@ data class ToolExecutionContext(
     val toolStepOrdinal: Int = 0,
     /** Host-assigned call position within the tool batch. */
     val toolCallOrdinal: Int = 0,
-)
+) {
+    /** Host-only access to the original owner; plugin sources do not need this identity. */
+    internal val turnInitiator: AgentTurnInitiator?
+        get() = hostTurnInitiator
+
+    /** Host-attested scheduled-task authority, without exposing the original route or actor ID. */
+    val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
+        get() = hostTurnInitiator?.scheduledTaskManagementOrigin
+
+    val isScheduledTurn: Boolean get() = hostScheduledTurn
+
+    /** Checks the original host-attested sender without exposing additional route identity. */
+    fun matchesHostTurnInitiator(route: MessageRoute, messageId: String?): Boolean {
+        val initiator = hostTurnInitiator ?: return false
+        return initiator.route == route && initiator.messageId != null && initiator.messageId == messageId
+    }
+
+    @Volatile
+    private var hostTurnInitiator: AgentTurnInitiator? = null
+    private var hostScheduledTurn: Boolean = false
+
+    /** Internal host enrichment that preserves the existing public constructor and plugin ABI. */
+    internal fun withTurnInitiator(initiator: AgentTurnInitiator?, scheduled: Boolean = false): ToolExecutionContext =
+        copy().also { it.hostTurnInitiator = initiator; it.hostScheduledTurn = scheduled }
+
+    /** Registry copy used to stamp the trusted installation while retaining host attestation. */
+    internal fun withInstallation(identity: ToolInstallationIdentity?): ToolExecutionContext =
+        copy(installationIdentity = identity).also {
+            it.hostTurnInitiator = hostTurnInitiator
+            it.hostScheduledTurn = hostScheduledTurn
+        }
+}
 
 enum class ToolResultStatus {
     SUCCESS,
@@ -125,6 +224,102 @@ data class ToolExecutionResult(
     val callId: String,
     val status: ToolResultStatus,
     val content: String,
+) {
+    /** Structured host-side failure metadata; it is not part of the plugin constructor ABI. */
+    internal val executionError: ToolExecutionError?
+        get() = hostExecutionError
+
+    private var hostExecutionError: ToolExecutionError? = null
+
+    /** Trusted runtime metadata; it is never serialized into model-visible result content. */
+    internal val askUserSubmission: AskUserSubmissionMetadata?
+        get() = hostAskUserSubmission
+
+    private var hostAskUserSubmission: AskUserSubmissionMetadata? = null
+
+    internal fun withExecutionError(error: ToolExecutionError): ToolExecutionResult =
+        copyWithHostMetadata().also { it.hostExecutionError = error }
+
+    internal fun withAskUserSubmission(metadata: AskUserSubmissionMetadata): ToolExecutionResult =
+        copyWithHostMetadata().also { it.hostAskUserSubmission = metadata }
+
+    internal fun withoutAskUserSubmission(): ToolExecutionResult = if (hostAskUserSubmission == null) {
+        this
+    } else {
+        copyWithHostMetadata().also { it.hostAskUserSubmission = null }
+    }
+
+    private fun copyWithHostMetadata(): ToolExecutionResult = copy().also {
+        it.hostExecutionError = hostExecutionError
+        it.hostAskUserSubmission = hostAskUserSubmission
+    }
+}
+
+/** Registry-issued authorization that one named plugin tool was queried in this exact turn. */
+internal data class ToolQueryReceipt(
+    val toolId: String,
+    val toolName: String,
+    val installationIdentity: ToolInstallationIdentity,
+    val sessionId: String,
+    val executionId: String,
+    val attemptId: String,
+    val turnSequence: Long,
+    val scope: ToolScope,
+)
+
+/** Exact durable AskUser submission identity carried only from the built-in source to Runtime. */
+internal data class AskUserSubmissionMetadata(
+    val executionKey: AgentExecutionKey,
+    val submissionMessageId: String,
+) {
+    init {
+        require(submissionMessageId.isNotBlank())
+    }
+}
+
+enum class ToolExecutionErrorCode {
+    UNKNOWN_TOOL,
+    MISSING_CALL_ID,
+    HOST_AUTHORITY_REQUIRED,
+    CAPABILITY_UNDECLARED,
+    TOOL_QUERY_REQUIRED,
+    TOOL_UNINSTALLED,
+    TOOL_DISABLED,
+    INSTALLATION_INACTIVE,
+    INSTALLATION_REPLACED,
+    INSTALLATION_UNAVAILABLE,
+    ROUTE_NOT_AUTHORIZED,
+    SESSION_NOT_AUTHORIZED,
+    PRECONDITION_MISSING,
+    INVALID_SCHEMA,
+    INVALID_ARGUMENTS,
+    EXECUTION_TIMED_OUT,
+    EXECUTION_FAILED,
+    SOURCE_REJECTED,
+    RESULT_STORAGE_FAILED,
+    OPERATION_OUTCOME_UNKNOWN,
+    ASK_USER_SUBMISSION_ID_INVALID,
+    REPLY_INVALID_REQUEST,
+    REPLY_REJECTED,
+    REPLY_OUTCOME_UNKNOWN,
+}
+
+enum class ToolRetryDisposition {
+    SAFE_TO_RETRY,
+    DO_NOT_RETRY,
+    VERIFY_BEFORE_RETRY,
+}
+
+enum class ToolEffectCertainty {
+    NO_EFFECT,
+    APPLIED,
+    UNKNOWN,
+}
+
+internal data class ToolExecutionError(
+    val code: ToolExecutionErrorCode,
+    val retryDisposition: ToolRetryDisposition,
+    val effectCertainty: ToolEffectCertainty,
 )
 
 data class ToolProgress(val text: String)

@@ -1,17 +1,25 @@
 package com.elymbot.android.session
 
+import android.content.Context
 import com.elymbot.android.runtime.container.ProotGuestLauncher
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.contract.PlatformGuestProcess
+import com.elymbot.core.contract.PlatformHistoryScopeProvider
+import com.elymbot.core.contract.PlatformHistoryScopeSnapshot
+import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
 /** Runtime capability bound to one active installation and its loader-resolved private directory. */
@@ -19,7 +27,17 @@ internal class AppPlatformRuntimeHost(
     private val installation: ToolInstallationIdentity,
     private val pluginRuntimeManager: PluginRuntimeManager,
     private val guestLauncher: ProotGuestLauncher,
-) : PlatformRuntimeHost {
+    private val historyScopeProvider: PlatformHistoryScopeProvider? = null,
+    networkRecoveryContext: Context? = null,
+) : PlatformRuntimeHost, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider {
+    private val networkRecoveryEvents = networkRecoveryContext?.let { AppPlatformNetworkRecoveryEvents(it) }
+
+    override suspend fun historyScopeSnapshot(): PlatformHistoryScopeSnapshot =
+        historyScopeProvider?.historyScopeSnapshot() ?: CLOSED_HISTORY_SCOPE_SNAPSHOT
+
+    override fun networkRestoredEvents(): Flow<Unit> =
+        networkRecoveryEvents?.networkRestoredEvents() ?: emptyFlow()
+
     override suspend fun launchGuest(
         rootfsRelativePath: String,
         guestEntry: String,
@@ -54,6 +72,14 @@ internal class AppPlatformRuntimeHost(
         }
         return candidate.toFile()
     }
+
+    private companion object {
+        val CLOSED_HISTORY_SCOPE_SNAPSHOT = PlatformHistoryScopeSnapshot(
+            verifiedAccountId = "",
+            policyRevision = "",
+            scopes = emptyList(),
+        )
+    }
 }
 
 internal suspend fun <Resource : Any> handoffPlatformResource(
@@ -84,11 +110,15 @@ private class AppPlatformGuestProcess(
     override val isAlive: Boolean
         get() = delegate.isAlive
 
-    override suspend fun awaitExit(timeoutMillis: Long): Int? = withContext(Dispatchers.IO) {
+    override suspend fun awaitExit(timeoutMillis: Long): Int? = runInterruptible(Dispatchers.IO) {
         delegate.awaitExit(timeoutMillis)
     }
 
     override suspend fun stop() {
-        withContext(NonCancellable + Dispatchers.IO) { delegate.close() }
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (!delegate.stop()) {
+                throw IOException("Platform guest process is still alive; its resources remain leased")
+            }
+        }
     }
 }

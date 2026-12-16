@@ -1,0 +1,56 @@
+package com.elymbot.android.session
+
+import com.elymbot.android.data.PlatformOwnerBindingEntity
+import com.elymbot.android.data.PlatformRouteDao
+import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.PlatformRuntimePhase
+
+/** Look up only the binding belonging to the verified account and this installation. */
+internal suspend fun PlatformRouteDao.getOwnerBinding(
+    identity: ToolInstallationIdentity,
+    accountId: String?,
+): PlatformOwnerBindingEntity? = accountId?.takeIf(String::isNotBlank)?.let {
+    val binding = getOwnerBinding(identity.pluginId, identity.instanceId, it) ?: return@let null
+    if (!binding.ownerBound) return@let binding
+    val latest = listOwnerBindings(identity.pluginId).currentOwnerBinding()
+    binding.takeIf { row -> row == latest }
+}
+
+/** A legacy database may contain multiple rows. Ambiguous grants remain inactive. */
+internal fun List<PlatformOwnerBindingEntity>.currentOwnerBinding(): PlatformOwnerBindingEntity? {
+    val bound = filter { it.ownerBound }
+    val latest = bound.maxOfOrNull { it.updatedAtEpochMillis } ?: return null
+    return bound.singleOrNull { it.updatedAtEpochMillis == latest }
+}
+
+internal suspend fun PlatformRouteDao.deleteOwnerBinding(binding: PlatformOwnerBindingEntity): Int =
+    deleteOwnerBinding(binding.pluginId, binding.installationInstanceId, binding.accountId)
+
+/** Only a connected platform state establishes the current account. */
+internal fun PlatformPluginHandle.verifiedQqAccountId(): String? {
+    val runtime = state.value
+    val account = runtime.accountId?.takeIf { runtime.phase == PlatformRuntimePhase.CONNECTED && it.isNotBlank() }
+        ?: return null
+    return account
+}
+
+/** An automatically granted peer cannot outlive the binding that justified that grant. */
+internal fun hasStaleAutomaticOwnerGrant(
+    bindings: List<PlatformOwnerBindingEntity>,
+    identity: ToolInstallationIdentity,
+    accountId: String,
+    actorId: String,
+    conversationId: String,
+    accountScopedSettings: Boolean,
+): Boolean {
+    val grants = bindings.filter {
+        it.autoGrantedPrivatePermission && it.actorId == actorId && (!accountScopedSettings || it.accountId == accountId)
+    }
+    if (grants.isEmpty()) return false
+    val current = bindings.currentOwnerBinding()
+    return current == null || !current.let {
+        it.ownerBound && it.pluginId == identity.pluginId && it.installationInstanceId == identity.instanceId &&
+            it.accountId == accountId && it.actorId == actorId && it.conversationId == conversationId
+    }
+}

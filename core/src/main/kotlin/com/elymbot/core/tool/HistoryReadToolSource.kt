@@ -1,6 +1,9 @@
 package com.elymbot.core.tool
 
 import com.elymbot.core.contract.HistoryCursor
+import com.elymbot.core.contract.AgentExecutionKey
+import com.elymbot.core.contract.AuthorizedHistoryImageReader
+import com.elymbot.core.contract.HistoryImageReadRequest
 import com.elymbot.core.contract.HistoryDirection
 import com.elymbot.core.contract.HistoryReadRequest
 import com.elymbot.core.contract.HistoryReader
@@ -11,6 +14,8 @@ import com.elymbot.core.contract.ToolProgress
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
+import com.elymbot.core.contract.ModelContentPart
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -34,7 +39,8 @@ class HistoryReadToolSource(
     override val definition = ToolDefinition(
         id = "core.history-read",
         name = "HistoryRead",
-        description = "Read retained user and assistant messages from this session. Use turn bounds to retrieve older history.",
+        description = "Read retained user and assistant messages from this session. Use turn bounds to retrieve older history. " +
+            "To read a historical image, provide its host-issued imageLocator.",
         parametersJsonSchema = PARAMETERS_SCHEMA,
         scopes = setOf(ToolScope.MAIN_SESSION, ToolScope.PERSONA_SESSION),
     )
@@ -45,6 +51,26 @@ class HistoryReadToolSource(
         onProgress: suspend (ToolProgress) -> Unit,
     ): ToolExecutionResult {
         val args = Json.parseToJsonElement(call.argumentsJson) as JsonObject
+        if ("imageLocator" in args) {
+            val locator = args.stringOrNull("imageLocator")
+            if (args.size != 1 || locator == null || !HISTORY_IMAGE_LOCATOR.matches(locator)) {
+                return ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Provide only a valid imageLocator.")
+            }
+            val image = readHistoryImage(
+                historyReader,
+                HistoryImageReadRequest(
+                    AgentExecutionKey(context.sessionId, context.executionId, context.attemptId, context.turnSequence),
+                    context.historyUpperBoundExclusive,
+                    locator,
+                ),
+            )
+            return if (image == null) {
+                ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "The historical image is unavailable or unauthorized.")
+            } else {
+                // Bytes never enter tool results or persisted closed batches. The host is checked again at delivery.
+                ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, HISTORY_IMAGE_AVAILABLE)
+            }
+        }
         val fromTurn = args.longOrNull("fromTurn")
         val toTurn = args.longOrNull("toTurn")
         if ((fromTurn == null) != (toTurn == null)) {
@@ -151,6 +177,7 @@ class HistoryReadToolSource(
             {
               "type": "object",
               "properties": {
+                "imageLocator": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_-]+$"},
                 "fromTurn": {"type": "integer", "minimum": 0},
                 "toTurn": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 128},
@@ -161,5 +188,27 @@ class HistoryReadToolSource(
               "additionalProperties": false
             }
         """
+    }
+}
+
+internal const val HISTORY_IMAGE_AVAILABLE = "Historical image authorized for delivery."
+internal val HISTORY_IMAGE_LOCATOR = Regex("[A-Za-z0-9_-]{1,256}")
+
+/** Recheck at delivery and after restoration. Host failures do not expose private paths. */
+internal suspend fun readHistoryImage(
+    reader: HistoryReader,
+    request: HistoryImageReadRequest,
+): ModelContentPart.Image? {
+    if (!HISTORY_IMAGE_LOCATOR.matches(request.locator)) return null
+    val authorizedReader = reader as? AuthorizedHistoryImageReader ?: return null
+    val image = try {
+        authorizedReader.readAuthorizedImage(request)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    } ?: return null
+    return image.takeIf {
+        it.mediaType.matches(Regex("image/[A-Za-z0-9.+-]{1,64}")) && it.bytes.isNotEmpty() && it.bytes.size <= 10 * 1024 * 1024
     }
 }

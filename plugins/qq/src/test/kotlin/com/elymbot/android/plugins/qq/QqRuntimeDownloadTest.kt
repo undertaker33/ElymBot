@@ -273,6 +273,49 @@ class QqRuntimeDownloadTest {
     }
 
     @Test
+    fun startupResetsOnlyTheMsfPairAndPreservesTheFirstBackup() {
+        val launcher = checkNotNull(javaClass.getResourceAsStream("/runtime/root_launcher.sh"))
+            .bufferedReader().use { it.readText() }
+        val helper = launcher.substringAfter("reset_msf_network_config() {").substringBefore("\n}")
+        val result = runHelperScript(
+            """
+            reset_msf_network_config() {
+            $helper
+            }
+            HOME="${'$'}TEST_TMP_DIR"
+            reset_msf_network_config
+            base="${'$'}HOME/.config/QQ/global/nt_data"
+            mkdir -p "${'$'}base/MMKV"
+            cd "${'$'}base"
+            name=nt_mmkv_msf_united_config
+            printf original > "MMKV/${'$'}name"
+            printf keep > MMKV/other
+            reset_msf_network_config
+            test -s "MMKV/${'$'}name"
+            printf checksum > "MMKV/${'$'}name.crc"
+            cp() { command cp -- "${'$'}2" "${'$'}4"; return 1; }
+            reset_msf_network_config
+            unset -f cp
+            test ! -e .elymbot-msf-backup
+            test "${'$'}(cat "MMKV/${'$'}name")" = original
+            test "${'$'}(cat "MMKV/${'$'}name.crc")" = checksum
+            ln "MMKV/${'$'}name" shared
+            reset_msf_network_config
+            test "$(cat shared)" = original
+            test -f "MMKV/${'$'}name" && test ! -s "MMKV/${'$'}name"
+            test -f "MMKV/${'$'}name.crc" && test ! -s "MMKV/${'$'}name.crc"
+            printf regenerated > "MMKV/${'$'}name"
+            reset_msf_network_config
+            test ! -s "MMKV/${'$'}name"
+            test "${'$'}(cat ".elymbot-msf-backup/${'$'}name")" = original
+            test "${'$'}(cat ".elymbot-msf-backup/${'$'}name.crc")" = checksum
+            test "${'$'}(cat MMKV/other)" = keep
+            """.trimIndent(),
+        )
+        assertEquals(result.text, 0, result.exitCode)
+    }
+
+    @Test
     fun bundledLauncherBytesMatchTheRuntimePin() {
         val resource = QqRuntimeDownloadTest::class.java
             .getResourceAsStream("/runtime/root_launcher.sh")

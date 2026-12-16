@@ -839,6 +839,37 @@ ensure_napcat_installed() {
   ensure_qq_launcher_compat
 }
 
+# The stale MSF network configuration can prevent the native login connection.
+reset_msf_network_config() {
+  local base="$HOME/.config/QQ/global/nt_data" name=nt_mmkv_msf_united_config
+  local dirs=("$base"/[mM][mM][kK][vV])
+  [ "${#dirs[@]}" -eq 1 ] && [ -d "${dirs[0]}" ] || return 0
+  local data="${dirs[0]}/$name" backup="$base/.elymbot-msf-backup"
+  [ "$(realpath -e -- "${dirs[0]}")" = "${dirs[0]}" ] || return 0
+  [ -f "$data" ] && [ ! -L "$data" ] && [ -f "$data.crc" ] && [ ! -L "$data.crc" ] || return 0
+  [ ! -L "$backup" ] || return 0
+  local stage target empty
+  if [ ! -e "$backup" ]; then
+    stage="$(mktemp -d "$base/.elymbot-msf.XXXXXXXX")" || return 0
+    if ! cp -- "$data" "$data.crc" "$stage/" || ! mv -T -- "$stage" "$backup"; then
+      rm -f -- "$stage/$name" "$stage/$name.crc" || true
+      rmdir -- "$stage" || true
+      return 0
+    fi
+  fi
+  for target in "$backup/$name" "$backup/$name.crc"; do
+    [ -f "$target" ] && [ ! -L "$target" ] || return 0
+  done
+  # Replace each directory entry without truncating any shared inode.
+  for target in "$data" "$data.crc"; do
+    empty="$(mktemp "$base/.elymbot-msf.XXXXXXXX")" || return 0
+    if ! mv -fT -- "$empty" "$target"; then
+      rm -f -- "$empty" || true
+      return 0
+    fi
+  done
+}
+
 write_runtime_config() {
   write_progress 90 "write-config" 0
   mkdir -p "$NAPCAT_CONFIG_DIR"
@@ -893,6 +924,7 @@ fi
 ensure_napcat_installed
 ensure_virtual_display
 write_runtime_config
+reset_msf_network_config
 
 write_progress 96 "start-napcat" 1
 echo "starting napcat launcher"
