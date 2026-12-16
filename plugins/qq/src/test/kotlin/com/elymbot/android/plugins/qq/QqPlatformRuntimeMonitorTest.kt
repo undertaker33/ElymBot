@@ -64,6 +64,33 @@ import org.junit.Test
 
 class QqPlatformRuntimeMonitorTest {
     @Test
+    fun occupiedOneBotPortDoesNotLaunchGuestAndCanBeRetried() = runBlocking {
+        val directory = Files.createTempDirectory("qq-occupied-onebot").toFile()
+        val occupied = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val host = TestRuntimeHost()
+        val api = QqNapCatLoginApi(File(directory, "unused")) { throw IOException("synthetic unavailable") }
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "occupied-onebot"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = occupied.localPort,
+        )
+        try {
+            val failure = runCatching { handle.start(host, acceptingSink()) }.exceptionOrNull()
+            assertTrue(failure is java.net.BindException)
+            assertEquals(0, host.processes.size)
+            occupied.close()
+            handle.start(host, acceptingSink())
+            assertEquals(1, host.processes.size)
+        } finally {
+            occupied.close()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun nativeInitializationWaitsForNaturalQrAndHasAnAbsoluteBound() = runBlocking {
         val directory = Files.createTempDirectory("qq-native-init").toFile()
         val clock = AtomicLong(0)

@@ -73,8 +73,13 @@ internal class QqOneBotReverseWebSocketServer(
         if (acceptJob?.isActive == true) return
         require(eventQueueCapacity > 0)
         val listeningSocket = ServerSocket()
-        listeningSocket.reuseAddress = true
-        listeningSocket.bind(InetSocketAddress(InetAddress.getByName(LOOPBACK_HOST), port), 1)
+        try {
+            listeningSocket.reuseAddress = true
+            listeningSocket.bind(InetSocketAddress(InetAddress.getByName(LOOPBACK_HOST), port), 1)
+        } catch (failure: Throwable) {
+            runCatching { listeningSocket.close() }
+            throw failure
+        }
         serverSocket = listeningSocket
         acceptJob = runtimeScope.launch(Dispatchers.IO) {
             while (isActive) {
