@@ -46,6 +46,7 @@ internal data class QqQrRefreshResult(val content: String?, val restarting: Bool
 
 /** A valid WebUI response explicitly rejected the request. */
 internal class QqNapCatRequestRejected : IOException("NapCat API rejected the request")
+internal class QqNapCatStatusNotReady : IOException("NapCat login status is not ready")
 internal class QqNapCatAccessRestricted(val retryAfterSeconds: Long?) : IOException("NapCat API access is restricted")
 private class QqNapCatUnauthorized : IOException("NapCat API authentication is required")
 
@@ -81,6 +82,7 @@ internal class QqNapCatLoginApi(
 
     suspend fun status(): QqNapCatLoginStatus = withContext(Dispatchers.IO) {
         val data = authorizedPost("QQLogin/CheckLoginStatus").jsonObject
+        if (data["isLogin"] == null) throw QqNapCatStatusNotReady()
         val isLoggedIn = data.requiredBoolean("isLogin")
         val coreReady = data.boolean("coreReady")
         val accountId = if (isLoggedIn && coreReady) {

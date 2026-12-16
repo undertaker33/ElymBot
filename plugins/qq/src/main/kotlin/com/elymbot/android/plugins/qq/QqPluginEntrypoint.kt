@@ -291,6 +291,10 @@ internal class QqPlatformPluginHandleImpl(
     private val manualRefreshJob = AtomicReference<Job?>(null)
     private val guestPreparationWindow = QqGuestPreparationWindow()
     private var loginServiceReached = false
+    private var nativeLoginReady = false
+    private var nativeInitializationStartedNanos: Long? = null
+    private var nativeQrGraceUntilNanos: Long? = null
+    private var nativeQrGraceStarted = false
     private val closed = AtomicBoolean(false)
     private val mutableState = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.STOPPED))
     private var loginObservationRevision = 0L
@@ -916,6 +920,10 @@ internal class QqPlatformPluginHandleImpl(
             check(!closed.get()) { "QQ plugin installation is closed" }
             val currentAttempt = startupProgress.begin()
             loginServiceReached = false
+            nativeLoginReady = false
+            nativeInitializationStartedNanos = null
+            nativeQrGraceUntilNanos = null
+            nativeQrGraceStarted = false
             loginPollingEpisodeAttempt = null
             quickLoginAttempt = null
             quickLoginListChecks = 0
@@ -1374,6 +1382,7 @@ internal class QqPlatformPluginHandleImpl(
             synchronized(startupStateLock) {
                 if (!isCurrentLoginObservation(observation)) return@withLock
                 qrWaitStartedNanos = null
+                nativeQrGraceUntilNanos = null
                 inboundAdapter.clearStashes()
                 val currentProgress = startupProgress.current(observation.attempt) ?: return@withLock
                 val connected = oneBotServer?.isConnected == true
@@ -1698,6 +1707,7 @@ internal class QqPlatformPluginHandleImpl(
     private fun loginDeadlineDelayMillis(): Long? = synchronized(startupStateLock) {
         listOfNotNull(
             qrWaitStartedNanos?.let { it + QR_WAIT_TIMEOUT_MILLIS * NANOS_PER_MILLISECOND },
+            nativeQrGraceUntilNanos,
             connectionRecheckStartedNanos?.let { it + CONNECTION_RECHECK_TIMEOUT_MILLIS * NANOS_PER_MILLISECOND },
         ).minOrNull()?.let(::millisUntilDeadline)
     }
@@ -1758,6 +1768,26 @@ internal class QqPlatformPluginHandleImpl(
         true
     }
 
+    /** The WebUI can answer before the native login service has initialized. */
+    private fun publishNativeInitialization(observation: QqLoginObservationSnapshot): Boolean =
+        synchronized(startupStateLock) {
+            if (nativeLoginReady || !isCurrentLoginObservation(observation)) return@synchronized false
+            val now = preparationNowNanos()
+            val started = nativeInitializationStartedNanos ?: now.also { nativeInitializationStartedNanos = it }
+            val expired = now - started >= NATIVE_INITIALIZATION_TIMEOUT_NANOS
+            connectionRecheckStartedNanos = null
+            qrWaitStartedNanos = null
+            nativeQrGraceUntilNanos = null
+            loginPollingEpisodeAttempt = observation.attempt.takeUnless { expired }
+            mutableState.value = mutableState.value.copy(
+                phase = if (expired) PlatformRuntimePhase.FAILED else PlatformRuntimePhase.STARTING,
+                accountId = null,
+                loginChallenge = null,
+                failure = if (expired) PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true) else null,
+            )
+            true
+        }
+
     private suspend fun refreshObservedLoginState(
         attempt: Long,
         allowVerifiedAccount: Boolean = true,
@@ -1768,7 +1798,38 @@ internal class QqPlatformPluginHandleImpl(
         synchronized(startupStateLock) {
             if (isCurrentLoginObservation(currentObservation)) loginServiceReached = true
         }
-        var login = loginApi.status()
+        var login = try {
+            loginApi.status()
+        } catch (notReady: QqNapCatStatusNotReady) {
+            if (publishNativeInitialization(currentObservation)) return
+            throw notReady
+        }
+        val initializing = synchronized(startupStateLock) {
+            !nativeLoginReady && !login.isLoggedIn && !login.isOffline && login.qrContent == null &&
+                login.loginPhase != null && login.loginPhase !in setOf(
+                    "ready", "waiting_qrcode", "generating_qrcode", "offline", "reconnecting",
+                )
+        }
+        if (initializing && publishNativeInitialization(currentObservation)) return
+        synchronized(startupStateLock) {
+            if (isCurrentLoginObservation(currentObservation)) {
+                if (!nativeLoginReady && !login.isLoggedIn && !login.isOffline && login.qrContent == null &&
+                    (login.loginPhase == null || login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode")) &&
+                    !nativeQrGraceStarted
+                ) {
+                    nativeQrGraceStarted = true
+                    nativeQrGraceUntilNanos = System.nanoTime() + NATIVE_QR_GRACE_MILLIS * NANOS_PER_MILLISECOND
+                }
+                val nativeReady = !login.isOffline && (login.isLoggedIn || login.qrContent != null ||
+                    login.loginPhase == null || login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode"))
+                if (nativeReady) {
+                    nativeLoginReady = true
+                    nativeInitializationStartedNanos = null
+                } else {
+                    nativeQrGraceUntilNanos = null
+                }
+            }
+        }
         loginThrottle.observeLogin(
             loggedIn = login.isLoggedIn,
             offline = login.isOffline || (login.qrContent == null &&
@@ -1817,13 +1878,16 @@ internal class QqPlatformPluginHandleImpl(
             val shouldRefresh = synchronized(startupStateLock) {
                 if (!isCurrentLoginObservation(currentObservation) || guestProcess?.isAlive != true) return
                 if (qrWaitStartedNanos == null) qrWaitStartedNanos = System.nanoTime()
+                val graceUntil = nativeQrGraceUntilNanos
+                val waitingForNativeQr = graceUntil != null && System.nanoTime() < graceUntil
+                if (!waitingForNativeQr) nativeQrGraceUntilNanos = null
                 val phaseReady = login.loginPhase == null ||
                     login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode")
                 val quickPending = quickSubmissionNanos?.let {
                     System.nanoTime() - it < QUICK_LOGIN_GRACE_MILLIS * NANOS_PER_MILLISECOND
                 } == true
                 val coolingDown = qrNextRefreshNanos?.let { System.nanoTime() < it } == true
-                if (!phaseReady || quickPending || coolingDown ||
+                if (!phaseReady || waitingForNativeQr || quickPending || coolingDown ||
                     automaticQrRefreshAttempts >= MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS ||
                     !loginThrottle.reserveAutomaticQr(System.nanoTime())
                 ) false
@@ -1901,6 +1965,7 @@ internal class QqPlatformPluginHandleImpl(
                     loginChallenge(login.qrContent.takeUnless { login.isOffline })
                 }
                 if (login.isLoggedIn || login.isOffline || challenge != null) {
+                    nativeQrGraceUntilNanos = null
                     automaticQrRefreshAttempts = 0
                     qrWaitStartedNanos = null
                     qrNextRefreshNanos = null
@@ -2300,6 +2365,8 @@ internal class QqPlatformPluginHandleImpl(
         const val MAX_QUICK_LOGIN_LIST_CHECKS = 3
         const val MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS = 3
         const val QR_WAIT_TIMEOUT_MILLIS = 60_000L
+        const val NATIVE_QR_GRACE_MILLIS = 5_000L
+        const val NATIVE_INITIALIZATION_TIMEOUT_NANOS = 300_000_000_000L
         const val QR_REFRESH_RETRY_MILLIS = 5_000L
         const val QUICK_LOGIN_GRACE_MILLIS = 15_000L
         const val CONNECTION_RECHECK_TIMEOUT_MILLIS = 60_000L

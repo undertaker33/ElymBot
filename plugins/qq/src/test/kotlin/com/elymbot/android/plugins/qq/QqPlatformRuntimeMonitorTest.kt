@@ -64,6 +64,78 @@ import org.junit.Test
 
 class QqPlatformRuntimeMonitorTest {
     @Test
+    fun nativeInitializationWaitsForNaturalQrAndHasAnAbsoluteBound() = runBlocking {
+        val directory = Files.createTempDirectory("qq-native-init").toFile()
+        val clock = AtomicLong(0)
+        val status = AtomicReference("""{"code":0,"data":{"loginPhase":"initializing"}}""")
+        val statusCalls = AtomicInteger()
+        val refreshCalls = AtomicInteger()
+        val host = TestRuntimeHost()
+        val api = QqNapCatLoginApi(File(directory, "secrets.env").apply {
+            writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+        }) { url ->
+            val body = when (url.path) {
+                "/" -> "{}"
+                "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
+                "/api/QQLogin/CheckLoginStatus" -> status.get().also { statusCalls.incrementAndGet() }
+                "/api/QQLogin/RefreshQRcode" -> "{}".also { refreshCalls.incrementAndGet() }
+                else -> error("Unexpected endpoint")
+            }
+            QqNapCatFixedResponseConnection(url, body)
+        }
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "native-init"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = freeLoopbackPort(),
+            preparationNowNanos = clock::get,
+        )
+        suspend fun nextStatus() {
+            val before = statusCalls.get()
+            assertTrue(host.emitNetworkRestored())
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (statusCalls.get() <= before) delay(10) }
+            delay(100)
+        }
+        try {
+            handle.start(host, acceptingSink())
+            withTimeout(TEST_TIMEOUT_MILLIS) { host.awaitNetworkListeners(1) }
+            withTimeout(TEST_TIMEOUT_MILLIS) { while (statusCalls.get() == 0) delay(10) }
+            delay(100)
+            status.set("""{"code":0,"data":{"isLogin":false,"isOffline":true,"loginPhase":"reconnecting"}}""")
+            nextStatus()
+            status.set("""{"code":0,"data":{"isLogin":false,"isOffline":false,"coreReady":false,"loginPhase":"initializing"}}""")
+            clock.set(90_000_000_000L)
+            nextStatus()
+            assertEquals(PlatformRuntimePhase.STARTING, handle.state.value.phase)
+            assertNull(handle.state.value.failure)
+            assertEquals(0, refreshCalls.get())
+            status.set("""{"code":0,"data":{"isLogin":false,"isOffline":false,"coreReady":false,"loginPhase":"generating_qrcode"}}""")
+            nextStatus()
+            assertEquals(0, refreshCalls.get())
+            status.set(loggedOutStatus("synthetic-natural-qr"))
+            nextStatus()
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null }
+            }
+            assertEquals(0, refreshCalls.get())
+
+            handle.stop()
+            status.set("""{"code":0,"data":{"isLogin":false,"isOffline":false,"loginPhase":"initializing"}}""")
+            handle.start(host, acceptingSink())
+            withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.STARTING } }
+            nextStatus()
+            clock.addAndGet(5 * 60_000_000_000L)
+            nextStatus()
+            withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.FAILED } }
+            assertEquals(0, refreshCalls.get())
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun guestPreparationHasIdleAndAbsoluteBoundsAndCannotReopenAfterLaunch() {
         val window = QqGuestPreparationWindow()
         val minute = 60_000_000_000L
