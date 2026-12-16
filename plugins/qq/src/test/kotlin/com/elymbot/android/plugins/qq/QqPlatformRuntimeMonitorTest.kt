@@ -197,7 +197,8 @@ class QqPlatformRuntimeMonitorTest {
             val response = when (url.path) {
                 "/" -> "{}"
                 "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic-credential"}}"""
-                "/api/QQLogin/CheckLoginStatus" -> if (loggedIn.get()) LOGGED_IN_STATUS else loggedOutStatus("synthetic-qr")
+                "/api/QQLogin/CheckLoginStatus" -> if (loggedIn.get()) LOGGED_IN_STATUS else
+                    """{"code":0,"data":{"isLogin":false,"coreReady":false,"loginPhase":"waiting_qrcode","qrcodeurl":""}}"""
                 "/api/QQLogin/GetQuickLoginList" -> """{"code":0,"data":["$TEST_ACCOUNT_ID"]}"""
                 "/api/QQLogin/SetQuickLogin" -> {
                     quickCalls.incrementAndGet()
@@ -899,6 +900,145 @@ class QqPlatformRuntimeMonitorTest {
     }
 
     @Test
+    fun quickLoginRechecksListAfterTransportChangesBeforeSubmission() = runBlocking {
+        val directory = Files.createTempDirectory("qq-quick-transport-change").toFile()
+        QqSavedLoginAccount(directory).save(TEST_ACCOUNT_ID)
+        val port = freeLoopbackPort()
+        val listEntered = CountDownLatch(1)
+        val releaseList = CountDownLatch(1)
+        val lists = AtomicInteger()
+        val submissions = AtomicInteger()
+        val loggedIn = AtomicBoolean(false)
+        val api = QqNapCatLoginApi(File(directory, "secrets.env").apply {
+            writeText("NAPCAT_WEBUI_SECRET_KEY=synthetic-secret\n")
+        }) { url ->
+            val body = when (url.path) {
+                "/" -> "{}"
+                "/api/auth/login" -> """{"code":0,"data":{"Credential":"synthetic"}}"""
+                "/api/QQLogin/CheckLoginStatus" -> if (loggedIn.get()) LOGGED_IN_STATUS else loggedOutStatus("synthetic-qr")
+                "/api/QQLogin/GetQuickLoginList" -> {
+                    if (lists.incrementAndGet() == 1) {
+                        listEntered.countDown()
+                        check(releaseList.await(8, TimeUnit.SECONDS))
+                    }
+                    """{"code":0,"data":["$TEST_ACCOUNT_ID"]}"""
+                }
+                "/api/QQLogin/SetQuickLogin" -> {
+                    submissions.incrementAndGet()
+                    loggedIn.set(true)
+                    """{"code":0,"data":null}"""
+                }
+                else -> error("Unexpected endpoint")
+            }
+            QqNapCatFixedResponseConnection(url, body)
+        }
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "quick-transport-change"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = port,
+        )
+        var client: TestWebSocketClient? = null
+        var responder: Job? = null
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            assertTrue(withContext(Dispatchers.IO) { listEntered.await(8, TimeUnit.SECONDS) })
+            val connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = connection
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection) }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTING }
+            }
+            releaseList.countDown()
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED }
+            }
+            assertEquals(2, lists.get())
+            assertEquals(1, submissions.get())
+        } finally {
+            releaseList.countDown()
+            client?.close()
+            responder?.cancelAndJoin()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restartingQrResponsesDoNotConsumeReadyRefreshBudget() = runBlocking {
+        val directory = Files.createTempDirectory("qq-qr-restarting-response").toFile()
+        val refreshCalls = AtomicInteger()
+        val api = loginApi(
+            directory, AtomicInteger(),
+            refreshQrResponse = {
+                if (refreshCalls.incrementAndGet() <= 3) {
+                    """{"code":0,"data":{"qrcodeurl":"","restarting":true}}"""
+                } else {
+                    """{"code":0,"data":{"qrcodeurl":"synthetic-ready-qr","restarting":false}}"""
+                }
+            },
+            statusResponse = { """{"code":0,"data":{"isLogin":false,"coreReady":false,"qrcodeurl":""}}""" },
+        )
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "qr-restarting-response"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = freeLoopbackPort(),
+        )
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            withTimeout(30_000) {
+                handle.state.first {
+                    it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN &&
+                        it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-ready-qr")
+                }
+            }
+            assertEquals(4, refreshCalls.get())
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startupWaitsThroughReconnectingWithoutSpendingQrAttempts() = runBlocking {
+        val directory = Files.createTempDirectory("qq-startup-reconnecting").toFile()
+        val refreshCalls = AtomicInteger()
+        val api = loginApi(
+            directory, AtomicInteger(),
+            refreshQrResponse = {
+                refreshCalls.incrementAndGet()
+                """{"code":0,"data":{"qrcodeurl":"","restarting":true}}"""
+            },
+            statusResponse = { count ->
+                if (count <= 5) """{"code":0,"data":{"isLogin":false,"isOffline":false,"coreReady":false,"loginPhase":"reconnecting","qrcodeurl":""}}"""
+                else loggedOutStatus("synthetic-ready-qr")
+            },
+        )
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "startup-reconnecting"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = freeLoopbackPort(),
+        )
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            withTimeout(15_000) {
+                handle.state.first {
+                    it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null
+                }
+            }
+            assertEquals(0, refreshCalls.get())
+        } finally {
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun remoteLogoutAfterConnectionRequestsQrAndResumesPolling() = runBlocking {
         val directory = Files.createTempDirectory("qq-monitor-remote-logout").toFile()
         val port = freeLoopbackPort()
@@ -972,6 +1112,7 @@ class QqPlatformRuntimeMonitorTest {
             val refreshCalls = AtomicInteger()
             val quickCalls = AtomicInteger()
             val disconnected = AtomicBoolean(false)
+            val qrReady = AtomicBoolean(false)
             val api = loginApi(
                 directory, statusCalls,
                 refreshQrResponse = {
@@ -981,6 +1122,7 @@ class QqPlatformRuntimeMonitorTest {
                 quickCalls = quickCalls,
                 statusResponse = {
                     if (!disconnected.get()) LOGGED_IN_STATUS
+                    else if (qrReady.get()) loggedOutStatus("synthetic-late-qr")
                     else """{"code":0,"data":{"isLogin":false,"isOffline":$offline,"qrcodeurl":""}}"""
                 },
             )
@@ -1012,12 +1154,15 @@ class QqPlatformRuntimeMonitorTest {
                     assertEquals(0, refreshCalls.get())
                     assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
                 } else {
-                    withTimeout(TEST_TIMEOUT_MILLIS + 3_000) {
-                        handle.state.first { it.phase == PlatformRuntimePhase.FAILED }
-                    }
+                    withTimeout(25_000) { while (refreshCalls.get() < 3) delay(20) }
                     assertEquals(3, refreshCalls.get())
                     delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
                     assertEquals(3, refreshCalls.get())
+                    assertFalse(handle.state.value.phase == PlatformRuntimePhase.FAILED)
+                    qrReady.set(true)
+                    withTimeout(TEST_TIMEOUT_MILLIS) {
+                        handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null }
+                    }
                 }
                 assertEquals(0, quickCalls.get())
             } finally {
@@ -1059,6 +1204,7 @@ class QqPlatformRuntimeMonitorTest {
             account.set("2000")
             handle.refreshLogin()
             withTimeout(TEST_TIMEOUT_MILLIS) { handle.state.first { it.phase == PlatformRuntimePhase.FAILED } }
+            assertEquals(com.elymbot.core.contract.PlatformRuntimeFailureReason.AUTHENTICATION, handle.state.value.failure?.reason)
             assertNull(handle.accountDirectory.value.activeAccountId)
             assertEquals(listOf(original), handle.accountDirectory.value.accounts)
             assertEquals(QqAccountActionResult.Rejected,

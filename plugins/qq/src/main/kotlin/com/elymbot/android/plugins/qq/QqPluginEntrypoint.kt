@@ -277,7 +277,10 @@ internal class QqPlatformPluginHandleImpl(
     // At most one automatic quick-login request per guest startup.
     private var quickLoginAttempt: Long? = null
     private var quickLoginListChecks = 0
+    private var quickSubmissionNanos: Long? = null
     private var automaticQrRefreshAttempts = 0
+    private var qrWaitStartedNanos: Long? = null
+    private var qrNextRefreshNanos: Long? = null
     private var connectionRecheckStartedNanos: Long? = null
     @Volatile private var quickLoginSuppressed = false
 
@@ -390,7 +393,10 @@ internal class QqPlatformPluginHandleImpl(
             ) return
             loginObservationRevision += 1
             quickLoginAttempt = attempt // An explicit QR refresh takes precedence.
+            quickSubmissionNanos = null
             automaticQrRefreshAttempts = 0
+            qrWaitStartedNanos = null
+            qrNextRefreshNanos = null
             connectionRecheckStartedNanos = null
             loginPollingEpisodeAttempt = attempt
             verifiedOutboundAccount = null
@@ -821,7 +827,10 @@ internal class QqPlatformPluginHandleImpl(
             loginPollingEpisodeAttempt = null
             quickLoginAttempt = null
             quickLoginListChecks = 0
+            quickSubmissionNanos = null
             automaticQrRefreshAttempts = 0
+            qrWaitStartedNanos = null
+            qrNextRefreshNanos = null
             connectionRecheckStartedNanos = null
             newAccountQrObserved = false
             quickLoginSuppressed = false
@@ -1599,31 +1608,9 @@ internal class QqPlatformPluginHandleImpl(
     ) {
         val currentObservation = observation ?: return
         if (!loginApi.isReachable()) throw IOException("NapCat login service is not available")
-        val login = loginApi.status()
-        var qrRefreshAttempted = false
-        if (!login.isLoggedIn && !login.isOffline && login.qrContent == null) {
-            operationMutex.withLock {
-                val shouldRefresh = synchronized(startupStateLock) {
-                    if (!isCurrentLoginObservation(currentObservation) || guestProcess?.isAlive != true ||
-                        automaticQrRefreshAttempts >= MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS
-                    ) {
-                        false
-                    } else {
-                        automaticQrRefreshAttempts += 1
-                        true
-                    }
-                }
-                if (shouldRefresh) {
-                    qrRefreshAttempted = true
-                    try {
-                        loginApi.refreshQr()
-                    } catch (_: IOException) {
-                        // Retry within this login episode; a failed refresh does not establish logout.
-                    }
-                }
-            }
-        }
-        if (!login.isLoggedIn && !login.isOffline && login.qrContent != null) {
+        var login = loginApi.status()
+        if (!login.isLoggedIn && !login.isOffline && (login.qrContent != null ||
+                login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode"))) {
             operationMutex.withLock {
                 val selected = synchronized(startupStateLock) {
                     if (!isCurrentLoginObservation(currentObservation) || guestProcess?.isAlive != true ||
@@ -1639,11 +1626,47 @@ internal class QqPlatformPluginHandleImpl(
                             isCurrentLoginObservation(currentObservation)
                         }
                     }
-                    if (result == QqQuickLoginResult.LIST_PENDING && quickLoginListChecks < MAX_QUICK_LOGIN_LIST_CHECKS &&
-                        synchronized(startupStateLock) { isCurrentLoginObservation(currentObservation) }
-                    ) {
+                    if (result == QqQuickLoginResult.SUBMITTED) quickSubmissionNanos = System.nanoTime()
+                    if ((result == QqQuickLoginResult.LIST_PENDING || result == QqQuickLoginResult.NOT_SUBMITTED) &&
+                        quickLoginListChecks < MAX_QUICK_LOGIN_LIST_CHECKS &&
+                        synchronized(startupStateLock) {
+                            startupProgress.isCurrent(attempt) && !quickLoginSuppressed &&
+                                accountStore.selectedAccount() == selected
+                        }) {
                         quickLoginAttempt = null
                     }
+                }
+            }
+        }
+        if (!login.isLoggedIn && !login.isOffline && login.qrContent == null) {
+            val shouldRefresh = synchronized(startupStateLock) {
+                if (!isCurrentLoginObservation(currentObservation) || guestProcess?.isAlive != true) return
+                if (qrWaitStartedNanos == null) qrWaitStartedNanos = System.nanoTime()
+                val phaseReady = login.loginPhase == null || login.loginPhase in setOf("ready", "waiting_qrcode", "generating_qrcode")
+                val quickPending = quickSubmissionNanos?.let {
+                    System.nanoTime() - it < QUICK_LOGIN_GRACE_MILLIS * NANOS_PER_MILLISECOND
+                } == true
+                val coolingDown = qrNextRefreshNanos?.let { System.nanoTime() < it } == true
+                if (!phaseReady || quickPending || coolingDown ||
+                    automaticQrRefreshAttempts >= MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS
+                ) false
+                else {
+                    automaticQrRefreshAttempts += 1
+                    qrNextRefreshNanos = System.nanoTime() + QR_REFRESH_RETRY_MILLIS * NANOS_PER_MILLISECOND
+                    true
+                }
+            }
+            if (shouldRefresh) {
+                try {
+                    val result = loginApi.refreshQr()
+                    if (result.content != null) login = login.copy(qrContent = result.content)
+                    else if (result.restarting) synchronized(startupStateLock) {
+                        if (isCurrentLoginObservation(currentObservation)) automaticQrRefreshAttempts--
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: IOException) {
+                    // A timeout or restart is not evidence that the login service is ready.
                 }
             }
         }
@@ -1668,13 +1691,14 @@ internal class QqPlatformPluginHandleImpl(
                         isCurrentOneBotAccount(verified)
                 }?.accountId
                 if (!login.isLoggedIn && !login.isOffline && login.qrContent != null) newAccountQrObserved = true
-                val acceptedIdentity = verifiedId != null &&
-                    ((allowNewAccount && (!requireQrForNewAccount || newAccountQrObserved)) ||
-                        accountStore.selectedAccount() == verifiedId) &&
-                    preparedPolicy?.accountId == verifiedId &&
-                    accountStore.verified(verifiedId)
+                val targetMatches = verifiedId == null ||
+                    (allowNewAccount && (!requireQrForNewAccount || newAccountQrObserved)) ||
+                    accountStore.selectedAccount() == verifiedId
+                val acceptedIdentity = verifiedId != null && targetMatches &&
+                    preparedPolicy?.accountId == verifiedId && accountStore.verified(verifiedId)
                 val accountId = verifiedId?.takeIf { acceptedIdentity }
-                val identityRejected = verifiedId != null && !acceptedIdentity
+                val identityRejected = verifiedId != null && !targetMatches
+                val policyFailed = verifiedId != null && targetMatches && !acceptedIdentity
                 val accountVerificationRejected = login.isLoggedIn && allowVerifiedAccount &&
                     verifiedAccount != null && accountId == null
                 verifiedOutboundAccount = verifiedAccount?.takeIf { accountId != null }
@@ -1692,9 +1716,15 @@ internal class QqPlatformPluginHandleImpl(
                 } else {
                     loginChallenge(login.qrContent.takeUnless { login.isOffline })
                 }
-                if (login.isLoggedIn || challenge != null) automaticQrRefreshAttempts = 0
+                if (login.isLoggedIn || challenge != null) {
+                    automaticQrRefreshAttempts = 0
+                    qrWaitStartedNanos = null
+                    qrNextRefreshNanos = null
+                }
                 val qrRefreshExhausted = !login.isLoggedIn && !login.isOffline && challenge == null &&
-                    automaticQrRefreshAttempts >= MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS && !qrRefreshAttempted
+                    qrWaitStartedNanos?.let {
+                        System.nanoTime() - it >= QR_WAIT_TIMEOUT_MILLIS * NANOS_PER_MILLISECOND
+                    } == true
                 val needsConnectionRecheck = accountId == null && (login.isOffline || login.isLoggedIn)
                 val connectionRecheckExhausted = needsConnectionRecheck && connectionRecheckExpired()
                 if (!needsConnectionRecheck) connectionRecheckStartedNanos = null
@@ -1711,7 +1741,8 @@ internal class QqPlatformPluginHandleImpl(
                 } ?: return@withLock
                 val nextPhase = when {
                     accountId != null -> PlatformRuntimePhase.CONNECTED
-                    qrRefreshExhausted || connectionRecheckExhausted || identityRejected -> PlatformRuntimePhase.FAILED
+                    qrRefreshExhausted || connectionRecheckExhausted || identityRejected || policyFailed ->
+                        PlatformRuntimePhase.FAILED
                     login.isOffline -> PlatformRuntimePhase.CONNECTING
                     login.isLoggedIn -> PlatformRuntimePhase.CONNECTING
                     login.qrContent != null -> PlatformRuntimePhase.WAITING_FOR_LOGIN
@@ -1732,12 +1763,13 @@ internal class QqPlatformPluginHandleImpl(
                     progressPercent = currentProgress,
                     accountId = accountId,
                     loginChallenge = challenge,
-                    failure = if (qrRefreshExhausted || connectionRecheckExhausted || identityRejected || login.isOffline ||
-                        ((!allowVerifiedAccount || accountVerificationRejected) && login.isLoggedIn)
-                    ) {
-                        PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true)
-                    } else {
-                        null
+                    failure = when {
+                        identityRejected -> PlatformRuntimeFailure(PlatformRuntimeFailureReason.AUTHENTICATION, retryable = true)
+                        policyFailed -> PlatformRuntimeFailure(PlatformRuntimeFailureReason.INTERNAL, retryable = true)
+                        qrRefreshExhausted || connectionRecheckExhausted || login.isOffline ||
+                            ((!allowVerifiedAccount || accountVerificationRejected) && login.isLoggedIn) ->
+                            PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, retryable = true)
+                        else -> null
                     },
                 )
             }
@@ -2065,6 +2097,9 @@ internal class QqPlatformPluginHandleImpl(
         const val LOGIN_POLL_INTERVAL_MILLIS = 2_000L
         const val MAX_QUICK_LOGIN_LIST_CHECKS = 3
         const val MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS = 3
+        const val QR_WAIT_TIMEOUT_MILLIS = 60_000L
+        const val QR_REFRESH_RETRY_MILLIS = 5_000L
+        const val QUICK_LOGIN_GRACE_MILLIS = 15_000L
         const val CONNECTION_RECHECK_TIMEOUT_MILLIS = 60_000L
         const val GUEST_EXIT_AWAIT_TIMEOUT_MILLIS = 60_000L
         const val GUEST_EXIT_REARM_DELAY_MILLIS = 1_000L

@@ -34,7 +34,7 @@ class QqNapCatLoginApiTest {
         try {
             assertEquals(QqQuickLoginResult.FINISHED, api.quickLogin("invalid"))
             assertTrue(requests.isEmpty())
-            assertEquals(QqQuickLoginResult.FINISHED, api.quickLogin("1000"))
+            assertEquals(QqQuickLoginResult.SUBMITTED, api.quickLogin("1000"))
             val request = requests.last()
             assertEquals("/api/QQLogin/SetQuickLogin", request.url.path)
             assertEquals("POST", request.requestMethod)

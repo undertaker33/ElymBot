@@ -7,7 +7,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.Charset
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -25,12 +29,17 @@ internal data class QqNapCatLoginStatus(
     val accountId: String?,
     val coreReady: Boolean,
     val isOffline: Boolean = false,
+    val loginPhase: String? = null,
 )
 
 internal enum class QqQuickLoginResult {
     LIST_PENDING,
+    NOT_SUBMITTED,
+    SUBMITTED,
     FINISHED,
 }
+
+internal data class QqQrRefreshResult(val content: String?, val restarting: Boolean)
 
 /** Implements the login API used by the validated ON-04 local NapCat WebUI. */
 internal class QqNapCatLoginApi(
@@ -64,7 +73,7 @@ internal class QqNapCatLoginApi(
 
     suspend fun status(): QqNapCatLoginStatus = withContext(Dispatchers.IO) {
         val data = authorizedPost("QQLogin/CheckLoginStatus").jsonObject
-        val isLoggedIn = data.boolean("isLogin")
+        val isLoggedIn = data.requiredBoolean("isLogin")
         val coreReady = data.boolean("coreReady")
         val accountId = if (isLoggedIn && coreReady) {
             data.string("uin") ?: run {
@@ -80,12 +89,30 @@ internal class QqNapCatLoginApi(
             accountId = accountId,
             coreReady = coreReady,
             isOffline = data.boolean("isOffline"),
+            loginPhase = data.string("loginPhase"),
         )
     }
 
-    suspend fun refreshQr() = withContext(Dispatchers.IO) {
-        authorizedPost("QQLogin/RefreshQRcode")
-        Unit
+    /** The upstream QR handler may wait ten seconds for a new image. Disconnect on cancellation. */
+    suspend fun refreshQr(): QqQrRefreshResult = suspendCancellableCoroutine { continuation ->
+        val connection = AtomicReference<HttpURLConnection?>()
+        continuation.invokeOnCancellation { connection.getAndSet(null)?.disconnect() }
+        Dispatchers.IO.dispatch(continuation.context, Runnable {
+            try {
+                val data = authorizedPost("QQLogin/RefreshQRcode") { current ->
+                    connection.set(current)
+                    if (!continuation.isActive) {
+                        current.disconnect()
+                        throw IOException("QR request cancelled")
+                    }
+                } as? JsonObject ?: throw IOException("NapCat QR response is invalid")
+                continuation.resume(QqQrRefreshResult(data.string("qrcodeurl")?.takeIf(String::isNotBlank), data.boolean("restarting")))
+            } catch (failure: Exception) {
+                continuation.resumeWithException(failure)
+            } finally {
+                connection.set(null)
+            }
+        })
     }
 
     /** Attempts only the explicitly selected account if NapCat reports it as eligible. */
@@ -100,32 +127,36 @@ internal class QqNapCatLoginApi(
         if (accounts.none { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull == accountId }) {
             return@withContext QqQuickLoginResult.FINISHED
         }
-        if (!maySubmit()) return@withContext QqQuickLoginResult.FINISHED
+        if (!maySubmit()) return@withContext QqQuickLoginResult.NOT_SUBMITTED
         // A failed or interrupted submission may already have reached NapCat. Never submit it again.
         try {
             authorizedPost("QQLogin/SetQuickLogin", buildJsonObject { put("uin", accountId) })
         } catch (_: IOException) {
             // The existing QR flow remains available.
         }
-        QqQuickLoginResult.FINISHED
+        QqQuickLoginResult.SUBMITTED
     }
 
-    private fun authorizedPost(path: String, body: JsonObject = buildJsonObject { }): kotlinx.serialization.json.JsonElement {
-        val currentCredential = credential ?: authenticate()
+    private fun authorizedPost(
+        path: String,
+        body: JsonObject = buildJsonObject { },
+        observeConnection: ((HttpURLConnection) -> Unit)? = null,
+    ): kotlinx.serialization.json.JsonElement {
+        val currentCredential = credential ?: authenticate(observeConnection)
         return try {
-            post(path, body, currentCredential)["data"] ?: throw IOException("NapCat API response is invalid")
+            post(path, body, currentCredential, observeConnection)["data"] ?: throw IOException("NapCat API response is invalid")
         } catch (failure: IOException) {
             credential = null
             throw failure
         }
     }
 
-    private fun authenticate(): String {
+    private fun authenticate(observeConnection: ((HttpURLConnection) -> Unit)? = null): String {
         val webUiToken = readWebUiToken()
         val hash = MessageDigest.getInstance("SHA-256")
             .digest("$webUiToken.napcat".toByteArray(Charsets.UTF_8))
             .toHex()
-        val response = post("auth/login", buildJsonObject { put("hash", hash) }, token = null)
+        val response = post("auth/login", buildJsonObject { put("hash", hash) }, token = null, observeConnection)
         val issuedCredential = response["data"]
             ?.jsonObject
             ?.string("Credential")
@@ -149,16 +180,22 @@ internal class QqNapCatLoginApi(
         return value
     }
 
-    private fun post(path: String, body: JsonObject, token: String?): JsonObject {
+    private fun post(
+        path: String,
+        body: JsonObject,
+        token: String?,
+        observeConnection: ((HttpURLConnection) -> Unit)? = null,
+    ): JsonObject {
         val url = URL(baseUrl.trimEnd('/') + "/api/" + path)
         if (url.protocol != "http" || url.host != "127.0.0.1" || url.userInfo != null) {
             throw IOException("NapCat API endpoint is invalid")
         }
         val connection = connectionFactory(url)
         try {
+            observeConnection?.invoke(connection)
             connection.requestMethod = "POST"
             connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
-            connection.readTimeout = READ_TIMEOUT_MILLIS
+            connection.readTimeout = if (path == "QQLogin/RefreshQRcode") QR_READ_TIMEOUT_MILLIS else READ_TIMEOUT_MILLIS
             connection.instanceFollowRedirects = false
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json")
@@ -204,6 +241,10 @@ internal class QqNapCatLoginApi(
     private fun JsonObject.boolean(key: String): Boolean =
         this[key]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
 
+    private fun JsonObject.requiredBoolean(key: String): Boolean =
+        (this[key] as? JsonPrimitive)?.takeUnless(JsonPrimitive::isString)?.contentOrNull?.toBooleanStrictOrNull()
+            ?: throw IOException("NapCat login status is invalid")
+
     private fun ByteArray.toHex(): String = joinToString("") { value -> "%02x".format(value) }
 
     private companion object {
@@ -213,6 +254,7 @@ internal class QqNapCatLoginApi(
         const val MAX_SECRET_LENGTH = 256
         const val CONNECT_TIMEOUT_MILLIS = 3_000
         const val READ_TIMEOUT_MILLIS = 5_000
+        const val QR_READ_TIMEOUT_MILLIS = 15_000
         const val HEALTH_CONNECT_TIMEOUT_MILLIS = 1_000
         const val HEALTH_READ_TIMEOUT_MILLIS = 1_000
         const val MAX_RESPONSE_BYTES = 128 * 1024
