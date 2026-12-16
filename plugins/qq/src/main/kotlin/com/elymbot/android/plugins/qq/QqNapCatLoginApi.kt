@@ -24,6 +24,7 @@ internal data class QqNapCatLoginStatus(
     val qrContent: String?,
     val accountId: String?,
     val coreReady: Boolean,
+    val isOffline: Boolean = false,
 )
 
 internal enum class QqQuickLoginResult {
@@ -68,6 +69,7 @@ internal class QqNapCatLoginApi(
             qrContent = data.string("qrcodeurl")?.takeIf(String::isNotBlank),
             accountId = data.string("uin")?.takeIf(String::isNotBlank),
             coreReady = data.boolean("coreReady"),
+            isOffline = data.boolean("isOffline"),
         )
     }
 

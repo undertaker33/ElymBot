@@ -45,3 +45,10 @@
 
 - 宿主在替换、禁用和卸载前等待平台停止。停止失败时保留原实例身份、数据与重试入口。等待已有调用或停止时可取消，取消后解除临时门禁。
 - 旧版非平台 DEX 的关闭失败保留原安装，重试可继续；恢复仍核对原签名和版本。宿主实现及隔离验证见 [W08 反馈](W08-独立包级审核-feedback.md)。
+## 远程下线后的扫码恢复
+
+- 固定版 NapCat 4.18.42 的踢下线回调清登录状态。状态接口分别返回 `isLogin` 和 `isOffline`，后者表示登录服务仍在但网络离线。刷新二维码在重连期间可能失败或暂时无图。
+- 已连接后确认未登录且无二维码时，恢复有限的二维码刷新尝试。网络离线不触发扫码或快登；刷新连续失败后显示可重试失败。显式刷新、停止与退出仍优先。
+- 连接中接口异常、仍显示登录但账号尚未核验、网络离线时，在现有监控内复查至多 60 秒。有效网络恢复或新连接可继续核验，恢复连接后停止登录轮询。
+- 远程下线后断线且无二维码的合成用例先在旧代码超时失败。修复后覆盖接口异常、旧登录状态、离线后清登录并恢复扫码，以及刷新失败次数有界、稳定连接无登录轮询。上述结果为 JVM 合成证据，真实远程下线恢复待设备复验。
+- Gradle 定向执行 `QqPlatformRuntimeMonitorTest` 的 `remoteLogoutAfterConnectionRequestsQrAndResumesPolling`、`offlineDoesNotRequestQrAndFailedQrRefreshIsBounded`、`loginPollingResumesAfterConnectedAccountFallsBackToQrWaiting` 与 `connectedMonitorUsesHeartbeatDisconnectAndGuestExitEventsInsteadOfLoginPolling`，4/4 通过。

@@ -653,14 +653,17 @@ class QqPlatformRuntimeMonitorTest {
             val degradedStatusCalls = statusCalls.get()
             assertEquals(connectedStatusCalls + 1, degradedStatusCalls)
             delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
-            assertEquals("a degraded heartbeat causes one recheck", degradedStatusCalls, statusCalls.get())
+            assertTrue("degraded connection is rechecked while recovering", statusCalls.get() > degradedStatusCalls)
+            val retryStatusCalls = statusCalls.get()
 
             activeClient.sendText(HEALTHY_HEARTBEAT)
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
             val recoveredStatusCalls = statusCalls.get()
-            assertEquals(degradedStatusCalls + 1, recoveredStatusCalls)
+            assertTrue(recoveredStatusCalls > retryStatusCalls)
+            delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
+            assertEquals("recovered connection stops login polling", recoveredStatusCalls, statusCalls.get())
 
             activeClient.close()
             withTimeout(TEST_TIMEOUT_MILLIS) {
@@ -672,7 +675,7 @@ class QqPlatformRuntimeMonitorTest {
             val disconnectedStatusCalls = statusCalls.get()
             assertEquals(recoveredStatusCalls + 1, disconnectedStatusCalls)
             delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
-            assertEquals("a WS disconnect causes one recheck", disconnectedStatusCalls, statusCalls.get())
+            assertTrue("a WS disconnect is rechecked while recovering", statusCalls.get() > disconnectedStatusCalls)
 
             host.processes.single().exit(17)
             assertFalse(host.processes.single().isAlive)
@@ -870,6 +873,138 @@ class QqPlatformRuntimeMonitorTest {
             handle.stop()
             handle.close()
             directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun remoteLogoutAfterConnectionRequestsQrAndResumesPolling() = runBlocking {
+        val directory = Files.createTempDirectory("qq-monitor-remote-logout").toFile()
+        val port = freeLoopbackPort()
+        val statusCalls = AtomicInteger()
+        val refreshCalls = AtomicInteger()
+        val loggedOut = AtomicBoolean(false)
+        val postDisconnectChecks = AtomicInteger()
+        val quickCalls = AtomicInteger()
+        val api = loginApi(
+            directory, statusCalls,
+            refreshQrResponse = {
+                refreshCalls.incrementAndGet()
+                """{"code":0,"data":{"qrcodeurl":"synthetic-remote-qr"}}"""
+            },
+            quickCalls = quickCalls,
+            statusResponse = {
+                when {
+                    !loggedOut.get() -> LOGGED_IN_STATUS
+                    postDisconnectChecks.getAndIncrement() == 0 -> """{"code":1,"data":{}}"""
+                    postDisconnectChecks.get() == 2 -> LOGGED_IN_STATUS
+                    postDisconnectChecks.get() == 3 ->
+                        """{"code":0,"data":{"isLogin":false,"isOffline":true,"qrcodeurl":""}}"""
+                    refreshCalls.get() == 0 -> """{"code":0,"data":{"isLogin":false,"isOffline":false,"qrcodeurl":""}}"""
+                    else -> loggedOutStatus("synthetic-remote-qr")
+                }
+            },
+        )
+        val handle = QqPlatformPluginHandleImpl(
+            context = PluginHostContext(ToolInstallationIdentity("qq", "monitor-remote-logout"), directory),
+            runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+            loginApiOverride = api,
+            oneBotPortOverride = port,
+        )
+        var client: TestWebSocketClient? = null
+        var responder: Job? = null
+        try {
+            handle.start(TestRuntimeHost(), acceptingSink())
+            val connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+            client = connection
+            responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection) }
+            withTimeout(TEST_TIMEOUT_MILLIS) {
+                handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED }
+            }
+            loggedOut.set(true)
+            connection.close()
+            client = null
+            withTimeout(TEST_TIMEOUT_MILLIS + 7_000) {
+                handle.state.first {
+                    it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN &&
+                        it.loginChallenge?.qrMatrix == QqLoginQrEncoder.encode("synthetic-remote-qr")
+                }
+            }
+            assertTrue(refreshCalls.get() >= 1)
+            assertTrue(postDisconnectChecks.get() >= 4)
+            assertEquals(0, quickCalls.get())
+        } finally {
+            client?.close()
+            responder?.cancelAndJoin()
+            handle.stop()
+            handle.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun offlineDoesNotRequestQrAndFailedQrRefreshIsBounded() = runBlocking {
+        for (offline in listOf(true, false)) {
+            val directory = Files.createTempDirectory("qq-monitor-offline").toFile()
+            val port = freeLoopbackPort()
+            val statusCalls = AtomicInteger()
+            val refreshCalls = AtomicInteger()
+            val quickCalls = AtomicInteger()
+            val disconnected = AtomicBoolean(false)
+            val api = loginApi(
+                directory, statusCalls,
+                refreshQrResponse = {
+                    refreshCalls.incrementAndGet()
+                    """{"code":1,"data":{}}"""
+                },
+                quickCalls = quickCalls,
+                statusResponse = {
+                    if (!disconnected.get()) LOGGED_IN_STATUS
+                    else """{"code":0,"data":{"isLogin":false,"isOffline":$offline,"qrcodeurl":""}}"""
+                },
+            )
+            val handle = QqPlatformPluginHandleImpl(
+                context = PluginHostContext(ToolInstallationIdentity("qq", "monitor-offline"), directory),
+                runtimeAssetPreparationOverride = { writeOneBotToken(directory) },
+                loginApiOverride = api,
+                oneBotPortOverride = port,
+            )
+            var client: TestWebSocketClient? = null
+            var responder: Job? = null
+            try {
+                handle.start(TestRuntimeHost(), acceptingSink())
+                val connection = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
+                client = connection
+                responder = launch(Dispatchers.IO) { answerLoginInfoActions(connection) }
+                withTimeout(TEST_TIMEOUT_MILLIS) {
+                    handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED }
+                }
+                val baseline = statusCalls.get()
+                disconnected.set(true)
+                connection.close()
+                client = null
+                if (offline) {
+                    withTimeout(TEST_TIMEOUT_MILLIS) {
+                        while (statusCalls.get() <= baseline) delay(20)
+                    }
+                    delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
+                    assertEquals(0, refreshCalls.get())
+                    assertEquals(PlatformRuntimePhase.CONNECTING, handle.state.value.phase)
+                } else {
+                    withTimeout(TEST_TIMEOUT_MILLIS + 3_000) {
+                        handle.state.first { it.phase == PlatformRuntimePhase.FAILED }
+                    }
+                    assertEquals(3, refreshCalls.get())
+                    delay(STABLE_CONNECTION_OBSERVATION_MILLIS)
+                    assertEquals(3, refreshCalls.get())
+                }
+                assertEquals(0, quickCalls.get())
+            } finally {
+                client?.close()
+                responder?.cancelAndJoin()
+                handle.stop()
+                handle.close()
+                directory.deleteRecursively()
+            }
         }
     }
 
