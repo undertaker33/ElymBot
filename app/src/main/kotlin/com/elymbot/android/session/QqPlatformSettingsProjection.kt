@@ -27,7 +27,8 @@ internal fun projectQqPlatformSettings(
         state.phase == PlatformRuntimePhase.CONNECTED && it.isNotBlank()
     }
     val owner = ownerBindings.currentOwnerBinding()?.takeIf {
-        it.installationInstanceId == identity.instanceId && it.accountId == accountId
+        it.pluginId == identity.pluginId && it.channelId == identity.pluginId &&
+            it.installationInstanceId == identity.instanceId && it.accountId == accountId
     }
     QqPlatformSettingsUiState(
         available = available,

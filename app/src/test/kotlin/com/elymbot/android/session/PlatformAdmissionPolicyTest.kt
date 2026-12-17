@@ -1,0 +1,114 @@
+package com.elymbot.android.session
+
+import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.MessageReference
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformCapabilities
+import com.elymbot.core.contract.PlatformInboundSource
+import com.elymbot.core.contract.PlatformMessageAuthorship
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.PlatformSceneCapability
+import com.elymbot.core.contract.ToolInstallationIdentity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlatformAdmissionPolicyTest {
+    private val installation = ToolInstallationIdentity("platform", "install-1")
+    private val facts = PlatformAdmissionFacts(
+        installation, true, PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"),
+        PlatformCapabilities(
+            accountTypes = setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT),
+            scenes = PlatformMessageScene.entries.associateWith { PlatformSceneCapability(receive = true) },
+            identifiesHumanMessages = true,
+        ),
+        PlatformAccountType.SHARED,
+        PlatformOwnerIdentity(installation, "account", "owner"),
+    )
+    private val rules = PlatformAdmissionRules(
+        users = setOf("friend"), groups = setOf("group"), communityUsers = setOf("owner", "friend", "other"),
+        administrators = setOf("admin"),
+    )
+
+    private fun route(scene: PlatformMessageScene, actor: String = "friend") = MessageRoute(
+        "platform", "group", "account", actor, installation, scene,
+        contentId = if (scene == PlatformMessageScene.COMMENT) "post" else null,
+        threadId = if (scene == PlatformMessageScene.COMMENT) "thread" else null,
+    )
+
+    private fun message(route: MessageRoute, vararg segments: AgentMessageSegment) =
+        AgentMessage("message", origin = route, segments = segments.toList())
+
+    @Test
+    fun accountBindingIsIndependentOfAdministratorAndInvalidatedByIdentityChanges() {
+        val owner = message(route(PlatformMessageScene.PRIVATE, "owner"), AgentMessageSegment.Text("hello"))
+        val accepted = platformAdmission(facts, rules, owner, PlatformMessageAuthorship.OTHER)
+        assertEquals(PlatformActorKind.OWNER, accepted.actor)
+        assertTrue(accepted.useMainSession)
+        val admin = message(route(PlatformMessageScene.PRIVATE, "admin"), AgentMessageSegment.Text("hello"))
+        val adminResult = platformAdmission(facts, rules, admin, PlatformMessageAuthorship.OTHER)
+        assertEquals(PlatformActorKind.ADMINISTRATOR, adminResult.actor)
+        assertFalse(adminResult.useMainSession)
+        val group = owner.copy(origin = route(PlatformMessageScene.GROUP, "owner"),
+            segments = listOf(AgentMessageSegment.Mention("account")))
+        assertFalse(platformAdmission(facts, rules, group, PlatformMessageAuthorship.OTHER).useMainSession)
+        val changed = facts.copy(runtime = facts.runtime.copy(accountId = "new"))
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(changed, rules, owner, PlatformMessageAuthorship.OTHER).action)
+        val reinstalled = facts.copy(installation = ToolInstallationIdentity("platform", "install-2"))
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(reinstalled, rules, owner, PlatformMessageAuthorship.OTHER).action)
+        val newOwner = owner.copy(origin = owner.origin.copy(accountId = "new"))
+        assertFalse(platformAdmission(changed, rules, newOwner, PlatformMessageAuthorship.OTHER).useMainSession)
+    }
+
+    @Test
+    fun groupUsesRealMentionsAndScopedAllowListsAndBackfillNeverTriggers() {
+        val group = route(PlatformMessageScene.GROUP)
+        val text = message(group, AgentMessageSegment.Text("@account"))
+        assertEquals(PlatformAdmissionAction.CONTEXT_ONLY, platformAdmission(facts, rules, text, PlatformMessageAuthorship.OTHER).action)
+        val mention = message(group, AgentMessageSegment.Mention("account"))
+        assertEquals(PlatformAdmissionAction.TRIGGER, platformAdmission(facts, rules, mention, PlatformMessageAuthorship.OTHER).action)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, rules, mention, PlatformMessageAuthorship.OTHER, PlatformInboundSource.BACKFILL).action)
+        val publicRules = rules.copy(publicGroupHistory = setOf("group"))
+        val backfill = platformAdmission(facts, publicRules, mention, PlatformMessageAuthorship.OTHER, PlatformInboundSource.BACKFILL)
+        assertEquals(PlatformAdmissionAction.CONTEXT_ONLY, backfill.action)
+        assertTrue(backfill.publicGroupHistory)
+        val memberRules = rules.copy(users = emptySet(), groups = emptySet(), groupMembers = setOf(PlatformGroupMember("group", "friend")))
+        assertEquals(PlatformAdmissionAction.TRIGGER, platformAdmission(facts, memberRules, mention, PlatformMessageAuthorship.OTHER).action)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, memberRules, mention.copy(origin = group.copy(actorId = "stranger")), PlatformMessageAuthorship.OTHER).action)
+    }
+
+    @Test
+    fun communityContinuationRequiresSameAuthorContentThreadAndConfirmedParent() {
+        val route = route(PlatformMessageScene.COMMENT)
+        val first = message(route, AgentMessageSegment.Mention("account"))
+        assertEquals(PlatformAdmissionAction.TRIGGER, platformAdmission(facts, rules, first, PlatformMessageAuthorship.OTHER).action)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, rules.copy(communityUsers = emptySet()), first, PlatformMessageAuthorship.OTHER).action)
+        val reference = MessageReference(route, "bot-reply", "root")
+        val followUp = message(route, AgentMessageSegment.Text("more")).copy(reference = reference)
+        val parent = ConfirmedCommunityReply(route, "bot-reply", "root", "account", "friend")
+        assertEquals(PlatformAdmissionAction.TRIGGER, platformAdmission(facts, rules, followUp, PlatformMessageAuthorship.OTHER, confirmedParent = parent).action)
+        val third = followUp.copy(origin = route.copy(actorId = "other"))
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, rules, third, PlatformMessageAuthorship.OTHER, confirmedParent = parent).action)
+        val independent = third.copy(segments = listOf(AgentMessageSegment.Mention("account")))
+        val independentResult = platformAdmission(facts, rules, independent, PlatformMessageAuthorship.OTHER, confirmedParent = parent)
+        assertEquals(PlatformAdmissionAction.TRIGGER, independentResult.action)
+        assertEquals(PlatformActorKind.OTHER, independentResult.actor)
+        assertFalse(independentResult.useMainSession)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, rules, followUp, PlatformMessageAuthorship.OTHER, confirmedParent = parent.copy(route = route.copy(contentId = "other-post"))).action)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, rules, followUp, PlatformMessageAuthorship.OTHER, confirmedParent = parent.copy(authorAccountId = "other")).action)
+    }
+
+    @Test
+    fun selfEventsRequireVerifiedAuthorship() {
+        val own = message(route(PlatformMessageScene.PRIVATE, "account"), AgentMessageSegment.Text("hello"))
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, rules, own, PlatformMessageAuthorship.UNKNOWN).action)
+        assertEquals(PlatformAdmissionAction.ECHO, platformAdmission(facts, rules, own, PlatformMessageAuthorship.AGENT_ECHO).action)
+        assertEquals(PlatformAdmissionAction.HUMAN, platformAdmission(facts, rules, own, PlatformMessageAuthorship.HUMAN).action)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts.copy(capabilities = facts.capabilities.copy(identifiesHumanMessages = false)), rules, own, PlatformMessageAuthorship.HUMAN).action)
+    }
+}

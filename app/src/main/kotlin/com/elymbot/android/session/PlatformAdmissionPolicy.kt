@@ -1,0 +1,199 @@
+package com.elymbot.android.session
+
+import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformCapabilities
+import com.elymbot.core.contract.PlatformInboundSource
+import com.elymbot.core.contract.PlatformMessageAuthorship
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.QqPlatformSettings
+import com.elymbot.core.contract.ToolInstallationIdentity
+
+/** All identities here come from the host's live installation, binding and event verification. */
+internal data class PlatformAdmissionFacts(
+    val installation: ToolInstallationIdentity,
+    val installationActive: Boolean,
+    val runtime: PlatformRuntimeState,
+    val capabilities: PlatformCapabilities,
+    val accountType: PlatformAccountType,
+    val owner: PlatformOwnerIdentity? = null,
+    val platformId: String = installation.pluginId,
+)
+
+data class PlatformOwnerIdentity(
+    val installation: ToolInstallationIdentity,
+    val accountId: String,
+    val actorId: String,
+)
+
+data class PlatformAdmissionRules(
+    val whitelistEnabled: Boolean = true,
+    val users: Set<String> = emptySet(),
+    val privateUsers: Set<String> = emptySet(),
+    val groups: Set<String> = emptySet(),
+    val groupMembers: Set<PlatformGroupMember> = emptySet(),
+    val communityUsers: Set<String> = emptySet(),
+    val administrators: Set<String> = emptySet(),
+    val administratorPrivateBypass: Boolean = true,
+    val administratorGroupBypass: Boolean = true,
+    val publicGroupHistory: Set<String> = emptySet(),
+    val privateWakeRequired: Boolean = false,
+    val wakeWords: List<String> = emptyList(),
+    val administratorWakeOnly: Boolean = false,
+    val groupMentionTriggers: Boolean = true,
+    val mentionOnlyTriggers: Boolean = true,
+    val commandsTrigger: Boolean = false,
+    val blockedPatterns: List<String> = emptyList(),
+)
+
+data class PlatformGroupMember(val groupId: String, val actorId: String)
+
+/** Preserve QQ's existing user, private, group and member grants in the host's route vocabulary. */
+internal fun QqPlatformSettings.toPlatformAdmissionRules(): PlatformAdmissionRules = PlatformAdmissionRules(
+    whitelistEnabled = whitelistEnabled,
+    users = allowedUserIds,
+    privateUsers = allowedPrivateUserIds,
+    groups = allowedGroupIds.mapTo(mutableSetOf()) { "group:$it" },
+    groupMembers = allowedGroupMembers.mapTo(mutableSetOf()) { PlatformGroupMember("group:${it.groupId}", it.userId) },
+    administrators = adminUserIds,
+    administratorPrivateBypass = adminPrivateBypassWhitelistEnabled,
+    administratorGroupBypass = adminGroupBypassWhitelistEnabled,
+    publicGroupHistory = publicGroupHistoryGroupIds.mapTo(mutableSetOf()) { "group:$it" },
+    privateWakeRequired = privateChatRequiresWakeWord,
+    wakeWords = wakeWords + triggerWords,
+    administratorWakeOnly = wakeWordsAdminOnlyEnabled,
+    mentionOnlyTriggers = replyOnAtOnlyEnabled,
+    commandsTrigger = true,
+    blockedPatterns = if (keywordDetectionEnabled) keywordPatterns else emptyList(),
+)
+
+internal enum class PlatformActorKind {
+    OWNER, ADMINISTRATOR, OTHER, HUMAN, AGENT_ECHO, UNVERIFIED_SELF,
+}
+
+/** Read from the host's confirmed delivery records for this exact account and thread. */
+internal data class ConfirmedCommunityReply(
+    val route: MessageRoute,
+    val messageId: String,
+    val rootMessageId: String,
+    val authorAccountId: String,
+    val recipientActorId: String,
+)
+
+internal enum class PlatformAdmissionAction { TRIGGER, CONTEXT_ONLY, HUMAN, ECHO, REJECT }
+
+internal data class PlatformAdmissionDecision(
+    val action: PlatformAdmissionAction,
+    val actor: PlatformActorKind? = null,
+    val useMainSession: Boolean = false,
+    val publicGroupHistory: Boolean = false,
+)
+
+/**
+ * Recheck the live account and policy for every event. Neither text mentions nor plugin
+ * processing hints grant access. A backfill can only contribute authorized background.
+ */
+internal fun platformAdmission(
+    facts: PlatformAdmissionFacts,
+    rules: PlatformAdmissionRules,
+    message: AgentMessage,
+    authorship: PlatformMessageAuthorship,
+    source: PlatformInboundSource = PlatformInboundSource.REAL_TIME,
+    confirmedParent: ConfirmedCommunityReply? = null,
+): PlatformAdmissionDecision {
+    val reject = PlatformAdmissionDecision(PlatformAdmissionAction.REJECT)
+    val route = message.origin
+    val account = facts.runtime.accountId?.takeIf(String::isNotBlank) ?: return reject
+    val actor = route.actorId?.takeIf(String::isNotBlank) ?: return reject
+    if (!facts.installationActive || facts.installation.instanceId.isBlank() ||
+        facts.runtime.phase != PlatformRuntimePhase.CONNECTED ||
+        route.installationIdentity != facts.installation || route.channelId != facts.platformId ||
+        route.accountId != account || route.conversationId.isBlank() ||
+        facts.accountType !in facts.capabilities.accountTypes ||
+        facts.capabilities.scenes[route.scene]?.receive != true
+    ) return reject
+
+    val self = actor == account
+    val kind = when {
+        self && authorship == PlatformMessageAuthorship.AGENT_ECHO -> PlatformActorKind.AGENT_ECHO
+        self && authorship == PlatformMessageAuthorship.HUMAN && facts.capabilities.identifiesHumanMessages ->
+            PlatformActorKind.HUMAN
+        self -> PlatformActorKind.UNVERIFIED_SELF
+        authorship != PlatformMessageAuthorship.OTHER -> return reject
+        facts.owner?.let { it.installation == facts.installation && it.accountId == account && it.actorId == actor } == true ->
+            PlatformActorKind.OWNER
+        actor in rules.administrators -> PlatformActorKind.ADMINISTRATOR
+        else -> PlatformActorKind.OTHER
+    }
+    if (kind == PlatformActorKind.AGENT_ECHO) return PlatformAdmissionDecision(PlatformAdmissionAction.ECHO, kind)
+    if (kind == PlatformActorKind.UNVERIFIED_SELF) return reject.copy(actor = kind)
+    // Human messages are recorded by the host without starting a turn.
+    if (kind == PlatformActorKind.HUMAN) {
+        return if (source == PlatformInboundSource.REAL_TIME) PlatformAdmissionDecision(PlatformAdmissionAction.HUMAN, kind)
+        else reject.copy(actor = kind)
+    }
+    val admin = actor in rules.administrators
+    val owner = kind == PlatformActorKind.OWNER
+    val scene = route.scene
+    val allowed = when (scene) {
+        PlatformMessageScene.PRIVATE -> !rules.whitelistEnabled || actor in rules.users ||
+            actor in rules.privateUsers || owner || (admin && rules.administratorPrivateBypass)
+        PlatformMessageScene.GROUP -> !rules.whitelistEnabled || actor in rules.users ||
+            route.conversationId in rules.groups || PlatformGroupMember(route.conversationId, actor) in rules.groupMembers ||
+            (admin && rules.administratorGroupBypass)
+        PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION ->
+            !route.contentId.isNullOrBlank() && !route.threadId.isNullOrBlank() && actor in rules.communityUsers
+        else -> false
+    }
+    if (!allowed) return reject.copy(actor = kind)
+    val publicHistory = scene == PlatformMessageScene.GROUP && route.conversationId in rules.publicGroupHistory
+    val context = PlatformAdmissionDecision(PlatformAdmissionAction.CONTEXT_ONLY, kind, publicGroupHistory = publicHistory)
+    if (source == PlatformInboundSource.BACKFILL) {
+        return if (scene == PlatformMessageScene.PRIVATE || publicHistory) context else reject.copy(actor = kind)
+    }
+    val mentioned = message.segments.any { it is AgentMessageSegment.Mention && it.accountId == account }
+    val text = message.segments.filterIsInstance<AgentMessageSegment.Text>().joinToString("") { it.value }
+    val command = rules.commandsTrigger && text.trimStart().startsWith("/")
+    val hasOtherContent = message.segments.any {
+        it !is AgentMessageSegment.Mention && (it !is AgentMessageSegment.Text || it.value.isNotBlank())
+    }
+    val wake = (!rules.administratorWakeOnly || admin || owner) &&
+        rules.wakeWords.any { it.isNotBlank() && text.contains(it, ignoreCase = true) }
+    val directCommunityReply = confirmedParent?.let { parent ->
+        val reference = message.reference
+        reference != null && parent.route.installationIdentity == facts.installation &&
+            parent.route.channelId == route.channelId && parent.route.accountId == account &&
+            parent.route.conversationId == route.conversationId &&
+            !route.contentId.isNullOrBlank() && parent.route.contentId == route.contentId &&
+            !route.threadId.isNullOrBlank() && parent.route.threadId == route.threadId &&
+            parent.authorAccountId == account && parent.recipientActorId == actor &&
+            parent.messageId.isNotBlank() && reference.messageId == parent.messageId &&
+            !reference.rootMessageId.isNullOrBlank() && reference.rootMessageId == parent.rootMessageId &&
+            reference.route.copy(actorId = null) == route.copy(actorId = null)
+    } == true
+    val trigger = when (scene) {
+        PlatformMessageScene.PRIVATE -> !rules.privateWakeRequired || wake || command
+        PlatformMessageScene.GROUP -> (rules.groupMentionTriggers && mentioned &&
+            (rules.mentionOnlyTriggers || hasOtherContent)) || wake || command
+        PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION -> mentioned || directCommunityReply
+        else -> false
+    }
+    if (!trigger) {
+        return if (scene == PlatformMessageScene.PRIVATE || scene == PlatformMessageScene.GROUP) context
+        else reject.copy(actor = kind)
+    }
+    if (rules.blockedPatterns.any { pattern ->
+            runCatching { Regex(pattern).containsMatchIn(text) }.getOrDefault(true)
+        }
+    ) return reject.copy(actor = kind)
+    return PlatformAdmissionDecision(
+        PlatformAdmissionAction.TRIGGER, kind,
+        useMainSession = owner && (scene == PlatformMessageScene.PRIVATE ||
+            scene == PlatformMessageScene.COMMENT || scene == PlatformMessageScene.DISCUSSION),
+        publicGroupHistory = publicHistory,
+    )
+}

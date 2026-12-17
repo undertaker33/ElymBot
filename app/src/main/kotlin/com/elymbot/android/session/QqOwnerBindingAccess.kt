@@ -35,6 +35,21 @@ internal fun PlatformPluginHandle.verifiedQqAccountId(): String? {
     return account
 }
 
+/** Convert only a confirmed binding for the currently connected installation and account. */
+internal fun PlatformOwnerBindingEntity.verifiedOwnerIdentity(
+    identity: ToolInstallationIdentity,
+    runtime: com.elymbot.core.contract.PlatformRuntimeState,
+    installationActive: Boolean,
+    platformId: String = identity.pluginId,
+): PlatformOwnerIdentity? {
+    val account = runtime.accountId?.takeIf(String::isNotBlank) ?: return null
+    if (!installationActive || runtime.phase != PlatformRuntimePhase.CONNECTED || !ownerBound ||
+        pluginId != identity.pluginId || installationInstanceId != identity.instanceId ||
+        channelId != platformId || accountId != account || actorId.isBlank()
+    ) return null
+    return PlatformOwnerIdentity(identity, account, actorId)
+}
+
 /** An automatically granted peer cannot outlive the binding that justified that grant. */
 internal fun hasStaleAutomaticOwnerGrant(
     bindings: List<PlatformOwnerBindingEntity>,

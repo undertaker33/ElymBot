@@ -1,0 +1,145 @@
+package com.elymbot.android.session
+
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformInboundSource
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.AgentTurnInitiator
+import com.elymbot.core.contract.ScheduledTaskManagementOrigin
+import com.elymbot.core.contract.ToolScope
+import com.elymbot.core.contract.ToolInstallationIdentity
+import java.time.Clock
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZoneOffset
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlatformHostingPolicyTest {
+    private class TestClock(var now: Instant) : Clock() {
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+        override fun withZone(zone: ZoneId): Clock = Clock.fixed(now, zone)
+        override fun instant(): Instant = now
+        fun advanceSeconds(seconds: Long) { now = now.plusSeconds(seconds) }
+    }
+
+    private val clock = TestClock(Instant.parse("2026-12-17T12:00:00Z"))
+    private val policy = PlatformHostingPolicy(clock)
+    private val key = PlatformHostingKey(ToolInstallationIdentity("platform", "instance"), "account", "private:a")
+    private val initial = PlatformHostingState(key)
+    private val settings = PlatformHostingSettings(PlatformHostingMode.AFTER_TIMEOUT)
+
+    @Test
+    fun firstTriggerOwnsDeadlineAcrossRestartAndOtherConversations() {
+        val first = policy.onTrigger(initial, settings, PlatformInboundSource.REAL_TIME)
+        assertEquals(PlatformHostingAction.WAIT, first.action)
+        val due = first.dueAt
+        clock.advanceSeconds(8 * 60)
+        val second = policy.onTrigger(first.state, settings, PlatformInboundSource.REAL_TIME)
+        assertEquals(due, second.dueAt)
+        val other = policy.onTrigger(PlatformHostingState(key.copy(conversationId = "private:b")), settings, PlatformInboundSource.REAL_TIME)
+        assertTrue(other.dueAt!! > due!!)
+        clock.advanceSeconds(2 * 60)
+        val restarted = PlatformHostingPolicy(clock)
+        assertEquals(PlatformHostingAction.RESPOND, restarted.onDue(second.state, settings).action)
+        assertEquals(PlatformHostingAction.WAIT, restarted.onDue(other.state, settings).action)
+        assertNull(restarted.onDelivered(second.state).firstUnansweredAt)
+    }
+
+    @Test
+    fun humanTakeoverPausesSharedAndDoesNotReplayPausedOrBackfilledMessages() {
+        val pending = policy.onTrigger(initial, settings, PlatformInboundSource.REAL_TIME).state
+        val human = policy.onHuman(pending, settings, PlatformAccountType.SHARED, manualTakeover = false)
+        assertTrue(human.cancelUnsent)
+        assertNull(human.state.firstUnansweredAt)
+        assertEquals(clock.millis() + settings.humanPauseMillis, human.state.pausedUntil)
+        clock.advanceSeconds(60)
+        val paused = policy.onTrigger(human.state, settings, PlatformInboundSource.REAL_TIME)
+        assertEquals(PlatformHostingAction.RECORD, paused.action)
+        clock.advanceSeconds(29 * 60)
+        val resumed = policy.onDue(paused.state, settings)
+        assertEquals(PlatformHostingAction.RECORD, resumed.action)
+        assertNull(resumed.state.pausedUntil)
+        val old = policy.onTrigger(resumed.state, settings, PlatformInboundSource.BACKFILL)
+        assertNull(old.state.firstUnansweredAt)
+        assertEquals(PlatformHostingAction.WAIT, policy.onTrigger(old.state, settings, PlatformInboundSource.REAL_TIME).action)
+        val bot = policy.onHuman(pending, settings, PlatformAccountType.BOT, manualTakeover = false)
+        assertFalse(bot.cancelUnsent)
+        assertEquals(pending, bot.state)
+        assertTrue(policy.onHuman(pending, settings, PlatformAccountType.BOT, manualTakeover = true).cancelUnsent)
+    }
+
+    @Test
+    fun windowCrossesMidnightAndEndIsExclusive() {
+        val window = settings.copy(
+            mode = PlatformHostingMode.TIME_WINDOW, windowStart = LocalTime.of(22, 0),
+            windowEnd = LocalTime.of(6, 0), zone = ZoneOffset.UTC,
+        )
+        clock.now = Instant.parse("2026-12-17T23:59:00Z")
+        assertEquals(PlatformHostingAction.RESPOND, policy.onTrigger(initial, window, PlatformInboundSource.REAL_TIME).action)
+        clock.now = Instant.parse("2026-12-18T05:59:00Z")
+        val pending = policy.onTrigger(initial, window, PlatformInboundSource.REAL_TIME).state
+        clock.now = Instant.parse("2026-12-18T06:00:00Z")
+        val closed = policy.onDue(pending, window)
+        assertEquals(PlatformHostingAction.RECORD, closed.action)
+        assertTrue(closed.cancelUnsent)
+        assertNull(closed.state.firstUnansweredAt)
+        assertEquals(PlatformHostingAction.RECORD, policy.onTrigger(initial, window, PlatformInboundSource.REAL_TIME).action)
+    }
+
+    @Test
+    fun typePreviewPreservesCustomRulesUntilDefaultsAreChosen() {
+        val shared = platformAccountDefaults(PlatformAccountType.SHARED).copy(
+            rules = PlatformAdmissionRules(users = setOf("friend")),
+            persona = PlatformPersonaSelection.Persona("persona"),
+            hosting = settings,
+        )
+        assertEquals(PlatformHostingAction.RECORD, policy.onTrigger(initial,
+            platformAccountDefaults(PlatformAccountType.SHARED).hosting, PlatformInboundSource.REAL_TIME).action)
+        val preview = requireNotNull(previewPlatformAccountType(PlatformAccountType.entries.toSet(), shared, PlatformAccountType.BOT))
+        assertEquals(shared.rules, preview.preserved.rules)
+        assertEquals(shared.hosting, preview.preserved.hosting)
+        assertEquals(shared.persona, preview.preserved.persona)
+        assertEquals(PlatformHostingMode.ALWAYS, preview.defaults.hosting.mode)
+        assertNull(previewPlatformAccountType(setOf(PlatformAccountType.SHARED), shared, PlatformAccountType.BOT))
+    }
+
+    @Test
+    fun publicContextRequiresConfirmationAndCurrentOwnerForEveryUse() {
+        val owner = PlatformOwnerIdentity(key.installation, key.accountId, "owner")
+        val route = MessageRoute("platform", "comment", key.accountId, "owner", key.installation,
+            PlatformMessageScene.COMMENT, "post", "thread")
+        val settings = platformAccountDefaults(PlatformAccountType.SHARED)
+        assertFalse(allowsFullPublicContext(settings, route, owner))
+        assertEquals(settings, confirmFullPublicContext(settings, owner, explicitlyConfirmed = false))
+        val confirmed = confirmFullPublicContext(settings, owner, explicitlyConfirmed = true)
+        assertTrue(allowsFullPublicContext(confirmed, route, owner))
+        assertFalse(allowsFullPublicContext(confirmed, route.copy(actorId = "other"), owner))
+        assertFalse(allowsFullPublicContext(confirmed, route.copy(scene = PlatformMessageScene.PRIVATE), owner))
+        val changed = owner.copy(accountId = "new")
+        assertFalse(allowsFullPublicContext(confirmed, route, changed))
+        val restricted = restrictPublicContextForIdentity(confirmed, changed)
+        assertFalse(allowsFullPublicContext(restricted, route, owner))
+        val reinstalled = owner.copy(installation = ToolInstallationIdentity("platform", "new"))
+        assertFalse(allowsFullPublicContext(confirmed, route, reinstalled))
+        val preview = requireNotNull(previewPlatformAccountType(PlatformAccountType.entries.toSet(), confirmed, PlatformAccountType.BOT))
+        assertFalse(allowsFullPublicContext(preview.preserved, route, owner))
+        assertFalse(allowsFullPublicContext(preview.defaults, route, owner))
+    }
+
+    @Test
+    fun humanTakeoverDoesNotRevokeIndependentTaskManagementAuthorization() {
+        val app = MessageRoute("app", "main", actorId = "local-user")
+        val paused = policy.onHuman(initial, settings, PlatformAccountType.SHARED, manualTakeover = true)
+        assertTrue(paused.cancelUnsent)
+        assertTrue(scheduledTaskRouteAllows(
+            ToolScope.MAIN_SESSION, "main", app, AgentTurnInitiator(app, "message"),
+            ScheduledTaskManagementOrigin.APP_MAIN,
+        ))
+        assertEquals(PlatformHostingAction.RECORD, policy.onDue(paused.state, settings).action)
+    }
+}
