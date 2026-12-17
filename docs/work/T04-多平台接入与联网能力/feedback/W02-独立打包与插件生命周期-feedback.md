@@ -27,3 +27,9 @@
 - `:app:compileDebugAndroidTestKotlin --offline --console=plain` 通过。仪器测试尚未在设备执行。
 - Terra 复核后补充兼容更新保留安装 ID、失败回退和旧协议拒绝测试。组合构建中 Core 测试通过，App 编译因 W04 在途的 `ScopedHistorySummaryStore` 引用未完成而失败，本轮 APK 尚未生成。
 - QQ 候选准备原先写入修订计数，现将写入移至显式激活。新增候选无写入与旧修订冲突测试，`:plugins:qq:testDebugUnitTest --tests '*QqAccountSettingsStoreTest' --offline --console=plain` 通过。公共架构文档已记录准备阶段约束。
+
+### 2026-12-17 隔离设备复验
+
+- 基于 `98ca236` 加本轮宿主和权限改动，执行 `./gradlew :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug :app:assembleDebugAndroidTest --offline --continue --console=plain`，App JVM 254 项通过，两个 Debug 包生成成功。
+- 魅族 20 Pro，Flyme，Android 16，独立临时用户。安装应用及仪器包后执行 `adb shell am instrument --user <临时用户> -w -e class com.elymbot.android.runtime.pluginpackage.PluginPackageStagerTest <测试包>/androidx.test.runner.AndroidJUnitRunner`。[签名插件测试](../../../../app/src/androidTest/kotlin/com/elymbot/android/runtime/pluginpackage/PluginPackageStagerTest.kt) 11/11 通过，含旧协议拒绝、升级与恢复、停用和卸载重装。测试后已切回原用户并删除临时用户，核对两个 Debug 包均无残留，原有版本记录不变。
+- 测试使用签名 DEX 夹具。当前插件按准备阶段只读的约定实现。宿主加载时仍提供可写数据目录，不能撤销任意违规插件在准备阶段自行产生的写入。真实 QQ 新版重装和在线收发另在首平台验收。
