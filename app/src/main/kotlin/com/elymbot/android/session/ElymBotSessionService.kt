@@ -3166,10 +3166,12 @@ class ElymBotSessionService internal constructor(
         val settings = platformPolicies.read(identity, inbound.accountId)?.settings ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
         val shared = inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name
         val key = hostingKey(identity, origin, shared)
-        val state = platformPolicies.hosting(key, origin)
-        val next = if (paused) platformHosting.onHuman(state, settings.hosting, settings.type, true).state else platformHosting.resume(state)
-        platformPolicies.saveHosting(next, origin)
-        if (paused) cancelPlatformScope(identity, origin, shared)
+        platformIngressLock(identity, origin).withLock {
+            val state = platformPolicies.hosting(key, origin)
+            val next = if (paused) platformHosting.onHuman(state, settings.hosting, settings.type, true).state else platformHosting.resume(state)
+            platformPolicies.saveHosting(next, origin)
+            if (paused) cancelPlatformScope(identity, origin, shared)
+        }
         signalPlatformChanged()
         return PlatformUiActionResult.Completed
     }
@@ -3255,7 +3257,9 @@ class ElymBotSessionService internal constructor(
             verifiedPlatformAccounts[installation.pluginId] != (installation.instanceId to account)
         ) return PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
         val key = hostingKey(installation, route, route.scene == com.elymbot.core.contract.PlatformMessageScene.GROUP)
-        platformPolicies.saveHosting(platformHosting.resume(platformPolicies.hosting(key, route)), route)
+        platformIngressLock(installation, route).withLock {
+            platformPolicies.saveHosting(platformHosting.resume(platformPolicies.hosting(key, route)), route)
+        }
         signalPlatformChanged()
         return PlatformUiActionResult.Completed
     }
@@ -3307,9 +3311,11 @@ class ElymBotSessionService internal constructor(
         val origin = inbound.normalizedMessage(emptyList())?.origin ?: return invalid()
         val settings = platformPolicies.read(identity, inbound.accountId)?.settings ?: return invalid()
         val key = hostingKey(identity, origin, inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name)
-        val pause = platformHosting.onHuman(platformPolicies.hosting(key, origin), settings.hosting, settings.type, true)
-        platformPolicies.saveHosting(pause.state, origin)
-        cancelPlatformScope(identity, origin, inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name)
+        platformIngressLock(identity, origin).withLock {
+            val pause = platformHosting.onHuman(platformPolicies.hosting(key, origin), settings.hosting, settings.type, true)
+            platformPolicies.saveHosting(pause.state, origin)
+            cancelPlatformScope(identity, origin, inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name)
+        }
         val now = System.currentTimeMillis()
         repository.database.withTransaction {
             val conversations = repository.database.conversationDao()
@@ -3795,6 +3801,9 @@ class ElymBotSessionService internal constructor(
         route.actorId.takeUnless { shared },
     )
 
+    private fun platformIngressLock(identity: ToolInstallationIdentity, route: MessageRoute): Mutex =
+        platformRouteLocks.computeIfAbsent("${identity.pluginId}:${identity.instanceId}:${route.accountId}:${route.conversationId}") { Mutex() }
+
     private fun schedulePlatformWake(scopeId: String, dueAt: Long, sessionId: String) {
         platformWakeJobs.remove(scopeId)?.cancel()
         val job = scope.launch {
@@ -3834,7 +3843,6 @@ class ElymBotSessionService internal constructor(
         if (!checkHosting) return true
         val key = hostingKey(identity, message.origin, evaluated.decision.publicGroupHistory)
         val hosting = platformHosting.onDue(platformPolicies.hosting(key, message.origin), evaluated.policy.settings.hosting)
-        platformPolicies.saveHosting(hosting.state, message.origin)
         if (hosting.action == PlatformHostingAction.WAIT && hosting.dueAt != null) {
             schedulePlatformWake(item.routeScopeId ?: item.id, hosting.dueAt, item.sessionId)
         }
@@ -3851,7 +3859,7 @@ class ElymBotSessionService internal constructor(
             activeExecutions[item.sessionId]?.takeIf { it.platformInboxId == item.id }?.let { execution ->
                 val notEntered = synchronized(execution.startupLock) { execution.stopRequested = true; !execution.runBodyEntered }
                 execution.job?.cancel()
-                if (notEntered) finalizeExecution(execution, TURN_STATUS_STOPPED, null, false, null)
+                if (notEntered) scope.launch { finalizeExecution(execution, TURN_STATUS_STOPPED, null, false, null) }
             }
         }
         val account = route.accountId ?: return
@@ -3893,7 +3901,7 @@ class ElymBotSessionService internal constructor(
         }?.let { it.copy(route = stamp(it.route)) }
         if (original.reference != null && reference == null) return rejected()
         val message = original.copy(origin = origin, reference = reference, target = null)
-        val lock = platformRouteLocks.computeIfAbsent("${identity.pluginId}:${identity.instanceId}:$account:${origin.conversationId}") { Mutex() }
+        val lock = platformIngressLock(identity, origin)
         return lock.withLock {
             withActiveInboundPlatformHandle(runtimeIdentity) { handle ->
                 val admission = PlatformHostAdmission(repository.database, platformPolicies, ::stablePlatformActive)
@@ -3937,7 +3945,6 @@ class ElymBotSessionService internal constructor(
                 val hosting = if (decision.action == PlatformAdmissionAction.TRIGGER) {
                     platformHosting.onTrigger(platformPolicies.hosting(key, origin), evaluated.policy.settings.hosting, source)
                 } else null
-                if (hosting != null) platformPolicies.saveHosting(hosting.state, origin)
                 val trigger = decision.action == PlatformAdmissionAction.TRIGGER && hosting?.action != PlatformHostingAction.RECORD
                 val target = origin.takeIf { trigger }?.let {
                     if (it.scene == com.elymbot.core.contract.PlatformMessageScene.GROUP) it.copy(actorId = null) else it
@@ -4005,8 +4012,9 @@ class ElymBotSessionService internal constructor(
                     } else null
                     val text = message.segments.filterIsInstance<AgentMessageSegment.Text>().joinToString("") { it.value }
                     val persisted = persistPlatformInbound(identity, normalized, text, evaluated.policy.revision, segments, false,
-                        decision, evaluated.policy.settings, routeScope, scopeId)
+                        decision, evaluated.policy.settings, routeScope, scopeId, hosting?.state)
                     if (persisted.result == PlatformInboundResult.Accepted) {
+                        if (hosting?.cancelUnsent == true) cancelPlatformScope(identity, origin, shared)
                         if (trigger) leases.forEach { (path, lease) -> inboundAssetLeases[path] = lease }
                         else leases.values.forEach(AssetReferenceLease::close)
                         leases.clear(); paths.clear()
@@ -4322,7 +4330,7 @@ class ElymBotSessionService internal constructor(
     private fun isInboundPlatformInstanceActive(identity: ToolInstallationIdentity): Boolean =
         platformInboundRuntimeAccess?.isActive(identity) ?: pluginRuntimeManager?.isActive(identity) ?: false
 
-    /** Revalidate the original QQ initiator without acquiring the session lock from the runtime. */
+    /** Revalidate the original platform initiator without acquiring the session lock from the runtime. */
     private suspend fun isAuthorizedAskUserPlatformTurn(
         execution: ActiveExecution,
         key: AgentExecutionKey,
@@ -4338,6 +4346,8 @@ class ElymBotSessionService internal constructor(
         val route = routes.getTurnRoute(key.sessionId, key.turnSequence) ?: return false
         if (inbound.isScopedPlatformRecord()) {
             if (inbound.sessionId != key.sessionId || inbound.turnSequence != key.turnSequence || inbound.status != INBOUND_STATUS_RUNNING ||
+                inbound.processing != "TRIGGER_AGENT" || inbound.pluginId != route.pluginId ||
+                inbound.installationInstanceId != route.installationInstanceId ||
                 execution.userMessageId != stableHistoryMessageId("platform-inbound:${inbound.id}") ||
                 execution.turnInitiator?.messageId != inbound.messageId
             ) return false
@@ -4345,7 +4355,15 @@ class ElymBotSessionService internal constructor(
             val runtime = runtimePlatformIdentity(stable) ?: return false
             return withActiveInboundPlatformHandle(runtime) { handle ->
                 val message = inbound.normalizedMessage(routes.inboundSegments(inbound.id)) ?: return@withActiveInboundPlatformHandle false
-                execution.turnInitiator?.route == message.origin && authorizeScopedInbound(inbound, handle, checkHosting = false)
+                val origin = message.origin
+                execution.turnInitiator?.route == origin &&
+                    origin.installationIdentity == stable && origin.scene != com.elymbot.core.contract.PlatformMessageScene.UNSPECIFIED &&
+                    route.channelId == origin.channelId && route.conversationId == origin.conversationId &&
+                    route.accountId == origin.accountId && route.actorId == origin.actorId &&
+                    inbound.channelId == origin.channelId && inbound.conversationId == origin.conversationId &&
+                    inbound.accountId == origin.accountId && inbound.actorId == origin.actorId &&
+                    authorizeScopedInbound(inbound, handle, checkHosting = false) &&
+                    activeExecutions[key.sessionId] === execution
             } == true
         }
         if (inbound.sessionId != key.sessionId || inbound.turnSequence != key.turnSequence ||
@@ -4965,6 +4983,7 @@ class ElymBotSessionService internal constructor(
         accountSettings: PlatformAccountSettings? = null,
         routeScopeId: String? = null,
         visibilityScopeId: String? = null,
+        hostingState: PlatformHostingState? = null,
     ): InboundAcceptResult {
         val origin = envelope.message.origin
         val accountId = origin.accountId.orEmpty()
@@ -5130,6 +5149,7 @@ class ElymBotSessionService internal constructor(
                 if (segments.isNotEmpty()) {
                     routes.insertInboundSegments(segments.map { it.copy(inboxId = inbox.id) })
                 }
+                if (hostingState != null) platformPolicies.saveHosting(hostingState, origin)
                 conversations.setCompletionState(
                     id = sessionId,
                     unread = viewedSessionId.value != sessionId,
@@ -5238,6 +5258,11 @@ class ElymBotSessionService internal constructor(
             val routes = repository.database.platformRouteDao()
             if (repository.database.turnDao().isRunning(sessionId)) {
                 val active = activeExecutions[sessionId] ?: return
+                val phase = agentExecutionSnapshots.value[sessionId]?.phase
+                // A delivered answer closes the steering window for ordinary follow-up messages.
+                if (phase == AgentExecutionPhase.RUNNING && active.platformInboxId != null &&
+                    repository.database.replyDeliveryDao().hasDeliveredPlatformForTurn(sessionId, active.turnSequence)
+                ) return
                 for (candidate in routes.queuedForSession(sessionId)) {
                     val phase = agentExecutionSnapshots.value[sessionId]?.phase
                     val action = when {
@@ -7579,7 +7604,7 @@ class ElymBotSessionService internal constructor(
             if (!preserveContinuation && status != null && execution.platformInboxId != null &&
                 repository.database.replyDeliveryDao().hasDeliveredPlatformForTurn(execution.sessionId, execution.turnSequence) &&
                 !repository.database.replyDeliveryDao().hasPendingPlatformForTurn(execution.sessionId, execution.turnSequence)
-            ) completePlatformHostingDelivery(execution.sessionId, execution.turnSequence)
+            ) scope.launch { completePlatformHostingDelivery(execution.sessionId, execution.turnSequence) }
         } finally {
             try {
                 execution.snapshot.close()
@@ -8181,12 +8206,22 @@ class ElymBotSessionService internal constructor(
         if (!inbound.isScopedPlatformRecord()) return
         val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
         val message = inbound.normalizedMessage(emptyList()) ?: return
-        val key = hostingKey(identity, message.origin, inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name)
-        val state = platformPolicies.hosting(key, message.origin)
+        platformIngressLock(identity, message.origin).withLock {
+            completePlatformHostingDeliveryLocked(inbound, identity, message.origin, sessionId)
+        }
+    }
+
+    private suspend fun completePlatformHostingDeliveryLocked(
+        inbound: PlatformInboundInboxEntity, identity: ToolInstallationIdentity, origin: MessageRoute, sessionId: String,
+    ) {
+        val routes = repository.database.platformRouteDao()
+        val key = hostingKey(identity, origin, inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name)
+        val state = platformPolicies.hosting(key, origin)
         val next = routes.scopedQueued(identity.pluginId, identity.instanceId, inbound.routeScopeId ?: return)
-            .filter { it.status == INBOUND_STATUS_QUEUED }.minOfOrNull { it.receivedAtEpochMillis }
+            .filter { it.id != inbound.id && it.status in setOf(INBOUND_STATUS_QUEUED, INBOUND_STATUS_RUNNING) }
+            .minOfOrNull { it.receivedAtEpochMillis }
         val cleared = platformHosting.onDelivered(state)
-        platformPolicies.saveHosting(if (cleared.pausedUntil == null) cleared.copy(firstUnansweredAt = next) else cleared, message.origin)
+        platformPolicies.saveHosting(if (cleared.pausedUntil == null) cleared.copy(firstUnansweredAt = next) else cleared, origin)
         if (next != null) scope.launch { drainPlatformInboundQueue(sessionId) }
     }
 
@@ -10222,7 +10257,12 @@ internal fun askUserScopedReplySubmitter(
         return object : ReplySubmitter by delegate {}
     }
     if (isPlatformTurn) {
-        if (platformExecutionKey == null || turnInitiator?.route?.channelId != "qq" ||
+        val platformRoute = turnInitiator?.route
+        val hasPlatformRoute = platformRoute?.let {
+            (it.installationIdentity != null && it.scene != com.elymbot.core.contract.PlatformMessageScene.UNSPECIFIED) ||
+                it.channelId == "qq" // Legacy QQ routes are revalidated by authorizePlatform.
+        } == true
+        if (platformExecutionKey == null || !hasPlatformRoute ||
             turnInitiator?.messageId.isNullOrBlank()
         ) return object : ReplySubmitter by delegate {}
         return object : ReplySubmitter by delegate, AskUserReplyDeliveryLookup {

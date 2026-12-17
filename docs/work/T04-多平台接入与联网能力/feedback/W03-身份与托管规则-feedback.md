@@ -29,4 +29,9 @@
 
 - 补充独立 @ 与第三人隔离、人工接管和独立任务授权、公开上下文确认与身份收紧测试。公开模式默认受限，按当前安装、账号和主人复查，切换账号类型的预览收紧公开模式。
 - 执行 `:app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug :app:assembleDebugAndroidTest --offline --continue --console=plain`。App 编译因 `ToolPermissionsPage.kt` 仍引用旧权限来源枚举失败，后续测试和制品未完成。修复页面后需重跑上述任务。
+
+## 宿主合成验收补充
+
+- 按 W10 第三至七轮记录，补充 [T04PlatformHostTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/T04PlatformHostTest.kt) 的同账号双讨论串同号、回执晚到与重复、私聊等待期间第三人及公开消息隔离、群补拉不参与私人问答、两个显式目标失败后重试原目标。现有用例已覆盖的人工接管、公开模式收紧及未知投递继续复用。
+- `:app:compileDebugAndroidTestKotlin --offline --console=plain` 通过。新增用例已编译，设备运行待专职验收。合成平台与模型不提供真实服务证据。
 - 2026-12-17 页面适配后重跑同组命令，App 主编译与 Debug APK 构建成功。核对 JVM 报告，准入 4、托管 6、QQ 设置 3、历史恢复 2、定时路由 3，共 18 项通过。全套 App 测试仍有一项权限存储断言失败，仪器包编译待修复。独立审查确认 T04.07 的身份与切换判定，08 的事件去重和 09 的持久恢复、待发取消留宿主联验。

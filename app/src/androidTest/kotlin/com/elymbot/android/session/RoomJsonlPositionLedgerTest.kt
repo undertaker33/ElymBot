@@ -1087,6 +1087,25 @@ class RoomJsonlPositionLedgerTest {
         assertFalse(scopedQq.isReplyDelivered(qqKey.copy(attemptId = "other"), "submission"))
         authorized = false
         assertFalse(scopedQq.isReplyDelivered(qqKey, "submission"))
+        authorized = true
+        val fixtureLookup = askUserScopedReplySubmitter(
+            delegate = qqLookup,
+            turnInitiator = AgentTurnInitiator(
+                MessageRoute("fixture", "conversation", "account", "actor",
+                    com.elymbot.core.contract.ToolInstallationIdentity("fixture", "installation"),
+                    com.elymbot.core.contract.PlatformMessageScene.PRIVATE),
+                "fixture-input",
+            ),
+            expectedAppRoute = appRoute,
+            expectedMessageId = "fixture-input",
+            isScheduledTurn = false,
+            isPlatformTurn = true,
+            platformExecutionKey = qqKey,
+            authorizePlatform = { authorized },
+        ) as AskUserReplyDeliveryLookup
+        assertTrue(fixtureLookup.isReplyDelivered(qqKey, "submission"))
+        authorized = false
+        assertFalse(fixtureLookup.isReplyDelivered(qqKey, "submission"))
 
         val scheduledRequestSubmitter = askUserScopedReplySubmitter(
             delegate = markedSubmitter,

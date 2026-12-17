@@ -338,6 +338,282 @@ class T04PlatformHostTest {
         }
     }
 
+    @Test
+    fun accountAndInstallationChangesCannotInheritOwnerOrPersonaBindings() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val sink = fixture.sink()
+            val owner = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val other = fixture.route(PlatformMessageScene.PRIVATE, "other")
+            fixture.awaitAccount(fixture.envelope(owner, "owner", "OWNER_BEFORE"), sink)
+            fixture.awaitAccount(fixture.envelope(other, "other", "OTHER_BEFORE"), sink)
+            val routes = fixture.database.platformRouteDao()
+            val old = requireNotNull(routes.scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, other, false), "other"))
+            fixture.awaitStage("owner turn completed before persona switch") {
+                fixture.database.turnDao().observeForSession("main").first().any { it.status == "COMPLETED" }
+            }
+            val secondPersona = fixture.service.savePersona(com.elymbot.android.ui.PersonaCard(name = "Second fixture"))
+            fixture.service.activatePersona(secondPersona)
+            fixture.awaitAccount(fixture.envelope(other, "again", "OTHER_AFTER"), sink)
+            val again = requireNotNull(routes.scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, other, false), "again"))
+            assertEquals(old.sessionId, again.sessionId)
+            assertEquals("persona", fixture.database.conversationDao().get(old.sessionId)?.personaId)
+            val fresh = fixture.route(PlatformMessageScene.PRIVATE, "new-person")
+            fixture.awaitAccount(fixture.envelope(fresh, "other", "NEW_PERSON"), sink)
+            val newRow = requireNotNull(routes.scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, fresh, false), "other"))
+            assertEquals(secondPersona, fixture.database.conversationDao().get(newRow.sessionId)?.personaId)
+            assertEquals(secondPersona, fixture.database.conversationDao().getMain()?.personaId)
+
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val settings = requireNotNull(policies.read(fixture.identity, "account")).settings
+            policies.save(fixture.identity, "account-two", null, settings)
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account-two")
+            val secondAccount = owner.copy(accountId = "account-two")
+            fixture.awaitAccount(fixture.envelope(secondAccount, "owner", "SECOND_ACCOUNT"), sink)
+            val accountRow = requireNotNull(routes.scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, secondAccount, false), "owner"))
+            assertNotEquals("main", accountRow.sessionId)
+            assertTrue("Old account must be rejected", sink.accept(fixture.envelope(owner, "old", "OLD")) is PlatformInboundResult.Rejected)
+
+            val reinstalled = ToolInstallationIdentity("fixture", "replacement")
+            policies.save(reinstalled, "account-two", null, settings)
+            fixture.access.active = reinstalled
+            fixture.service.observePlatformAccount(reinstalled, fixture.handle.state)
+            assertTrue("Old installation must be rejected", sink.accept(fixture.envelope(secondAccount, "old-install", "OLD")) is PlatformInboundResult.Rejected)
+            val newRoute = secondAccount.copy(installationIdentity = reinstalled)
+            val replacementSink = fixture.service.HostPlatformInboundSink(reinstalled, fixture.handle.platformId, fixture.handle.state)
+            fixture.awaitAccount(fixture.envelope(newRoute, "owner", "REINSTALLED"), replacementSink)
+            val replacement = requireNotNull(routes.scopedInbound("fixture", reinstalled.instanceId,
+                platformConversationScopeId(reinstalled, newRoute, false), "owner"))
+            assertNotEquals("main", replacement.sessionId)
+            assertNotEquals(accountRow.sessionId, replacement.sessionId)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun pauseSurvivesServiceRestartAndBackfillDoesNotTrigger() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision,
+                current.settings.copy(type = PlatformAccountType.SHARED, hosting = PlatformHostingSettings(PlatformHostingMode.ALWAYS)), false,
+            ))
+            val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            var sink = fixture.sink()
+            fixture.awaitAccount(fixture.envelope(route, "source", "RESTART_SOURCE"), sink)
+            fixture.awaitDelivery("fixture response", "DELIVERED", "initial platform response")
+            val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route, false), "source"))
+            val target = requireNotNull(withTimeoutOrNull(15_000) {
+                fixture.service.manualReplyTarget("main", source.id).first { it != null }
+            })
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply("main", source.id, target, "RESTART_MANUAL"))
+            fixture.awaitDelivery("RESTART_MANUAL", "DELIVERED", "manual reply before restart")
+            val count = fixture.gateway.requests.size
+            fixture.restart()
+            sink = fixture.sink()
+            fixture.awaitAccount(fixture.envelope(route, "paused", "PAUSED_AFTER_RESTART"), sink)
+            assertEquals(count, fixture.gateway.requests.size)
+            val policy = requireNotNull(policies.read(fixture.identity, "account"))
+            val backfill = fixture.envelope(route, "backfill", "BACKFILL_MARKER")
+                .copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
+            assertEquals(PlatformInboundResult.Accepted, sink.acceptBackfill(backfill, policy.revision.toString()))
+            assertEquals(count, fixture.gateway.requests.size)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.resumePlatformHosting("main", fixture.identity, route))
+            assertEquals(count, fixture.gateway.requests.size)
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(route, "new", "NEW_AFTER_RESUME")))
+            fixture.awaitRequest("NEW_AFTER_RESUME", "new request after resume")
+            assertEquals(PlatformInboundResult.Duplicate, sink.acceptBackfill(backfill, policy.revision.toString()))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun echoBeforeReceiptCannotTriggerAndUnknownDeliveryCannotBeRetried() = runBlocking {
+        val fixture = Fixture.create()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            fixture.handle.sendGate = entered to release
+            val sink = fixture.sink()
+            val owner = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            fixture.awaitAccount(fixture.envelope(owner, "first", "FIRST_INBOUND"), sink)
+            assertNotNull("Platform send did not start", withTimeoutOrNull(15_000) { entered.await(); true })
+            val echo = fixture.envelope(owner.copy(actorId = "account"), "remote-1", "ECHO")
+                .copy(authorship = PlatformMessageAuthorship.AGENT_ECHO)
+            assertTrue("Unconfirmed echo must not enter the conversation", sink.accept(echo) is PlatformInboundResult.Rejected)
+            fixture.handle.sendGate = null
+            release.complete(Unit)
+            fixture.awaitDelivery("fixture response", "DELIVERED", "first receipt committed")
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(echo))
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(echo))
+            fixture.gateway.replyArguments = """{"messages":[{"text":"UNKNOWN_RESPONSE"}]}"""
+            fixture.handle.results.add(PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(owner, "second", "SECOND_INBOUND")))
+            val unknown = fixture.awaitDelivery("UNKNOWN_RESPONSE", "UNKNOWN", "unknown platform receipt")
+            assertTrue(runCatching { fixture.service.retryDelivery(unknown.first, unknown.second) }.exceptionOrNull() is UiServiceException)
+            assertEquals(2, fixture.handle.sent.size)
+            val uncertainEcho = echo.copy(message = echo.message.copy(messageId = "remote-2"))
+            assertTrue("Unknown receipt must not authenticate an echo", sink.accept(uncertainEcho) is PlatformInboundResult.Rejected)
+            assertEquals(2, fixture.handle.sent.size)
+        } finally {
+            release.complete(Unit)
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun sameMessageIdInTwoThreadsKeepsSeparateTargetsAndLateEchoes() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val sink = fixture.sink()
+            val first = fixture.route(PlatformMessageScene.COMMENT, "owner")
+            val second = first.copy(threadId = "second-thread")
+            val a = fixture.envelope(first, "same-id", "THREAD_A", true)
+            val b = fixture.envelope(second, "same-id", "THREAD_B", true)
+            fixture.awaitAccount(a, sink)
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(b))
+            fixture.awaitStage("both thread replies") {
+                fixture.handle.sent.count { it.reference?.messageId == "same-id" } == 2
+            }
+            val targets = fixture.handle.sent.filter { it.reference?.messageId == "same-id" }.map { it.target }.toSet()
+            assertEquals(setOf(first, second), targets)
+            val routes = fixture.database.platformRouteDao()
+            val firstRow = requireNotNull(routes.scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, first, false), "same-id"))
+            val secondRow = requireNotNull(routes.scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, second, false), "same-id"))
+            assertNotEquals(firstRow.id, secondRow.id)
+            fixture.awaitStage("both receipts committed") {
+                routes.confirmedReplySource("fixture", fixture.identity.instanceId, "account", "fixture", "remote-1") != null &&
+                    routes.confirmedReplySource("fixture", fixture.identity.instanceId, "account", "fixture", "remote-2") != null
+            }
+            fixture.awaitStage("both inbound turns completed") {
+                routes.scopedInbound("fixture", fixture.identity.instanceId, platformConversationScopeId(fixture.identity, first, false), "same-id")?.status == "COMPLETED" &&
+                    routes.scopedInbound("fixture", fixture.identity.instanceId, platformConversationScopeId(fixture.identity, second, false), "same-id")?.status == "COMPLETED"
+            }
+            val requests = fixture.gateway.requests.size
+            val echo = fixture.envelope(first.copy(actorId = "account"), "remote-1", "LATE_ECHO")
+                .copy(authorship = PlatformMessageAuthorship.AGENT_ECHO)
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(echo))
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(echo))
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(a))
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(b))
+            assertEquals(requests, fixture.gateway.requests.size)
+            assertEquals(2, fixture.handle.sent.count { it.reference?.messageId == "same-id" })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun privateQuestionRejectsOtherSourcesAsAnswers() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            fixture.gateway.askOnMarker = "PRIVATE_QUESTION"
+            val sink = fixture.sink()
+            val owner = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            fixture.awaitAccount(fixture.envelope(owner, "question", "PRIVATE_QUESTION"), sink)
+            fixture.awaitStage("private question waiting") {
+                fixture.service.executionSnapshots.first()["main"]?.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+            }
+            assertTrue(fixture.gateway.requests.any { request ->
+                request.messages.toString().contains("PRIVATE_QUESTION") && request.tools.any { it.name == "AskUserQuestion" }
+            })
+            val other = fixture.route(PlatformMessageScene.PRIVATE, "other")
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(other, "other", "OTHER_PRIVATE")))
+            fixture.awaitRequest("OTHER_PRIVATE", "other private progresses")
+            val public = fixture.route(PlatformMessageScene.COMMENT, "owner")
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(public, "public", "PUBLIC_NOT_ANSWER", true)))
+            val intents = fixture.database.sessionControlIntentDao()
+            assertTrue(intents.forSession("main").none { it.action == "ANSWER" || it.action == "STEER" })
+            assertEquals(AgentExecutionPhase.WAITING_FOR_ANSWER, fixture.service.executionSnapshots.first()["main"]?.phase)
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(owner, "answer", "OWNER_ANSWER")))
+            val resumed = fixture.awaitRequest("OWNER_ANSWER", "owner answer resumes")
+            assertFalse(resumed.messages.toString().contains("OTHER_PRIVATE"))
+            assertFalse(resumed.messages.toString().contains("PUBLIC_NOT_ANSWER"))
+            fixture.awaitStage("owner answer recorded") {
+                intents.forSession("main").any { it.action == "ANSWER" && it.principalActorId == "owner" }
+            }
+            assertTrue(intents.forSession("main").filter { it.action == "ANSWER" }.all { it.principalActorId == "owner" })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun backfillCannotAnswerPrivateQuestionAndRetriesKeepTheirOriginalTargets() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val initial = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", initial.revision,
+                initial.settings.copy(rules = initial.settings.rules.copy(publicGroupHistory = setOf("group"))), false,
+            ))
+            fixture.gateway.askOnMarker = "APP_QUESTION"
+            fixture.service.send("main", "APP_QUESTION", null)
+            fixture.awaitStage("app question waiting") {
+                fixture.service.executionSnapshots.first()["main"]?.phase == AgentExecutionPhase.WAITING_FOR_ANSWER
+            }
+            val sink = fixture.sink()
+            val group = fixture.route(PlatformMessageScene.GROUP, "other").copy(conversationId = "group")
+            val revision = requireNotNull(policies.read(fixture.identity, "account")).revision.toString()
+            val history = fixture.envelope(group, "backfill", "GROUP_BACKFILL")
+                .copy(processing = PlatformInboundProcessing.CONTEXT_ONLY, historyVisibility = PlatformHistoryVisibility.GROUP_PUBLIC)
+            assertEquals(PlatformInboundResult.Accepted, sink.acceptBackfill(history, revision))
+            assertEquals(PlatformInboundResult.Duplicate, sink.acceptBackfill(history, revision))
+            assertEquals(AgentExecutionPhase.WAITING_FOR_ANSWER, fixture.service.executionSnapshots.first()["main"]?.phase)
+            assertTrue(fixture.database.sessionControlIntentDao().forSession("main").none { it.action == "ANSWER" })
+            fixture.service.send("main", "APP_ANSWER", null)
+            val resumed = fixture.awaitRequest("APP_ANSWER", "app answer resumes")
+            assertFalse(resumed.messages.toString().contains("GROUP_BACKFILL"))
+            fixture.awaitStage("app turn completed") {
+                fixture.database.turnDao().observeForSession("main").first().any { it.status == "COMPLETED" }
+            }
+
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision,
+                current.settings.copy(type = PlatformAccountType.SHARED, hosting = PlatformHostingSettings(PlatformHostingMode.MANUAL)), false,
+            ))
+            val owner = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val other = fixture.route(PlatformMessageScene.PRIVATE, "other")
+            fixture.awaitAccount(fixture.envelope(owner, "owner-src", "OWNER_SOURCE"), sink)
+            fixture.awaitAccount(fixture.envelope(other, "other-src", "OTHER_SOURCE"), sink)
+            val dao = fixture.database.platformRouteDao()
+            suspend fun target(route: MessageRoute, id: String): Pair<PlatformInboundInboxEntity, MessageReference> {
+                val row = requireNotNull(dao.scopedInbound("fixture", fixture.identity.instanceId,
+                    platformConversationScopeId(fixture.identity, route, false), id))
+                val reference = requireNotNull(withTimeoutOrNull(15_000) {
+                    fixture.service.manualReplyTarget(row.sessionId, row.id).first { it != null }
+                })
+                return row to reference
+            }
+            val (ownerRow, ownerTarget) = target(owner, "owner-src")
+            val (otherRow, otherTarget) = target(other, "other-src")
+            fixture.handle.results.add(PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, true))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(ownerRow.sessionId, ownerRow.id, ownerTarget, "OWNER_RETRY"))
+            val failed = fixture.awaitDelivery("OWNER_RETRY", "FAILED")
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(otherRow.sessionId, otherRow.id, otherTarget, "OTHER_SEND"))
+            fixture.awaitDelivery("OTHER_SEND", "DELIVERED")
+            fixture.service.retryDelivery(failed.first, failed.second)
+            fixture.awaitDelivery("OWNER_RETRY", "DELIVERED")
+            assertEquals(listOf(owner, other, owner), fixture.handle.sent.map { it.target })
+            assertEquals(listOf(ownerTarget, otherTarget, ownerTarget), fixture.handle.sent.map { it.reference })
+        } finally {
+            fixture.close()
+        }
+    }
+
     private class RecordingHandle : PlatformPluginHandle {
         val account = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"))
         override val state = account.asStateFlow()
@@ -352,6 +628,7 @@ class T04PlatformHostTest {
         )
         val sent = CopyOnWriteArrayList<PlatformOutboundMessage>()
         val results = ConcurrentLinkedQueue<PlatformDeliveryResult>()
+        @Volatile var sendGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
         override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) = Unit
         override suspend fun stop() = Unit
         override suspend fun refreshLogin() = Unit
@@ -359,6 +636,7 @@ class T04PlatformHostTest {
         override suspend fun logout() = Unit
         override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {
             sent += request
+            sendGate?.let { (entered, release) -> entered.complete(Unit); release.await() }
             return results.poll() ?: PlatformDeliveryResult.Delivered("remote-${sent.size}")
         }
         override suspend fun copyMedia(reference: MediaResourceReference, destination: OutputStream, maxBytes: Long) =
@@ -366,9 +644,19 @@ class T04PlatformHostTest {
         override fun close() = Unit
     }
 
+    private class FixtureAccess(private val handle: PlatformPluginHandle) : PlatformInboundRuntimeAccess {
+        @Volatile var active = ToolInstallationIdentity("fixture", "installation")
+        override fun isActive(identity: ToolInstallationIdentity) = identity == active
+        override suspend fun <Result> withActivePlatformHandle(
+            identity: ToolInstallationIdentity, action: suspend (PlatformPluginHandle) -> Result,
+        ): Result? = if (isActive(identity)) action(handle) else null
+    }
+
     private class RecordingGateway : ModelGateway {
         val requests = CopyOnWriteArrayList<ModelRequest>()
         @Volatile var holdMarker: String? = null
+        @Volatile var askOnMarker: String? = null
+        private val asked = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile var replyArguments = """{"messages":[{"text":"fixture response"}]}"""
         val release = CompletableDeferred<Unit>()
         override suspend fun listModels(serviceId: String): List<String> = listOf("test")
@@ -378,6 +666,11 @@ class T04PlatformHostTest {
         override suspend fun complete(request: ModelRequest): ModelResponse {
             requests += request
             if (holdMarker?.let { request.messages.toString().contains(it) } == true) release.await()
+            if (askOnMarker?.let { request.messages.toString().contains(it) } == true && asked.compareAndSet(false, true)) {
+                return ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(
+                    ModelToolCall("ask", "AskUserQuestion", """{"question":"Choose a format.","options":["Short","Detailed"]}"""),
+                ))
+            }
             return if (request.messages.lastOrNull()?.role == ModelRole.TOOL) {
                 ModelResponse("", ModelFinishReason.STOP)
             } else {
@@ -390,13 +683,23 @@ class T04PlatformHostTest {
 
     private class Fixture(
         val database: ElymBotDatabase,
-        val service: ElymBotSessionService,
+        var service: ElymBotSessionService,
         val gateway: RecordingGateway,
         val handle: RecordingHandle,
-        private val scope: CoroutineScope,
+        val access: FixtureAccess,
+        private var scope: CoroutineScope,
         private val root: File,
+        private val createService: (CoroutineScope) -> ElymBotSessionService,
     ) {
         val identity = ToolInstallationIdentity("fixture", "installation")
+        fun sink() = service.HostPlatformInboundSink(identity, handle.platformId, handle.state)
+        suspend fun restart() {
+            scope.cancel()
+            scope.coroutineContext[Job]?.join()
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            service = createService(scope)
+            service.observePlatformAccount(identity, handle.state)
+        }
         fun route(scene: PlatformMessageScene, actor: String) = MessageRoute(
             "fixture", if (scene == PlatformMessageScene.COMMENT) "discussion" else "private:$actor",
             "account", actor, identity, scene,
@@ -478,25 +781,24 @@ class T04PlatformHostTest {
                 database.platformRouteDao().upsertOwnerBinding(PlatformOwnerBindingEntity(
                     "fixture", "installation", "fixture", "account", "private:owner", "owner", updatedAtEpochMillis = 1,
                 ))
-                val access = object : PlatformInboundRuntimeAccess {
-                    override fun isActive(identity: ToolInstallationIdentity) = identity == ToolInstallationIdentity("fixture", "installation")
-                    override suspend fun <Result> withActivePlatformHandle(
-                        identity: ToolInstallationIdentity, action: suspend (PlatformPluginHandle) -> Result,
-                    ): Result? = if (isActive(identity)) action(handle) else null
-                }
+                val access = FixtureAccess(handle)
                 val gateway = RecordingGateway()
-                val runtime = ReActAgentRuntime(gateway, ContextCompiler(history, history, gateway), history,
-                    continuationStore = repository.continuationStore)
-                lateinit var service: ElymBotSessionService
-                service = ElymBotSessionService(
-                    context, repository, RoomModelServiceConnectionProvider(repository), gateway, runtime,
-                    DefaultSlashCommandParser(), scope = scope, platformInboundRuntimeAccess = access,
-                    replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(
-                        database, platformAccess = access, authorizeScopedTarget = { service.authorizeScopedReply(it) },
-                    ),
-                )
+                val createService: (CoroutineScope) -> ElymBotSessionService = { serviceScope ->
+                    lateinit var service: ElymBotSessionService
+                    service = ElymBotSessionService(
+                        context, repository, RoomModelServiceConnectionProvider(repository), gateway,
+                        ReActAgentRuntime(gateway, ContextCompiler(history, history, gateway), history,
+                            continuationStore = repository.continuationStore),
+                        DefaultSlashCommandParser(), scope = serviceScope, platformInboundRuntimeAccess = access,
+                        replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(
+                            database, platformAccess = access, authorizeScopedTarget = { service.authorizeScopedReply(it) },
+                        ),
+                    )
+                    service
+                }
+                val service = createService(scope)
                 service.observePlatformAccount(identity, handle.state)
-                return Fixture(database, service, gateway, handle, scope, root)
+                return Fixture(database, service, gateway, handle, access, scope, root, createService)
             }
         }
     }
