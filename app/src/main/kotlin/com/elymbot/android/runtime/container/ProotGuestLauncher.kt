@@ -19,6 +19,7 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.lang.Process as JavaProcess
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -61,6 +62,7 @@ internal class ProotGuestLauncher(context: Context) {
             if (!guestTemporaryDirectory.mkdirs() && !guestTemporaryDirectory.isDirectory) {
                 throw IOException()
             }
+            val x11SocketDirectory = prepareProotX11SocketDirectory(temporaryDirectory, rootfsDirectory)
             val tallocLink = File(librarySearchDirectory, TALLOC_SONAME)
             Os.symlink(talloc.absolutePath, tallocLink.absolutePath)
 
@@ -86,6 +88,8 @@ internal class ProotGuestLauncher(context: Context) {
                 "$guestTempPath:$guestTempPath",
                 "-b",
                 "$guestTempPath:/dev/shm",
+                "-b",
+                "${x11SocketDirectory.absolutePath}:/tmp/.X11-unix",
                 "-w",
                 "/",
                 "/usr/bin/env",
@@ -276,6 +280,29 @@ internal class ProotGuestLauncher(context: Context) {
         const val FAILED_LAUNCH_STOP_TIMEOUT_MILLIS = FAILED_LAUNCH_STOP_TIMEOUT_SECONDS * 1_000L
         const val FAILED_LAUNCH_REAPER_THREAD = "elymbot-proot-reaper"
     }
+}
+
+/** Bind only this short, per-launch directory to X11. The lease marker stays private. */
+internal fun prepareProotX11SocketDirectory(temporaryDirectory: File, rootfsDirectory: File): File {
+    val socketDirectory = File(temporaryDirectory, "x")
+    // Linux sockaddr_un.sun_path holds 108 bytes including its terminating NUL.
+    val socketPathBytes = File(socketDirectory, "X1").absolutePath.toByteArray(StandardCharsets.UTF_8).size
+    if (socketPathBytes > 107) throw IOException("X11 socket path is too long")
+    if (!socketDirectory.mkdir()) throw IOException("Unable to create X11 socket directory")
+
+    // PRoot requires an existing destination. Keep it inside this installation's rootfs.
+    val root = rootfsDirectory.canonicalFile
+    val guestTmp = File(root, "tmp").canonicalFile
+    if (!guestTmp.isDirectory || !guestTmp.toPath().startsWith(root.toPath()) || guestTmp == root) {
+        throw IOException("Guest temporary directory is unavailable")
+    }
+    val guestTarget = File(guestTmp, ".X11-unix")
+    if (Files.isSymbolicLink(guestTarget.toPath()) ||
+        (!guestTarget.mkdir() && !guestTarget.isDirectory) || guestTarget.canonicalFile.parentFile != guestTmp
+    ) {
+        throw IOException("Guest X11 directory is unavailable")
+    }
+    return socketDirectory
 }
 
 /** Identity bound to the shell process that immediately execs this guest. */

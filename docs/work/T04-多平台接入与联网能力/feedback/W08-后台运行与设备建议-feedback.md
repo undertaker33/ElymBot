@@ -46,3 +46,9 @@
 - 多平台真实组合的后台存活、响应、实际内存及自然唤醒仍需对应平台轮次验证。设备记录不能证明三档真实硬件性能。本轮未操作设备。
 
 主树执行 `:app:testDebugUnitTest --offline` 并过滤上文 9 个 JVM 测试类，89 项通过，失败、错误和跳过均为 0。新增测试以合成异常模拟内存压力，未施加真实内存压力。W08 的设备记录与合成测试已核对，真实多平台组合负载留各平台轮次。
+
+## W11 启动失败修复 · X11 socket 路径
+
+- W11 设备记录显示 Xvfb 绑定失败，宿主 socket 路径为 152 字节。每次启动在现有独立 lease 下创建 `x`，仅将该目录绑定到客体 `/tmp/.X11-unix`。绑定前检查实际 `x/X1` 的 UTF-8 字节长度不超过 Linux 的 107 字节限制。安装目录、根文件系统选择、进程身份验证、超时与清理流程保持原有边界。
+- `:app:testDebugUnitTest --offline` 定向执行 `ProotX11SocketDirectoryTest` 3/3、`ProotGuestProcessTest` 7/7，均无失败或跳过。覆盖独立 lease、超长多字节路径拒绝、目标缺失与清理。`git diff --check` 通过。
+- JVM 测试无法证明 Android PRoot 绑定与 Xvfb 实际创建 socket。需设备负责人用修复候选复验首次启动和失败重试。
