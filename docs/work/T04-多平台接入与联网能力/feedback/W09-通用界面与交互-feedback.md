@@ -229,3 +229,5 @@
 通过 `-e accountScreen` 的 loading、starting、platform 定向运行 QqPlatformUiTest#syntheticAccountPages，另以 performance 运行 QqPlatformUiTest#emptyPlatformListShowsAdviceWithoutLaunchControls。仅在普通 Debug 合成窗口可见且无额外遮挡时保留去除系统栏的预览。实图显示等待及 45% 启动进度位于登录卡内，平台首页保留已连接状态、启停入口及右上角建议图标。性能表只有场景和建议，首轮空平台测试容器的背景标题上缘裁切，待补图。未启动真实 QQ，未取登录码画面。详情与登录共用内联组件由 W08 静态核对，不能据此推断真实进程停止或重连成功。
 
 T04.23 保持合成验收通过。选型、默认值与完整模式风险确认、权限撤销和缺少配置状态结合前轮证据。静态核对重连操作调用 launchPlatform 的重连分支，与启动共用登录状态及卡片；本轮真机验证状态转换、单卡与取消，未执行真实 QQ 重连。背景标题裁切限于空平台合成容器，正式平台入口标题完整。
+
+性能表补图已完成。仪器包 76D44DF2DE6B 为合成空平台容器增加系统栏安全边距后，按 performance 参数复验通过，重拍确认背景平台标题完整，建议表仍仅展示场景和建议。

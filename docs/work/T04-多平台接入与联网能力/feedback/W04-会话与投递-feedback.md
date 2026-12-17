@@ -165,3 +165,21 @@
 离线编辑现在仅保留同安装、同账号且与原策略一致的完整上下文确认，不允许离线新增完整权限；重连观察时按实际主人重新核验。新账号初始化保留账号类型，已有账号策略时使用默认规则，换号时撤销旧账号授权。`awaitPlatformAccountVerification` 等待实际验证标记与当前连接账号一致，观察器完成处理后发出变更信号；夹具初始化已预置首账号策略，新增换号用例等待第二账号验证后再断言。静态复核未发现本轮服务改动的新增阻断。
 
 配置页工具目录按已激活声明及来源允许选项筛选；平台页和 QQ 插件详情均进入当前账号页。上述为源码与测试静态检查，未运行构建或设备，未验证运行时竞态和视觉结果。
+
+### 群聊排队仪器夹具复核（2026-12-17）
+
+- QqGroupQueueHostIntegrationTest 使用宿主观察器和账号核验信号，补齐 GROUP 成员路由、平台能力、账号类型与已保存准入策略。共享公共群历史的分支检验同群同会话排队和成员控制权限；关闭共享的分支检验新成员会话和历史隔离。失败注入限于原轮序号。
+- 主动组员轮次的完成等待按各自入站记录核对，避免共享会话中的 latest turn 提前匹配原轮。
+- QqPlatformUiTest 的空平台合成页面使用 safe drawing inset。
+- :app:assembleDebugAndroidTest --offline --console=plain 两次通过。首次完整构建 34 秒，后续夹具修复后增量构建 15 秒。各次 60 项任务中 5 项执行、55 项最新。应用包与仪器包位于 app/build/outputs/apk/debug/app-debug.apk 和 app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk。
+- 首次构建因进程缺少 Android SDK 环境变量失败，设置已安装 SDK 的进程环境后重试通过。仅完成构建，未运行仪器测试；群队列设备结果由设备负责人追加。
+
+### R5 群队列真机隔离复验（2026-12-17）
+
+沿用 W08 同轮魅族 20 Pro、Android 16 竖屏临时用户，普通应用 SHA-256 前缀 6AD6C292E28F 未变。按 W10 分用户仪器命令运行 `com.elymbot.android.session.QqGroupQueueHostIntegrationTest`，仅替换仪器包，无真实 QQ 登录或外发。
+
+- 383D50E1939D：首次及单独整组重跑均为 0/4。旧夹具在第 127 行首条消息被拒绝为 UNAUTHORIZED_ROUTE，未进入群队列。相同应用下 T04PlatformHostTest 18/18。
+- 76D44DF2DE6B：按当前身份授权后 3/4。otherMemberCannotSteerOrAnswerAndRunsAfterOriginalMember 第 275 行预期 COMPLETED，实际 QUEUED，单项重跑复现。等待共享会话最新轮次完成会提前匹配原轮，未等目标消息处理结束。
+- 9B0F5224D364：等待目标入站记录完成后整组 4/4，零跳过。覆盖同群成员隔离与排队、撤权或取消群共享后的队列清理、指令和媒体不得控制他人轮次、前轮失败后后续成员继续推进。仅证明合成宿主路径。
+
+本轮群共享上下文隔离另由 T04PlatformHostTest#communityContinuationAndGroupHistoryStayInsideTheirScope 验证。结束已分别清除并卸载普通 Debug 与仪器包，切回原用户并等待临时用户删除成功。复查用户数恢复为 2，临时用户、所属进程和测试包记录均消失，原用户未安装 ElymBot，系统仍保留原有 Stable 4、Alpha 8 记录。

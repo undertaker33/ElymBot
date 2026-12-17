@@ -12,6 +12,7 @@ import com.elymbot.android.data.ModelServiceEntity
 import com.elymbot.android.data.PersonaEntity
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.ui.ModelRole
+import com.elymbot.android.ui.PlatformUiActionResult
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.contract.AgentControlAction
 import com.elymbot.core.contract.AgentControlRequest
@@ -28,7 +29,14 @@ import com.elymbot.core.contract.AgentRuntimeControl
 import com.elymbot.core.contract.AgentTerminalStatus
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.MediaResourceReference
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformCapabilities
 import com.elymbot.core.contract.PlatformHistoryVisibility
+import com.elymbot.core.contract.PlatformMessageAuthorship
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.PlatformSceneCapability
+import com.elymbot.core.contract.PlatformSegmentType
 import com.elymbot.core.contract.PlatformInboundEnvelope
 import com.elymbot.core.contract.PlatformInboundProcessing
 import com.elymbot.core.contract.PlatformInboundResult
@@ -103,9 +111,26 @@ class QqGroupQueueHostIntegrationTest {
             )
             db.modelConfigurationDao().upsertAssignment(ModelAssignmentEntity(ModelRole.Text.name, "model-service", "model"))
             val identity = ToolInstallationIdentity("qq", "installation")
-            val handle = PlatformMessageNotificationProducerTest.FakeQqPlatformHandle(
-                QqPlatformSettings(whitelistEnabled = false, publicGroupHistoryGroupIds = setOf("100")),
+            val qqHandle = PlatformMessageNotificationProducerTest.FakeQqPlatformHandle(QqPlatformSettings(whitelistEnabled = false))
+            val handle = object : PlatformPluginHandle by qqHandle {
+                override val capabilities = PlatformCapabilities(
+                    accountTypes = setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT),
+                    scenes = listOf(PlatformMessageScene.PRIVATE, PlatformMessageScene.GROUP).associateWith {
+                        PlatformSceneCapability(
+                            receive = true, send = true, history = true, reply = true,
+                            segmentTypes = setOf(PlatformSegmentType.TEXT, PlatformSegmentType.MENTION),
+                        )
+                    },
+                )
+            }
+            val policies = PlatformAccountPolicyStore(db)
+            val settings = platformAccountDefaults(PlatformAccountType.BOT).copy(
+                rules = PlatformAdmissionRules(
+                    whitelistEnabled = false, publicGroupHistory = setOf("group:100"),
+                    wakeWords = listOf("follow-up"), commandsTrigger = true, commandsAdminOnly = false,
+                ),
             )
+            checkNotNull(policies.save(identity, "bot-account", null, settings))
             val runtime = ControlledGroupRuntime(phase)
             val service = ElymBotSessionService(
                 context = context, repository = repository,
@@ -114,39 +139,61 @@ class QqGroupQueueHostIntegrationTest {
                 agentRuntime = runtime, commandParser = DefaultSlashCommandParser(), scope = scope,
                 platformInboundRuntimeAccess = PlatformMessageNotificationProducerTest.FakePlatformInboundRuntimeAccess(identity, handle),
             )
+            service.observePlatformAccount(identity, handle.state)
+            withTimeout(15_000) { service.awaitPlatformAccountVerification(identity, handle.state, "bot-account") }
             val sink = service.HostPlatformInboundSink(identity, "qq", handle.state)
             fun envelope(actor: String, id: String, group: String = "100") = PlatformInboundEnvelope(
                 message = AgentMessage(
-                    messageId = id, origin = MessageRoute("qq", "group:$group:member:$actor", "bot-account", actor),
-                    target = MessageRoute("qq", "group:$group", "bot-account", actor),
-                    segments = listOf(AgentMessageSegment.Text(id)),
+                    messageId = id,
+                    origin = MessageRoute("qq", "group:$group", "bot-account", actor, identity, PlatformMessageScene.GROUP),
+                    segments = buildList {
+                        add(AgentMessageSegment.Text(id))
+                        if (id != "/unknown" && id != "follow-up") add(AgentMessageSegment.Mention("bot-account"))
+                    },
                 ),
                 processing = PlatformInboundProcessing.TRIGGER_AGENT,
                 historyVisibility = PlatformHistoryVisibility.GROUP_MEMBER,
+                authorship = PlatformMessageAuthorship.OTHER,
             )
+            suspend fun inbound(actor: String, id: String, group: String = "100") =
+                requireNotNull(db.platformRouteDao().getInbound("qq", "qq", "bot-account", "group:$group", id))
+                    .also { assertEquals(actor, it.actorId) }
             assertEquals(PlatformInboundResult.Accepted, sink.accept(envelope("1", "original")))
-            val a = requireNotNull(db.platformRouteDao().getInbound("qq", "qq", "bot-account", "group:100:member:1", "original"))
+            val a = inbound("1", "original")
             withTimeout(10_000) { service.executionSnapshots.first { it[a.sessionId]?.phase == phase } }
+            val originalTurn = requireNotNull(db.turnDao().latest(a.sessionId))
+            assertEquals("RUNNING", originalTurn.status)
             assertEquals(PlatformInboundResult.Accepted, sink.accept(envelope("2", "other-member")))
-            val b = requireNotNull(db.platformRouteDao().getInbound("qq", "qq", "bot-account", "group:100:member:2", "other-member"))
-            assertTrue(a.sessionId != b.sessionId)
+            val b = inbound("2", "other-member")
+            assertEquals(a.sessionId, b.sessionId)
             assertEquals("QUEUED", b.status)
             assertTrue(runtime.controls.isEmpty())
-            assertEquals(null, db.turnDao().latest(b.sessionId))
+            assertEquals(null, b.turnSequence)
+            assertEquals(1, db.turnDao().observeForSession(a.sessionId).first().size)
 
             if (failFinish) {
                 db.openHelper.writableDatabase.execSQL(
                     """CREATE TRIGGER fail_original_finish BEFORE UPDATE ON turns
-                        WHEN NEW.sessionId = '${a.sessionId}' AND NEW.status = 'COMPLETED'
+                        WHEN NEW.sessionId = '${a.sessionId}' AND NEW.sequence = ${originalTurn.sequence}
+                            AND NEW.status = 'COMPLETED'
                         BEGIN SELECT RAISE(ABORT, 'injected finish failure'); END""",
                 )
                 runtime.releaseOriginal()
                 withTimeout(10_000) {
-                    while (db.turnDao().latest(b.sessionId)?.status != "COMPLETED") delay(10)
+                    while (db.platformRouteDao().inboundById(b.id)?.status != "COMPLETED") delay(10)
                 }
-                assertEquals("INTERRUPTED", db.turnDao().latest(a.sessionId)?.status)
+                val completedOtherMember = requireNotNull(db.platformRouteDao().inboundById(b.id))
+                val otherMemberTurnSequence = requireNotNull(completedOtherMember.turnSequence)
+                assertEquals(
+                    "INTERRUPTED",
+                    db.turnDao().get(a.sessionId, originalTurn.sequence)?.status,
+                )
+                assertEquals(
+                    "COMPLETED",
+                    db.turnDao().get(b.sessionId, otherMemberTurnSequence)?.status,
+                )
                 assertEquals("FAILED_UNKNOWN", db.platformRouteDao().inboundById(a.id)?.status)
-                assertEquals("COMPLETED", db.platformRouteDao().inboundById(b.id)?.status)
+                assertEquals("COMPLETED", completedOtherMember.status)
                 return
             }
 
@@ -156,26 +203,30 @@ class QqGroupQueueHostIntegrationTest {
                     it.copy(message = it.message.copy(segments = listOf(
                         AgentMessageSegment.Text("caption"),
                         AgentMessageSegment.Audio(MediaResourceReference("audio", "audio/ogg")),
+                        AgentMessageSegment.Mention("bot-account"),
                     )))
                 }
                 assertEquals(PlatformInboundResult.Accepted, sink.accept(slash))
                 assertEquals(PlatformInboundResult.Accepted, sink.accept(media))
                 assertTrue(runtime.controls.isEmpty())
-                assertEquals("QUEUED", db.platformRouteDao().getInbound("qq", "qq", "bot-account", "group:100:member:1", "/unknown")?.status)
-                assertEquals("QUEUED", db.platformRouteDao().getInbound("qq", "qq", "bot-account", "group:100:member:1", "media")?.status)
+                assertEquals("QUEUED", inbound("1", "/unknown").status)
+                assertEquals("QUEUED", inbound("1", "media").status)
                 return
             }
 
             if (changePolicy) {
-                handle.updateSettings(
-                    handle.settings.value.revision,
-                    QqPlatformSettings(
-                        whitelistEnabled = true, allowedUserIds = setOf("1", "3"),
-                        publicGroupHistoryGroupIds = if (keepSharing) setOf("100") else emptySet(),
-                    ),
-                )
+                val currentPolicy = requireNotNull(policies.read(identity, "bot-account"))
+                val updated = currentPolicy.settings.copy(rules = currentPolicy.settings.rules.copy(
+                    whitelistEnabled = true, users = setOf("1", "3"),
+                    publicGroupHistory = if (keepSharing) setOf("group:100") else emptySet(),
+                ))
+                assertEquals(PlatformUiActionResult.Completed, service.savePlatformAccountSettings(
+                    "main", identity, "bot-account", currentPolicy.revision, updated,
+                ))
                 assertEquals(PlatformInboundResult.Accepted, sink.accept(envelope("3", "current")))
-                val current = requireNotNull(db.platformRouteDao().getInbound("qq", "qq", "bot-account", "group:100:member:3", "current"))
+                val current = inbound("3", "current")
+                if (keepSharing) assertEquals(a.sessionId, current.sessionId)
+                else assertTrue(a.sessionId != current.sessionId)
                 if (keepSharing) {
                     assertEquals("QUEUED", current.status)
                     runtime.releaseOriginal()
@@ -187,19 +238,29 @@ class QqGroupQueueHostIntegrationTest {
                 withTimeout(10_000) {
                     while (db.platformRouteDao().inboundById(b.id)?.status != "STALE") delay(10)
                 }
-                assertEquals(null, db.turnDao().latest(b.sessionId))
+                assertEquals(null, db.platformRouteDao().inboundById(b.id)?.turnSequence)
+                if (!keepSharing) {
+                    val isolatedHistory = repository.historyStore.messages(current.sessionId)
+                    assertTrue(isolatedHistory.any { it.text.contains("current") })
+                    assertTrue(isolatedHistory.none {
+                        it.text.contains("original") || it.text.contains("other-member")
+                    })
+                }
                 assertTrue(runtime.controls.isEmpty())
                 return
             }
 
             assertEquals(PlatformInboundResult.Accepted, sink.accept(envelope("3", "independent", "200")))
-            val other = requireNotNull(db.platformRouteDao().getInbound("qq", "qq", "bot-account", "group:200:member:3", "independent"))
+            val other = inbound("3", "independent", "200")
+            assertTrue(a.sessionId != other.sessionId)
             withTimeout(10_000) {
                 while (db.turnDao().latest(other.sessionId)?.status != "COMPLETED") delay(10)
             }
             assertEquals(PlatformInboundResult.Accepted, sink.accept(envelope("1", "follow-up")))
-            val followUp = requireNotNull(db.platformRouteDao().getInbound("qq", "qq", "bot-account", "group:100:member:1", "follow-up"))
-            assertEquals("CONTROLLED", followUp.status)
+            val followUp = inbound("1", "follow-up")
+            withTimeout(10_000) {
+                while (db.platformRouteDao().inboundById(followUp.id)?.status != "CONTROLLED") delay(10)
+            }
             val control = runtime.controls.single()
             assertEquals(a.sessionId, control.executionKey.sessionId)
             assertEquals("1", control.principal.actorId)
@@ -208,17 +269,19 @@ class QqGroupQueueHostIntegrationTest {
                 else control.action is AgentControlAction.Answer,
             )
             withTimeout(10_000) {
-                while (db.turnDao().latest(b.sessionId)?.status != "COMPLETED") delay(10)
+                while (db.platformRouteDao().inboundById(b.id)?.status != "COMPLETED") delay(10)
             }
             assertEquals("COMPLETED", db.turnDao().latest(a.sessionId)?.status)
             assertEquals("COMPLETED", db.platformRouteDao().inboundById(b.id)?.status)
             assertEquals(listOf("1", "3", "2"), runtime.startedActors.toList())
             assertEquals(1, runtime.controls.size)
             val aHistory = repository.historyStore.messages(a.sessionId)
-            val bHistory = repository.historyStore.messages(b.sessionId)
-            assertTrue(aHistory.none { it.text == "other-member" })
-            assertTrue(bHistory.any { it.text == "other-member" })
-            assertTrue(bHistory.none { it.text == "original" || it.text == "follow-up" })
+            val otherHistory = repository.historyStore.messages(other.sessionId)
+            assertTrue(aHistory.any { it.text.contains("original") })
+            assertTrue(aHistory.any { it.text.contains("other-member") })
+            assertTrue(otherHistory.none {
+                it.text.contains("original") || it.text.contains("other-member") || it.text.contains("follow-up")
+            })
         } finally {
             job.cancelAndJoin()
             db.close()
