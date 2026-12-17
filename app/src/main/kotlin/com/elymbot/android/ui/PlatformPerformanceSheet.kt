@@ -47,14 +47,16 @@ internal fun PlatformPerformanceSheet(service: ElymBotUiService, sessionId: Stri
         }
         Text(stringResource(R.string.pa_estimate, stringResource(tier), capacity.cpuCores,
             capacity.availableMemoryBytes / 1048576L), color = Ink)
-        val suggestion = suggestPlatformSelection(installed, recommendation.limits)
-        val label = when {
-            suggestion.size == installed.size -> R.string.pa_all
-            suggestion.size == 1 -> R.string.pa_one
-            else -> R.string.pa_many
+        if (installed.isNotEmpty()) {
+            val suggestion = suggestPlatformSelection(installed, recommendation.limits)
+            val label = when {
+                suggestion.size == installed.size -> R.string.pa_all
+                suggestion.size == 1 -> R.string.pa_one
+                else -> R.string.pa_many
+            }
+            Text(stringResource(label, suggestion.size), color = Ink)
+            Text(suggestion.map { platformDisplayName(it) }.joinToString(" · "), color = Muted)
         }
-        Text(stringResource(label, suggestion.size), color = Ink)
-        Text(suggestion.map { platformDisplayName(it) }.joinToString(" · "), color = Muted)
         val defaults = recommendation.limits
         Text(stringResource(R.string.pa_budgets, defaults.onlineWeight, defaults.sessions, defaults.modelRequests), color = Muted)
         val chosen = installed.intersect(selected)

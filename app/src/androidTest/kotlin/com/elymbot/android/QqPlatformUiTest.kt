@@ -22,6 +22,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertTrue
@@ -29,6 +30,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import com.elymbot.android.session.PlatformConcurrencyLimits
+import com.elymbot.android.session.PlatformDeviceCapacity
+import com.elymbot.android.session.recommendPlatformConcurrency
+import com.elymbot.android.ui.PlatformDeviceUiState
 import com.elymbot.android.data.AppearanceMode
 import com.elymbot.android.data.MotionMode
 import com.elymbot.android.ui.AppGuideState
@@ -786,6 +791,50 @@ class QqPlatformUiTest {
         }
         compose.onNodeWithText(label(R.string.elym_platform_quick_start)).performClick()
         compose.onNodeWithText(label(R.string.elym_platform_skip_no_selection)).assertIsDisplayed()
+    }
+
+    @Test
+    fun emptyPlatformListAllowsPerformanceChangesWithoutLaunchControls() {
+        val capacity = PlatformDeviceCapacity(4, 3L shl 30, 6L shl 30, false)
+        val estimate = recommendPlatformConcurrency(capacity)
+        val writes = mutableListOf<PlatformConcurrencyLimits?>()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override fun platformDeviceRecommendation(sessionId: String) = flowOf(
+                    PlatformDeviceUiState(capacity, estimate, null, estimate.limits),
+                )
+
+                override suspend fun setPlatformConcurrencyLimits(
+                    sessionId: String,
+                    limits: PlatformConcurrencyLimits?,
+                ): PlatformUiActionResult {
+                    writes.add(limits)
+                    return PlatformUiActionResult.Completed
+                }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    PlatformPage(
+                        PlatformConnectionsState(authorized = true, restorationComplete = true),
+                        current = true, footerClearance = 0.dp, onQq = {}, onPlugins = null,
+                        model = model, sessionId = "main",
+                    )
+                }
+            }
+        }
+        compose.onNodeWithContentDescription(label(R.string.elym_platform_pick_desc)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.pa_performance)).performClick()
+        compose.onNodeWithText(label(R.string.pa_all)).assertDoesNotExist()
+        for ((field, value) in listOf(R.string.pa_weight to "5", R.string.pa_sessions to "4", R.string.pa_requests to "3")) {
+            compose.onNodeWithContentDescription(label(field)).performScrollTo().performTextReplacement(value)
+        }
+        compose.onNodeWithText(label(R.string.elym_save)).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf(PlatformConcurrencyLimits(5, 4, 3)), writes) }
+        compose.onNodeWithText(label(R.string.pa_performance)).performClick()
+        compose.onNodeWithText(label(R.string.pa_reset_estimate)).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf(PlatformConcurrencyLimits(5, 4, 3), null), writes) }
     }
 
     @Test

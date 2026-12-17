@@ -108,9 +108,10 @@ internal fun PlatformPage(
         if (!current) pickerOpen = false
     }
 
-    val showSplitFab = model != null && sessionId != null &&
-        state?.authorized == true && state.restorationComplete && installedConnections.isNotEmpty()
-    if (showSplitFab && performanceOpen && model != null && sessionId != null) {
+    val showPerformance = model != null && sessionId != null &&
+        state?.authorized == true && state.restorationComplete
+    val showSplitFab = showPerformance && installedConnections.isNotEmpty()
+    if (showPerformance && performanceOpen) {
         PlatformPerformanceSheet(
             model.service, sessionId,
             installedConnections.mapTo(linkedSetOf()) { it.pluginId },
@@ -129,7 +130,7 @@ internal fun PlatformPage(
                 Modifier.fillMaxWidth().verticalScroll(browse).padding(clearance).padding(horizontal = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (showSplitFab && query == null) {
+                if (showPerformance && query == null) {
                     ListRow(stringResource(R.string.pa_performance), R.drawable.elym_sliders, { performanceOpen = true })
                 }
                 when {
