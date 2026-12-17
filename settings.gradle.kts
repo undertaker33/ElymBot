@@ -27,4 +27,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "ElymBot"
-include(":app", ":core", ":plugins:qq", ":plugins:scheduled-tasks")
+include(":app", ":core", ":plugins:qq", ":plugins:scheduled-tasks", ":plugins:web")

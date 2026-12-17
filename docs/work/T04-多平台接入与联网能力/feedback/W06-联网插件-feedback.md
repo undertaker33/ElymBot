@@ -1,0 +1,35 @@
+# W06 · 联网插件 Feedback
+
+## 实际结果
+
+- 新增 `plugins/web` 独立 Android 插件、入口、构建和 `package-plugin.ps1`。按 W02 的公共打包函数签名，仅在 `settings.gradle.kts` 登记模块。
+- `web_fetch` 使用 OkHttp 在设备直接读取，Jsoup 提取正文，返回来源、状态与文本行定位。逐跳校验公开目标，固定实际 DNS 地址，禁用代理、Cookie 和自动重定向，限制跳数、时间与体积。区分登录、访问限制、动态空壳、正文不足、无正文和类型不支持。
+- `web_search` 与 `web_extract` 分别声明授权，共用 `tavily_key`。搜索返回摘要，提取返回正文及部分失败信息。云提取先校验 URL、公开 DNS 和匿名读取结果，拒绝含查询、凭据特征、私有路径或登录页面的地址。
+- 配置通过 `PluginConfigurationHandle` 暴露单个 write-only 字段，使用 Android Keystore 加密保存，空串清除。准备阶段不写入文件或密钥。宿主按声明的 `configurationKeys` 刷新可用性与逐项授权。服务只通过 Bearer 请求头接收 Key，响应复制白名单字段并清除 Key。
+- 大文本返回交宿主现有工具结果存储与 `ToolResultRead`；单次正文限制 100000 字符。搜索和提取分别使用 Tavily 官方 [Search](https://docs.tavily.com/documentation/api-reference/endpoint/search) 与 [Extract](https://docs.tavily.com/documentation/api-reference/endpoint/extract) 接口。
+
+## 验证
+
+| Checklist 项 | 方法或命令 | 环境及版本 | 实际结果与证据等级 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| T04.16 | `./gradlew.bat :plugins:web:testDebugUnitTest --offline --console=plain`，设置 `ELYMBOT_WEB_LIVE_TEST=1` | JDK 17、Gradle 9.9.1、Android SDK 37、OkHttp 5.5.1、Jsoup 1.18.1 | JVM 自动化通过。安全策略 3 项，读取 5 项，含公开 example.com 无 Key 实际 HTTPS 读取，零跳过。受控响应覆盖正文、登录、限制、空壳、无正文、类型、重定向和云端预检。 | [测试](../../../../plugins/web/src/test/kotlin/com/elymbot/android/plugins/web/WebPluginTest.kt) |
+| T04.16 | `./gradlew.bat :plugins:web:packagePluginDex --offline`；`plugins/web/package-plugin.ps1` 一次性 RSA 签名 | JDK 17、Build Tools 37.0.0 | 构建与独立脚本通过。核对插件 ID、入口、RSA 签名、载荷 SHA-256、长度和 classes.dex。临时密钥与签名测试包已清除。 | [脚本](../../../../plugins/web/package-plugin.ps1) · [构建](../../../../plugins/web/build.gradle.kts) |
+| T04.17 | 同一 JVM 测试命令，受控服务响应 | JUnit 4、Kotlin/JVM | 3 项通过，覆盖摘要与全文、部分成功、空结果、无效 Key、配额、限频、错误响应及凭据回显清除。安全策略覆盖含凭据、私网和签名链接。 | [测试](../../../../plugins/web/src/test/kotlin/com/elymbot/android/plugins/web/WebPluginTest.kt) |
+| T04.17 | 声明与配置接线检查 | 静态检查 | 三个独立工具，搜索与提取各依赖同一配置键，读取无 Key。配置更新和读取不回传密钥。 | [入口](../../../../plugins/web/src/main/kotlin/com/elymbot/android/plugins/web/WebPluginEntrypoint.kt) · [配置](../../../../plugins/web/src/main/kotlin/com/elymbot/android/plugins/web/WebConfiguration.kt) |
+
+## 限制与待验
+
+- 未提供可用 Tavily Key，未调用付费服务。真实搜索、提取、配额与密钥状态需由宿主接入后验证。错误与部分成功为受控响应证据。
+- 本轮没有 Android 设备测试。Keystore 写入与解密、插件宿主装卸验签、逐项撤权和长结果回读需要基座集成验证。Android 主应用现有网络安全配置限制明文 HTTP，设备上的公开读取优先使用 HTTPS。
+- 云端预检拒绝已识别的私有地址与登录页。公开可匿名读取的短链接无法仅凭 URL 证明其共享意图，服务端后续解析行为也由服务商控制。对敏感内容应使用设备读取。
+
+## 审核返工与联验
+
+- 搜索适配在发出请求前拒绝当前 Key、常见凭据赋值、Bearer、常见令牌前缀、JWT、私钥标记和链接。正常公开关键词和站点限定仍可搜索。规则针对明显凭据特征，无法识别任意未标记秘密。
+- T04.17 新增受控传输测试，逐个输入凭据样例并断言零请求，正常搜索断言一次请求。最终 JVM 测试共 11 项通过，零跳过，包含公开 HTTPS 无 Key 读取。
+- 最终版本重新执行独立签名实包，身份、RSA 签名、载荷 SHA-256、长度和 DEX 均通过，临时签名材料与包已清除。
+- 宿主加载与配置由 W10 在专用临时验收工作区使用正式入口联验。使用一次性签名实包核对宿主验签、DEX 加载、三个工具注册、配置状态与凭据隐藏、停用和启用后的句柄失效。设备测试遵守临时用户隔离和数据清理规则。该联验尚未执行，真实 Tavily 调用仍需可用配置与授权。宿主逐项授权与长结果回读继续由 W10 联验。
+
+## 独立复审（2026-12-17）
+
+更正前次复审：遗漏了 TavilyService.search 中的 SearchInputPolicy。该入口在 transport 前拒绝常见凭据、令牌与链接；新增受控测试断言样例零请求，正常查询发送一次。静态复审未发现此前所述阻断，可按现有构建与验包证据独立提交；设备及真实服务联验仍待完成。本次未运行测试。
