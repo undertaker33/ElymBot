@@ -53,4 +53,17 @@ class PlatformDeviceRecommendationTest {
             assertNull(decodePlatformConcurrencyLimits(it))
         }
     }
+
+    @Test
+    fun memoryPressureChangesAdviceWithoutChangingAnExplicitSelection() {
+        val capacity = PlatformDeviceCapacity(8, 4 * gib, 8 * gib, false)
+        val selected = setOf("qq", "telegram")
+        val normal = recommendPlatformConcurrency(capacity).limits
+        val pressured = recommendPlatformConcurrency(capacity.copy(lowMemory = true)).limits
+        assertEquals(4L, platformSelectionWeight(selected))
+        assertEquals(selected, suggestPlatformSelection(selected, normal))
+        assertEquals(1, suggestPlatformSelection(selected, pressured).size)
+        assertEquals(setOf("qq"), suggestPlatformSelection(setOf("qq"), pressured))
+        assertEquals(setOf("qq", "telegram"), selected)
+    }
 }
