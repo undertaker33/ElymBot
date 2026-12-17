@@ -165,3 +165,37 @@ T04.27 放行前最小验证：以已构建制品和合成源补齐 08–25 中�
 - 清除主树 Debug 数据，更新至应用摘要前缀 1BF42603426B、仪器包 578061F353BA。整组 `session.T04PlatformHostTest` 11/13，原 10 项及新增 backfillCannotAnswerPrivateQuestionAndRetriesKeepTheirOriginalTargets 通过。
 - privateQuestionRejectsOtherSourcesAsAnswers 第 514 行进入，Fixture.awaitStage 第 729 行抛出 AssertionError，阶段为 `Timed out waiting for private question waiting`。sameMessageIdInTwoThreadsKeepsSeparateTargetsAndLateEchoes 第 474 行进入，第 506 行断言预期 3、实际 4。两项均为仪器失败，未跳过。未满足整包自测放行条件，T04.27 保持待验。
 - 已清除三个临时包数据并逐一卸载，切回原用户，等待删除本轮临时用户完成。复核用户数恢复为 2，临时用户和临时包记录均消失，原用户未安装 ElymBot，系统仅保留原有 Stable 4 和 Alpha 8 包记录。
+
+## 第八轮 · T04.09–13 宿主与界面定向复验
+
+2026-12-17，魅族 20 Pro、Flyme Android 16。新建完整次用户，先核实身份并仅在该用户关闭自动旋转、指定竖屏，切入后两项读回 0、窗口 ROTATION_0。主树 Debug 及仪器包 SHA-256 前缀分别为 836A6F4EEFEE、CBDCF006A0EE。沿用首节带用户参数的安装与仪器命令，以下类名相对 com.elymbot.android。仅使用合成平台、模型和本地测试数据。
+
+- `session.T04PlatformHostTest` 整组 13/13。第七轮 privateQuestionRejectsOtherSourcesAsAnswers 及 sameMessageIdInTwoThreadsKeepsSeparateTargetsAndLateEchoes 两项失败均通过整组复验。
+- `session.RoomJsonlPositionLedgerTest#askUserDeliveryCapabilityIsScopedToTheExactInitiator` 1/1。该方法覆盖 askUserScopedReplySubmitter 的发起者能力范围，未运行该类其他方法。
+- `T04EntryFlowUiTest` 3/4。平台选择与插件详情策略回读、主聊天取消后普通文本仍本地发送、英文重开任务与失败记录通过。externalChatAllowsManualDeliveryWithoutOrdinaryComposer 第 101 行调用 chat，第 157 行 assertExists 期望唯一「人工代回复」节点，实际匹配两个。已通过前一行草稿检查，未执行后续普通输入框、菜单和回调次数断言。设备 Awake、ROTATION_0，清除应用数据并单独复测该方法仍复现，证据定位为语义匹配歧义，不能推断发生了重复投递。
+
+### 验收映射
+
+| 项目 | 本轮与已有证据 | 尚需区分的范围 |
+| --- | --- | --- |
+| T04.09 | W03 计时及跨午夜 JVM 测试，宿主验证暂停跨服务重启、恢复不补答、人工接管取消未发段及补拉不触发 | 本轮没有真实平台重连 |
+| T04.10 | 安装与账号切换、人格绑定、同号双讨论串和目标隔离均通过，晚到回传与重放未增加模型请求和发送 | 使用合成身份 |
+| T04.11 | 主队列等待期间其他会话可推进，第三人、公开积压及群补拉不能回答私人问题，原本人回答恢复请求，定向用例核实精确发起者能力 | 本人回答与显式继续指令分别取证 |
+| T04.12 | 两个目标重试保持原目标，未知结果禁止重发，普通 App 回复留在本地。第七轮另验外发重启、送达只投影一次及锁顺序 | 未执行真实平台网络中断 |
+| T04.13 | 宿主覆盖人工代回复不调用模型、确认失败才可重试、早到与未知回传。主聊天取消后发送本地文本通过 | 双讨论串晚到去重不能单独证明所有人工回传时序，外部聊天入口断言待修复 |
+
+测试结束已分别清除和卸载两个包，切回原用户，等待删除临时用户成功。复查用户数为 2，测试用户及 Debug 包记录消失，原用户未安装 ElymBot，系统仍仅保留 Stable 4 与 Alpha 8 记录。
+
+## 第九轮 · 宿主与正式界面入口复验
+
+2026-12-17，魅族 20 Pro、Flyme Android 16。新建完整次用户，先仅在该用户关闭自动旋转并指定竖屏，切入核实两项读回 0、窗口 ROTATION_0。主树 Debug 包 SHA-256 前缀 836A6F4EEFEE，仪器包 3927E8BB4B05。按首节分用户命令安装一次，逐类运行，以下类相对 com.elymbot.android。合计 28/28，无失败或跳过。
+
+| 验收映射 | 仪器类 | 实测结果 |
+| --- | --- | --- |
+| T04.13、23–25 | T04EntryFlowUiTest | 4/4。按不可点击的作者标签定位人工代回复，第八轮双节点歧义消除。外部聊天手动发送、无普通输入框和编辑菜单、主聊天取消后普通输入留在本地、平台选择及详情策略回读、英文重新打开任务保留原失败记录通过。 |
+| T04.22–25 | T04PlatformUiTest | 6/6。公开身份确认、账号类型与名单、拒绝保留草稿及未知结果禁止重发、四态与完成任务重新启用、中英文估算通过。 |
+| T04.13、24 | ManualReplySheetTest | 1/1。切换目标阻止发送，被拒草稿仍绑定原目标。 |
+| T04.14、23 | ToolPermissionsPageTest | 4/4。设置正式入口进入工具权限并返回、文件来源限制、账号隔离、插件只读及保存失败状态通过。 |
+| T04.09–13 | session.T04PlatformHostTest | 13/13。连续第八、九轮在两个新建临时用户中整组通过。第七轮的私人问答等待超时和同号双讨论串晚到回传计数异常均未再现。 |
+
+以上为真机隔离仪器证据，使用合成身份与受控回调，未接入真实账号、模型或外部投递。不能据此推断真实平台长期稳定性。清除两包数据并分别卸载，切回原用户并等待临时用户删除成功。复核用户数恢复为 2，无临时用户及 Debug 包记录，原用户未安装 ElymBot，系统仅保留原有 Stable 4、Alpha 8 记录。
