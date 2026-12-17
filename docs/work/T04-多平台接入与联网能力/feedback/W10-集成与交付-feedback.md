@@ -106,3 +106,62 @@ adb shell am instrument --user U -w -r -e class CLASS com.elymbot.android.debug.
 - T04.26–27：W10 已验证签名安装、停用卸载与部分宿主链，但两插件原位升级、带历史保留、整合链故障恢复仍待完成。
 
 T04.27 放行前最小验证：以已构建制品和合成源补齐 08–25 中与基座相关的缺口，尤其来源/授权三轮、人工与自动回执及恢复、正式插件配置撤权、监控故障与自然唤醒，并完成 26 的两插件升级及保留数据、清理及独立审核。真实 QQ 登录、收发、回传和平台自身约束属于 W11 的 28–31；其他平台与跨平台 A13 在对应轮次，不以缺少这些真实账号证据替代基座合成验收。以上为证据核对，未运行测试或操作设备。
+
+## W10 本轮补充 · 基座插件升级候选
+
+- 基座源码为 `32fe06bc155edf5359577d12a0eac4ce35d10af2`，独立验收树含临时预置接线。旧版插件来自 `262c182` 的独立签名包，新版从本轮基座提交通过各自 `package-plugin.ps1 -Offline` 构建。两版均使用同一临时发布者公钥。
+- `:app:assembleDebug -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.4.0 -PelymbotAlphaSequence=1 -PelymbotAlphaVersionCode=9 --offline --console=plain` 构建成功。`aapt` 核对 `com.elymbot.android.alpha.debug`、`0.4.0-alpha.1-debug`、代码 `9`。`apksigner verify` 通过，Debug 证书 SHA-256 `77D9E4AD129D8792D44B30CCB1D06A534633D8E568F6E99537230E44B6ACDC52`。APK SHA-256 `6095BA750B89E3C46796D7ED3AC7788CD204D0B9CD31D60D3D1FA895CCB01B6A`。
+- Manifest 频道为 `alpha`，根 DER 与源码一致，SHA-256 `CE097AC1F107E93D5D2F899376171C70F29A59AB60500924278B0358B1A871A2`。APK 内四份签名包与原文件逐字节一致。DEX 共 23,188 个定义类，插件命名空间和 jsoup 定义类均为零。
+- 两款插件的 `0.3.0-t04.1` 与 `0.3.0-t04.2` 均核对发布者 `elymbot`、Host API `elymbot-plugin-api-v2`、ABI `arm64-v8a` 和入口，四份 RSA 签名及载荷摘要全部通过。定时旧版 SHA-256 `D918393910A7FF76ED389333074A50045C9DC70E166C1BED48EA10C7454DA442`，新版 `C38D04ED4369538397F95E06AED752DE91394D4E554CB9709CBFBF04FD5943E8`。联网旧版 `2E7CC1DE999B3C0DBB9974955CBD4EB4572ADEAE438240A1EF72260DDE8A3895`，新版 `8054195981C25B42BCF480EA62ACBA0C81B53368F08EB33B3C5AD2AD6A8D3C4D`。
+- 本轮仅完成构建和静态核验。设备需在临时用户中选择旧版安装、写入数据，再选择新版更新并核对数据保留。真实启停、更新及数据保留结果由设备负责人补录。
+
+## 第六轮 · T04.16、T04.17、T04.26 真机联验
+
+2026-12-17，沿用第五轮设备与隔离流程。创建临时用户后仅为该用户关闭自动旋转并指定竖屏，两项回读均为 0，窗口 ROTATION_0。测试未访问真实账号、凭据或发送真实外部消息。
+
+### 联网工具
+
+- 主树 Debug 9 摘要前缀 A620CB71AC00。用第三轮的分用户 run-as 方法仅将 web 0.3.0-t04.1 签名包和发布公钥写入目标应用私有 cache/t04-web-probe 下的 web-probe.elymbot-plugin、probe-publisher-public.der，逐项比对 SHA-256。前述分用户仪器命令使用 `-e t04WebProbe true -e class com.elymbot.android.runtime.pluginpackage.T04WebHostIntegrationTest`，仅用夹具配置和模型。
+- 首次仪器包摘要前缀 5218C0D20E6B，1 项运行、1 项失败、未跳过。第 188 行期望 COMPLETED，实际 FAILED。清除测试数据并用 16C69604712D 复验，仍为 1 项运行、1 项失败、未跳过。已通过前面的无配置、模拟配置、按项撤权、清除配置及重新安装断言，末尾第 207 行通知次数期望 0，实际 1。保留失败，待修正复验。
+- 对照 W06 的无 Key 公开 HTTPS 读取、受控响应及服务实查证据，本轮补足签名包设备安装、无 Key 界面和部分宿主查询证据。未直接验证设备公开网页正文定位和读取超时，宿主联验仍失败，T04.16 和 T04.17 暂不勾选。
+
+### 插件升级与数据隔离
+
+- 安装上文旧版预置 Alpha Debug，从 MAIN/LAUNCHER 冷启，此时尚未安装插件。新建临时人格并打开主聊天，在无模型配置下保存一条本地测试消息及缺少模型的失败回执。通过插件页分别安装定时和 web 0.3.0-t04.1，已安装页两者均启用。正式任务页创建单次任务，显示运行中，手动暂停。
+- 核对上述升级候选 APK 摘要一致，使用 `adb install --user U -t -r` 覆盖宿主。冷启后两个插件各自显示可更新，在各自详情点更新，已安装列表均为 0.3.0-t04.2 且已启用。原任务仍为已暂停，提示词、计划均保留。点击标记完成显示已完成及用户已结束。重新启用并保存后显示运行中和新的下次执行时间，随即再次暂停。没有实际触发外发或自然唤醒。
+- 未配置联网 Key 时，工具权限页 web_fetch 显示插件可用与默认允许，web_search、web_extract 显示前置条件未满足。ScheduledTasks 也显示前置条件未满足。总控复核定位为缺少 v2 工具声明导致配置就绪检查拒绝。时间感知是额外调用条件。任务管理页可操作，不能据此认定模型能调用定时工具。
+- 空平台页可进入性能建议，首次估算中档、8 核、可用 3838 MiB，在线权重、并行会话及模型请求建议分别为 3、3、2。将权重改为 4 保存，重开仍为 4。未验证多平台组合与真实负载。
+- 逐一停用并卸载新版 web 与定时插件，原聊天仍保留本地消息及失败回执，工具权限页四项均显示插件未安装。依赖图及定时工具声明修正仍待核验，T04.26 保持待验。
+- 已分别清除三包数据并卸载，切回原用户、等待删除临时用户成功。复查用户总数 2，无测试用户和临时包，原用户未安装 ElymBot，系统仅保留 Stable 4、Alpha 8 记录。
+
+### 纯净依赖与第三版定时声明核验
+
+- 在 `a2ac872` 独立树执行 `:app:dependencies --configuration debugRuntimeClasspath :core:dependencies --configuration runtimeClasspath --offline --console=plain` 成功。App 图仅引用 Core，Core 图无插件项目。两图均无 `:plugins:`、jsoup、commons-compress、xz、ZXing 或未解析依赖。App、Core 和版本目录等构建配置与主树一致。
+- 只读核对主树未预置 Debug APK，包名 `com.elymbot.android.debug`，版本 `0.3.0-debug`，代码 `9`，Debug 签名通过，SHA-256 `A620CB71AC00EE9E9C0D5D2A1D33175BA8C95A9F528B24445FA3626C0BF083D5`。APK 无验收目录和签名插件包，23,182 个 DEX 定义类中插件命名空间与 jsoup 均为零。根 DER 摘要 `CE097AC1F107E93D5D2F899376171C70F29A59AB60500924278B0358B1A871A2` 与源码一致。基础聊天无需插件类的静态边界通过，实际聊天另见设备记录。
+- 定时与联网 `0.3.0-t04.3` 分别离线签名构建，均为 `elymbot`、Host API v2、`arm64-v8a`，RSA 签名和载荷摘要通过。定时包 SHA-256 `58C3FC5AB440DEB26C6F2C70610B9C7A4B915055E12BDAD8AD85129BB2B7B200`，联网包 `5A20FB0B880679FE3D3857D02DE39C78607F02EED8605783447124DE4D01CF62`。定时包实际 DEX 的 `ScheduledTasksPluginHandleImpl` 存在 `getToolDeclarations`，并含 `elymbot.scheduled-tasks` 与 `PluginToolDeclaration`。运行时就绪与工具权限仍待设备验证。
+- Alpha Debug 预置候选 `0.4.0-alpha.1-debug`、代码 `9`、包名 `com.elymbot.android.alpha.debug` 构建成功，SHA-256 `6394665A044D1A30612DC2A27F42F55DF4C7076DC1FB3950A6F2D91BD7C1F320`。APK 签名通过，根 DER 未变，内置 .2/.3 四包与原件一致。DEX 插件命名空间与 jsoup 定义为零。相同参数的仪器 APK 签名一致，SHA-256 `E1642ABE50B0490DE119B0F4605BD003B1833FBC8B89283D515D0ED114A6E58C`，包含 `ScheduledTaskNaturalWakeTest`。
+- T04.26 保持待验，需用定时 .3 实包核对工具就绪及自然唤醒，设备验证由设备负责人记录。
+
+## 第七轮 · T04.16、T04.17、T04.26、T04.27 真机复验
+
+2026-12-17，魅族 20 Pro、Android 16，按第五轮方式创建临时用户，先关闭该用户的自动旋转，两项均回读 0，切换后核实 ROTATION_0。主树 Debug 9 与仪器 APK 摘要前缀分别为 A620CB71AC00、2CD55E456577。沿用首节分用户仪器命令，类名相对 com.elymbot.android。
+
+- `session.T04PlatformHostTest` 首次 8/10，新增换号重装、重启补拉、早到回传与未知投递场景通过。communityContinuationAndGroupHistoryStayInsideTheirScope 和 publicRequestsExcludePrivateHistoryAndAppRepliesStayLocal 在 Fixture.awaitStage 第 585 行等待超时。清空应用数据后单独重跑这两项 2/2。保留整组首次超时，未证明连续稳定。
+- `T04PlatformUiTest` 6/6，含公开确认、账号类型切换、代回复拒绝和未知结果、四态及重新启用保留失败历史、中英文估算。session 下 OutboundRestartConsistencyTest、PlatformDeliveryLockOrderTest、ScheduledTaskOwnerAuthorizationTest 合计 6/6。均为隔离夹具，未登录真实平台或对外发送。
+- 按第六轮相同方式注入 web 0.3.0-t04.1 签名包和发布公钥，逐件核对摘要。相同 t04WebProbe 命令执行 1/1，未跳过。测试调整为等待核实回复投递事件的来源、状态、会话和正文，检查假配置未进入通知。含 11 步合成模型请求、按工具撤权和旧安装隔离。上轮第 207 行通知断言已复验。本轮未调用真实搜索、提取服务，受控超时及 W06 综合结论另记。
+- 按第三轮方式在临时用户私有缓存注入定时 0.3.0-t04.3 和相同公钥，比对摘要。使用 `-e t04ScheduleVersion 0.3.0-t04.3 -e t04ScheduleProbe true` 跑 `session.T04ScheduleMonitorIntegrationTest`，3/3 未跳过。NoChange 合成结果下待运行请求为空，覆盖信号、轮询、部分失败及手动恢复，不等同于系统自然唤醒。之后清除主树 Debug 数据。
+
+### T04.26 安装与升级复核
+
+核对本节前述第三版预置候选 SHA-256 一致。在新用户仅安装宿主，MAIN/LAUNCHER 冷启，创建临时人格并打开主聊天。未配置模型，保存本地消息及未配置模型的失败回执。分别从插件详情选择定时与联网 0.3.0-t04.2 安装，再各自选择 0.3.0-t04.3 更新。定时旧版创建并暂停的单次任务在升级后保留名称、提示词、计划和暂停状态。工具权限页中 ScheduledTasks 和 web_fetch 均为插件可用、默认允许，web_search 与 web_extract 因未配置 Key 显示前置条件未满足。第六轮定时声明缺失现象已消失。两插件逐一停用并卸载，四项工具全部显示插件未安装。原人格、聊天文本及失败回执保留。结合前述纯净依赖图、基础 APK 和签名制品核验，T04.26 安装集成项通过。实际调度及模型运行单列。
+
+### 普通单次计划的自然调度与手动对照
+
+- 使用定时 0.3.0-t04.3 正式入口创建仅限本地主会话、无外发目标的一次性任务，设备时区 Asia/Shanghai，计划 16:40。按 Home 退后台，系统 JobScheduler 可见 WorkManager 任务且最短延迟约 53 秒。通过 `adb shell cmd jobscheduler get-job-state -u U com.elymbot.android.alpha.debug JOB_ID` 只读观察该任务。到 16:51:14 仍为 ready，dumpsys 显示未进入 pending 或 active，未观察到自然执行。观察期间未强制触发、未拉起应用。
+- 观察结束后将应用恢复前台，才看到 16:51 的已排队记录，计划时间为 16:40。另在原暂停任务点击立即运行，记录为手动触发、已排队。两者均未取得最终模型结果或明确的缺少模型失败状态。未使用真实模型或回环模型，不将回前台或手动操作计作自然唤醒。自然唤醒未通过。
+
+### T04.27 宿主整组增补与清理
+
+- 清除主树 Debug 数据，更新至应用摘要前缀 1BF42603426B、仪器包 578061F353BA。整组 `session.T04PlatformHostTest` 11/13，原 10 项及新增 backfillCannotAnswerPrivateQuestionAndRetriesKeepTheirOriginalTargets 通过。
+- privateQuestionRejectsOtherSourcesAsAnswers 第 514 行进入，Fixture.awaitStage 第 729 行抛出 AssertionError，阶段为 `Timed out waiting for private question waiting`。sameMessageIdInTwoThreadsKeepsSeparateTargetsAndLateEchoes 第 474 行进入，第 506 行断言预期 3、实际 4。两项均为仪器失败，未跳过。未满足整包自测放行条件，T04.27 保持待验。
+- 已清除三个临时包数据并逐一卸载，切回原用户，等待删除本轮临时用户完成。复核用户数恢复为 2，临时用户和临时包记录均消失，原用户未安装 ElymBot，系统仅保留原有 Stable 4 和 Alpha 8 包记录。
