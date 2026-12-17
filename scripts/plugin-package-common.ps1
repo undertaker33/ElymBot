@@ -1,7 +1,8 @@
+function New-ElymBotPluginPackage {
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('scheduled-tasks', 'qq')]
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')]
     [string]$PluginId,
 
     [Parameter(Mandatory)]
@@ -10,7 +11,7 @@ param(
     [Parameter(Mandatory)]
     [string]$Version,
 
-    [string]$HostApi = 'elymbot-plugin-api-v1',
+    [string]$HostApi = 'elymbot-plugin-api-v2',
 
     [Parameter(Mandatory)]
     [string[]]$Abis,
@@ -20,6 +21,12 @@ param(
 
     [Parameter(Mandatory)]
     [string]$SigningPrivateKeyPath,
+
+    [Parameter(Mandatory)]
+    [string]$GradleTask,
+
+    [Parameter(Mandatory)]
+    [string]$PluginDirectory,
 
     [switch]$Offline,
 
@@ -114,7 +121,7 @@ $rsa = $null
 try {
     Push-Location $repoRoot
     try {
-        $gradleArguments = @('packagePluginDex', "-PelymbotPluginId=$PluginId", '--console=plain')
+        $gradleArguments = @($GradleTask, '--console=plain')
         if ($Offline) { $gradleArguments += '--offline' }
         & $wrapper @gradleArguments
         if ($LASTEXITCODE -ne 0) {
@@ -124,7 +131,7 @@ try {
         Pop-Location
     }
 
-    $basePluginJar = Join-Path $repoRoot "plugins/$PluginId/build/outputs/elymbot-plugin/plugin.jar"
+    $basePluginJar = Join-Path $PluginDirectory "build/outputs/elymbot-plugin/plugin.jar"
     if (-not (Test-Path -LiteralPath $basePluginJar -PathType Leaf)) {
         throw 'Gradle did not produce the plugin DEX JAR.'
     }
@@ -355,4 +362,6 @@ try {
     if ((Get-ChildItem -LiteralPath $temporaryRoot -Force | Measure-Object).Count -eq 0) {
         [System.IO.Directory]::Delete($temporaryRoot)
     }
+}
+
 }

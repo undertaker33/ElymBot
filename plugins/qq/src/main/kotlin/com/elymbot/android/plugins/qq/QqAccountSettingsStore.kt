@@ -29,11 +29,12 @@ internal class QqAccountSettingsStore(
     private val mutex = Mutex()
     private val gate = Any()
     private val marker = File(directory, "qq-account-policy-migration-v1")
-    private val revisionBase = reserveRevisions()
+    private val initialRevision = readRevisionBase()
+    private var revisionReserved = false
     private var migrated = false
     private var active: Prepared? = null
-    private val mutableSettings = MutableStateFlow(QqPlatformSettingsSnapshot(revisionBase ?: 0, QqPlatformSettings()))
-    private val mutableCommands = MutableStateFlow(QqPlatformCommandSettingsSnapshot(revisionBase ?: 0, QqPlatformCommandSettings()))
+    private val mutableSettings = MutableStateFlow(QqPlatformSettingsSnapshot(initialRevision ?: 0, QqPlatformSettings()))
+    private val mutableCommands = MutableStateFlow(QqPlatformCommandSettingsSnapshot(initialRevision ?: 0, QqPlatformCommandSettings()))
     override val settings = mutableSettings.asStateFlow()
     override val commandSettings = mutableCommands.asStateFlow()
     val autoLoginSettings = global.autoLoginSettings
@@ -112,7 +113,14 @@ internal class QqAccountSettingsStore(
 
     /** Runs once before projecting any account or deleting any record. */
     private suspend fun migrate(): Boolean {
-        if (revisionBase == null) return false
+        if (!revisionReserved) {
+            val base = reserveRevisions() ?: return false
+            synchronized(gate) {
+                mutableSettings.value = mutableSettings.value.copy(revision = base)
+                mutableCommands.value = mutableCommands.value.copy(revision = base)
+            }
+            revisionReserved = true
+        }
         if (migrated) return true
         if (Files.exists(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             migrated = Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS)
@@ -148,14 +156,22 @@ internal class QqAccountSettingsStore(
         }
     }
 
-    /** Reserve a durable range so stale UI revisions cannot match after a plugin reload. */
-    private fun reserveRevisions(): Long? = try {
+    private fun readRevisionBase(): Long? = try {
         val file = File(directory, "qq-policy-revision")
         val path = file.toPath()
-        val previous = if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
             require(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && file.length() <= 20)
             file.readText().toLong().also { require(it >= 0) }
         } else 0L
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Reserve a durable range on activation so stale revisions cannot match after a reload. */
+    private fun reserveRevisions(): Long? = try {
+        val file = File(directory, "qq-policy-revision")
+        val path = file.toPath()
+        val previous = readRevisionBase() ?: throw IllegalStateException("Invalid revision state")
         val limit = Math.addExact(previous, REVISION_RANGE)
         val temporary = Files.createTempFile(directory.toPath(), ".qq-revision-", ".tmp")
         try {

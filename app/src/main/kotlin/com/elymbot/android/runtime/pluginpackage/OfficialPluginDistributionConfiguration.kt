@@ -29,7 +29,7 @@ internal sealed interface OfficialPluginDistributionConfigurationLoad {
 /** Loads release-publisher trust from a packaged public key; no private signing material belongs in the App. */
 internal object OfficialPluginDistributionConfiguration {
     const val TRUSTED_DIRECTORY_ROOT_ASSET = "plugin-distribution/directory-root.der"
-    const val CURRENT_HOST_API = "elymbot-plugin-api-v1"
+    const val CURRENT_HOST_API = "elymbot-plugin-api-v2"
 
     fun load(context: Context): OfficialPluginDistributionConfigurationLoad {
         val keyBytes = try {

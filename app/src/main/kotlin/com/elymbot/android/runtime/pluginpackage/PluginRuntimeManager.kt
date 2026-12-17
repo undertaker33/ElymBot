@@ -1,7 +1,9 @@
 package com.elymbot.android.runtime.pluginpackage
 
 import android.content.Context
+import com.elymbot.android.data.ToolPermissionAccountScope
 import com.elymbot.core.contract.PluginHandle
+import com.elymbot.core.contract.PluginToolDeclaration
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PluginToolAvailability
@@ -113,7 +115,7 @@ internal class PluginRuntimeManager(context: Context) {
 
                 try {
                     val verified = packageStager.verifyInstalledPackage(record.packageDirectory, expectation)
-                    val runtime = loadCandidate(verified, record.installationIdentity)
+                    val runtime = loadCandidate(verified, record.installationIdentity, record.installationId)
                     restoredInstalled[record.pluginId] = record.copy(
                         expectation = expectation,
                         manifest = verified.manifest,
@@ -165,11 +167,28 @@ internal class PluginRuntimeManager(context: Context) {
         requireRestored()
         val pluginId = expectation.pluginId
         require(isPluginId(pluginId))
+        require(expectation.hostApi == OfficialPluginDistributionConfiguration.CURRENT_HOST_API)
         return operationLock(pluginId).withLock {
             val previous = synchronized(stateLock) { installed[pluginId] }
             val shouldEnable = previous?.enabled ?: true
-            val staged = packageStager.stage(packageFile, expectation)
             val packageId = UUID.randomUUID().toString()
+            // Reuse data only after the previous package is verified with this release's publisher key and host API.
+            val installationId = if (previous != null && previous.publisherId == expectation.publisherId) {
+                try {
+                    packageStager.verifyInstalledPackage(
+                        previous.packageDirectory,
+                        expectation.copy(version = previous.version),
+                    )
+                    previous.installationId
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    packageId
+                }
+            } else {
+                packageId
+            }
+            val staged = packageStager.stage(packageFile, expectation)
             val instanceId = UUID.randomUUID().toString()
             val identity = ToolInstallationIdentity(pluginId, instanceId)
             var destination: File? = null
@@ -182,7 +201,7 @@ internal class PluginRuntimeManager(context: Context) {
                 val installedPackage = staged.copy(directory = packageDirectory)
                 if (shouldEnable) {
                     try {
-                        candidateRuntime = loadCandidate(installedPackage, identity)
+                        candidateRuntime = loadCandidate(installedPackage, identity, installationId)
                     } catch (failure: CancellationException) {
                         throw failure
                     } catch (failure: Exception) {
@@ -197,6 +216,7 @@ internal class PluginRuntimeManager(context: Context) {
                     publisherId = staged.manifest.publisherId,
                     version = staged.manifest.version,
                     packageId = packageId,
+                    installationId = installationId,
                     installationIdentity = identity,
                     packageDirectory = packageDirectory,
                     enabled = shouldEnable,
@@ -242,6 +262,7 @@ internal class PluginRuntimeManager(context: Context) {
                     candidateRuntime?.let { closeUncommittedRuntime(it) }
                     withContext(NonCancellable + Dispatchers.IO) {
                         destination?.let { directoryCleaner.deletePackage(pluginId, packageId, it) }
+                        if (installationId == packageId) directoryCleaner.deleteInstallationData(pluginId, installationId)
                         staged.directory.deleteRecursively()
                     }
                 }
@@ -273,7 +294,7 @@ internal class PluginRuntimeManager(context: Context) {
             var candidateRuntime: LoadedPluginRuntime? = null
             var committed = false
             try {
-                val readyRuntime = loadCandidate(verified, identity)
+                val readyRuntime = loadCandidate(verified, identity, previous.installationId)
                 candidateRuntime = readyRuntime
                 currentCoroutineContext().ensureActive()
                 val next = previous.copy(
@@ -360,7 +381,7 @@ internal class PluginRuntimeManager(context: Context) {
             var cleanupPending = retirePrevious(previousRuntime, previous)
             if (deleteData) {
                 val deleted = withContext(NonCancellable + Dispatchers.IO) {
-                    directoryCleaner.deleteData(pluginId)
+                    directoryCleaner.deleteInstallationData(pluginId, previous.installationId)
                 }
                 cleanupPending = cleanupPending || !deleted
             }
@@ -465,13 +486,55 @@ internal class PluginRuntimeManager(context: Context) {
         val canonical = runCatching { directory.canonicalFile }.getOrNull()
             ?: return@synchronized null
         val appFiles = appContext.filesDir.canonicalFile.toPath()
+        val record = installed[identity.pluginId] ?: return@synchronized null
         if (!directory.isDirectory || Files.isSymbolicLink(directory.toPath()) ||
-            canonical.name != identity.pluginId || !canonical.toPath().startsWith(appFiles)
+            canonical.name != record.installationId || canonical.parentFile?.name != identity.pluginId ||
+            !canonical.toPath().startsWith(appFiles)
         ) {
             null
         } else {
             canonical
         }
+    }
+
+    /** Stable only for this installation; a replacement or reinstall receives a new ID. */
+    fun activeInstallationId(identity: ToolInstallationIdentity): String? = synchronized(stateLock) {
+        val runtime = active[identity.pluginId]
+        if (!isRestorationComplete || identity in retiring || runtime?.installationIdentity != identity) {
+            return@synchronized null
+        }
+        installed[identity.pluginId]?.installationId
+    }
+
+    /** Resolves a persisted installation to its current runtime identity after revalidation. */
+    fun activeIdentity(pluginId: String, installationId: String): ToolInstallationIdentity? = synchronized(stateLock) {
+        if (!isRestorationComplete || installed[pluginId]?.installationId != installationId) return@synchronized null
+        val identity = active[pluginId]?.installationIdentity ?: return@synchronized null
+        identity.takeUnless { it in retiring }
+    }
+
+    /** Returns only the declaration captured from the current verified runtime. */
+    fun activeToolDeclaration(identity: ToolInstallationIdentity, toolId: String): PluginToolDeclaration? = synchronized(stateLock) {
+        if (!isRestorationComplete || identity in retiring) return@synchronized null
+        val runtime = active[identity.pluginId]?.takeIf { it.installationIdentity == identity } ?: return@synchronized null
+        runtime.toolDeclarations[toolId]
+    }
+
+    fun isPlatformInstallation(identity: ToolInstallationIdentity): Boolean = synchronized(stateLock) {
+        isRestorationComplete && identity !in retiring &&
+            active[identity.pluginId]?.takeIf { it.installationIdentity == identity }?.pluginHandle is PlatformPluginHandle
+    }
+
+    /** The account grant belongs to this installed package and authenticated account. */
+    fun activePlatformPermissionScope(identity: ToolInstallationIdentity): ToolPermissionAccountScope? = synchronized(stateLock) {
+        if (!isRestorationComplete || identity in retiring) return@synchronized null
+        val runtime = active[identity.pluginId]?.takeIf { it.installationIdentity == identity } ?: return@synchronized null
+        val platform = runtime.pluginHandle as? PlatformPluginHandle ?: return@synchronized null
+        val state = platform.state.value
+        val account = state.accountId?.takeIf { it.isNotBlank() } ?: return@synchronized null
+        val installation = installed[identity.pluginId]?.installationId ?: return@synchronized null
+        if (state.phase != PlatformRuntimePhase.CONNECTED) return@synchronized null
+        ToolPermissionAccountScope(identity.pluginId, installation, account)
     }
 
     fun statusSnapshot(): List<PluginRuntimeStatus> = synchronized(stateLock) {
@@ -518,11 +581,12 @@ internal class PluginRuntimeManager(context: Context) {
     private suspend fun loadCandidate(
         verifiedPackage: StagedPluginPackage,
         identity: ToolInstallationIdentity,
+        installationId: String,
     ): LoadedPluginRuntime {
         val pending = AtomicReference<LoadedPluginRuntime?>(null)
         try {
             val runtime = withContext(Dispatchers.IO) {
-                runtimeLoader.prepare(verifiedPackage, identity).also(pending::set)
+                runtimeLoader.prepare(verifiedPackage, identity, installationId).also(pending::set)
             }
             currentCoroutineContext().ensureActive()
             pending.set(null)
@@ -592,6 +656,7 @@ internal class PluginRuntimeManager(context: Context) {
                 setProperty("publisherId", record.publisherId)
                 setProperty("version", record.version)
                 setProperty("packageId", record.packageId)
+                setProperty("installationId", record.installationId)
                 setProperty("instanceId", record.installationIdentity.instanceId)
                 setProperty("enabled", record.enabled.toString())
                 val toolDefinitions = encodeToolDefinitions(record.toolDefinitions)
@@ -640,12 +705,13 @@ internal class PluginRuntimeManager(context: Context) {
                 val publisherId = properties.getProperty("publisherId") ?: return@mapNotNull null
                 val version = properties.getProperty("version") ?: return@mapNotNull null
                 val packageId = properties.getProperty("packageId") ?: return@mapNotNull null
+                val installationId = properties.getProperty("installationId") ?: packageId
                 val instanceId = properties.getProperty("instanceId") ?: return@mapNotNull null
                 val enabled = properties.getProperty("enabled")?.toBooleanStrictOrNull() ?: return@mapNotNull null
                 if (properties.getProperty("formatVersion") != STATE_FORMAT_VERSION.toString() ||
                     !isPluginId(pluginId) || file.name != "$pluginId$STATE_EXTENSION" ||
                     !IDENTIFIER_PATTERN.matches(publisherId) || !TOKEN_PATTERN.matches(version) ||
-                    !UUID_PATTERN.matches(packageId) || !UUID_PATTERN.matches(instanceId)
+                    !UUID_PATTERN.matches(packageId) || !UUID_PATTERN.matches(installationId) || !UUID_PATTERN.matches(instanceId)
                 ) {
                     return@mapNotNull null
                 }
@@ -654,6 +720,7 @@ internal class PluginRuntimeManager(context: Context) {
                     publisherId = publisherId,
                     version = version,
                     packageId = packageId,
+                    installationId = installationId,
                     installationIdentity = ToolInstallationIdentity(pluginId, instanceId),
                     packageDirectory = installedPackageDirectoryOnIo(pluginId, packageId),
                     enabled = enabled,
@@ -734,7 +801,8 @@ internal class PluginRuntimeManager(context: Context) {
     private fun expectationMatchesRecord(expectation: PluginPackageExpectation, record: InstalledPlugin): Boolean =
         expectation.pluginId == record.pluginId &&
             expectation.publisherId == record.publisherId &&
-            expectation.version == record.version
+            expectation.version == record.version &&
+            expectation.hostApi == OfficialPluginDistributionConfiguration.CURRENT_HOST_API
 
     private fun rememberToolDefinitions(pluginId: String, version: String, definitions: List<ToolDefinition>) {
         if (definitions.isEmpty()) {
@@ -817,6 +885,7 @@ internal class PluginRuntimeManager(context: Context) {
         val publisherId: String,
         val version: String,
         val packageId: String,
+        val installationId: String,
         val installationIdentity: ToolInstallationIdentity,
         val packageDirectory: File,
         val enabled: Boolean,

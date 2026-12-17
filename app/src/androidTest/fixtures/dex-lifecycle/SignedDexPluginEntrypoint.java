@@ -4,6 +4,7 @@ import com.elymbot.core.contract.ModelToolCall;
 import com.elymbot.core.contract.PluginEntrypoint;
 import com.elymbot.core.contract.PluginHandle;
 import com.elymbot.core.contract.PluginHostContext;
+import com.elymbot.core.contract.PluginToolDeclaration;
 import com.elymbot.core.contract.ToolDefinition;
 import com.elymbot.core.contract.ToolExecutionContext;
 import com.elymbot.core.contract.ToolExecutionResult;
@@ -46,6 +47,11 @@ public final class SignedDexPluginEntrypoint implements PluginEntrypoint {
         @Override
         public List<ToolSource> getToolSources() {
             return sources;
+        }
+
+        @Override
+        public List<PluginToolDeclaration> getToolDeclarations() {
+            return Collections.emptyList();
         }
 
         @Override

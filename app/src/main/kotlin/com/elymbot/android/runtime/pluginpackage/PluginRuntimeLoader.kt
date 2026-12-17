@@ -5,6 +5,7 @@ import dalvik.system.DexClassLoader
 import com.elymbot.core.contract.PluginEntrypoint
 import com.elymbot.core.contract.PluginHandle
 import com.elymbot.core.contract.PluginHostContext
+import com.elymbot.core.contract.PluginToolDeclaration
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.contract.ToolRegistrationOwner
@@ -29,16 +30,20 @@ internal class PluginRuntimeLoader(context: Context) {
     fun prepare(
         stagedPackage: StagedPluginPackage,
         installationIdentity: ToolInstallationIdentity,
+        installationId: String,
     ): LoadedPluginRuntime {
         var optimizedDirectory: File? = null
         var pluginHandle: PluginHandle? = null
         try {
+            if (stagedPackage.manifest.hostApi != OfficialPluginDistributionConfiguration.CURRENT_HOST_API) {
+                reject("Plugin host API is incompatible")
+            }
             if (stagedPackage.manifest.pluginId != installationIdentity.pluginId) {
                 reject("Plugin identity does not match the host installation")
             }
             val pluginJar = requireReadOnlyPluginJar(stagedPackage)
             verifyDexArchive(pluginJar)
-            val dataDirectory = pluginDataDirectory(installationIdentity)
+            val dataDirectory = pluginDataDirectory(installationIdentity, installationId)
             optimizedDirectory = createOptimizedDirectory(installationIdentity)
             val runtimePluginJar = copyVerifiedPluginJar(pluginJar, stagedPackage, optimizedDirectory)
 
@@ -65,6 +70,12 @@ internal class PluginRuntimeLoader(context: Context) {
                 val toolId = source.definition.id
                 if (toolId.isBlank() || !sourceIds.add(toolId)) reject("Plugin returned an invalid or duplicate tool")
             }
+            val declarations = preparedHandle.toolDeclarations
+            if (declarations.any { it.toolId !in sourceIds } ||
+                declarations.map { it.toolId }.distinct().size != declarations.size
+            ) {
+                reject("Plugin returned invalid or duplicate tool declarations")
+            }
             val registrations = sources.map { source ->
                 ToolRegistration(source, ToolRegistrationOwner.Plugin(installationIdentity))
             }
@@ -77,6 +88,7 @@ internal class PluginRuntimeLoader(context: Context) {
                 pluginHandle = preparedHandle,
                 classLoader = classLoader,
                 optimizedDirectory = optimizedDirectory,
+                toolDeclarations = declarations.associate { it.toolId to it.copy(configurationKeys = it.configurationKeys.toSet()) },
             )
         } catch (failure: CancellationException) {
             cleanupFailedCandidate(pluginHandle, optimizedDirectory, failure)
@@ -188,14 +200,16 @@ internal class PluginRuntimeLoader(context: Context) {
         return optimized.canonicalFile
     }
 
-    private fun pluginDataDirectory(identity: ToolInstallationIdentity): File {
-        if (!PLUGIN_ID_PATTERN.matches(identity.pluginId)) reject("Host plugin identity is invalid")
+    private fun pluginDataDirectory(identity: ToolInstallationIdentity, installationId: String): File {
+        if (!PLUGIN_ID_PATTERN.matches(identity.pluginId) || !INSTANCE_ID_PATTERN.matches(installationId)) reject("Host plugin identity is invalid")
         val filesDirectory = appContext.filesDir.canonicalFile
         val packageRoot = File(filesDirectory, PACKAGE_ROOT_NAME)
         createPrivateDirectory(packageRoot, filesDirectory)
         val dataRoot = File(packageRoot, DATA_DIRECTORY_NAME)
         createPrivateDirectory(dataRoot, filesDirectory)
-        val dataDirectory = File(dataRoot, identity.pluginId)
+        val pluginDirectory = File(dataRoot, identity.pluginId)
+        createPrivateDirectory(pluginDirectory, filesDirectory)
+        val dataDirectory = File(pluginDirectory, installationId)
         createPrivateDirectory(dataDirectory, filesDirectory)
         return dataDirectory.canonicalFile
     }
@@ -244,6 +258,7 @@ internal class PluginRuntimeLoader(context: Context) {
         internal val pluginHandle: PluginHandle,
         internal val classLoader: ClassLoader,
         private val optimizedDirectory: File,
+        val toolDeclarations: Map<String, PluginToolDeclaration> = emptyMap(),
     ) {
         private var isClosed = false
 

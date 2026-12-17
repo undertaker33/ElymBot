@@ -54,7 +54,7 @@ class PluginPackageStagerTest {
             val identity = installed.installationIdentity
             val probe = ProbePlatformHandle()
             replaceActiveHandleForTest(manager, identity, probe)
-            val marker = File(context.filesDir, "plugin-packages/data/$PLUGIN_ID/retained-marker").apply { writeText("synthetic") }
+            val marker = File(requireNotNull(manager.activePluginDataDirectory(identity)), "retained-marker").apply { writeText("synthetic") }
             try {
                 for (throws in listOf(false, true)) {
                     probe.throws = throws
@@ -142,6 +142,126 @@ class PluginPackageStagerTest {
         override suspend fun logout() = error("Unexpected logout")
         override suspend fun send(request: com.elymbot.core.contract.PlatformOutboundMessage): com.elymbot.core.contract.PlatformDeliveryResult = error("Unexpected send")
         override suspend fun copyMedia(reference: com.elymbot.core.contract.MediaResourceReference, destination: java.io.OutputStream, maxBytes: Long): com.elymbot.core.contract.PlatformMediaReadResult = error("Unexpected media")
+    }
+
+    @Test
+    fun legacySignedInstallationCannotRestoreOrDonateDataToV2() = withPackageFixture { fixture ->
+        val legacy = fixture.createPackage(readTestDex(), hostApi = "elymbot-plugin-api-v1")
+        val current = fixture.createPackage(readTestDex(), version = "2.0.0")
+        val packageId = UUID.randomUUID().toString()
+        val instanceId = UUID.randomUUID().toString()
+        val root = File(context.filesDir, "plugin-packages")
+        val state = File(root, "state/$PLUGIN_ID.properties")
+        val installed = File(root, "installed/$PLUGIN_ID/$packageId")
+        val oldData = File(root, "data/$PLUGIN_ID/$packageId")
+        check(!state.exists() && !installed.exists() && !oldData.exists())
+        val manager = PluginRuntimeManager(context)
+        runBlocking {
+            try {
+                val staged = PluginPackageStager(context).stage(legacy, fixture.expectation(hostApi = "elymbot-plugin-api-v1"))
+                Files.createDirectories(installed.parentFile!!.toPath())
+                Files.move(staged.directory.toPath(), installed.toPath())
+                Files.createDirectories(state.parentFile!!.toPath())
+                val properties = java.util.Properties().apply {
+                    setProperty("formatVersion", "1")
+                    setProperty("pluginId", PLUGIN_ID)
+                    setProperty("publisherId", PUBLISHER_ID)
+                    setProperty("version", VERSION)
+                    setProperty("packageId", packageId)
+                    setProperty("instanceId", instanceId)
+                    setProperty("enabled", "true")
+                }
+                state.outputStream().use { properties.store(it, null) }
+                assertTrue(oldData.mkdirs())
+                File(oldData, "legacy-marker").writeText("synthetic")
+                val restored = manager.restore { fixture.expectation(version = it.version) }.single { it.pluginId == PLUGIN_ID }
+                assertEquals(PluginInstanceAvailability.UNAVAILABLE, restored.availability)
+                assertTrue(runCatching { manager.enable(PLUGIN_ID, fixture.expectation()) }.isFailure)
+                assertTrue(runCatching { manager.install(legacy, fixture.expectation()) }.isFailure)
+                val updated = manager.install(current, fixture.expectation(version = "2.0.0"))
+                assertTrue(manager.activeInstallationId(updated.installationIdentity) != packageId)
+                assertFalse(requireNotNull(manager.activePluginDataDirectory(updated.installationIdentity)).resolve("legacy-marker").exists())
+            } finally {
+                runCatching { manager.uninstall(PLUGIN_ID, deleteData = true) }
+                PluginOwnedDirectoryCleaner(context.filesDir).deleteInstallationData(PLUGIN_ID, packageId)
+            }
+        }
+    }
+
+    @Test
+    fun compatibleUpdateRetainsInstallationDataAndRejectsInvalidCandidates() = withPackageFixture { fixture ->
+        val manager = PluginRuntimeManager(context)
+        val firstPackage = fixture.createPackage(readTestDex())
+        val update = fixture.createPackage(readTestDex(), version = "2.0.0")
+        val invalid = fixture.createPackage(readTestDex(), version = "2.0.0", signatureTransform = {
+            it.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }
+        })
+        runBlocking {
+            manager.restore { null }
+            try {
+                val first = manager.install(firstPackage, fixture.expectation())
+                val installationId = requireNotNull(manager.activeInstallationId(first.installationIdentity))
+                val data = requireNotNull(manager.activePluginDataDirectory(first.installationIdentity))
+                val marker = File(data, "synthetic-update-marker").apply { writeText("retained") }
+                assertTrue(runCatching { manager.install(invalid, fixture.expectation(version = "2.0.0")) }.isFailure)
+                System.setProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY, "true")
+                try {
+                    assertTrue(runCatching { manager.install(update, fixture.expectation(version = "2.0.0")) }.isFailure)
+                } finally {
+                    System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+                }
+                assertTrue(manager.isActive(first.installationIdentity))
+                assertEquals(installationId, manager.activeInstallationId(first.installationIdentity))
+                assertEquals("retained", marker.readText())
+                val updated = manager.install(update, fixture.expectation(version = "2.0.0"))
+                assertFalse(manager.isActive(first.installationIdentity))
+                assertEquals(installationId, manager.activeInstallationId(updated.installationIdentity))
+                assertEquals(data, manager.activePluginDataDirectory(updated.installationIdentity))
+                val restored = PluginRuntimeManager(context)
+                val status = restored.restore { fixture.expectation(version = it.version) }.single { it.pluginId == PLUGIN_ID }
+                assertEquals(installationId, restored.activeInstallationId(status.installationIdentity))
+                assertEquals("retained", requireNotNull(restored.activePluginDataDirectory(status.installationIdentity)).resolve(marker.name).readText())
+                assertTrue(restored.uninstall(PLUGIN_ID, deleteData = true))
+                assertFalse(data.exists())
+            } finally {
+                System.clearProperty(SYNTHETIC_PREPARE_FAIL_PROPERTY)
+                runCatching { manager.uninstall(PLUGIN_ID, deleteData = true) }
+            }
+        }
+    }
+
+    @Test
+    fun rejectsLegacyHostApiAndIsolatesReinstallationData() = withPackageFixture { fixture ->
+        val manager = PluginRuntimeManager(context)
+        val packageFile = fixture.createPackage(readTestDex())
+        runBlocking {
+            manager.restore { null }
+            try {
+                val legacy = runCatching {
+                    manager.install(packageFile, fixture.expectation(hostApi = "elymbot-plugin-api-v1"))
+                }.exceptionOrNull()
+                assertTrue(legacy is IllegalArgumentException)
+                val first = manager.install(packageFile, fixture.expectation())
+                val installationId = requireNotNull(manager.activeInstallationId(first.installationIdentity))
+                val restored = PluginRuntimeManager(context)
+                val legacyExpectation = fixture.expectation(hostApi = "elymbot-plugin-api-v1")
+                val restoredStatus = restored.restore { legacyExpectation }.single { it.pluginId == PLUGIN_ID }
+                assertEquals(PluginInstanceAvailability.UNAVAILABLE, restoredStatus.availability)
+                assertFalse(restored.isActive(first.installationIdentity))
+                assertTrue(runCatching { restored.enable(PLUGIN_ID, legacyExpectation) }.isFailure)
+                val directory = requireNotNull(manager.activePluginDataDirectory(first.installationIdentity))
+                val marker = File(directory, "synthetic-marker").apply { writeText("synthetic") }
+                assertTrue(manager.uninstall(PLUGIN_ID, deleteData = false))
+                assertEquals(null, manager.activeIdentity(PLUGIN_ID, installationId))
+                val next = manager.install(packageFile, fixture.expectation())
+                assertTrue(installationId != manager.activeInstallationId(next.installationIdentity))
+                assertFalse(requireNotNull(manager.activePluginDataDirectory(next.installationIdentity)).resolve("synthetic-marker").exists())
+                assertTrue(marker.isFile)
+                assertTrue(PluginOwnedDirectoryCleaner(context.filesDir).deleteInstallationData(PLUGIN_ID, installationId))
+            } finally {
+                manager.uninstall(PLUGIN_ID, deleteData = true)
+            }
+        }
     }
 
     @Test
@@ -315,7 +435,8 @@ class PluginPackageStagerTest {
                 assertEquals("synthetic.runtime-tool", registration.source.definition.id)
                 assertEquals("synthetic_runtime_tool", registration.source.definition.name)
                 assertEquals(ToolRegistrationOwner.Plugin(originalIdentity), registration.owner)
-                val expectedDataDirectory = File(context.filesDir, "plugin-packages/data/$PLUGIN_ID").canonicalPath
+                val installationId = requireNotNull(manager.activeInstallationId(originalIdentity))
+                val expectedDataDirectory = File(context.filesDir, "plugin-packages/data/$PLUGIN_ID/$installationId").canonicalPath
                 assertEquals(expectedDataDirectory, System.getProperty(SYNTHETIC_DATA_DIRECTORY_PROPERTY))
 
                 val disabled = manager.disable(PLUGIN_ID)
@@ -323,6 +444,9 @@ class PluginPackageStagerTest {
                 assertEquals(originalIdentity.instanceId, System.getProperty(SYNTHETIC_CLOSED_INSTANCE_PROPERTY))
                 val reenabled = manager.enable(PLUGIN_ID, fixture.expectation())
                 assertTrue(reenabled.installationIdentity.instanceId != originalIdentity.instanceId)
+                assertEquals(null, manager.activeInstallationId(originalIdentity))
+                assertEquals(installationId, manager.activeInstallationId(reenabled.installationIdentity))
+                assertEquals(reenabled.installationIdentity, manager.activeIdentity(PLUGIN_ID, installationId))
                 assertEquals(PluginInstanceAvailability.ACTIVE, reenabled.availability)
                 assertEquals("3", System.getProperty(SYNTHETIC_PREPARE_ATTEMPTS_PROPERTY))
                 assertEquals(
@@ -463,10 +587,11 @@ class PluginPackageStagerTest {
             signatureTransform: ((ByteArray) -> ByteArray)? = null,
             version: String = VERSION,
             entryClass: String = SYNTHETIC_ENTRY_CLASS,
+            hostApi: String = HOST_API,
         ): File {
             val declaredPluginJar = createPluginJar(payload)
             val actualPluginJar = createPluginJar(actualPayload)
-            val manifest = manifest(declaredPluginJar, path, version, entryClass)
+            val manifest = manifest(declaredPluginJar, path, version, entryClass, hostApi)
             val signature = Signature.getInstance("SHA256withRSA").run {
                 initSign(keyPair.private)
                 update(manifest.toByteArray(StandardCharsets.UTF_8))
@@ -488,7 +613,7 @@ class PluginPackageStagerTest {
             return File(active, "version.marker").apply { writeText("old-active-version") }
         }
 
-        private fun manifest(pluginJar: ByteArray, path: String, version: String, entryClass: String): String {
+        private fun manifest(pluginJar: ByteArray, path: String, version: String, entryClass: String, hostApi: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(pluginJar).toHex()
             return """
                 {
@@ -496,7 +621,7 @@ class PluginPackageStagerTest {
                   "publisherId": "$PUBLISHER_ID",
                   "pluginId": "$PLUGIN_ID",
                   "version": "$version",
-                  "hostApi": "$HOST_API",
+                  "hostApi": "$hostApi",
                   "abis": ["$ABI"],
                   "entryClass": "$entryClass",
                   "files": [{"path": "$path", "size": ${pluginJar.size}, "sha256": "$digest"}]
@@ -537,7 +662,7 @@ class PluginPackageStagerTest {
         const val PUBLISHER_ID = "official.example"
         const val PLUGIN_ID = "sample-plugin"
         const val VERSION = "1.2.3"
-        const val HOST_API = "host-api-test-1"
+        const val HOST_API = "elymbot-plugin-api-v2"
         const val ABI = "arm64-v8a"
         const val PLUGIN_JAR_PATH = "plugin.jar"
         const val LEGACY_ART_PROFILE_PATH = "oat/plugin.jar.cur.prof"

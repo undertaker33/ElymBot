@@ -33,3 +33,5 @@ dependencies {
     testImplementation(libs.kotlinx.serialization.json)
     testImplementation(libs.junit)
 }
+
+apply(from = rootProject.file("gradle/plugin-dex.gradle.kts"))
