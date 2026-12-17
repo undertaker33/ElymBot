@@ -57,6 +57,13 @@
 - `:app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain` 通过。`T04ScheduleMonitorIntegrationTest` 已编译并打入仪器测试 APK。
 - 设备测试需在临时用户的目标应用缓存目录注入当前 T04 定时插件包和对应公开 DER，并传入 `t04ScheduleProbe=true`。本轮未执行设备测试。
 
+## 2026-12-17 定时工具声明修复
+
+- 设备发现定时工具未进入宿主目录。插件现以工具源共用的 `elymbot.scheduled-tasks` 标识声明 `TASK_MANAGEMENT`。
+- Core 实际 `ToolQuery` 与工具执行测试核对声明关联、开启时间感知时创建和重放、关闭时返回 `precondition_missing` 且无变更。
+- `:plugins:scheduled-tasks:testDebugUnitTest --offline --console=plain` 通过。该回归使用合成宿主策略，正式宿主的设备验证仍待新版插件。
+- `T04ScheduleMonitorIntegrationTest` 通过 `t04ScheduleVersion` 参数核对 `0.3.0-t04.3`。需重新签名并注入此版本插件及对应公开 DER。
+
 ## 独立复审（2026-12-17）
 
 复审确认监控处理已移除 100 条截断，混合回执保留已有结果并标记可重试动作；实际发送端仍须联验严格按动作标识执行，设备及端到端证据待补。本次未运行测试。
@@ -64,3 +71,7 @@
 ## 独立复审补充（2026-12-17）
 
 静态复审合成仪器测试：经过签名定时插件和 ScheduledTaskHost，但监控检查、授权和动作回执由测试回调模拟；不证明真实平台授权、实际发送或自然唤醒。当前尚未执行设备测试，不勾选相关项。本次未运行构建或设备测试。
+
+## 独立审查补充（2026-12-17）
+
+独立静态复审：定时插件 v2 的 TASK_MANAGEMENT 声明与工具 ID 一致，沿用宿主来源、时间及执行授权；探针要求显式传入 0.3.0-t04.3 并由宿主验签。未发现阻止该插件提交的问题。探针的设备执行结果仍待记录，模拟回执不等于真实外发。本次未运行测试。

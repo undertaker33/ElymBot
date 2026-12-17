@@ -4,6 +4,8 @@ import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.PluginEntrypoint
 import com.elymbot.core.contract.PluginHandle
 import com.elymbot.core.contract.PluginHostContext
+import com.elymbot.core.contract.PluginToolAccess
+import com.elymbot.core.contract.PluginToolDeclaration
 import com.elymbot.core.contract.ScheduledTask
 import com.elymbot.core.contract.ScheduledTaskState
 import com.elymbot.core.contract.ScheduledTaskMonitorCheck
@@ -79,6 +81,7 @@ import java.util.UUID
 
 private const val MAIN_SESSION_ID = "main"
 private const val APP_USER_ID = "local-user"
+private const val SCHEDULED_TASKS_TOOL_ID = "elymbot.scheduled-tasks"
 
 /** Public no-argument entrypoint declared by the signed plugin package manifest. */
 class ScheduledTasksPluginEntrypoint : PluginEntrypoint {
@@ -104,6 +107,7 @@ internal class ScheduledTasksPluginHandleImpl(
     private val confirmationRevision = MutableStateFlow(0L)
 
     override val toolSources: List<ToolSource> = listOf(ScheduledTasksToolSource(this, systemZoneIdProvider))
+    override val toolDeclarations = listOf(PluginToolDeclaration(SCHEDULED_TASKS_TOOL_ID, PluginToolAccess.TASK_MANAGEMENT))
 
     override suspend fun snapshot(
         access: ScheduledTaskAccessContext,
@@ -1004,7 +1008,7 @@ private class ScheduledTasksToolSource(
     private val systemZoneIdProvider: () -> ZoneId,
 ) : ToolSource {
     override val definition = ToolDefinition(
-        id = "elymbot.scheduled-tasks",
+        id = SCHEDULED_TASKS_TOOL_ID,
         name = "ScheduledTasks",
         description = "For the App main session or the bound owner's private QQ conversation. list is read-only and returns the current local time and time zone. Authorized changes apply directly; reply from the action result and do not poll with list.",
         parametersJsonSchema = PARAMETERS_SCHEMA,

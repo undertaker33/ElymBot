@@ -187,8 +187,10 @@ class T04ScheduleMonitorIntegrationTest {
             val artifacts = File(base.cacheDir, "t04-scheduled-probe")
             val key = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(File(artifacts, "probe-publisher-public.der").readBytes()))
             manager.restore { null }
+            val version = requireNotNull(InstrumentationRegistry.getArguments().getString("t04ScheduleVersion"))
+            check(version == "0.3.0-t04.3") { "Unexpected scheduled task probe version." }
             manager.install(File(artifacts, "scheduled-tasks-probe.elymbot-plugin"), PluginPackageExpectation(
-                "elymbot", "scheduled-tasks", "0.3.0-t04.1", "elymbot-plugin-api-v2",
+                "elymbot", "scheduled-tasks", version, "elymbot-plugin-api-v2",
                 setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"), key,
             ))
             val repository = ElymBotDataRepository(context, database)

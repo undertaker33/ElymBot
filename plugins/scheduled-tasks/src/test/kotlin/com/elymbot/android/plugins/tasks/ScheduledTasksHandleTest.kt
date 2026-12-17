@@ -430,6 +430,11 @@ class ScheduledTasksHandleTest {
         val repository = InMemoryScheduledTaskRepository()
         val handle = handle(repository)
         val source = handle.toolSources.single()
+        assertEquals("elymbot.scheduled-tasks", source.definition.id)
+        assertEquals(source.definition.id, handle.toolDeclarations.single().toolId)
+        assertEquals(com.elymbot.core.contract.PluginToolAccess.TASK_MANAGEMENT, handle.toolDeclarations.single().access)
+        var timeAwarenessEnabled = true
+        var disabledStep = 0
         val appRoute = MessageRoute("app", "main", actorId = "local-user")
         val observedOrigins = mutableListOf<String>()
         val toolAccessPolicy = object : ToolAccessPolicy {
@@ -437,6 +442,7 @@ class ScheduledTasksHandleTest {
                 ToolRegistrationOwner.Host -> true
                 is ToolRegistrationOwner.Plugin ->
                     owner.installation == identity &&
+                        handle.toolDeclarations.any { it.toolId == source.definition.id && it.access == com.elymbot.core.contract.PluginToolAccess.TASK_MANAGEMENT } &&
                         context.scope == ToolScope.MAIN_SESSION &&
                         context.sessionId == "main" &&
                         context.inputMessage?.origin == appRoute &&
@@ -451,7 +457,7 @@ class ScheduledTasksHandleTest {
                 if (owner is ToolRegistrationOwner.Plugin) {
                     observedOrigins += context.scheduledTaskManagementOrigin?.name ?: "missing"
                 }
-                return allowed(owner, context)
+                return allowed(owner, context) && (owner == ToolRegistrationOwner.Host || timeAwarenessEnabled)
             }
 
             override suspend fun authorize(
@@ -461,6 +467,9 @@ class ScheduledTasksHandleTest {
             ): ToolAccessDecision {
                 if (owner is ToolRegistrationOwner.Plugin) {
                     observedOrigins += context.scheduledTaskManagementOrigin?.name ?: "missing"
+                }
+                if (owner is ToolRegistrationOwner.Plugin && allowed(owner, context) && !timeAwarenessEnabled) {
+                    return ToolAccessDecision.Rejected(ToolAccessDenial.PRECONDITION_MISSING)
                 }
                 return if (allowed(owner, context)) {
                     ToolAccessDecision.Allowed
@@ -494,6 +503,20 @@ class ScheduledTasksHandleTest {
             )
 
             override suspend fun complete(request: ModelRequest): ModelResponse {
+                if (!timeAwarenessEnabled) {
+                    return when (disabledStep++) {
+                        0 -> {
+                            assertTrue(request.tools.none { it.name == "ScheduledTasks" })
+                            toolResponse("disabled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
+                        }
+                        1 -> {
+                            assertTrue(toolResultText(request, "disabled-query").contains("precondition_missing"))
+                            assertTrue(request.tools.none { it.name == "ScheduledTasks" })
+                            ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                        }
+                        else -> error("Unexpected disabled-tool model request")
+                    }
+                }
                 val step = modelCallIndex++ % 6
                 return when (step) {
                     0 -> {
@@ -617,6 +640,10 @@ class ScheduledTasksHandleTest {
         assertEquals(2, modelCallIndex / 6)
         assertTrue(observedOrigins.isNotEmpty())
         assertTrue(observedOrigins.all { it == ScheduledTaskManagementOrigin.APP_MAIN.name })
+        timeAwarenessEnabled = false
+        runTurn()
+        assertEquals(2, disabledStep)
+        assertEquals(savedState, repository.snapshot())
     }
 
     @Test
