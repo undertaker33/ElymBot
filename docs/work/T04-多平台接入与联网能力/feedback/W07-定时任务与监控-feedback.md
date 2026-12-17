@@ -75,3 +75,14 @@
 ## 独立审查补充（2026-12-17）
 
 独立静态复审：定时插件 v2 的 TASK_MANAGEMENT 声明与工具 ID 一致，沿用宿主来源、时间及执行授权；探针要求显式传入 0.3.0-t04.3 并由宿主验签。未发现阻止该插件提交的问题。探针的设备执行结果仍待记录，模拟回执不等于真实外发。本次未运行测试。
+
+## T04.18–20 独立证据核对（2026-12-17）
+
+合并 29 项插件 JVM、第六轮正式面板升级保留及重启、第七轮签名 .3 宿主合成测试 3/3 后，三项仍有原文场景未定位完整证据：18 的对话创建修改及重启组合；19 的错误与失权分列、实际模型零调用及动作中断恢复；20 的持续监控成功后继续、到期停止和获授权 Agent 仅结束指定任务。暂不勾选。自然唤醒尝试未唤醒，主动对照已分开记录；19 原文要求分别记录，不将某 ROM 自然唤醒成功另设为勾选条件。本次未运行测试或设备。
+
+## T04.18–20 补验与结论（2026-12-17）
+
+- T04.18　`ScheduledTasksHandleTest.hostStampedAppMainRunsToolQueryJsonActionsAndRequestReplayThroughCore` 经 Core 工具查询、创建、修改及重放。`ScheduledTaskAcceptanceTest.dialogueMutationsReopenToTheSamePanelStateAndRejectStaleOrUntrustedRequests` 经宿主签发的对话来源写入文件，重开后面板与查询一致。旧修订、重复请求冲突、非管理来源和关闭时间感知分别被拒绝。结合第六轮正式面板升级保留及重启、P01 独立签名包验证，满足本项。
+- T04.19　`ScheduledTaskAcceptanceTest.noChangeAndQueryFailureAdmitNoModelWorkAndRevocationIsDistinct` 检查旧内容、无变化及网络失败不产生运行，合成分发器的模型网关调用为零，新增内容正例调用一次。网络失败保留原因，失权进入依赖缺失。`continuousMonitorSurvivesSuccessAndInterruptedBatchDoesNotReplayDeliveredContent` 检查成功后持续监控、批内中断重开和去重。`ScheduledTaskMonitorLifecycleTest` 检查未知回执核实、部分失败重试及超限分页。第七轮签名 .3 宿主合成设备测试 3/3 通过。自然唤醒未执行成功验证，主动触发对照单列，模拟 Worker 回调不证明自然唤醒。
+- T04.20　`ScheduledTaskMonitorLifecycleTest` 覆盖单次成功判据、限次失败计数、复启保留历史和暂停不复活。`ScheduledTaskAcceptanceTest.expiryStopsSchedulingAndAgentCompletionRequiresTheSpecifiedTasksCondition` 覆盖日期截止和授权 Agent 仅完成指定任务。手动运行不计计划次数，空检查不增加计数。
+- `:plugins:scheduled-tasks:testDebugUnitTest --offline --console=plain` 通过，33 项零失败。首轮日期测试错误假定下次触发为午夜，修正后核对末次计划与午夜截止，复验通过。新增实现保存网络查询失败原因，后续有效检查清除原因。上述模型网关、平台回执均为合成测试；真实平台授权和发送仍按平台工作包验收。

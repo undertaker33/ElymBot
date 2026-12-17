@@ -154,7 +154,7 @@ internal class ScheduledTaskScheduler(
                 val updated = task.copy(lastCheckedAt = now, updatedAt = now,
                     state = if (denied) ScheduledTaskState.DEPENDENCY_MISSING else task.state,
                     enabled = if (denied) false else task.enabled,
-                    dependencyReason = if (denied) result.reason.name else task.dependencyReason)
+                    dependencyReason = result.reason.name)
                 return@transact state.copy(tasks = state.tasks + (task.id to updated)) to Unit
             }
             // A successful check while unavailable establishes a fresh baseline after host reauthorization.

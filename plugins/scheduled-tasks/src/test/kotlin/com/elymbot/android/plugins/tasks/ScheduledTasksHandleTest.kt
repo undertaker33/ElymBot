@@ -517,7 +517,7 @@ class ScheduledTasksHandleTest {
                         else -> error("Unexpected disabled-tool model request")
                     }
                 }
-                val step = modelCallIndex++ % 6
+                val step = modelCallIndex++ % 7
                 return when (step) {
                     0 -> {
                         assertTrue(request.tools.any { it.name == "ToolQuery" })
@@ -561,13 +561,20 @@ class ScheduledTasksHandleTest {
                         val result = Json.parseToJsonElement(toolResultText(request, "create-call")).jsonObject
                         assertEquals("SAVED", result.getValue("status").jsonPrimitive.content)
                         val task = result.getValue("task").jsonObject
-                        assertEquals("Created through Core", task.getValue("title").jsonPrimitive.content)
+                        assertEquals(if (savedTaskIds.isEmpty()) "Created through Core" else "Updated through Core",
+                            task.getValue("title").jsonPrimitive.content)
                         val taskId = task.getValue("id").jsonPrimitive.content
                         if (savedTaskIds.isEmpty()) {
                             savedTaskIds += taskId
                         } else {
                             assertEquals("The replay must return the original task ID", savedTaskIds.single(), taskId)
                         }
+                        toolResponse("update-call", "ScheduledTasks", """{"action":"update","taskId":"$taskId","expectedRevision":1,"title":"Updated through Core","prompt":"Updated task","startLocalDateTime":"2026-11-24T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"}}""")
+                    }
+                    5 -> {
+                        val result = Json.parseToJsonElement(toolResultText(request, "update-call")).jsonObject
+                        assertEquals("SAVED", result.getValue("status").jsonPrimitive.content)
+                        assertEquals("Updated through Core", result.getValue("task").jsonObject.getValue("title").jsonPrimitive.content)
                         toolResponse(
                             "reply-call",
                             "reply",
@@ -637,7 +644,7 @@ class ScheduledTasksHandleTest {
         runTurn()
 
         assertEquals("The same Core tool call must replay without mutating stored task state", savedState, repository.snapshot())
-        assertEquals(2, modelCallIndex / 6)
+        assertEquals(2, modelCallIndex / 7)
         assertTrue(observedOrigins.isNotEmpty())
         assertTrue(observedOrigins.all { it == ScheduledTaskManagementOrigin.APP_MAIN.name })
         timeAwarenessEnabled = false
