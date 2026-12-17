@@ -386,7 +386,7 @@ interface ReplyDeliveryDao {
             AND delivery.status = 'DELIVERED'
             AND delivery.remoteMessageId IS NOT NULL
             AND LENGTH(TRIM(delivery.remoteMessageId)) > 0
-            AND messages.category = 'OUTBOX'
+            AND messages.category IN ('OUTBOX', 'PROJECTED_REPLY')
             AND delivery.pluginId = :pluginId
             AND delivery.installationInstanceId = :installationInstanceId
             AND delivery.channelId = :channelId
@@ -403,7 +403,7 @@ interface ReplyDeliveryDao {
                     AND candidate.status = 'DELIVERED'
                     AND candidate.remoteMessageId IS NOT NULL
                     AND LENGTH(TRIM(candidate.remoteMessageId)) > 0
-                    AND candidateMessage.category = 'OUTBOX'
+                    AND candidateMessage.category IN ('OUTBOX', 'PROJECTED_REPLY')
                     AND candidate.pluginId = :pluginId
                     AND candidate.installationInstanceId = :installationInstanceId
                     AND candidate.channelId = :channelId

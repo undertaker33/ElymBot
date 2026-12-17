@@ -53,3 +53,12 @@
 - 单列 `QqPlatformRuntimeMonitorTest.nativeInitializationWaitsForNaturalQrAndHasAnAbsoluteBound` 与 `outboundRequiresTheVerifiedConnectionForRepliesAndManagement`，两项通过。登录节流使用测试可控时钟，验证自然二维码、绝对时限、连接身份和不自动发送管理命令。
 - 主树离线执行 `:app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :plugins:qq:assembleDebug` 成功，耗时 52 秒。构建证据覆盖 App、仪器测试 APK 和 QQ Android 库，签名插件及设备行为由后续步骤验证。
 - QQ Monitor 全类单列复验正在运行。真实服务与用户验收仍待执行。
+
+### Monitor 全类单列
+
+- 全类运行超过一分钟后按总控要求停止，未获得完整结果。线程栈两次采样分别位于 `connectedMonitorUsesHeartbeatDisconnectAndGuestExitEventsInsteadOfLoginPolling` 和 `slowFirstPreparationWaitsForServiceAndNetworkRecoveryThenShowsQr`，显示测试在不同用例推进。前者的 WebSocket 测试 responder 在阻塞读。后者使用模拟准备时钟并等待真实登录节流。具体耗时原因与全类结论尚未验证，已释放 Wrapper。
+
+## 设备准备与补拉复验（2026-12-17）
+
+- 魅族 20 Pro、Flyme Android 16。新建独立完整次用户并仅对其关闭自动旋转，切换后核实竖屏。主树 Debug 与测试 APK 摘要前缀 F59719BB397A、75E43C8575DF，按 W10 分用户仪器命令执行 session.T04PlatformHostTest，16/17。原两个补拉准入步骤通过，pauseSurvivesServiceRestartAndBackfillDoesNotTrigger 第 452 行期望新投递边界后拒绝旧版本，清除应用数据后单项复测仍失败。两包已清除数据并卸载。
+- 核对受限 Alpha Debug 0.4.0-alpha.1-debug（9）完整 SHA-256 与交付记录一致，前缀 A244C4733F58。仅在临时用户安装受限版。冷启后创建测试人格，在插件页安装定时与联网 0.3.0-t04.4。配置 → 模型 → 添加模型服务 → 自定义，保存临时回环服务，再从文本对话选择并回读。仅新增本次专用回环转发，未覆盖既有映射。QQ 首次安装提示账号风险，暂未确认或登录。上述为登录前准备，不计真实平台验收。

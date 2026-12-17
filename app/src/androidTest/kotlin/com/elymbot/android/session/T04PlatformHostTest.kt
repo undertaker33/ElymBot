@@ -432,16 +432,37 @@ class T04PlatformHostTest {
             sink = fixture.sink()
             fixture.awaitAccount(fixture.envelope(route, "paused", "PAUSED_AFTER_RESTART"), sink)
             assertEquals(count, fixture.gateway.requests.size)
-            val policy = requireNotNull(policies.read(fixture.identity, "account"))
             val backfill = fixture.envelope(route, "backfill", "BACKFILL_MARKER")
                 .copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
-            assertEquals(PlatformInboundResult.Accepted, sink.acceptBackfill(backfill, policy.revision.toString()))
+            val resolver = fixture.historyResolver(policies)
+            val snapshot = resolver.historyScopeSnapshot()
+            assertTrue("Owner private route must be in history scope",
+                snapshot.scopes.any { it.route == route && it.historyVisibility == PlatformHistoryVisibility.PRIVATE })
+            assertEquals(PlatformInboundResult.Accepted, sink.acceptBackfill(backfill, snapshot.policyRevision))
+            assertEquals(PlatformInboundResult.Duplicate, sink.acceptBackfill(backfill, snapshot.policyRevision))
             assertEquals(count, fixture.gateway.requests.size)
             assertEquals(PlatformUiActionResult.Completed, fixture.service.resumePlatformHosting("main", fixture.identity, route))
             assertEquals(count, fixture.gateway.requests.size)
+            val remoteId = "remote-${fixture.handle.sent.size + 1}"
             assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(route, "new", "NEW_AFTER_RESUME")))
             fixture.awaitRequest("NEW_AFTER_RESUME", "new request after resume")
-            assertEquals(PlatformInboundResult.Duplicate, sink.acceptBackfill(backfill, policy.revision.toString()))
+            fixture.awaitStage("new response projected") {
+                fixture.database.openHelper.readableDatabase.query(
+                    "SELECT 1 FROM reply_deliveries d JOIN messages m ON m.id = d.messageId " +
+                        "WHERE d.remoteMessageId = ? AND d.status = 'DELIVERED' AND m.category = 'PROJECTED_REPLY'",
+                    arrayOf(remoteId),
+                ).use { it.moveToFirst() }
+            }
+            fixture.awaitStage("new delivery changes history boundary") {
+                val latest = resolver.historyScopeSnapshot()
+                latest.policyRevision != snapshot.policyRevision &&
+                    latest.scopes.any { it.route == route && it.lastOwnReplyMessageId == remoteId }
+            }
+            val latest = resolver.historyScopeSnapshot()
+            assertEquals(remoteId, latest.scopes.single { it.route == route }.lastOwnReplyMessageId)
+            assertTrue("Old history revision must be rejected after a new delivery boundary",
+                sink.acceptBackfill(backfill, snapshot.policyRevision) is PlatformInboundResult.Rejected)
+            assertEquals(PlatformInboundResult.Duplicate, sink.acceptBackfill(backfill, latest.policyRevision))
         } finally {
             fixture.close()
         }
@@ -616,9 +637,17 @@ class T04PlatformHostTest {
             }
             val sink = fixture.sink()
             val group = fixture.route(PlatformMessageScene.GROUP, "other").copy(conversationId = "group")
-            val revision = requireNotNull(policies.read(fixture.identity, "account")).revision.toString()
+            fixture.awaitAccount(fixture.envelope(group, "live-context", "GROUP_LIVE_CONTEXT")
+                .copy(processing = PlatformInboundProcessing.CONTEXT_ONLY), sink)
+            val snapshot = fixture.historyResolver(policies).historyScopeSnapshot()
+            assertTrue("Public group must have a verified history binding", snapshot.scopes.any {
+                it.route == group.copy(actorId = null) && it.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC
+            })
+            val revision = snapshot.policyRevision
             val history = fixture.envelope(group, "backfill", "GROUP_BACKFILL")
                 .copy(processing = PlatformInboundProcessing.CONTEXT_ONLY, historyVisibility = PlatformHistoryVisibility.GROUP_PUBLIC)
+            assertTrue("Stale history revision must be rejected",
+                sink.acceptBackfill(history, "platform-history:stale") is PlatformInboundResult.Rejected)
             assertEquals(PlatformInboundResult.Accepted, sink.acceptBackfill(history, revision))
             assertEquals(PlatformInboundResult.Duplicate, sink.acceptBackfill(history, revision))
             assertEquals(AgentExecutionPhase.WAITING_FOR_ANSWER, fixture.service.executionSnapshots.first()["main"]?.phase)
@@ -971,6 +1000,9 @@ class T04PlatformHostTest {
     ) {
         val identity = ToolInstallationIdentity("fixture", "installation")
         fun sink() = service.HostPlatformInboundSink(identity, handle.platformId, handle.state)
+        fun historyResolver(policies: PlatformAccountPolicyStore) = PlatformHistoryScopeResolver(
+            identity, handle.platformId, database, policies, handle.state, access::isActive,
+        )
         suspend fun restart() {
             scope.cancel()
             scope.coroutineContext[Job]?.join()
