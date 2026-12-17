@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.android.data.*
 import com.elymbot.android.ui.PlatformUiActionResult
 import com.elymbot.android.ui.UiServiceException
+import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.command.DefaultSlashCommandParser
 import com.elymbot.core.context.ContextCompiler
@@ -20,6 +21,11 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -403,7 +409,8 @@ class T04PlatformHostTest {
             val current = requireNotNull(policies.read(fixture.identity, "account"))
             assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
                 "main", fixture.identity, "account", current.revision,
-                current.settings.copy(type = PlatformAccountType.SHARED, hosting = PlatformHostingSettings(PlatformHostingMode.ALWAYS)), false,
+                current.settings.copy(type = PlatformAccountType.SHARED,
+                    hosting = PlatformHostingSettings(PlatformHostingMode.ALWAYS, humanPauseMillis = 120_000)), false,
             ))
             val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
             var sink = fixture.sink()
@@ -417,6 +424,10 @@ class T04PlatformHostTest {
             assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply("main", source.id, target, "RESTART_MANUAL"))
             fixture.awaitDelivery("RESTART_MANUAL", "DELIVERED", "manual reply before restart")
             val count = fixture.gateway.requests.size
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+            assertTrue("Disconnected input must be rejected",
+                sink.accept(fixture.envelope(route, "offline", "OFFLINE")) is PlatformInboundResult.Rejected)
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account")
             fixture.restart()
             sink = fixture.sink()
             fixture.awaitAccount(fixture.envelope(route, "paused", "PAUSED_AFTER_RESTART"), sink)
@@ -455,6 +466,14 @@ class T04PlatformHostTest {
             fixture.awaitDelivery("fixture response", "DELIVERED", "first receipt committed")
             assertEquals(PlatformInboundResult.Duplicate, sink.accept(echo))
             assertEquals(PlatformInboundResult.Duplicate, sink.accept(echo))
+            for (wrong in listOf(
+                owner.copy(actorId = "account", conversationId = "private:other"),
+                owner.copy(actorId = "account", accountId = "other-account"),
+                owner.copy(actorId = "account", installationIdentity = ToolInstallationIdentity("fixture", "other-install")),
+            )) {
+                assertTrue("Echo from a different target, account or installation must be rejected",
+                    sink.accept(echo.copy(message = echo.message.copy(origin = wrong))) is PlatformInboundResult.Rejected)
+            }
             fixture.gateway.replyArguments = """{"messages":[{"text":"UNKNOWN_RESPONSE"}]}"""
             fixture.handle.results.add(PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
             assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(owner, "second", "SECOND_INBOUND")))
@@ -466,6 +485,37 @@ class T04PlatformHostTest {
             assertEquals(2, fixture.handle.sent.size)
         } finally {
             release.complete(Unit)
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun onlyBoundOwnerCanContinuePausedAppTurn() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            fixture.gateway.holdMarker = "PRIVATE_APP_TURN"
+            fixture.service.send("main", "PRIVATE_APP_TURN", null)
+            fixture.awaitRequest("PRIVATE_APP_TURN", "initial App request")
+            fixture.awaitStage("App pause available") { fixture.service.conversation("main").first().canPauseTurn }
+            fixture.service.pauseTurn("main")
+            fixture.awaitStage("App turn paused") { fixture.service.conversation("main").first().canResumeTurn }
+            fixture.gateway.release.complete(Unit)
+            val sink = fixture.sink()
+            val other = fixture.route(PlatformMessageScene.PRIVATE, "other")
+            fixture.awaitAccount(fixture.envelope(other, "other-continue", "继续"), sink)
+            val owner = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val paused = fixture.database.turnDao().latest("main") ?: error("Missing paused turn")
+            assertNull("Other actor cannot take over the App turn",
+                fixture.database.platformRouteDao().ownerTakeover("main", paused.sequence, paused.executionId, paused.attemptId))
+            assertTrue(fixture.service.conversation("main").first().canResumeTurn)
+            fixture.awaitAccount(fixture.envelope(owner, "owner-continue", "继续"), sink)
+            fixture.awaitStage("bound owner resumed the original turn") {
+                fixture.database.platformRouteDao().ownerTakeover("main", paused.sequence, paused.executionId, paused.attemptId) != null
+            }
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(fixture.envelope(owner, "owner-continue", "继续")))
+            assertEquals(paused.sequence, fixture.database.turnDao().latest("main")?.sequence)
+        } finally {
+            fixture.gateway.release.complete(Unit)
             fixture.close()
         }
     }
@@ -614,6 +664,209 @@ class T04PlatformHostTest {
         }
     }
 
+    @Test
+    fun historyToolCannotReadPrivateMaterialFromPublicOrOtherActor() = runBlocking {
+        val fixture = Fixture.create(checkToolAccess = true)
+        try {
+            fixture.gateway.probeHistory = true
+            fixture.service.send("main", "PRIVATE_HISTORY_SENTINEL", null)
+            fixture.awaitStage("private seed turn") {
+                fixture.database.turnDao().observeForSession("main").first().any { it.status == "COMPLETED" }
+            }
+            val reference = fixture.results.persist("main", "PRIVATE_RESULT_SENTINEL")
+            fixture.gateway.probeReference = reference.ref
+            fixture.service.send("main", "READ_PRIVATE", null)
+            suspend fun toolResult(probe: String): String {
+                fixture.awaitStage("history tool result for $probe") {
+                    fixture.gateway.requests.any { request ->
+                        request.messages.any { it.role == ModelRole.TOOL && it.toolCallId == probe }
+                    }
+                }
+                val request = fixture.gateway.requests.first { r ->
+                    r.messages.any { it.role == ModelRole.TOOL && it.toolCallId == probe }
+                }
+                return request.messages.last { it.role == ModelRole.TOOL && it.toolCallId == probe }
+                    .content.filterIsInstance<ModelContentPart.Text>().joinToString("") { it.value }
+            }
+            fun jsonOrNull(text: String): JsonObject? = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
+            fun historyRecords(text: String) = requireNotNull(jsonOrNull(text)) { "HistoryRead must return a scoped JSON page" }
+                .also { assertEquals("current", it.getValue("sessionScope").jsonPrimitive.content) }
+                .getValue("records").jsonArray.map { it.jsonObject.getValue("text").jsonPrimitive.content }
+            assertTrue("Private read must establish the sentinel in a tool result",
+                historyRecords(toolResult("probe-READ_PRIVATE")).any { it.contains("PRIVATE_HISTORY_SENTINEL") })
+            assertTrue("Private result must be readable in its own session",
+                toolResult("result-READ_PRIVATE").contains("PRIVATE_RESULT_SENTINEL"))
+            fixture.awaitStage("private read turn completed") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 2
+            }
+            val sink = fixture.sink()
+            val comment = fixture.route(PlatformMessageScene.COMMENT, "owner")
+            fixture.awaitAccount(fixture.envelope(comment, "restricted", "READ_RESTRICTED", true), sink)
+            val restricted = toolResult("probe-READ_RESTRICTED")
+            assertTrue("First restricted public history must be empty", historyRecords(restricted).isEmpty())
+            val restrictedResult = toolResult("result-READ_RESTRICTED")
+            assertNull("Restricted result read must not return a result page", jsonOrNull(restrictedResult)?.get("ref"))
+            assertFalse("Restricted result read leaked private output", restrictedResult.contains("PRIVATE_RESULT_SENTINEL"))
+            fixture.awaitStage("restricted turn completed") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 3
+            }
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision, current.settings, true,
+            ))
+            fixture.awaitAccount(fixture.envelope(comment, "full", "READ_FULL", true), sink)
+            val full = toolResult("probe-READ_FULL")
+            assertNull("Full context must not return a private history page", jsonOrNull(full)?.get("records"))
+            assertFalse("Public source cannot invoke private history even with full context", full.contains("PRIVATE_HISTORY_SENTINEL"))
+            val fullResult = toolResult("result-READ_FULL")
+            assertNull("Full context cannot grant result readback", jsonOrNull(fullResult)?.get("ref"))
+            assertFalse(fullResult.contains("PRIVATE_RESULT_SENTINEL"))
+            fixture.awaitStage("full turn completed") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 4
+            }
+            val latest = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", latest.revision,
+                latest.settings.copy(publicContext = PlatformPublicContext.Restricted), false,
+            ))
+            fixture.awaitAccount(fixture.envelope(comment, "restricted-again", "READ_AGAIN", true), sink)
+            val againRecords = historyRecords(toolResult("probe-READ_AGAIN"))
+            assertTrue("Re-restricted history leaked private text", againRecords.none { it.contains("PRIVATE_HISTORY_SENTINEL") })
+            assertFalse("Re-restricted result read leaked private output", toolResult("result-READ_AGAIN").contains("PRIVATE_RESULT_SENTINEL"))
+            fixture.awaitStage("re-restricted turn completed") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 5
+            }
+            requireNotNull(fixture.permissions).set(
+                ToolPermissionKey("core.history-read", ToolPermissionSource.PLATFORM_OTHER), ToolPermissionLevel.DENY,
+            )
+            fixture.awaitAccount(fixture.envelope(comment, "denied", "READ_DENIED", true), sink)
+            val denied = toolResult("probe-READ_DENIED")
+            assertNull("Revoked history permission must not return a page", jsonOrNull(denied)?.get("records"))
+            assertFalse(denied.contains("PRIVATE_HISTORY_SENTINEL"))
+            fixture.awaitStage("revoked history turn completed") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 6
+            }
+            requireNotNull(fixture.permissions).set(
+                ToolPermissionKey("core.history-read", ToolPermissionSource.PLATFORM_OTHER), ToolPermissionLevel.ALLOW,
+            )
+            val other = fixture.route(PlatformMessageScene.PRIVATE, "other")
+            fixture.awaitAccount(fixture.envelope(other, "other", "READ_OTHER"), sink)
+            assertTrue("Other actor's history leaked main history",
+                historyRecords(toolResult("probe-READ_OTHER")).none { it.contains("PRIVATE_HISTORY_SENTINEL") })
+            assertFalse("Other actor's result read leaked main output", toolResult("result-READ_OTHER").contains("PRIVATE_RESULT_SENTINEL"))
+            val completedBefore = fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" }
+            val secondThread = comment.copy(threadId = "other-thread")
+            fixture.awaitAccount(fixture.envelope(comment, "scope-first", "FIRST_SCOPE_MARKER", true), sink)
+            fixture.awaitStage("first public scope completed") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } > completedBefore
+            }
+            fixture.awaitAccount(fixture.envelope(secondThread, "scope-second", "SECOND_SCOPE_MARKER", true), sink)
+            fixture.awaitStage("second public scope completed") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } > completedBefore + 1
+            }
+            fixture.awaitAccount(fixture.envelope(comment, "scope-read", "READ_SCOPE", true), sink)
+            val scopedRecords = historyRecords(toolResult("probe-READ_SCOPE"))
+            assertTrue("Same public thread must retain its history", scopedRecords.any { it.contains("FIRST_SCOPE_MARKER") })
+            assertTrue("Other thread and private history must stay excluded",
+                scopedRecords.none { it.contains("SECOND_SCOPE_MARKER") || it.contains("PRIVATE_HISTORY_SENTINEL") })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun manualEchoBeforeAndAfterReceiptProjectsOnlyOnce() = runBlocking {
+        val fixture = Fixture.create()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision,
+                current.settings.copy(type = PlatformAccountType.SHARED, hosting = PlatformHostingSettings(PlatformHostingMode.MANUAL)), false,
+            ))
+            val sink = fixture.sink()
+            val owner = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            fixture.awaitAccount(fixture.envelope(owner, "source", "MANUAL_ECHO_SOURCE"), sink)
+            val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, owner, false), "source"))
+            val target = requireNotNull(withTimeoutOrNull(15_000) {
+                fixture.service.manualReplyTarget(source.sessionId, source.id).first { it != null }
+            })
+            fixture.handle.sendGate = entered to release
+            assertTrue(fixture.service.sendManualReply(source.sessionId, source.id, target.copy(messageId = "wrong"), "INVALID") is PlatformUiActionResult.Rejected)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(source.sessionId, source.id, target, "MANUAL_ECHO_TEXT"))
+            assertNotNull("Manual send did not start", withTimeoutOrNull(15_000) { entered.await(); true })
+            val echo = fixture.envelope(owner.copy(actorId = "account"), "remote-1", "MANUAL_ECHO_TEXT")
+                .copy(authorship = PlatformMessageAuthorship.AGENT_ECHO)
+            assertTrue("Unconfirmed manual echo must not be accepted", sink.accept(echo) is PlatformInboundResult.Rejected)
+            fixture.handle.sendGate = null
+            release.complete(Unit)
+            fixture.awaitDelivery("MANUAL_ECHO_TEXT", "DELIVERED", "manual receipt committed")
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(echo))
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(echo))
+            for (wrong in listOf(
+                owner.copy(actorId = "account", conversationId = "private:other"),
+                owner.copy(actorId = "account", accountId = "other-account"),
+                owner.copy(actorId = "account", installationIdentity = ToolInstallationIdentity("fixture", "other-install")),
+            )) {
+                assertTrue("Manual echo from a different target, account or installation must be rejected",
+                    sink.accept(echo.copy(message = echo.message.copy(origin = wrong))) is PlatformInboundResult.Rejected)
+            }
+            assertEquals(0, fixture.gateway.requests.size)
+            assertEquals(1, fixture.handle.sent.size)
+            val count = fixture.database.openHelper.readableDatabase.query(
+                "SELECT COUNT(*) FROM messages WHERE sessionId = ? AND role = 'ASSISTANT' AND text = ?",
+                arrayOf(source.sessionId, "MANUAL_ECHO_TEXT"),
+            ).use { cursor -> check(cursor.moveToFirst()); cursor.getInt(0) }
+            assertEquals("Manual reply must be projected once", 1, count)
+            val policy = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", policy.revision, policy.settings.copy(rules = PlatformAdmissionRules()), false,
+            ))
+            assertTrue(fixture.service.sendManualReply(source.sessionId, source.id, target, "STALE") is PlatformUiActionResult.Rejected)
+            assertEquals(1, fixture.handle.sent.size)
+        } finally {
+            release.complete(Unit)
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun communityFollowUpRequiresBotReplyNotManualReply() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val sink = fixture.sink()
+            val route = fixture.route(PlatformMessageScene.COMMENT, "owner")
+            fixture.awaitAccount(fixture.envelope(route, "root", "COMMUNITY_ROOT", true), sink)
+            fixture.awaitDelivery("fixture response", "DELIVERED", "bot community reply")
+            val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route, false), "root"))
+            val target = requireNotNull(withTimeoutOrNull(15_000) {
+                fixture.service.manualReplyTarget(source.sessionId, source.id).first { it != null }
+            })
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.sendManualReply(source.sessionId, source.id, target, "MANUAL_COMMUNITY"))
+            fixture.awaitDelivery("MANUAL_COMMUNITY", "DELIVERED", "manual community reply")
+            assertEquals(2, fixture.handle.sent.size)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.resumePlatformHosting("main", fixture.identity, route))
+            val manualFollow = fixture.envelope(route, "manual-follow", "NO_MENTION").let {
+                it.copy(message = it.message.copy(reference = MessageReference(route, "remote-2", "root")))
+            }
+            assertTrue("A manual reply cannot authorize a Bot continuation", sink.accept(manualFollow) is PlatformInboundResult.Rejected)
+            val botFollow = fixture.envelope(route, "bot-follow", "BOT_CONTINUATION").let {
+                it.copy(message = it.message.copy(reference = MessageReference(route, "remote-1", "root")))
+            }
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(botFollow))
+            fixture.awaitRequest("BOT_CONTINUATION", "bot community continuation")
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(botFollow))
+        } finally {
+            fixture.close()
+        }
+    }
+
     private class RecordingHandle : PlatformPluginHandle {
         val account = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"))
         override val state = account.asStateFlow()
@@ -655,6 +908,8 @@ class T04PlatformHostTest {
     private class RecordingGateway : ModelGateway {
         val requests = CopyOnWriteArrayList<ModelRequest>()
         @Volatile var holdMarker: String? = null
+        @Volatile var probeHistory = false
+        @Volatile var probeReference: String? = null
         @Volatile var askOnMarker: String? = null
         private val asked = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile var replyArguments = """{"messages":[{"text":"fixture response"}]}"""
@@ -666,6 +921,27 @@ class T04PlatformHostTest {
         override suspend fun complete(request: ModelRequest): ModelResponse {
             requests += request
             if (holdMarker?.let { request.messages.toString().contains(it) } == true) release.await()
+            if (probeHistory) {
+                val last = request.messages.lastOrNull()
+                if (last?.role == ModelRole.TOOL && last.toolCallId?.startsWith("probe-") == true) {
+                    val reference = probeReference
+                    if (reference != null) return ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(
+                        ModelToolCall("result-${requireNotNull(last.toolCallId).removePrefix("probe-")}", "ToolResultRead",
+                            """{"ref":"$reference","offset":0,"limit":1024}"""),
+                    ))
+                    return ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("reply", "reply", replyArguments)))
+                }
+                if (last?.role == ModelRole.TOOL && last.toolCallId?.startsWith("result-") == true) {
+                    return ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("reply", "reply", replyArguments)))
+                }
+                if (last?.role != ModelRole.TOOL) {
+                    val input = request.messages.lastOrNull { it.role == ModelRole.USER }?.content.toString()
+                    val marker = listOf("READ_PRIVATE", "READ_RESTRICTED", "READ_FULL", "READ_AGAIN", "READ_DENIED", "READ_OTHER", "READ_SCOPE")
+                        .firstOrNull { input.contains(it) }
+                    if (marker != null) return ModelResponse("", ModelFinishReason.TOOL_CALLS,
+                        listOf(ModelToolCall("probe-$marker", "HistoryRead", "{}")))
+                }
+            }
             if (askOnMarker?.let { request.messages.toString().contains(it) } == true && asked.compareAndSet(false, true)) {
                 return ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(
                     ModelToolCall("ask", "AskUserQuestion", """{"question":"Choose a format.","options":["Short","Detailed"]}"""),
@@ -686,6 +962,8 @@ class T04PlatformHostTest {
         var service: ElymBotSessionService,
         val gateway: RecordingGateway,
         val handle: RecordingHandle,
+        val results: ToolResultStore,
+        val permissions: AppToolPermissionStore?,
         val access: FixtureAccess,
         private var scope: CoroutineScope,
         private val root: File,
@@ -757,7 +1035,7 @@ class T04PlatformHostTest {
             root.deleteRecursively()
         }
         companion object {
-            suspend fun create(): Fixture {
+            suspend fun create(checkToolAccess: Boolean = false): Fixture {
                 val context = ApplicationProvider.getApplicationContext<Context>()
                 val root = File(context.cacheDir, "t04-platform-${UUID.randomUUID()}").apply { check(mkdirs()) }
                 val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java).build()
@@ -783,6 +1061,11 @@ class T04PlatformHostTest {
                 ))
                 val access = FixtureAccess(handle)
                 val gateway = RecordingGateway()
+                val permissions = if (checkToolAccess) AppToolPermissionStore(object : ToolPermissionStorage {
+                    private val values = java.util.concurrent.ConcurrentHashMap<String, String>()
+                    override fun read(): Map<String, String> = values.toMap()
+                    override fun write(key: String, value: String): Boolean { values[key] = value; return true }
+                }) else null
                 val createService: (CoroutineScope) -> ElymBotSessionService = { serviceScope ->
                     lateinit var service: ElymBotSessionService
                     service = ElymBotSessionService(
@@ -790,6 +1073,13 @@ class T04PlatformHostTest {
                         ReActAgentRuntime(gateway, ContextCompiler(history, history, gateway), history,
                             continuationStore = repository.continuationStore),
                         DefaultSlashCommandParser(), scope = serviceScope, platformInboundRuntimeAccess = access,
+                        toolPermissionStore = permissions,
+                        toolAccessPolicy = if (checkToolAccess) AppToolAccessPolicy(
+                            PluginRuntimeManager(context),
+                            permissionStore = permissions,
+                            originVisible = { accessContext, source -> service.toolOriginVisible(accessContext, source) },
+                            authorizeOrigin = { accessContext, source -> service.authorizeToolPermissionOrigin(accessContext, source) },
+                        ) else BuiltInOnlyToolAccessPolicy,
                         replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(
                             database, platformAccess = access, authorizeScopedTarget = { service.authorizeScopedReply(it) },
                         ),
@@ -798,7 +1088,7 @@ class T04PlatformHostTest {
                 }
                 val service = createService(scope)
                 service.observePlatformAccount(identity, handle.state)
-                return Fixture(database, service, gateway, handle, access, scope, root, createService)
+                return Fixture(database, service, gateway, handle, repository.toolResultFileStore, permissions, access, scope, root, createService)
             }
         }
     }

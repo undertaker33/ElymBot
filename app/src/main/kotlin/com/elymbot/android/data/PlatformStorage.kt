@@ -270,9 +270,21 @@ interface PlatformRouteDao {
         WHERE d.pluginId = :plugin AND d.installationInstanceId = :instance AND d.accountId = :account
             AND d.channelId = :channel AND d.remoteMessageId = :remoteId AND d.status = 'DELIVERED'
             AND d.targetKind = 'PLATFORM' AND i.processing = 'TRIGGER_AGENT'
+            AND s.toolCallId NOT LIKE 'manual:%' AND d.targetKey NOT LIKE 'manual:%'
         ORDER BY d.updatedAtEpochMillis DESC LIMIT 1
     """)
     suspend fun confirmedReplySource(plugin: String, instance: String, account: String, channel: String, remoteId: String): PlatformInboundInboxEntity?
+
+    /** Confirmed outbound receipts, including manual replies to context-only messages. */
+    @Query("""
+        SELECT d.* FROM reply_deliveries d
+        JOIN reply_submissions s ON s.messageId = d.messageId
+        WHERE d.pluginId = :plugin AND d.installationInstanceId = :instance AND d.accountId = :account
+            AND d.channelId = :channel AND d.conversationId = :conversation AND d.remoteMessageId = :remoteId
+            AND d.status = 'DELIVERED' AND d.targetKind = 'PLATFORM' AND d.targetMessageJson IS NOT NULL
+    """)
+    suspend fun confirmedEchoDeliveries(plugin: String, instance: String, account: String, channel: String,
+        conversation: String, remoteId: String): List<ReplyDeliveryEntity>
 
     @Query("SELECT * FROM platform_account_policies WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account LIMIT 1")
     suspend fun accountPolicy(plugin: String, instance: String, account: String): PlatformAccountPolicyEntity?

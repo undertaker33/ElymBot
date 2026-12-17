@@ -49,7 +49,19 @@ internal class PlatformHostAdmission(
         // Echoes must correspond to a delivered host action on this installation and account.
         val checkedAuthorship = if (authorship == PlatformMessageAuthorship.AGENT_ECHO) {
             val id = message.messageId ?: return null
-            if (database.platformRouteDao().confirmedReplySource(identity.pluginId, identity.instanceId, account, handle.platformId, id) == null) {
+            val confirmed = database.platformRouteDao().confirmedEchoDeliveries(
+                identity.pluginId, identity.instanceId, account, handle.platformId, message.origin.conversationId, id,
+            ).any { delivery ->
+                val saved = delivery.targetMessageJson?.let { encoded ->
+                    runCatching { AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject) }.getOrNull()
+                } ?: return@any false
+                val target = saved.target ?: return@any false
+                message.origin.actorId == account && target.installationIdentity == identity && target.accountId == account &&
+                    message.origin.copy(actorId = target.actorId) == target &&
+                    (message.target == null || message.target == target) &&
+                    (message.reference == null || message.reference == saved.reference)
+            }
+            if (!confirmed) {
                 PlatformMessageAuthorship.SELF_UNCERTAIN
             } else authorship
         } else authorship
