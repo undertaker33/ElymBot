@@ -96,6 +96,7 @@ data class PlatformInboundInboxEntity(
     val turnSequence: Long?,
     val receivedAtEpochMillis: Long,
     val updatedAtEpochMillis: Long,
+    val normalizedRouteJson: String? = null,
 )
 
 /** Ordered host-owned projection of the normalized message, including unsupported media metadata. */

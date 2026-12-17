@@ -13,6 +13,7 @@ import android.net.Uri
 import androidx.room.withTransaction
 import com.elymbot.android.R
 import com.elymbot.android.data.AppGuidePreferences
+import com.elymbot.android.data.AgentMessageJson
 import com.elymbot.android.data.AttachmentEntity
 import com.elymbot.android.data.AssetReferenceLease
 import com.elymbot.android.data.CommandNameEntity
@@ -73,6 +74,8 @@ import com.elymbot.android.data.SESSION_CONTROL_STATUS_OBSERVED
 import com.elymbot.android.data.SESSION_CONTROL_STATUS_PERSISTED
 import com.elymbot.android.data.SESSION_CONTROL_STATUS_PROJECTED
 import com.elymbot.android.data.TurnEntity
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
@@ -3595,6 +3598,19 @@ class ElymBotSessionService internal constructor(
                                     index, INBOUND_SEGMENT_FILE, segment.resource,
                                     status = mediaMetadataStatus(segment.resource),
                                 )
+                                is AgentMessageSegment.Mention, is AgentMessageSegment.Emoji,
+                                is AgentMessageSegment.Link, is AgentMessageSegment.Card,
+                                is AgentMessageSegment.Location, is AgentMessageSegment.Forward,
+                                is AgentMessageSegment.Unknown -> PlatformInboundSegmentEntity(
+                                    inboxId = "", segmentIndex = index, kind = INBOUND_SEGMENT_STRUCTURED,
+                                    textValue = AgentMessageJson.encodeSegment(segment).toString(),
+                                    resourceId = null, mediaType = null, displayName = null, declaredSizeBytes = null,
+                                    privatePath = null, byteSize = null, projectionStatus = INBOUND_SEGMENT_NOT_PROJECTED,
+                                )
+                            }.let { entity ->
+                                if (segment.mediaResourceOrNull()?.scope != null) {
+                                    entity.copy(textValue = AgentMessageJson.encodeSegment(segment).toString())
+                                } else entity
                             }
                         }
                         if (!stillAuthorized()) {
@@ -3924,7 +3940,11 @@ class ElymBotSessionService internal constructor(
     }
 
     private fun platformSegmentToAgentMessageSegment(segment: PlatformInboundSegmentEntity): AgentMessageSegment? =
-        when (segment.kind) {
+        if (segment.kind == INBOUND_SEGMENT_STRUCTURED ||
+            (segment.kind != INBOUND_SEGMENT_TEXT && segment.textValue != null)
+        ) {
+            segment.textValue?.let { AgentMessageJson.decodeSegment(Json.parseToJsonElement(it).jsonObject) }
+        } else when (segment.kind) {
             INBOUND_SEGMENT_TEXT -> segment.textValue?.let { AgentMessageSegment.Text(it) }
             INBOUND_SEGMENT_IMAGE -> AgentMessageSegment.Image(segment.toMediaReference())
             INBOUND_SEGMENT_AUDIO -> AgentMessageSegment.Audio(segment.toMediaReference())
@@ -4123,6 +4143,7 @@ class ElymBotSessionService internal constructor(
                     turnSequence = null,
                     receivedAtEpochMillis = envelope.message.createdAtEpochMillis?.takeIf { it > 0 } ?: now,
                     updatedAtEpochMillis = now,
+                    normalizedRouteJson = AgentMessageJson.encode(envelope.message.copy(segments = emptyList())).toString(),
                 )
                 // Only a separately authorized live trigger can replace an earlier context copy.
                 if (envelope.processing == PlatformInboundProcessing.TRIGGER_AGENT) {
@@ -4348,7 +4369,7 @@ class ElymBotSessionService internal constructor(
                     it.kind == INBOUND_SEGMENT_IMAGE && it.projectionStatus == INBOUND_SEGMENT_IMAGE_READY &&
                         it.privatePath != null && it.byteSize != null && it.mediaType != null
                 }
-                if (item.text.isBlank() && readyImages.isEmpty()) {
+                if (item.text.isBlank() && readyImages.isEmpty() && inboundSegments.none { it.kind == INBOUND_SEGMENT_STRUCTURED }) {
                     val candidatePaths = inboundSegments.mapNotNull { it.privatePath }
                     repository.database.withTransaction {
                         routes.clearInboundMediaPaths(item.id)
@@ -4434,7 +4455,11 @@ class ElymBotSessionService internal constructor(
                                     turnSequence = sequence,
                                     messageIndex = messageIndex,
                                     role = MESSAGE_ROLE_USER,
-                                    text = currentInbox.text,
+                                    text = if (currentInbox.normalizedRouteJson != null) {
+                                        queuedMedia.mapNotNull(::platformSegmentToAgentMessageSegment)
+                                            .filterNot { it is AgentMessageSegment.Image }
+                                            .joinToString("") { AgentMessageJson.describe(it) }
+                                    } else currentInbox.text,
                                     category = MESSAGE_CATEGORY_OUTBOX,
                                     status = null,
                                     author = currentInbox.actorId,
@@ -6074,11 +6099,35 @@ class ElymBotSessionService internal constructor(
             } else {
                 resolveVisionModels(execution)
             }
+            val normalizedInbox = execution.platformInboxId?.let { repository.database.platformRouteDao().inboundById(it) }
+            val normalizedPlatformSegments = execution.platformInboxId
+                ?.let { repository.database.platformRouteDao().inboundSegments(it) }.orEmpty()
+            val normalizedMessage = normalizedInbox?.normalizedRouteJson?.let { encoded ->
+                AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject).copy(
+                    segments = normalizedPlatformSegments.mapNotNull(::platformSegmentToAgentMessageSegment),
+                )
+            }
+            val orderedImagePaths = mutableListOf<String>()
             val content = buildList {
-                if (user.text.isNotEmpty()) add(ModelContentPart.Text(user.text))
-                user.attachments.forEach { attachment ->
-                    val bytes = repository.assets.file(attachment.privatePath).readBytes()
-                    add(ModelContentPart.Image(bytes, attachment.mediaType))
+                if (normalizedMessage != null) {
+                    normalizedPlatformSegments.forEach { segment ->
+                        val attachment = if (segment.kind == INBOUND_SEGMENT_IMAGE) {
+                            user.attachments.firstOrNull { it.id == "${segment.inboxId}:${segment.segmentIndex}" }
+                        } else null
+                        if (attachment != null) {
+                            orderedImagePaths += attachment.privatePath
+                            add(ModelContentPart.Image(repository.assets.file(attachment.privatePath).readBytes(), attachment.mediaType))
+                        } else {
+                            platformSegmentToAgentMessageSegment(segment)?.let { add(ModelContentPart.Text(AgentMessageJson.describe(it))) }
+                        }
+                    }
+                } else {
+                    if (user.text.isNotEmpty()) add(ModelContentPart.Text(user.text))
+                    user.attachments.forEach { attachment ->
+                        orderedImagePaths += attachment.privatePath
+                        val bytes = repository.assets.file(attachment.privatePath).readBytes()
+                        add(ModelContentPart.Image(bytes, attachment.mediaType))
+                    }
                 }
                 if (isEmpty()) add(ModelContentPart.Text(user.text))
             }
@@ -6095,9 +6144,6 @@ class ElymBotSessionService internal constructor(
             }
             val requestToolRegistrations = observeScheduledTaskMutations(modelPluginRegistrations).toMutableList()
             if (timeAwarenessForTurn) requestToolRegistrations += ToolRegistration(CurrentTimeToolSource())
-            val normalizedPlatformSegments = execution.platformInboxId
-                ?.let { repository.database.platformRouteDao().inboundSegments(it) }
-                .orEmpty()
             val supplemental = historyContextForExecution(execution)
             val request = AgentRequest(
                 sessionId = execution.sessionId,
@@ -6117,7 +6163,7 @@ class ElymBotSessionService internal constructor(
                 toolSources = toolSources(),
                 toolRegistrations = requestToolRegistrations,
                 toolAccessPolicy = toolAccessPolicy,
-                inputMessage = execution.restoredInput?.inputMessage ?: AgentMessage(
+                inputMessage = execution.restoredInput?.inputMessage ?: normalizedMessage ?: AgentMessage(
                     messageId = user.id,
                     origin = platformRoute?.let { it.toOriginRoute() } ?: MessageRoute(
                         channelId = if (execution.scheduledRun == null) APP_CHANNEL_ID else SCHEDULED_TASK_CHANNEL_ID,
@@ -6163,7 +6209,7 @@ class ElymBotSessionService internal constructor(
             var finished: AgentEvent.Finished? = null
             val imagePaths = execution.restoredInput?.inputParts
                 ?.filterIsInstance<com.elymbot.android.data.SessionContinuationInputPart.Image>()
-                ?.map { it.resourceId } ?: user.attachments.map { it.privatePath }
+                ?.map { it.resourceId } ?: orderedImagePaths
             repository.continuationStore.register(request, imagePaths, execution.platformInboxId, supplemental.inboxIds)
             val events = if (execution.restoredInput != null) {
                 (agentRuntime as? AgentRuntimeContinuation)?.resume(request)
@@ -7220,6 +7266,9 @@ class ElymBotSessionService internal constructor(
                 is AgentMessageSegment.Audio -> appContext.getString(R.string.platform_message_notification_attachment_audio)
                 is AgentMessageSegment.Video -> appContext.getString(R.string.platform_message_notification_attachment_video)
                 is AgentMessageSegment.File -> appContext.getString(R.string.platform_message_notification_attachment_file)
+                is AgentMessageSegment.Mention, is AgentMessageSegment.Emoji, is AgentMessageSegment.Link,
+                is AgentMessageSegment.Card, is AgentMessageSegment.Location, is AgentMessageSegment.Forward,
+                is AgentMessageSegment.Unknown -> null
             }
         }
         return platformNotificationBodyText(
@@ -8415,6 +8464,7 @@ class ElymBotSessionService internal constructor(
                 val route = authorizedScheduledTaskQqRoute(context.sessionId, context.turnSequence) ?: return false
                 route == inputRoute && context.matchesHostTurnInitiator(route, inbound.messageId)
             }
+            ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> false
             null -> false
         }
     }
@@ -8437,6 +8487,7 @@ class ElymBotSessionService internal constructor(
                 ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> route.channelId == QQ_PLATFORM_ID &&
                     !route.accountId.isNullOrBlank() && !route.actorId.isNullOrBlank() &&
                     route.conversationId == "private:${route.actorId}"
+                ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> false
                 null -> false
             }
     }
@@ -8841,6 +8892,7 @@ class ElymBotSessionService internal constructor(
         const val INBOUND_SEGMENT_AUDIO = "AUDIO"
         const val INBOUND_SEGMENT_VIDEO = "VIDEO"
         const val INBOUND_SEGMENT_FILE = "FILE"
+        const val INBOUND_SEGMENT_STRUCTURED = "STRUCTURED"
         const val INBOUND_SEGMENT_TEXT_READY = "TEXT_READY"
         const val INBOUND_SEGMENT_IMAGE_READY = "IMAGE_READY"
         const val INBOUND_SEGMENT_NOT_PROJECTED = "NOT_PROJECTED"
@@ -8898,6 +8950,9 @@ private fun AgentMessageSegment.mediaResourceOrNull(): MediaResourceReference? =
     is AgentMessageSegment.Audio -> resource
     is AgentMessageSegment.Video -> resource
     is AgentMessageSegment.File -> resource
+    is AgentMessageSegment.Card -> resource
+    is AgentMessageSegment.Mention, is AgentMessageSegment.Emoji, is AgentMessageSegment.Link,
+    is AgentMessageSegment.Location, is AgentMessageSegment.Forward, is AgentMessageSegment.Unknown -> null
 }
 
 private fun ScheduledTaskRunRequest.toInboxEntity(now: Long) = ScheduledTaskRunInboxEntity(

@@ -1001,6 +1001,7 @@ class ScheduledTaskHostIntegrationTest {
     private class RecordingQqTaskHandle(
         private val delegate: PlatformMessageNotificationProducerTest.FakeQqPlatformHandle,
     ) : PlatformPluginHandle by delegate, QqPlatformSettingsHandle by delegate {
+        override val toolDeclarations get() = emptyList<com.elymbot.core.contract.PluginToolDeclaration>()
         val sent = CopyOnWriteArrayList<PlatformOutboundMessage>()
         override val toolSources get() = delegate.toolSources
         override fun close() = delegate.close()

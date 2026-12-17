@@ -543,6 +543,8 @@ class ToolRegistry(
                 attemptId = context.attemptId,
                 turnSequence = context.turnSequence,
                 scope = context.scope,
+                inputRoute = context.turnInitiator?.route ?: context.inputMessage?.origin,
+                inputMessageId = context.turnInitiator?.messageId ?: context.inputMessage?.messageId,
             )
         } else {
             null
@@ -728,7 +730,9 @@ class ToolRegistry(
                 receipt.executionId == context.executionId &&
                 receipt.attemptId == context.attemptId &&
                 receipt.turnSequence == context.turnSequence &&
-                receipt.scope == context.scope
+                receipt.scope == context.scope &&
+                receipt.inputRoute == (context.turnInitiator?.route ?: context.inputMessage?.origin) &&
+                receipt.inputMessageId == (context.turnInitiator?.messageId ?: context.inputMessage?.messageId)
         }
     }
 
@@ -1022,7 +1026,8 @@ class ToolRegistry(
         owner: ToolRegistrationOwner,
         context: ToolAccessContext,
     ): Boolean = try {
-        accessPolicy.canAdvertise(definition, owner, context)
+        (context.publicAllowedToolIds == null || definition.id in context.publicAllowedToolIds) &&
+            accessPolicy.canAdvertise(definition, owner, context)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -1043,7 +1048,9 @@ class ToolRegistry(
         owner: ToolRegistrationOwner,
         context: ToolAccessContext,
     ): ToolAccessDecision = try {
-        accessPolicy.authorize(definition, owner, context)
+        if (context.publicAllowedToolIds != null && definition.id !in context.publicAllowedToolIds) {
+            ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED)
+        } else accessPolicy.authorize(definition, owner, context)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -1062,6 +1069,8 @@ class ToolRegistry(
         historyUpperBoundExclusive = historyUpperBoundExclusive,
         inputMessage = inputMessage,
         installationIdentity = installationIdentity,
+        publicScopeId = publicScopeId,
+        publicAllowedToolIds = publicAllowedToolIds,
     ).withTurnInitiator(turnInitiator, isScheduledTurn)
 
     private fun rejected(

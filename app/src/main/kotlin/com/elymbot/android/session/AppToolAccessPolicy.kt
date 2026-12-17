@@ -214,6 +214,7 @@ internal fun scheduledTaskRouteAllows(
             initiator != null && initiator.route == route && !initiator.messageId.isNullOrBlank() &&
                 route.channelId == "qq" && !route.accountId.isNullOrBlank() &&
                 !route.actorId.isNullOrBlank() && route.conversationId == "private:${route.actorId}"
+        ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> false
         null -> false
     }
 }

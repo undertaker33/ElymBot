@@ -39,6 +39,8 @@ data class HistoryReadRequest(
     val cursor: HistoryCursor? = null,
     val pageSize: Int,
     val tokenBudget: Int,
+    /** Null requests normal session history; otherwise return only this public scope. */
+    val visibilityScopeId: String? = null,
 )
 
 data class HistoryRecord(
@@ -53,6 +55,7 @@ data class HistoryRecord(
     val successfulSilence: Boolean = false,
     /** Reply turn that explicitly covered this failed input during a successful aggregate retry. */
     val answeredByReplyTurnSequence: Long? = null,
+    val visibilityScopeId: String? = null,
 )
 
 data class HistoryReadPage(
@@ -73,11 +76,17 @@ interface AuthorizedHistoryImageReader : HistoryReader {
     suspend fun readAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image?
 }
 
+/** Public image reads require explicit host support for scope validation. */
+interface AuthorizedPublicHistoryImageReader : AuthorizedHistoryImageReader {
+    suspend fun readPublicAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image?
+}
+
 /** A locator is an opaque host-issued token, never a filesystem path or a session selector. */
 data class HistoryImageReadRequest(
     val executionKey: AgentExecutionKey,
     val historyUpperBoundExclusive: Long,
     val locator: String,
+    val visibilityScopeId: String? = null,
 )
 
 data class HistorySummary(
@@ -86,6 +95,7 @@ data class HistorySummary(
     val fromTurnInclusive: Long,
     val toTurnInclusive: Long,
     val text: String,
+    val visibilityScopeId: String? = null,
 )
 
 data class HistorySummaryCandidate(
@@ -95,6 +105,7 @@ data class HistorySummaryCandidate(
     val text: String,
     /** Existing summaries wholly covered by this candidate and atomically replaced. */
     val replacesSummaryIds: Set<String> = emptySet(),
+    val visibilityScopeId: String? = null,
 )
 
 sealed interface SummaryCommitResult {
@@ -115,4 +126,16 @@ interface HistorySummaryStore {
     suspend fun read(sessionId: String, upperBoundExclusive: Long): List<HistorySummary>
 
     suspend fun commit(candidate: HistorySummaryCandidate): SummaryCommitResult
+}
+
+/**
+ * Optional host storage for independently isolated public summaries. Both operations must
+ * constrain reads, replacements, overlap checks and writes to the exact visibility scope.
+ * Implementations without this capability never receive a public commit.
+ */
+interface ScopedHistorySummaryStore : HistorySummaryStore {
+    suspend fun readScoped(sessionId: String, upperBoundExclusive: Long, visibilityScopeId: String): List<HistorySummary>
+
+    /** Reject a missing scope or replacements belonging to another scope. */
+    suspend fun commitScoped(candidate: HistorySummaryCandidate): SummaryCommitResult
 }

@@ -108,6 +108,7 @@ enum class ScheduledTaskAccessOrigin {
     APP_UI_MAIN,
     APP_AGENT_MAIN,
     BOUND_OWNER_QQ_PRIVATE,
+    BOUND_OWNER_PLATFORM_PRIVATE,
     OTHER,
 }
 
@@ -115,6 +116,7 @@ enum class ScheduledTaskAccessOrigin {
 enum class ScheduledTaskManagementOrigin {
     APP_MAIN,
     BOUND_OWNER_QQ_PRIVATE,
+    BOUND_OWNER_PLATFORM_PRIVATE,
 }
 
 data class ScheduledTaskDraft(
@@ -124,6 +126,10 @@ data class ScheduledTaskDraft(
     val timeZoneId: String,
     val repeatRule: ScheduledTaskRepeatRule,
     val endCondition: ScheduledTaskEndCondition,
+    /** Explicitly authorized external destination; null means App history only. */
+    val target: ScheduledTaskTarget? = null,
+    val monitor: ScheduledTaskMonitor? = null,
+    val grants: List<ScheduledTaskToolGrant> = emptyList(),
 )
 
 sealed interface ScheduledTaskRepeatRule {
@@ -165,6 +171,47 @@ data class ScheduledTask(
     val creationSource: ScheduledTaskCreationSource,
     val createdAt: Instant,
     val updatedAt: Instant,
+    val state: ScheduledTaskState = if (enabled) ScheduledTaskState.RUNNING else ScheduledTaskState.PAUSED,
+    val completedAt: Instant? = null,
+    val completionReason: String? = null,
+    val target: ScheduledTaskTarget? = null,
+    val monitor: ScheduledTaskMonitor? = null,
+    val grants: List<ScheduledTaskToolGrant> = emptyList(),
+)
+
+enum class ScheduledTaskState { RUNNING, PAUSED, DEPENDENCY_MISSING, COMPLETED }
+
+/** The host must recheck the installation, account and grant before each action. */
+data class ScheduledTaskToolGrant(
+    val installationIdentity: ToolInstallationIdentity,
+    val toolId: String,
+    val accountId: String? = null,
+)
+
+data class ScheduledTaskTarget(
+    val installationIdentity: ToolInstallationIdentity,
+    val route: MessageRoute,
+    val reference: MessageReference? = null,
+    val mentionAccountId: String? = null,
+)
+
+enum class ScheduledTaskMonitorMode { NEXT_CHANGE, EVERY_CHANGE }
+
+data class ScheduledTaskMonitor(
+    val source: MessageRoute,
+    val checkTool: ScheduledTaskToolGrant,
+    val actionTool: ScheduledTaskToolGrant,
+    val mode: ScheduledTaskMonitorMode,
+    /** A template bound to the checked source; the host resolves new content before sending. */
+    val target: ScheduledTaskTarget,
+)
+
+enum class ScheduledTaskActionStatus { PENDING, SUCCEEDED, FAILED, UNKNOWN }
+
+data class ScheduledTaskActionReceipt(
+    val contentId: String?,
+    val status: ScheduledTaskActionStatus,
+    val delivery: PlatformDeliveryResult? = null,
 )
 
 data class ScheduledTaskSnapshot(
@@ -293,6 +340,7 @@ data class ScheduledTaskRunReceipt(
     val status: ScheduledTaskRunStatus,
     val updatedAt: Instant,
     val failureKind: ScheduledTaskRunFailureKind? = null,
+    val actionReceipts: List<ScheduledTaskActionReceipt> = emptyList(),
 )
 
 data class ScheduledTaskRunRecord(
@@ -307,4 +355,5 @@ data class ScheduledTaskRunRecord(
     val status: ScheduledTaskRunStatus,
     val updatedAt: Instant,
     val failureKind: ScheduledTaskRunFailureKind? = null,
+    val actionReceipts: List<ScheduledTaskActionReceipt> = emptyList(),
 )

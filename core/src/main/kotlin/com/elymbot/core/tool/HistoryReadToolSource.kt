@@ -62,6 +62,7 @@ class HistoryReadToolSource(
                     AgentExecutionKey(context.sessionId, context.executionId, context.attemptId, context.turnSequence),
                     context.historyUpperBoundExclusive,
                     locator,
+                    context.publicScopeId,
                 ),
             )
             return if (image == null) {
@@ -118,10 +119,12 @@ class HistoryReadToolSource(
                 },
                 pageSize = requestedLimit,
                 tokenBudget = tokenBudget,
+                visibilityScopeId = context.publicScopeId,
             ),
         )
         val visibleRecords = page.records.filter { record ->
-            record.turnSequence < context.historyUpperBoundExclusive &&
+            (context.publicScopeId == null || record.visibilityScopeId == context.publicScopeId) &&
+                record.turnSequence < context.historyUpperBoundExclusive &&
                 (fromTurn == null || record.turnSequence >= fromTurn) &&
                 (toTurn == null || record.turnSequence <= toTurn)
         }
@@ -201,8 +204,11 @@ internal suspend fun readHistoryImage(
 ): ModelContentPart.Image? {
     if (!HISTORY_IMAGE_LOCATOR.matches(request.locator)) return null
     val authorizedReader = reader as? AuthorizedHistoryImageReader ?: return null
+    if (request.visibilityScopeId != null && reader !is com.elymbot.core.contract.AuthorizedPublicHistoryImageReader) return null
     val image = try {
-        authorizedReader.readAuthorizedImage(request)
+        if (request.visibilityScopeId != null) {
+            (reader as com.elymbot.core.contract.AuthorizedPublicHistoryImageReader).readPublicAuthorizedImage(request)
+        } else authorizedReader.readAuthorizedImage(request)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {

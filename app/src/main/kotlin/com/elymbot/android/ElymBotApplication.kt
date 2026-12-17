@@ -230,6 +230,7 @@ class ElymBotApplication : Application() {
             val source = when (context.scheduledTaskManagementOrigin) {
                 com.elymbot.core.contract.ScheduledTaskManagementOrigin.APP_MAIN -> ToolPermissionSource.APP_MAIN
                 com.elymbot.core.contract.ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ToolPermissionSource.QQ_OWNER
+                com.elymbot.core.contract.ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> null
                 null -> null
             }
             if (source != null && !context.isScheduledTurn &&

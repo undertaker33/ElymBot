@@ -3,6 +3,8 @@ package com.elymbot.core.agent
 import com.elymbot.core.context.CompiledContext
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ContextLimitExceededException
+import com.elymbot.core.contract.AgentContextAccess
+import com.elymbot.core.contract.requireCurrentContextAccess
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentToolReceipt
 import com.elymbot.core.contract.AgentControlRejection
@@ -125,7 +127,25 @@ class ReActAgentRuntime(
 
     override fun resume(request: AgentRequest): Flow<AgentEvent> = runInternal(request, restore = true)
 
-    private fun runInternal(request: AgentRequest, restore: Boolean): Flow<AgentEvent> = channelFlow {
+    private fun runInternal(inputRequest: AgentRequest, restore: Boolean): Flow<AgentEvent> = channelFlow {
+        val access = try {
+            inputRequest.contextAccessProvider?.current(inputRequest.executionKey) ?: inputRequest.contextAccess
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            send(finished(inputRequest, AgentTerminalStatus.FAILED, AgentFailure(AgentFailureKind.INTERNAL, false)))
+            return@channelFlow
+        }
+        val request = inputRequest.copy(
+            contextAccess = access,
+            currentInput = (access as? AgentContextAccess.Public)?.currentInput ?: inputRequest.currentInput,
+            inputMessage = if (access is AgentContextAccess.Public) {
+                inputRequest.inputMessage?.copy(
+                    segments = access.currentInput.content.filterIsInstance<Text>()
+                        .map { AgentMessageSegment.Text(it.value) },
+                )
+            } else inputRequest.inputMessage,
+        )
         val restoredCheckpoint = if (restore) {
             val store = continuationStore
             if (store == null || activeControls.containsKey(request.executionKey)) {
@@ -643,6 +663,7 @@ class ReActAgentRuntime(
                     is AgentMessageSegment.Audio -> Text("[An audio attachment accompanied this same-turn message.] ")
                     is AgentMessageSegment.Video -> Text("[A video attachment accompanied this same-turn message.] ")
                     is AgentMessageSegment.File -> Text("[A file attachment accompanied this same-turn message.] ")
+                    else -> Text(segment.describeForModel())
                 }
             }
             batches += listOf(ModelMessage(role = ModelRole.USER, content = content))
@@ -722,7 +743,7 @@ class ReActAgentRuntime(
             addAll(request.toolRegistrations)
             add(ToolRegistration(replyToolSource))
             add(ToolRegistration(HistoryReadToolSource(historyReader)))
-            request.toolResultStore?.let { store ->
+            request.toolResultStore?.takeIf { request.contextAccess == AgentContextAccess.Full }?.let { store ->
                 add(ToolRegistration(ToolResultReadToolSource(store)))
             }
             if (askUserDeliveryLookup != null) {
@@ -735,7 +756,7 @@ class ReActAgentRuntime(
                 executionTimeoutMillis = toolTimeoutMillis,
                 registrations = registrations,
                 accessPolicy = request.toolAccessPolicy,
-                resultMaterializer = DefaultToolResultMaterializer(store = request.toolResultStore),
+                resultMaterializer = DefaultToolResultMaterializer(store = request.toolResultStore.takeIf { request.contextAccess == AgentContextAccess.Full }),
             )
         } catch (_: IllegalArgumentException) {
             throw AgentRunFailure(
@@ -751,6 +772,8 @@ class ReActAgentRuntime(
             turnSequence = request.turnSequence,
             historyUpperBoundExclusive = request.historyUpperBoundExclusive,
             inputMessage = request.inputMessage,
+            publicScopeId = (request.contextAccess as? AgentContextAccess.Public)?.scopeId,
+            publicAllowedToolIds = (request.contextAccess as? AgentContextAccess.Public)?.publicToolIds(),
         ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn)
 
         while (true) {
@@ -1178,6 +1201,7 @@ class ReActAgentRuntime(
                                     ),
                                 )
                             } else {
+                                request.requireCurrentContextAccess()
                                 val execution = registry.executeObserved(
                                     call = call,
                                     context = ToolExecutionContext(
@@ -1190,6 +1214,8 @@ class ReActAgentRuntime(
                                         inputMessage = request.inputMessage,
                                         toolStepOrdinal = currentToolStepOrdinal,
                                         toolCallOrdinal = toolCallOrdinal,
+                                        publicScopeId = (request.contextAccess as? AgentContextAccess.Public)?.scopeId,
+                                        publicAllowedToolIds = (request.contextAccess as? AgentContextAccess.Public)?.publicToolIds(),
                                     ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn),
                                     queryReceipts = receiptsForModelBatch,
                                     onExecutionState = { active ->
@@ -1408,10 +1434,13 @@ class ReActAgentRuntime(
         compiled: CompiledContext,
     ): ModelResponse {
         try {
+            request.requireCurrentContextAccess()
+            val messages = projectHistoryImages(request, compiled.messages)
+            request.requireCurrentContextAccess()
             return modelGateway.complete(
                 ModelRequest(
                     model = request.primaryModel.reference,
-                    messages = projectHistoryImages(request, compiled.messages),
+                    messages = messages,
                     tools = compiled.toolDefinitions,
                 ),
             )
@@ -1459,7 +1488,10 @@ class ReActAgentRuntime(
                 val locator = locators[index]?.takeIf { index in selected } ?: return@forEachIndexed
                 val image = readHistoryImage(
                     historyReader,
-                    HistoryImageReadRequest(request.executionKey, request.historyUpperBoundExclusive, locator),
+                    HistoryImageReadRequest(
+                        request.executionKey, request.historyUpperBoundExclusive, locator,
+                        (request.contextAccess as? AgentContextAccess.Public)?.scopeId,
+                    ),
                 )
                 if (image == null || image.bytes.size > remainingBytes) {
                     attachments += Text("Historical image unavailable or outside the attachment limit.")
@@ -1598,6 +1630,7 @@ class ReActAgentRuntime(
         emitPhaseSnapshot: suspend (AgentExecutionPhase) -> Unit,
     ): AgentRequest {
         var request = original
+        request.requireCurrentContextAccess()
         val images = request.currentInput.content.filterIsInstance<ModelContentPart.Image>()
         if (images.isEmpty()) return request
         when (request.primaryModel.capabilities.vision) {
@@ -1628,6 +1661,7 @@ class ReActAgentRuntime(
         }
         while (true) {
             val description = requestActiveStepOrControl(coordinator) {
+                request.requireCurrentContextAccess()
                 requestVisionDescription(vision, images)
             }
             if (description != null) {
@@ -1635,7 +1669,7 @@ class ReActAgentRuntime(
                     addAll(request.currentInput.content.filterIsInstance<Text>())
                     add(Text("Image description:\n$description"))
                 }
-                return request.copy(currentInput = request.currentInput.copy(content = content))
+                return request.withProjectedInput(request.currentInput.copy(content = content))
             }
 
             while (true) {
@@ -1669,9 +1703,10 @@ class ReActAgentRuntime(
                 is AgentMessageSegment.Audio -> Text("[An audio attachment accompanied this same-turn message.] ")
                 is AgentMessageSegment.Video -> Text("[A video attachment accompanied this same-turn message.] ")
                 is AgentMessageSegment.File -> Text("[A file attachment accompanied this same-turn message.] ")
+                else -> Text(segment.describeForModel())
             }
         }
-        return request.copy(currentInput = request.currentInput.copy(content = request.currentInput.content + content))
+        return request.withProjectedInput(request.currentInput.copy(content = request.currentInput.content + content))
     }
 
     private suspend fun requestVisionDescription(
@@ -1855,6 +1890,15 @@ class ReActAgentRuntime(
             fields += route.accountId.orEmpty()
             fields += route.actorId.orEmpty()
         }
+        when (val access = request.contextAccess) {
+            AgentContextAccess.Full -> fields += "full-context"
+            is AgentContextAccess.Public -> {
+                fields += "public-context"
+                fields += access.scopeId
+                fields += access.revision
+                fields += access.allowedToolIds.sorted()
+            }
+        }
         addSelection(request.primaryModel)
         addSelection(request.visionModel)
         fields += request.currentInput.role.name
@@ -1909,6 +1953,10 @@ class ReActAgentRuntime(
                         fields += "message-file"
                         fields += segment.resource.resourceId
                         fields += segment.resource.mediaType
+                    }
+                    else -> {
+                        fields += "message-structured"
+                        fields += segment.toString()
                     }
                 }
             }
@@ -2094,3 +2142,24 @@ private fun safeToolTraceIdentifier(value: String): String? {
         }
     }
 }
+
+/** Structured platform material is presented as data, preserving its type and order. */
+private fun AgentMessageSegment.describeForModel(): String = when (this) {
+    is AgentMessageSegment.Mention -> "[Mention: ${accountId}; display: ${displayName.orEmpty()}] "
+    is AgentMessageSegment.Emoji -> "[Emoji: ${code}; display: ${displayName.orEmpty()}] "
+    is AgentMessageSegment.Link -> "[Link: ${url}; title: ${title.orEmpty()}] "
+    is AgentMessageSegment.Card -> "[Card: ${title}; URL: ${url.orEmpty()}; ${description.orEmpty()}] "
+    is AgentMessageSegment.Location -> "[Location: ${latitude}, ${longitude}; ${label.orEmpty()}] "
+    is AgentMessageSegment.Forward -> "[Forwarded messages: ${messages.size}] "
+    is AgentMessageSegment.Unknown -> "[Unsupported content: ${kind}] "
+    else -> "[Attachment] "
+}
+
+private fun AgentContextAccess.Public.publicToolIds(): Set<String> = allowedToolIds + setOf(
+    "core.reply", "core.history-read", "core.ask_user_question", "core.tool_query",
+)
+
+private fun AgentRequest.withProjectedInput(input: ModelMessage): AgentRequest = copy(
+    currentInput = input,
+    contextAccess = (contextAccess as? AgentContextAccess.Public)?.copy(currentInput = input) ?: contextAccess,
+)

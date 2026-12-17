@@ -41,6 +41,7 @@ class QqOneBotInboundAdapterTest {
                     is AgentMessageSegment.Audio -> segment.resource.resourceId
                     is AgentMessageSegment.Video -> segment.resource.resourceId
                     is AgentMessageSegment.File -> segment.resource.resourceId
+                    else -> null
                 }
                 resourceId?.takeIf { mediaSources.find(it) != null }
             }.toSet()
@@ -75,6 +76,7 @@ class QqOneBotInboundAdapterTest {
                     is AgentMessageSegment.Audio -> "audio"
                     is AgentMessageSegment.Video -> "video"
                     is AgentMessageSegment.File -> "file"
+                    else -> error("Unexpected message segment")
                 }
             },
         )
@@ -84,7 +86,7 @@ class QqOneBotInboundAdapterTest {
                 is AgentMessageSegment.Audio -> segment.resource
                 is AgentMessageSegment.Video -> segment.resource
                 is AgentMessageSegment.File -> segment.resource
-                is AgentMessageSegment.Text -> error("Expected a media segment")
+                else -> error("Expected a media segment")
             }
         }
         val expectedResourceIds = listOf(

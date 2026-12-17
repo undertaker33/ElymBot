@@ -51,6 +51,41 @@ import org.junit.Test
 
 class ToolRegistryTest {
     @Test
+    fun publicReadFiltersUnmarkedRecordsAndDeniesUnlistedTools() = runTest {
+        var requestedScope: String? = null
+        val history = HistoryReader { request ->
+            requestedScope = request.visibilityScopeId
+            HistoryReadPage(
+                listOf(
+                    HistoryRecord("private", 1, 0, HistoryRole.USER, "PRIVATE_HISTORY", HistoryMessageStatus.COMPLETE),
+                    HistoryRecord("public", 2, 0, HistoryRole.USER, "PUBLIC_HISTORY", HistoryMessageStatus.COMPLETE,
+                        visibilityScopeId = "thread"),
+                    HistoryRecord("other", 3, 0, HistoryRole.USER, "OTHER_HISTORY", HistoryMessageStatus.COMPLETE,
+                        visibilityScopeId = "other"),
+                ), null, false,
+            )
+        }
+        val privateTool = EchoTool("private", setOf(ToolScope.MAIN_SESSION))
+        val registry = ToolRegistry(listOf(HistoryReadToolSource(history), privateTool))
+        val context = context(ToolScope.MAIN_SESSION).copy(
+            publicScopeId = "thread", publicAllowedToolIds = setOf("core.history-read"),
+        )
+        val access = ToolAccessContext(
+            scope = ToolScope.MAIN_SESSION,
+            publicScopeId = context.publicScopeId,
+            publicAllowedToolIds = context.publicAllowedToolIds,
+        )
+        assertEquals(listOf("HistoryRead"), registry.definitionsFor(access).map { it.name })
+        val denied = registry.execute(ModelToolCall("deny", "private", """{"text":"x"}"""), context)
+        assertEquals(ToolResultStatus.REJECTED, denied.status)
+        val read = registry.execute(ModelToolCall("read", "HistoryRead", "{}"), context)
+        assertEquals("thread", requestedScope)
+        assertTrue(read.content.contains("PUBLIC_HISTORY"))
+        assertFalse(read.content.contains("PRIVATE_HISTORY"))
+        assertFalse(read.content.contains("OTHER_HISTORY"))
+    }
+
+    @Test
     fun pluginToolsRequireHostAuthorityAndAreRecheckedBeforeExecution() = runTest {
         val identity = ToolInstallationIdentity("sample-plugin", "install-2")
         var active = true
@@ -400,7 +435,7 @@ class ToolRegistryTest {
         }
         val registry = ToolRegistry(emptyList(), registrations = listOf(registration), accessPolicy = policy)
         val origin = AgentMessage(
-            messageId = "origin-1",
+            messageId = "same-message",
             origin = MessageRoute("qq", "owner-chat", "owner"),
             segments = emptyList(),
         )
@@ -424,6 +459,7 @@ class ToolRegistryTest {
             executionId = base.executionId,
             attemptId = base.attemptId,
             turnSequence = base.turnSequence,
+            inputMessage = origin,
         ), receipts).any { it.name == source.definition.name })
         assertFalse(registry.definitionsFor(ToolAccessContext(
             scope = base.scope,
@@ -431,6 +467,7 @@ class ToolRegistryTest {
             executionId = base.executionId,
             attemptId = base.attemptId,
             turnSequence = base.turnSequence,
+            inputMessage = origin,
         ), receipts).any { it.name == source.definition.name })
 
         val crossTurn = registry.executeObserved(
@@ -457,6 +494,21 @@ class ToolRegistryTest {
             {},
         ).materialization.modelResult
         assertEquals(ToolExecutionErrorCode.TOOL_QUERY_REQUIRED, crossSession.executionError!!.code)
+
+        val sameMessageOtherAccount = base.copy(
+            inputMessage = origin.copy(
+                messageId = "same-message",
+                origin = origin.origin.copy(
+                    accountId = "another-account",
+                    installationIdentity = ToolInstallationIdentity("scoped-plugin", "other-install"),
+                ),
+            ),
+        )
+        val crossAccount = registry.executeObserved(
+            ModelToolCall("call-other-account", "scoped-tool", "{\"text\":\"ok\"}"),
+            sameMessageOtherAccount, receipts, {}, {},
+        ).materialization.modelResult
+        assertEquals(ToolExecutionErrorCode.TOOL_QUERY_REQUIRED, crossAccount.executionError!!.code)
 
         val replacementRegistry = ToolRegistry(
             emptyList(),

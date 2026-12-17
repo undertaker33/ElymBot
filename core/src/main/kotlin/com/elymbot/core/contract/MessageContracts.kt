@@ -6,12 +6,23 @@ data class MessageRoute(
     val conversationId: String,
     val accountId: String? = null,
     val actorId: String? = null,
+    val installationIdentity: ToolInstallationIdentity? = null,
+    val scene: PlatformMessageScene = PlatformMessageScene.UNSPECIFIED,
+    val contentId: String? = null,
+    val threadId: String? = null,
 )
+
+/** The platform location of a message. Identifiers are opaque within the installation and account. */
+enum class PlatformMessageScene {
+    UNSPECIFIED, PRIVATE, GROUP, CHANNEL, CONTENT, COMMENT, DISCUSSION,
+}
 
 /** A stable reference to a message on a route. */
 data class MessageReference(
     val route: MessageRoute,
     val messageId: String,
+    val rootMessageId: String? = null,
+    val parentMessageId: String? = null,
 )
 
 /** Opaque reference to media held by the host, without Android or plugin SDK types. */
@@ -20,6 +31,8 @@ data class MediaResourceReference(
     val mediaType: String,
     val displayName: String? = null,
     val sizeBytes: Long? = null,
+    /** Host-normalized ownership boundary for an opaque resource. */
+    val scope: MessageRoute? = null,
 )
 
 /** Typed, host-normalized content segments accepted at the Agent boundary. */
@@ -33,6 +46,28 @@ sealed interface AgentMessageSegment {
     data class Video(val resource: MediaResourceReference) : AgentMessageSegment
 
     data class File(val resource: MediaResourceReference) : AgentMessageSegment
+
+    /** A real platform mention. A display name alone never identifies the recipient. */
+    data class Mention(val accountId: String, val displayName: String? = null) : AgentMessageSegment
+
+    data class Emoji(val code: String, val displayName: String? = null) : AgentMessageSegment
+
+    data class Link(val url: String, val title: String? = null) : AgentMessageSegment
+
+    data class Card(
+        val title: String,
+        val url: String? = null,
+        val description: String? = null,
+        val resource: MediaResourceReference? = null,
+    ) : AgentMessageSegment
+
+    data class Location(val latitude: Double, val longitude: Double, val label: String? = null) : AgentMessageSegment
+
+    /** Nested forwarded messages preserve their own origin and order. */
+    data class Forward(val messages: List<AgentMessage>) : AgentMessageSegment
+
+    /** Unsupported platform content remains visible without retaining its raw payload. */
+    data class Unknown(val kind: String) : AgentMessageSegment
 }
 
 /**

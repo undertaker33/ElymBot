@@ -44,6 +44,9 @@ data class AgentRequest(
     val turnInitiator: AgentTurnInitiator? = null,
     /** Set by the host only for a verified scheduled run, including restored runs. */
     val isScheduledTurn: Boolean = false,
+    /** Rechecked before model requests and tool execution. A changed scope invalidates this run. */
+    val contextAccessProvider: AgentContextAccessProvider? = null,
+    val contextAccess: AgentContextAccess = AgentContextAccess.Full,
 ) {
     val executionKey: AgentExecutionKey
         get() = AgentExecutionKey(sessionId, executionId, attemptId, turnSequence)
@@ -374,4 +377,35 @@ interface AgentRuntimeContinuation {
 /** Runs one session turn. Returned flow preserves the caller's cancellation. */
 fun interface AgentRuntime {
     fun run(request: AgentRequest): Flow<AgentEvent>
+}
+
+/** Host-issued projection of the materials permitted in this turn. */
+sealed interface AgentContextAccess {
+    data object Full : AgentContextAccess
+
+    /** Only materials tagged with this exact public scope may be read. */
+    data class Public(
+        val scopeId: String,
+        val revision: String,
+        val currentInput: ModelMessage,
+        val allowedToolIds: Set<String> = emptySet(),
+    ) : AgentContextAccess {
+        init { require(scopeId.isNotBlank() && revision.isNotBlank()) }
+    }
+}
+
+fun interface AgentContextAccessProvider {
+    suspend fun current(executionKey: AgentExecutionKey): AgentContextAccess
+}
+
+/** Compare authority, without comparing image byte arrays or transformed input. */
+internal fun AgentContextAccess.sameAuthority(other: AgentContextAccess): Boolean = when (this) {
+    AgentContextAccess.Full -> other == AgentContextAccess.Full
+    is AgentContextAccess.Public -> other is AgentContextAccess.Public &&
+        scopeId == other.scopeId && revision == other.revision && allowedToolIds == other.allowedToolIds
+}
+
+internal suspend fun AgentRequest.requireCurrentContextAccess() {
+    val provider = contextAccessProvider ?: return
+    check(contextAccess.sameAuthority(provider.current(executionKey))) { "Context authorization changed" }
 }

@@ -9,6 +9,63 @@ import org.junit.Test
 
 class CoreContractsTest {
     @Test
+    fun structuredMessagesRetainScopeAndRejectUnsupportedActions() {
+        val route = MessageRoute(
+            "community", "conversation", "account", "author",
+            ToolInstallationIdentity("community", "installation"),
+            PlatformMessageScene.COMMENT, "content", "thread",
+        )
+        val reference = MessageReference(route, "child", rootMessageId = "root", parentMessageId = "parent")
+        val resource = MediaResourceReference("image", "image/png", scope = route)
+        val segments = listOf(
+            AgentMessageSegment.Text("hello"),
+            AgentMessageSegment.Mention("recipient", "Name"),
+            AgentMessageSegment.Emoji("smile"),
+            AgentMessageSegment.Link("https://example.org"),
+            AgentMessageSegment.Card("title", resource = resource),
+            AgentMessageSegment.Location(1.0, 2.0),
+            AgentMessageSegment.Forward(listOf(AgentMessage(origin = route, segments = listOf(AgentMessageSegment.Text("nested"))))),
+            AgentMessageSegment.Unknown("future"),
+        )
+        val message = AgentMessage("id", 123, route, reference = reference, segments = segments)
+        assertEquals(segments, message.segments)
+        assertEquals(route, resource.scope)
+        assertEquals("root", message.reference?.rootMessageId)
+        val outbound = PlatformOutboundMessage(route, segments.take(2), reference)
+        val scene = PlatformSceneCapability(send = true, reply = true, segmentTypes = setOf(PlatformSegmentType.TEXT))
+        val capabilities = PlatformCapabilities(scenes = mapOf(PlatformMessageScene.COMMENT to scene))
+        assertEquals(PlatformDeliveryFailure.UNSUPPORTED_REPLY, capabilities.outboundRejection(outbound))
+        val nested = capabilities.copy(scenes = mapOf(PlatformMessageScene.COMMENT to scene.copy(nestedReply = true)))
+        assertEquals(PlatformDeliveryFailure.UNSUPPORTED_MENTION, nested.outboundRejection(outbound))
+        val supported = nested.copy(scenes = mapOf(PlatformMessageScene.COMMENT to scene.copy(
+            nestedReply = true, segmentTypes = setOf(PlatformSegmentType.TEXT, PlatformSegmentType.MENTION),
+        )))
+        assertNull(supported.outboundRejection(outbound))
+        assertEquals(
+            PlatformDeliveryFailure.INVALID_TARGET,
+            supported.outboundRejection(outbound.copy(target = route.copy(contentId = "other"))),
+        )
+        assertEquals(
+            PlatformDeliveryFailure.UNSUPPORTED_SCENE,
+            PlatformCapabilities().outboundRejection(outbound),
+        )
+        val otherAccount = route.copy(accountId = "other-account")
+        val otherInstallation = route.copy(installationIdentity = ToolInstallationIdentity("community", "replacement"))
+        assertEquals(
+            PlatformDeliveryFailure.INVALID_TARGET,
+            supported.outboundRejection(outbound.copy(target = otherAccount)),
+        )
+        assertEquals(
+            PlatformDeliveryFailure.INVALID_TARGET,
+            supported.outboundRejection(outbound.copy(target = otherInstallation)),
+        )
+        val privateCapabilities = supported.copy(scenes = mapOf(
+            PlatformMessageScene.PRIVATE to PlatformSceneCapability(send = true, segmentTypes = setOf(PlatformSegmentType.TEXT)),
+        ))
+        assertEquals(PlatformDeliveryFailure.UNSUPPORTED_SCENE, privateCapabilities.outboundRejection(outbound))
+    }
+
+    @Test
     fun agentMessageCarriesIdentityReferenceAndFiveTypedMediaKinds() {
         val origin = MessageRoute(
             channelId = "qq",

@@ -1,6 +1,7 @@
 package com.elymbot.android.session
 
 import com.elymbot.android.data.PlatformInboundSegmentEntity
+import com.elymbot.android.data.AgentMessageJson
 import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.core.contract.AgentSupplementalContext
 import com.elymbot.core.contract.AuthorizedHistoryImageReader
@@ -15,6 +16,8 @@ import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRole
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 
 /** The host resolves this token against authorized records. It never contains a path. */
 internal fun historyImageLocator(inboxId: String, segmentIndex: Int): String =
@@ -64,6 +67,9 @@ internal suspend fun projectHistorySegments(
     for (segment in segments.sortedBy { it.segmentIndex }) {
         when (segment.kind) {
             "TEXT" -> append(segment.textValue.orEmpty())
+            "STRUCTURED" -> segment.textValue?.let {
+                append(AgentMessageJson.describe(AgentMessageJson.decodeSegment(Json.parseToJsonElement(it).jsonObject)))
+            }
             "IMAGE" -> {
                 if (segment.privatePath == null || segment.mediaType?.startsWith("image/", ignoreCase = true) != true) {
                     append("[Image unavailable]")

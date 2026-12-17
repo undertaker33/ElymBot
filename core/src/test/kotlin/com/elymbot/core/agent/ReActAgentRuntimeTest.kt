@@ -4,6 +4,8 @@ import com.elymbot.core.context.ContextBudget
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ConservativeContextTokenCounter
 import com.elymbot.core.context.DefaultModelContextBudgetProvider
+import com.elymbot.core.contract.AgentContextAccess
+import com.elymbot.core.contract.AgentContextAccessProvider
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentControlAction
 import com.elymbot.core.contract.AgentControlRejection
@@ -99,6 +101,55 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReActAgentRuntimeTest {
+    @Test
+    fun publicToolsReceiveOnlyTheHostProjectedInput() = runTest {
+        val contexts = mutableListOf<ToolExecutionContext>()
+        val order = mutableListOf<String>()
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) {
+                ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("call", "search", "{}")))
+            } else ModelResponse("", ModelFinishReason.STOP)
+        }
+        val safeInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("PUBLIC_INPUT")))
+        val original = AgentMessage(
+            origin = MessageRoute("community", "thread"),
+            segments = listOf(AgentMessageSegment.Text("PRIVATE_INPUT")),
+        )
+        runtime(gateway).run(
+            request(toolSources = listOf(RecordingTool("search", order, contexts = contexts))).copy(
+                inputMessage = original,
+                contextAccessProvider = AgentContextAccessProvider {
+                    AgentContextAccess.Public("thread", "revision", safeInput, setOf("test.search"))
+                },
+            ),
+        ).toList()
+        assertEquals(listOf("search"), order)
+        assertEquals(listOf(AgentMessageSegment.Text("PUBLIC_INPUT")), contexts.single().inputMessage?.segments)
+    }
+
+    @Test
+    fun revokedPublicScopeStopsBeforeToolExecution() = runTest {
+        val order = mutableListOf<String>()
+        val safeInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("PUBLIC_INPUT")))
+        var access: AgentContextAccess = AgentContextAccess.Public("thread", "revision-1", safeInput, setOf("test.search"))
+        val gateway = FakeGateway { _, _ ->
+            access = AgentContextAccess.Public("thread", "revision-2", safeInput)
+            ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("call", "search", "{}")))
+        }
+        val events = runtime(gateway).run(
+            request(toolSources = listOf(RecordingTool("search", order))).copy(
+                contextAccessProvider = AgentContextAccessProvider { access },
+            ),
+        ).toList()
+        assertTrue(order.isEmpty())
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+        val input = gateway.requests.single().messages.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
+        assertTrue(input.contains("PUBLIC_INPUT"))
+        assertFalse(input.contains("Question?"))
+    }
+
     @Test
     fun askUserContinuationRebuildsSameExecutionWithoutResubmittingTheDeliveredQuestion() = runTest {
         val store = FakeContinuationStore()

@@ -4,6 +4,7 @@ package com.elymbot.core.contract
 data class AgentSupplementalContext(
     val sourceLabel: String,
     val messages: List<AgentSupplementalContextMessage>,
+    val visibilityScopeId: String? = null,
 )
 
 data class AgentSupplementalContextMessage(

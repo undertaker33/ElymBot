@@ -520,6 +520,7 @@ class QqOfflineImageIntegrationTest {
 
     private class NumericQqHandle(private val delegate: PlatformMessageNotificationProducerTest.FakeQqPlatformHandle) :
         PlatformPluginHandle by delegate, QqPlatformSettingsHandle by delegate {
+        override val toolDeclarations get() = emptyList<com.elymbot.core.contract.PluginToolDeclaration>()
         @Volatile var beforeCopy: suspend () -> Unit = {}
         override val state = MutableStateFlow(PlatformRuntimeState(phase = PlatformRuntimePhase.CONNECTED, accountId = "123456"))
         override val toolSources get() = delegate.toolSources

@@ -314,11 +314,9 @@ private object ContinuationCodec {
         return checkpoint to input
     }
 
-    private fun route(r: MessageRoute): JsonObject = obj(
-        "channel" to r.channelId, "conversation" to r.conversationId, "account" to r.accountId, "actor" to r.actorId,
-    )
+    private fun route(r: MessageRoute): JsonObject = AgentMessageJson.route(r)
 
-    private fun readRoute(r: JsonObject) = MessageRoute(r.string("channel"), r.string("conversation"), r.optional("account"), r.optional("actor"))
+    private fun readRoute(r: JsonObject): MessageRoute = AgentMessageJson.readRoute(r)
 
     private fun call(c: ModelToolCall) = obj("id" to c.callId, "name" to c.name, "args" to c.argumentsJson)
     private fun readCall(c: JsonObject) = ModelToolCall(c.string("id"), c.string("name"), c.string("args"))
@@ -373,43 +371,9 @@ private object ContinuationCodec {
         ))
     }
 
-    private fun agentMessage(m: AgentMessage): JsonObject = obj(
-        "id" to m.messageId, "created" to m.createdAtEpochMillis, "origin" to route(m.origin),
-        "target" to m.target?.let(::route),
-        "reference" to m.reference?.let { obj("route" to route(it.route), "id" to it.messageId) },
-        "segments" to m.segments.map { segment ->
-            when (segment) {
-                is AgentMessageSegment.Text -> obj("type" to "text", "value" to segment.value)
-                is AgentMessageSegment.Image -> media("image", segment.resource)
-                is AgentMessageSegment.Audio -> media("audio", segment.resource)
-                is AgentMessageSegment.Video -> media("video", segment.resource)
-                is AgentMessageSegment.File -> media("file", segment.resource)
-            }
-        },
-    )
+    private fun agentMessage(message: AgentMessage): JsonObject = AgentMessageJson.encode(message)
 
-    private fun media(type: String, resource: MediaResourceReference): JsonObject = obj(
-        "type" to type, "id" to resource.resourceId, "media" to resource.mediaType,
-        "name" to resource.displayName, "size" to resource.sizeBytes,
-    )
-
-    private fun readAgentMessage(m: JsonObject): AgentMessage = AgentMessage(
-        messageId = m.optional("id"), createdAtEpochMillis = m.getValue("created").jsonPrimitive.longOrNull,
-        origin = readRoute(m.getValue("origin").jsonObject), target = m.optionalObject("target")?.let(::readRoute),
-        reference = m.optionalObject("reference")?.let { MessageReference(readRoute(it.getValue("route").jsonObject), it.string("id")) },
-        segments = m.array("segments").map {
-            val s = it.jsonObject
-            fun resource() = MediaResourceReference(s.string("id"), s.string("media"), s.optional("name"), s.getValue("size").jsonPrimitive.longOrNull)
-            when (s.string("type")) {
-                "text" -> AgentMessageSegment.Text(s.string("value"))
-                "image" -> AgentMessageSegment.Image(resource())
-                "audio" -> AgentMessageSegment.Audio(resource())
-                "video" -> AgentMessageSegment.Video(resource())
-                "file" -> AgentMessageSegment.File(resource())
-                else -> error("Unknown continuation message segment")
-            }
-        },
-    )
+    private fun readAgentMessage(message: JsonObject): AgentMessage = AgentMessageJson.decode(message)
 
     private fun obj(vararg values: Pair<String, Any?>): JsonObject =
         JsonObject(values.associate { (key, value) -> key to element(value) })

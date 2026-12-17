@@ -20,6 +20,45 @@ interface PluginHandle {
     /** Sources are contributions only; the host binds them to the verified installation identity. */
     val toolSources: List<ToolSource>
 
+    /** Describes each contributed tool's required host grants and runtime preconditions. */
+    val toolDeclarations: List<PluginToolDeclaration>
+        get() = emptyList()
+
     /** Release resources held by the prepared or active plugin instance. */
     fun close()
+}
+
+/** A declaration is descriptive. The host verifies it against the active registration and policy. */
+data class PluginToolDeclaration(
+    val toolId: String,
+    val access: PluginToolAccess,
+    val requiresAccount: Boolean = false,
+    val requiresTarget: Boolean = false,
+    val configurationKeys: Set<String> = emptySet(),
+)
+
+enum class PluginToolAccess {
+    PUBLIC_READ, ACCOUNT_READ, PLATFORM_ACTION, TASK_MANAGEMENT,
+}
+
+/** Only explicitly declared settings are exposed to the App. Secret values are write-only. */
+interface PluginConfigurationHandle : PluginHandle {
+    suspend fun configuration(): List<PluginConfigurationField>
+
+    suspend fun updateConfiguration(key: String, value: String): PluginConfigurationResult
+}
+
+data class PluginConfigurationField(
+    val key: String,
+    val secret: Boolean,
+    val configured: Boolean,
+    /** Always null for secrets. */
+    val value: String? = null,
+) {
+    init { require(!secret || value == null) }
+}
+
+sealed interface PluginConfigurationResult {
+    data object Saved : PluginConfigurationResult
+    data class Rejected(val reason: String) : PluginConfigurationResult
 }

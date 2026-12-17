@@ -213,6 +213,7 @@ internal class ScheduledTasksPluginHandleImpl(
                     null
                 }
             }
+            ScheduledTaskAccessOrigin.BOUND_OWNER_PLATFORM_PRIVATE,
             ScheduledTaskAccessOrigin.OTHER -> ScheduledTaskRejection.UNAUTHORIZED
         }
     }
@@ -844,6 +845,7 @@ private class ScheduledTasksToolSource(
         val origin = when (scheduledTaskManagementOrigin) {
             ScheduledTaskManagementOrigin.APP_MAIN -> ScheduledTaskAccessOrigin.APP_AGENT_MAIN
             ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE
+            ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> ScheduledTaskAccessOrigin.OTHER
             null -> ScheduledTaskAccessOrigin.OTHER
         }
         return ScheduledTaskAccessContext(

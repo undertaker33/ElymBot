@@ -74,6 +74,8 @@ data class ToolAccessContext(
     val historyUpperBoundExclusive: Long? = null,
     val inputMessage: AgentMessage? = null,
     val installationIdentity: ToolInstallationIdentity? = null,
+    val publicScopeId: String? = null,
+    val publicAllowedToolIds: Set<String>? = null,
 ) {
     /** Host-attested original turn owner; never reconstructed from later model or channel input. */
     val turnInitiator: AgentTurnInitiator?
@@ -181,6 +183,8 @@ data class ToolExecutionContext(
     val toolStepOrdinal: Int = 0,
     /** Host-assigned call position within the tool batch. */
     val toolCallOrdinal: Int = 0,
+    val publicScopeId: String? = null,
+    val publicAllowedToolIds: Set<String>? = null,
 ) {
     /** Host-only access to the original owner; plugin sources do not need this identity. */
     internal val turnInitiator: AgentTurnInitiator?
@@ -265,6 +269,8 @@ internal data class ToolQueryReceipt(
     val attemptId: String,
     val turnSequence: Long,
     val scope: ToolScope,
+    val inputRoute: MessageRoute?,
+    val inputMessageId: String?,
 )
 
 /** Exact durable AskUser submission identity carried only from the built-in source to Runtime. */
