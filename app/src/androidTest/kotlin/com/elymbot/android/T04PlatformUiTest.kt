@@ -229,51 +229,25 @@ class T04PlatformUiTest {
     }
 
     @Test
-    fun estimatesInChinese() = estimates(Locale.SIMPLIFIED_CHINESE)
+    fun adviceInChinese() = advice(Locale.SIMPLIFIED_CHINESE)
 
     @Test
-    fun estimatesInEnglish() = estimates(Locale.ENGLISH)
+    fun adviceInEnglish() = advice(Locale.ENGLISH)
 
-    private fun estimates(locale: Locale) {
+    private fun advice(locale: Locale) {
         val context = compose.activity
         val resources = context.createConfigurationContext(
             Configuration(context.resources.configuration).apply { setLocale(locale) },
         ).resources
-        val capacities = listOf(
-            PlatformDeviceCapacity(2, 1L shl 30, 2L shl 30, true) to R.string.pa_low,
-            PlatformDeviceCapacity(4, 3L shl 30, 6L shl 30, false) to R.string.pa_middle,
-            PlatformDeviceCapacity(8, 5L shl 30, 9L shl 30, false) to R.string.pa_high,
-        )
-        val current = mutableIntStateOf(0)
-        render { origin ->
+        render {
             CompositionLocalProvider(LocalResources provides resources) {
-                key(current.intValue) {
-                    val capacity = capacities[current.intValue].first
-                    val estimate = recommendPlatformConcurrency(capacity)
-                    val service = remember {
-                        object : ElymBotUiService by origin {
-                            override fun platformDeviceRecommendation(sessionId: String) =
-                                flowOf(PlatformDeviceUiState(capacity, estimate, null, estimate.limits))
-                        }
-                    }
-                    PlatformPerformanceSheet(service, agent, emptySet(), emptySet()) {}
-                }
+                PlatformPerformanceSheet {}
             }
         }
-        capacities.forEachIndexed { index, (capacity, tier) ->
-            compose.runOnIdle { current.intValue = index }
-            val label = resources.getString(R.string.pa_estimate, resources.getString(tier),
-                capacity.cpuCores, capacity.availableMemoryBytes / 1048576L)
-            compose.onNodeWithText(label).assertExists()
-            val limits = recommendPlatformConcurrency(capacity).limits
-            for ((field, value) in listOf(
-                R.string.pa_weight to limits.onlineWeight,
-                R.string.pa_sessions to limits.sessions,
-                R.string.pa_requests to limits.modelRequests,
-            )) {
-                compose.onNodeWithContentDescription(resources.getString(field))
-                    .assert(hasSetTextAction()).assertTextContains(value.toString())
-            }
+        for (label in listOf(R.string.pa_scenario, R.string.pa_advice, R.string.pa_daily_advice,
+            R.string.pa_busy_advice, R.string.pa_heat_advice)) {
+            compose.onNodeWithText(resources.getString(label), useUnmergedTree = true).assertExists()
         }
+        compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
     }
 }

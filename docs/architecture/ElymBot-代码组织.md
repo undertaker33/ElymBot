@@ -32,6 +32,10 @@ docs/                      产品决定、设计与工程说明
 - **拆分粒度。** `agent/`、`context/`、`model/` 可先作为 Core 内部的 Kotlin 包。需要强制依赖方向、独立构建或隔离平台依赖时，再升级成 Gradle 子模块。小功能也可先放在所属功能的包里。
 - **交付边界。** 产品目标是先安装基础 APK，再按需安装和删除插件。当前 App 包含通用插件分发、校验与动态加载宿主；QQ 和定时任务以独立签名 `.elymbot-plugin` 包交付，AAR 仅用于构建验证。QQ 运行所需的插件代码、Ubuntu rootfs、Linux QQ、NapCat 和运行附件按发行配置提供，不据此推断设备端已完成首次启动验收。宿主按安装身份以 `DexClassLoader` 加载插件代码。
 
+## T04 界面与运行边界
+
+[T04 增补](../work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md)将性能建议收敛为 App 平台页右上角的场景建议表，不需要设备档位估算、并发预算或偏好持久化。平台启停仍使用真实运行状态。QQ 插件提供实际启动、登录与重连状态，App 在原登录加载卡内展示并处理取消。相关实现与验收状态以工作包记录为准。
+
 ## 参考项目
 
 - **Now in Android** 展示如何用 App 模块装配功能，并将页面状态及实现放在所属功能模块。ElymBot 可借鉴功能归属和依赖方向。 [官方示例](https://github.com/android/nowinandroid/blob/main/docs/ModularizationLearningJourney.md)

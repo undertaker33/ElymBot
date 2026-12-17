@@ -8,9 +8,9 @@
 - [分组与共享文件](../T04-多平台接入与联网能力-tasks.md#共享文件与接线)和[验收取证](../T04-多平台接入与联网能力-checklist.md#共同取证条件)。本页任务号链接到具体要求。
 - [仓库规则](../../../../AGENTS.md) · [工作包规则](../../../rules/WorkPackageRules.md) · [模型分工与审核](../../../rules/子代理协作规则.md#模型分工) · [源码入口](../../../Context-Index.md)。
 
-`app/runtime/background`、`app/diagnostics`、`app/session` 中 PlatformProcessRestart、PlatformBatchActions、PlatformLaunchSelection、AppPlatformNetworkRecoveryEvents，以及设备建议计算与偏好实现。
+`app/runtime/background`、`app/diagnostics`、`app/session` 中 PlatformProcessRestart、PlatformBatchActions、PlatformLaunchSelection、AppPlatformNetworkRecoveryEvents，以及旧设备估算与偏好实现的清理。
 
-交付启停意图、平台状态、通知原会话目标、档位建议与用户覆盖。通知的 Activity 接线交 W09。区分系统恢复和显式退出，禁止把估计写成真机实测。
+交付启停意图、平台状态和通知原会话目标。通知的 Activity 接线与性能建议表入口交 W09。区分系统恢复和显式退出。
 
 ## 按序执行
 
@@ -22,13 +22,13 @@
 
 ### [T04.22](../T04-多平台接入与联网能力-tasks.md#t0422-设备并发建议) 设备并发建议
 
-前置条件为 02，联用 21 的状态。按处理器档位与可用内存评估，NapCat 单独加权。区分平台在线、会话运行、模型 API 并发，允许用户调整。
+前置条件为 02，联用 21 的状态。按 2026-12-17 增补清理设备估算、权重、预算偏好和相关不可达状态、测试。性能建议仅按使用场景列出建议，不估算设备能力或限制并发。保留平台启停意图及状态。
 
-对照 PlatformLaunchSelectionTest、PlatformBatchActionsTest、设备记录，按 [Checklist T04.22](../T04-多平台接入与联网能力-checklist.md#t0422-设备并发建议) 核实 A17。
+对照 PlatformLaunchSelectionTest、PlatformBatchActionsTest 与旧实现引用，按 [Checklist T04.22](../T04-多平台接入与联网能力-checklist.md#t0422-设备并发建议) 核实 A17。旧估算测试不作为增补验收证据。
 
 ## 验证与交接
 
-先用可重复输入验证建议分档和调整，再列设备矩阵交总控调度专职设备代理实测。画清启动意图、通知目标和失效条件。分开记录后台自然唤醒、前台主动启动以及不同设备档位。
+核对旧估算调用链已清理，平台启停和状态回归通过。画清启动意图、通知目标和失效条件。分开记录后台自然唤醒与前台主动启动，需设备验证的项目交总控调度专职设备代理。
 
 限上列范围及同职责测试。保留他人改动，跨范围变更交原负责人。禁止自行操作 Git、ADB、其他工作树、签名发布或修改原任务书和 Checklist。按风险用 Gradle Wrapper 做定向检查，设备方案交总控调度专职设备代理执行。
 

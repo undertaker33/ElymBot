@@ -213,3 +213,19 @@
 静态核对账号入口、策略保存、权限目录及 QQ 插件声明。QQ 工具名称对应真实声明，自动登录来自插件设置流；离线编辑保留同账号既有完整上下文，重连重新核验身份。合成测试注入目录、权限及登录状态，不能证明真实 QQ 装配或收发。
 
 查看平台一级页、未登录详情、首次登录、登录、在线详情、账号类型、我的账号、默认人格和共享账号托管合成截图，并与原型对应页面对照。主路径分组和导航未见必须修正的布局阻断。最终补拍中账号类型及我的账号均显示合成账号，先前夹具漏设编辑账号造成的未登录显示已修正。平台列表仅含合成 QQ；登录图使用模拟二维码，截图不代表真实登录。消息规则的唤醒、限频字段与原型存在差异，沿用宿主实际规则，不能称逐项一致。本审核未自行运行构建或设备测试，不替代真实设备、平台和用户验收。
+
+## T04.23 登录加载与性能建议复验
+
+按用户本轮决定，平台页通过右上角「性能建议」打开静态场景表，取消设备估算、权重、并发编辑和回写。首次登录、启动与重连复用登录卡的进度位置。详情重入与登录共用内联进度组件，保留 QQ 前台、网络提醒与实际启动阶段。状态尚未同步时不插入账号卡和禁用启动按钮。启动请求成功后若投影仍为空或停止，最多等待 2 秒再恢复可重试状态。准备、启动、连接阶段按真实状态持续显示。取消时先取消并等待在途请求退出，再请求宿主停止。
+
+合成入口为 `QqPlatformUiTest#syntheticAccountPages`，用 `accountScreen` 的 `loading`、`starting`、`login` 分别观察等待、阶段进度和模拟扫码。`QqPlatformUiTest#emptyPlatformListShowsAdviceWithoutLaunchControls` 用 `accountScreen=performance` 观察建议表。`cancelDuringStartupStopsBeforeReturningToDetail` 和 `completedStartWithoutRuntimeUpdateRestoresRetry` 覆盖取消和状态迟到。`T04PlatformUiTest#adviceInChinese`、`adviceInEnglish` 覆盖双语表格。合成状态不能证明真实 QQ 登录、收发或用户验收。
+
+运行 `gradlew.bat --offline :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --tests "*PlatformUiLogicTest" --tests "*PlatformRateLimitPolicyTest" --tests "*PlatformLaunchSelectionTest"`，Debug 与仪器测试 APK 构建通过。JVM 页面逻辑 13 项、平台限频 3 项、启动选择 3 项均通过。仪器测试编译通过不代表设备执行通过。
+
+### R5 登录与性能表真机合成验收（2026-12-17）
+
+沿用 W08 同轮双包和隔离条件，QqPlatformUiTest 21/21、T04PlatformUiTest 6/6、T04EntryFlowUiTest 4/4。启动中取消、请求结束后投影未更新时恢复重试均通过。syntheticAccountPages 检查等待、准备、启动与连接阶段，加载时取消可用，无重复账号类型卡和启动按钮，进入合成扫码状态后进度消失。
+
+通过 `-e accountScreen` 的 loading、starting、platform 定向运行 QqPlatformUiTest#syntheticAccountPages，另以 performance 运行 QqPlatformUiTest#emptyPlatformListShowsAdviceWithoutLaunchControls。仅在普通 Debug 合成窗口可见且无额外遮挡时保留去除系统栏的预览。实图显示等待及 45% 启动进度位于登录卡内，平台首页保留已连接状态、启停入口及右上角建议图标。性能表只有场景和建议，首轮空平台测试容器的背景标题上缘裁切，待补图。未启动真实 QQ，未取登录码画面。详情与登录共用内联组件由 W08 静态核对，不能据此推断真实进程停止或重连成功。
+
+T04.23 保持合成验收通过。选型、默认值与完整模式风险确认、权限撤销和缺少配置状态结合前轮证据。静态核对重连操作调用 launchPlatform 的重连分支，与启动共用登录状态及卡片；本轮真机验证状态转换、单卡与取消，未执行真实 QQ 重连。背景标题裁切限于空平台合成容器，正式平台入口标题完整。

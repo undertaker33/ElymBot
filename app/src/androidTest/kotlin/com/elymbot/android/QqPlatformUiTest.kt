@@ -41,10 +41,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
-import com.elymbot.android.session.PlatformConcurrencyLimits
-import com.elymbot.android.session.PlatformDeviceCapacity
-import com.elymbot.android.session.recommendPlatformConcurrency
-import com.elymbot.android.ui.PlatformDeviceUiState
 import com.elymbot.android.data.AppearanceMode
 import com.elymbot.android.data.MotionMode
 import com.elymbot.android.ui.AppGuideState
@@ -191,6 +187,62 @@ class QqPlatformUiTest {
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         compose.onNodeWithText(label(R.string.pa_persona_page)).performScrollTo().performClick()
         compose.onNodeWithText(label(R.string.pa_follow)).assertExists()
+    }
+
+    @Test
+    fun completedStartWithoutRuntimeUpdateRestoresRetry() {
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val model = ElymBotViewModel(object : ElymBotUiService by origin {
+                override suspend fun startPlatform(sessionId: String, pluginId: String) = PlatformUiActionResult.Completed
+            })
+            activity.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active,
+                        PlatformRuntimeState(PlatformRuntimePhase.STOPPED)),
+                        current = true, back = {}, onPlugins = null, accountState = qqAccount())
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.pa_start)).performClick()
+        compose.onNodeWithText(label(R.string.pa_auth)).assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(2_500)
+        compose.onNodeWithText(label(R.string.pa_start)).assertIsEnabled()
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)).assertDoesNotExist()
+    }
+
+    @Test
+    fun cancelDuringStartupStopsBeforeReturningToDetail() {
+        val stopped = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val model = ElymBotViewModel(object : ElymBotUiService by origin {
+                override suspend fun startPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
+                    try {
+                        kotlinx.coroutines.awaitCancellation()
+                    } finally {
+                        cancelled.complete(Unit)
+                    }
+                }
+                override suspend fun stopPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
+                    check(cancelled.isCompleted)
+                    stopped.complete(Unit)
+                    return PlatformUiActionResult.Completed
+                }
+            })
+            activity.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active, null),
+                        current = true, back = {}, onPlugins = null, accountState = qqAccount())
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.pa_start)).performClick()
+        compose.onNodeWithText(label(R.string.elym_cancel)).assertIsEnabled().performClick()
+        compose.waitUntil("host stop after cancellation", timeoutMillis = 5_000) { stopped.isCompleted }
+        compose.onNodeWithText(label(R.string.pa_start)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.pa_auth)).assertDoesNotExist()
     }
 
     @Test
@@ -887,47 +939,31 @@ class QqPlatformUiTest {
     }
 
     @Test
-    fun emptyPlatformListAllowsPerformanceChangesWithoutLaunchControls() {
-        val capacity = PlatformDeviceCapacity(4, 3L shl 30, 6L shl 30, false)
-        val estimate = recommendPlatformConcurrency(capacity)
-        val writes = mutableListOf<PlatformConcurrencyLimits?>()
+    fun emptyPlatformListShowsAdviceWithoutLaunchControls() {
         compose.activityRule.scenario.onActivity { activity ->
-            val origin = (activity.application as ElymBotApplication).uiService
-            val service = object : ElymBotUiService by origin {
-                override fun platformDeviceRecommendation(sessionId: String) = flowOf(
-                    PlatformDeviceUiState(capacity, estimate, null, estimate.limits),
-                )
-
-                override suspend fun setPlatformConcurrencyLimits(
-                    sessionId: String,
-                    limits: PlatformConcurrencyLimits?,
-                ): PlatformUiActionResult {
-                    writes.add(limits)
-                    return PlatformUiActionResult.Completed
-                }
-            }
-            val model = ElymBotViewModel(service)
+            val model = ElymBotViewModel((activity.application as ElymBotApplication).uiService)
             activity.setContent {
                 ElymBotTheme(dark = false, reducedMotion = true) {
-                    PlatformPage(
-                        PlatformConnectionsState(authorized = true, restorationComplete = true),
-                        current = true, footerClearance = 0.dp, onQq = {}, onPlugins = null,
-                        model = model, sessionId = "main",
-                    )
+                    androidx.compose.material3.Surface(
+                        androidx.compose.ui.Modifier.safeDrawingPadding(), color = com.elymbot.android.ui.Paper,
+                    ) {
+                        PlatformPage(
+                            PlatformConnectionsState(authorized = true, restorationComplete = true),
+                            current = true, footerClearance = 0.dp, onQq = {}, onPlugins = null,
+                            model = model, sessionId = "main",
+                        )
+                    }
                 }
             }
         }
         compose.onNodeWithContentDescription(label(R.string.elym_platform_pick_desc)).assertDoesNotExist()
-        compose.onNodeWithText(label(R.string.pa_performance)).performClick()
-        compose.onNodeWithText(label(R.string.pa_all)).assertDoesNotExist()
-        for ((field, value) in listOf(R.string.pa_weight to "5", R.string.pa_sessions to "4", R.string.pa_requests to "3")) {
-            compose.onNodeWithContentDescription(label(field)).performScrollTo().performTextReplacement(value)
+        compose.onNodeWithText(label(R.string.pa_performance)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(label(R.string.pa_performance)).performClick()
+        compose.onNodeWithText(label(R.string.pa_daily_advice), useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_save)).assertDoesNotExist()
+        if (androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("accountScreen") == "performance") {
+            android.os.SystemClock.sleep(6000)
         }
-        compose.onNodeWithText(label(R.string.elym_save)).performScrollTo().performClick()
-        compose.runOnIdle { assertEquals(listOf(PlatformConcurrencyLimits(5, 4, 3)), writes) }
-        compose.onNodeWithText(label(R.string.pa_performance)).performClick()
-        compose.onNodeWithText(label(R.string.pa_reset_estimate)).performScrollTo().performClick()
-        compose.runOnIdle { assertEquals(listOf(PlatformConcurrencyLimits(5, 4, 3), null), writes) }
     }
 
     @Test
@@ -983,6 +1019,7 @@ class QqPlatformUiTest {
             showPlatformList(args.getString("accountDark") == "true")
             return
         }
+        val ready = CompletableDeferred<Unit>()
         val shared = screen == "sharedHosting" || screen == "online"
         val expectedType = if (shared) PlatformAccountType.SHARED else PlatformAccountType.BOT
         val scope = ToolPermissionAccountScope(QqPluginId, "test-installation", "1000")
@@ -1013,6 +1050,7 @@ class QqPlatformUiTest {
                 }
                 override suspend fun startPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
                     check(account.value.policy?.settings?.type == expectedType)
+                    ready.await()
                     account.value = account.value.copy(runtime = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN,
                         loginChallenge = PlatformLoginChallenge(PlatformQrMatrix.copyOf(21, List(441) { it % 9 == 0 }))))
                     return PlatformUiActionResult.Completed
@@ -1044,6 +1082,30 @@ class QqPlatformUiTest {
         show("first")
         if (!shared) tap(R.string.pa_bot)
         tap(R.string.pa_next)
+        val meter = SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
+        fun loading() {
+            compose.onNode(meter).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.pa_type)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.pa_start)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.elym_cancel)).assertIsEnabled()
+        }
+        loading()
+        show("loading")
+        for (phase in listOf(PlatformRuntimePhase.PREPARING, PlatformRuntimePhase.STARTING, PlatformRuntimePhase.CONNECTING)) {
+            compose.runOnIdle { account.value = account.value.copy(runtime = PlatformRuntimeState(phase)) }
+            loading()
+            val notice = if (phase == PlatformRuntimePhase.CONNECTING) R.string.elym_qq_startup_notice_connecting
+                else R.string.elym_qq_startup_notice_foreground
+            compose.onNodeWithText(label(notice)).assertIsDisplayed()
+        }
+        compose.runOnIdle {
+            account.value = account.value.copy(runtime = PlatformRuntimeState(PlatformRuntimePhase.STARTING, 45))
+        }
+        loading()
+        compose.onNodeWithText(compose.activity.getString(R.string.elym_progress_approx_percent, 45)).assertIsDisplayed()
+        show("starting")
+        ready.complete(Unit)
+        compose.onNode(meter).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.elym_qq_login_qr)).assertIsDisplayed()
         show("login")
         compose.runOnIdle {

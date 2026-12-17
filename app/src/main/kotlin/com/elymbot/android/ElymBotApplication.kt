@@ -197,8 +197,7 @@ class ElymBotApplication : Application() {
             historyStore = historyStore,
         )
         val connectionProvider = RoomModelServiceConnectionProvider(repository)
-        val workBudget = com.elymbot.android.session.PlatformWorkBudget(applicationContext)
-        val modelGateway = com.elymbot.android.session.BudgetedModelGateway(OpenAiCompatibleModelGateway(connectionProvider), workBudget)
+        val modelGateway = OpenAiCompatibleModelGateway(connectionProvider)
         lateinit var sessionService: ElymBotSessionService
         val historyReader = AppAuthorizedHistoryReader(historyStore) { request ->
             sessionService.readAuthorizedHistoryImage(request)
@@ -257,7 +256,6 @@ class ElymBotApplication : Application() {
             contextBudgetProvider = contextBudgetProvider,
             connectionProvider = connectionProvider,
             modelGateway = modelGateway,
-            workBudget = workBudget,
             agentRuntime = agentRuntime,
             commandParser = DefaultSlashCommandParser(),
             scope = applicationScope,

@@ -334,7 +334,6 @@ class ElymBotSessionService internal constructor(
     private val contextCompiler: ContextCompiler? = null,
     private val contextBudgetProvider: ModelContextBudgetProvider = DefaultModelContextBudgetProvider(),
     private val timeAwarenessPreferences: TimeAwarenessPreferences = TimeAwarenessPreferences(context.applicationContext),
-    private val workBudget: PlatformWorkBudget = PlatformWorkBudget(context.applicationContext),
 ) : ElymBotUiService {
     override val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> =
         toolPermissionStore?.permissions ?: flowOf(emptyMap())
@@ -421,7 +420,6 @@ class ElymBotSessionService internal constructor(
     private val verifiedPlatformOwners = ConcurrentHashMap<String, PlatformOwnerIdentity>()
     private val platformPolicies by lazy { PlatformAccountPolicyStore(repository.database) }
     private val platformHosting = PlatformHostingPolicy()
-    private val concurrencyPreferences by lazy { PlatformConcurrencyPreferences(appContext) }
     private val platformWakeJobs = ConcurrentHashMap<String, Job>()
     private val platformDeliveryLock = Mutex()
     private val platformDeliveryWake = MutableStateFlow(0L)
@@ -3203,22 +3201,6 @@ class ElymBotSessionService internal constructor(
             signalPlatformChanged()
         }
         if (!result) return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
-        return PlatformUiActionResult.Completed
-    }
-
-    override fun platformDeviceRecommendation(sessionId: String): Flow<com.elymbot.android.ui.PlatformDeviceUiState?> =
-        platformChangeVersion.map {
-            if (!isAuthorizedMainSession(sessionId)) return@map null
-            val capacity = platformDeviceCapacity(appContext)
-            com.elymbot.android.ui.PlatformDeviceUiState(capacity, recommendPlatformConcurrency(capacity),
-                concurrencyPreferences.read(), concurrencyPreferences.effective(capacity))
-        }
-
-    override suspend fun setPlatformConcurrencyLimits(sessionId: String, limits: PlatformConcurrencyLimits?): PlatformUiActionResult {
-        if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
-        workBudget.update(limits)
-        signalPlatformChanged()
-        scope.launch { drainAllPlatformInboundQueues() }
         return PlatformUiActionResult.Completed
     }
 
@@ -6913,16 +6895,14 @@ class ElymBotSessionService internal constructor(
                 execution.job = startup.launch(
                     scope = scope,
                     run = {
-                        workBudget.session {
-                            val shouldRun = synchronized(execution.startupLock) {
-                                if (execution.stopRequested) false
-                                else {
-                                    execution.runBodyEntered = true
-                                    true
-                                }
+                        val shouldRun = synchronized(execution.startupLock) {
+                            if (execution.stopRequested) false
+                            else {
+                                execution.runBodyEntered = true
+                                true
                             }
-                            if (shouldRun) runTurn(execution)
                         }
+                        if (shouldRun) runTurn(execution)
                     },
                     onExit = {
                         if (!execution.finalizationStarted.get()) {

@@ -21,7 +21,7 @@
 | [W05 工具授权与公开上下文](prompt/W05-工具授权与公开上下文-prompt.md) | 14 → 15 | 14 在 02、06、07 后，15 联用 03、10、14，交 W04、W07、W09。 |
 | [W06 联网插件](prompt/W06-联网插件-prompt.md) | 16 → 17 | 16 依赖 02、05，17 联用 06、14。W02 登记模块，W09 接配置。 |
 | [W07 定时任务与监控](prompt/W07-定时任务与监控-prompt.md) | 18 → 19 → 20 | 18 在 02、05 后先交目标与运行事实，19、20 接入宿主、活跃实例与回执。 |
-| [W08 后台运行与设备建议](prompt/W08-后台运行与设备建议-prompt.md) | 21 → 22 | 21 依赖 02、06、10，22 使用运行状态，交给 W04、W09。 |
+| [W08 后台运行与设备建议](prompt/W08-后台运行与设备建议-prompt.md) | 21 → 22 | 21 依赖 02、06、10，22 清理旧估算实现，建议表入口交 W09。 |
 | [W09 通用界面与交互](prompt/W09-通用界面与交互-prompt.md) | 23 → 24 → 25 | 23–25 分别等真实状态和操作可用，在总控指定的页面工作树完成。 |
 | [W10 集成与交付](prompt/W10-集成与交付-prompt.md) | 26 → 27 → 53 | 26、27 基座自测后逐轮集成 W11–W16。51 后准备汇总供 W17 核验，52 通过再关闭 53。 |
 | [W11 NapCat QQ接入](prompt/W11-NapCat%20QQ接入-prompt.md) | 28 → 29 → 30 → 31 | 27 基座自测通过后启动探索。 |
@@ -49,7 +49,7 @@
 | W05 | `app/session/AppToolAccessPolicy.kt`、AuthorizedHistoryImages，`app/data` 的 AppToolPermissionMatrix、AppToolPermissionStore、AppMainWorkspaceAccess、只读根与 ToolResultFileStore。 |
 | W06 | 新 `plugins/web/` 的构建、脚本、资源、认证、读取、服务适配、Tool 与测试。 |
 | W07 | `plugins/scheduled-tasks/` 实现与构建，`app/session` 的 ScheduledTaskHost、ScheduledTaskSystemScheduler 和 `app/data/ScheduledTaskRunStorage.kt`。05 交接后接管模块构建和独立脚本。 |
-| W08 | `app/runtime/background`、`app/diagnostics`、`app/session` 中 PlatformProcessRestart、PlatformBatchActions、PlatformLaunchSelection、AppPlatformNetworkRecoveryEvents，以及设备建议计算与偏好实现。 |
+| W08 | `app/runtime/background`、`app/diagnostics`、`app/session` 中 PlatformProcessRestart、PlatformBatchActions、PlatformLaunchSelection、AppPlatformNetworkRecoveryEvents，以及旧设备估算与偏好实现的清理。 |
 | W09 | `app/ui` 除 ElymBotUiService 外与本包相关页面、MainActivity 导航和 `app/src/main/res/values*/` 对应资源。 |
 | W10 | 总控负责 Git、工作树、制品与验收记录、README、docs 产品与架构、状态、工作记录和更新说明，分派并汇总编码工作。ADB 由专职设备子代理执行。 |
 | W11 | `plugins/qq/` 的协议、认证、事件、媒体、工具、构建、测试、专用资源和独立脚本。05 已交脚本，本轮接管该模块。专用页面按界面分工在该模块内独占交接。 |
@@ -273,9 +273,9 @@ W08 · 前置 02、06，联用 10 · [验收 A01 A16 A17](T04-多平台接入与
 
 W08 · 前置 02，联用 21 的状态 · [验收 A17](T04-多平台接入与联网能力-checklist.md#t0422-设备并发建议)
 
-- 负责 设备档位计算、平台启停偏好与状态投影。
-- 按处理器档位与可用内存评估，NapCat 单独加权。区分平台在线、会话运行、模型 API 并发，允许用户调整。
-- 参考与验证入口为 PlatformLaunchSelectionTest、PlatformBatchActionsTest、设备记录。
+- 按 2026-12-17 增补清理设备档位计算、权重、并发预算及其不可达的偏好、状态与测试。保留平台启停意图和实际状态。
+- 向 W09 交接静态性能建议表的清理边界。表格按使用场景给出建议，不读取设备性能，不设置并发限制。
+- 参考与验证入口为 PlatformLaunchSelectionTest、PlatformBatchActionsTest，以及旧估算引用与调用链检查。保留启停和状态回归。
 
 ### T04.23 平台配置和权限入口
 
@@ -283,7 +283,8 @@ W09 · 前置 06–09、14、16、17、22，W04 可用状态 · [验收 A01 A06 
 
 - 负责 ElymBotPlatforms、ElymBotPlugins、ToolPermissionsPage、QqPolicyEditor、QqDirectoryPicker、配置页。
 - 按真实能力呈现登录前选型、主人、人格、启停、白名单、托管、公开模式及各工具配置和独立授权。保留单类型展示与受限反馈。
-- 参考与验证入口为 原型账号、授权与插件入口，PlatformUiLogicTest、ToolPermissionsPageTest。
+- 平台页右上角提供按场景列出建议的性能建议表，移除旧预算编辑入口。NapCat QQ 启动和重连在现有登录加载卡显示，提供取消操作，不另开进度条或额外灰色启动层。与 W11 核对 QQ 实际状态。
+- 参考与验证入口为 原型账号、授权与插件入口，PlatformUiLogicTest、ToolPermissionsPageTest，以及建议表和 QQ 加载卡的正式入口操作。
 
 ### T04.24 消息身份和代回复交互
 
@@ -338,7 +339,7 @@ W11 · 前置 28 的已核实能力 · [验收 P01 A01 A02 A03](T04-多平台接
 W11 · 前置 29，W10 集成与作者互查 · [验收 A01 A02 A03 A04 A05 A06 A07 A09 A10 A11 A14 A15 A16 A17 A18](T04-多平台接入与联网能力-checklist.md#t0430-napcat-qq联验与交付)
 
 - 负责 NapCat QQ插件与测试、当轮交付材料及已验入口回归。
-- 从安装到正式收发、重连、停止、显式退出，检查工具随登录和装卸变化。同步验证本轮已具备依赖的跨平台场景。交付可安装组合。
+- 从安装到正式收发、重连、停止、显式退出，检查工具随登录和装卸变化。核对启动、重连及取消均使用 T04.23 的单张加载卡。同步验证本轮已具备依赖的跨平台场景。交付可安装组合。
 - 参考与验证入口为 28 能力表、29 制品及原文适用场景。
 
 ### T04.31 NapCat QQ用户验收
@@ -522,5 +523,5 @@ W17 · 前置 51、W10 汇总候选和文档 · [验收 P01 A01 A02 A09 A13 A15 
 W10 · 前置 52 通过，前 51 项均闭合 · [验收 P01 A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 A11 A12 A13 A14 A15 A16 A17 A18 A19 A20 A21](T04-多平台接入与联网能力-checklist.md#t0453-交付汇总与状态同步)
 
 - 负责 README、产品、架构、FAQ、重构待办、升级说明、状态索引、能力欠账与工作记录。
-- 核对 App 与八款独立插件、工具权限表、设备建议、六轮结论和版本。更新使用及升级文档，清理失效链接和被替代路径。
+- 核对 App 与八款独立插件、工具权限表、性能建议表、六轮结论和版本。更新使用及升级文档，清理失效链接和被替代路径。
 - 参考与验证入口为 原文交付物、工作包规则第 8 节、W17 结论。

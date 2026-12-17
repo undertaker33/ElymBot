@@ -43,20 +43,6 @@
     <string name="pa_preparing">准备中</string>
     <string name="pa_failed">连接失败</string>
     <string name="pa_performance">性能建议</string>
-    <string name="pa_estimate">设备估算 %1$s · %2$d 核 · 可用 %3$d MiB</string>
-    <string name="pa_low">低档</string>
-    <string name="pa_middle">中档</string>
-    <string name="pa_high">高档</string>
-    <string name="pa_all">可全开</string>
-    <string name="pa_one">建议单开</string>
-    <string name="pa_many">建议同时开 %1$d 个</string>
-    <string name="pa_budgets">建议在线权重 %1$d · 并行会话 %2$d · 模型请求 %3$d</string>
-    <string name="pa_selected">已选 %1$d 个平台 · 在线权重 %2$d</string>
-    <string name="pa_weight">平台在线权重</string>
-    <string name="pa_sessions">并行会话数</string>
-    <string name="pa_requests">并行模型请求数</string>
-    <string name="pa_write_failed">性能设置保存失败</string>
-    <string name="pa_reset_estimate">恢复设备建议</string>
     <string name="qq_type_required">请先选择并保存账号类型</string>
     <string name="qq_manual_only">无法识别 QQ 客户端人工发言</string>
     <string name="qq_reply_hosting">人工代回复与托管</string>
@@ -134,4 +120,12 @@
     <string name="pa_resource">资源读取</string>
     <string name="pa_private_scene">私聊</string>
     <string name="pa_by_host">按托管策略</string>
+    <string name="pa_scenario">场景</string>
+    <string name="pa_advice">建议</string>
+    <string name="pa_daily">日常使用</string>
+    <string name="pa_daily_advice">只启动常用平台</string>
+    <string name="pa_busy">群消息频繁</string>
+    <string name="pa_busy_advice">仅响应提及或白名单消息</string>
+    <string name="pa_heat">设备发热</string>
+    <string name="pa_heat_advice">暂停闲置平台和高频任务</string>
 </resources>

@@ -12,7 +12,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -23,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -59,6 +59,10 @@ import com.elymbot.core.contract.PlatformStartupStage
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.elymbot.android.session.*
 import com.elymbot.core.contract.PlatformAccountType
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -105,23 +109,18 @@ internal fun PlatformPage(
         if (!current) pickerOpen = false
     }
 
-    val showPerformance = model != null && sessionId != null &&
-        state?.authorized == true && state.restorationComplete
-    val showSplitFab = showPerformance && installedConnections.isNotEmpty()
-    if (showPerformance && performanceOpen) {
-        PlatformPerformanceSheet(
-            model.service, sessionId,
-            installedConnections.mapTo(linkedSetOf()) { it.pluginId },
-            selectedLaunchIds,
-            dismiss = { performanceOpen = false },
-        )
-    }
+    val showSplitFab = model != null && sessionId != null &&
+        state?.authorized == true && state.restorationComplete && installedConnections.isNotEmpty()
+    if (performanceOpen) PlatformPerformanceSheet { performanceOpen = false }
     val extraBottomClearance = if (showSplitFab) 76.dp else 0.dp
 
     Box(Modifier.fillMaxSize()) {
         PrimaryPage(
             R.string.elym_platform, current, footerClearance + extraBottomClearance,
             canScrollBackward = { browse.canScrollBackward }, isScrollInProgress = { browse.isScrollInProgress },
+            action = {
+                RoundAction(R.drawable.elym_sliders, stringResource(R.string.pa_performance), { performanceOpen = true })
+            },
         ) { query, clearance ->
             Column(
                 Modifier.fillMaxWidth().verticalScroll(browse).padding(clearance).padding(horizontal = 18.dp),
@@ -183,9 +182,6 @@ internal fun PlatformPage(
                             }
                         }
                     }
-                }
-                if (showPerformance && query == null) {
-                    ListRow(stringResource(R.string.pa_performance), R.drawable.elym_sliders, { performanceOpen = true })
                 }
             }
         }
@@ -629,30 +625,64 @@ internal fun QqPlatformPage(
     LaunchedEffect(live?.installation, live?.editingAccountId, account, active) {
         if (page != AccountPage.Login) page = AccountPage.Detail
     }
-    LaunchedEffect(phase, live?.installation) {
-        if (phase == PlatformRuntimePhase.CONNECTED && page == AccountPage.Login) page = AccountPage.Detail
+    LaunchedEffect(phase, working) {
+        if (!working && phase == PlatformRuntimePhase.CONNECTED && page == AccountPage.Login) page = AccountPage.Detail
+    }
+    LaunchedEffect(phase, live?.installation, settings != null) {
         if (phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && settings != null && page == AccountPage.Detail) {
             page = AccountPage.Login
         }
     }
     val detail: () -> Unit = { page = AccountPage.Detail }
     androidx.activity.compose.BackHandler(current && page != AccountPage.Detail) { detail() }
+    var operation by remember(sessionId, plugin) { mutableStateOf<Job?>(null) }
+    var cancelling by remember(sessionId, plugin) { mutableStateOf(false) }
+    var awaitingStartup by remember(sessionId, plugin) { mutableStateOf(false) }
+    LaunchedEffect(phase, awaitingStartup) {
+        if (!awaitingStartup) return@LaunchedEffect
+        // 启动请求已返回，给异步连接投影留出同步时间。真实启动阶段始终由运行状态驱动。
+        if (phase == null || phase == PlatformRuntimePhase.STOPPED) delay(2_000)
+        awaitingStartup = false
+    }
     fun act(request: suspend ElymBotUiService.(String) -> PlatformUiActionResult) {
-        if (!current || sessionId == null || working || !active) return
+        if (!current || sessionId == null || working || cancelling || !active) return
         working = true
         failure = null
         model.perform {
             try {
+                operation = currentCoroutineContext().job
                 val result = model.service.request(sessionId)
                 if (result is PlatformUiActionResult.Rejected) failure = result
             } finally {
+                operation = null
                 working = false
             }
         }
     }
-    fun start() {
+    suspend fun launchPlatform(id: String, reconnect: Boolean = false): PlatformUiActionResult {
         page = AccountPage.Login
-        act { id -> startPlatform(id, plugin) }
+        val result = if (reconnect) model.service.reconnectPlatform(id, plugin) else model.service.startPlatform(id, plugin)
+        awaitingStartup = result == PlatformUiActionResult.Completed
+        return result
+    }
+    fun start() {
+        act { id -> launchPlatform(id) }
+    }
+    fun cancelLogin() {
+        if (!current || !active || cancelling) return
+        cancelling = true
+        model.perform {
+            try {
+                operation?.cancelAndJoin()
+                awaitingStartup = false
+                when (val result = model.service.stopPlatform(sessionId, plugin)) {
+                    PlatformUiActionResult.Completed -> detail()
+                    is PlatformUiActionResult.Rejected -> failure = result
+                }
+            } finally {
+                cancelling = false
+            }
+        }
     }
     fun save(next: PlatformAccountSettings, full: Boolean = false) {
         if (live == null) return
@@ -661,8 +691,7 @@ internal fun QqPlatformPage(
             val result = savePlatformAccountSettings(id, live.installation, live.editingAccountId, live.policy?.revision, next, full)
             if (result == PlatformUiActionResult.Completed) {
                 if (first && page == AccountPage.First) {
-                    page = AccountPage.Login
-                    startPlatform(id, plugin)
+                    launchPlatform(id)
                 } else {
                     detail()
                     result
@@ -684,8 +713,39 @@ internal fun QqPlatformPage(
         key(page) {
             Column(Modifier.fillMaxWidth().then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp).padding(bottom = 24.dp)) {
-                val enabled = current && !working && active
+                val enabled = current && !working && !cancelling && active
                 when {
+                    page == AccountPage.Login && active -> {
+                        val starting = runtime?.isShowingStartupProgress() == true
+                        val stopped = phase == null || phase == PlatformRuntimePhase.STOPPED
+                        val loading = cancelling || starting || (awaitingStartup && stopped) ||
+                            (working && phase != PlatformRuntimePhase.WAITING_FOR_LOGIN)
+                        val retryable = phase == PlatformRuntimePhase.FAILED && runtime.failure?.retryable == true
+                        if (!loading && settings != null) Section(stringResource(R.string.pa_type)) {
+                            ListRow(stringResource(settings.type.label), settings.type.icon, {}, subtitle = platformDisplayName(plugin), trailing = false)
+                        }
+                        Section(stringResource(R.string.pa_auth)) {
+                            Column(Modifier.fillMaxWidth().padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (loading) {
+                                    PlatformStartupProgress(runtime?.takeIf { starting }, qq)
+                                } else {
+                                    Text(stringResource(connection.statusLabel), color = Ink)
+                                    runtime?.failure?.let { Text(stringResource(it.reason.label), color = Danger) }
+                                }
+                                if (!loading && current && settings != null && phase == PlatformRuntimePhase.WAITING_FOR_LOGIN) {
+                                    runtime.loginChallenge?.let { QqLoginQr(it) }
+                                    val label = if (!qq) R.string.pa_login else if (runtime.isQqManualLoginWait) R.string.elym_qq_login else R.string.elym_qq_refresh_login
+                                    Action(stringResource(label), { act { id -> refreshPlatformLogin(id, plugin) } }, true, enabled = enabled)
+                                }
+                                if (!loading && enabled && settings != null && (stopped || retryable)) {
+                                    Action(stringResource(R.string.pa_start), ::start, true)
+                                }
+                                Action(stringResource(R.string.elym_cancel), ::cancelLogin,
+                                    enabled = current && !cancelling && phase != PlatformRuntimePhase.STOPPING)
+                            }
+                        }
+                    }
                     !active || live == null || live.supportedAccountTypes.isEmpty() -> {
                         Text(stringResource(if (active) R.string.pa_unavailable else connection?.statusLabel ?: R.string.elym_qq_unavailable), color = Muted)
                         if (!active && onPlugins != null) Action(stringResource(R.string.elym_faq_open_plugins), onPlugins)
@@ -707,10 +767,10 @@ internal fun QqPlatformPage(
                             val failed = phase == PlatformRuntimePhase.FAILED
                             val online = phase == PlatformRuntimePhase.CONNECTED
                             AccountHeader(platformDisplayName(plugin), settings?.type, account ?: live.editingAccountId,
-                                if (settings == null && stopped) R.string.pa_signed_out else connection?.statusLabel ?: R.string.pa_unavailable,
+                                if (settings == null && stopped) R.string.pa_signed_out else connection.statusLabel,
                                 online, settings == null && stopped)
                             Column(Modifier.padding(horizontal = 14.dp).padding(bottom = 12.dp)) {
-                                if (runtime?.isShowingStartupProgress() == true) PlatformStartupProgressPanel(runtime)
+                                if (runtime?.isShowingStartupProgress() == true) PlatformStartupProgress(runtime, qq)
                                 runtime?.failure?.let { Text(stringResource(it.reason.label), color = Danger) }
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     when {
@@ -718,9 +778,9 @@ internal fun QqPlatformPage(
                                             { page = AccountPage.First }, primary = true, enabled = enabled && (stopped || failed))
                                         waiting -> Action(stringResource(R.string.pa_begin), { page = AccountPage.Login }, true, enabled = enabled)
                                         stopped || failed && account == null -> Action(stringResource(R.string.pa_start), ::start,
-                                            primary = true, enabled = enabled && (!failed || runtime?.failure?.retryable == true))
+                                            primary = true, enabled = enabled && (!failed || runtime.failure?.retryable == true))
                                         online || failed -> Action(stringResource(R.string.pa_reconnect), {
-                                            act { id -> reconnectPlatform(id, plugin) }
+                                            act { id -> launchPlatform(id, reconnect = true) }
                                         }, enabled = enabled)
                                     }
                                     if (!stopped && phase != PlatformRuntimePhase.STOPPING) {
@@ -739,31 +799,6 @@ internal fun QqPlatformPage(
                         }
                         if (settings == null) PlatformCapabilitiesGroup(live, model)
                         else AccountLinks(live, settings, personas, onEditRules, model) { if (enabled) page = it }
-                    }
-                    page == AccountPage.Login -> {
-                        if (settings != null) Section(stringResource(R.string.pa_type)) {
-                            ListRow(stringResource(settings.type.label), settings.type.icon, {}, subtitle = platformDisplayName(plugin), trailing = false)
-                        }
-                        Section(stringResource(R.string.pa_auth)) {
-                            Column(Modifier.fillMaxWidth().padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                if (working && (phase == null || phase == PlatformRuntimePhase.STOPPED)) LinearProgressIndicator(Modifier.fillMaxWidth())
-                                else Text(stringResource(connection?.statusLabel ?: R.string.pa_unavailable), color = Ink)
-                                if (runtime?.isShowingStartupProgress() == true) PlatformStartupProgressPanel(runtime)
-                                runtime?.failure?.let { Text(stringResource(it.reason.label), color = Danger) }
-                                if (current && settings != null && phase == PlatformRuntimePhase.WAITING_FOR_LOGIN) {
-                                    runtime.loginChallenge?.let { QqLoginQr(it) }
-                                    val label = if (!qq) R.string.pa_login else if (runtime.isQqManualLoginWait) R.string.elym_qq_login else R.string.elym_qq_refresh_login
-                                    Action(stringResource(label), { act { id -> refreshPlatformLogin(id, plugin) } }, true, enabled = enabled)
-                                }
-                                if (settings != null && (phase == PlatformRuntimePhase.STOPPED || phase == null || phase == PlatformRuntimePhase.FAILED && runtime?.failure?.retryable == true))
-                                    Action(stringResource(R.string.pa_start), ::start, true, enabled = enabled)
-                                Action(stringResource(R.string.elym_cancel), {
-                                    if (phase == null || phase == PlatformRuntimePhase.STOPPED) detail()
-                                    else act { id -> stopPlatform(id, plugin).also { if (it == PlatformUiActionResult.Completed) detail() } }
-                                }, enabled = enabled && phase != PlatformRuntimePhase.STOPPING)
-                            }
-                        }
                     }
                     else -> key(live.policy, live.ownerActorId, live.editingAccountId) {
                         AccountEditor(page, live, personas, plugin, !enabled, ::save) { actor ->
@@ -854,73 +889,27 @@ private fun QqLoginQr(challenge: PlatformLoginChallenge, modifier: Modifier = Mo
 }
 
 @Composable
-private fun PlatformStartupProgressPanel(runtime: PlatformRuntimeState) {
-    val reduced = LocalReducedMotion.current
-    val shape = RoundedCornerShape(16.dp)
-    val percent = runtime.progressPercent?.coerceIn(0, 100)
-    val animatedFraction by animateFloatAsState(
-        targetValue = (percent ?: 0) / 100f,
-        animationSpec = if (reduced) snap() else tween(220),
-        label = "QQ startup progress",
+private fun PlatformStartupProgress(runtime: PlatformRuntimeState?, qq: Boolean) {
+    val percent = runtime?.progressPercent?.coerceIn(0, 100)
+    PlatformCompactStartupBar(
+        percent,
+        Modifier.fillMaxWidth().semanticsLabel(stringResource(R.string.elym_platform_loading)),
     )
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(Soft.copy(alpha = 0.55f))
-            .border(1.dp, Line, shape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    if (runtime == null) return
+    Row(
+        Modifier.fillMaxWidth().padding(top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = stringResource(runtime.startupLabelRes()),
-                color = Ink,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-            )
-            if (percent != null) {
-                Text(
-                    text = stringResource(R.string.elym_progress_approx_percent, percent),
-                    color = Accent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+        Text(stringResource(runtime.startupLabelRes()), Modifier.weight(1f), color = Ink,
+            fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        if (percent != null) {
+            Text(stringResource(R.string.elym_progress_approx_percent, percent), color = Accent,
+                fontSize = 12.sp, fontWeight = FontWeight.Bold)
         }
-        when {
-            percent != null -> LinearProgressIndicator(
-                progress = { animatedFraction.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
-                color = Accent,
-                trackColor = Line,
-                strokeCap = StrokeCap.Round,
-            )
-            reduced -> Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(7.dp)
-                    .clip(CircleShape)
-                    .background(Accent.copy(alpha = 0.45f)),
-            )
-            else -> LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
-                color = Accent,
-                trackColor = Line,
-                strokeCap = StrokeCap.Round,
-            )
-        }
-        Text(
-            text = stringResource(runtime.startupNoticeRes()),
-            color = Muted,
-            fontSize = 12.sp,
-            lineHeight = 18.sp,
-        )
+    }
+    if (qq) {
+        Text(stringResource(runtime.startupNoticeRes()), color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
     }
 }
 
@@ -956,6 +945,7 @@ private fun PlatformCompactStartupBar(
         )
         reduced -> Box(
             modifier
+                .progressSemantics()
                 .height(4.dp)
                 .clip(CircleShape)
                 .background(Accent.copy(alpha = 0.45f)),
@@ -1012,7 +1002,7 @@ private val PlatformConnectionState.statusLabel: Int get() = when (availability)
         null, PlatformRuntimePhase.STOPPED -> R.string.elym_qq_stopped
         PlatformRuntimePhase.PREPARING -> R.string.elym_qq_preparing
         PlatformRuntimePhase.STARTING -> R.string.elym_qq_starting
-        PlatformRuntimePhase.WAITING_FOR_LOGIN -> if (pluginId == QqPluginId && runtime?.isQqManualLoginWait == true) {
+        PlatformRuntimePhase.WAITING_FOR_LOGIN -> if (pluginId == QqPluginId && runtime.isQqManualLoginWait) {
             R.string.elym_qq_waiting_manual_login
         } else {
             R.string.elym_qq_waiting_login

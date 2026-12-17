@@ -22,9 +22,6 @@ import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.ScheduledTaskMonitor
 import com.elymbot.core.contract.PluginConfigurationField
-import com.elymbot.android.session.PlatformConcurrencyLimits
-import com.elymbot.android.session.PlatformDeviceCapacity
-import com.elymbot.android.session.PlatformDeviceRecommendation
 import com.elymbot.android.session.PlatformAccountSettings
 import com.elymbot.android.session.PlatformAccountPolicySnapshot
 import com.elymbot.core.contract.ScheduledTaskAction
@@ -57,9 +54,6 @@ interface ElymBotUiService {
         PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
     fun pluginConfiguration(sessionId: String, pluginId: String): Flow<PluginConfigurationUiState?> = flowOf(null)
     suspend fun updatePluginConfiguration(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult =
-        PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
-    fun platformDeviceRecommendation(sessionId: String): Flow<PlatformDeviceUiState?> = flowOf(null)
-    suspend fun setPlatformConcurrencyLimits(sessionId: String, limits: PlatformConcurrencyLimits?): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     fun platformConversationHosting(sessionId: String, messageId: String): Flow<PlatformConversationHostingState?> = flowOf(null)
     suspend fun setPlatformConversationPaused(sessionId: String, messageId: String, paused: Boolean): PlatformUiActionResult =
@@ -222,8 +216,6 @@ data class PluginConfigurationUiState(
     val toolIds: List<String> = emptyList(),
     val toolNames: Map<String, String> = emptyMap(),
 )
-data class PlatformDeviceUiState(val capacity: PlatformDeviceCapacity, val recommendation: PlatformDeviceRecommendation,
-    val override: PlatformConcurrencyLimits?, val effective: PlatformConcurrencyLimits)
 data class PlatformConversationHostingState(val pausedUntil: Long?, val firstUnansweredAt: Long?, val settings: com.elymbot.android.session.PlatformHostingSettings)
 
 data class PlatformMonitorOption(

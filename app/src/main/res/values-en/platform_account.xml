@@ -43,20 +43,6 @@
     <string name="pa_preparing">Preparing</string>
     <string name="pa_failed">Connection failed</string>
     <string name="pa_performance">Performance</string>
-    <string name="pa_estimate">Device estimate %1$s · %2$d cores · %3$d MiB available</string>
-    <string name="pa_low">Low</string>
-    <string name="pa_middle">Medium</string>
-    <string name="pa_high">High</string>
-    <string name="pa_all">All can run together</string>
-    <string name="pa_one">One at a time recommended</string>
-    <string name="pa_many">Up to %1$d together recommended</string>
-    <string name="pa_budgets">Suggested weight %1$d · sessions %2$d · model requests %3$d</string>
-    <string name="pa_selected">Selected platforms %1$d · online weight %2$d</string>
-    <string name="pa_weight">Online platform weight</string>
-    <string name="pa_sessions">Concurrent sessions</string>
-    <string name="pa_requests">Concurrent model requests</string>
-    <string name="pa_write_failed">Could not save performance settings</string>
-    <string name="pa_reset_estimate">Use device estimates</string>
     <string name="qq_type_required">Select and save an account type first</string>
     <string name="qq_manual_only">Manual messages in the QQ client cannot be identified</string>
     <string name="qq_reply_hosting">Manual reply and hosting</string>
@@ -134,4 +120,12 @@
     <string name="pa_resource">Read resources</string>
     <string name="pa_private_scene">Direct chats</string>
     <string name="pa_by_host">Hosting policy</string>
+    <string name="pa_scenario">Scenario</string>
+    <string name="pa_advice">Suggestion</string>
+    <string name="pa_daily">Daily use</string>
+    <string name="pa_daily_advice">Start only the platforms you use regularly</string>
+    <string name="pa_busy">Busy groups</string>
+    <string name="pa_busy_advice">Respond only to mentions or allowed senders</string>
+    <string name="pa_heat">Device running hot</string>
+    <string name="pa_heat_advice">Pause idle platforms and frequent tasks</string>
 </resources>
