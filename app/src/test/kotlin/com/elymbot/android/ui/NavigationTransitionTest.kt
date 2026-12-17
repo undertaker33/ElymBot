@@ -90,4 +90,18 @@ class NavigationTransitionTest {
         val restoredPlugin = Destination.Saver.restore(checkNotNull(savedPlugin))
         assertEquals(pluginDetail, restoredPlugin)
     }
+
+    @Test
+    fun toolRoutesRestoreTheOriginalEntryAndPlatformPermissionMode() {
+        val detail = Destination(Page.PluginDetail, pluginId = "fixture", pluginPublisherId = "publisher", backPages = listOf(Page.Faq))
+        val config = detail.copy(page = Page.PluginConfiguration, mainId = "main", backPages = detail.backPages + Page.PluginDetail)
+        val tools = Destination(Page.QqRules, mainId = "main", tools = true, backPages = listOf(Page.Models))
+        for ((page, parent) in listOf(config to detail, tools to Destination(Page.Models))) {
+            val saved = with(Destination.Saver) { saverScope.save(page) }
+            val restored = checkNotNull(Destination.Saver.restore(checkNotNull(saved)))
+            assertEquals(page, restored)
+            assertEquals(parent, restored.back())
+            assertEquals(parent.depth + 1, restored.depth)
+        }
+    }
 }

@@ -7,7 +7,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import kotlinx.coroutines.CancellationException
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
@@ -55,7 +63,9 @@ internal fun QqDirectoryIdPickerSheet(
         loading = true
         result = try {
             loadCandidates()
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             QqDirectoryResult.Failed(QqDirectoryFailure.QUERY_FAILED)
         } finally {
             loading = false
@@ -76,6 +86,7 @@ internal fun QqDirectoryIdPickerSheet(
     val manualCandidateId = inputText.trim().takeIf { it.length in 1..32 && it.all(Char::isDigit) }
 
     Sheet(
+        opaque = true,
         title = title,
         onDismiss = onDismiss,
         maxContentHeightFraction = 0.88f,
@@ -86,7 +97,7 @@ internal fun QqDirectoryIdPickerSheet(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Input(
+            DirectoryInput(
                 value = inputText,
                 onChange = { inputText = it },
                 hint = stringResource(manualPlaceholder),
@@ -110,14 +121,10 @@ internal fun QqDirectoryIdPickerSheet(
         }
 
         if (manualOnlySelected.isNotEmpty()) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                manualOnlySelected.forEach { id ->
-                    RemovableSelectionChip(label = id) {
-                        selected = selected - id
-                    }
+            Group {
+                manualOnlySelected.forEachIndexed { index, id ->
+                    if (index > 0) HorizontalDivider(color = Line)
+                    DirectoryCandidateRow(stringResource(R.string.qr_manual), id, true) { selected = selected - id }
                 }
             }
         }
@@ -148,20 +155,9 @@ internal fun QqDirectoryIdPickerSheet(
             }
         }
 
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                stringResource(R.string.elym_qq_dir_selected_count, selected.size),
-                color = Muted,
-                fontSize = 13.sp,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Action(stringResource(R.string.elym_cancel), onDismiss)
-                Action(stringResource(R.string.elym_done), { onConfirm(selected) }, primary = true)
-            }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(stringResource(R.string.qr_save), { onConfirm(selected) }, primary = true)
+            Action(stringResource(R.string.elym_cancel), onDismiss)
         }
     }
 }
@@ -188,7 +184,9 @@ internal fun QqDirectoryGroupMemberPickerSheet(
         val currentGroup = activeGroup
         result = try {
             if (currentGroup == null) loadGroups() else loadGroupMembers(currentGroup.id)
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             QqDirectoryResult.Failed(QqDirectoryFailure.QUERY_FAILED)
         } finally {
             loading = false
@@ -206,7 +204,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
     }
     val trimmedInput = inputText.trim()
     val directPair = remember(trimmedInput) {
-        val parts = trimmedInput.replace('，', ',').split(',')
+        val parts = trimmedInput.replace('，', ',').replace('/', ',').split(',')
         if (parts.size == 2) {
             val g = parts[0].trim()
             val u = parts[1].trim()
@@ -218,6 +216,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
     val manualNumericId = trimmedInput.takeIf { it.length in 1..32 && it.all(Char::isDigit) }
 
     Sheet(
+        opaque = true,
         title = title,
         onDismiss = onDismiss,
         maxContentHeightFraction = 0.88f,
@@ -251,11 +250,11 @@ internal fun QqDirectoryGroupMemberPickerSheet(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Input(
+            DirectoryInput(
                 value = inputText,
                 onChange = { inputText = it },
                 hint = stringResource(
-                    if (activeGroup == null) R.string.elym_qq_dir_search_or_add_group
+                    if (activeGroup == null) R.string.qr_member
                     else R.string.elym_qq_dir_search_or_add_user,
                 ),
                 modifier = Modifier.weight(1f),
@@ -306,7 +305,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 selected.sortedWith(compareBy({ it.groupId }, { it.userId })).forEach { item ->
-                    RemovableSelectionChip(label = "${item.groupId},${item.userId}") {
+                    RemovableSelectionChip(label = "${item.groupId} / ${item.userId}") {
                         selected = selected - item
                     }
                 }
@@ -361,20 +360,9 @@ internal fun QqDirectoryGroupMemberPickerSheet(
             }
         }
 
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                stringResource(R.string.elym_qq_dir_selected_count, selected.size),
-                color = Muted,
-                fontSize = 13.sp,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Action(stringResource(R.string.elym_cancel), onDismiss)
-                Action(stringResource(R.string.elym_done), { onConfirm(selected) }, primary = true)
-            }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(stringResource(R.string.qr_save), { onConfirm(selected) }, primary = true)
+            Action(stringResource(R.string.elym_cancel), onDismiss)
         }
     }
 }
@@ -389,19 +377,23 @@ internal fun DirectoryCandidateRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .clickable(role = Role.Checkbox, onClick = onToggle)
+            .heightIn(min = 63.dp)
+            .background(if (checked) Soft.copy(alpha = 0.65f) else SurfaceColor)
+            .toggleable(value = checked, role = Role.Checkbox) { onToggle() }
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Checkbox(checked = checked, onCheckedChange = null)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(primary, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (secondary != null) {
                 Text(secondary, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+        Checkbox(
+            checked = checked, onCheckedChange = null,
+            colors = CheckboxDefaults.colors(checkedColor = Accent, uncheckedColor = Muted, checkmarkColor = AccentInk),
+        )
     }
 }
 
@@ -447,4 +439,30 @@ internal fun RemovableSelectionChip(
             }
         }
     }
+}
+
+@Composable
+private fun DirectoryInput(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier) {
+    val shape = RoundedCornerShape(17.dp)
+    BasicTextField(
+        value = value,
+        onValueChange = onChange,
+        singleLine = true,
+        textStyle = TextStyle(color = Ink, fontSize = 14.sp),
+        cursorBrush = SolidColor(Accent),
+        modifier = modifier.semanticsLabel(hint),
+        decorationBox = { field ->
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 50.dp).border(1.dp, Line, shape).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(painterResource(R.drawable.elym_search), null, Modifier.size(18.dp), tint = Ink)
+                Box(Modifier.weight(1f)) {
+                    if (value.isEmpty()) Text(hint, color = Muted, fontSize = 13.sp)
+                    field()
+                }
+            }
+        },
+    )
 }

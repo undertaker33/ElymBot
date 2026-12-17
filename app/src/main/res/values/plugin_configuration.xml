@@ -1,0 +1,12 @@
+<resources>
+    <string name="pc_title">%1$s配置</string>
+    <string name="pc_platform_tools">平台工具权限</string>
+    <string name="pc_platform_plugins">平台插件</string>
+    <string name="pc_grant">工具授权</string>
+    <string name="pc_missing_key">缺少 Key</string>
+    <string name="pc_set_key">配置 Key</string>
+    <string name="pc_replace_key">更换 Key</string>
+    <string name="pc_failed">配置保存失败</string>
+    <string name="pc_separator">、</string>
+    <string name="pc_api_key">API Key</string>
+</resources>

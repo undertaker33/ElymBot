@@ -70,7 +70,7 @@ class T04PlatformUiTest {
                     }
                 })
             }
-            PlatformAccountSheet(model, agent, installation.pluginId, "Fixture", "Online", false) {}
+            PlatformAccountSheet(model, agent, installation.pluginId) {}
         }
     }
 
@@ -79,6 +79,7 @@ class T04PlatformUiTest {
         account(setOf(PlatformAccountType.BOT))
         compose.onNodeWithText(text(R.string.pa_bot)).assertHasNoClickAction()
         compose.onNodeWithText(text(R.string.pa_shared)).assertDoesNotExist()
+        click(R.string.pa_public)
         compose.onNodeWithText(text(R.string.pa_restricted)).assertIsSelected()
         click(R.string.pa_full)
         compose.onNodeWithText(text(R.string.pa_full_warning)).assertIsDisplayed()
@@ -90,18 +91,23 @@ class T04PlatformUiTest {
             hasAnyAncestor(hasAnyDescendant(hasText(text(R.string.pa_full_warning))))
         compose.onNode(confirm).performClick()
         compose.runOnIdle { assertEquals(listOf(settings to true), saved) }
+        click(R.string.pa_public)
         compose.onNodeWithText(text(R.string.pa_full)).assertIsSelected()
     }
 
     @Test
     fun switchingAccountTypePreservesAllowlistWithoutApplyingDefaults() {
         account(PlatformAccountType.entries.toSet())
+        click(R.string.pa_type)
         click(R.string.pa_shared)
         compose.onNodeWithText(text(R.string.pa_shared)).assertIsSelected()
         click(R.string.pa_defaults)
         compose.onNodeWithText(text(R.string.pa_reset_warning)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.elym_cancel)).performClick()
         click(R.string.elym_save)
+        val confirm = hasText(text(R.string.elym_save)) and hasClickAction() and
+            hasAnyAncestor(hasAnyDescendant(hasText(text(R.string.pa_change_warning))))
+        compose.onNode(confirm).performClick()
         compose.runOnIdle {
             assertEquals(listOf(settings.copy(type = PlatformAccountType.SHARED) to false), saved)
         }

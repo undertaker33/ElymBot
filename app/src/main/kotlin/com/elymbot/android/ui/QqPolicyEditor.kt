@@ -35,6 +35,161 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.ui.semantics.Role
+import com.elymbot.android.session.PlatformAdmissionRules
+import com.elymbot.android.session.PlatformRateLimitSettings
+import com.elymbot.android.session.PlatformRateLimitStrategy
+
+@Composable
+internal fun QqRulesScreen(
+    model: ElymBotViewModel,
+    sessionId: String?,
+    connection: PlatformConnectionState?,
+    current: Boolean,
+    back: () -> Unit,
+    accountState: PlatformAccountUiState?,
+    tools: Boolean = false,
+) {
+    if (tools && accountState != null && sessionId != null) {
+        key(sessionId, accountState.installation, accountState.accountId) {
+            QqToolsPage(model, accountState, current, back)
+        }
+        return
+    }
+    val policy = accountState?.policy
+    if (accountState == null || policy == null || sessionId == null || connection?.enabled != true ||
+        connection.availability != PlatformAvailability.Active
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), back)
+                Text(stringResource(if (tools) R.string.tp_title else R.string.pa_rules), Modifier.semantics { heading() }, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Ink)
+            }
+            EmptyMessage(stringResource(R.string.elym_qq_settings_unavailable), R.drawable.elym_sliders)
+        }
+        return
+    }
+
+    key(sessionId, accountState.installation, accountState.editingAccountId) {
+        var original by remember { mutableStateOf(policy.settings.rules.qqSnapshot(policy.revision)) }
+        val latest by rememberUpdatedState(accountState)
+        var working by remember { mutableStateOf(false) }
+        var failure by remember { mutableStateOf<PlatformUiFailure?>(null) }
+        var rejection by remember { mutableStateOf<QqPlatformSettingsRejection?>(null) }
+        QqPolicyPage(
+            original = original,
+            commands = policy.settings.rules,
+            busy = working,
+            failure = failure,
+            rejection = rejection,
+            back = back,
+            loadFriends = { model.service.listQqFriends(sessionId) },
+            loadGroups = { model.service.listQqGroups(sessionId) },
+            loadGroupMembers = { groupId -> model.service.listQqGroupMembers(sessionId, groupId) },
+        ) { revision, draft, commands ->
+            if (current) {
+                failure = null
+                rejection = null
+                working = true
+                try {
+                    val previous = policy.settings.rules
+                    val rules = draft.toPlatformAdmissionRules().copy(
+                        commandsTrigger = commands.commandsTrigger,
+                        commandsAdminOnly = commands.commandsAdminOnly,
+                        replyWhenPermissionDenied = commands.replyWhenPermissionDenied,
+                        groupMentionTriggers = previous.groupMentionTriggers,
+                        communityUsers = previous.communityUsers,
+                    )
+                    val saved = model.service.savePlatformAccountSettings(
+                        sessionId, accountState.installation, accountState.editingAccountId, revision, policy.settings.copy(rules = rules),
+                    )
+                    val result = when (saved) {
+                        PlatformUiActionResult.Completed -> QqPlatformSettingsUiResult.Saved(QqPlatformSettingsSnapshot(revision + 1, draft))
+                        is PlatformUiActionResult.Rejected -> {
+                            val live = if (saved.reason == PlatformUiFailure.SettingsConflict) {
+                                kotlinx.coroutines.withTimeoutOrNull(1500L) {
+                                    snapshotFlow { latest.policy }.first { it != null && it.revision != revision }
+                                }
+                            } else null
+                            if (saved.reason == PlatformUiFailure.SettingsConflict && live != null && live.revision != revision) {
+                                QqPlatformSettingsUiResult.Conflict(live.settings.rules.qqSnapshot(live.revision))
+                            } else QqPlatformSettingsUiResult.Rejected(saved.reason)
+                        }
+                    }
+                    when (result) {
+                        is QqPlatformSettingsUiResult.Saved -> original = result.snapshot
+                        is QqPlatformSettingsUiResult.Conflict -> {
+                            original = result.current
+                            failure = PlatformUiFailure.SettingsConflict
+                        }
+                        is QqPlatformSettingsUiResult.Rejected -> {
+                            failure = result.reason
+                            rejection = result.rejection
+                        }
+                    }
+                    result
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failure = PlatformUiFailure.RuntimeFailure
+                    QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.RuntimeFailure)
+                } finally {
+                    working = false
+                }
+            } else {
+                QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+            }
+        }
+    }
+}
+
+private fun PlatformAdmissionRules.qqSnapshot(revision: Long) = QqPlatformSettingsSnapshot(
+    revision,
+    QqPlatformSettings(
+        commandAliases = commandAliases,
+        privateRateLimit = privateRateLimit?.qqRateLimit(),
+        groupRateLimit = groupRateLimit?.qqRateLimit(),
+        ignoreAtAllEventEnabled = !groupMentionAllTriggers,
+        whitelistEnabled = whitelistEnabled,
+        allowedUserIds = users,
+        allowedPrivateUserIds = privateUsers,
+        allowedGroupIds = groups.mapTo(mutableSetOf()) { it.removePrefix("group:") },
+        allowedGroupMembers = groupMembers.mapTo(mutableSetOf()) { QqGroupMember(it.actorId, it.groupId.removePrefix("group:")) },
+        adminUserIds = administrators,
+        adminPrivateBypassWhitelistEnabled = administratorPrivateBypass,
+        adminGroupBypassWhitelistEnabled = administratorGroupBypass,
+        publicGroupHistoryGroupIds = publicGroupHistory.mapTo(mutableSetOf()) { it.removePrefix("group:") },
+        privateChatRequiresWakeWord = privateWakeRequired,
+        wakeWords = wakeWords,
+        wakeWordsAdminOnlyEnabled = administratorWakeOnly,
+        replyOnAtOnlyEnabled = mentionOnlyTriggers,
+        keywordDetectionEnabled = blockedPatterns.isNotEmpty(),
+        keywordPatterns = blockedPatterns,
+    ),
+)
+
+private fun PlatformRateLimitSettings.qqRateLimit() = QqPlatformRateLimitSettings(
+    windowMillis, maxMessages,
+    when (strategy) {
+        PlatformRateLimitStrategy.DROP -> QqPlatformRateLimitStrategy.DROP
+        PlatformRateLimitStrategy.STASH -> QqPlatformRateLimitStrategy.STASH
+    },
+    maxStashedMessages, maxStashAgeMillis,
+)
 
 private sealed interface QqPolicySaveCommand {
     data object Changed : QqPolicySaveCommand
@@ -42,10 +197,10 @@ private sealed interface QqPolicySaveCommand {
 }
 
 private enum class QqPolicyTab(val label: Int) {
-    Access(R.string.elym_qq_access),
-    Wake(R.string.elym_qq_wake),
-    History(R.string.elym_qq_tab_history),
-    RateLimit(R.string.elym_qq_tab_rate),
+    Access(R.string.qr_access),
+    Wake(R.string.qr_wake),
+    History(R.string.qr_history),
+    RateLimit(R.string.qr_rate),
 }
 
 internal data class QqHelpTopic(
@@ -73,35 +228,32 @@ internal fun QqPolicyPage(
     loadFriends: suspend () -> QqDirectoryResult,
     loadGroups: suspend () -> QqDirectoryResult,
     loadGroupMembers: suspend (String) -> QqDirectoryResult,
-    save: suspend (Long, QqPlatformSettings) -> QqPlatformSettingsUiResult,
+    commands: PlatformAdmissionRules,
+    save: suspend (Long, QqPlatformSettings, PlatformAdmissionRules) -> QqPlatformSettingsUiResult,
 ) {
     val latestBack by rememberUpdatedState(back)
     val requestExit = remember { mutableStateOf<() -> Unit>({ latestBack() }) }
     Column(Modifier.fillMaxSize().imePadding()) {
-        Surface(color = ElymColors.glassSurface) {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), { requestExit.value() })
-                Text(
-                    stringResource(R.string.elym_qq_rules),
-                    Modifier.semantics { heading() },
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 20.sp,
-                    color = Ink,
-                )
-            }
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), { requestExit.value() })
+            Text(
+                stringResource(R.string.pa_rules),
+                Modifier.semantics { heading() },
+                fontWeight = FontWeight.Bold,
+                fontSize = 20.sp,
+                color = Ink,
+            )
         }
-        HorizontalDivider(color = Line.copy(alpha = 0.7f))
         Column(
             Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .then(LocalPageBodyMotion.current)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(horizontal = 18.dp, vertical = 4.dp),
         ) {
             QqPolicyFormContent(
                 original = original,
@@ -112,6 +264,7 @@ internal fun QqPolicyPage(
                 loadFriends = loadFriends,
                 loadGroups = loadGroups,
                 loadGroupMembers = loadGroupMembers,
+                commands = commands,
                 save = save,
                 requestExit = requestExit,
                 onDismissAllowedChanged = {},
@@ -136,7 +289,7 @@ internal fun QqPolicyEditor(
     val latestDismiss by rememberUpdatedState(dismiss)
     val requestExit = remember { mutableStateOf<() -> Unit>({ latestDismiss() }) }
     Sheet(
-        stringResource(R.string.elym_qq_rules),
+        stringResource(R.string.pa_rules),
         { requestExit.value() },
         maxContentHeightFraction = 0.9f,
         deliberateSwipe = true,
@@ -151,7 +304,8 @@ internal fun QqPolicyEditor(
             loadFriends = loadFriends,
             loadGroups = loadGroups,
             loadGroupMembers = loadGroupMembers,
-            save = save,
+            commands = null,
+            save = { revision, draft, _ -> save(revision, draft) },
             requestExit = requestExit,
             onDismissAllowedChanged = { canDismiss = it },
         )
@@ -168,10 +322,14 @@ private fun QqPolicyFormContent(
     loadFriends: suspend () -> QqDirectoryResult,
     loadGroups: suspend () -> QqDirectoryResult,
     loadGroupMembers: suspend (String) -> QqDirectoryResult,
-    save: suspend (Long, QqPlatformSettings) -> QqPlatformSettingsUiResult,
+    commands: PlatformAdmissionRules?,
+    save: suspend (Long, QqPlatformSettings, PlatformAdmissionRules) -> QqPlatformSettingsUiResult,
     requestExit: MutableState<() -> Unit>,
     onDismissAllowedChanged: (Boolean) -> Unit,
 ) {
+    val liveCommands by rememberUpdatedState(commands)
+    var savedCommands by remember { mutableStateOf(commands ?: PlatformAdmissionRules()) }
+    var commandDraft by remember { mutableStateOf(savedCommands) }
     val initial = remember { original.settings }
     var currentSnapshot by remember { mutableStateOf(original) }
     var draft by remember { mutableStateOf(initial) }
@@ -194,11 +352,12 @@ private fun QqPolicyFormContent(
     val scope = rememberCoroutineScope()
 
     fun updateDismissAllowed() {
-        latestDismissAllowedChanged(draft == currentSnapshot.settings && !saving)
+        latestDismissAllowedChanged(draft == currentSnapshot.settings && commandDraft == savedCommands && !saving)
     }
 
-    fun changeDraft(value: QqPlatformSettings) {
-        if (value != draft) {
+    fun changeDraft(value: QqPlatformSettings, nextCommands: PlatformAdmissionRules = commandDraft) {
+        if (value != draft || commandDraft != nextCommands) {
+            commandDraft = nextCommands
             draft = value
             draftVersion += 1
             updateDismissAllowed()
@@ -230,7 +389,7 @@ private fun QqPolicyFormContent(
     }
 
     SideEffect { requestExit.value = safeExit }
-    val canDismiss = draft == currentSnapshot.settings && !saving
+    val canDismiss = draft == currentSnapshot.settings && commandDraft == savedCommands && !saving
     SideEffect { latestDismissAllowedChanged(canDismiss) }
     BackHandler(enabled = !canDismiss, onBack = safeExit)
 
@@ -239,8 +398,9 @@ private fun QqPolicyFormContent(
             while (true) {
                 val version = draftVersion
                 val target = draft
+                val targetCommands = commandDraft
                 val base = currentSnapshot
-                if (target == base.settings) {
+                if (target == base.settings && targetCommands == savedCommands) {
                     completedVersion = maxOf(completedVersion, version)
                     updateDismissAllowed()
                     return true
@@ -254,7 +414,7 @@ private fun QqPolicyFormContent(
                 saving = true
                 updateDismissAllowed()
                 val result = try {
-                    latestSave(base.revision, target)
+                    latestSave(base.revision, target, targetCommands)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -266,18 +426,21 @@ private fun QqPolicyFormContent(
                 when (result) {
                     is QqPlatformSettingsUiResult.Saved -> {
                         rejectedVersion = -1L
+                        savedCommands = targetCommands
                         currentSnapshot = result.snapshot
                         if (draftVersion == version && draft == target) {
                             draft = result.snapshot.settings
                         }
                         updateDismissAllowed()
-                        if (draftVersion > completedVersion && draft != currentSnapshot.settings) {
+                        if (draftVersion > completedVersion && (draft != currentSnapshot.settings || commandDraft != savedCommands)) {
                             continue
                         }
                         completedVersion = maxOf(completedVersion, draftVersion)
                         return true
                     }
                     is QqPlatformSettingsUiResult.Conflict -> {
+                        savedCommands = liveCommands ?: savedCommands
+                        commandDraft = savedCommands
                         currentSnapshot = result.current
                         draft = result.current.settings
                         draftVersion += 1
@@ -309,28 +472,24 @@ private fun QqPolicyFormContent(
         invalidFields = if (valid) invalidFields - field else invalidFields + field
     }
 
-    AnimatedSegmentBar(
-        items = QqPolicyTab.entries,
-        selected = selectedTab,
-        labelOf = { stringResource(it.label) },
-        onSelect = { selectedTab = it },
-    )
+    RuleTabs(QqPolicyTab.entries, selectedTab, { stringResource(it.label) }) { selectedTab = it }
 
     when (selectedTab) {
         QqPolicyTab.Access -> {
             Section(
                 title = stringResource(R.string.elym_qq_sec_basic_access),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
+                helpAction = { helpTopic = QqHelpTopic(R.string.elym_qq_sec_basic_access, R.string.qr_access_help, false) },
             ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                Column(Modifier.padding(horizontal = 14.dp)) {
+                    PolicySwitch(R.string.elym_qq_ignore_self, checked = true, enabled = false) {}
+                    HorizontalDivider(color = Line)
                     PolicySwitch(R.string.elym_qq_allow_list, draft.whitelistEnabled) {
                         changeDraft(draft.copy(whitelistEnabled = it))
                     }
                 }
             }
             Section(
-                title = stringResource(R.string.elym_qq_sec_lists),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
+                title = stringResource(R.string.qr_lists),
             ) {
                 ListRow(
                     title = stringResource(R.string.elym_qq_allowed_senders),
@@ -344,7 +503,7 @@ private fun QqPolicyFormContent(
                 HorizontalDivider(color = Line)
                 ListRow(
                     title = stringResource(R.string.elym_qq_allowed_private),
-                    icon = R.drawable.elym_chat,
+                    icon = R.drawable.elym_person,
                     onClick = { activePicker = DirectoryTarget.AllowedPrivate },
                     subtitle = stringResource(R.string.elym_qq_dir_selected_count, draft.allowedPrivateUserIds.size),
                     helpAction = {
@@ -371,12 +530,43 @@ private fun QqPolicyFormContent(
                 HorizontalDivider(color = Line)
                 ListRow(
                     title = stringResource(R.string.elym_qq_admins),
-                    icon = R.drawable.elym_sliders,
+                    icon = R.drawable.elym_person,
                     onClick = { activePicker = DirectoryTarget.Admins },
                     subtitle = stringResource(R.string.elym_qq_dir_selected_count, draft.adminUserIds.size),
                 )
-                HorizontalDivider(color = Line)
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+            }
+            if (commands != null) {
+                Section(stringResource(R.string.qr_commands)) {
+                    Column(Modifier.padding(horizontal = 14.dp)) {
+                        PolicySwitch(R.string.qq_commands_enabled, commandDraft.commandsTrigger) {
+                            changeDraft(draft, commandDraft.copy(commandsTrigger = it))
+                        }
+                        HorizontalDivider(color = Line)
+                        PolicySwitch(R.string.elym_qq_plugin_commands_admin_only, commandDraft.commandsAdminOnly, commandDraft.commandsTrigger) {
+                            changeDraft(draft, commandDraft.copy(commandsAdminOnly = it))
+                        }
+                        HorizontalDivider(color = Line)
+                        PolicySwitch(
+                            R.string.elym_qq_reply_permission_denied, commandDraft.replyWhenPermissionDenied,
+                            enabled = commandDraft.commandsTrigger,
+                            helpAction = { helpTopic = QqHelpTopic(R.string.elym_qq_reply_permission_denied, R.string.elym_help_cmd_deny, false) },
+                        ) { changeDraft(draft, commandDraft.copy(replyWhenPermissionDenied = it)) }
+                    }
+                }
+            }
+            Section(
+                title = stringResource(R.string.elym_qq_command_aliases),
+                helpAction = {
+                    helpTopic = QqHelpTopic(R.string.elym_qq_command_aliases, R.string.elym_help_command_aliases, false)
+                },
+            ) {
+                CommandAliasEditor(
+                    aliases = draft.commandAliases,
+                    onChange = { changeDraft(draft.copy(commandAliases = it)) },
+                )
+            }
+            Section(stringResource(R.string.elym_qq_admins)) {
+                Column(Modifier.padding(horizontal = 14.dp)) {
                     PolicySwitch(
                         label = R.string.elym_qq_admin_group_bypass,
                         checked = draft.adminGroupBypassWhitelistEnabled,
@@ -396,9 +586,8 @@ private fun QqPolicyFormContent(
             }
             Section(
                 title = stringResource(R.string.elym_qq_sec_qq_access),
-                scopeBadge = { RuleScopeBadge(qqOnly = true) },
             ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                Column(Modifier.padding(horizontal = 14.dp)) {
                     PolicySwitch(R.string.elym_qq_ignore_at_all, draft.ignoreAtAllEventEnabled) {
                         changeDraft(draft.copy(ignoreAtAllEventEnabled = it))
                     }
@@ -408,10 +597,9 @@ private fun QqPolicyFormContent(
 
         QqPolicyTab.Wake -> {
             Section(
-                title = stringResource(R.string.elym_qq_sec_general_wake),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
+                title = stringResource(R.string.qr_wake_rules),
             ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                Column(Modifier.padding(horizontal = 14.dp)) {
                     PolicySwitch(R.string.elym_qq_private_wake, draft.privateChatRequiresWakeWord) {
                         changeDraft(draft.copy(privateChatRequiresWakeWord = it))
                     }
@@ -423,13 +611,7 @@ private fun QqPolicyFormContent(
                     PolicySwitch(R.string.elym_qq_keyword_detection, draft.keywordDetectionEnabled) {
                         changeDraft(draft.copy(keywordDetectionEnabled = it))
                     }
-                }
-            }
-            Section(
-                title = stringResource(R.string.elym_qq_sec_qq_wake),
-                scopeBadge = { RuleScopeBadge(qqOnly = true) },
-            ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                    HorizontalDivider(color = Line)
                     PolicySwitch(
                         label = R.string.elym_qq_group_at,
                         checked = draft.replyOnAtOnlyEnabled,
@@ -441,7 +623,6 @@ private fun QqPolicyFormContent(
             }
             Section(
                 title = stringResource(R.string.elym_qq_wake_words),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
             ) {
                 WordChipEditor(
                     words = draft.wakeWords,
@@ -449,9 +630,8 @@ private fun QqPolicyFormContent(
                     onChange = { changeDraft(draft.copy(wakeWords = it)) },
                 )
             }
-            Section(
+            if (draft.keywordDetectionEnabled) Section(
                 title = stringResource(R.string.elym_qq_keyword_patterns),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
                 helpAction = {
                     helpTopic = QqHelpTopic(R.string.elym_qq_keyword_patterns, R.string.elym_help_keyword_patterns, false)
                 },
@@ -466,8 +646,7 @@ private fun QqPolicyFormContent(
 
         QqPolicyTab.History -> {
             Section(
-                title = stringResource(R.string.elym_qq_public_history_groups),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
+                title = stringResource(R.string.qr_group_history),
                 helpAction = {
                     helpTopic = QqHelpTopic(R.string.elym_qq_public_history_groups, R.string.elym_help_public_history, false)
                 },
@@ -478,25 +657,17 @@ private fun QqPolicyFormContent(
                     onClick = { activePicker = DirectoryTarget.PublicHistoryGroups },
                     subtitle = stringResource(R.string.elym_qq_dir_selected_count, draft.publicGroupHistoryGroupIds.size),
                 )
+                HorizontalDivider(color = Line)
+                AccountLine(R.string.qr_fetch_limit, stringResource(R.string.qr_history_count, QqHistoryFetchLimit))
+                HorizontalDivider(color = Line)
+                AccountLine(R.string.qr_boundary, stringResource(R.string.qr_latest_own))
             }
-            Section(
-                title = stringResource(R.string.elym_qq_command_aliases),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
-                helpAction = {
-                    helpTopic = QqHelpTopic(R.string.elym_qq_command_aliases, R.string.elym_help_command_aliases, false)
-                },
-            ) {
-                CommandAliasEditor(
-                    aliases = draft.commandAliases,
-                    onChange = { changeDraft(draft.copy(commandAliases = it)) },
-                )
-            }
+
         }
 
         QqPolicyTab.RateLimit -> {
             Section(
                 title = stringResource(R.string.elym_qq_private_rate),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     key("private-rate" to editReloadKey) {
@@ -515,7 +686,6 @@ private fun QqPolicyFormContent(
             }
             Section(
                 title = stringResource(R.string.elym_qq_group_rate),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     key("group-rate" to editReloadKey) {
@@ -540,9 +710,7 @@ private fun QqPolicyFormContent(
         Text(stringResource(issue), color = Danger, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Action(stringResource(R.string.elym_back), safeExit, enabled = !exitPending)
-    }
+
 
     when (activePicker) {
         DirectoryTarget.AllowedSenders -> QqDirectoryIdPickerSheet(
@@ -637,7 +805,7 @@ internal fun PolicySwitch(
 ) {
     val text = stringResource(label)
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(vertical = 4.dp),
+        Modifier.fillMaxWidth().heightIn(min = 55.dp).padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -646,7 +814,7 @@ internal fun PolicySwitch(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(text, Modifier.weight(1f, fill = false), color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(text, Modifier.weight(1f, fill = false), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             if (helpAction != null) HelpIconButton(text, helpAction)
         }
         RightAlignedSwitch(
@@ -712,6 +880,7 @@ private fun CommandAliasEditor(
     aliases: Map<String, String>,
     onChange: (Map<String, String>) -> Unit,
 ) {
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
     var aliasInput by remember { mutableStateOf("") }
     var commandInput by remember { mutableStateOf("") }
     val alias = aliasInput.trimStart('/').lowercase()
@@ -730,7 +899,7 @@ private fun CommandAliasEditor(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("$alias=$command", Modifier.weight(1f), color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                Text("$alias=$command", Modifier.weight(1f), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 RoundAction(R.drawable.elym_close, stringResource(R.string.elym_qq_remove_item), {
                     onChange(aliases - alias)
                 })
@@ -758,6 +927,7 @@ private fun CommandAliasEditor(
                 label = stringResource(R.string.elym_qq_dir_add),
                 onClick = {
                     if (!invalidAlias && !invalidCommand && alias.isNotBlank() && command.isNotBlank()) {
+                        focus.clearFocus()
                         onChange(aliases + (alias to command))
                         aliasInput = ""
                         commandInput = ""
@@ -816,19 +986,19 @@ private fun QqRateLimitEditor(
         exit = if (reduced) ExitTransition.None else androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut(),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Field(stringResource(R.string.elym_qq_rate_window), window, { window = it.filter(Char::isDigit) })
+            RateStepper(stringResource(R.string.elym_qq_rate_window), window, 1000L) { window = it }
             formatDurationHint(window.toLongOrNull())?.let { hint ->
                 Text(hint, color = Muted, fontSize = 12.sp)
             }
-            Field(stringResource(R.string.elym_qq_rate_messages), messages, { messages = it.filter(Char::isDigit) })
+            RateStepper(stringResource(R.string.elym_qq_rate_messages), messages, 1L) { messages = it }
             PolicySwitch(
                 label = R.string.elym_qq_rate_stash,
                 checked = stash,
                 helpAction = onHelpStash,
             ) { stash = it }
             if (stash) {
-                Field(stringResource(R.string.elym_qq_rate_capacity), capacity, { capacity = it.filter(Char::isDigit) })
-                Field(stringResource(R.string.elym_qq_rate_max_age), age, { age = it.filter(Char::isDigit) })
+                RateStepper(stringResource(R.string.elym_qq_rate_capacity), capacity, 1L) { capacity = it }
+                RateStepper(stringResource(R.string.elym_qq_rate_max_age), age, 1000L) { age = it }
                 formatDurationHint(age.toLongOrNull())?.let { hint ->
                     Text(hint, color = Muted, fontSize = 12.sp)
                 }
@@ -850,3 +1020,72 @@ private fun formatDurationHint(millis: Long?): String? {
         stringResource(R.string.elym_duration_seconds, formatted)
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun <T> RuleTabs(items: List<T>, selected: T, label: @Composable (T) -> String, select: (T) -> Unit) {
+    FlowRow(
+        Modifier.fillMaxWidth().padding(bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items.forEach { item ->
+            val active = item == selected
+            Surface(
+                shape = CircleShape,
+                color = if (active) Accent else SurfaceColor,
+                border = if (active) null else BorderStroke(1.dp, Line),
+            ) {
+                Text(
+                    label(item),
+                    Modifier.selectable(active, role = Role.Tab) { select(item) }.padding(horizontal = 15.dp, vertical = 9.dp),
+                    color = if (active) AccentInk else Ink,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RateStepper(label: String, value: String, step: Long, change: (String) -> Unit) {
+    val number = value.toLongOrNull() ?: 0L
+    HorizontalDivider(color = Line)
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 55.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(label, Modifier.weight(1f), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        RateButton(R.string.qr_minus, R.string.qr_decrease, label, number > 1) {
+            change((number - step).coerceAtLeast(1).toString())
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = { change(it.filter(Char::isDigit)) },
+            modifier = Modifier.width(80.dp).semanticsLabel(label).padding(vertical = 10.dp),
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            textStyle = TextStyle(color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center),
+        )
+        RateButton(R.string.qr_plus, R.string.qr_increase, label, number <= Long.MAX_VALUE - step) {
+            change((number + step).toString())
+        }
+    }
+}
+
+@Composable
+private fun RateButton(symbol: Int, action: Int, label: String, enabled: Boolean, click: () -> Unit) {
+    Box(
+        Modifier.size(34.dp).clip(CircleShape).background(Soft)
+            .semanticsLabel(stringResource(action, label))
+            .clickable(enabled = enabled, role = Role.Button, onClick = click),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(stringResource(symbol), color = if (enabled) Accent else Muted, fontSize = 18.sp)
+    }
+}
+
+// Fixed QQ history policy. QqOneBotHistoryTest checks the actual OneBot request.
+internal const val QqHistoryFetchLimit = 50

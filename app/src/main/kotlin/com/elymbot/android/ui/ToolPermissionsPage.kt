@@ -1,6 +1,10 @@
 package com.elymbot.android.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.activity.compose.BackHandler
@@ -282,5 +286,128 @@ private fun PermissionEditor(
                 }
             }
         }
+    }
+}
+
+private fun List<ToolPermissionCatalogItem>.accountTools(account: PlatformAccountUiState) = filter { item ->
+    val scope = item.accountScope
+    scope != null && scope.pluginId == account.installation.pluginId &&
+        scope.installationId == account.installation.instanceId && scope.accountId == account.accountId
+}
+
+@Composable
+internal fun qqToolSummary(model: ElymBotViewModel, accountState: PlatformAccountUiState?): String {
+    if (accountState?.accountId == null) return stringResource(R.string.tp_empty)
+    val catalog by remember(model.service) { model.service.toolPermissionCatalog }.collectAsStateWithLifecycle(null)
+    val permissions by model.service.toolPermissions.collectAsStateWithLifecycle(null)
+    val items = catalog?.accountTools(accountState) ?: return stringResource(R.string.tp_loading)
+    val saved = permissions ?: return stringResource(R.string.tp_loading)
+    if (items.isEmpty()) return stringResource(R.string.tp_empty)
+    val granted = items.count { item ->
+        ToolPermissionSource.entries.any { source ->
+            val key = ToolPermissionKey(item.toolId, source, item.accountScope)
+            item.options(key).isNotEmpty() && Matrix.effective(key, saved, item.access) == ToolPermissionLevel.ALLOW
+        }
+    }
+    return stringResource(R.string.qr_granted, granted, items.size)
+}
+
+@Composable
+internal fun QqToolsPage(model: ElymBotViewModel, account: PlatformAccountUiState, current: Boolean, back: () -> Unit) {
+    val catalog by remember(model.service) { model.service.toolPermissionCatalog }.collectAsStateWithLifecycle(null)
+    val saving = remember { mutableStateOf(false) }
+    BackHandler(enabled = saving.value) {}
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), { if (!saving.value) back() })
+            Text(stringResource(R.string.tp_title), Modifier.semantics { heading() }, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Ink)
+        }
+        Column(Modifier.fillMaxWidth().then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
+            PluginToolSwitches(model, catalog?.accountTools(account), stringResource(R.string.pa_qq), current, saving)
+        }
+    }
+}
+
+@Composable
+internal fun PluginToolSwitches(
+    model: ElymBotViewModel,
+    tools: List<ToolPermissionCatalogItem>?,
+    title: String,
+    current: Boolean,
+    savingState: MutableState<Boolean>,
+    names: Map<String, String> = emptyMap(),
+    missingKey: Boolean = false,
+    initialSource: ToolPermissionSource = ToolPermissionSource.PLATFORM_OWNER,
+) {
+    val permissions by model.service.toolPermissions.collectAsStateWithLifecycle(null)
+    val saved = permissions
+    val scope = rememberCoroutineScope()
+    var source by rememberSaveable { mutableStateOf(initialSource) }
+    var saving by savingState
+    var failed by remember { mutableStateOf<ToolPermissionKey?>(null) }
+    if (tools.isNullOrEmpty() || saved == null) {
+        EmptyMessage(stringResource(if (tools?.isEmpty() == true) R.string.tp_empty else R.string.tp_loading), R.drawable.elym_lock)
+        return
+    }
+    val sources = ToolPermissionSource.entries.filter { candidate ->
+        tools.any { it.options(ToolPermissionKey(it.toolId, candidate, it.accountScope)).isNotEmpty() }
+    }
+    val selected = source.takeIf { it in sources } ?: sources.firstOrNull()
+    if (selected == null) {
+        EmptyMessage(stringResource(R.string.tp_unsupported), R.drawable.elym_lock)
+        return
+    }
+    if (sources.size > 1) RuleTabs(sources, selected, { stringResource(it.labelRes) }) { if (!saving) source = it }
+    Section(title) {
+        tools.filter { it.options(ToolPermissionKey(it.toolId, selected, it.accountScope)).isNotEmpty() }
+            .forEachIndexed { index, item ->
+                if (index > 0) HorizontalDivider(color = Line)
+                val key = ToolPermissionKey(item.toolId, selected, item.accountScope)
+                val checked = Matrix.effective(key, saved, item.access) == ToolPermissionLevel.ALLOW
+                val enabled = current && !saving && item.available
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 63.dp)
+                        .toggleable(checked, enabled, Role.Switch) { allow ->
+                            if (!saving) {
+                                saving = true
+                                failed = null
+                                scope.launch {
+                                    try {
+                                        model.service.setToolPermission(key, if (allow) ToolPermissionLevel.ALLOW else ToolPermissionLevel.DENY)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        failed = key
+                                    } finally {
+                                        saving = false
+                                    }
+                                }
+                            }
+                        }.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(34.dp).background(Soft, RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
+                        Icon(painterResource(R.drawable.elym_plugin), null, Modifier.size(18.dp), tint = Accent)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        val display = names[item.toolId] ?: qqToolLabels[item.toolId]?.let { stringResource(it) } ?: item.name
+                        Text(display, color = Ink, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        if (display != item.toolId) Text(item.toolId, color = Muted, fontSize = 12.sp)
+
+                        if (failed == key) Text(stringResource(R.string.tp_error), color = Danger, fontSize = 12.sp)
+                    }
+                    if (item.available) {
+                        RightAlignedSwitch(checked = checked, onCheckedChange = null, enabled = enabled)
+                    } else {
+                        Badge(stringResource(if (item.availability == PluginToolAvailability.PRECONDITION_MISSING && missingKey) {
+                            R.string.pc_missing_key
+                        } else item.availability?.labelRes ?: R.string.tp_unavailable), false)
+                    }
+                }
+            }
     }
 }

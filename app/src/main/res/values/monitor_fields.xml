@@ -12,4 +12,15 @@
     <string name="tm_thread">评论串 ID</string>
     <string name="tm_mention">提及账号</string>
     <string name="tm_rejected">监控核验未通过</string>
+    <string name="tm_title">条件监控</string>
+    <string name="tm_create">新建条件监控</string>
+    <string name="tm_origin">内容来源</string>
+    <string name="tm_trigger">触发条件</string>
+    <string name="tm_schedule">检查方式</string>
+    <string name="tm_frequency">触发频率</string>
+    <string name="tm_execution">执行动作</string>
+    <string name="tm_details">任务详情</string>
+    <string name="tm_last">上次完成</string>
+    <string name="tm_new_trigger">新的触发条件</string>
+    <string name="tm_start">检查起点</string>
 </resources>

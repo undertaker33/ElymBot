@@ -141,3 +141,75 @@
 用户指出 QQ 界面与[本地原型](../ElymBot-T04.html)不符。此前实机从 QQ 详情打开「账号与托管」底部弹窗，选型、人格和托管集中在一处，登录嵌在详情页。原型将首次登录、平台登录、账号类型、默认人格、托管设置和消息规则分为不同页面。此前合成用例验证了操作与状态，未逐页核对层级和布局。T04.23 回退待复验，真实联验暂停。
 
 返工后在独立临时用户中仅安装普通 Debug 与仪器包，用合成服务驱动正式入口，以虚构账号、空名单和静态登录占位覆盖首次登录、详情及各设置页。禁用真实连接，不加载真实登录码。按同一视口、语言、主题和状态与本地 HTML 逐页对照，核验导航、控件层级、选中状态与返回路径。仅截取合成应用窗口，排除系统栏和通知，核查后交付对照结果并清理临时数据。本次未运行截图或设备测试。
+## W11 平台账号界面复核
+
+对照交互原型的列表、账号与连接、身份与会话、消息与工具分组，首次登录、切换类型、我的账号、默认人格和托管设置均改用独立页面。登录使用插件真实进度与挑战。已保存类型时保留停止状态的设置入口。通用平台列表和插件详情复用账号页。配置变更继续交给宿主核对安装身份、账号和版本，绑定候选仅显示本账号已观察的私聊对象。
+
+- 静态核对了默认与英文资源引用、交互原型及宿主服务入口。
+- 仪器用例 `QqPlatformUiTest#syntheticAccountPages` 使用合成账号和不可登录的点阵，按顺序检查首次登录、扫码、连接后详情及各子页返回。可选仪器参数 `accountScreen` 取 `detail`、`first`、`login`、`online`、`type`、`owner`、`persona` 或 `hosting`，在对应页停留六秒供观察。`accountDark=true` 核对深色。请勿采集真实登录挑战。
+- `T04EntryFlowUiTest#platformRequiresSelectionBeforeStartAndPluginDetailsReadBackSamePolicy` 复核通用平台和插件详情。主动停止后，设置保存使用宿主给出的可编辑账号。该标识不用于在线身份、主人绑定或私有工具权限。
+
+### 2026-12-17 首轮集成自测
+
+- 执行 `./gradlew --offline --continue :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --tests "*PlatformUiLogicTest" --tests "*PlatformHostingPolicyTest"`。普通 Debug 和仪器 APK 构建通过。核对 JVM 测试报告，平台界面逻辑 12 项、托管策略 6 项全部通过。此轮构建早于通用条件监控界面最后一次修改。
+- `QqPlatformUiTest#changingFromLoginToConnectedRemovesTheQr` 增加等待扫码、连接中出现账号、连接完成的顺序断言，连接中移除二维码并保留登录页。`QqPlatformUiTest#stoppedQqOpensRulesFromTheExistingSubscriptionAndSavesAManualId` 核对停止后的编辑账号、工具入口和保存目标。两项已纳入仪器包，以上 JVM 结果不覆盖设备交互、真实登录或用户验收。
+
+## W11 消息规则、工具权限与配置入口
+
+消息规则按准入、唤醒、历史、频率限制分组。名单支持目录、手动输入及群内选择。命令开关与名单按同一策略修订保存，停止时使用宿主给出的可编辑账号。工具权限仅按在线账号、安装身份和真实来源显示。配置页工具分类及插件详情共用配置页面，密钥只显示配置状态，插件工具按宿主核实的工具标识及来源逐项授权。
+
+- 原型差异。自身回传由宿主过滤，界面固定显示。公共历史按群选择，私聊和群聊各自配置窗口、条数与暂存。宿主无补拉上限和最短回复间隔的独立设置。联网工具名称随插件声明回退到工具标识，缺少读取方式展示声明，未添加推断的设备或云端选项。
+- 静态核对了原型、双语资源、位置参数和差异空白。未自行编译或执行设备测试，统一验证由总控安排。未读取真实密钥或执行联网请求。
+- 合成仪器入口为 `RuleAndToolPagesTest#syntheticRulesAndTools`，参数 `accountScreen` 可选 `access`、`members`、`wake`、`history`、`rate`、`permissions`。另用 `RuleAndToolPagesTest#syntheticConfiguration` 与 `accountScreen=configuration` 核对缺少密钥时的工具权限。可选 `accountDark=true`。匹配页面停留六秒。导航保存恢复见 `NavigationTransitionTest#toolRoutesRestoreTheOriginalEntryAndPlatformPermissionMode`。
+
+### 通用条件监控原型复核
+
+- 对照原型 19–21，在有可用监控账号时提供新建条件监控入口。编辑弹层沿用任务表单，按内容来源、触发条件、检查方式、触发频率、执行动作和任务详情分组。下一次变化与每次变化直接切换。已完成监控重新启用时展示上次任务名称、已有完成时间与可编辑的检查起点，保留原授权复核和版本校验。
+- 通用接口支持按日、按周和按小时间隔，保留真实账号、工具、场景和目标输入。未添加平台专属事件、分钟调度或模拟回执。无可用账号时不显示快捷入口。
+- 自检通过双语 XML 解析、键名对应与差异空白检查。编译和设备验证由总控统一安排。
+
+### 独立静态审核（2026-12-17）
+
+核对了平台账号页、停止后编辑、身份切换、权限目录、工具配置与入口返回、通用条件监控及新增合成仪器用例。账号与工具权限由宿主按安装身份及账号复查，首次账号与后续账号策略分离；合成页面测试不能替代真实插件、设备和用户验收。
+
+发现待修复问题：停止后编辑已保存账号时，保存其他设置会以空的在线主人身份调用 `restrictPublicContextForIdentity`，将既有完整公共上下文降为受限，界面没有提示。需核对停止后保存、重连和换号时的权限行为及测试。此前指出的登录页状态键变化也需用合成状态序列验证。此轮未运行构建、仪器或设备测试，未完成视觉对照，不能作为 T04.23 验收结论。
+
+### T04.23 返工首轮隔离仪器与合成画面对照（2026-12-17）
+
+魅族 20 Pro、Flyme Android 16，独立临时用户竖屏。普通 Debug 与仪器包 SHA-256 前缀 E1F78A8C86C4、EB73499B8B30。按 W10 分用户命令逐类运行，包名前缀 com.elymbot.android。合计 44/53，无真实平台登录或外发。
+
+- QqPlatformUiTest 17/19。aliasesAndRateUseHostRevisionAndPreserveDisabledCommands 第 539 行找不到内容描述「私聊限频」，stoppedQqOpensRulesFromTheExistingSubscriptionAndSavesAManualId 第 494 行「添加」命中两个节点。两项单独重跑均复现。
+- RuleAndToolPagesTest 2/2、T04PlatformUiTest 6/6、T04EntryFlowUiTest 4/4、ToolPermissionsPageTest 4/4。
+- session.T04PlatformHostTest 两轮均为 11/18。pauseSurvivesServiceRestartAndBackfillDoesNotTrigger、manualEchoBeforeAndAfterReceiptProjectsOnlyOnce、manualReplyHasNoModelAndOnlyConfirmedFailureCanBeRetried、communityContinuationAndGroupHistoryStayInsideTheirScope、backfillCannotAnswerPrivateQuestionAndRetriesKeepTheirOriginalTargets 和 humanTakeoverPausesOnlyItsConversationAndResumeDoesNotReplay 在保存策略时返回 SettingsConflict。newAccountDoesNotInheritPrivateRulesOwnerOrToolGrants 在第 1072 行等待换号后首条消息，返回 UNAUTHORIZED_ROUTE。
+
+取图使用 `-e accountScreen 页面名`，只在普通 Debug 合成页处于前台、目标状态可见且无额外遮挡时保留裁去系统栏的画面。QqPlatformUiTest#syntheticAccountPages 覆盖 detail、first、online、hosting，RuleAndToolPagesTest#syntheticRulesAndTools 覆盖 access、members、wake、history、rate、permissions，另以 syntheticConfiguration 覆盖 configuration。未使用真实登录画面。已清除普通测试双包及数据，受限包与回环保持。
+
+对照[原型](../ElymBot-T04.html)，在线详情已分账号与连接、身份与会话、消息与工具，规则已分准入、唤醒、历史、频率限制。账号合成容器未避开系统栏，裁后标题不完整，待修正容器再取证。历史页只见群聊名单，未见原型的补拉上限及上下文截断。频率限制按私聊和群聊显示窗口、数量及暂存，需与原型最短间隔及每分钟上限核对。配置页末个来源标签首屏未完全显示。上述为真机合成画面及语义证据，T04.23 保持待复验。
+
+### 2026-12-17 界面第二轮构建
+
+- 首次登录按支持类型预选共享账号，用户确认下一步时才保存。默认规则值右对齐。工具名称按目录返回的 QQ 工具标识本地化。合成用例增加安全边距、互动范围、工具目录、账号与安装范围、自动登录及授权状态。使用 `accountScreen=sharedHosting` 查看共享账号四种托管策略。
+- 历史页显示固定补拉上限 50 条及本人最近发言边界。实际补拉还核对已知的本人回复序号或消息标识，取较晚边界。界面值与插件分别测试，未改插件协议。权限来源标签换行，目录弹层使用不透明表面。别名添加后清除焦点，目录测试仅点击可用的添加动作。
+- 执行 `./gradlew --offline --continue :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --tests "*PlatformUiLogicTest" --tests "*PlatformHostingPolicyTest" --tests "*NavigationTransitionTest" --tests "*ScheduledTaskRoutePolicyTest" --tests "*ScheduledTaskRunCodecTest" :plugins:qq:testDebugUnitTest --tests "*QqOneBotHistoryTest"`。普通 Debug 和仪器包构建成功，SHA-256 前缀分别为 A1720F435C59 和 A6967F96A3EF。依次核对六类 JVM 报告，13、7、5、3、2、11 项全部通过，共 41 项。含最新监控界面编译。上轮设备失败项需用本轮包复验。
+
+### T04.23 返工第二轮隔离仪器与画面复验（2026-12-17）
+
+沿用首轮临时用户、竖屏和分用户仪器命令。核对本节上方第二轮双包摘要后安装，普通 Debug 合成界面及宿主 49/49，另加监控探针 3/3，合计 52/52，无跳过。QqPlatformUiTest 19/19、session.T04PlatformHostTest 18/18、RuleAndToolPagesTest 2/2、T04EntryFlowUiTest 4/4、T04PlatformUiTest 6/6。首轮九项失败未再现。按 W10 第七轮定时探针方法，仅向普通 Debug 私有缓存注入摘要匹配的定时 0.3.0-t04.3 及公钥，用 `-e t04ScheduleVersion 0.3.0-t04.3 -e t04ScheduleProbe true` 跑 session.T04ScheduleMonitorIntegrationTest。此为合成监控链路，未验证自然唤醒。
+
+沿用首轮取图保护，核对 detail、first、login、online、sharedHosting、type、owner、persona、history、members、configuration、permissions 共 12 张。登录图为测试代码生成的静态点阵。顶栏完整，首次登录预选共享账号，在线详情显示工具授权计数，托管页有四种共享策略。历史页显示补拉上限和上下文边界，成员选择弹层背景不透明，配置页来源标签已换行，权限页使用本地化名称。准入、唤醒和限频沿用首轮对照，本轮未重拍。
+
+**T04.23 仍待复验。** 入口、身份切换、完整模式风险确认及取消、工具配置和权限读回已有合成证据，但在线切换时夹具未同步 editingAccountId，账号类型及我的账号页仍显示未登录。需修正夹具后复核同一在线身份的子页面及共享托管，不能只凭测试通过恢复勾选。未操作真实账号。按总控安排保留普通双包供下一版覆盖，结束后统一清理。
+
+### T04.23 最终合成复验与设备清理（2026-12-17）
+
+普通 Debug 应用摘要前缀 A1720F435C59 未变，仅覆盖仪器包 5E7C35E2C218。按分用户命令运行 `QqPlatformUiTest#syntheticAccountPages`，分别传入 `-e accountScreen` 的 platform、type、owner、sharedHosting、online、persona，六次均通过。平台列表经合成宿主正式底栏进入。编辑身份随在线账号更新后，账号类型、我的账号、共享托管和详情均显示对应合成身份，子页未再错误显示未登录。共享托管可选超时策略，默认人格保留跟随主会话及指定人格入口。六张画面均来自隔离普通应用，已核对不含系统栏或通知。
+
+**T04.23 合成验收通过。** 本轮修正在线身份，结合第二轮选型、模拟登录、账号切换、默认值提示与取消、完整模式风险原文和明确确认、插件和平台入口策略回读、按来源修改及撤销权限的测试，及 W10 第六轮性能建议保存和无 Key 实包状态，已覆盖本项。QQ 限频仍按真实私聊与群聊策略展示，本结论不包含真实账号联验或用户最终验收。
+
+按用户暂停要求停止并清除本轮普通应用、仪器包及受限候选，分别卸载，移除专用回环转发，切回原用户后删除临时用户。复查无该用户或所属进程，用户数恢复为 2，原有 Stable 4、Alpha 8 记录及安装状态不变。
+
+### 独立静态与视觉审核（2026-12-17）
+
+静态核对账号入口、策略保存、权限目录及 QQ 插件声明。QQ 工具名称对应真实声明，自动登录来自插件设置流；离线编辑保留同账号既有完整上下文，重连重新核验身份。合成测试注入目录、权限及登录状态，不能证明真实 QQ 装配或收发。
+
+查看平台一级页、未登录详情、首次登录、登录、在线详情、账号类型、我的账号、默认人格和共享账号托管合成截图，并与原型对应页面对照。主路径分组和导航未见必须修正的布局阻断。最终补拍中账号类型及我的账号均显示合成账号，先前夹具漏设编辑账号造成的未登录显示已修正。平台列表仅含合成 QQ；登录图使用模拟二维码，截图不代表真实登录。消息规则的唤醒、限频字段与原型存在差异，沿用宿主实际规则，不能称逐项一致。本审核未自行运行构建或设备测试，不替代真实设备、平台和用户验收。

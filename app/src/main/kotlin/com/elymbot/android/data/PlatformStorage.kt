@@ -316,6 +316,9 @@ interface PlatformRouteDao {
     @Query("SELECT * FROM platform_account_policies WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account LIMIT 1")
     suspend fun accountPolicy(plugin: String, instance: String, account: String): PlatformAccountPolicyEntity?
 
+    @Query("SELECT COUNT(*) FROM platform_account_policies WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId != ''")
+    suspend fun hasAccountPolicy(plugin: String, instance: String): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putAccountPolicy(policy: PlatformAccountPolicyEntity)
 

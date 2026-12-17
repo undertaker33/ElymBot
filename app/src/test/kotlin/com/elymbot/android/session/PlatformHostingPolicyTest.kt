@@ -132,6 +132,35 @@ class PlatformHostingPolicyTest {
     }
 
     @Test
+    fun stoppedEditsPreserveOnlyExistingConfirmationAndReconnectRechecksIdentity() {
+        val owner = PlatformOwnerIdentity(key.installation, key.accountId, "owner")
+        val route = MessageRoute("platform", "comment", key.accountId, "owner", key.installation,
+            PlatformMessageScene.COMMENT, "post", "thread")
+        val restricted = platformAccountDefaults(PlatformAccountType.SHARED)
+        val confirmed = confirmFullPublicContext(restricted, owner, true)
+        val draft = confirmed.copy(persona = PlatformPersonaSelection.Persona("persona"))
+        val saved = resolvePlatformPublicContext(draft, confirmed, key.installation, key.accountId,
+            verifiedOwner = null, stoppedEdit = true, confirmPublicFull = false)
+        assertEquals(draft, saved)
+        assertFalse(allowsFullPublicContext(saved, route, null))
+        assertEquals(saved, restrictPublicContextForIdentity(saved, owner))
+        assertTrue(allowsFullPublicContext(saved, route, owner))
+        val changedOwner = owner.copy(accountId = "other")
+        val afterReconnect = restrictPublicContextForIdentity(saved, changedOwner)
+        assertEquals(PlatformPublicContext.Restricted, afterReconnect.publicContext)
+        assertFalse(allowsFullPublicContext(afterReconnect, route, owner))
+        val offlineExpansion = resolvePlatformPublicContext(draft, restricted, key.installation, key.accountId,
+            verifiedOwner = null, stoppedEdit = true, confirmPublicFull = true)
+        assertEquals(PlatformPublicContext.Restricted, offlineExpansion.publicContext)
+        val wrongAccount = resolvePlatformPublicContext(draft, confirmed, key.installation, "other",
+            verifiedOwner = null, stoppedEdit = true, confirmPublicFull = false)
+        assertEquals(PlatformPublicContext.Restricted, wrongAccount.publicContext)
+        val wrongInstall = resolvePlatformPublicContext(draft, confirmed, key.installation.copy(instanceId = "other"), key.accountId,
+            verifiedOwner = null, stoppedEdit = true, confirmPublicFull = false)
+        assertEquals(PlatformPublicContext.Restricted, wrongInstall.publicContext)
+    }
+
+    @Test
     fun humanTakeoverDoesNotRevokeIndependentTaskManagementAuthorization() {
         val app = MessageRoute("app", "main", actorId = "local-user")
         val paused = policy.onHuman(initial, settings, PlatformAccountType.SHARED, manualTakeover = true)

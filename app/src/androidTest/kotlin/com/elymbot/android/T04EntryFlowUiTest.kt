@@ -70,7 +70,7 @@ class T04EntryFlowUiTest {
                         return PlatformUiActionResult.Completed
                     }
                     override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult {
-                        live.value = live.value.copy(accountId = "fixture-account",
+                        live.value = live.value.copy(accountId = "fixture-account", editingAccountId = "fixture-account",
                             runtime = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "fixture-account"))
                         return PlatformUiActionResult.Completed
                     }
@@ -84,16 +84,16 @@ class T04EntryFlowUiTest {
             }
         }
         compose.onNodeWithText(install.pluginId).performScrollTo().performClick()
-        compose.onNodeWithText(label(R.string.pa_start)).assertIsNotEnabled()
+        tap(R.string.pa_begin)
         tap(R.string.pa_shared)
-        tap(R.string.elym_save)
-        tap(R.string.pa_start)
+        tap(R.string.pa_next)
         tap(R.string.pa_login)
         compose.onNodeWithText("fixture-account").assertExists()
         compose.runOnIdle { details = true }
         tap(R.string.pa_settings)
         compose.onNodeWithText("fixture-account").assertExists()
-        compose.onNodeWithText(label(R.string.pa_shared)).assertIsSelected()
+        compose.onNodeWithText(label(R.string.pa_shared)).assertExists()
+        tap(R.string.pa_host_page)
         compose.onNodeWithText(label(R.string.pa_manual)).assertIsSelected()
     }
 

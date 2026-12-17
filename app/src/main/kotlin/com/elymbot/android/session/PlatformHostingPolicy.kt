@@ -82,6 +82,30 @@ internal fun restrictPublicContextForIdentity(
     return if (full.confirmedFor == verifiedOwner) settings else settings.copy(publicContext = PlatformPublicContext.Restricted)
 }
 
+/** Offline edits may retain an existing scoped confirmation until the owner is verified again. */
+internal fun resolvePlatformPublicContext(
+    settings: PlatformAccountSettings,
+    previous: PlatformAccountSettings?,
+    installation: ToolInstallationIdentity,
+    accountId: String?,
+    verifiedOwner: PlatformOwnerIdentity?,
+    stoppedEdit: Boolean,
+    confirmPublicFull: Boolean,
+): PlatformAccountSettings {
+    val restricted = settings.copy(publicContext = PlatformPublicContext.Restricted)
+    if (!stoppedEdit && confirmPublicFull && verifiedOwner != null) {
+        return confirmFullPublicContext(restricted, verifiedOwner, true)
+    }
+    if (previous?.publicContext != settings.publicContext) return restricted
+    if (stoppedEdit) {
+        val full = settings.publicContext as? PlatformPublicContext.FullMain ?: return restricted
+        return if (accountId != null && full.confirmedFor.installation == installation &&
+            full.confirmedFor.accountId == accountId
+        ) settings else restricted
+    }
+    return restrictPublicContextForIdentity(settings, verifiedOwner)
+}
+
 internal fun platformAccountDefaults(type: PlatformAccountType) = PlatformAccountSettings(
     type = type,
     rules = PlatformAdmissionRules(),

@@ -51,6 +51,7 @@ internal fun ScheduledTaskEditor(
     service: ElymBotUiService,
     sessionId: String,
     dismiss: () -> Unit,
+    createMonitor: Boolean = false,
     save: (ScheduledTaskDraft) -> Unit,
 ) {
     val restarting = task?.state == ScheduledTaskState.COMPLETED
@@ -63,7 +64,7 @@ internal fun ScheduledTaskEditor(
     val options by remember(service, sessionId) {
         service.scheduledTaskMonitorOptions(sessionId)
     }.collectAsStateWithLifecycle(emptyList())
-    var monitoring by rememberSaveable(task?.id) { mutableStateOf(task?.monitor != null) }
+    var monitoring by rememberSaveable(task?.id) { mutableStateOf(createMonitor || task?.monitor != null) }
     var mode by rememberSaveable(task?.id) { mutableStateOf(task?.monitor?.mode ?: ScheduledTaskMonitorMode.NEXT_CHANGE) }
     val scope = rememberCoroutineScope()
     var checking by remember { mutableStateOf(false) }
@@ -76,7 +77,7 @@ internal fun ScheduledTaskEditor(
     var timeZone by rememberSaveable(task?.id) { mutableStateOf(task?.timeZoneId ?: ZoneId.systemDefault().id) }
     var repeat by rememberSaveable(task?.id) {
         mutableStateOf(when (task?.repeatRule) {
-            null, ScheduledTaskRepeatRule.Once -> RepeatOption.Once
+            null, ScheduledTaskRepeatRule.Once -> if (createMonitor) RepeatOption.Daily else RepeatOption.Once
             ScheduledTaskRepeatRule.Daily -> RepeatOption.Daily
             ScheduledTaskRepeatRule.Weekly -> RepeatOption.Weekly
             is ScheduledTaskRepeatRule.IntervalHours -> RepeatOption.Interval
@@ -103,6 +104,7 @@ internal fun ScheduledTaskEditor(
     Sheet(
         stringResource(when {
             restarting -> R.string.task_restart
+            monitoring -> R.string.tm_title
             task == null -> R.string.elym_task_new
             else -> R.string.elym_task_edit
         }),
@@ -111,47 +113,73 @@ internal fun ScheduledTaskEditor(
         deliberateSwipe = true,
         canDismiss = !busy,
     ) {
-        Field(stringResource(R.string.elym_task_name), title, { title = it.take(40) })
-        Field(stringResource(R.string.elym_prompt), prompt, { prompt = it.take(1600) }, multiline = true)
-        Field(stringResource(R.string.elym_task_start_date), date, { date = it }, isoDate)
-        Field(stringResource(R.string.elym_task_start_time), time, { time = it }, stringResource(R.string.elym_task_time_format))
-        Field(stringResource(R.string.elym_task_timezone), timeZone, { timeZone = it }, ZoneId.systemDefault().id)
-        if (task?.monitor == null && task?.target == null && (monitoring || options.isNotEmpty())) {
+        if (!createMonitor && task?.monitor == null && task?.target == null && (monitoring || options.isNotEmpty())) {
             TagChip(stringResource(R.string.task_monitor), monitoring) {
                 monitoring = !monitoring
                 if (monitoring && repeat == RepeatOption.Once) repeat = RepeatOption.Daily
             }
         }
-        val repeats = RepeatOption.entries.filter { !monitoring || it != RepeatOption.Once }
-        TaskEditorChoice(R.string.elym_task_repeat, repeat, repeats.map { it to it.label }) { repeat = it }
-        if (repeat == RepeatOption.Interval) {
-            Field(stringResource(R.string.elym_task_interval_hours), hours, { hours = it.filter(Char::isDigit).take(3) })
-        }
-        if (repeat != RepeatOption.Once) {
-            TaskEditorChoice(R.string.elym_task_end, end, EndOption.entries.map { it to it.label }) { end = it }
-            when (end) {
-                EndOption.Never -> Unit
-                EndOption.Date -> Field(stringResource(R.string.elym_task_end_date), endDate, { endDate = it }, isoDate)
-                EndOption.Count -> Field(stringResource(R.string.elym_task_count), count, { count = it.filter(Char::isDigit).take(3) })
+        if (restarting && task?.monitor != null) {
+            MonitorGroup(R.string.tm_last) {
+                Text(task.title, color = Ink)
+                task.completedAt?.let { Text(stringResource(R.string.task_completed_at, taskTime(it, task.timeZoneId)), color = Muted) }
             }
         }
-        task?.let { Text(stringResource(it.statusLabel), color = Muted) }
-        if (monitoring) {
-            TaskEditorChoice(
-                R.string.task_monitor, mode,
-                listOf(ScheduledTaskMonitorMode.NEXT_CHANGE to R.string.task_next, ScheduledTaskMonitorMode.EVERY_CHANGE to R.string.task_every),
-            ) { mode = it }
+        val schedule: @Composable () -> Unit = {
+            MonitorGroup(if (!monitoring) null else if (restarting) R.string.tm_start else R.string.tm_schedule) {
+                Field(stringResource(R.string.elym_task_start_date), date, { date = it }, isoDate)
+                Field(stringResource(R.string.elym_task_start_time), time, { time = it }, stringResource(R.string.elym_task_time_format))
+                Field(stringResource(R.string.elym_task_timezone), timeZone, { timeZone = it }, ZoneId.systemDefault().id)
+                val repeats = RepeatOption.entries.filter { !monitoring || it != RepeatOption.Once }
+                TaskEditorChoice(R.string.elym_task_repeat, repeat, repeats.map { it to it.label }) { repeat = it }
+                if (repeat == RepeatOption.Interval) {
+                    Field(stringResource(R.string.elym_task_interval_hours), hours, { hours = it.filter(Char::isDigit).take(3) })
+                }
+                if (repeat != RepeatOption.Once) {
+                    TaskEditorChoice(R.string.elym_task_end, end, EndOption.entries.map { it to it.label }) { end = it }
+                    when (end) {
+                        EndOption.Never -> Unit
+                        EndOption.Date -> Field(stringResource(R.string.elym_task_end_date), endDate, { endDate = it }, isoDate)
+                        EndOption.Count -> Field(stringResource(R.string.elym_task_count), count, { count = it.filter(Char::isDigit).take(3) })
+                    }
+                }
+            }
+            if (monitoring) {
+                Text(stringResource(if (restarting) R.string.tm_new_trigger else R.string.tm_frequency), color = Muted)
+                TagStrip(androidx.compose.foundation.rememberScrollState()) {
+                    TagChip(stringResource(R.string.task_next), mode == ScheduledTaskMonitorMode.NEXT_CHANGE) {
+                        mode = ScheduledTaskMonitorMode.NEXT_CHANGE
+                    }
+                    TagChip(stringResource(R.string.task_every), mode == ScheduledTaskMonitorMode.EVERY_CHANGE) {
+                        mode = ScheduledTaskMonitorMode.EVERY_CHANGE
+                    }
+                }
+            }
         }
-        val monitor = if (monitoring) task?.monitor?.copy(mode = mode) ?: MonitorFields(options, mode) else null
+        if (!monitoring) {
+            Field(stringResource(R.string.elym_task_name), title, { title = it.take(40) })
+            Field(stringResource(R.string.elym_prompt), prompt, { prompt = it.take(1600) }, multiline = true)
+        }
+        val monitor = if (monitoring && task?.monitor == null) MonitorFields(options, mode, schedule) else {
+            schedule()
+            task?.monitor?.copy(mode = mode)
+        }
+        task?.let { Text(stringResource(it.statusLabel), color = Muted) }
         val grants = if (monitor != null && task?.monitor == null) {
             (task?.grants.orEmpty() + listOf(monitor.checkTool, monitor.actionTool)).distinct()
         } else task?.grants.orEmpty()
-        TaskBindings(monitor, task?.target, grants, null)
+        MonitorGroup(if (monitoring) R.string.tm_details else null) {
+            if (monitoring) {
+                Field(stringResource(R.string.elym_task_name), title, { title = it.take(40) })
+                Field(stringResource(R.string.elym_prompt), prompt, { prompt = it.take(1600) }, multiline = true)
+            }
+            TaskBindings(monitor, task?.target, grants, null, showMode = false)
+            Field(stringResource(R.string.task_condition), condition, { condition = it })
+        }
         if (rejected) Text(stringResource(R.string.tm_rejected), color = Danger)
-        Field(stringResource(R.string.task_condition), condition, { condition = it })
         if (invalid) Text(stringResource(R.string.elym_invalid_input), color = Danger)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Action(stringResource(R.string.elym_save), {
+            Action(stringResource(if (restarting && monitoring) R.string.task_restart else R.string.elym_save), {
                 val draft = runCatching {
                     val start = LocalDateTime.of(LocalDate.parse(date.trim()), LocalTime.parse(time.trim(), TaskTimeFormat))
                     val zone = ZoneId.of(timeZone.trim())

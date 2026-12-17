@@ -33,6 +33,38 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class T04PlatformHostTest {
     @Test
+    fun newAccountDoesNotInheritPrivateRulesOwnerOrToolGrants() = runBlocking {
+        val fixture = Fixture.create(checkToolAccess = true)
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val startup = platformAccountDefaults(PlatformAccountType.SHARED).copy(
+                rules = PlatformAdmissionRules(whitelistEnabled = true, privateUsers = setOf("private-owner")),
+                hosting = PlatformHostingSettings(PlatformHostingMode.MANUAL),
+            )
+            policies.save(fixture.identity, "", null, startup)
+            val sink = fixture.sink()
+            fixture.awaitAccount(fixture.envelope(fixture.route(PlatformMessageScene.PRIVATE, "owner"), "before", "BEFORE"), sink)
+            val scope = ToolPermissionAccountScope("fixture", fixture.identity.instanceId, "account")
+            val key = ToolPermissionKey("fixture_private", ToolPermissionSource.PLATFORM_OWNER, scope)
+            val permissions = requireNotNull(fixture.permissions)
+            permissions.set(key, ToolPermissionLevel.ALLOW, PluginToolAccess.ACCOUNT_READ)
+
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account-two")
+            fixture.awaitVerified("account-two")
+            val settings = requireNotNull(policies.read(fixture.identity, "account-two")).settings
+            assertEquals(PlatformAccountType.SHARED, settings.type)
+            assertTrue(settings.rules.privateUsers.isEmpty())
+            assertEquals(PlatformPublicContext.Restricted, settings.publicContext)
+            assertNull(fixture.database.platformRouteDao().getOwnerBinding(fixture.identity, "account-two"))
+            assertFalse(requireNotNull(fixture.database.platformRouteDao().getOwnerBinding(fixture.identity, "account")).ownerBound)
+            assertEquals(ToolPermissionLevel.DENY, permissions.effective(key, PluginToolAccess.ACCOUNT_READ))
+            assertEquals(startup, policies.read(fixture.identity, "")?.settings)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun scopedInboundUsesVerifiedIdentityAndDeduplicatesWithinItsScope() = runBlocking {
         val fixture = Fixture.create()
         try {
@@ -999,6 +1031,9 @@ class T04PlatformHostTest {
         private val createService: (CoroutineScope) -> ElymBotSessionService,
     ) {
         val identity = ToolInstallationIdentity("fixture", "installation")
+        suspend fun awaitVerified(accountId: String) = withTimeout(15_000) {
+            service.awaitPlatformAccountVerification(identity, handle.state, accountId)
+        }
         fun sink() = service.HostPlatformInboundSink(identity, handle.platformId, handle.state)
         fun historyResolver(policies: PlatformAccountPolicyStore) = PlatformHistoryScopeResolver(
             identity, handle.platformId, database, policies, handle.state, access::isActive,
@@ -1009,6 +1044,7 @@ class T04PlatformHostTest {
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             service = createService(scope)
             service.observePlatformAccount(identity, handle.state)
+            handle.state.value.takeIf { it.phase == PlatformRuntimePhase.CONNECTED }?.accountId?.let { awaitVerified(it) }
         }
         fun route(scene: PlatformMessageScene, actor: String) = MessageRoute(
             "fixture", if (scene == PlatformMessageScene.COMMENT) "discussion" else "private:$actor",
@@ -1120,6 +1156,7 @@ class T04PlatformHostTest {
                 }
                 val service = createService(scope)
                 service.observePlatformAccount(identity, handle.state)
+                withTimeout(15_000) { service.awaitPlatformAccountVerification(identity, handle.state, "account") }
                 return Fixture(database, service, gateway, handle, repository.toolResultFileStore, permissions, access, scope, root, createService)
             }
         }

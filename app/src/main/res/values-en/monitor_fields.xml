@@ -12,4 +12,15 @@
     <string name="tm_thread">Thread ID</string>
     <string name="tm_mention">Mention account</string>
     <string name="tm_rejected">Monitor verification failed</string>
+    <string name="tm_title">Conditional monitoring</string>
+    <string name="tm_create">New conditional monitor</string>
+    <string name="tm_origin">Content source</string>
+    <string name="tm_trigger">Trigger condition</string>
+    <string name="tm_schedule">Check schedule</string>
+    <string name="tm_frequency">Trigger frequency</string>
+    <string name="tm_execution">Action</string>
+    <string name="tm_details">Task details</string>
+    <string name="tm_last">Last completion</string>
+    <string name="tm_new_trigger">New trigger condition</string>
+    <string name="tm_start">Check start</string>
 </resources>

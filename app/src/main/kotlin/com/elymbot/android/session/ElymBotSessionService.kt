@@ -2255,7 +2255,23 @@ class ElymBotSessionService internal constructor(
                 withContext(NonCancellable) {
                     val saved = savePlatformRunIntent(pluginId, null)
                     val handled = withActivePlatformHandle(pluginId) { handle ->
-                        if (handle.state.value.phase != PlatformRuntimePhase.STOPPED) handle.stop()
+                        val runtime = activePlatformIdentity(pluginId)
+                        val stable = runtime?.let(::stablePlatformIdentity)
+                        val state = handle.state.value
+                        val account = state.accountId?.takeIf {
+                            state.phase == PlatformRuntimePhase.CONNECTED && stable != null &&
+                                verifiedPlatformAccounts[pluginId] == (stable.instanceId to it)
+                        }
+                        if (state.phase != PlatformRuntimePhase.STOPPED) {
+                            handle.stop()
+                            if (stable != null) {
+                                val edit = platformRuntimePreferences.edit().remove(stoppedEditKey(stable))
+                                if (saved && account != null && handle.state.value.phase == PlatformRuntimePhase.STOPPED) {
+                                    edit.putString(stoppedEditKey(stable), account)
+                                }
+                                withContext(Dispatchers.IO) { edit.commit() }
+                            }
+                        }
                         true
                     }
                     signalPlatformChanged()
@@ -2287,7 +2303,12 @@ class ElymBotSessionService internal constructor(
     }
 
     override suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
-        platformAction(sessionId, pluginId) { handle -> handle.logout() }
+        platformAction(sessionId, pluginId) { handle ->
+            activePlatformIdentity(pluginId)?.let(::stablePlatformIdentity)?.let { stable ->
+                withContext(Dispatchers.IO) { platformRuntimePreferences.edit().remove(stoppedEditKey(stable)).commit() }
+            }
+            handle.logout()
+        }
 
     override suspend fun bindQqOwnerPrivate(
         sessionId: String,
@@ -2738,6 +2759,7 @@ class ElymBotSessionService internal constructor(
                         val selectedType = platformPolicies.read(stable, "")?.settings?.type
                             ?: return@withActivePluginHandle false
                         if (selectedType !in handle.capabilities.accountTypes) return@withActivePluginHandle false
+                        withContext(Dispatchers.IO) { platformRuntimePreferences.edit().remove(stoppedEditKey(stable)).commit() }
                         failure = PlatformUiFailure.RuntimeFailure
                         runtimeState = handle.state
                         failure = PlatformUiFailure.RuntimeFailure
@@ -2847,7 +2869,13 @@ class ElymBotSessionService internal constructor(
                             if (restricted != current.settings) platformPolicies.save(stable, observedAccount, current.revision, restricted)
                         }
                         if (platformPolicies.read(stable, observedAccount) == null) {
-                            platformPolicies.read(stable, "")?.let { platformPolicies.save(stable, observedAccount, null, it.settings) }
+                            platformPolicies.read(stable, "")?.let { startup ->
+                                val firstAccount = repository.database.platformRouteDao()
+                                    .hasAccountPolicy(stable.pluginId, stable.instanceId) == 0
+                                val initial = if (firstAccount) startup.settings.copy(publicContext = PlatformPublicContext.Restricted)
+                                    else platformAccountDefaults(startup.settings.type)
+                                platformPolicies.save(stable, observedAccount, null, initial)
+                            }
                         }
                         if (isInboundPlatformInstanceActive(identity) && state.value.accountId == observedAccount) {
                             verifiedPlatformAccounts[identity.pluginId] = installation to observedAccount
@@ -2871,6 +2899,23 @@ class ElymBotSessionService internal constructor(
             }
         }
         platformAccountObservers.put(identity.pluginId, watcher)?.cancel()
+    }
+
+    private fun verifiedPlatformAccount(installation: ToolInstallationIdentity, state: PlatformRuntimeState): String? =
+        state.accountId?.takeIf {
+            state.phase == PlatformRuntimePhase.CONNECTED && it.isNotBlank() &&
+                verifiedPlatformAccounts[installation.pluginId] == (installation.instanceId to it)
+        }
+
+    /** Wait for the same completed verification used by admission and settings operations. */
+    internal suspend fun awaitPlatformAccountVerification(
+        runtime: ToolInstallationIdentity, state: StateFlow<PlatformRuntimeState>, accountId: String,
+    ) {
+        platformChangeVersion.first {
+            isInboundPlatformInstanceActive(runtime) && stablePlatformIdentity(runtime)?.let { installation ->
+                verifiedPlatformAccount(installation, state.value) == accountId
+            } == true
+        }
     }
 
     /** Retire old account or installation grants after a different account is verified. */
@@ -2995,6 +3040,11 @@ class ElymBotSessionService internal constructor(
                         }
                     }
                     val needsStart = handle.state.value.phase !in PLATFORM_START_IN_PROGRESS_PHASES
+                    if (markRunning) {
+                        stablePlatformIdentity(identity)?.let { stable ->
+                            withContext(Dispatchers.IO) { platformRuntimePreferences.edit().remove(stoppedEditKey(stable)).commit() }
+                        }
+                    }
                     val hadRunIntent = !platformRuntimePreferences.getBoolean(platformStoppedKey(pluginId), true) &&
                         platformRuntimePreferences.getString(platformInstallationKey(pluginId), null) == identity.instanceId
                     var actionCompleted = false
@@ -3093,15 +3143,19 @@ class ElymBotSessionService internal constructor(
             val stable = stablePlatformIdentity(runtime) ?: return@map null
             withActiveInboundPlatformHandle(runtime) { handle ->
                 val state = handle.state.value
-                val account = state.accountId?.takeIf { state.phase == PlatformRuntimePhase.CONNECTED && it.isNotBlank() }
-                val policy = platformPolicies.read(stable, account.orEmpty()) ?: platformPolicies.read(stable, "")
+                val account = verifiedPlatformAccount(stable, state)
+                if (state.phase == PlatformRuntimePhase.CONNECTED && account == null) return@withActiveInboundPlatformHandle null
+                val editingAccount = account ?: stoppedEditAccount(stable, state)
+                val policy = platformPolicies.read(stable, editingAccount.orEmpty()) ?: platformPolicies.read(stable, "")
                 val owner = if (account == null) null else repository.database.platformRouteDao()
                     .getOwnerBinding(stable, account)?.verifiedOwnerIdentity(stable, state, stablePlatformActive(stable), handle.platformId)
                 val actors = if (account == null) emptyList() else repository.database.platformRouteDao()
                     .observedActors(stable.pluginId, stable.instanceId, account).mapNotNull {
                         runCatching { AgentMessageJson.decode(Json.parseToJsonElement(it.routeJson).jsonObject).origin }.getOrNull()
                     }
-                com.elymbot.android.ui.PlatformAccountUiState(stable, account, state, handle.capabilities, policy, owner?.actorId, actors)
+                com.elymbot.android.ui.PlatformAccountUiState(
+                    stable, account, state, handle.capabilities, policy, owner?.actorId, actors, editingAccount,
+                )
             }
         }
 
@@ -3113,7 +3167,13 @@ class ElymBotSessionService internal constructor(
             pluginRuntimeManager?.withActivePluginHandle(runtime.pluginId, runtime,
                 com.elymbot.core.contract.PluginConfigurationHandle::class.java) { handle ->
                 val fields = handle.configuration().map { if (it.secret) it.copy(value = null) else it }
-                com.elymbot.android.ui.PluginConfigurationUiState(stable, fields)
+                val tools = pluginRuntimeManager.pluginToolDiscoverySnapshot().filter {
+                    it.installationIdentity == runtime &&
+                        pluginRuntimeManager.activeToolDeclaration(runtime, it.definition.id) != null
+                }.map { it.definition }
+                com.elymbot.android.ui.PluginConfigurationUiState(
+                    stable, fields, tools.map { it.id }, tools.associate { it.id to it.name },
+                )
             }
         }
 
@@ -3199,22 +3259,24 @@ class ElymBotSessionService internal constructor(
         val runtime = runtimePlatformIdentity(installation)
             ?: return rejected(PlatformUiFailure.PluginUnavailable)
         val saved = withActiveInboundPlatformHandle(runtime) { handle ->
+            val state = handle.state.value
+            val liveAccount = verifiedPlatformAccount(installation, state)
+            val editableAccount = liveAccount ?: stoppedEditAccount(installation, state)
             if (settings.type !in handle.capabilities.accountTypes ||
-                accountId != null && (handle.state.value.phase != PlatformRuntimePhase.CONNECTED || handle.state.value.accountId != accountId) ||
-                accountId == null && handle.state.value.phase == PlatformRuntimePhase.CONNECTED ||
+                accountId != editableAccount ||
+                accountId == null && state.phase == PlatformRuntimePhase.CONNECTED ||
                 (settings.persona as? PlatformPersonaSelection.Persona)?.id?.let { repository.database.personaDao().get(it) == null } == true
             ) return@withActiveInboundPlatformHandle false
-            val owner = accountId?.let {
+            val owner = liveAccount?.let {
                 repository.database.platformRouteDao().getOwnerBinding(installation, it)
                     ?.verifiedOwnerIdentity(installation, handle.state.value, stablePlatformActive(installation), handle.platformId)
             }
             val current = platformPolicies.read(installation, accountId.orEmpty())
-            val restricted = settings.copy(publicContext = PlatformPublicContext.Restricted)
-            val permitted = when {
-                confirmPublicFull && owner != null -> confirmFullPublicContext(restricted, owner, true)
-                current?.settings?.publicContext == settings.publicContext -> restrictPublicContextForIdentity(settings, owner)
-                else -> restricted
-            }
+            val permitted = resolvePlatformPublicContext(
+                settings, current?.settings, installation, accountId, owner,
+                stoppedEdit = liveAccount == null && editableAccount != null,
+                confirmPublicFull = confirmPublicFull,
+            )
             repository.database.withTransaction {
                 val result = platformPolicies.save(installation, accountId.orEmpty(), expectedRevision, permitted)
                     ?: return@withTransaction false
@@ -3244,7 +3306,7 @@ class ElymBotSessionService internal constructor(
             ?: return rejected(PlatformUiFailure.PluginUnavailable)
         val saved = withActiveInboundPlatformHandle(runtime) { handle ->
             val state = handle.state.value
-            if (state.phase != PlatformRuntimePhase.CONNECTED || state.accountId != accountId) return@withActiveInboundPlatformHandle false
+            if (verifiedPlatformAccount(installation, state) != accountId) return@withActiveInboundPlatformHandle false
             val dao = repository.database.platformRouteDao()
             val actor = actorId?.let { id -> dao.observedActors(installation.pluginId, installation.instanceId, accountId).singleOrNull { it.actorId == id } }
             if (actorId != null && actor == null) return@withActiveInboundPlatformHandle false
@@ -3421,6 +3483,14 @@ class ElymBotSessionService internal constructor(
     private fun platformStoppedKey(pluginId: String) = "stopped:$pluginId"
 
     private fun platformInstallationKey(pluginId: String) = "running-installation:$pluginId"
+
+    private fun stoppedEditKey(installation: ToolInstallationIdentity) =
+        "stopped-edit:${installation.pluginId}:${installation.instanceId}"
+
+    private fun stoppedEditAccount(installation: ToolInstallationIdentity, state: PlatformRuntimeState): String? =
+        if (state.phase == PlatformRuntimePhase.STOPPED &&
+            platformRuntimePreferences.getBoolean(platformStoppedKey(installation.pluginId), true)
+        ) platformRuntimePreferences.getString(stoppedEditKey(installation), null)?.takeIf(String::isNotBlank) else null
 
     private suspend fun savePlatformRunIntent(pluginId: String, identity: ToolInstallationIdentity?): Boolean =
         withContext(Dispatchers.IO) {

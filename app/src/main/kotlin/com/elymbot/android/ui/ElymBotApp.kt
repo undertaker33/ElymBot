@@ -101,6 +101,7 @@ internal enum class Page(val title: Int, val icon: Int) {
     Qq(R.string.elym_plugin_qq, R.drawable.elym_platform),
     QqRules(R.string.elym_qq_rules, R.drawable.elym_sliders),
     Plugins(R.string.elym_plugins, R.drawable.elym_plugin),
+    PluginConfiguration(R.string.elym_config, R.drawable.elym_sliders),
     PluginDetail(R.string.elym_plugins, R.drawable.elym_plugin),
     Settings(R.string.elym_settings, R.drawable.elym_settings),
     ToolPermissions(R.string.tp_title, R.drawable.elym_lock),
@@ -168,6 +169,7 @@ internal data class Destination(
     val transition: NavTransitionKind = NavTransitionKind.Tab,
     val backPages: List<Page> = emptyList(),
     val rulesEntry: Int = 0,
+    val tools: Boolean = false,
 ) {
     val depth: Int
         get() {
@@ -181,7 +183,8 @@ internal data class Destination(
                 Page.Models, Page.Plugins -> if (backPages.isEmpty()) 0 else 1 + backPages.size
                 Page.PluginDetail -> if (backPages.isEmpty()) 1 else 2 + backPages.size
                 Page.Qq -> 1 + backPages.size
-                Page.QqRules -> 2 + backPages.size
+                Page.PluginConfiguration -> back().depth + 1
+                Page.QqRules -> if (backPages.lastOrNull() == Page.Models) back().depth + 1 else 2 + backPages.size
                 Page.AppSetup -> 1 + backPages.size
                 Page.ScheduledTasks -> 2 + backPages.size
                 Page.ScheduledTaskDetail -> 3 + backPages.size
@@ -194,10 +197,15 @@ internal data class Destination(
         (if (pluginPublisherId != null) ":$pluginPublisherId" else "") +
         (if (taskId != null) ":$taskId" else "") +
         (if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")) +
-        (if (page == Page.QqRules) ":$rulesEntry" else "")
+        (if (page == Page.QqRules) ":$rulesEntry:$tools" else "")
 
     fun back(): Destination = when (page) {
-        Page.QqRules -> copy(page = Page.Qq)
+        Page.PluginConfiguration -> if (backPages.lastOrNull() == Page.PluginDetail) {
+            Destination(Page.PluginDetail, pluginId = pluginId, pluginPublisherId = pluginPublisherId, backPages = backPages.dropLast(1))
+        } else Destination(Page.Models, backPages = backPages.dropLast(1))
+        Page.QqRules -> if (backPages.lastOrNull() == Page.Models) {
+            Destination(Page.Models, backPages = backPages.dropLast(1))
+        } else copy(page = Page.Qq, tools = false)
         Page.PluginDetail -> Destination(Page.Plugins, backPages = backPages)
         Page.ScheduledTaskDetail -> copy(page = Page.ScheduledTasks, taskId = null)
         else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
@@ -215,7 +223,8 @@ internal data class Destination(
         val Saver = listSaver<Destination, String>(
             save = { destination ->
                 val itemId = when (destination.page) {
-                    Page.PluginDetail -> listOf(destination.pluginId.orEmpty())
+                    Page.PluginDetail, Page.PluginConfiguration -> listOf(destination.pluginId.orEmpty())
+                    Page.QqRules -> listOf(destination.tools.toString())
                     Page.ScheduledTaskDetail -> listOf(destination.taskId.orEmpty())
                     else -> emptyList()
                 }
@@ -236,9 +245,10 @@ internal data class Destination(
                 val session = saved[3]
                 val title = saved[4]
                 val restoredPage = Page.valueOf(page)
-                val isPluginDetail = restoredPage == Page.PluginDetail
+                val isPluginDetail = restoredPage == Page.PluginDetail || restoredPage == Page.PluginConfiguration
+                val savedTools = saved.getOrNull(5)?.takeIf { restoredPage == Page.QqRules }?.toBooleanStrictOrNull()
                 val isTaskDetail = restoredPage == Page.ScheduledTaskDetail
-                val hasItemId = isPluginDetail || isTaskDetail
+                val hasItemId = isPluginDetail || isTaskDetail || savedTools != null
                 val pluginId = saved.getOrNull(5)?.takeIf { isPluginDetail && it.isNotEmpty() }
                 val taskId = saved.getOrNull(5)?.takeIf { isTaskDetail && it.isNotEmpty() }
                 val savedTail = saved.drop(if (hasItemId) 6 else 5)
@@ -255,6 +265,7 @@ internal data class Destination(
                     pluginId = pluginId,
                     pluginPublisherId = pluginPublisherId,
                     taskId = taskId,
+                    tools = savedTools == true,
                     backPages = backPages.map(Page::valueOf),
                 )
             },
@@ -642,6 +653,25 @@ internal fun ElymBotApp(
                                 val isSubRoute = screen.backPages.isNotEmpty()
                                 ConfigurationPage(
                                     model, config, current, footerClearance,
+                                    sessionId = mainId,
+                                    installed = pluginManagement?.installed.orEmpty(),
+                                    platformConnections = platformState?.takeIf { it.authorized }?.connections.orEmpty(),
+                                    onConfigure = { installed ->
+                                        if (current && mainId != null) navigate(
+                                            Destination(
+                                                Page.PluginConfiguration, mainId = mainId, pluginId = installed.pluginId,
+                                                pluginPublisherId = installed.publisherId, backPages = screen.backPages + Page.Models,
+                                            ),
+                                        )
+                                    },
+                                    onPlatformTools = {
+                                        if (current && mainId != null && qqConnection != null) navigate(
+                                            Destination(
+                                                Page.QqRules, mainId = mainId, tools = true, rulesEntry = ++qqRulesEntry,
+                                                backPages = screen.backPages + Page.Models,
+                                            ),
+                                        )
+                                    },
                                     category = if (isSubRoute) faqConfigurationCategory else dockConfigurationCategory,
                                     onCategoryChange = { category ->
                                         if (current) {
@@ -941,6 +971,8 @@ internal fun ElymBotApp(
                                 val fromFaq = screen.backPages.lastOrNull() == Page.Faq
                                 PluginsPage(
                                     model, pluginManagement, current, footerClearance,
+                                    platformConnections = platformState?.takeIf { it.authorized }?.connections.orEmpty(),
+                                    sessionId = mainId,
                                     tab = if (fromFaq) faqPluginTab else dockPluginTab,
                                     onTabChange = { tab ->
                                         if (current) {
@@ -962,6 +994,15 @@ internal fun ElymBotApp(
                                     },
                                 )
                             }
+                            Page.PluginConfiguration -> screen.pluginId?.let { id ->
+                                val installed = pluginManagement?.installed?.singleOrNull {
+                                    it.pluginId == id && it.publisherId == screen.pluginPublisherId &&
+                                        it.enabled && it.availability == PluginRuntimeAvailability.Active && !it.cleanupPending
+                                }
+                                PluginConfigurationPage(
+                                    model, id, mainId?.takeIf { it == screen.mainId && installed != null }, current, backFromScreen,
+                                )
+                            }
                             Page.PluginDetail -> screen.pluginId?.let { id ->
                                 PluginDetailPage(
                                     sessionId = mainId,
@@ -971,6 +1012,14 @@ internal fun ElymBotApp(
                                     state = pluginManagement,
                                     current = current,
                                     onBack = backFromScreen,
+                                    onConfigure = {
+                                        if (current && mainId != null) navigate(
+                                            screen.copy(
+                                                page = Page.PluginConfiguration, mainId = mainId,
+                                                backPages = screen.backPages + Page.PluginDetail,
+                                            ),
+                                        )
+                                    },
                                     onOpenQq = mainId?.takeIf { qqConnection != null }?.let { sessionId ->
                                         { if (current) navigate(Destination(Page.Qq, mainId = sessionId, backPages = listOf(Page.Plugins))) }
                                     },
@@ -992,6 +1041,7 @@ internal fun ElymBotApp(
                                     model = model,
                                     sessionId = mainId,
                                     selectedLaunchIds = selectedLaunchPlatformIds,
+                                    qqAccount = qqAccountState.value,
                                 )
                             }
                             Page.Qq -> QqPlatformPage(
@@ -1004,10 +1054,10 @@ internal fun ElymBotApp(
                                     }
                                 }) else null,
                                 policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
-                                onEditRules = {
+                                onEditRules = { tools ->
                                     if (current) {
                                         qqRulesEntry += 1
-                                        navigate(screen.copy(page = Page.QqRules, rulesEntry = qqRulesEntry))
+                                        navigate(screen.copy(page = Page.QqRules, rulesEntry = qqRulesEntry, tools = tools))
                                     }
                                 },
                                 accountState = qqAccountState.value.takeIf { mainId == screen.mainId },
@@ -1015,6 +1065,7 @@ internal fun ElymBotApp(
                             Page.QqRules -> QqRulesScreen(
                                 model, mainId?.takeIf { it == screen.mainId }, qqConnection?.takeIf { mainId == screen.mainId },
                                 current, backFromScreen,
+                                tools = screen.tools,
                                 accountState = qqAccountState.value.takeIf { mainId == screen.mainId },
                             )
                             Page.ScheduledTasks -> screen.mainId?.let { id ->
@@ -1093,7 +1144,17 @@ internal fun ElymBotApp(
                         Page.Models -> if (destination.backPages.isEmpty()) Page.Models else Page.Settings
                         Page.Plugins -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
                         Page.PluginDetail -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
-                        Page.Qq, Page.QqRules -> if (destination.backPages.isEmpty()) Page.Platform else Page.Settings
+                        Page.PluginConfiguration -> when (destination.backPages.firstOrNull()) {
+                            Page.Models -> Page.Models
+                            Page.PluginDetail -> Page.Plugins
+                            else -> Page.Settings
+                        }
+                        Page.Qq, Page.QqRules -> when (destination.backPages.firstOrNull()) {
+                            null -> Page.Platform
+                            Page.Models -> Page.Models
+                            Page.Plugins -> Page.Plugins
+                            else -> Page.Settings
+                        }
                         Page.AppSetup -> destination.backPages.lastOrNull()?.let { Page.Settings } ?: Page.Gallery
                         Page.ScheduledTasks, Page.ScheduledTaskDetail -> when (destination.backPages.firstOrNull()) {
                             Page.Faq -> Page.Settings

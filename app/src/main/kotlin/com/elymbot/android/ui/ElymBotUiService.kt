@@ -216,7 +216,12 @@ interface ElymBotUiService {
     suspend fun saveCommandNames(names: Map<ChatCommand, String>)
 }
 
-data class PluginConfigurationUiState(val installation: ToolInstallationIdentity, val fields: List<PluginConfigurationField>)
+data class PluginConfigurationUiState(
+    val installation: ToolInstallationIdentity,
+    val fields: List<PluginConfigurationField>,
+    val toolIds: List<String> = emptyList(),
+    val toolNames: Map<String, String> = emptyMap(),
+)
 data class PlatformDeviceUiState(val capacity: PlatformDeviceCapacity, val recommendation: PlatformDeviceRecommendation,
     val override: PlatformConcurrencyLimits?, val effective: PlatformConcurrencyLimits)
 data class PlatformConversationHostingState(val pausedUntil: Long?, val firstUnansweredAt: Long?, val settings: com.elymbot.android.session.PlatformHostingSettings)
@@ -239,6 +244,7 @@ data class PlatformAccountUiState(
     val policy: PlatformAccountPolicySnapshot?,
     val ownerActorId: String?,
     val observedPrivateRoutes: List<MessageRoute>,
+    val editingAccountId: String? = accountId,
 ) {
     val supportedAccountTypes: Set<PlatformAccountType> get() = capabilities.accountTypes
 }

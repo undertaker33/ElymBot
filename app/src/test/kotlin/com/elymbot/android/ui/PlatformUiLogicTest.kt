@@ -13,6 +13,11 @@ import org.junit.Test
 
 class PlatformUiLogicTest {
     @Test
+    fun historyPageMatchesTheQqFetchLimit() {
+        assertEquals(50, QqHistoryFetchLimit)
+    }
+
+    @Test
     fun artifactTransferPercentageHandlesUnknownAndOutOfRangeTotals() {
         assertEquals(
             25,

@@ -47,6 +47,7 @@ internal fun ScheduledTasksPage(
     val latestOpenTask by rememberUpdatedState(onOpenTask)
     var refresh by remember(sessionId) { mutableIntStateOf(0) }
     var filter by rememberSaveable(sessionId) { mutableStateOf(TaskFilter.All) }
+    var creatingMonitor by rememberSaveable(sessionId) { mutableStateOf(false) }
     var creating by rememberSaveable(sessionId) { mutableStateOf(false) }
     var issue by remember(sessionId) { mutableStateOf<ScheduledTaskRejection?>(null) }
     var busy by remember(sessionId) { mutableStateOf(false) }
@@ -64,6 +65,7 @@ internal fun ScheduledTasksPage(
         when (result) {
             is ScheduledTaskActionResult.Saved -> {
                 creating = false
+                creatingMonitor = false
                 latestOpenTask(result.task.id)
             }
             is ScheduledTaskActionResult.Deleted,
@@ -134,6 +136,12 @@ internal fun ScheduledTasksPage(
                             TagChip(stringResource(choice.label), choice == filter) { filter = choice }
                         }
                     }
+                    val options by remember(service, sessionId) {
+                        service.scheduledTaskMonitorOptions(sessionId)
+                    }.collectAsStateWithLifecycle(emptyList())
+                    if (options.isNotEmpty()) Group {
+                        ListRow(stringResource(R.string.tm_create), R.drawable.elym_plus, { creatingMonitor = true })
+                    }
                     val tasks = snapshot.tasks.filter {
                         filter == TaskFilter.All || it.filter == filter
                     }
@@ -157,8 +165,8 @@ internal fun ScheduledTasksPage(
         }
     }
 
-    if (current && available && creating) {
-        ScheduledTaskEditor(null, busy, service, sessionId, dismiss = { creating = false }) { draft ->
+    if (current && available && (creating || creatingMonitor)) {
+        ScheduledTaskEditor(null, busy, service, sessionId, dismiss = { creating = false; creatingMonitor = false }, createMonitor = creatingMonitor) { draft ->
             request(ScheduledTaskAction.Create(draft))
         }
     }
@@ -496,7 +504,7 @@ private fun repeatLabel(rule: ScheduledTaskRepeatRule): String = when (rule) {
     is ScheduledTaskRepeatRule.IntervalHours -> pluralStringResource(R.plurals.elym_task_every_hours, rule.hours, rule.hours)
 }
 
-private fun taskTime(at: Instant, zone: String): String =
+internal fun taskTime(at: Instant, zone: String): String =
     DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT).withZone(ZoneId.of(zone)).format(at)
 
 private val ScheduledTask.filter: TaskFilter get() = when (state) {
@@ -555,11 +563,12 @@ internal fun TaskBindings(
     target: ScheduledTaskTarget?,
     grants: List<ScheduledTaskToolGrant>,
     condition: String?,
+    showMode: Boolean = true,
 ) {
     fun MessageRoute.location() =
         listOfNotNull(channelId, accountId, conversationId, actorId, contentId, threadId).joinToString(" · ")
     monitor?.let {
-        Text(stringResource(if (it.mode == ScheduledTaskMonitorMode.NEXT_CHANGE) R.string.task_next else R.string.task_every), color = Ink)
+        if (showMode) Text(stringResource(if (it.mode == ScheduledTaskMonitorMode.NEXT_CHANGE) R.string.task_next else R.string.task_every), color = Ink)
         Text(stringResource(R.string.task_source, it.source.location()), color = Muted)
         Text(stringResource(R.string.task_check, it.checkTool.toolId), color = Muted)
         Text(stringResource(R.string.task_action, it.actionTool.toolId), color = Muted)

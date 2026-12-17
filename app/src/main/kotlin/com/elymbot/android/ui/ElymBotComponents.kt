@@ -347,6 +347,7 @@ internal fun Sheet(
     maxContentHeightFraction: Float = 1f,
     deliberateSwipe: Boolean = false,
     canDismiss: Boolean = true,
+    opaque: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val reduced = LocalReducedMotion.current
@@ -404,7 +405,7 @@ internal fun Sheet(
     }
     SheetMotion(reduced) {
         ModalBottomSheet(
-            onDismissRequest = dismiss, containerColor = ElymColors.glassSurface,
+            onDismissRequest = dismiss, containerColor = if (opaque) SurfaceColor else ElymColors.glassSurface,
             contentColor = Ink, scrimColor = ElymColors.scrim,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             sheetState = sheetState,

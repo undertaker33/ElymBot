@@ -1,0 +1,23 @@
+<resources>
+    <string name="qr_access">Access</string>
+    <string name="qr_wake">Wake</string>
+    <string name="qr_history">History</string>
+    <string name="qr_rate">Rate limits</string>
+    <string name="qr_lists">Lists</string>
+    <string name="qr_wake_rules">Wake rules</string>
+    <string name="qr_commands">Commands</string>
+    <string name="qr_save">Save</string>
+    <string name="qr_granted">Granted %1$d / %2$d</string>
+    <string name="qr_member">Group / member ID</string>
+    <string name="qr_group_history">Group history</string>
+    <string name="qr_manual">Added manually</string>
+    <string name="qr_access_help">Only approved senders pass the allowlist. Admin access is independent of My account.</string>
+    <string name="qr_minus">−</string>
+    <string name="qr_plus">+</string>
+    <string name="qr_increase">Increase %1$s</string>
+    <string name="qr_decrease">Decrease %1$s</string>
+    <string name="qr_fetch_limit">Fetch limit</string>
+    <string name="qr_history_count">%1$d messages</string>
+    <string name="qr_boundary">Context boundary</string>
+    <string name="qr_latest_own">Last outgoing message</string>
+</resources>

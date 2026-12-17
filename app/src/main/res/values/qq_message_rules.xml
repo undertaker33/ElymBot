@@ -1,0 +1,23 @@
+<resources>
+    <string name="qr_access">准入</string>
+    <string name="qr_wake">唤醒</string>
+    <string name="qr_history">历史</string>
+    <string name="qr_rate">频率限制</string>
+    <string name="qr_lists">名单管理</string>
+    <string name="qr_wake_rules">唤醒规则</string>
+    <string name="qr_commands">指令</string>
+    <string name="qr_save">保存</string>
+    <string name="qr_granted">已授权 %1$d / %2$d</string>
+    <string name="qr_member">群号 / 成员账号</string>
+    <string name="qr_group_history">群聊历史</string>
+    <string name="qr_manual">手动添加</string>
+    <string name="qr_access_help">启用白名单后只处理获准对象的消息。管理员权限与「我的账号」的绑定关系互相独立。</string>
+    <string name="qr_minus">−</string>
+    <string name="qr_plus">+</string>
+    <string name="qr_increase">增加%1$s</string>
+    <string name="qr_decrease">减少%1$s</string>
+    <string name="qr_fetch_limit">补拉上限</string>
+    <string name="qr_history_count">%1$d 条</string>
+    <string name="qr_boundary">上下文截断</string>
+    <string name="qr_latest_own">本人最近发言</string>
+</resources>

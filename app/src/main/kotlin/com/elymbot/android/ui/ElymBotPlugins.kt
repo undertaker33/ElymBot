@@ -301,6 +301,8 @@ internal fun PluginsPage(
     onTabChange: (PluginTab) -> Unit,
     onBack: (() -> Unit)?,
     onOpenPlugin: (String, String?) -> Unit,
+    platformConnections: List<PlatformConnectionState> = emptyList(),
+    sessionId: String? = null,
 ) {
     var refreshing by remember { mutableStateOf(false) }
     var refreshFeedback by remember { mutableStateOf<PluginRefreshFeedback?>(null) }
@@ -438,8 +440,17 @@ internal fun PluginsPage(
                         }
                     }
                     PluginTab.Installed -> {
+                        val platforms = platformConnections.associateBy { it.pluginId }
+                        val configs = state?.installed.orEmpty().filter {
+                            it.enabled && it.availability == PluginRuntimeAvailability.Active && !it.cleanupPending
+                        }.associate { plugin ->
+                            plugin.pluginId to key(plugin.pluginId) { pluginConfigurationState(model, sessionId, plugin.pluginId) }
+                        }
                         val plugins = state?.installed.orEmpty().filter {
-                            query.matchesPageSearch(pluginName(it.pluginId), it.publisherId, it.version)
+                            query.matchesPageSearch(
+                                pluginName(it.pluginId), it.publisherId, it.version,
+                                configs[it.pluginId]?.configurationTitle().orEmpty(),
+                            )
                         }
                         if (plugins.isEmpty()) EmptyMessage(
                             stringResource(
@@ -450,28 +461,43 @@ internal fun PluginsPage(
                                 },
                             ),
                             R.drawable.elym_plugin,
-                        ) else Group {
-                            plugins.forEachIndexed { index, installed ->
-                                if (index > 0) HorizontalDivider(color = Line)
-                                val hasUpdate = installed.availableUpdate != null
-                                val liveTransfer = installed.availableUpdate?.let { state?.transferProgress?.get(it) }
-                                    ?: state?.transferProgress?.entries?.firstOrNull {
-                                        it.key.publisherId == installed.publisherId && it.key.pluginId == installed.pluginId
-                                    }?.value
-                                ListRow(
-                                    pluginName(installed.pluginId),
-                                    pluginIcon(installed.pluginId),
-                                    { if (current) onOpenPlugin(installed.pluginId, installed.publisherId) },
-                                    subtitle = stringResource(R.string.elym_plugin_version, installed.version),
-                                    badge = if (liveTransfer != null) {
-                                        transferCompactBadge(liveTransfer)
-                                    } else {
-                                        stringResource(if (hasUpdate) R.string.elym_plugin_update_available else installed.statusLabel)
-                                    },
-                                    selected = liveTransfer == null && !hasUpdate && installed.availability == PluginRuntimeAvailability.Active,
-                                    badgeDot = liveTransfer == null && hasUpdate,
-                                    badgeDotDescription = if (liveTransfer == null && hasUpdate) updateBadgeDesc else null,
-                                )
+                        ) else {
+                            val (platformPlugins, others) = plugins.partition { it.pluginId in platforms }
+                            for ((title, group) in listOf(
+                                R.string.elym_plugins_installed to others,
+                                R.string.pc_platform_plugins to platformPlugins,
+                            )) {
+                                if (group.isEmpty()) continue
+                                Section(stringResource(title)) {
+                                    group.forEachIndexed { index, installed ->
+                                        if (index > 0) HorizontalDivider(color = Line)
+                                        val hasUpdate = installed.availableUpdate != null
+                                        val liveTransfer = installed.availableUpdate?.let { state?.transferProgress?.get(it) }
+                                            ?: state?.transferProgress?.entries?.firstOrNull {
+                                                it.key.publisherId == installed.publisherId && it.key.pluginId == installed.pluginId
+                                            }?.value
+                                        val connection = platforms[installed.pluginId]
+                                        val config = configs[installed.pluginId]
+                                        ListRow(
+                                            if (connection != null) platformDisplayName(installed.pluginId) else pluginName(installed.pluginId),
+                                            if (connection != null) R.drawable.elym_plugin else pluginIcon(installed.pluginId),
+                                            { if (current) onOpenPlugin(installed.pluginId, installed.publisherId) },
+                                            subtitle = if (connection == null) config?.configurationSummary() ?: stringResource(R.string.elym_plugin_version, installed.version) else null,
+                                            badge = if (liveTransfer != null) {
+                                                transferCompactBadge(liveTransfer)
+                                            } else {
+                                                stringResource(when {
+                                                    hasUpdate -> R.string.elym_plugin_update_available
+                                                    connection?.availability == PlatformAvailability.Active -> connection.runtime?.phase.platformLabel
+                                                    else -> installed.statusLabel
+                                                })
+                                            },
+                                            selected = liveTransfer == null && !hasUpdate && installed.availability == PluginRuntimeAvailability.Active,
+                                            badgeDot = liveTransfer == null && hasUpdate,
+                                            badgeDotDescription = if (liveTransfer == null && hasUpdate) updateBadgeDesc else null,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -583,6 +609,7 @@ internal fun PluginDetailPage(
     onOpenQq: (() -> Unit)? = null,
     onOpenTasks: (() -> Unit)? = null,
     sessionId: String? = null,
+    onConfigure: () -> Unit = {},
 ) {
     val detailKey = "$pluginId:${publisherId.orEmpty()}"
     var activeAction by remember(detailKey) { mutableStateOf<PluginDetailActionKind?>(null) }
@@ -873,7 +900,7 @@ internal fun PluginDetailPage(
 
                     if (installed != null) {
                         if (current && sessionId != null && selectedItem.isInstalled && installed.enabled) {
-                            PluginSettingsEntry(model, sessionId, pluginId, name, enabled = !busy)
+                            PluginSettingsEntry(model, sessionId, pluginId, enabled = !busy, onConfigure = onConfigure)
                         }
                         if (quickEntry != null) {
                             PluginStorePrimaryButton(
