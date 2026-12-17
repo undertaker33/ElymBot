@@ -6,11 +6,33 @@ import com.elymbot.android.ui.PlatformUiActionResult
 import com.elymbot.android.ui.PlatformUiFailure
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlatformBatchActionsTest {
+    @Test
+    fun suspendedPlatformDoesNotBlockOtherStarts() = runBlocking {
+        val firstRelease = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val batch = async(start = CoroutineStart.UNDISPATCHED) {
+            runPlatformBatchActions(PlatformBatchAction.Start, setOf("first", "second"), setOf("first", "second")) { id ->
+                if (id == "first") firstRelease.await()
+                else secondStarted.complete(Unit)
+                PlatformUiActionResult.Completed
+            }
+        }
+        assertTrue(secondStarted.isCompleted)
+        firstRelease.complete(Unit)
+        assertEquals(
+            listOf(PlatformBatchActionOutcome.Succeeded("first"), PlatformBatchActionOutcome.Succeeded("second")),
+            batch.await().outcomes,
+        )
+    }
+
     @Test
     fun ordinaryFailureDoesNotPreventLaterPlatformsFromRunning() = runBlocking {
         val invoked = mutableListOf<String>()

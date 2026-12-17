@@ -17,6 +17,8 @@ import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentExecutionSnapshot
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.PlatformRuntimeFailure
+import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -24,6 +26,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiagnosticSnapshotProjectionTest {
+    @Test
+    fun knownFailureReasonsRemainVisibleWhenAnotherPlatformIsUnavailable() {
+        val failed = connection("private-account-marker", PlatformRuntimePhase.FAILED).copy(
+            runtime = PlatformRuntimeState(
+                PlatformRuntimePhase.FAILED,
+                accountId = "private-account-marker",
+                failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.AUTHENTICATION, false),
+            ),
+        )
+        val snapshot = snapshot(
+            platforms = PlatformRuntimeObservationSnapshot(
+                restorationComplete = true,
+                connections = listOf(
+                    failed,
+                    PlatformConnectionState("unavailable", true, PlatformAvailability.Unavailable),
+                ),
+            ),
+        )
+        assertNull(snapshot.platforms.failedCount)
+        assertEquals(mapOf(PlatformRuntimeFailureReason.AUTHENTICATION to 1), snapshot.platforms.failureReasons)
+        val report = DiagnosticReportBuilder.markdown(snapshot, emptyList())
+        assertTrue(report.contains("AUTHENTICATION=1"))
+        assertFalse(report.contains("private-account-marker"))
+    }
+
     @Test
     fun projectsOnlyCurrentSessionPlatformAndSystemFactsAndLeavesUnownedCountsUnknown() {
         val snapshot = snapshot(
