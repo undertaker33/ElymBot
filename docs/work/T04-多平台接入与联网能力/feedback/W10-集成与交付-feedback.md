@@ -238,3 +238,25 @@ W08 的并发、失败隔离、资源建议和诊断有 JVM 合成验证，前�
 ### W11 集成独立静态复核
 
 复核当前主树 QQ 账号准入、白名单与类型、群来源及共享作用域、限频持久配置和释放时重验、旧平台续执行阻断，以及 QQ 出站账号复核、未知结果和工具作用域。上述已检查路径未确认新的生产阻断；命令处理及 UI 仍须结合最终版本和自动化结果验收。默认白名单不等于首轮指定对象限制，独立 Debug 验收装配须另行验证。此结论仅为源码静态审查，未运行构建、网络或设备，不代替真实平台及用户验收。
+
+## 第十二轮 · W11 登录前合成回归
+
+2026-12-17，主树 `338fa75`，魅族 20 Pro、Flyme Android 16。确认 ADB 在线及原有应用基线，创建独立完整次用户，先仅对其关闭自动旋转并指定竖屏，切换后核实两项回读 0、窗口 ROTATION_0。主树 Debug 应用和仪器包 SHA-256 前缀 F59719BB397A、06541806FA46。Debug 应用不含预置插件包。按首节分用户仪器命令执行，以下类名相对 com.elymbot.android。
+
+- QqPlatformUiTest 18/18，session.PlatformHostSafetyTest 16/16。仅合成界面及宿主安全检查，未启动真实 QQ、登录、读取聊天或对外投递。
+- session.T04PlatformHostTest 15/17。pauseSurvivesServiceRestartAndBackfillDoesNotTrigger 第 438 行、backfillCannotAnswerPrivateQuestionAndRetriesKeepTheirOriginalTargets 第 622 行均在 acceptBackfill 期望 Accepted，实际为 UNAUTHORIZED_ROUTE。清除数据后按方法复跑，0/2，相同断言复现。当前提交的补拉授权及测试输入仍需核实，不沿用第十一轮通过结论。
+- 已对两个 Debug 包清除数据并卸载，复查测试用户无 ElymBot，系统仅保留原有 Stable 4、Alpha 8 记录。
+- 已切回原用户，等待临时用户删除成功。复查用户数恢复为 2，临时用户及 Debug 包记录均消失，原用户未安装 ElymBot，系统包记录与初始一致。本轮未安装受限候选。
+
+### W11 临时验收候选与回环模型核验
+
+- 从 `338fa75` 独立验收树分别签出定时与联网 `0.3.0-t04.4`、QQ `0.3.0-t04.1`。三包身份均为 `elymbot`、Host API v2、`arm64-v8a`，RSA 签名与载荷摘要通过。包 SHA-256 分别为 `38E02F324580D44C8DB2F97808CCDA1796DBA79D1DE822B708EFE2B4EFF08495`、`ECB45A722B134B2A4D00D65464AFF685EEFCD9C5D085BECE3C9161C2CDE9FB75`、`A4C9BA5C41C9D5410C68993F42964108C2646996F672D4CB9A080B7C0E03F8BA`。QQ 包内 rootfs 为 64,133,552 字节，SHA-256 与源码固定值一致。
+- 两份 Alpha Debug 均为 `com.elymbot.android.alpha.debug`、`0.4.0-alpha.1-debug`、代码 `9`，Debug 证书 SHA-256 `77D9E4AD129D8792D44B30CCB1D06A534633D8E568F6E99537230E44B6ACDC52`。受限候选 APK SHA-256 `A244C4733F58A24AE68721F16314B704236675CE2C6E8D388D902FA2AC6BDA83`，正常候选 `EAF3654195A484FF09BBD23B7075BDBF4E82DAA14016845EF66F75CCF47536B9`。两者均预置三份签名包供本地安装，根 DER 与源码一致，DEX 无插件实现类。
+- DEX 反汇编核对受限候选有 18 处门控调用，覆盖实时入站、执行复查、投递、命令回执、工具、定时和手动发送。正常候选无门控调用，保留原有宿主行为。受限候选禁手动发送，仅允许显式白名单且实际触发的短时消息发送单条固定正文。授权和目标仍由宿主复核。
+- 回环服务仅监听 `127.0.0.1:18765`。合成模型列表、Reply 工具调用与完成后 STOP 探针通过。服务不记录请求内容、不访问外网。实机扫码、授权与收发结果待设备负责人记录。临时接线已撤销，两份候选均未公开发布。
+
+### W11 r2 与 r3 制品复核
+
+- r2 基线 `04b1c70`，受限 APK SHA-256 `3B65C905E57D37C0885E979DCB41B84FD9BC38F58FE3856C930489E92C50E93C`，正常 APK `74F1434FE7A074D1506FF2AF18E58822686A17BA8DC0A47C8171EB13C7357740`。受限 DEX 有 18 处门控调用，正常 DEX 无门控引用。r2 启动问题由后续宿主修复处理。
+- r3 基线 `9f9accc`，受限 APK SHA-256 `781293356BC1333FC0BB7361F9C28E05230F3FE11EDD04C1BC84E28C4FAA6C31`，正常 APK `B603BB5B82E20FD128B206E48F17A77E196DED027C1B4FF2D543DA3A85D515E3`。两包均核对 `com.elymbot.android.alpha.debug`、`0.4.0-alpha.1-debug`、代码 `9` 和 Debug 签名。受限 DEX 有 18 处门控调用，含 `admit`、`allows`，正常 DEX 无门控引用。正式根未变，三份内置签名包与原件逐字节一致。
+- 两轮复用相同三份已签插件。r3 正常 APK 与三份签名包复制到独立验收目录，逐项核对摘要。已核对 r2 四份旧交付副本的原摘要并清理，保留其他文件。设备负责人报告 r3 已进入扫码页，后续登录与收发证据由设备负责人记录。

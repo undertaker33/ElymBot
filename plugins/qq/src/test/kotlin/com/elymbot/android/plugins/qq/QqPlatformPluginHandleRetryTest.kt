@@ -486,7 +486,7 @@ class QqPlatformPluginHandleRetryTest {
     }
 
     @Test
-    fun stashedEventReplaysAfterWindowWithoutAnotherInboundEventUsingCurrentSink() = runBlocking {
+    fun legacyStashAndAliasesDoNotInterceptHostManagedMessages() = runBlocking {
         val directory = Files.createTempDirectory("qq-stash-replay").toFile()
         val host = TestRuntimeHost()
         val port = freeLoopbackPort()
@@ -497,7 +497,7 @@ class QqPlatformPluginHandleRetryTest {
             oneBotPortOverride = port,
         )
         val firstSinkMessages = CopyOnWriteArrayList<String>()
-        val replayedMessage = CompletableDeferred<String>()
+        val currentSinkMessages = CopyOnWriteArrayList<Pair<String?, String>>()
         val firstSink = PlatformInboundSink { envelope ->
             firstSinkMessages += envelope.message.messageId.orEmpty()
             PlatformInboundResult.Accepted
@@ -506,7 +506,7 @@ class QqPlatformPluginHandleRetryTest {
             val text = envelope.message.segments
                 .filterIsInstance<AgentMessageSegment.Text>()
                 .joinToString("") { it.value }
-            replayedMessage.complete(text)
+            currentSinkMessages += envelope.message.messageId to text
             PlatformInboundResult.Accepted
         }
         var client: QqPlatformRuntimeMonitorTest.TestWebSocketClient? = null
@@ -547,6 +547,8 @@ class QqPlatformPluginHandleRetryTest {
             handle.acceptOneBotPayload(privatePayload("1", "first"))
             handle.start(host, currentSink)
             handle.acceptOneBotPayload(privatePayload("2", "/alias argument"))
+            assertEquals(listOf("2" to "/alias argument"), currentSinkMessages.toList())
+            handle.acceptOneBotPayload(privatePayload("2", "/alias argument"))
             val stashedSettings = handle.settings.value
             val currentRules = stashedSettings.settings.copy(commandAliases = mapOf("alias" to "reset"))
             assertTrue(
@@ -554,7 +556,8 @@ class QqPlatformPluginHandleRetryTest {
             )
 
             assertEquals(listOf("1"), firstSinkMessages)
-            assertEquals("/reset argument", withTimeout(TEST_TIMEOUT_MILLIS) { replayedMessage.await() })
+            delay(STASH_WINDOW_MILLIS + 100)
+            assertEquals(listOf("2" to "/alias argument"), currentSinkMessages.toList())
             assertEquals(listOf("1"), firstSinkMessages)
         } finally {
             client?.close()
