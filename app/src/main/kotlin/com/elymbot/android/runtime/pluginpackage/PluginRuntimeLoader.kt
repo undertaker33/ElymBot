@@ -260,6 +260,9 @@ internal class PluginRuntimeLoader(context: Context) {
         private val optimizedDirectory: File,
         val toolDeclarations: Map<String, PluginToolDeclaration> = emptyMap(),
     ) {
+        @Volatile
+        var configuredKeys: Set<String> = emptySet()
+            internal set
         private var isClosed = false
 
         @Synchronized

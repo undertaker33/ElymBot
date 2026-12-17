@@ -3,6 +3,8 @@ package com.elymbot.android.runtime.pluginpackage
 import android.content.Context
 import com.elymbot.android.data.ToolPermissionAccountScope
 import com.elymbot.core.contract.PluginHandle
+import com.elymbot.core.contract.PluginConfigurationHandle
+import com.elymbot.core.contract.PluginConfigurationField
 import com.elymbot.core.contract.PluginToolDeclaration
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.PlatformRuntimePhase
@@ -32,6 +34,12 @@ import kotlinx.coroutines.plus
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+/** Discards all values, and rejects ambiguous configuration metadata. */
+internal fun configuredFieldNames(fields: List<PluginConfigurationField>): Set<String> {
+    if (fields.any { it.key.isBlank() } || fields.map { it.key }.distinct().size != fields.size) return emptySet()
+    return fields.filter { it.configured }.mapTo(mutableSetOf()) { it.key }
+}
 
 internal data class PluginPackageReference(
     val pluginId: String,
@@ -520,6 +528,21 @@ internal class PluginRuntimeManager(context: Context) {
         runtime.toolDeclarations[toolId]
     }
 
+    /** Only field names and configured flags cross this boundary. */
+    fun updateConfiguredKeys(identity: ToolInstallationIdentity, keys: Set<String>) {
+        synchronized(stateLock) {
+            active[identity.pluginId]?.takeIf { it.installationIdentity == identity && identity !in retiring }
+                ?.configuredKeys = keys.toSet()
+        }
+    }
+
+    fun isToolConfigured(identity: ToolInstallationIdentity, toolId: String): Boolean = synchronized(stateLock) {
+        if (!isRestorationComplete || identity in retiring) return@synchronized false
+        val runtime = active[identity.pluginId]?.takeIf { it.installationIdentity == identity } ?: return@synchronized false
+        val declaration = runtime.toolDeclarations[toolId] ?: return@synchronized false
+        runtime.configuredKeys.containsAll(declaration.configurationKeys)
+    }
+
     fun isPlatformInstallation(identity: ToolInstallationIdentity): Boolean = synchronized(stateLock) {
         isRestorationComplete && identity !in retiring &&
             active[identity.pluginId]?.takeIf { it.installationIdentity == identity }?.pluginHandle is PlatformPluginHandle
@@ -586,7 +609,19 @@ internal class PluginRuntimeManager(context: Context) {
         val pending = AtomicReference<LoadedPluginRuntime?>(null)
         try {
             val runtime = withContext(Dispatchers.IO) {
-                runtimeLoader.prepare(verifiedPackage, identity, installationId).also(pending::set)
+                runtimeLoader.prepare(verifiedPackage, identity, installationId).also { candidate ->
+                    pending.set(candidate)
+                    val handle = candidate.pluginHandle as? PluginConfigurationHandle
+                    if (handle != null) {
+                        candidate.configuredKeys = try {
+                            configuredFieldNames(handle.configuration())
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            emptySet()
+                        }
+                    }
+                }
             }
             currentCoroutineContext().ensureActive()
             pending.set(null)

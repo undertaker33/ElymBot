@@ -49,6 +49,7 @@ internal class AppToolAccessPolicy(
             if (snapshot.availability != PluginToolAvailability.AVAILABLE || ToolScope.MAIN_SESSION !in snapshot.definition.scopes) continue
             val declaration = pluginRuntimeManager.activeToolDeclaration(identity, snapshot.definition.id) ?: continue
             if (declaration.access != PluginToolAccess.PUBLIC_READ || declaration.requiresAccount) continue
+            if (!pluginRuntimeManager.isToolConfigured(identity, declaration.toolId)) continue
             if (store.effective(ToolPermissionKey(declaration.toolId, source), declaration.access) != ToolPermissionLevel.DENY) {
                 ids += declaration.toolId
             }
@@ -62,12 +63,17 @@ internal class AppToolAccessPolicy(
             val availability = if (snapshot.availability == PluginToolAvailability.AVAILABLE &&
                 (owner == null || !advertisable(snapshot.definition, owner, context, checkPreconditions = false))
             ) PluginToolAvailability.DENIED else snapshot.availability
-            val missing = availability == PluginToolAvailability.AVAILABLE &&
+            val missingConfiguration = availability == PluginToolAvailability.AVAILABLE &&
+                snapshot.installationIdentity?.let { !pluginRuntimeManager.isToolConfigured(it, snapshot.definition.id) } == true
+            val missingTime = availability == PluginToolAvailability.AVAILABLE &&
                 snapshot.definition.id == SCHEDULED_TASKS_TOOL_ID && !timeAwarenessEnabled()
             PluginToolDiscovery(
                 snapshot.definition, snapshot.installationIdentity,
-                if (missing) PluginToolAvailability.PRECONDITION_MISSING else availability,
-                if (missing) listOf(TIME_AWARENESS_PRECONDITION) else emptyList(),
+                if (missingConfiguration || missingTime) PluginToolAvailability.PRECONDITION_MISSING else availability,
+                buildList {
+                    if (missingConfiguration) add(CONFIGURATION_PRECONDITION)
+                    if (missingTime) add(TIME_AWARENESS_PRECONDITION)
+                },
             )
         }
 
@@ -95,6 +101,7 @@ internal class AppToolAccessPolicy(
         }
         val identity = (owner as ToolRegistrationOwner.Plugin).installation
         val declaration = pluginRuntimeManager.activeToolDeclaration(identity, definition.id) ?: return false
+        if (checkPreconditions && !pluginRuntimeManager.isToolConfigured(identity, definition.id)) return false
         if (checkPreconditions && declaration.access == PluginToolAccess.TASK_MANAGEMENT && !timeAwarenessEnabled()) return false
         if (!declarationAllows(declaration, identity, context)) return false
         return permissionAllows(definition.id, context, declaration, identity)
@@ -117,6 +124,9 @@ internal class AppToolAccessPolicy(
         if (identity != null) lifecycleDenial(identity)?.let { return deny(it) }
         val declaration = identity?.let { pluginRuntimeManager.activeToolDeclaration(it, definition.id) }
         if (identity != null && declaration == null) return deny(ToolAccessDenial.CAPABILITY_UNDECLARED)
+        if (identity != null && !pluginRuntimeManager.isToolConfigured(identity, definition.id)) {
+            return deny(ToolAccessDenial.PRECONDITION_MISSING)
+        }
         if (declaration?.access == PluginToolAccess.TASK_MANAGEMENT && !timeAwarenessEnabled()) {
             return deny(ToolAccessDenial.PRECONDITION_MISSING)
         }
@@ -132,6 +142,7 @@ internal class AppToolAccessPolicy(
             if (pluginRuntimeManager.activeToolDeclaration(identity, definition.id) != declaration) {
                 return deny(ToolAccessDenial.CAPABILITY_UNDECLARED)
             }
+            if (!pluginRuntimeManager.isToolConfigured(identity, definition.id)) return deny(ToolAccessDenial.PRECONDITION_MISSING)
         }
         if (!permissionAllows(definition.id, context, declaration, identity)) return deny()
         return ToolAccessDecision.Allowed
@@ -191,6 +202,7 @@ internal class AppToolAccessPolicy(
         val CONTROL_TOOLS = setOf("core.reply", "core.tool_query")
         val PRIVATE_FILE_TOOLS = setOf("core.read_file", "core.glob", "core.grep", "core.tool_result_read")
         const val SCHEDULED_TASKS_TOOL_ID = "elymbot.scheduled-tasks"
+        const val CONFIGURATION_PRECONDITION = "Configure the required plugin settings to use this tool."
         const val TIME_AWARENESS_PRECONDITION =
             "Enable time awareness to create, update, or list scheduled tasks."
     }

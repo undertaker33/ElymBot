@@ -5,6 +5,7 @@ import com.elymbot.android.data.AgentMessageJson
 import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.core.contract.AgentSupplementalContext
 import com.elymbot.core.contract.AuthorizedHistoryImageReader
+import com.elymbot.core.contract.AuthorizedPublicHistoryImageReader
 import com.elymbot.core.contract.HistoryImageReadRequest
 import com.elymbot.core.contract.HistoryReader
 import com.elymbot.core.contract.ModelContentPart
@@ -28,9 +29,12 @@ internal fun historyImageLocator(inboxId: String, segmentIndex: Int): String =
 internal class AppAuthorizedHistoryReader(
     private val history: HistoryReader,
     private val readImage: suspend (HistoryImageReadRequest) -> ModelContentPart.Image?,
-) : AuthorizedHistoryImageReader, HistoryReader by history {
+) : AuthorizedPublicHistoryImageReader, HistoryReader by history {
     override suspend fun readAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image? =
         readImage(request)
+
+    override suspend fun readPublicAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image? =
+        if (request.visibilityScopeId.isNullOrBlank()) null else readImage(request)
 }
 
 /** Reauthorize frozen supplemental messages without requesting new descriptions. */

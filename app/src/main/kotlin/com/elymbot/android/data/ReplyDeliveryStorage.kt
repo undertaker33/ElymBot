@@ -357,6 +357,13 @@ interface ReplySubmissionDao {
 
 @Dao
 interface ReplyDeliveryDao {
+    @Query("""SELECT * FROM reply_deliveries WHERE pluginId = :plugin AND installationInstanceId = :instance
+        AND accountId = :account AND targetKind = 'PLATFORM' AND status = 'PENDING' AND targetKey NOT LIKE 'manual:%'""")
+    suspend fun pendingForPlatform(plugin: String, instance: String, account: String): List<ReplyDeliveryEntity>
+
+    @Query("UPDATE reply_deliveries SET status = 'CANCELLED', updatedAtEpochMillis = :now WHERE id = :id AND status = 'PENDING' AND targetKey NOT LIKE 'manual:%'")
+    suspend fun cancelAutomaticPending(id: String, now: Long): Int
+
     @Query("""SELECT EXISTS(SELECT 1 FROM reply_deliveries d JOIN reply_submissions s ON s.messageId = d.messageId
         WHERE s.sessionId = :session AND s.turnSequence = :turn AND d.targetKind = 'PLATFORM' AND d.status = 'DELIVERED')""")
     suspend fun hasDeliveredPlatformForTurn(session: String, turn: Long): Boolean
@@ -657,7 +664,7 @@ interface ReplyDeliveryDao {
     @Query("UPDATE reply_deliveries SET status = 'UNKNOWN', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId) AND status = 'SENDING'")
     suspend fun markSendingUnknownForSession(sessionId: String, now: Long): Int
 
-    @Query("UPDATE reply_deliveries SET status = 'CANCELLED', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId) AND status = 'PENDING'")
+    @Query("UPDATE reply_deliveries SET status = 'CANCELLED', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId AND toolCallId NOT LIKE 'manual:%') AND status = 'PENDING'")
     suspend fun cancelPendingForAttempt(sessionId: String, executionId: String, attemptId: String, now: Long): Int
 
     @Query("UPDATE reply_deliveries SET status = 'UNKNOWN', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId) AND status = 'SENDING'")

@@ -241,6 +241,16 @@ internal object PlatformCommandReceiptStatus {
 
 @Dao
 interface PlatformRouteDao {
+    @Query("""
+        SELECT * FROM platform_inbound_inbox WHERE sessionId = :session AND pluginId = :plugin
+        AND installationInstanceId = :instance AND accountId = :account AND routeScopeId = :scope
+        AND visibilityScopeId = :visibility AND processing = 'CONTEXT_ONLY' AND historyVisibility = 'GROUP_PUBLIC'
+        AND status = 'STORED_CONTEXT' AND rowid < (SELECT rowid FROM platform_inbound_inbox WHERE id = :trigger)
+        ORDER BY rowid DESC LIMIT :limit
+    """)
+    suspend fun scopedPublicHistory(session: String, plugin: String, instance: String, account: String, scope: String,
+        visibility: String, trigger: String, limit: Int): List<PlatformInboundInboxEntity>
+
     @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance AND routeScopeId = :scope AND status IN ('QUEUED', 'RUNNING') ORDER BY receivedAtEpochMillis, rowid")
     suspend fun scopedQueued(plugin: String, instance: String, scope: String): List<PlatformInboundInboxEntity>
 

@@ -11,6 +11,8 @@ import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolSource
+import com.elymbot.core.contract.PluginToolAccess
+import com.elymbot.core.contract.PluginToolDeclaration
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -42,6 +44,43 @@ import org.junit.runner.RunWith
 class PluginPackageStagerTest {
     private val context: Context
         get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test
+    fun configurationReadinessIsScopedToTheActiveInstanceAndEachDeclaration() = withPackageFixture { fixture ->
+        val manager = PluginRuntimeManager(context)
+        runBlocking {
+            manager.restore { null }
+            val identity = manager.install(fixture.createPackage(readTestDex()), fixture.expectation()).installationIdentity
+            val probe = ProbePlatformHandle()
+            val declarations = listOf(
+                PluginToolDeclaration("web_fetch", PluginToolAccess.PUBLIC_READ),
+                PluginToolDeclaration("web_search", PluginToolAccess.PUBLIC_READ, configurationKeys = setOf("search_key")),
+                PluginToolDeclaration("web_extract", PluginToolAccess.PUBLIC_READ, configurationKeys = setOf("extract_key")),
+            )
+            replaceActiveHandleForTest(manager, identity, probe, declarations)
+            try {
+                assertTrue(manager.isToolConfigured(identity, "web_fetch"))
+                assertFalse(manager.isToolConfigured(identity, "web_search"))
+                assertFalse(manager.isToolConfigured(identity, "web_extract"))
+                manager.updateConfiguredKeys(identity, setOf("search_key", "extract_key"))
+                assertTrue(manager.isToolConfigured(identity, "web_search"))
+                assertTrue(manager.isToolConfigured(identity, "web_extract"))
+                manager.updateConfiguredKeys(identity, setOf("extract_key"))
+                assertFalse(manager.isToolConfigured(identity, "web_search"))
+                assertTrue(manager.isToolConfigured(identity, "web_extract"))
+                val replaced = identity.copy(instanceId = "other-instance")
+                manager.updateConfiguredKeys(replaced, setOf("search_key"))
+                assertFalse(manager.isToolConfigured(replaced, "web_search"))
+                assertFalse(manager.isToolConfigured(identity, "web_search"))
+                manager.updateConfiguredKeys(identity, emptySet())
+                assertFalse(manager.isToolConfigured(identity, "web_extract"))
+                assertTrue(manager.isToolConfigured(identity, "web_fetch"))
+            } finally {
+                probe.state.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+                manager.uninstall(PLUGIN_ID, deleteData = true)
+            }
+        }
+    }
 
     @Test
     fun platformStopMustSucceedBeforeReplacementDisableOrUninstall() = withPackageFixture { fixture ->
@@ -106,6 +145,7 @@ class PluginPackageStagerTest {
         manager: PluginRuntimeManager,
         identity: ToolInstallationIdentity,
         handle: PlatformPluginHandle,
+        declarations: List<PluginToolDeclaration> = emptyList(),
     ) {
         val field = PluginRuntimeManager::class.java.getDeclaredField("active").apply { isAccessible = true }
         @Suppress("UNCHECKED_CAST")
@@ -116,6 +156,7 @@ class PluginPackageStagerTest {
             packageDirectory = original.packageDirectory, dataDirectory = original.dataDirectory,
             registrations = emptyList(), pluginHandle = handle, classLoader = original.classLoader,
             optimizedDirectory = File(context.cacheDir, "synthetic-platform-optimized"),
+            toolDeclarations = declarations.associateBy { it.toolId },
         )
         original.close()
         active[identity.pluginId] = replacement
