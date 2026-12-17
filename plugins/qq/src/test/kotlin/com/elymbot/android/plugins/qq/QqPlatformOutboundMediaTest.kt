@@ -6,6 +6,8 @@ import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PlatformDeliveryFailure
 import com.elymbot.core.contract.PlatformDeliveryResult
 import com.elymbot.core.contract.PlatformOutboundMessage
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.outboundRejection
 import com.elymbot.core.contract.PluginHostContext
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.nio.file.Files
@@ -29,6 +31,8 @@ class QqPlatformOutboundMediaTest {
             channelId = "qq",
             conversationId = "private:2000",
             accountId = "1000",
+            actorId = "2000",
+            scene = PlatformMessageScene.PRIVATE,
         )
         val mediaSegments = listOf(
             AgentMessageSegment.Image(MediaResourceReference("image", "image/png")),
@@ -39,21 +43,19 @@ class QqPlatformOutboundMediaTest {
 
         try {
             assertEquals(
-                PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = true),
+                PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = false),
                 handle.send(PlatformOutboundMessage(target, listOf(AgentMessageSegment.Text("hello")))),
             )
             mediaSegments.forEach { mediaSegment ->
                 assertEquals(
-                    PlatformDeliveryResult.Failed(
-                        PlatformDeliveryFailure.UNSUPPORTED_MEDIA,
-                        retryable = false,
+                    PlatformDeliveryFailure.UNSUPPORTED_SEGMENT,
+                    handle.capabilities.outboundRejection(
+                        PlatformOutboundMessage(target, listOf(AgentMessageSegment.Text("hello"), mediaSegment)),
                     ),
-                    handle.send(
-                        PlatformOutboundMessage(
-                            target = target,
-                            segments = listOf(AgentMessageSegment.Text("hello"), mediaSegment),
-                        ),
-                    ),
+                )
+                assertEquals(
+                    PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = false),
+                    handle.send(PlatformOutboundMessage(target, listOf(mediaSegment))),
                 )
             }
         } finally {

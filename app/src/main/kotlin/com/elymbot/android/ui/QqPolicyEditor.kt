@@ -21,6 +21,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
+import com.elymbot.android.session.toPlatformAdmissionRules
 import com.elymbot.core.contract.QqDirectoryFailure
 import com.elymbot.core.contract.QqDirectoryResult
 import com.elymbot.core.contract.QqGroupMember
@@ -322,10 +323,6 @@ private fun QqPolicyFormContent(
                 scopeBadge = { RuleScopeBadge(qqOnly = false) },
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
-                    PolicySwitch(R.string.elym_qq_ignore_self, draft.ignoreSelfMessageEnabled) {
-                        changeDraft(draft.copy(ignoreSelfMessageEnabled = it))
-                    }
-                    HorizontalDivider(color = Line)
                     PolicySwitch(R.string.elym_qq_allow_list, draft.whitelistEnabled) {
                         changeDraft(draft.copy(whitelistEnabled = it))
                     }
@@ -450,19 +447,6 @@ private fun QqPolicyFormContent(
                     words = draft.wakeWords,
                     placeholder = R.string.elym_qq_hint_wake,
                     onChange = { changeDraft(draft.copy(wakeWords = it)) },
-                )
-            }
-            Section(
-                title = stringResource(R.string.elym_qq_triggers),
-                scopeBadge = { RuleScopeBadge(qqOnly = false) },
-                helpAction = {
-                    helpTopic = QqHelpTopic(R.string.elym_qq_triggers, R.string.elym_help_trigger_words, false)
-                },
-            ) {
-                WordChipEditor(
-                    words = draft.triggerWords,
-                    placeholder = R.string.elym_qq_hint_trigger,
-                    onChange = { changeDraft(draft.copy(triggerWords = it)) },
                 )
             }
             Section(
@@ -730,6 +714,13 @@ private fun CommandAliasEditor(
 ) {
     var aliasInput by remember { mutableStateOf("") }
     var commandInput by remember { mutableStateOf("") }
+    val alias = aliasInput.trimStart('/').lowercase()
+    val command = commandInput.trimStart('/')
+    val invalidAlias = aliasInput.isNotEmpty() && (
+        alias.isEmpty() || aliasInput.length > 64 || alias in setOf("op", "deop", "wl", "dwl") ||
+            aliases.keys.any { it != alias && it.trimStart('/').equals(alias, ignoreCase = true) }
+    )
+    val invalidCommand = commandInput.isNotEmpty() && (command.isEmpty() || commandInput.length > 64)
     Column(Modifier.fillMaxWidth()) {
         val entries = aliases.entries.toList()
         entries.forEachIndexed { index, (alias, command) ->
@@ -766,16 +757,17 @@ private fun CommandAliasEditor(
             Action(
                 label = stringResource(R.string.elym_qq_dir_add),
                 onClick = {
-                    val a = aliasInput.trim()
-                    val c = commandInput.trim()
-                    if (a.isNotEmpty() && c.isNotEmpty()) {
-                        onChange(aliases + (a to c))
+                    if (!invalidAlias && !invalidCommand && alias.isNotBlank() && command.isNotBlank()) {
+                        onChange(aliases + (alias to command))
                         aliasInput = ""
                         commandInput = ""
                     }
                 },
-                enabled = aliasInput.isNotBlank() && commandInput.isNotBlank(),
+                enabled = !invalidAlias && !invalidCommand && alias.isNotBlank() && command.isNotBlank(),
             )
+        }
+        if (invalidAlias || invalidCommand) {
+            Text(stringResource(R.string.elym_qq_reject_invalid_alias), color = Danger)
         }
     }
 }
@@ -811,7 +803,10 @@ private fun QqRateLimitEditor(
                     maxAge,
                 )
             } else null
-            change(rule, rule != null)
+            val valid = rule != null && runCatching {
+                QqPlatformSettings(privateRateLimit = rule).toPlatformAdmissionRules()
+            }.isSuccess
+            change(rule, valid)
         }
     }
     PolicySwitch(title, enabled) { enabled = it }

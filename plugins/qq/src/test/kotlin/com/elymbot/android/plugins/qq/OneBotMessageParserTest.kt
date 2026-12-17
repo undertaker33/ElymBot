@@ -19,7 +19,7 @@ class OneBotMessageParserTest {
 
         assertTrue(result is OneBotPayloadParseResult.Message)
         val event = (result as OneBotPayloadParseResult.Message).event
-        assertEquals("group:3000:member:2000", event.message.origin.conversationId)
+        assertEquals("group:3000", event.message.origin.conversationId)
         assertEquals("group:3000", event.message.target?.conversationId)
         assertEquals("1000", event.message.origin.accountId)
         assertEquals("2000", event.message.origin.actorId)
@@ -28,15 +28,16 @@ class OneBotMessageParserTest {
         assertFalse(event.mentionsAll)
         assertEquals("3999", event.message.reference?.messageId)
         assertEquals(123_000L, event.message.createdAtEpochMillis)
-        assertEquals(5, event.message.segments.size)
+        assertEquals(6, event.message.segments.size)
         assertTrue(event.message.segments[0] is AgentMessageSegment.Text)
-        assertTrue(event.message.segments[1] is AgentMessageSegment.Image)
-        assertTrue(event.message.segments[2] is AgentMessageSegment.Audio)
-        assertTrue(event.message.segments[3] is AgentMessageSegment.Video)
-        assertTrue(event.message.segments[4] is AgentMessageSegment.File)
+        assertEquals(AgentMessageSegment.Mention("1000"), event.message.segments[1])
+        assertTrue(event.message.segments[2] is AgentMessageSegment.Image)
+        assertTrue(event.message.segments[3] is AgentMessageSegment.Audio)
+        assertTrue(event.message.segments[4] is AgentMessageSegment.Video)
+        assertTrue(event.message.segments[5] is AgentMessageSegment.File)
         assertEquals(4, event.mediaSources.size)
         assertEquals("photo.png", event.mediaSources.first().displayName)
-        assertEquals("image/*", (event.message.segments[1] as AgentMessageSegment.Image).resource.mediaType)
+        assertEquals("image/*", (event.message.segments[2] as AgentMessageSegment.Image).resource.mediaType)
     }
 
     @Test
@@ -55,7 +56,7 @@ class OneBotMessageParserTest {
             processing = PlatformInboundProcessing.TRIGGER_AGENT,
             historyVisibility = PlatformHistoryVisibility.GROUP_MEMBER,
         )
-        assertEquals("group:3000:member:2000", trigger.message.origin.conversationId)
+        assertEquals("group:3000", trigger.message.origin.conversationId)
         assertEquals("group:3000", trigger.message.target?.conversationId)
         assertEquals(PlatformInboundProcessing.TRIGGER_AGENT, trigger.processing)
     }

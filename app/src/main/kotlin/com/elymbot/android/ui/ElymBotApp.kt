@@ -338,6 +338,10 @@ internal fun ElymBotApp(
     val qqConnection = platformState?.takeIf { it.authorized }?.connections
         ?.firstOrNull { it.pluginId == QqPluginId && it.availability != PlatformAvailability.NotInstalled }
     val qqSettingsSession = mainId?.takeIf { qqConnection?.enabled == true }
+    val qqAccountState = key(service, qqSettingsSession) {
+        val policy = remember { qqSettingsSession?.let { service.platformAccountSettings(it, QqPluginId) } ?: flowOf(null) }
+        policy.collectAsStateWithLifecycle(initialValue = null)
+    }
     val qqPolicyState = key(service, qqSettingsSession) {
         val policy = remember { qqSettingsSession?.let(service::qqPlatformSettings) ?: flowOf(null) }
         policy.collectAsStateWithLifecycle(initialValue = null)
@@ -999,18 +1003,19 @@ internal fun ElymBotApp(
                                         navigate(Destination(Page.Plugins))
                                     }
                                 }) else null,
+                                policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
                                 onEditRules = {
                                     if (current) {
                                         qqRulesEntry += 1
                                         navigate(screen.copy(page = Page.QqRules, rulesEntry = qqRulesEntry))
                                     }
                                 },
-                                policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
+                                accountState = qqAccountState.value.takeIf { mainId == screen.mainId },
                             )
                             Page.QqRules -> QqRulesScreen(
                                 model, mainId?.takeIf { it == screen.mainId }, qqConnection?.takeIf { mainId == screen.mainId },
                                 current, backFromScreen,
-                                policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
+                                accountState = qqAccountState.value.takeIf { mainId == screen.mainId },
                             )
                             Page.ScheduledTasks -> screen.mainId?.let { id ->
                                 stateHolder.SaveableStateProvider(screen.key) {

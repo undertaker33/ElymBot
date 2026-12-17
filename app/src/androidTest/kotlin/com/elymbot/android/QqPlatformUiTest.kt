@@ -57,6 +57,13 @@ import com.elymbot.android.ui.PlatformBatchSkipReason
 import com.elymbot.android.ui.PlatformConnectionState
 import com.elymbot.android.ui.PlatformConnectionsState
 import com.elymbot.android.ui.PlatformPage
+import com.elymbot.android.session.PlatformAccountPolicySnapshot
+import com.elymbot.android.session.PlatformAccountSettings
+import com.elymbot.android.session.platformAccountDefaults
+import com.elymbot.android.session.toPlatformAdmissionRules
+import com.elymbot.android.ui.PlatformAccountUiState
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformCapabilities
 import com.elymbot.android.ui.PlatformUiActionResult
 import com.elymbot.android.ui.PlatformUiFailure
 import com.elymbot.android.ui.PluginDistributionStatus
@@ -85,6 +92,8 @@ import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
+import com.elymbot.core.contract.QqPlatformRateLimitSettings
+import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
@@ -141,6 +150,28 @@ class QqPlatformUiTest {
     }
 
     @Test
+    fun unsavedIdentityBlocksQqStartAndShowsManualDetectionLimit() {
+        val state = mutableStateOf(qqAccount().copy(policy = null))
+        compose.activityRule.scenario.onActivity { activity ->
+            val model = ElymBotViewModel((activity.application as ElymBotApplication).uiService)
+            activity.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    QqPlatformPage(
+                        model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
+                        current = true, back = {}, onPlugins = null, accountState = state.value,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.qq_type_required)).assertExists()
+        compose.onNodeWithText(label(R.string.qq_manual_only)).assertExists()
+        compose.onNodeWithText(label(R.string.elym_qq_start)).assertIsNotEnabled()
+        compose.runOnIdle { state.value = qqAccount() }
+        compose.onNodeWithText(label(R.string.elym_qq_start)).assertIsEnabled()
+        compose.onNodeWithText(label(R.string.pa_shared)).assertExists()
+    }
+
+    @Test
     fun manualLoginWaitUsesLoginActionWhileQrWaitKeepsRefresh() {
         val runtime = mutableStateOf(PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN))
         val requested = AtomicReference<String?>(null)
@@ -156,7 +187,7 @@ class QqPlatformUiTest {
             activity.setContent {
                 ElymBotTheme(dark = false) {
                     QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active, runtime.value),
-                        current = true, back = {}, onPlugins = null)
+                        current = true, back = {}, onPlugins = null, accountState = qqAccount())
                 }
             }
         }
@@ -204,7 +235,7 @@ class QqPlatformUiTest {
                         model, "main", PlatformConnectionState(
                             QqPluginId, true, PlatformAvailability.Active,
                             PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN),
-                        ), current = true, back = {}, onPlugins = null,
+                        ), current = true, back = {}, onPlugins = null, accountState = qqAccount(),
                     )
                 }
             }
@@ -233,7 +264,7 @@ class QqPlatformUiTest {
             activity.setContent {
                 ElymBotTheme(dark = false) {
                     QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active, runtime.value),
-                        current = true, back = {}, onPlugins = null)
+                        current = true, back = {}, onPlugins = null, accountState = qqAccount())
                 }
             }
         }
@@ -304,11 +335,11 @@ class QqPlatformUiTest {
             revision = 4,
             settings = initial.settings.copy(
                 allowedUserIds = setOf("2000"),
-                ignoreSelfMessageEnabled = true,
+                whitelistEnabled = false,
             ),
         )
-        val policy = MutableStateFlow(QqPlatformSettingsUiState(available = true, snapshot = initial))
-        val request = AtomicReference<QqPlatformSettingsSnapshot>()
+        val policy = MutableStateFlow(qqAccount(initial))
+        val request = AtomicReference<PlatformAccountPolicySnapshot>()
         val current = mutableStateOf(true)
         val entry = mutableIntStateOf(0)
         compose.activityRule.scenario.onActivity { activity ->
@@ -317,13 +348,12 @@ class QqPlatformUiTest {
                 override suspend fun listQqFriends(sessionId: String) =
                     QqDirectoryResult.Available(listOf(QqDirectoryEntry("1000", "Test friend")))
 
-                override suspend fun updateQqPlatformSettings(
-                    sessionId: String,
-                    expectedRevision: Long,
-                    settings: QqPlatformSettings,
-                ): QqPlatformSettingsUiResult {
-                    request.set(QqPlatformSettingsSnapshot(expectedRevision, settings))
-                    return QqPlatformSettingsUiResult.Conflict(latest)
+                override suspend fun savePlatformAccountSettings(
+                    sessionId: String, installation: ToolInstallationIdentity, accountId: String?,
+                    expectedRevision: Long?, settings: PlatformAccountSettings, confirmPublicFull: Boolean,
+                ): PlatformUiActionResult {
+                    request.set(PlatformAccountPolicySnapshot(requireNotNull(expectedRevision), settings))
+                    return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
                 }
             }
             val model = ElymBotViewModel(service)
@@ -333,24 +363,24 @@ class QqPlatformUiTest {
                     key(entry.intValue) {
                         QqRulesScreen(
                             model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
-                            current = current.value, back = { current.value = false }, policyState = policyState.value,
+                            current = current.value, back = { current.value = false }, accountState = policyState.value,
                         )
                     }
                 }
             }
         }
 
-        val ignoreSelf = compose.onNodeWithContentDescription(label(R.string.elym_qq_ignore_self))
-        ignoreSelf.performScrollTo().assertIsOff()
+        val whitelist = compose.onNodeWithContentDescription(label(R.string.elym_qq_allow_list))
+        whitelist.performScrollTo().assertIsOn()
         compose.onNodeWithText(label(R.string.elym_qq_allowed_senders)).performScrollTo().performClick()
         compose.onNodeWithText("Test friend").performScrollTo().performClick()
-        compose.runOnIdle { policy.value = policy.value.copy(snapshot = latest) }
+        compose.runOnIdle { policy.value = qqAccount(latest) }
         compose.onNodeWithText("Test friend").assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_done)).performScrollTo().performClick()
         compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).performScrollTo().assertIsDisplayed()
-        ignoreSelf.performScrollTo().assertIsOn()
+        whitelist.performScrollTo().assertIsOff()
         assertEquals(
-            initial.copy(settings = initial.settings.copy(allowedUserIds = setOf("1000"))),
+            qqAccount(initial.copy(settings = initial.settings.copy(allowedUserIds = setOf("1000")))).policy,
             request.get(),
         )
 
@@ -361,15 +391,19 @@ class QqPlatformUiTest {
             current.value = true
         }
         compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).assertDoesNotExist()
-        ignoreSelf.performScrollTo().assertIsOn()
+        whitelist.performScrollTo().assertIsOff()
     }
 
     @Test
     fun stoppedQqOpensRulesFromTheExistingSubscriptionAndSavesAManualId() {
-        val initial = QqPlatformSettingsSnapshot(3, QqPlatformSettings())
-        val policy = MutableStateFlow(QqPlatformSettingsUiState(available = true, snapshot = initial))
+        val initial = QqPlatformSettingsSnapshot(3, QqPlatformSettings(
+            commandAliases = mapOf("guide" to "help"),
+            privateRateLimit = QqPlatformRateLimitSettings(1000L, 2, QqPlatformRateLimitStrategy.DROP, 0, 1L),
+            groupRateLimit = QqPlatformRateLimitSettings(5000L, 3, QqPlatformRateLimitStrategy.STASH, 10, 60000L),
+        ))
+        val policy = MutableStateFlow(qqAccount(initial))
         val subscriptions = AtomicInteger()
-        val request = AtomicReference<QqPlatformSettingsSnapshot>()
+        val request = AtomicReference<PlatformAccountPolicySnapshot>()
         val modelOwner = object : ViewModelStoreOwner {
             override val viewModelStore = ViewModelStore()
         }
@@ -392,7 +426,7 @@ class QqPlatformUiTest {
                     ),
                 )
 
-                override fun qqPlatformSettings(sessionId: String) = flow {
+                override fun platformAccountSettings(sessionId: String, pluginId: String) = flow {
                     subscriptions.incrementAndGet()
                     emitAll(policy)
                 }
@@ -400,16 +434,15 @@ class QqPlatformUiTest {
                 override suspend fun listQqFriends(sessionId: String) =
                     QqDirectoryResult.Failed(QqDirectoryFailure.NOT_CONNECTED)
 
-                override suspend fun updateQqPlatformSettings(
-                    sessionId: String,
-                    expectedRevision: Long,
-                    settings: QqPlatformSettings,
-                ): QqPlatformSettingsUiResult {
+                override suspend fun savePlatformAccountSettings(
+                    sessionId: String, installation: ToolInstallationIdentity, accountId: String?,
+                    expectedRevision: Long?, settings: PlatformAccountSettings, confirmPublicFull: Boolean,
+                ): PlatformUiActionResult {
                     assertEquals("main", sessionId)
-                    request.set(QqPlatformSettingsSnapshot(expectedRevision, settings))
-                    val saved = QqPlatformSettingsSnapshot(expectedRevision + 1, settings)
-                    policy.value = policy.value.copy(snapshot = saved)
-                    return QqPlatformSettingsUiResult.Saved(saved)
+                    request.set(PlatformAccountPolicySnapshot(requireNotNull(expectedRevision), settings))
+                    val saved = PlatformAccountPolicySnapshot(requireNotNull(expectedRevision) + 1, settings)
+                    policy.value = policy.value.copy(policy = saved)
+                    return PlatformUiActionResult.Completed
                 }
             }
             activity.setContent {
@@ -430,7 +463,7 @@ class QqPlatformUiTest {
             try {
                 editRules.performClick()
                 compose.mainClock.advanceTimeBy(64)
-                compose.onNodeWithContentDescription(label(R.string.elym_qq_ignore_self)).assertExists()
+                compose.onNodeWithContentDescription(label(R.string.elym_qq_allow_list)).assertExists()
                 compose.onNodeWithText(label(R.string.elym_qq_settings_unavailable)).assertDoesNotExist()
                 assertEquals(1, subscriptions.get())
             } finally {
@@ -444,82 +477,114 @@ class QqPlatformUiTest {
             compose.waitUntil("manual QQ sender is saved", timeoutMillis = 5_000) { request.get() != null }
             compose.onNodeWithText(label(R.string.elym_back)).performScrollTo().performClick()
             compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).assertIsDisplayed()
-            assertEquals(initial.copy(settings = initial.settings.copy(allowedUserIds = setOf("1000"))), request.get())
+            assertEquals(qqAccount(initial.copy(settings = initial.settings.copy(allowedUserIds = setOf("1000")))).policy, request.get())
         } finally {
             compose.runOnIdle { modelOwner.viewModelStore.clear() }
         }
     }
 
     @Test
-    fun commandSwitchesRequireCapabilityAndRetryFromLatestRevision() {
-        val identity = ToolInstallationIdentity(QqPluginId, "test-installation")
-        val rules = QqPlatformSettingsSnapshot(3, QqPlatformSettings())
-        val initial = QqPlatformCommandSettingsSnapshot(7, QqPlatformCommandSettings())
-        val current = QqPlatformCommandSettingsSnapshot(8, QqPlatformCommandSettings(pluginCommandsAdminOnlyEnabled = false))
-        val policy = MutableStateFlow(QqPlatformSettingsUiState(available = true, snapshot = rules))
-        val requests = mutableListOf<Pair<ToolInstallationIdentity, QqPlatformCommandSettingsSnapshot>>()
-        var stored = current
+    fun aliasesAndRateUseHostRevisionAndPreserveDisabledCommands() {
+        val account = qqAccount()
+        val initial = requireNotNull(account.policy)
+        val prior = initial.settings.rules.copy(commandsTrigger = false, commandsAdminOnly = false)
+        val live = MutableStateFlow(account.copy(policy = initial.copy(settings = initial.settings.copy(rules = prior))))
         compose.activityRule.scenario.onActivity { activity ->
             val origin = (activity.application as ElymBotApplication).uiService
             val service = object : ElymBotUiService by origin {
-                override suspend fun updateQqPlatformCommandSettings(
-                    sessionId: String,
-                    expectedInstallation: ToolInstallationIdentity,
-                    expectedRevision: Long,
-                    settings: QqPlatformCommandSettings,
+                override suspend fun savePlatformAccountSettings(
+                    sessionId: String, installation: ToolInstallationIdentity, accountId: String?,
+                    expectedRevision: Long?, settings: PlatformAccountSettings, confirmPublicFull: Boolean,
                 ): PlatformUiActionResult {
-                    assertEquals("main", sessionId)
-                    requests += expectedInstallation to QqPlatformCommandSettingsSnapshot(expectedRevision, settings)
-                    val accepted = expectedRevision == stored.revision && expectedInstallation == identity
-                    if (accepted) stored = QqPlatformCommandSettingsSnapshot(expectedRevision + 1, settings)
-                    policy.value = policy.value.copy(commandSettings = QqPlatformCommandSettingsUiState(identity, stored))
+                    val current = requireNotNull(live.value.policy)
+                    check(installation == account.installation && expectedRevision == current.revision)
+                    live.value = live.value.copy(policy = current.copy(revision = current.revision + 1, settings = settings))
+                    return PlatformUiActionResult.Completed
+                }
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    QqRulesScreen(
+                        model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
+                        current = true, back = {}, accountState = live.collectAsState().value,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.elym_qq_tab_history)).performClick()
+        compose.onNodeWithContentDescription(label(R.string.elym_qq_hint_alias)).performScrollTo().performTextInput("guide")
+        compose.onNodeWithContentDescription(label(R.string.elym_qq_hint_command)).performScrollTo().performTextInput("help")
+        compose.onNodeWithText(label(R.string.elym_qq_dir_add)).performScrollTo().performClick()
+        compose.waitUntil(5000) { live.value.policy?.revision == 4L }
+        compose.onNodeWithText(label(R.string.elym_qq_tab_rate)).performScrollTo().performClick()
+        compose.onNodeWithContentDescription(label(R.string.elym_qq_private_rate)).performScrollTo().performClick()
+        compose.onNodeWithContentDescription(label(R.string.elym_qq_rate_window)).performScrollTo().performTextInput("1000")
+        compose.onNodeWithContentDescription(label(R.string.elym_qq_rate_messages)).performScrollTo().performTextInput("3")
+        compose.waitUntil(5000) { live.value.policy?.revision == 5L }
+        val rate = QqPlatformRateLimitSettings(1000L, 3, QqPlatformRateLimitStrategy.DROP, 0, 1L)
+        assertEquals(
+            prior.copy(commandAliases = mapOf("guide" to "help"),
+                privateRateLimit = QqPlatformSettings(privateRateLimit = rate).toPlatformAdmissionRules().privateRateLimit),
+            live.value.policy?.settings?.rules,
+        )
+    }
+
+    @Test
+    fun commandSwitchesRequireSavedTypeAndRetryFromLatestRevision() {
+        val base = qqAccount()
+        val initial = requireNotNull(base.policy)
+        val rules = initial.settings.rules
+        val live = MutableStateFlow(base.copy(policy = null))
+        var stored = PlatformAccountPolicySnapshot(4, initial.settings.copy(rules = rules.copy(commandsAdminOnly = false)))
+        val requests = mutableListOf<PlatformAccountPolicySnapshot>()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override suspend fun savePlatformAccountSettings(
+                    sessionId: String, installation: ToolInstallationIdentity, accountId: String?,
+                    expectedRevision: Long?, settings: PlatformAccountSettings, confirmPublicFull: Boolean,
+                ): PlatformUiActionResult {
+                    check(sessionId == "main" && installation == base.installation && accountId == null)
+                    requests += PlatformAccountPolicySnapshot(requireNotNull(expectedRevision), settings)
+                    val accepted = expectedRevision == stored.revision
+                    if (accepted) stored = PlatformAccountPolicySnapshot(stored.revision + 1, settings)
+                    live.value = base.copy(policy = stored)
                     return if (accepted) PlatformUiActionResult.Completed
                     else PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
                 }
             }
             val model = ElymBotViewModel(service)
             activity.setContent {
-                ElymBotTheme(dark = false) {
+                ElymBotTheme(dark = false, reducedMotion = true) {
                     QqPlatformPage(
                         model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
-                        current = true, back = {}, onPlugins = null,
-                        policyState = policy.collectAsState().value,
+                        current = true, back = {}, onPlugins = null, accountState = live.collectAsState().value,
                     )
                 }
             }
         }
         val admins = compose.onNodeWithContentDescription(label(R.string.elym_qq_plugin_commands_admin_only))
         val denied = compose.onNodeWithContentDescription(label(R.string.elym_qq_reply_permission_denied))
-        compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).assertIsDisplayed()
+        val enabled = compose.onNodeWithContentDescription(label(R.string.qq_commands_enabled))
         admins.assertDoesNotExist()
         denied.assertDoesNotExist()
-        compose.runOnIdle {
-            policy.value = policy.value.copy(commandSettings = QqPlatformCommandSettingsUiState(identity, initial))
-        }
+        compose.runOnIdle { live.value = base }
         admins.performScrollTo().assertIsOn()
         denied.performScrollTo().assertIsOff().performClick()
         compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_close)).performClick()
         admins.performScrollTo().assertIsOff()
-        denied.assertIsOff().performClick().assertIsOn()
+        denied.performScrollTo().assertIsOff().performClick().assertIsOn()
         admins.performScrollTo().performClick().assertIsOn()
         denied.assertIsOn()
+        enabled.performScrollTo().assertIsOn().performClick().assertIsOff()
+        admins.assertIsNotEnabled()
+        denied.assertIsNotEnabled()
         compose.runOnIdle {
-            assertEquals(
-                listOf(
-                    identity to initial.copy(settings = initial.settings.copy(replyWhenPermissionDenied = true)),
-                    identity to current.copy(settings = current.settings.copy(replyWhenPermissionDenied = true)),
-                    identity to QqPlatformCommandSettingsSnapshot(
-                        9,
-                        QqPlatformCommandSettings(
-                            pluginCommandsAdminOnlyEnabled = true,
-                            replyWhenPermissionDenied = true,
-                        ),
-                    ),
-                ),
-                requests,
-            )
-            assertEquals(rules, policy.value.snapshot)
+            assertEquals(listOf(3L, 4L, 5L, 6L), requests.map { it.revision })
+            assertEquals(rules.copy(commandsAdminOnly = false, replyWhenPermissionDenied = true), requests[1].settings.rules)
+            assertEquals(initial.settings.copy(rules = rules.copy(commandsTrigger = false, replyWhenPermissionDenied = true)), stored.settings)
         }
     }
 
@@ -574,6 +639,7 @@ class QqPlatformUiTest {
                         model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
                         current = true, back = {}, onPlugins = null,
                         policyState = policy.collectAsState().value,
+                        accountState = qqAccount(), onEditRules = {},
                     )
                 }
             }
@@ -618,7 +684,7 @@ class QqPlatformUiTest {
         compose.runOnIdle {
             policy.value = policy.value.copy(available = false)
         }
-        compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.elym_qq_edit_rules)).assertExists()
         autoLogin.performScrollTo().assertIsDisplayed().assertIsOn().assertIsEnabled()
         compose.runOnIdle {
             policy.value = policy.value.copy(autoLoginSettings = null)
@@ -674,6 +740,7 @@ class QqPlatformUiTest {
                         model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active),
                         current = true, back = {}, onPlugins = null,
                         policyState = policy.collectAsState().value,
+                        accountState = qqAccount(), onEditRules = {},
                     )
                 }
             }
@@ -881,6 +948,16 @@ class QqPlatformUiTest {
         releaseFirstWrite.complete(Unit)
         compose.waitUntil { selected.value == setOf(QqPluginId, another) }
     }
+
+    private fun qqAccount(snapshot: QqPlatformSettingsSnapshot = QqPlatformSettingsSnapshot(3, QqPlatformSettings())) =
+        PlatformAccountUiState(
+            ToolInstallationIdentity(QqPluginId, "test-installation"), null,
+            PlatformRuntimeState(PlatformRuntimePhase.STOPPED),
+            PlatformCapabilities(accountTypes = PlatformAccountType.entries.toSet()),
+            PlatformAccountPolicySnapshot(snapshot.revision, platformAccountDefaults(PlatformAccountType.SHARED).copy(
+                rules = snapshot.settings.toPlatformAdmissionRules(),
+            )), null, emptyList(),
+        )
 
     private fun label(resource: Int) = compose.activity.getString(resource)
 }

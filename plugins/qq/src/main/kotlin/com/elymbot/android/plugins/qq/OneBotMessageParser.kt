@@ -8,6 +8,8 @@ import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PlatformHistoryVisibility
 import com.elymbot.core.contract.PlatformInboundEnvelope
 import com.elymbot.core.contract.PlatformInboundProcessing
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformMessageAuthorship
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -80,6 +82,8 @@ internal data class OneBotInboundEvent(
             ),
             processing = processing,
             historyVisibility = historyVisibility,
+            authorship = if (senderId == accountId) PlatformMessageAuthorship.SELF_UNCERTAIN
+                else PlatformMessageAuthorship.OTHER,
         )
     }
 
@@ -101,6 +105,7 @@ internal data class OneBotInboundEvent(
         conversationId = "group:${groupId.orEmpty()}",
         accountId = accountId,
         actorId = senderId,
+        scene = PlatformMessageScene.GROUP,
     )
 }
 
@@ -147,7 +152,8 @@ internal class OneBotMessageParser(
     fun parse(payload: String): OneBotPayloadParseResult {
         val root = runCatching { json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
             ?: return OneBotPayloadParseResult.Invalid(OneBotPayloadError.MALFORMED)
-        if (root.scalar("post_type") != "message") return OneBotPayloadParseResult.Ignored
+        val sent = root.scalar("post_type") == "message_sent"
+        if (root.scalar("post_type") != "message" && !sent) return OneBotPayloadParseResult.Ignored
 
         val conversationKind = when (root.scalar("message_type")) {
             "private" -> OneBotConversationKind.PRIVATE
@@ -158,6 +164,11 @@ internal class OneBotMessageParser(
             ?: return OneBotPayloadParseResult.Invalid(OneBotPayloadError.MISSING_ACCOUNT)
         val senderId = root.scalar("user_id")?.takeIf(String::isNotBlank)
             ?: return OneBotPayloadParseResult.Invalid(OneBotPayloadError.MISSING_SENDER)
+        if (sent && senderId != accountId) return OneBotPayloadParseResult.Ignored
+        val privatePeer = if (conversationKind == OneBotConversationKind.PRIVATE && senderId == accountId) {
+            root.scalar("target_id")?.takeIf { QQ_ID_PATTERN.matches(it) && it != accountId }
+                ?: return OneBotPayloadParseResult.Ignored
+        } else senderId
         val sender = root["sender"] as? JsonObject
         val senderName = if (conversationKind == OneBotConversationKind.GROUP) {
             sender?.displayName("card", "nickname")
@@ -186,19 +197,21 @@ internal class OneBotMessageParser(
         )
         val targetRoute = MessageRoute(
             channelId = QQ_PLATFORM_ID,
-            conversationId = if (groupId == null) "private:$senderId" else "group:$groupId",
+            conversationId = if (groupId == null) "private:$privatePeer" else "group:$groupId",
             accountId = accountId,
-            actorId = senderId,
+            actorId = if (groupId == null) privatePeer else null,
+            scene = if (groupId == null) PlatformMessageScene.PRIVATE else PlatformMessageScene.GROUP,
         )
         val originRoute = MessageRoute(
             channelId = QQ_PLATFORM_ID,
             conversationId = if (groupId == null) {
-                "private:$senderId"
+                "private:$privatePeer"
             } else {
-                "group:$groupId:member:$senderId"
+                "group:$groupId"
             },
             accountId = accountId,
             actorId = senderId,
+            scene = if (groupId == null) PlatformMessageScene.PRIVATE else PlatformMessageScene.GROUP,
         )
         val timestampMillis = root.scalar("time")?.toLongOrNull()?.let { seconds ->
             seconds.takeIf { it >= 0 }?.times(1_000L)
@@ -325,7 +338,8 @@ internal class OneBotMessageParser(
             channelId = QQ_PLATFORM_ID,
             conversationId = if (groupId == null) "private:${peerId.orEmpty()}" else "group:$groupId",
             accountId = scope.accountId,
-            actorId = if (groupId == null) peerId else senderId,
+            actorId = if (groupId == null) peerId else null,
+            scene = if (groupId == null) PlatformMessageScene.PRIVATE else PlatformMessageScene.GROUP,
         )
         val originRoute = if (groupId == null) {
             MessageRoute(
@@ -333,13 +347,15 @@ internal class OneBotMessageParser(
                 conversationId = "private:${peerId.orEmpty()}",
                 accountId = scope.accountId,
                 actorId = senderId,
+                scene = PlatformMessageScene.PRIVATE,
             )
         } else {
             MessageRoute(
                 channelId = QQ_PLATFORM_ID,
-                conversationId = "group:$groupId:member:$senderId",
+                conversationId = "group:$groupId",
                 accountId = scope.accountId,
                 actorId = senderId,
+                scene = PlatformMessageScene.GROUP,
             )
         }
         val timestampMillis = message.scalar("time")?.toLongOrNull()?.let { seconds ->
@@ -387,123 +403,72 @@ internal class OneBotMessageParser(
         accountId: String,
         messageId: String,
     ): ParsedSegments {
-        val array = message as? JsonArray
-        if (array != null) {
-            val builder = StringBuilder()
-            val contentBuilder = StringBuilder()
-            val output = mutableListOf<AgentMessageSegment>()
-            val mediaSources = mutableListOf<OneBotMediaSource>()
-            val mentionedUserIds = mutableSetOf<String>()
-            var mentionedAll = false
-            var replyMessageId: String? = null
-            array.forEachIndexed { index, element ->
-                val segment = element as? JsonObject ?: return@forEachIndexed
-                val data = segment["data"] as? JsonObject
-                when (segment.scalar("type")) {
-                    "text" -> {
-                        val text = data?.scalar("text").orEmpty()
-                        appendText(builder, text)
-                        appendText(contentBuilder, text)
-                    }
-                    "at" -> {
-                        val target = data?.scalar("qq")?.takeIf(String::isNotBlank) ?: return@forEachIndexed
-                        if (target.equals("all", ignoreCase = true)) {
-                            mentionedAll = true
-                            appendText(contentBuilder, "@all")
-                        } else {
-                            mentionedUserIds += target
-                            appendText(contentBuilder, "@$target")
-                        }
-                    }
-                    "reply" -> replyMessageId = data?.scalar("id")?.takeIf(String::isNotBlank)
-                    "image", "record", "audio", "voice", "video", "file" -> {
-                        val parsed = mediaSegment(
-                            segmentType = segment.scalar("type").orEmpty(),
-                            data = data,
-                            accountId = accountId,
-                            messageId = messageId,
-                            segmentIndex = index,
-                        ) ?: return@forEachIndexed
-                        output += parsed.segment
-                        mediaSources += parsed.source
-                    }
-                }
-            }
-            contentBuilder.toString().takeIf(String::isNotBlank)?.let {
-                output.add(0, AgentMessageSegment.Text(it.trim()))
-            }
-            return ParsedSegments(
-                text = builder.toString().trim(),
-                segments = output,
-                mediaSources = mediaSources,
-                mentionedUserIds = mentionedUserIds,
-                mentionedAll = mentionedAll,
-                replyMessageId = replyMessageId,
-            )
-        }
-
-        val rawText = (message as? JsonPrimitive)
-            ?.takeIf { it.isString }
-            ?.content
-            ?.takeIf(String::isNotBlank)
-            ?: fallbackRawMessage
-        return parseRawMessage(rawText, accountId, messageId)
-    }
-
-    private fun parseRawMessage(rawMessage: String, accountId: String, messageId: String): ParsedSegments {
-        val builder = StringBuilder()
-        val contentBuilder = StringBuilder()
         val output = mutableListOf<AgentMessageSegment>()
         val mediaSources = mutableListOf<OneBotMediaSource>()
         val mentionedUserIds = mutableSetOf<String>()
+        val text = StringBuilder()
         var mentionedAll = false
         var replyMessageId: String? = null
-        var mediaIndex = 0
-        var cursor = 0
-        for (match in CQ_SEGMENT_REGEX.findAll(rawMessage)) {
-            val plainText = rawMessage.substring(cursor, match.range.first)
-            appendText(builder, plainText)
-            appendText(contentBuilder, plainText)
-            val segmentType = match.groupValues[1].lowercase()
-            val data = parseCqData(match.groupValues.getOrElse(2) { "" })
-            when (segmentType) {
-                "at" -> {
-                    val target = data["qq"].orEmpty()
-                    if (target.equals("all", ignoreCase = true)) {
-                        mentionedAll = true
-                        appendText(contentBuilder, "@all")
-                    } else if (target.isNotBlank()) {
-                        mentionedUserIds += target
-                        appendText(contentBuilder, "@$target")
+
+        fun consume(type: String, data: JsonObject?, index: Int) {
+            when (type) {
+                "text" -> {
+                    val value = data?.scalar("text").orEmpty()
+                    if (value.isNotEmpty()) {
+                        text.append(value)
+                        output += AgentMessageSegment.Text(value)
                     }
                 }
-                "reply" -> replyMessageId = data["id"]?.takeIf(String::isNotBlank)
+                "at" -> {
+                    val target = data?.scalar("qq").orEmpty()
+                    if (target.equals("all", ignoreCase = true)) {
+                        mentionedAll = true
+                        output += AgentMessageSegment.Mention(accountId = "", all = true)
+                    } else if (QQ_ID_PATTERN.matches(target)) {
+                        mentionedUserIds += target
+                        output += AgentMessageSegment.Mention(target)
+                    } else output += AgentMessageSegment.Unknown("at")
+                }
+                "reply" -> replyMessageId = data?.scalar("id")?.takeIf(String::isNotBlank)
                 "image", "record", "audio", "voice", "video", "file" -> {
-                    val jsonData = JsonObject(data.mapValues { JsonPrimitive(it.value) })
-                    val parsed = mediaSegment(segmentType, jsonData, accountId, messageId, mediaIndex)
+                    val parsed = mediaSegment(type, data, accountId, messageId, index)
                     if (parsed != null) {
                         output += parsed.segment
                         mediaSources += parsed.source
-                        mediaIndex += 1
                     }
                 }
+                "json" -> output += data?.scalar("data")?.let(::parseQqShareCard)
+                    ?: AgentMessageSegment.Unknown("json")
+                "face" -> output += data?.scalar("id")?.takeIf(String::isNotBlank)
+                    ?.let { AgentMessageSegment.Emoji(it) } ?: AgentMessageSegment.Unknown("face")
+                else -> output += AgentMessageSegment.Unknown(type.takeIf { it.matches(Regex("[a-zA-Z0-9_]{1,40}")) } ?: "unknown")
             }
-            cursor = match.range.last + 1
         }
-        val trailingText = rawMessage.substring(cursor)
-        appendText(builder, trailingText)
-        appendText(contentBuilder, trailingText)
-        val text = builder.toString().trim()
-        val contentText = contentBuilder.toString().trim()
-        if (contentText.isNotEmpty()) output.add(0, AgentMessageSegment.Text(contentText))
-        return ParsedSegments(
-            text = text,
-            segments = output,
-            mediaSources = mediaSources,
-            mentionedUserIds = mentionedUserIds,
-            mentionedAll = mentionedAll,
-            replyMessageId = replyMessageId,
-        )
+
+        val array = message as? JsonArray
+        if (array != null) {
+            array.forEachIndexed { index, element ->
+                val segment = element as? JsonObject ?: return@forEachIndexed
+                consume(segment.scalar("type").orEmpty(), segment["data"] as? JsonObject, index)
+            }
+        } else {
+            val raw = (message as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?.takeIf(String::isNotBlank) ?: fallbackRawMessage
+            var cursor = 0
+            var index = 0
+            for (match in CQ_SEGMENT_REGEX.findAll(raw)) {
+                val plain = raw.substring(cursor, match.range.first).replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
+                if (plain.isNotEmpty()) consume("text", JsonObject(mapOf("text" to JsonPrimitive(plain))), index++)
+                val data = parseCqData(match.groupValues.getOrElse(2) { "" }).mapValues {
+                    JsonPrimitive(it.value.replace("&#44;", ",").replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&"))
+                }
+                consume(match.groupValues[1].lowercase(), JsonObject(data), index++)
+                cursor = match.range.last + 1
+            }
+            val trailing = raw.substring(cursor).replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
+            if (trailing.isNotEmpty()) consume("text", JsonObject(mapOf("text" to JsonPrimitive(trailing))), index)
+        }
+        return ParsedSegments(text.toString().trim(), output, mediaSources, mentionedUserIds, mentionedAll, replyMessageId)
     }
 
     private fun mediaSegment(

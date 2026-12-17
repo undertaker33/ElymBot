@@ -75,6 +75,11 @@ data class PlatformHostingStateEntity(
     val pausedUntil: Long?,
 )
 
+@Entity(tableName = "platform_rate_states", primaryKeys = ["pluginId", "installationInstanceId", "accountId", "scopeId"])
+data class PlatformRateStateEntity(
+    val pluginId: String, val installationInstanceId: String, val accountId: String, val scopeId: String, val stateJson: String,
+)
+
 @Entity(tableName = "platform_observed_actors", primaryKeys = ["pluginId", "installationInstanceId", "accountId", "actorId"])
 data class PlatformObservedActorEntity(
     val pluginId: String, val installationInstanceId: String, val accountId: String,
@@ -241,6 +246,23 @@ internal object PlatformCommandReceiptStatus {
 
 @Dao
 interface PlatformRouteDao {
+    @Query("SELECT * FROM platform_rate_states WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId = :scope LIMIT 1")
+    suspend fun rateState(plugin: String, instance: String, account: String, scope: String): PlatformRateStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putRateState(state: PlatformRateStateEntity)
+
+    @Query("SELECT COUNT(*) FROM platform_rate_states")
+    suspend fun rateStateCount(): Int
+
+    @Query("SELECT * FROM platform_rate_states")
+    suspend fun allRateStates(): List<PlatformRateStateEntity>
+
+    @Query("DELETE FROM platform_rate_states WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId = :scope")
+    suspend fun deleteRateState(plugin: String, instance: String, account: String, scope: String)
+
+    @Query("UPDATE platform_inbound_inbox SET policyRevision = :revision WHERE id = :id AND status = 'QUEUED'")
+    suspend fun updateQueuedPolicyRevision(id: String, revision: Long): Int
     @Query("""
         SELECT * FROM platform_inbound_inbox WHERE sessionId = :session AND pluginId = :plugin
         AND installationInstanceId = :instance AND accountId = :account AND routeScopeId = :scope
@@ -262,6 +284,11 @@ interface PlatformRouteDao {
 
     @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance AND routeScopeId = :scope AND messageId = :message LIMIT 1")
     suspend fun scopedInbound(plugin: String, instance: String, scope: String, message: String): PlatformInboundInboxEntity?
+
+    @Query("""SELECT * FROM platform_inbound_inbox WHERE sessionId = :session AND pluginId = :plugin
+        AND installationInstanceId = :instance AND accountId = :account AND routeScopeId = :scope
+        ORDER BY rowid DESC LIMIT 1""")
+    suspend fun latestScopedSource(session: String, plugin: String, instance: String, account: String, scope: String): PlatformInboundInboxEntity?
 
     @Query("""
         SELECT i.* FROM platform_inbound_inbox i
@@ -459,7 +486,7 @@ interface PlatformRouteDao {
                         SELECT 1 FROM platform_conversation_bindings b WHERE b.sessionId = i.sessionId
                             AND b.pluginId = i.pluginId AND b.installationInstanceId = i.installationInstanceId
                             AND b.channelId = i.channelId AND b.accountId = i.accountId
-                            AND b.conversationId = i.conversationId AND b.historyVisibility = i.historyVisibility
+                            AND b.conversationId = COALESCE(i.routeScopeId, i.conversationId) AND b.historyVisibility = i.historyVisibility
                             AND (i.historyVisibility = 'GROUP_PUBLIC' OR b.actorId = i.actorId)
                     ) AND NOT EXISTS (
                         SELECT 1 FROM platform_owner_bindings o JOIN conversations c ON c.id = i.sessionId

@@ -57,4 +57,8 @@
     <string name="pa_requests">Concurrent model requests</string>
     <string name="pa_write_failed">Could not save performance settings</string>
     <string name="pa_reset_estimate">Use device estimates</string>
+    <string name="qq_type_required">Select and save an account type first</string>
+    <string name="qq_manual_only">Manual messages in the QQ client cannot be identified</string>
+    <string name="qq_reply_hosting">Manual reply and hosting</string>
+    <string name="qq_commands_enabled">Respond to commands</string>
 </resources>

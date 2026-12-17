@@ -1,8 +1,13 @@
 package com.elymbot.android.plugins.qq
 
 import com.elymbot.core.contract.PlatformInboundEnvelope
+import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSink
+import com.elymbot.core.contract.PlatformInboundSourceAwareSink
+import com.elymbot.core.contract.PlatformInboundProcessing
+import com.elymbot.core.contract.PlatformHistoryVisibility
+import com.elymbot.core.contract.PlatformMessageAuthorship
 import com.elymbot.core.contract.PlatformDeliveryFailure
 import com.elymbot.core.contract.PlatformDeliveryResult
 import com.elymbot.core.contract.QqPlatformCommandSettings
@@ -13,6 +18,12 @@ import com.elymbot.core.contract.QqDirectoryEntry
 import com.elymbot.core.contract.QqInboundCandidateObservation
 import com.elymbot.core.contract.QqInboundCandidateObservationSink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 internal sealed interface QqOneBotIngressResult {
     data object Ignored : QqOneBotIngressResult
@@ -65,18 +76,54 @@ internal class QqOneBotInboundAdapter(
     private val commandReplySender: suspend (OneBotInboundEvent, String) -> PlatformDeliveryResult = { _, _ ->
         PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = true)
     },
+    private val isConfirmedEcho: (OneBotInboundEvent) -> Boolean = { false },
 ) {
+    /** Discard retained source locations on stop, logout, or account change. */
+    fun clearMediaSources() = mediaSources.clear()
+
     suspend fun accept(
         payload: String,
         configuration: QqPlatformSettings,
         sink: PlatformInboundSink,
         candidateObservationSink: QqInboundCandidateObservationSink? = null,
         verifiedAccountIdProvider: () -> String? = { null },
+        hostManaged: Boolean = false,
     ): QqOneBotIngressResult {
         val event = when (val parsed = parser.parse(payload)) {
             OneBotPayloadParseResult.Ignored -> return QqOneBotIngressResult.Ignored
             is OneBotPayloadParseResult.Invalid -> return QqOneBotIngressResult.Invalid(parsed.error)
             is OneBotPayloadParseResult.Message -> parsed.event
+        }
+        // The host owns the current account policy, hosting and permission checks.
+        // Legacy QQ policy must not send notices or run commands on this path.
+        if (hostManaged || sink is PlatformInboundSourceAwareSink) {
+            if (verifiedAccountIdProvider() != event.accountId) return QqOneBotIngressResult.Ignored
+            val reservation = when (val result = deduplicator.reserve(event.eventKey, OneBotInboundSource.LIVE)) {
+                is QqEventDeduplicator.ReservationResult.Reserved -> result.reservation
+                QqEventDeduplicator.ReservationResult.Duplicate -> return QqOneBotIngressResult.Duplicate
+                QqEventDeduplicator.ReservationResult.Invalid ->
+                    return QqOneBotIngressResult.Invalid(OneBotPayloadError.MISSING_MESSAGE_ID)
+            }
+            val envelope = event.toEnvelope(
+                PlatformInboundProcessing.TRIGGER_AGENT,
+                if (event.conversationKind == OneBotConversationKind.PRIVATE) PlatformHistoryVisibility.PRIVATE
+                else PlatformHistoryVisibility.GROUP_MEMBER,
+            ).let {
+                if (event.senderId == event.accountId && isConfirmedEcho(event)) {
+                    it.copy(authorship = PlatformMessageAuthorship.AGENT_ECHO)
+                } else it
+            }
+            return try {
+                val result = mediaSources.withAcceptedEventSources(event) { sink.accept(envelope) }
+                when (result) {
+                    PlatformInboundResult.Accepted, PlatformInboundResult.Duplicate -> reservation.complete()
+                    is PlatformInboundResult.Rejected -> reservation.release()
+                }
+                QqOneBotIngressResult.Forwarded(result)
+            } catch (failure: Throwable) {
+                reservation.release()
+                throw failure
+            }
         }
         val reservation = when (val result = deduplicator.reserve(event.eventKey, OneBotInboundSource.LIVE)) {
             is QqEventDeduplicator.ReservationResult.Reserved -> result.reservation
@@ -112,13 +159,14 @@ internal class QqOneBotInboundAdapter(
         scope: OneBotHistoryScope,
         fallbackConfiguration: QqPlatformSettings,
         sink: PlatformInboundSink,
+        hostAuthorized: Boolean = false,
     ): QqOneBotIngressResult {
         if (record.source != OneBotInboundSource.BACKFILL ||
             record.canonicalConversationId != scope.canonicalConversationId ||
             record.event.accountId != scope.accountId
         ) return QqOneBotIngressResult.Dropped(QqInboundDropReason.NOT_ALLOWED)
         val configuration = currentSettingsProvider?.invoke() ?: fallbackConfiguration
-        if (!policy.allowsHistory(record.event, scope, configuration)) {
+        if (!hostAuthorized && !policy.allowsHistory(record.event, scope, configuration)) {
             return QqOneBotIngressResult.Dropped(QqInboundDropReason.NOT_ALLOWED)
         }
         val reservation = when (val result = deduplicator.reserve(record.event.eventKey, record.source)) {
@@ -367,7 +415,7 @@ internal class QqOneBotInboundAdapter(
         }
 
         return try {
-            val result = mediaSources.withEventSources(pending.event.mediaSources) {
+            val result = mediaSources.withAcceptedEventSources(pending.event) {
                 sink.accept(envelope)
             }
             when (result) {
@@ -424,13 +472,84 @@ internal data class PendingQqInbound(
     val reservation: QqEventDeduplicator.Reservation,
 )
 
-/** Media source locators exist only for the duration of synchronous App ingestion. */
-internal class QqMediaSourceRegistry {
+/** Live ingestion leases and short-lived, route-scoped locations for accepted events. */
+internal class QqMediaSourceRegistry(
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
     private val lock = Any()
     private val current = mutableMapOf<String, MutableList<LeasedSource>>()
+    private val retained = linkedMapOf<Pair<MessageRoute, String>, RetainedSource>()
+    private val expiryScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var expiryJob: Job? = null
+    private var generation = 0L
 
-    fun find(resourceId: String): OneBotMediaSource? = synchronized(lock) {
-        current[resourceId]?.lastOrNull()?.source
+    /** Unscoped reads are valid only while the host is copying the live event. */
+    fun find(resourceId: String, scope: MessageRoute? = null): OneBotMediaSource? = synchronized(lock) {
+        if (scope == null) return@synchronized current[resourceId]?.lastOrNull()?.source
+        expireLocked()
+        val route = scope.copy(installationIdentity = null)
+        retained[route to resourceId]?.source
+    }
+
+    fun clear() = synchronized(lock) {
+        generation++
+        current.clear()
+        retained.clear()
+        expiryJob?.cancel()
+        expiryJob = null
+    }
+
+    /** Retain locations briefly only after the host accepts the exact live event. */
+    suspend fun withAcceptedEventSources(
+        event: OneBotInboundEvent,
+        action: suspend () -> PlatformInboundResult,
+    ): PlatformInboundResult {
+        val startingGeneration = synchronized(lock) { generation }
+        val result = withEventSources(event.mediaSources, action)
+        if (result != PlatformInboundResult.Accepted) return result
+        val route = event.message.origin.copy(installationIdentity = null)
+        if (event.message.messageId.isNullOrBlank() || route.channelId != QQ_PLATFORM_ID ||
+            route.accountId != event.accountId
+        ) return result
+        synchronized(lock) {
+            if (generation != startingGeneration) return@synchronized
+            expireLocked()
+            val expires = nowMillis() + RETENTION_MILLIS
+            event.mediaSources.take(MAX_RETAINED_SOURCES).forEach { source ->
+                if (source.resourceId.length > 256 || (source.fileToken?.length ?: 0) > 1024 ||
+                    (source.downloadUrl?.length ?: 0) > 4096 || (source.displayName?.length ?: 0) > 256
+                ) return@forEach
+                val key = route to source.resourceId
+                retained.remove(key)
+                retained[key] = RetainedSource(source, expires)
+            }
+            while (retained.size > MAX_RETAINED_SOURCES) retained.remove(retained.keys.first())
+            scheduleExpiryLocked()
+        }
+        return result
+    }
+
+    private fun expireLocked() {
+        val now = nowMillis()
+        retained.entries.removeAll { it.value.expiresAt <= now }
+    }
+
+    private fun scheduleExpiryLocked() {
+        if (expiryJob != null || retained.isEmpty()) return
+        expiryJob = expiryScope.launch {
+            while (true) {
+                val wait = synchronized(lock) {
+                    expireLocked()
+                    val next = retained.values.minOfOrNull { it.expiresAt }
+                    if (next == null) {
+                        expiryJob = null
+                        return@launch
+                    }
+                    (next - nowMillis()).coerceAtLeast(1L)
+                }
+                delay(wait)
+            }
+        }
     }
 
     suspend fun <T> withEventSources(
@@ -461,4 +580,11 @@ internal class QqMediaSourceRegistry {
         val lease: Any,
         val source: OneBotMediaSource,
     )
+
+    private data class RetainedSource(val source: OneBotMediaSource, val expiresAt: Long)
+
+    private companion object {
+        const val RETENTION_MILLIS = 5 * 60 * 1000L
+        const val MAX_RETAINED_SOURCES = 128
+    }
 }

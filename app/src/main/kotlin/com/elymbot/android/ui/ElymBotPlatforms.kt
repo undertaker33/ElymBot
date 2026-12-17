@@ -56,8 +56,14 @@ import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.PlatformStartupStage
-import com.elymbot.core.contract.QqDirectoryResult
-import com.elymbot.core.contract.QqPlatformCommandSettings
+import com.elymbot.android.session.PlatformAdmissionRules
+import com.elymbot.android.session.PlatformRateLimitSettings
+import com.elymbot.android.session.PlatformRateLimitStrategy
+import com.elymbot.core.contract.QqPlatformRateLimitSettings
+import com.elymbot.core.contract.QqPlatformRateLimitStrategy
+import com.elymbot.android.session.toPlatformAdmissionRules
+import com.elymbot.core.contract.QqGroupMember
+import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
 import kotlinx.coroutines.delay
@@ -518,7 +524,11 @@ private fun PlatformBatchFeedbackBanner(
                     add(stringResource(res, name) to false)
                 }
                 is PlatformBatchActionOutcome.Failed -> {
-                    val reason = stringResource(outcome.reason.label)
+                    val reason = stringResource(
+                        if (result.action == PlatformBatchAction.Start && outcome.reason == PlatformUiFailure.InvalidBinding) {
+                            R.string.qq_type_required
+                        } else outcome.reason.label,
+                    )
                     val text = if (outcome.pluginId != null) {
                         stringResource(R.string.elym_platform_batch_failed, platformDisplayName(outcome.pluginId), reason)
                     } else {
@@ -599,15 +609,12 @@ internal fun QqPlatformPage(
     onPlugins: (() -> Unit)?,
     onEditRules: (() -> Unit)? = null,
     policyState: QqPlatformSettingsUiState? = null,
+    accountState: PlatformAccountUiState? = null,
 ) {
     var working by remember(sessionId) { mutableStateOf(false) }
     var failure by remember(sessionId) { mutableStateOf<PlatformUiActionResult.Rejected?>(null) }
     var accountSettings by remember(sessionId, current) { mutableStateOf(false) }
-    var chooseBinding by remember(sessionId) { mutableStateOf(false) }
-    var confirmation by remember(sessionId) { mutableStateOf<QqConfirmation?>(null) }
-    var editingSettings by remember(sessionId) { mutableStateOf<QqPlatformSettingsSnapshot?>(null) }
-    var settingsFailure by remember(sessionId) { mutableStateOf<PlatformUiFailure?>(null) }
-    var settingsRejection by remember(sessionId) { mutableStateOf<QqPlatformSettingsRejection?>(null) }
+    var confirmLogout by remember(sessionId, connection?.runtime?.accountId) { mutableStateOf(false) }
     var helpTopic by remember(sessionId) { mutableStateOf<QqHelpTopic?>(null) }
     val runtime = connection?.runtime
     val phase = runtime?.phase
@@ -617,11 +624,12 @@ internal fun QqPlatformPage(
         startupActive = runtime?.isShowingStartupProgress() == true,
     )
     val account = runtime?.accountId
-    val binding = connection?.ownerBinding
+    val selectedType = accountState?.let { live ->
+        live.policy?.settings?.type?.takeIf { it in live.supportedAccountTypes }
+    }
+    val ready = selectedType != null
     val platformPolicy = policyState?.takeIf { connection?.enabled == true && sessionId != null }
-    val availablePolicy = platformPolicy?.takeIf { it.available }
-    val policy = availablePolicy?.snapshot
-    val commandPolicy = availablePolicy?.commandSettings
+    val commandPolicy = accountState?.policy?.takeIf { ready && active }
     val autoLoginPolicy = platformPolicy?.autoLoginSettings
     fun act(request: suspend ElymBotUiService.(String) -> PlatformUiActionResult) {
         if (!current || sessionId == null || working || !active) return
@@ -636,8 +644,12 @@ internal fun QqPlatformPage(
             }
         }
     }
-    fun updateCommandPolicy(policy: QqPlatformCommandSettingsUiState, settings: QqPlatformCommandSettings) {
-        act { id -> updateQqPlatformCommandSettings(id, policy.installationIdentity, policy.snapshot.revision, settings) }
+    fun updateCommandPolicy(rules: PlatformAdmissionRules) {
+        val live = accountState ?: return
+        val policy = commandPolicy ?: return
+        act { id ->
+            savePlatformAccountSettings(id, live.installation, live.accountId, policy.revision, policy.settings.copy(rules = rules))
+        }
     }
     fun updateAutoLoginPolicy(policy: QqPlatformAutoLoginSettingsUiState, enabled: Boolean) {
         act { id -> updateQqAutoLoginSettings(id, policy.installationIdentity, policy.snapshot.revision, enabled) }
@@ -656,7 +668,18 @@ internal fun QqPlatformPage(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (current && active && sessionId != null) {
-                ListRow(stringResource(R.string.pa_settings), R.drawable.elym_sliders, { accountSettings = true })
+                val typeLabel = when (selectedType) {
+                    com.elymbot.core.contract.PlatformAccountType.SHARED -> R.string.pa_shared
+                    com.elymbot.core.contract.PlatformAccountType.BOT -> R.string.pa_bot
+                    null -> if (accountState == null) R.string.pa_unavailable else R.string.qq_type_required
+                }
+                ListRow(
+                    stringResource(R.string.pa_settings), R.drawable.elym_sliders, { accountSettings = true },
+                    subtitle = stringResource(typeLabel),
+                )
+                if (accountState?.capabilities?.identifiesHumanMessages == false) {
+                    Text(stringResource(R.string.qq_manual_only), color = Muted)
+                }
                 if (accountSettings) {
                     PlatformAccountSheet(
                         model, sessionId, QqPluginId, stringResource(R.string.pa_settings),
@@ -672,7 +695,7 @@ internal fun QqPlatformPage(
                         PlatformStartupProgressPanel(runtime = runtime)
                     }
                     runtime?.failure?.let { Text(stringResource(it.reason.label), color = Danger) }
-                    if (current && active && phase == PlatformRuntimePhase.WAITING_FOR_LOGIN) {
+                    if (current && active && ready && phase == PlatformRuntimePhase.WAITING_FOR_LOGIN) {
                         runtime.loginChallenge?.let { challenge ->
                             QqLoginQr(challenge, Modifier.align(Alignment.CenterHorizontally))
                         }
@@ -683,7 +706,7 @@ internal fun QqPlatformPage(
                     ) {
                         if (phase == null || phase == PlatformRuntimePhase.STOPPED ||
                             phase == PlatformRuntimePhase.FAILED && runtime.failure?.retryable == true) {
-                            Action(stringResource(R.string.elym_qq_start), { act { id -> startPlatform(id, QqPluginId) } }, primary = true, enabled = !working)
+                            Action(stringResource(R.string.elym_qq_start), { act { id -> startPlatform(id, QqPluginId) } }, primary = true, enabled = ready && !working)
                         }
                         if (phase == PlatformRuntimePhase.WAITING_FOR_LOGIN) {
                             val loginLabel = if (runtime?.isQqManualLoginWait == true) {
@@ -691,11 +714,11 @@ internal fun QqPlatformPage(
                             } else {
                                 R.string.elym_qq_refresh_login
                             }
-                            Action(stringResource(loginLabel), { act { id -> refreshPlatformLogin(id, QqPluginId) } }, enabled = !working)
+                            Action(stringResource(loginLabel), { act { id -> refreshPlatformLogin(id, QqPluginId) } }, enabled = ready && !working)
                         }
                         if (account != null && (phase == PlatformRuntimePhase.CONNECTED || phase == PlatformRuntimePhase.FAILED)) {
-                            Action(stringResource(R.string.elym_qq_reconnect), { act { id -> reconnectPlatform(id, QqPluginId) } }, enabled = !working)
-                            Action(stringResource(R.string.elym_qq_logout), { confirmation = QqConfirmation.Logout }, enabled = !working)
+                            Action(stringResource(R.string.elym_qq_reconnect), { act { id -> reconnectPlatform(id, QqPluginId) } }, enabled = ready && !working)
+                            Action(stringResource(R.string.elym_qq_logout), { confirmLogout = true }, enabled = !working)
                         }
                         if (phase != null && phase != PlatformRuntimePhase.STOPPED && phase != PlatformRuntimePhase.STOPPING) {
                             Action(stringResource(R.string.elym_qq_stop), { act { id -> stopPlatform(id, QqPluginId) } }, enabled = !working)
@@ -704,73 +727,34 @@ internal fun QqPlatformPage(
                     if (!active && onPlugins != null) Action(stringResource(R.string.elym_faq_open_plugins), onPlugins)
                 }
             }
-            if (binding != null || active && account != null && phase == PlatformRuntimePhase.CONNECTED) {
-                Section(
-                    title = stringResource(R.string.elym_qq_binding),
-                    scopeBadge = { RuleScopeBadge(qqOnly = false) },
-                    helpAction = {
-                        helpTopic = QqHelpTopic(R.string.elym_qq_binding, R.string.elym_help_owner_binding, false)
-                    },
-                ) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (binding != null) {
-                            Text(stringResource(R.string.elym_qq_binding_values, binding.accountId, binding.userId), color = Ink)
-                            if (!binding.activeInstallation) Text(stringResource(R.string.elym_qq_binding_inactive), color = Muted)
-                        }
-                        val canBind = active && account != null && phase == PlatformRuntimePhase.CONNECTED
-                        val canUnbind = binding != null && active
-                        if (canBind || canUnbind) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                if (canBind) {
-                                    Action(stringResource(R.string.elym_qq_bind), { chooseBinding = true }, primary = true, enabled = !working)
-                                }
-                                if (canUnbind) {
-                                    Action(stringResource(R.string.elym_qq_unbind), { confirmation = QqConfirmation.Unbind }, enabled = !working)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (policy != null || commandPolicy != null || autoLoginPolicy != null) Section(stringResource(R.string.elym_qq_rules)) {
-                if (policy != null) {
-                    ListRow(stringResource(R.string.elym_qq_edit_rules), R.drawable.elym_sliders, {
-                        if (!current) return@ListRow
-                        if (onEditRules != null) {
-                            onEditRules()
-                        } else {
-                            settingsFailure = null
-                            settingsRejection = null
-                            editingSettings = policy
-                        }
-                    })
+            val editRules = onEditRules?.takeIf { current && active && ready }
+            if (editRules != null || commandPolicy != null || autoLoginPolicy != null) Section(stringResource(R.string.elym_qq_rules)) {
+                if (editRules != null) {
+                    ListRow(stringResource(R.string.elym_qq_edit_rules), R.drawable.elym_sliders, editRules)
                 }
                 if (commandPolicy != null || autoLoginPolicy != null) {
-                    if (policy != null) HorizontalDivider(color = Line)
+                    if (editRules != null) HorizontalDivider(color = Line)
                     Column(Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
                         if (commandPolicy != null) {
-                            val settings = commandPolicy.snapshot.settings
-                            PolicySwitch(
-                                R.string.elym_qq_plugin_commands_admin_only,
-                                settings.pluginCommandsAdminOnlyEnabled,
-                                enabled = current && !working,
-                            ) { checked ->
-                                updateCommandPolicy(commandPolicy, settings.copy(pluginCommandsAdminOnlyEnabled = checked))
+                            val rules = commandPolicy.settings.rules
+                            PolicySwitch(R.string.qq_commands_enabled, rules.commandsTrigger, enabled = current && !working) {
+                                updateCommandPolicy(rules.copy(commandsTrigger = it))
                             }
                             HorizontalDivider(color = Line)
                             PolicySwitch(
+                                R.string.elym_qq_plugin_commands_admin_only,
+                                rules.commandsAdminOnly,
+                                enabled = current && !working && rules.commandsTrigger,
+                            ) { updateCommandPolicy(rules.copy(commandsAdminOnly = it)) }
+                            HorizontalDivider(color = Line)
+                            PolicySwitch(
                                 label = R.string.elym_qq_reply_permission_denied,
-                                checked = settings.replyWhenPermissionDenied,
-                                enabled = current && !working,
+                                checked = rules.replyWhenPermissionDenied,
+                                enabled = current && !working && rules.commandsTrigger,
                                 helpAction = {
                                     helpTopic = QqHelpTopic(R.string.elym_qq_reply_permission_denied, R.string.elym_help_cmd_deny, false)
                                 },
-                            ) { checked ->
-                                updateCommandPolicy(commandPolicy, settings.copy(replyWhenPermissionDenied = checked))
-                            }
+                            ) { updateCommandPolicy(rules.copy(replyWhenPermissionDenied = it)) }
                         }
                         if (commandPolicy != null && autoLoginPolicy != null) {
                             HorizontalDivider(color = Line)
@@ -789,98 +773,19 @@ internal fun QqPlatformPage(
             }
         }
     }
-    editingSettings?.takeIf { current && policy != null && sessionId != null }?.let { original ->
-        val id = checkNotNull(sessionId)
-        QqPolicyEditor(
-            original = original,
-            busy = working,
-            failure = settingsFailure,
-            dismiss = { editingSettings = null },
-            rejection = settingsRejection,
-            loadFriends = { model.service.listQqFriends(id) },
-            loadGroups = { model.service.listQqGroups(id) },
-            loadGroupMembers = { groupId -> model.service.listQqGroupMembers(id, groupId) },
-        ) { revision, draft ->
-            settingsFailure = null
-            settingsRejection = null
-            working = true
-            try {
-                val result = model.service.updateQqPlatformSettings(id, revision, draft)
-                when (result) {
-                    is QqPlatformSettingsUiResult.Saved -> {
-                        if (editingSettings != null) editingSettings = result.snapshot
-                    }
-                    is QqPlatformSettingsUiResult.Conflict -> {
-                        editingSettings = result.current
-                        settingsFailure = PlatformUiFailure.SettingsConflict
-                    }
-                    is QqPlatformSettingsUiResult.Rejected -> {
-                        settingsFailure = result.reason
-                        settingsRejection = result.rejection
-                    }
-                }
-                result
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                settingsFailure = PlatformUiFailure.RuntimeFailure
-                QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.RuntimeFailure)
-            } finally {
-                working = false
-            }
-        }
-    }
-    if (current && active && account != null && sessionId != null && chooseBinding) {
-        val activeSession = checkNotNull(sessionId)
-        var userId by remember(account) { mutableStateOf("") }
-        var friendsResult by remember(account) { mutableStateOf<QqDirectoryResult?>(null) }
-        LaunchedEffect(account, activeSession) {
-            friendsResult = runCatching { model.service.listQqFriends(activeSession) }.getOrNull()
-        }
-        val candidates = (friendsResult as? QqDirectoryResult.Available)?.entries.orEmpty()
-        Sheet(stringResource(R.string.elym_qq_bind), { if (!working) chooseBinding = false }) {
-            Text(stringResource(R.string.elym_qq_account, account), color = Ink)
-            Field(stringResource(R.string.elym_qq_binding_user), userId, { userId = it.filter(Char::isDigit).take(20) })
-            if (candidates.isNotEmpty()) {
-                Group {
-                    candidates.take(12).forEachIndexed { index, entry ->
-                        if (index > 0) HorizontalDivider(color = Line)
-                        val displayName = entry.name?.takeIf { it.isNotBlank() } ?: entry.id
-                        val subtitle = entry.id.takeIf { displayName != entry.id }
-                        DirectoryCandidateRow(
-                            primary = displayName,
-                            secondary = subtitle,
-                            checked = userId == entry.id,
-                            onToggle = { userId = entry.id },
-                        )
-                    }
-                }
-            }
-            Action(stringResource(R.string.elym_qq_bind), {
-                val selectedUser = userId
-                chooseBinding = false
-                act { id -> bindQqOwnerPrivate(id, account, selectedUser) }
-            }, primary = true, enabled = !working && userId.isNotBlank())
-        }
-    }
-    confirmation?.takeIf { current && active }?.let { requested ->
+    if (confirmLogout && current && active) {
         ElymDialog(
-            onDismissRequest = { confirmation = null },
-            title = stringResource(requested.label),
-            message = if (requested == QqConfirmation.Logout) stringResource(R.string.elym_qq_logout_effect) else null,
-            confirmLabel = stringResource(requested.label),
+            onDismissRequest = { confirmLogout = false },
+            title = stringResource(R.string.elym_qq_logout),
+            message = stringResource(R.string.elym_qq_logout_effect),
+            confirmLabel = stringResource(R.string.elym_qq_logout),
             onConfirm = {
-                confirmation = null
-                act { id ->
-                    when (requested) {
-                        QqConfirmation.Logout -> logoutPlatform(id, QqPluginId)
-                        QqConfirmation.Unbind -> unbindQqOwnerPrivate(id)
-                    }
-                }
+                confirmLogout = false
+                act { id -> logoutPlatform(id, QqPluginId) }
             },
             confirmDanger = true,
             dismissLabel = stringResource(R.string.elym_cancel),
-            onDismissAction = { confirmation = null },
+            onDismissAction = { confirmLogout = false },
         )
     }
     failure?.takeIf { current }?.let { rejected ->
@@ -896,7 +801,7 @@ internal fun QqPlatformPage(
             Reason.ACCESS_DENIED -> stringResource(R.string.elym_qq_login_access_denied)
             Reason.REJECTED -> stringResource(R.string.elym_qq_login_request_rejected)
             Reason.UNKNOWN -> stringResource(R.string.elym_qq_login_outcome_unknown)
-            null -> stringResource(rejected.reason.label)
+            null -> stringResource(if (rejected.reason == PlatformUiFailure.InvalidBinding) R.string.qq_type_required else rejected.reason.label)
         }
         ElymDialog(
             onDismissRequest = { failure = null },
@@ -922,13 +827,11 @@ internal fun QqRulesScreen(
     connection: PlatformConnectionState?,
     current: Boolean,
     back: () -> Unit,
-    policyState: QqPlatformSettingsUiState?,
+    accountState: PlatformAccountUiState?,
 ) {
-    val availablePolicy = policyState?.takeIf { it.available }
-    val snapshot = availablePolicy?.snapshot
-
-    if (snapshot == null || sessionId == null || connection?.enabled != true ||
-        connection.availability == PlatformAvailability.NotInstalled
+    val policy = accountState?.policy
+    if (accountState == null || policy == null || sessionId == null || connection?.enabled != true ||
+        connection.availability != PlatformAvailability.Active
     ) {
         Column(Modifier.fillMaxSize()) {
             Row(
@@ -943,8 +846,9 @@ internal fun QqRulesScreen(
         return
     }
 
-    key(sessionId, availablePolicy.commandSettings?.installationIdentity) {
-        var original by remember { mutableStateOf(snapshot) }
+    key(sessionId, accountState.installation, accountState.accountId) {
+        var original by remember { mutableStateOf(policy.settings.rules.qqSnapshot(policy.revision)) }
+        val latest by rememberUpdatedState(accountState)
         var working by remember { mutableStateOf(false) }
         var failure by remember { mutableStateOf<PlatformUiFailure?>(null) }
         var rejection by remember { mutableStateOf<QqPlatformSettingsRejection?>(null) }
@@ -963,7 +867,26 @@ internal fun QqRulesScreen(
                 rejection = null
                 working = true
                 try {
-                    val result = model.service.updateQqPlatformSettings(sessionId, revision, draft)
+                    val previous = policy.settings.rules
+                    val rules = draft.toPlatformAdmissionRules().copy(
+                        commandsTrigger = previous.commandsTrigger,
+                        commandsAdminOnly = previous.commandsAdminOnly,
+                        replyWhenPermissionDenied = previous.replyWhenPermissionDenied,
+                        groupMentionTriggers = previous.groupMentionTriggers,
+                        communityUsers = previous.communityUsers,
+                    )
+                    val saved = model.service.savePlatformAccountSettings(
+                        sessionId, accountState.installation, accountState.accountId, revision, policy.settings.copy(rules = rules),
+                    )
+                    val result = when (saved) {
+                        PlatformUiActionResult.Completed -> QqPlatformSettingsUiResult.Saved(QqPlatformSettingsSnapshot(revision + 1, draft))
+                        is PlatformUiActionResult.Rejected -> {
+                            val live = latest.policy
+                            if (saved.reason == PlatformUiFailure.SettingsConflict && live != null && live.revision != revision) {
+                                QqPlatformSettingsUiResult.Conflict(live.settings.rules.qqSnapshot(live.revision))
+                            } else QqPlatformSettingsUiResult.Rejected(saved.reason)
+                        }
+                    }
                     when (result) {
                         is QqPlatformSettingsUiResult.Saved -> original = result.snapshot
                         is QqPlatformSettingsUiResult.Conflict -> {
@@ -1176,10 +1099,6 @@ internal val PlatformStartupStage.labelRes: Int get() = when (this) {
     PlatformStartupStage.CONNECTING -> R.string.elym_qq_stage_connecting
 }
 
-private enum class QqConfirmation(val label: Int) {
-    Logout(R.string.elym_qq_logout), Unbind(R.string.elym_qq_unbind),
-}
-
 private val PlatformRuntimeState.isQqManualLoginWait: Boolean
     get() = phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && progressPercent == null && loginChallenge == null
 
@@ -1231,3 +1150,37 @@ internal val PlatformRuntimePhase?.platformLabel: Int get() = when (this) {
         PlatformRuntimePhase.STOPPING -> R.string.elym_platform_stopping
         PlatformRuntimePhase.FAILED -> R.string.pa_failed
     }
+
+private fun PlatformAdmissionRules.qqSnapshot(revision: Long) = QqPlatformSettingsSnapshot(
+    revision,
+    QqPlatformSettings(
+        commandAliases = commandAliases,
+        privateRateLimit = privateRateLimit?.qqRateLimit(),
+        groupRateLimit = groupRateLimit?.qqRateLimit(),
+        ignoreAtAllEventEnabled = !groupMentionAllTriggers,
+        whitelistEnabled = whitelistEnabled,
+        allowedUserIds = users,
+        allowedPrivateUserIds = privateUsers,
+        allowedGroupIds = groups.mapTo(mutableSetOf()) { it.removePrefix("group:") },
+        allowedGroupMembers = groupMembers.mapTo(mutableSetOf()) { QqGroupMember(it.actorId, it.groupId.removePrefix("group:")) },
+        adminUserIds = administrators,
+        adminPrivateBypassWhitelistEnabled = administratorPrivateBypass,
+        adminGroupBypassWhitelistEnabled = administratorGroupBypass,
+        publicGroupHistoryGroupIds = publicGroupHistory.mapTo(mutableSetOf()) { it.removePrefix("group:") },
+        privateChatRequiresWakeWord = privateWakeRequired,
+        wakeWords = wakeWords,
+        wakeWordsAdminOnlyEnabled = administratorWakeOnly,
+        replyOnAtOnlyEnabled = mentionOnlyTriggers,
+        keywordDetectionEnabled = blockedPatterns.isNotEmpty(),
+        keywordPatterns = blockedPatterns,
+    ),
+)
+
+private fun PlatformRateLimitSettings.qqRateLimit() = QqPlatformRateLimitSettings(
+    windowMillis, maxMessages,
+    when (strategy) {
+        PlatformRateLimitStrategy.DROP -> QqPlatformRateLimitStrategy.DROP
+        PlatformRateLimitStrategy.STASH -> QqPlatformRateLimitStrategy.STASH
+    },
+    maxStashedMessages, maxStashAgeMillis,
+)

@@ -1,5 +1,6 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PlatformLoginException
 import com.elymbot.core.contract.PlatformLoginException.Reason
 import com.elymbot.core.contract.PlatformGuestProcess
@@ -156,9 +157,11 @@ class QqPlatformRuntimeMonitorTest {
             loginApiOverride = api,
             oneBotPortOverride = freeLoopbackPort(),
             preparationNowNanos = clock::get,
+            loginNowNanos = clock::get,
         )
         suspend fun nextStatus() {
             val before = statusCalls.get()
+            clock.addAndGet(2_000_000_000L)
             assertTrue(host.emitNetworkRestored())
             withTimeout(TEST_TIMEOUT_MILLIS) { while (statusCalls.get() <= before) delay(10) }
             delay(100)
@@ -318,6 +321,7 @@ class QqPlatformRuntimeMonitorTest {
         val releaseVerification = CompletableDeferred<Unit>()
         val heldSend = CompletableDeferred<Unit>()
         val holdNextSend = AtomicBoolean(false)
+        val received = CompletableDeferred<Unit>()
         var client: TestWebSocketClient? = null
         var responder: Job? = null
         fun respond(connection: TestWebSocketClient, holdVerification: Boolean) = launch(Dispatchers.IO) {
@@ -357,7 +361,10 @@ class QqPlatformRuntimeMonitorTest {
             }
         }
         try {
-            handle.start(TestRuntimeHost(), acceptingSink())
+            handle.start(TestRuntimeHost(), PlatformInboundSink {
+                received.complete(Unit)
+                PlatformInboundResult.Accepted
+            })
             val first = withContext(Dispatchers.IO) { TestWebSocketClient.connect(port) }
             client = first
             responder = respond(first, false)
@@ -367,12 +374,13 @@ class QqPlatformRuntimeMonitorTest {
             val settings = handle.settings.value
             handle.updateSettings(settings.revision, settings.settings.copy(allowedPrivateUserIds = setOf("2000"), adminUserIds = setOf("2000")))
             val request = PlatformOutboundMessage(
-                MessageRoute("qq", "private:2000", TEST_ACCOUNT_ID, "2000"),
+                MessageRoute("qq", "private:2000", TEST_ACCOUNT_ID, "2000", scene = PlatformMessageScene.PRIVATE),
                 listOf(AgentMessageSegment.Text("synthetic")),
             )
             assertTrue(handle.send(request) is PlatformDeliveryResult.Delivered)
             first.sendText("""{"post_type":"message","message_type":"private","self_id":"$TEST_ACCOUNT_ID","user_id":"2000","message_id":"99","message":[{"type":"text","data":{"text":"/op 3000"}}]}""")
-            withTimeout(TEST_TIMEOUT_MILLIS) { while (sends.get() < 2) delay(20) }
+            withTimeout(TEST_TIMEOUT_MILLIS) { received.await() }
+            assertEquals(1, sends.get())
             holdNextSend.set(true)
             val uncertain = async { handle.send(request) }
             withTimeout(TEST_TIMEOUT_MILLIS) { heldSend.await() }
@@ -384,15 +392,15 @@ class QqPlatformRuntimeMonitorTest {
             withTimeout(TEST_TIMEOUT_MILLIS) { heldVerification.await() }
             assertTrue(handle.send(request) is PlatformDeliveryResult.Failed)
             delay(150)
-            assertEquals(3, sends.get())
+            assertEquals(2, sends.get())
             releaseVerification.complete(Unit)
             withTimeout(TEST_TIMEOUT_MILLIS) {
                 handle.state.first { it.phase == PlatformRuntimePhase.CONNECTED && it.accountId == TEST_ACCOUNT_ID }
             }
             delay(150)
-            assertEquals(3, sends.get())
+            assertEquals(2, sends.get())
             assertTrue(handle.send(request) is PlatformDeliveryResult.Delivered)
-            assertEquals(4, sends.get())
+            assertEquals(3, sends.get())
         } finally {
             releaseVerification.complete(Unit)
             client?.close()

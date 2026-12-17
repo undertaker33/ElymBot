@@ -82,6 +82,7 @@ internal class QqOneBotBackfillBridge(
                             scope = mapped.scope,
                             fallbackConfiguration = currentSettingsProvider(),
                             sink = scopedSink,
+                            hostAuthorized = true,
                         )
                         submittedRecordCount += 1
                     }

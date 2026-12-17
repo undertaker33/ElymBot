@@ -11,6 +11,8 @@ import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.QqPlatformSettings
+import com.elymbot.core.contract.QqPlatformRateLimitSettings
+import com.elymbot.core.contract.QqPlatformRateLimitStrategy
 import com.elymbot.core.contract.ToolInstallationIdentity
 
 /** All identities here come from the host's live installation, binding and event verification. */
@@ -48,6 +50,12 @@ data class PlatformAdmissionRules(
     val mentionOnlyTriggers: Boolean = true,
     val commandsTrigger: Boolean = false,
     val blockedPatterns: List<String> = emptyList(),
+    val groupMentionAllTriggers: Boolean = false,
+    val privateRateLimit: PlatformRateLimitSettings? = null,
+    val groupRateLimit: PlatformRateLimitSettings? = null,
+    val commandAliases: Map<String, String> = emptyMap(),
+    val commandsAdminOnly: Boolean = true,
+    val replyWhenPermissionDenied: Boolean = false,
 )
 
 data class PlatformGroupMember(val groupId: String, val actorId: String)
@@ -69,6 +77,19 @@ internal fun QqPlatformSettings.toPlatformAdmissionRules(): PlatformAdmissionRul
     mentionOnlyTriggers = replyOnAtOnlyEnabled,
     commandsTrigger = true,
     blockedPatterns = if (keywordDetectionEnabled) keywordPatterns else emptyList(),
+    groupMentionAllTriggers = !ignoreAtAllEventEnabled,
+    privateRateLimit = privateRateLimit?.toPlatformRateLimit(),
+    groupRateLimit = groupRateLimit?.toPlatformRateLimit(),
+    commandAliases = commandAliases,
+)
+
+private fun QqPlatformRateLimitSettings.toPlatformRateLimit() = PlatformRateLimitSettings(
+    windowMillis, maxMessages,
+    when (strategy) {
+        QqPlatformRateLimitStrategy.DROP -> PlatformRateLimitStrategy.DROP
+        QqPlatformRateLimitStrategy.STASH -> PlatformRateLimitStrategy.STASH
+    },
+    maxStashedMessages, maxStashAgeMillis,
 )
 
 internal enum class PlatformActorKind {
@@ -155,7 +176,9 @@ internal fun platformAdmission(
     if (source == PlatformInboundSource.BACKFILL) {
         return if (scene == PlatformMessageScene.PRIVATE || publicHistory) context else reject.copy(actor = kind)
     }
-    val mentioned = message.segments.any { it is AgentMessageSegment.Mention && it.accountId == account }
+    val mentioned = message.segments.any { it is AgentMessageSegment.Mention && !it.all && it.accountId == account }
+    val mentionedAll = scene == PlatformMessageScene.GROUP && rules.groupMentionAllTriggers &&
+        message.segments.any { it is AgentMessageSegment.Mention && it.all }
     val text = message.segments.filterIsInstance<AgentMessageSegment.Text>().joinToString("") { it.value }
     val command = rules.commandsTrigger && text.trimStart().startsWith("/")
     val hasOtherContent = message.segments.any {
@@ -177,7 +200,7 @@ internal fun platformAdmission(
     } == true
     val trigger = when (scene) {
         PlatformMessageScene.PRIVATE -> !rules.privateWakeRequired || wake || command
-        PlatformMessageScene.GROUP -> (rules.groupMentionTriggers && mentioned &&
+        PlatformMessageScene.GROUP -> (rules.groupMentionTriggers && (mentioned || mentionedAll) &&
             (rules.mentionOnlyTriggers || hasOtherContent)) || wake || command
         PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION -> mentioned || directCommunityReply
         else -> false

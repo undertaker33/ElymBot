@@ -7,6 +7,7 @@ import com.elymbot.android.data.StoredAsset
 import com.elymbot.core.contract.MediaResourceReference
 import com.elymbot.core.contract.PlatformMediaReadResult
 import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.ToolInstallationIdentity
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
@@ -29,6 +30,7 @@ internal class PlatformInboundMediaReader(private val assets: PrivateAssetStore)
     suspend fun copyImage(
         handle: PlatformPluginHandle,
         reference: MediaResourceReference,
+        runtimeIdentity: ToolInstallationIdentity,
         maxBytes: Long,
         stillAuthorized: suspend () -> Boolean,
     ): PlatformInboundImageResult {
@@ -46,7 +48,8 @@ internal class PlatformInboundMediaReader(private val assets: PrivateAssetStore)
                     authorizedBeforeCopy = false
                     PlatformMediaReadResult.Failed
                 } else {
-                    handle.copyMedia(reference, output, maxBytes)
+                    val runtimeReference = reference.copy(scope = reference.scope?.copy(installationIdentity = runtimeIdentity))
+                    handle.copyMedia(runtimeReference, output, maxBytes)
                 }
             }
             if (imported is PlatformAssetImportResult.Stored) {

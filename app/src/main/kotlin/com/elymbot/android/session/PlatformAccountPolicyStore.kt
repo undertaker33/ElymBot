@@ -58,6 +58,17 @@ private fun encodeSettings(settings: PlatformAccountSettings): JsonObject = buil
     put("adminPrivate", r.administratorPrivateBypass); put("adminGroup", r.administratorGroupBypass)
     put("privateWake", r.privateWakeRequired); put("adminWake", r.administratorWakeOnly)
     put("groupMention", r.groupMentionTriggers); put("mentionOnly", r.mentionOnlyTriggers); put("commands", r.commandsTrigger)
+    put("groupMentionAll", r.groupMentionAllTriggers)
+    put("commandsAdminOnly", r.commandsAdminOnly)
+    put("replyWhenPermissionDenied", r.replyWhenPermissionDenied)
+    put("commandAliases", buildJsonObject { r.commandAliases.forEach { (alias, command) -> put(alias, command) } })
+    fun rate(value: PlatformRateLimitSettings?): JsonElement = value?.let {
+        buildJsonObject {
+            put("window", it.windowMillis); put("max", it.maxMessages); put("strategy", it.strategy.name)
+            put("stash", it.maxStashedMessages); put("age", it.maxStashAgeMillis)
+        }
+    } ?: JsonNull
+    put("privateRate", rate(r.privateRateLimit)); put("groupRate", rate(r.groupRateLimit))
     val h = settings.hosting
     put("hosting", buildJsonObject {
         put("mode", h.mode.name); put("manual", h.manualEnabled); put("start", h.windowStart.toString())
@@ -79,6 +90,11 @@ private fun decodeSettings(value: String): PlatformAccountSettings {
     fun strings(key: String) = o.getValue(key).jsonArray.map { it.jsonPrimitive.content }
     val h = o.getValue("hosting").jsonObject
     fun hs(key: String) = h.getValue(key).jsonPrimitive.content
+    fun rate(key: String): PlatformRateLimitSettings? = (o[key] as? JsonObject)?.let {
+        fun field(name: String) = it.getValue(name).jsonPrimitive
+        PlatformRateLimitSettings(field("window").long, field("max").int,
+            PlatformRateLimitStrategy.valueOf(field("strategy").content), field("stash").int, field("age").long)
+    }
     return PlatformAccountSettings(
         PlatformAccountType.valueOf(s("type")),
         PlatformAdmissionRules(
@@ -90,6 +106,13 @@ private fun decodeSettings(value: String): PlatformAccountSettings {
             publicGroupHistory = strings("publicGroups").toSet(), privateWakeRequired = b("privateWake"),
             wakeWords = strings("wake"), administratorWakeOnly = b("adminWake"), groupMentionTriggers = b("groupMention"),
             mentionOnlyTriggers = b("mentionOnly"), commandsTrigger = b("commands"), blockedPatterns = strings("blocked"),
+            groupMentionAllTriggers = (o["groupMentionAll"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            commandsAdminOnly = (o["commandsAdminOnly"] as? JsonPrimitive)?.booleanOrNull ?: true,
+            replyWhenPermissionDenied = (o["replyWhenPermissionDenied"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            commandAliases = (o["commandAliases"] as? JsonObject)?.mapNotNull { (alias, command) ->
+                (command as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { alias to it }
+            }?.toMap().orEmpty(),
+            privateRateLimit = rate("privateRate"), groupRateLimit = rate("groupRate"),
         ),
         PlatformHostingSettings(PlatformHostingMode.valueOf(hs("mode")), h.getValue("manual").jsonPrimitive.boolean,
             LocalTime.parse(hs("start")), LocalTime.parse(hs("end")), ZoneId.of(hs("zone")),

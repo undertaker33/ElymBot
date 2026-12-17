@@ -2145,7 +2145,7 @@ private fun safeToolTraceIdentifier(value: String): String? {
 
 /** Structured platform material is presented as data, preserving its type and order. */
 private fun AgentMessageSegment.describeForModel(): String = when (this) {
-    is AgentMessageSegment.Mention -> "[Mention: ${accountId}; display: ${displayName.orEmpty()}] "
+    is AgentMessageSegment.Mention -> if (all) "[Mention all] " else "[Mention: ${accountId}; display: ${displayName.orEmpty()}] "
     is AgentMessageSegment.Emoji -> "[Emoji: ${code}; display: ${displayName.orEmpty()}] "
     is AgentMessageSegment.Link -> "[Link: ${url}; title: ${title.orEmpty()}] "
     is AgentMessageSegment.Card -> "[Card: ${title}; URL: ${url.orEmpty()}; ${description.orEmpty()}] "

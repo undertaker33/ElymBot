@@ -616,13 +616,13 @@ class PlatformHostSafetyTest {
         val deniedHandle = RecordingPlatformHandle(imageBytes, "application/octet-stream")
 
         try {
-            val denied = reader.copyImage(deniedHandle, reference, maxBytes = 1024) { authorized }
+            val denied = reader.copyImage(deniedHandle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), maxBytes = 1024) { authorized }
             assertEquals(PlatformInboundImageResult.Unauthorized, denied)
             assertEquals(0, deniedHandle.copyCalls)
 
             val authorizationChecks = AtomicInteger()
             val revokedBeforeCopyHandle = RecordingPlatformHandle(imageBytes, "application/octet-stream")
-            val revokedBeforeCopy = reader.copyImage(revokedBeforeCopyHandle, reference, maxBytes = 1024) {
+            val revokedBeforeCopy = reader.copyImage(revokedBeforeCopyHandle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), maxBytes = 1024) {
                 authorizationChecks.incrementAndGet() == 1
             }
             assertEquals(PlatformInboundImageResult.Unauthorized, revokedBeforeCopy)
@@ -633,14 +633,14 @@ class PlatformHostSafetyTest {
             val revokingHandle = RecordingPlatformHandle(imageBytes, "application/octet-stream") {
                 authorized = false
             }
-            val revokedDuringCopy = reader.copyImage(revokingHandle, reference, maxBytes = 1024) { authorized }
+            val revokedDuringCopy = reader.copyImage(revokingHandle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), maxBytes = 1024) { authorized }
             assertEquals(PlatformInboundImageResult.Unauthorized, revokedDuringCopy)
             assertEquals(1, revokingHandle.copyCalls)
             assertEquals(0, root.walkTopDown().count { it.isFile })
 
             authorized = true
             val permittedHandle = RecordingPlatformHandle(imageBytes, "application/octet-stream")
-            val permitted = reader.copyImage(permittedHandle, reference, maxBytes = 1024) { authorized }
+            val permitted = reader.copyImage(permittedHandle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), maxBytes = 1024) { authorized }
             assertTrue(permitted is PlatformInboundImageResult.Stored)
             assertEquals("image/png", (permitted as PlatformInboundImageResult.Stored).mediaType)
             permitted.asset.referenceLease?.close()
@@ -666,7 +666,7 @@ class PlatformHostSafetyTest {
 
         try {
             val read = launch {
-                reader.copyImage(handle, reference, maxBytes = 1024) {
+                reader.copyImage(handle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), maxBytes = 1024) {
                     if (authorizationChecks.incrementAndGet() <= 2) {
                         true
                     } else {

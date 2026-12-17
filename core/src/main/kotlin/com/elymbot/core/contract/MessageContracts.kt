@@ -48,7 +48,12 @@ sealed interface AgentMessageSegment {
     data class File(val resource: MediaResourceReference) : AgentMessageSegment
 
     /** A real platform mention. A display name alone never identifies the recipient. */
-    data class Mention(val accountId: String, val displayName: String? = null) : AgentMessageSegment
+    data class Mention(
+        val accountId: String,
+        val displayName: String? = null,
+        /** A platform-provided mention of all members, valid only in a group. */
+        val all: Boolean = false,
+    ) : AgentMessageSegment
 
     data class Emoji(val code: String, val displayName: String? = null) : AgentMessageSegment
 

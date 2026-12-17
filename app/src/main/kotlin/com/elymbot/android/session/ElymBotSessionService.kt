@@ -191,6 +191,9 @@ import com.elymbot.core.contract.QqAutoLoginSettingsSnapshot
 import com.elymbot.core.contract.QqAutoLoginSettingsUpdateResult
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsHandle
+import com.elymbot.core.contract.PlatformCommandParser
+import com.elymbot.core.contract.PlatformCommandParseResult
+import com.elymbot.core.contract.PlatformCommandAllowlistTarget
 import com.elymbot.core.contract.QqAccountScopedSettingsHandle
 import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
@@ -2271,11 +2274,11 @@ class ElymBotSessionService internal constructor(
     }
 
     override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult =
-        platformAction(sessionId, pluginId, fallback = PlatformUiFailure.LoginFailed) { handle -> handle.refreshLogin() }
+        platformAction(sessionId, pluginId, requireSelectedType = true, fallback = PlatformUiFailure.LoginFailed) { handle -> handle.refreshLogin() }
 
     override suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
         awaitScheduledServiceReady()
-        val result = platformAction(sessionId, pluginId, markRunning = true) { handle -> handle.reconnect() }
+        val result = platformAction(sessionId, pluginId, markRunning = true, requireSelectedType = true) { handle -> handle.reconnect() }
         if (result == PlatformUiActionResult.Completed) {
             signalPlatformChanged()
             drainPlatformOutbox()
@@ -2730,19 +2733,17 @@ class ElymBotSessionService internal constructor(
                         if (pluginId == QQ_PLATFORM_ID &&
                             (handle.platformId != QQ_PLATFORM_ID || handle !is QqPlatformSettingsHandle)
                         ) return@withActivePluginHandle false
+                        val stable = stablePlatformIdentity(identity) ?: return@withActivePluginHandle false
+                        failure = PlatformUiFailure.InvalidBinding
+                        val selectedType = platformPolicies.read(stable, "")?.settings?.type
+                            ?: return@withActivePluginHandle false
+                        if (selectedType !in handle.capabilities.accountTypes) return@withActivePluginHandle false
+                        failure = PlatformUiFailure.RuntimeFailure
                         runtimeState = handle.state
                         failure = PlatformUiFailure.RuntimeFailure
                         if (handle.state.value.phase !in PLATFORM_START_IN_PROGRESS_PHASES) {
-                            val historyScopes = (handle as? QqPlatformSettingsHandle)
-                                ?.takeIf { pluginId == QQ_PLATFORM_ID }
-                                ?.let { settings ->
-                                    QqHistoryScopeResolver(
-                                        identity, repository.database, manager::isActive, handle.state,
-                                        settings.settings,
-                                        accountScopedSettings = settings is QqAccountScopedSettingsHandle,
-                                        inboundPolicyAllows = ::inboundPolicyAllows,
-                                    )
-                                }
+                            val historyScopes = PlatformHistoryScopeResolver(stable, handle.platformId, repository.database,
+                                platformPolicies, handle.state, ::stablePlatformActive)
                             handle.start(
                                 runtimeHost = AppPlatformRuntimeHost(
                                     identity,
@@ -2862,16 +2863,6 @@ class ElymBotSessionService internal constructor(
                     verifiedPlatformOwners.remove(identity.pluginId)
                 }
                 if (identity.pluginId == QQ_PLATFORM_ID) {
-                    if (phase == PlatformRuntimePhase.CONNECTED && observedAccount != null) {
-                        platformOperationLocks.computeIfAbsent(QQ_PLATFORM_ID) { Mutex() }.withLock {
-                            withActiveInboundPlatformHandle(identity) { handle ->
-                                val settings = handle as? QqPlatformSettingsHandle ?: return@withActiveInboundPlatformHandle
-                                if (handle.verifiedQqAccountId() == observedAccount) {
-                                    reconcileOwnerBinding(identity, observedAccount, settings)
-                                }
-                            }
-                        }
-                    }
                     requestInvalidContextMediaCleanup()
                 }
                 signalPlatformChanged()
@@ -2934,21 +2925,21 @@ class ElymBotSessionService internal constructor(
                     pluginId = QQ_PLATFORM_ID,
                     currentScope = {
                         if (identity != null && live != null && isInboundPlatformInstanceActive(identity)) {
-                            identity.instanceId to live.second.value.takeIf {
+                            stablePlatformIdentity(identity)?.instanceId?.let { it to live.second.value.takeIf {
                                 it.phase == PlatformRuntimePhase.CONNECTED
-                            }?.accountId
+                            }?.accountId }
                         } else null
                     },
                     hasActiveExecution = { activeExecutions.isNotEmpty() },
                     installedIdentity = {
                         manager?.takeIf { it.isRestorationComplete }?.let {
-                            InstalledContextMediaIdentity(it.statusSnapshot().singleOrNull { status ->
-                                status.pluginId == QQ_PLATFORM_ID
-                            }?.installationIdentity?.instanceId)
+                            val status = it.statusSnapshot().singleOrNull { entry -> entry.pluginId == QQ_PLATFORM_ID }
+                            if (status == null) InstalledContextMediaIdentity(null)
+                            else it.activeInstallationId(status.installationIdentity)?.let(::InstalledContextMediaIdentity)
                         }
                     },
                     deniedByCurrentPolicy = { row ->
-                        identity != null && live != null && isInboundPlatformInstanceActive(identity) &&
+                        !row.isScopedPlatformRecord() && identity != null && live != null && isInboundPlatformInstanceActive(identity) &&
                             row.installationInstanceId == identity.instanceId && !inboundPolicyAllows(
                                 row.conversationId, row.actorId, row.historyVisibility, live.first.value.settings,
                             )
@@ -2976,6 +2967,7 @@ class ElymBotSessionService internal constructor(
         sessionId: String,
         pluginId: String,
         markRunning: Boolean = false,
+        requireSelectedType: Boolean = false,
         fallback: PlatformUiFailure = PlatformUiFailure.RuntimeFailure,
         action: suspend (PlatformPluginHandle) -> Result,
     ): PlatformUiActionResult {
@@ -2994,6 +2986,13 @@ class ElymBotSessionService internal constructor(
                 ) { handle ->
                     if (handle.platformId.isBlank()) {
                         return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+                    }
+                    if (requireSelectedType) {
+                        val stable = stablePlatformIdentity(identity)
+                        val type = stable?.let { platformPolicies.read(it, "")?.settings?.type }
+                        if (type == null || type !in handle.capabilities.accountTypes) {
+                            return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+                        }
                     }
                     val needsStart = handle.state.value.phase !in PLATFORM_START_IN_PROGRESS_PHASES
                     val hadRunIntent = !platformRuntimePreferences.getBoolean(platformStoppedKey(pluginId), true) &&
@@ -3216,7 +3215,19 @@ class ElymBotSessionService internal constructor(
                 current?.settings?.publicContext == settings.publicContext -> restrictPublicContextForIdentity(settings, owner)
                 else -> restricted
             }
-            platformPolicies.save(installation, accountId.orEmpty(), expectedRevision, permitted) != null
+            repository.database.withTransaction {
+                val result = platformPolicies.save(installation, accountId.orEmpty(), expectedRevision, permitted)
+                    ?: return@withTransaction false
+                if (accountId != null) {
+                    val startup = platformPolicies.read(installation, "")
+                    val next = startup?.settings?.copy(type = result.settings.type)
+                        ?: platformAccountDefaults(result.settings.type)
+                    if (startup?.settings != next) {
+                        platformPolicies.save(installation, "", startup?.revision, next) ?: return@withTransaction false
+                    }
+                }
+                true
+            }
         } == true
         if (!saved) return rejected(PlatformUiFailure.SettingsConflict)
         signalPlatformChanged()
@@ -3829,6 +3840,92 @@ class ElymBotSessionService internal constructor(
         platformWakeJobs[scopeId] = job
     }
 
+    /** Called inside the inbox transaction. Released items are reauthorized before entering the queue. */
+    private suspend fun commitPlatformRateDecision(
+        identity: ToolInstallationIdentity, account: String, scopeId: String, decision: PlatformRateLimitDecision,
+        handle: PlatformPluginHandle, newInboxId: String? = null,
+    ) {
+        val routes = repository.database.platformRouteDao()
+        val now = System.currentTimeMillis()
+        if (decision.disposition == PlatformRateDisposition.STASHED && newInboxId != null) {
+            routes.updateInboundStatus(newInboxId, "RATE_STASHED", now)
+        }
+        for (id in decision.discarded) {
+            if (routes.inboundById(id)?.status == "RATE_STASHED") routes.updateInboundStatus(id, INBOUND_STATUS_STALE, now)
+        }
+        for (id in decision.readyToReplay) {
+            val item = routes.inboundById(id) ?: continue
+            if (item.status != "RATE_STASHED") continue
+            val origin = item.normalizedMessage(emptyList())?.origin
+            if (origin == null || item.pluginId != identity.pluginId || item.installationInstanceId != identity.instanceId ||
+                item.accountId != account || platformConversationScopeId(identity, origin, false) != scopeId ||
+                !authorizeScopedInbound(item, handle, checkHosting = false)
+            ) {
+                routes.updateInboundStatus(id, INBOUND_STATUS_STALE, now)
+                continue
+            }
+            val settings = platformPolicies.read(identity, account)?.settings ?: continue
+            val shared = item.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name
+            val key = hostingKey(identity, origin, shared)
+            val hosting = platformHosting.onTrigger(platformPolicies.hosting(key, origin), settings.hosting, PlatformInboundSource.REAL_TIME)
+            if (hosting.action == PlatformHostingAction.RECORD) {
+                routes.updateInboundStatus(id, INBOUND_STATUS_STALE, now)
+                continue
+            }
+            platformPolicies.saveHosting(hosting.state, origin)
+            routes.updateInboundStatus(id, INBOUND_STATUS_QUEUED, now)
+            if (hosting.dueAt != null) schedulePlatformWake(item.routeScopeId ?: id, hosting.dueAt, item.sessionId)
+            scope.launch { drainPlatformInboundQueue(item.sessionId) }
+        }
+        if (decision.state.acceptedAt.isEmpty() && decision.state.stashed.isEmpty()) {
+            routes.deleteRateState(identity.pluginId, identity.instanceId, account, scopeId)
+        } else {
+            routes.putRateState(com.elymbot.android.data.PlatformRateStateEntity(identity.pluginId, identity.instanceId,
+                account, scopeId, PlatformRateStateCodec.encode(decision.state)))
+        }
+    }
+
+    private fun schedulePlatformRateWake(identity: ToolInstallationIdentity, account: String, scopeId: String, dueAt: Long) {
+        val key = "rate:$scopeId"
+        platformWakeJobs.remove(key)?.cancel()
+        platformWakeJobs[key] = scope.launch {
+            kotlinx.coroutines.delay((dueAt - System.currentTimeMillis()).coerceAtLeast(0))
+            platformWakeJobs.remove(key)
+            releasePlatformRateState(identity, account, scopeId)
+        }
+    }
+
+    private suspend fun releasePlatformRateState(identity: ToolInstallationIdentity, account: String, scopeId: String) {
+        val routes = repository.database.platformRouteDao()
+        val row = routes.rateState(identity.pluginId, identity.instanceId, account, scopeId) ?: return
+        val state = PlatformRateStateCodec.decode(row.stateJson) ?: return
+        val first = state.stashed.firstOrNull()?.let { routes.inboundById(it.messageId) }
+        val origin = first?.normalizedMessage(emptyList())?.origin
+        if (origin == null) {
+            if (state.stashed.isEmpty() && state.acceptedAt.all { it < System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1_000 }) {
+                routes.deleteRateState(identity.pluginId, identity.instanceId, account, scopeId)
+            }
+            return
+        }
+        val runtime = runtimePlatformIdentity(identity) ?: return
+        platformIngressLock(identity, origin).withLock {
+            withActiveInboundPlatformHandle(runtime) { handle ->
+                if (handle.state.value.phase != PlatformRuntimePhase.CONNECTED || handle.state.value.accountId != account) return@withActiveInboundPlatformHandle
+                val settings = platformPolicies.read(identity, account)?.settings ?: return@withActiveInboundPlatformHandle
+                val current = routes.rateState(identity.pluginId, identity.instanceId, account, scopeId)
+                    ?.let { PlatformRateStateCodec.decode(it.stateJson) } ?: return@withActiveInboundPlatformHandle
+                val rule = when (origin.scene) {
+                    com.elymbot.core.contract.PlatformMessageScene.PRIVATE -> settings.rules.privateRateLimit
+                    com.elymbot.core.contract.PlatformMessageScene.GROUP -> settings.rules.groupRateLimit
+                    else -> return@withActiveInboundPlatformHandle
+                }
+                val decision = platformRateRelease(current, rule, System.currentTimeMillis())
+                repository.database.withTransaction { commitPlatformRateDecision(identity, account, scopeId, decision, handle) }
+                decision.nextWakeAt?.let { schedulePlatformRateWake(identity, account, scopeId, it) }
+            }
+        }
+    }
+
     private fun PlatformInboundInboxEntity.isScopedPlatformRecord(): Boolean = routeScopeId?.startsWith("legacy:") == false
 
     private fun PlatformInboundInboxEntity.normalizedMessage(segments: List<PlatformInboundSegmentEntity>): AgentMessage? {
@@ -3855,6 +3952,12 @@ class ElymBotSessionService internal constructor(
                 binding.accountId != item.accountId || binding.conversationId != item.routeScopeId
             ) return false
         }
+        if (evaluated.policy.settings.rules.commandsTrigger && item.text.trimStart().startsWith('/') &&
+            message.segments.all { it is AgentMessageSegment.Text } &&
+            message.origin.scene in setOf(com.elymbot.core.contract.PlatformMessageScene.PRIVATE, com.elymbot.core.contract.PlatformMessageScene.GROUP)
+        ) {
+            return platformCommandActorAllowed(evaluated) || evaluated.policy.settings.rules.replyWhenPermissionDenied
+        }
         if (!checkHosting) return true
         val key = hostingKey(identity, message.origin, evaluated.decision.publicGroupHistory)
         val hosting = platformHosting.onDue(platformPolicies.hosting(key, message.origin), evaluated.policy.settings.hosting)
@@ -3863,6 +3966,10 @@ class ElymBotSessionService internal constructor(
         }
         return hosting.action == PlatformHostingAction.RESPOND
     }
+
+    private fun platformCommandActorAllowed(evaluation: PlatformAdmissionSnapshot): Boolean =
+        evaluation.decision.actor in setOf(PlatformActorKind.OWNER, PlatformActorKind.ADMINISTRATOR) ||
+            !evaluation.policy.settings.rules.commandsAdminOnly
 
     private suspend fun cancelPlatformScope(identity: ToolInstallationIdentity, route: MessageRoute, shared: Boolean = false) {
         val dao = repository.database.platformRouteDao()
@@ -3915,15 +4022,34 @@ class ElymBotSessionService internal constructor(
                 (it.route.installationIdentity == null || it.route.installationIdentity in setOf(identity, runtimeIdentity))
         }?.let { it.copy(route = stamp(it.route)) }
         if (original.reference != null && reference == null) return rejected()
-        val message = original.copy(origin = origin, reference = reference, target = null)
+        fun normalizedResource(resource: MediaResourceReference): MediaResourceReference {
+            val scope = resource.scope ?: return resource
+            return if (scope.installationIdentity in setOf(identity, runtimeIdentity))
+                resource.copy(scope = scope.copy(installationIdentity = identity)) else resource
+        }
+        val segments = original.segments.map { segment ->
+            when (segment) {
+                is AgentMessageSegment.Image -> segment.copy(resource = normalizedResource(segment.resource))
+                is AgentMessageSegment.Audio -> segment.copy(resource = normalizedResource(segment.resource))
+                is AgentMessageSegment.Video -> segment.copy(resource = normalizedResource(segment.resource))
+                is AgentMessageSegment.File -> segment.copy(resource = normalizedResource(segment.resource))
+                else -> segment
+            }
+        }
+        if (segments.any { it.mediaResourceOrNull()?.scope?.let { scope -> scope != origin } == true }) return rejected()
+        val message = original.copy(origin = origin, reference = reference, target = null, segments = segments)
         val lock = platformIngressLock(identity, origin)
         return lock.withLock {
             withActiveInboundPlatformHandle(runtimeIdentity) { handle ->
                 val admission = PlatformHostAdmission(repository.database, platformPolicies, ::stablePlatformActive)
                 suspend fun snapshot() = admission.evaluate(identity, handle, message, envelope.authorship, source)
                 val evaluated = snapshot() ?: return@withActiveInboundPlatformHandle rejected()
-                if (source == PlatformInboundSource.BACKFILL && backfillRevision != evaluated.policy.revision.toString()) {
-                    return@withActiveInboundPlatformHandle rejected()
+                if (source == PlatformInboundSource.BACKFILL) {
+                    if (envelope.processing != PlatformInboundProcessing.CONTEXT_ONLY ||
+                        envelope.historyVisibility !in setOf(PlatformHistoryVisibility.PRIVATE, PlatformHistoryVisibility.GROUP_PUBLIC) ||
+                        !PlatformHistoryScopeResolver(identity, handle.platformId, repository.database, platformPolicies, handle.state,
+                            ::stablePlatformActive).permits(origin, envelope.historyVisibility, backfillRevision)
+                    ) return@withActiveInboundPlatformHandle rejected()
                 }
                 if (source == PlatformInboundSource.REAL_TIME && envelope.authorship == com.elymbot.core.contract.PlatformMessageAuthorship.OTHER &&
                     origin.scene == com.elymbot.core.contract.PlatformMessageScene.PRIVATE && actor != account
@@ -3957,10 +4083,38 @@ class ElymBotSessionService internal constructor(
                     return@withActiveInboundPlatformHandle PlatformInboundResult.Duplicate
                 }
                 val key = hostingKey(identity, origin, shared)
-                val hosting = if (decision.action == PlatformAdmissionAction.TRIGGER) {
+                val command = source == PlatformInboundSource.REAL_TIME && evaluated.policy.settings.rules.commandsTrigger &&
+                    message.segments.all { it is AgentMessageSegment.Text } &&
+                    message.segments.filterIsInstance<AgentMessageSegment.Text>().joinToString("") { it.value }.trimStart().startsWith('/') &&
+                    origin.scene in setOf(com.elymbot.core.contract.PlatformMessageScene.PRIVATE, com.elymbot.core.contract.PlatformMessageScene.GROUP)
+                if (command && !platformCommandActorAllowed(evaluated) && !evaluated.policy.settings.rules.replyWhenPermissionDenied) {
+                    return@withActiveInboundPlatformHandle rejected()
+                }
+                val hosting = if (decision.action == PlatformAdmissionAction.TRIGGER && !command) {
                     platformHosting.onTrigger(platformPolicies.hosting(key, origin), evaluated.policy.settings.hosting, source)
                 } else null
                 val trigger = decision.action == PlatformAdmissionAction.TRIGGER && hosting?.action != PlatformHostingAction.RECORD
+                val rateRule = when (origin.scene) {
+                    com.elymbot.core.contract.PlatformMessageScene.PRIVATE -> evaluated.policy.settings.rules.privateRateLimit
+                    com.elymbot.core.contract.PlatformMessageScene.GROUP -> evaluated.policy.settings.rules.groupRateLimit
+                    else -> null
+                }
+                val inboxId = UUID.randomUUID().toString()
+                val rateScope = platformConversationScopeId(identity, origin, false)
+                val rateDao = repository.database.platformRouteDao()
+                val rate = if (trigger && !command && source == PlatformInboundSource.REAL_TIME && rateRule != null) {
+                    val previous = rateDao.rateState(identity.pluginId, identity.instanceId, account, rateScope)
+                    if (previous == null && rateDao.rateStateCount() >= 256) return@withActiveInboundPlatformHandle rejected()
+                    val state = previous?.let { PlatformRateStateCodec.decode(it.stateJson) ?: return@withActiveInboundPlatformHandle rejected() }
+                        ?: PlatformRateLimitState()
+                    platformRateAcquire(state, rateRule, inboxId, System.currentTimeMillis()).also { result ->
+                        if (result.disposition in setOf(PlatformRateDisposition.DROPPED, PlatformRateDisposition.DUPLICATE))
+                            return@withActiveInboundPlatformHandle rejected()
+                        if (result.disposition == PlatformRateDisposition.STASHED && rateDao.allRateStates().sumOf {
+                                PlatformRateStateCodec.decode(it.stateJson)?.stashed?.size ?: 1_024
+                            } >= 1_024) return@withActiveInboundPlatformHandle rejected()
+                    }
+                } else null
                 val target = origin.takeIf { trigger }?.let {
                     if (it.scene == com.elymbot.core.contract.PlatformMessageScene.GROUP) it.copy(actorId = null) else it
                 }
@@ -3986,7 +4140,7 @@ class ElymBotSessionService internal constructor(
                                 val resource = segment.resource
                                 if (resource.scope != null && resource.scope != origin) return@withActiveInboundPlatformHandle rejected()
                                 val imported = if (trigger) PlatformInboundMediaReader(repository.assets).copyImage(
-                                    handle, resource, MAX_PLATFORM_IMAGE_BYTES,
+                                    handle, resource, runtimeIdentity, MAX_PLATFORM_IMAGE_BYTES,
                                 ) { snapshot()?.decision?.action == PlatformAdmissionAction.TRIGGER } else null
                                 when (imported) {
                                     is PlatformInboundImageResult.Stored -> {
@@ -4027,7 +4181,14 @@ class ElymBotSessionService internal constructor(
                     } else null
                     val text = message.segments.filterIsInstance<AgentMessageSegment.Text>().joinToString("") { it.value }
                     val persisted = persistPlatformInbound(identity, normalized, text, evaluated.policy.revision, segments, false,
-                        decision, evaluated.policy.settings, routeScope, scopeId, hosting?.state)
+                        decision, evaluated.policy.settings, routeScope, scopeId,
+                        hosting?.state.takeUnless { rate?.disposition == PlatformRateDisposition.STASHED }, inboxId,
+                        rate?.let { result -> suspend {
+                            commitPlatformRateDecision(identity, account, rateScope, result, handle, inboxId)
+                        } })
+                    if (persisted.result == PlatformInboundResult.Accepted && rate?.nextWakeAt != null) {
+                        schedulePlatformRateWake(identity, account, rateScope, rate.nextWakeAt)
+                    }
                     if (persisted.result == PlatformInboundResult.Accepted) {
                         if (hosting?.cancelUnsent == true) cancelPlatformScope(identity, origin, shared)
                         if (trigger) leases.forEach { (path, lease) -> inboundAssetLeases[path] = lease }
@@ -4057,375 +4218,40 @@ class ElymBotSessionService internal constructor(
         envelope: PlatformInboundEnvelope,
         source: PlatformInboundSource,
         backfillRevision: String?,
-    ): PlatformInboundResult {
-        if (identity.pluginId != QQ_PLATFORM_ID || envelope.message.origin.scene != com.elymbot.core.contract.PlatformMessageScene.UNSPECIFIED) {
-            return acceptScopedPlatformInbound(identity, envelope, source, backfillRevision)
-        }
-        if (!isInboundPlatformInstanceActive(identity) || identity.pluginId != QQ_PLATFORM_ID) {
-            return PlatformInboundResult.Rejected(PlatformInboundRejection.INACTIVE_INSTANCE)
-        }
-        val message = envelope.message
-        val backfill = source == PlatformInboundSource.BACKFILL
-        if (backfill && (backfillRevision.isNullOrBlank() ||
-                envelope.processing != PlatformInboundProcessing.CONTEXT_ONLY ||
-                envelope.historyVisibility == PlatformHistoryVisibility.GROUP_MEMBER)
-        ) return PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE)
-        val messageId = message.messageId?.takeIf(String::isNotBlank)
-            ?: return PlatformInboundResult.Rejected(PlatformInboundRejection.INVALID_MESSAGE)
-        val origin = message.origin
-        val target = message.target
-        val accountId = origin.accountId?.trim().orEmpty()
-        val actorId = origin.actorId?.trim().orEmpty()
-        if (origin.channelId != QQ_PLATFORM_ID || accountId.isEmpty() || actorId.isEmpty() ||
-            origin.conversationId.isBlank() || message.segments.isEmpty() ||
-            message.segments.size > MAX_PLATFORM_INBOUND_SEGMENTS
-        ) {
-            return PlatformInboundResult.Rejected(PlatformInboundRejection.INVALID_MESSAGE)
-        }
-        val text = message.segments.filterIsInstance<AgentMessageSegment.Text>().joinToString("") { it.value }
-        if ((text.isBlank() && message.segments.all { it is AgentMessageSegment.Text }) ||
-            text.length > MAX_PLATFORM_TEXT_CHARS || message.segments.any { segment ->
-                val resource = segment.mediaResourceOrNull()
-                resource != null && (resource.resourceId.isBlank() || resource.resourceId.length > MAX_PLATFORM_RESOURCE_ID_CHARS ||
-                    resource.mediaType.isBlank() || resource.mediaType.length > MAX_PLATFORM_MEDIA_TYPE_CHARS ||
-                    resource.sizeBytes?.let { it < 0 } == true)
-            }
-        ) {
-            return PlatformInboundResult.Rejected(PlatformInboundRejection.INVALID_MESSAGE)
-        }
-        val messageReference = message.reference
-        val contextOnlyRoute = if (envelope.processing == PlatformInboundProcessing.CONTEXT_ONLY &&
-            (envelope.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC || backfill)
-        ) origin else null
-        if (!messageReferenceMatchesTarget(messageReference, target, contextOnlyRoute)) {
-            return PlatformInboundResult.Rejected(PlatformInboundRejection.INVALID_MESSAGE)
-        }
-        if (!validPlatformEnvelope(envelope, backfill)) {
-            return PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE)
-        }
-
-        val lockKey = listOf(identity.pluginId, origin.channelId, accountId, origin.conversationId).joinToString("\u001f")
-        val result = platformRouteLocks.computeIfAbsent(lockKey) { Mutex() }.withLock {
-            withActiveInboundPlatformHandle(identity) { handle ->
-                if (handle.platformId != QQ_PLATFORM_ID) {
-                    InboundAcceptResult(PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE))
-                } else {
-                    val settingsHandle = handle as? QqPlatformSettingsHandle
-                        ?: return@withActiveInboundPlatformHandle InboundAcceptResult(
-                            PlatformInboundResult.Rejected(PlatformInboundRejection.PERSISTENCE),
-                        )
-                    val accountAtAuthorization = handle.state.value.accountId
-                    val settingsAtAuthorization = settingsHandle.settings.value
-                    val revision = settingsAtAuthorization.revision
-                    if (accountAtAuthorization != accountId || handle.verifiedQqAccountId() != accountId) {
-                        return@withActiveInboundPlatformHandle InboundAcceptResult(
-                            PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
-                        )
-                    }
-                    suspend fun stillAuthorized(): Boolean {
-                        val settingsBeforeRouteCheck = settingsHandle.settings.value
-                        if (!isInboundPlatformInstanceActive(identity) || handle.state.value.accountId != accountAtAuthorization ||
-                            handle.verifiedQqAccountId() != accountId ||
-                            backfill && handle.state.value.phase != PlatformRuntimePhase.CONNECTED ||
-                            settingsBeforeRouteCheck.revision != revision
-                        ) {
-                            return false
-                        }
-                        if (backfill) {
-                            val scopes = QqHistoryScopeResolver(
-                                identity, repository.database, ::isInboundPlatformInstanceActive,
-                                handle.state, settingsHandle.settings, accountScopedSettings = settingsHandle is QqAccountScopedSettingsHandle,
-                                inboundPolicyAllows = ::inboundPolicyAllows,
-                            )
-                            if (!scopes.verifyBackfillScope(origin, envelope.historyVisibility, requireNotNull(backfillRevision))) {
-                                return false
-                            }
-                        }
-                        val routeAuthorized = platformInboundAuthorizedBeforeRead(
-                            identity,
-                            envelope,
-                            settingsBeforeRouteCheck.settings,
-                            backfill,
-                            settingsHandle is QqAccountScopedSettingsHandle,
-                        )
-                        val activeAfterRouteCheck = isInboundPlatformInstanceActive(identity)
-                        val accountAfterRouteCheck = handle.state.value.accountId
-                        val settingsAfterRouteCheck = settingsHandle.settings.value
-                        return routeAuthorized && activeAfterRouteCheck && accountAfterRouteCheck == accountAtAuthorization &&
-                            handle.verifiedQqAccountId() == accountId &&
-                            settingsAfterRouteCheck.revision == revision
-                    }
-                    val routes = repository.database.platformRouteDao()
-                    val duplicate = routes.getInbound(
-                        pluginId = identity.pluginId,
-                        channelId = origin.channelId,
-                        accountId = accountId,
-                        conversationId = origin.conversationId,
-                        messageId = messageId,
-                    )
-                    if (!stillAuthorized()) {
-                        return@withActiveInboundPlatformHandle InboundAcceptResult(
-                            PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
-                        )
-                    }
-                    if (duplicate != null && !(duplicate.installationInstanceId == identity.instanceId &&
-                            duplicate.processing == PlatformInboundProcessing.CONTEXT_ONLY.name &&
-                            duplicate.status == INBOUND_STATUS_STORED_CONTEXT &&
-                            envelope.processing == PlatformInboundProcessing.TRIGGER_AGENT)
-                    ) {
-                        return@withActiveInboundPlatformHandle InboundAcceptResult(PlatformInboundResult.Duplicate)
-                    }
-                    if (origin.conversationId.startsWith("group:")) {
-                        val groupRoute = origin.conversationId.substringBefore(":member:")
-                        val copies = routes.groupMessageCopies(
-                            identity.pluginId, identity.instanceId, origin.channelId, accountId,
-                            groupRoute, "$groupRoute:member:", messageId,
-                        )
-                        if (isDuplicateGroupHistoryCopy(copies, envelope.processing)) {
-                            return@withActiveInboundPlatformHandle InboundAcceptResult(PlatformInboundResult.Duplicate)
-                        }
-                    }
-
-                    val stagedSegments = mutableListOf<PlatformInboundSegmentEntity>()
-                    val stagedAssetPaths = mutableListOf<String>()
-                    val stagedAssetLeases = linkedMapOf<String, AssetReferenceLease>()
-                    val mediaReader = PlatformInboundMediaReader(repository.assets)
-                    var copiedImageBytes = 0L
-                    try {
-                        message.segments.forEachIndexed { index, segment ->
-                            stagedSegments += when (segment) {
-                                is AgentMessageSegment.Text -> PlatformInboundSegmentEntity(
-                                    inboxId = messageId,
-                                    segmentIndex = index,
-                                    kind = INBOUND_SEGMENT_TEXT,
-                                    textValue = segment.value,
-                                    resourceId = null,
-                                    mediaType = null,
-                                    displayName = null,
-                                    declaredSizeBytes = null,
-                                    privatePath = null,
-                                    byteSize = null,
-                                    projectionStatus = INBOUND_SEGMENT_TEXT_READY,
-                                )
-                                is AgentMessageSegment.Image -> {
-                                    val resource = segment.resource
-                                    val canCopyImage = (envelope.processing == PlatformInboundProcessing.TRIGGER_AGENT || backfill) &&
-                                        resource.mediaType.startsWith("image/", ignoreCase = true) &&
-                                        resource.sizeBytes?.let { it > if (backfill) MAX_HISTORY_IMAGE_BYTES else MAX_PLATFORM_IMAGE_BYTES } != true &&
-                                        copiedImageBytes < MAX_PLATFORM_TOTAL_IMAGE_BYTES
-                                    if (!canCopyImage) {
-                                        val copyStatus = when {
-                                            envelope.processing != PlatformInboundProcessing.TRIGGER_AGENT -> INBOUND_SEGMENT_NOT_PROJECTED
-                                            !resource.mediaType.startsWith("image/", ignoreCase = true) -> INBOUND_SEGMENT_UNSUPPORTED
-                                            resource.sizeBytes?.let { it > if (backfill) MAX_HISTORY_IMAGE_BYTES else MAX_PLATFORM_IMAGE_BYTES } == true ||
-                                                copiedImageBytes >= MAX_PLATFORM_TOTAL_IMAGE_BYTES -> INBOUND_SEGMENT_TOO_LARGE
-                                            else -> INBOUND_SEGMENT_NOT_PROJECTED
-                                        }
-                                        platformInboundMediaEntity(index, INBOUND_SEGMENT_IMAGE, resource, status = copyStatus)
-                                    } else {
-                                        val remainingBytes = MAX_PLATFORM_TOTAL_IMAGE_BYTES - copiedImageBytes
-                                            val perImageLimit = minOf(if (backfill) MAX_HISTORY_IMAGE_BYTES else MAX_PLATFORM_IMAGE_BYTES, remainingBytes)
-                                        val imported = mediaReader.copyImage(
-                                            handle = handle,
-                                            reference = resource,
-                                            maxBytes = perImageLimit,
-                                            stillAuthorized = { stillAuthorized() },
-                                        )
-                                        when (imported) {
-                                            PlatformInboundImageResult.Unauthorized -> return@withActiveInboundPlatformHandle InboundAcceptResult(
-                                                PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
-                                            )
-                                            is PlatformInboundImageResult.Stored -> {
-                                                stagedAssetPaths += imported.asset.relativePath
-                                                imported.asset.referenceLease?.let { lease ->
-                                                    stagedAssetLeases[imported.asset.relativePath] = lease
-                                                }
-                                                copiedImageBytes += imported.asset.byteSize
-                                                PlatformInboundSegmentEntity(
-                                                    inboxId = messageId,
-                                                    segmentIndex = index,
-                                                    kind = INBOUND_SEGMENT_IMAGE,
-                                                    textValue = null,
-                                                    resourceId = resource.resourceId,
-                                                    mediaType = imported.mediaType,
-                                                    displayName = resource.displayName,
-                                                    declaredSizeBytes = resource.sizeBytes,
-                                                    privatePath = imported.asset.relativePath,
-                                                    byteSize = imported.asset.byteSize,
-                                                    projectionStatus = INBOUND_SEGMENT_IMAGE_READY,
-                                                )
-                                            }
-                                            is PlatformInboundImageResult.Rejected -> platformInboundMediaEntity(
-                                                index,
-                                                INBOUND_SEGMENT_IMAGE,
-                                                resource,
-                                                status = when (imported.status) {
-                                                    PlatformInboundImageResult.Status.TOO_LARGE -> INBOUND_SEGMENT_TOO_LARGE
-                                                    PlatformInboundImageResult.Status.UNSUPPORTED -> INBOUND_SEGMENT_UNSUPPORTED
-                                                    PlatformInboundImageResult.Status.UNAVAILABLE -> INBOUND_SEGMENT_UNAVAILABLE
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
-                                is AgentMessageSegment.Audio -> platformInboundMediaEntity(
-                                    index, INBOUND_SEGMENT_AUDIO, segment.resource,
-                                    status = mediaMetadataStatus(segment.resource),
-                                )
-                                is AgentMessageSegment.Video -> platformInboundMediaEntity(
-                                    index, INBOUND_SEGMENT_VIDEO, segment.resource,
-                                    status = mediaMetadataStatus(segment.resource),
-                                )
-                                is AgentMessageSegment.File -> platformInboundMediaEntity(
-                                    index, INBOUND_SEGMENT_FILE, segment.resource,
-                                    status = mediaMetadataStatus(segment.resource),
-                                )
-                                is AgentMessageSegment.Mention, is AgentMessageSegment.Emoji,
-                                is AgentMessageSegment.Link, is AgentMessageSegment.Card,
-                                is AgentMessageSegment.Location, is AgentMessageSegment.Forward,
-                                is AgentMessageSegment.Unknown -> PlatformInboundSegmentEntity(
-                                    inboxId = "", segmentIndex = index, kind = INBOUND_SEGMENT_STRUCTURED,
-                                    textValue = AgentMessageJson.encodeSegment(segment).toString(),
-                                    resourceId = null, mediaType = null, displayName = null, declaredSizeBytes = null,
-                                    privatePath = null, byteSize = null, projectionStatus = INBOUND_SEGMENT_NOT_PROJECTED,
-                                )
-                            }.let { entity ->
-                                if (segment.mediaResourceOrNull()?.scope != null) {
-                                    entity.copy(textValue = AgentMessageJson.encodeSegment(segment).toString())
-                                } else entity
-                            }
-                        }
-                        if (!stillAuthorized()) {
-                            return@withActiveInboundPlatformHandle InboundAcceptResult(
-                                PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
-                            )
-                        }
-                        val persisted = persistPlatformInbound(
-                            identity, envelope, text, revision, stagedSegments, settingsHandle is QqAccountScopedSettingsHandle,
-                        )
-                        if (persisted.result == PlatformInboundResult.Accepted && persisted.inboxId != null) {
-                            if (envelope.processing == PlatformInboundProcessing.CONTEXT_ONLY) {
-                                stagedAssetLeases.values.forEach(AssetReferenceLease::close)
-                            } else {
-                                stagedAssetLeases.forEach { (path, lease) -> inboundAssetLeases[path] = lease }
-                            }
-                            stagedAssetLeases.clear()
-                            stagedAssetPaths.clear()
-                        }
-                        persisted
-                    } finally {
-                        withContext(NonCancellable) {
-                            stagedAssetLeases.values.forEach(AssetReferenceLease::close)
-                            if (stagedAssetLeases.isNotEmpty() || stagedAssetPaths.isNotEmpty()) {
-                                repository.cleanupUnreferencedAssets(stagedAssetPaths)
-                            }
-                        }
-                    }
-                }
-            } ?: return@withLock InboundAcceptResult(
-                PlatformInboundResult.Rejected(PlatformInboundRejection.INACTIVE_INSTANCE),
-            )
-        }
-        emitCommittedLiveInboundNotification(
-            identity = identity,
-            result = result.result,
-            sessionId = result.sessionId,
-            inboxId = result.inboxId,
-            envelope = envelope,
-        )
-        if (result.result == PlatformInboundResult.Accepted && result.sessionId != null &&
-            envelope.processing == PlatformInboundProcessing.TRIGGER_AGENT
-        ) {
-            drainPlatformInboundQueue(result.sessionId)
-        }
-        signalPlatformChanged()
-        return result.result
-    }
-
+    ): PlatformInboundResult = acceptScopedPlatformInbound(identity, envelope, source, backfillRevision)
     private fun isInboundPlatformInstanceActive(identity: ToolInstallationIdentity): Boolean =
         platformInboundRuntimeAccess?.isActive(identity) ?: pluginRuntimeManager?.isActive(identity) ?: false
 
     /** Revalidate the original platform initiator without acquiring the session lock from the runtime. */
     private suspend fun isAuthorizedAskUserPlatformTurn(
-        execution: ActiveExecution,
-        key: AgentExecutionKey,
+        execution: ActiveExecution, key: AgentExecutionKey,
     ): Boolean {
         if (execution.scheduledRun != null || execution.executionKey() != key ||
-            activeExecutions[key.sessionId] !== execution
-        ) return false
+            activeExecutions[key.sessionId] !== execution) return false
         val inboxId = execution.platformInboxId ?: return false
-        val turn = repository.database.turnDao().get(key.sessionId, key.turnSequence)
-        if (turn?.matches(key) != true) return false
+        if (repository.database.turnDao().get(key.sessionId, key.turnSequence)?.matches(key) != true) return false
         val routes = repository.database.platformRouteDao()
         val inbound = routes.inboundById(inboxId) ?: return false
         val route = routes.getTurnRoute(key.sessionId, key.turnSequence) ?: return false
-        if (inbound.isScopedPlatformRecord()) {
-            if (inbound.sessionId != key.sessionId || inbound.turnSequence != key.turnSequence || inbound.status != INBOUND_STATUS_RUNNING ||
-                inbound.processing != "TRIGGER_AGENT" || inbound.pluginId != route.pluginId ||
-                inbound.installationInstanceId != route.installationInstanceId ||
-                execution.userMessageId != stableHistoryMessageId("platform-inbound:${inbound.id}") ||
-                execution.turnInitiator?.messageId != inbound.messageId
-            ) return false
-            val stable = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
-            val runtime = runtimePlatformIdentity(stable) ?: return false
-            return withActiveInboundPlatformHandle(runtime) { handle ->
-                val message = inbound.normalizedMessage(routes.inboundSegments(inbound.id)) ?: return@withActiveInboundPlatformHandle false
-                val origin = message.origin
-                execution.turnInitiator?.route == origin &&
-                    origin.installationIdentity == stable && origin.scene != com.elymbot.core.contract.PlatformMessageScene.UNSPECIFIED &&
-                    route.channelId == origin.channelId && route.conversationId == origin.conversationId &&
-                    route.accountId == origin.accountId && route.actorId == origin.actorId &&
-                    inbound.channelId == origin.channelId && inbound.conversationId == origin.conversationId &&
-                    inbound.accountId == origin.accountId && inbound.actorId == origin.actorId &&
-                    authorizeScopedInbound(inbound, handle, checkHosting = false) &&
-                    activeExecutions[key.sessionId] === execution
-            } == true
-        }
-        if (inbound.sessionId != key.sessionId || inbound.turnSequence != key.turnSequence ||
-            inbound.status != INBOUND_STATUS_RUNNING || inbound.processing != "TRIGGER_AGENT" ||
-            inbound.pluginId != QQ_PLATFORM_ID || inbound.pluginId != route.pluginId ||
+        if (!inbound.isScopedPlatformRecord() || inbound.sessionId != key.sessionId || inbound.turnSequence != key.turnSequence ||
+            inbound.status != INBOUND_STATUS_RUNNING || inbound.processing != "TRIGGER_AGENT" || inbound.pluginId != route.pluginId ||
             inbound.installationInstanceId != route.installationInstanceId ||
-            inbound.channelId != route.channelId || inbound.accountId != route.accountId ||
-            inbound.conversationId != route.conversationId || inbound.actorId != route.actorId ||
-            inbound.historyVisibility !in setOf(PlatformHistoryVisibility.PRIVATE.name, PlatformHistoryVisibility.GROUP_MEMBER.name) ||
             execution.userMessageId != stableHistoryMessageId("platform-inbound:${inbound.id}") ||
-            execution.turnInitiator?.route != route.toOriginRoute() ||
-            execution.turnInitiator?.messageId != inbound.messageId
-        ) return false
-        val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
-        if (!isInboundPlatformInstanceActive(identity)) return false
-        val bound = if (key.sessionId == MAIN_SESSION_ID) {
-            val main = repository.database.conversationDao().getMain() ?: return false
-            repository.database.conversationDao().countMain() == 1 && main.id == key.sessionId &&
-                main.kind == SESSION_KIND_MAIN && main.mainKey == MAIN_SESSION_ID
-        } else {
-            val binding = routes.getForSession(key.sessionId) ?: return false
-            binding.pluginId == inbound.pluginId && binding.installationInstanceId == inbound.installationInstanceId &&
-                binding.channelId == inbound.channelId && binding.accountId == inbound.accountId &&
-                binding.conversationId == inbound.conversationId && binding.actorId == inbound.actorId &&
-                binding.historyVisibility == inbound.historyVisibility
-        }
-        if (!bound) return false
-        return withActiveInboundPlatformHandle(identity) { platform ->
-            val settings = (platform as? QqPlatformSettingsHandle)?.settings?.value
+            execution.turnInitiator?.messageId != inbound.messageId) return false
+        val stable = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
+        val runtime = runtimePlatformIdentity(stable) ?: return false
+        return withActiveInboundPlatformHandle(runtime) { handle ->
+            val origin = inbound.normalizedMessage(routes.inboundSegments(inbound.id))?.origin
                 ?: return@withActiveInboundPlatformHandle false
-            val origin = route.toOriginRoute()
-            val target = route.toPlatformTargetRoute()
-            val inboundTarget = MessageRoute(
-                inbound.targetChannelId ?: return@withActiveInboundPlatformHandle false,
-                inbound.targetConversationId ?: return@withActiveInboundPlatformHandle false,
-                inbound.targetAccountId, inbound.targetActorId,
-            )
-            platform.platformId == QQ_PLATFORM_ID && platform.state.value.phase == PlatformRuntimePhase.CONNECTED &&
-                platformAccountGate(platform.state.value.accountId, inbound.accountId) == PlatformAccountGate.MATCH &&
-                settings.revision == inbound.policyRevision && inboundPolicyAllows(inbound, settings.settings) &&
-                target == inboundTarget && isAuthorizedQqReplyRoute(origin, target, settings.settings) &&
-                (key.sessionId != MAIN_SESSION_ID ||
-                    inbound.authorizedOwnerRoute(identity, routes.getOwnerBinding(identity, inbound.accountId), platform) == origin) &&
-                isInboundPlatformInstanceActive(identity) && activeExecutions[key.sessionId] === execution
-        } ?: false
+            execution.turnInitiator?.route == origin && origin.installationIdentity == stable &&
+                origin.scene != com.elymbot.core.contract.PlatformMessageScene.UNSPECIFIED &&
+                route.channelId == origin.channelId && route.conversationId == origin.conversationId &&
+                route.accountId == origin.accountId && route.actorId == origin.actorId &&
+                inbound.channelId == origin.channelId && inbound.conversationId == origin.conversationId &&
+                inbound.accountId == origin.accountId && inbound.actorId == origin.actorId &&
+                authorizeScopedInbound(inbound, handle, checkHosting = false) && activeExecutions[key.sessionId] === execution
+        } == true
     }
-
     internal fun toolOriginVisible(context: ToolAccessContext, source: ToolPermissionSource): Boolean {
         val session = context.sessionId ?: return false
         val execution = activeExecutions[session] ?: return false
@@ -4970,57 +4796,6 @@ class ElymBotSessionService internal constructor(
         envelope = envelope,
     )?.also(::emitNotificationEvent)
 
-    private suspend fun platformInboundAuthorizedBeforeRead(
-        identity: ToolInstallationIdentity,
-        envelope: PlatformInboundEnvelope,
-        settings: QqPlatformSettings,
-        backfill: Boolean = false,
-        accountScopedSettings: Boolean = false,
-    ): Boolean {
-        val message = envelope.message
-        val origin = message.origin
-        val accountId = origin.accountId ?: return false
-        val actorId = origin.actorId ?: return false
-        if (!isInboundPlatformInstanceActive(identity) || identity.pluginId != QQ_PLATFORM_ID ||
-            !validPlatformEnvelope(envelope, backfill) ||
-            !inboundPolicyAllows(origin.conversationId, actorId, envelope.historyVisibility.name, settings)
-        ) {
-            return false
-        }
-
-        val routes = repository.database.platformRouteDao()
-        val owner = if (envelope.historyVisibility == PlatformHistoryVisibility.PRIVATE) {
-            routes.getOwnerBinding(identity, accountId)
-        } else {
-            null
-        }
-        if (envelope.historyVisibility == PlatformHistoryVisibility.PRIVATE && hasStaleAutomaticOwnerGrant(
-                routes.listOwnerBindings(identity.pluginId), identity, accountId, actorId, origin.conversationId, accountScopedSettings,
-            )
-        ) {
-            return false
-        }
-        val ownerMatches = owner?.ownerBound == true && owner.installationInstanceId == identity.instanceId &&
-            owner.channelId == origin.channelId && owner.accountId == accountId &&
-            owner.conversationId == origin.conversationId && owner.actorId == actorId
-        if (ownerMatches) {
-            val main = repository.database.conversationDao().getMain() ?: return false
-            return repository.database.conversationDao().countMain() == 1 &&
-                main.id == MAIN_SESSION_ID && main.kind == SESSION_KIND_MAIN
-        }
-
-        val existing = routes.getBinding(
-            pluginId = identity.pluginId,
-            channelId = origin.channelId,
-            accountId = accountId,
-            conversationId = origin.conversationId,
-        )
-        val sharedGroup = envelope.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC
-        if (existing != null && !sharedGroup && existing.actorId != actorId) return false
-        val existingSession = existing?.let { repository.database.conversationDao().get(it.sessionId) }
-        return existing == null || existingSession?.kind == SESSION_KIND_DEDICATED
-    }
-
     private fun platformSegmentToAgentMessageSegment(segment: PlatformInboundSegmentEntity): AgentMessageSegment? =
         if (segment.kind == INBOUND_SEGMENT_STRUCTURED ||
             (segment.kind != INBOUND_SEGMENT_TEXT && segment.textValue != null)
@@ -5042,40 +4817,6 @@ class ElymBotSessionService internal constructor(
         sizeBytes = byteSize ?: declaredSizeBytes,
     )
 
-    private fun validPlatformEnvelope(envelope: PlatformInboundEnvelope, backfill: Boolean = false): Boolean {
-        val message = envelope.message
-        val origin = message.origin
-        val target = message.target
-        return when (envelope.processing) {
-            PlatformInboundProcessing.CONTEXT_ONLY ->
-                target == null && (
-                    envelope.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC &&
-                        origin.conversationId.startsWith("group:") && ":member:" !in origin.conversationId ||
-                    backfill && envelope.historyVisibility == PlatformHistoryVisibility.PRIVATE &&
-                        origin.conversationId == "private:${origin.actorId}"
-                )
-            PlatformInboundProcessing.TRIGGER_AGENT -> when (envelope.historyVisibility) {
-                PlatformHistoryVisibility.PRIVATE -> target != null &&
-                    origin.conversationId.startsWith("private:") && target.channelId == origin.channelId &&
-                    target.accountId == origin.accountId && target.conversationId == origin.conversationId &&
-                    origin.conversationId.removePrefix("private:") == origin.actorId
-                PlatformHistoryVisibility.GROUP_MEMBER -> {
-                    val marker = ":member:"
-                    val markerIndex = origin.conversationId.indexOf(marker)
-                    val groupId = if (origin.conversationId.startsWith("group:") && markerIndex > 6) {
-                        origin.conversationId.substring(6, markerIndex)
-                    } else {
-                        ""
-                    }
-                    target != null && groupId.isNotEmpty() && target.channelId == origin.channelId &&
-                        target.accountId == origin.accountId && target.conversationId == "group:$groupId" &&
-                        origin.conversationId.substring(markerIndex + marker.length) == origin.actorId
-                }
-                PlatformHistoryVisibility.GROUP_PUBLIC -> false
-            }
-        }
-    }
-
     private suspend fun persistPlatformInbound(
         identity: ToolInstallationIdentity,
         envelope: PlatformInboundEnvelope,
@@ -5088,6 +4829,8 @@ class ElymBotSessionService internal constructor(
         routeScopeId: String? = null,
         visibilityScopeId: String? = null,
         hostingState: PlatformHostingState? = null,
+        inboxId: String = UUID.randomUUID().toString(),
+        commitRate: (suspend () -> Unit)? = null,
     ): InboundAcceptResult {
         val origin = envelope.message.origin
         val accountId = origin.accountId.orEmpty()
@@ -5212,7 +4955,7 @@ class ElymBotSessionService internal constructor(
                 val target = envelope.message.target
                 val isContextOnly = envelope.processing == PlatformInboundProcessing.CONTEXT_ONLY
                 val inbox = PlatformInboundInboxEntity(
-                    id = UUID.randomUUID().toString(),
+                    id = inboxId,
                     pluginId = identity.pluginId,
                     installationInstanceId = identity.instanceId,
                     channelId = origin.channelId,
@@ -5254,6 +4997,7 @@ class ElymBotSessionService internal constructor(
                     routes.insertInboundSegments(segments.map { it.copy(inboxId = inbox.id) })
                 }
                 if (hostingState != null) platformPolicies.saveHosting(hostingState, origin)
+                commitRate?.invoke()
                 conversations.setCompletionState(
                     id = sessionId,
                     unread = viewedSessionId.value != sessionId,
@@ -5309,6 +5053,12 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun drainAllPlatformInboundQueues() {
         repository.initialize()
+        for (rate in repository.database.platformRouteDao().allRateStates()) {
+            val state = PlatformRateStateCodec.decode(rate.stateJson) ?: continue
+            if (state.stashed.isNotEmpty()) {
+                releasePlatformRateState(ToolInstallationIdentity(rate.pluginId, rate.installationInstanceId), rate.accountId, rate.scopeId)
+            }
+        }
         for (slot in repository.continuationStore.summaries()) {
             if (slot.platformInboxId == null && (
                     slot.executionKey.sessionId != MAIN_SESSION_ID ||
@@ -5400,6 +5150,10 @@ class ElymBotSessionService internal constructor(
             reconcileControlIntentsLocked(sessionId)
             for (item in routes.queuedForSession(sessionId)) {
                 val scoped = item.isScopedPlatformRecord()
+                if (!scoped) {
+                    retireQueuedPlatformInbound(item)
+                    continue
+                }
                 val identity = if (scoped) {
                     runtimePlatformIdentity(ToolInstallationIdentity(item.pluginId, item.installationInstanceId)) ?: return
                 } else ToolInstallationIdentity(item.pluginId, item.installationInstanceId)
@@ -5412,49 +5166,11 @@ class ElymBotSessionService internal constructor(
                     }
                     PluginInstanceAvailability.ACTIVE -> Unit
                 }
-                var groupScope: QqGroupExecutionScope? = null
                 val authorization = withActiveInboundPlatformHandle(identity) { handle ->
-                    if (scoped) {
-                        return@withActiveInboundPlatformHandle when {
-                            !authorizeScopedInbound(item, handle, checkHosting = false) -> QueuedPlatformInboundAuthorization.REJECTED
-                            authorizeScopedInbound(item, handle) -> QueuedPlatformInboundAuthorization.AUTHORIZED
-                            else -> QueuedPlatformInboundAuthorization.DEFERRED
-                        }
-                    }
-                    when (platformAccountGate(handle.state.value.accountId, item.accountId)) {
-                        PlatformAccountGate.WAITING_FOR_ACCOUNT -> QueuedPlatformInboundAuthorization.DEFERRED
-                        PlatformAccountGate.ACCOUNT_CHANGED -> QueuedPlatformInboundAuthorization.REJECTED
-                        PlatformAccountGate.MATCH -> {
-                            val settings = (handle as? QqPlatformSettingsHandle)?.settings?.value
-                            if (handle.platformId != QQ_PLATFORM_ID || settings == null || settings.revision != item.policyRevision) {
-                                QueuedPlatformInboundAuthorization.REJECTED
-                            } else {
-                                val owner = if (item.sessionId == MAIN_SESSION_ID) {
-                                    routes.getOwnerBinding(identity, item.accountId)
-                                } else {
-                                    null
-                                }
-                                val binding = if (item.sessionId != MAIN_SESSION_ID) routes.getForSession(item.sessionId) else null
-                                if (inboundPolicyAllows(item, settings.settings) &&
-                                    (item.sessionId != MAIN_SESSION_ID || owner?.ownerBound == true &&
-                                        owner.installationInstanceId == identity.instanceId && owner.accountId == item.accountId &&
-                                        owner.conversationId == item.conversationId && owner.actorId == item.actorId) &&
-                                    (item.sessionId == MAIN_SESSION_ID || binding?.pluginId == identity.pluginId &&
-                                        binding.installationInstanceId == identity.instanceId && binding.channelId == item.channelId &&
-                                        binding.accountId == item.accountId && binding.conversationId == item.conversationId &&
-                                        binding.historyVisibility == item.historyVisibility &&
-                                        (item.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name || binding.actorId == item.actorId))
-                                ) {
-                                    groupScope = qqGroupExecutionScope(
-                                        item, identity, handle.state.value.accountId,
-                                        settings.settings.publicGroupHistoryGroupIds,
-                                    )
-                                    QueuedPlatformInboundAuthorization.AUTHORIZED
-                                } else {
-                                    QueuedPlatformInboundAuthorization.REJECTED
-                                }
-                            }
-                        }
+                    when {
+                        !authorizeScopedInbound(item, handle, checkHosting = false) -> QueuedPlatformInboundAuthorization.REJECTED
+                        authorizeScopedInbound(item, handle) -> QueuedPlatformInboundAuthorization.AUTHORIZED
+                        else -> QueuedPlatformInboundAuthorization.DEFERRED
                     }
                 }
                 when (authorization) {
@@ -5465,14 +5181,6 @@ class ElymBotSessionService internal constructor(
                     }
                     QueuedPlatformInboundAuthorization.AUTHORIZED -> Unit
                 }
-                val scope = groupScope
-                if (scope != null && !canStartQqGroupTrigger(
-                        item, routes.pendingQqGroupTriggersInReceiptOrder(
-                            scope.pluginId, scope.installationInstanceId, scope.channelId,
-                            scope.accountId, scope.groupRoute,
-                        ),
-                    )
-                ) return
                 val inboundSegments = routes.inboundSegments(item.id)
                 val readyImages = inboundSegments.filter {
                     it.kind == INBOUND_SEGMENT_IMAGE && it.projectionStatus == INBOUND_SEGMENT_IMAGE_READY &&
@@ -5491,7 +5199,12 @@ class ElymBotSessionService internal constructor(
                 val pureText = inboundSegments.isNotEmpty() && inboundSegments.all {
                     it.kind == INBOUND_SEGMENT_TEXT && it.projectionStatus == INBOUND_SEGMENT_TEXT_READY
                 }
-                if (pureText && item.text.trimStart().startsWith('/')) {
+                if (pureText && item.text.trimStart().startsWith('/') &&
+                    item.normalizedMessage(emptyList())?.origin?.scene in setOf(
+                        com.elymbot.core.contract.PlatformMessageScene.PRIVATE, com.elymbot.core.contract.PlatformMessageScene.GROUP,
+                    ) && platformPolicies.read(ToolInstallationIdentity(item.pluginId, item.installationInstanceId), item.accountId)
+                        ?.settings?.rules?.commandsTrigger == true
+                ) {
                     if (!processPlatformSlashCommand(item, sessionId)) return
                     continue
                 }
@@ -5513,24 +5226,9 @@ class ElymBotSessionService internal constructor(
                         repository.database.withTransaction {
                             val current = repository.database.conversationDao().get(sessionId) ?: return@withTransaction null
                             if (repository.database.turnDao().isRunning(sessionId)) return@withTransaction null
-                            if (scoped) {
-                                if (!authorizeScopedInbound(item, handle)) return@withTransaction null
-                            } else {
-                                val settings = (handle as? QqPlatformSettingsHandle)?.settings?.value ?: return@withTransaction null
-                                if (!isInboundPlatformInstanceActive(identity) || handle.platformId != QQ_PLATFORM_ID ||
-                                    platformAccountGate(handle.state.value.accountId, item.accountId) != PlatformAccountGate.MATCH ||
-                                    settings.revision != item.policyRevision || !inboundPolicyAllows(item, settings.settings)
-                                ) return@withTransaction null
-                            }
+                            if (!authorizeScopedInbound(item, handle)) return@withTransaction null
                             val currentInbox = routes.queuedForSession(sessionId).firstOrNull { it.id == item.id }
                                 ?: return@withTransaction null
-                            if (scope != null && !canStartQqGroupTrigger(
-                                    currentInbox, routes.pendingQqGroupTriggersInReceiptOrder(
-                                        scope.pluginId, scope.installationInstanceId, scope.channelId,
-                                        scope.accountId, scope.groupRoute,
-                                    ),
-                                )
-                            ) return@withTransaction null
                             val persona = repository.database.personaDao().get(current.personaId)
                                 ?: return@withTransaction null
                             val sequence = current.nextTurnSequence
@@ -5680,7 +5378,7 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun processPlatformSlashCommand(item: PlatformInboundInboxEntity, sessionId: String): Boolean {
         if (pluginRuntimeManager == null && platformInboundRuntimeAccess == null) return false
-        val identity = ToolInstallationIdentity(item.pluginId, item.installationInstanceId)
+        val identity = runtimePlatformIdentity(ToolInstallationIdentity(item.pluginId, item.installationInstanceId)) ?: return false
         val target = item.commandReceiptTarget()
         if (target == null) {
             retireQueuedPlatformInbound(item)
@@ -5693,8 +5391,7 @@ class ElymBotSessionService internal constructor(
         val handled = withActiveInboundPlatformHandle(identity) { platform ->
             val accountGate = platformAccountGate(platform.state.value.accountId, item.accountId)
             if (accountGate == PlatformAccountGate.WAITING_FOR_ACCOUNT) return@withActiveInboundPlatformHandle false
-            val settings = (platform as? QqPlatformSettingsHandle)?.settings?.value
-            if (accountGate != PlatformAccountGate.MATCH || settings?.revision != item.policyRevision ||
+            if (accountGate != PlatformAccountGate.MATCH ||
                 !isPlatformCommandReceiptStillAuthorized(item, identity, target, platform)
             ) {
                 retireQueuedPlatformInbound(item)
@@ -5704,31 +5401,51 @@ class ElymBotSessionService internal constructor(
             val platformNames = CommandNames()
             val configuredNames = commandNamesForSession(includeAppCommands = false)
             val input = item.text.trimStart()
-            val parsed = commandParser.parse(input, platformNames).let {
+            val policy = platformPolicies.read(ToolInstallationIdentity(item.pluginId, item.installationInstanceId), item.accountId)
+                ?: return@withActiveInboundPlatformHandle false
+            val platformCommand = (platform as? PlatformCommandParser)?.parseCommand(input, policy.settings.rules.commandAliases)
+            val sessionInput = (platformCommand as? PlatformCommandParseResult.Session)?.text ?: input
+            val parsed = commandParser.parse(sessionInput, platformNames).let {
                 if (it == CommandParseResult.NotCommand && configuredNames != platformNames) {
-                    commandParser.parse(input, configuredNames)
+                    commandParser.parse(sessionInput, configuredNames)
                 } else {
                     it
                 }
             }
 
             suspend fun commitReceipt(invalidInput: Boolean): Boolean = database.withTransaction {
-                val current = routes.getInbound(
-                    item.pluginId,
-                    item.channelId,
-                    item.accountId,
-                    item.conversationId,
-                    item.messageId,
-                )
+                val current = routes.inboundById(item.id)
                 if (current?.status != INBOUND_STATUS_QUEUED || current.id != item.id) return@withTransaction true
                 if (database.turnDao().isRunning(sessionId)) return@withTransaction false
-                if (!isPlatformCommandReceiptStillAuthorized(current, identity, target, platform) ||
-                    (platform as? QqPlatformSettingsHandle)?.settings?.value?.revision != current.policyRevision
-                ) {
+                if (!isPlatformCommandReceiptStillAuthorized(current, identity, target, platform)) {
                     routes.updateInboundStatus(item.id, INBOUND_STATUS_STALE, System.currentTimeMillis())
                     return@withTransaction true
                 }
+                val stable = ToolInstallationIdentity(item.pluginId, item.installationInstanceId)
+                val message = current.normalizedMessage(routes.inboundSegments(current.id)) ?: return@withTransaction false
+                val evaluation = PlatformHostAdmission(database, platformPolicies, ::stablePlatformActive)
+                    .evaluate(stable, platform, message, com.elymbot.core.contract.PlatformMessageAuthorship.OTHER, PlatformInboundSource.REAL_TIME)
+                    ?: return@withTransaction false
+                val privileged = evaluation.decision.actor in setOf(PlatformActorKind.OWNER, PlatformActorKind.ADMINISTRATOR)
+                val management = platformCommand is PlatformCommandParseResult.Administrator ||
+                    platformCommand is PlatformCommandParseResult.Allowlist || platformCommand is PlatformCommandParseResult.Invalid
+                if (!platformCommandActorAllowed(evaluation) || management && !privileged) {
+                    if (evaluation.policy.settings.rules.replyWhenPermissionDenied) {
+                        check(routes.queueCommandReceipt(item.id, appContext.getString(com.elymbot.android.R.string.elym_platform_command_denied),
+                            System.currentTimeMillis()) == 1)
+                    } else routes.updateInboundStatus(item.id, INBOUND_STATUS_STALE, System.currentTimeMillis())
+                    return@withTransaction true
+                }
                 val committed = when {
+                    platformCommand is PlatformCommandParseResult.Invalid -> CommandExecutionOutcome(commandText.invalidCommand(platformNames.help))
+                    platformCommand is PlatformCommandParseResult.Administrator || platformCommand is PlatformCommandParseResult.Allowlist -> {
+                        val updated = updatePlatformCommandRules(evaluation.policy.settings.rules, platformCommand)
+                            ?: return@withTransaction false
+                        val saved = platformPolicies.save(stable, item.accountId, evaluation.policy.revision,
+                            evaluation.policy.settings.copy(rules = updated)) ?: return@withTransaction false
+                        check(routes.updateQueuedPolicyRevision(item.id, saved.revision) == 1)
+                        CommandExecutionOutcome(appContext.getString(com.elymbot.android.R.string.elym_platform_command_updated))
+                    }
                     invalidInput || parsed is CommandParseResult.Invalid ->
                         CommandExecutionOutcome(commandText.invalidCommand(platformNames.help))
                     parsed is CommandParseResult.Action ->
@@ -5764,7 +5481,28 @@ class ElymBotSessionService internal constructor(
         return handled
     }
 
+    private fun updatePlatformCommandRules(
+        rules: PlatformAdmissionRules, command: PlatformCommandParseResult,
+    ): PlatformAdmissionRules? {
+        fun valid(id: String) = id.isNotBlank() && id.length <= 1024 && id.none(Char::isISOControl)
+        fun Set<String>.change(id: String, grant: Boolean) = if (grant) this + id else this - id
+        return when (command) {
+            is PlatformCommandParseResult.Administrator -> if (valid(command.actorId))
+                rules.copy(administrators = rules.administrators.change(command.actorId, command.grant)) else null
+            is PlatformCommandParseResult.Allowlist -> when (val target = command.target) {
+                is PlatformCommandAllowlistTarget.UserAndGroup -> if (valid(target.userId) && valid(target.groupId))
+                    rules.copy(users = rules.users.change(target.userId, command.grant), groups = rules.groups.change(target.groupId, command.grant)) else null
+                is PlatformCommandAllowlistTarget.GroupMember -> if (valid(target.groupId) && valid(target.actorId)) {
+                    val member = PlatformGroupMember(target.groupId, target.actorId)
+                    rules.copy(groupMembers = if (command.grant) rules.groupMembers + member else rules.groupMembers - member)
+                } else null
+            }
+            else -> null
+        }
+    }
+
     private fun PlatformInboundInboxEntity.commandReceiptTarget(): MessageRoute? {
+        if (isScopedPlatformRecord()) return normalizedMessage(emptyList())?.target
         val channel = targetChannelId ?: return null
         val conversation = targetConversationId ?: return null
         val account = targetAccountId ?: return null
@@ -6587,68 +6325,7 @@ class ElymBotSessionService internal constructor(
                 }
             } == true
         }
-        if (execution.sessionId == MAIN_SESSION_ID && execution.isAppInitiatedTurn()) {
-            val key = execution.executionKey()
-            val routes = repository.database.platformRouteDao()
-            val source = routes.activeOwnerTakeover(key.sessionId, key.turnSequence, key.executionId, key.attemptId)
-            if (action == OWNER_RESUME) {
-                if (candidate.text != "继续" || candidate.referenceMessageId != null ||
-                    agentExecutionSnapshots.value[key.sessionId]?.phase != AgentExecutionPhase.PAUSED
-                ) return false
-                val pause = repository.database.sessionControlIntentDao().forSession(key.sessionId).lastOrNull {
-                    it.executionId == key.executionId && it.attemptId == key.attemptId && it.turnSequence == key.turnSequence &&
-                        it.action == SESSION_CONTROL_ACTION_PAUSE && it.status == SESSION_CONTROL_STATUS_OBSERVED &&
-                        it.principalChannelId == APP_CHANNEL_ID && it.principalActorId == APP_USER_ID &&
-                        it.principalConversationId == MAIN_SESSION_ID
-                } ?: return false
-                if (candidate.updatedAtEpochMillis < pause.updatedAtEpochMillis ||
-                    candidate.receivedAtEpochMillis / 1000 < pause.updatedAtEpochMillis / 1000
-                ) return false
-            } else if (source == null || candidate.updatedAtEpochMillis < source.updatedAtEpochMillis) return false
-            val identity = ToolInstallationIdentity(candidate.pluginId, candidate.installationInstanceId)
-            if (!isInboundPlatformInstanceActive(identity)) return false
-            return withActiveInboundPlatformHandle(identity) { handle ->
-                val current = routes.inboundById(candidate.id) ?: return@withActiveInboundPlatformHandle false
-                val expected = if (pending) candidate.copy(
-                    status = "CONTROL_PENDING", updatedAtEpochMillis = current.updatedAtEpochMillis,
-                ) else candidate
-                if (candidate.status != INBOUND_STATUS_QUEUED || current != expected) return@withActiveInboundPlatformHandle false
-                val owner = routes.getOwnerBinding(identity, candidate.accountId) ?: return@withActiveInboundPlatformHandle false
-                if (owner.updatedAtEpochMillis > candidate.updatedAtEpochMillis) return@withActiveInboundPlatformHandle false
-                val origin = current.authorizedOwnerRoute(identity, owner, handle) ?: return@withActiveInboundPlatformHandle false
-                handle.state.value.phase == PlatformRuntimePhase.CONNECTED &&
-                    (source == null || source.authorizedOwnerRoute(identity, owner, handle) == origin) &&
-                    (handle as? QqPlatformSettingsHandle)?.settings?.value?.revision == current.policyRevision &&
-                    isInboundPlatformInstanceActive(identity)
-            } ?: false
-        }
-        val inboxId = execution.platformInboxId ?: return false
-        if (execution.scheduledRun != null) return false
-        val identity = ToolInstallationIdentity(candidate.pluginId, candidate.installationInstanceId)
-        if (!isInboundPlatformInstanceActive(identity)) return false
-        return withActiveInboundPlatformHandle(identity) { handle ->
-            val settings = (handle as? QqPlatformSettingsHandle)?.settings?.value ?: return@withActiveInboundPlatformHandle false
-            val account = handle.state.value.accountId
-            if (handle.platformId != QQ_PLATFORM_ID || settings.revision != candidate.policyRevision ||
-                platformAccountGate(account, candidate.accountId) != PlatformAccountGate.MATCH
-            ) return@withActiveInboundPlatformHandle false
-            val routes = repository.database.platformRouteDao()
-            val running = routes.inboundById(inboxId) ?: return@withActiveInboundPlatformHandle false
-            val current = routes.inboundById(candidate.id) ?: return@withActiveInboundPlatformHandle false
-            val expected = if (pending) candidate.copy(status = "CONTROL_PENDING", updatedAtEpochMillis = current.updatedAtEpochMillis) else candidate
-            if (current != expected || running.turnSequence != execution.turnSequence ||
-                !inboundPolicyAllows(running, settings.settings) || !inboundPolicyAllows(current, settings.settings) ||
-                !isAuthorizedQqMemberTurnControl(
-                    running, if (pending) current.copy(status = INBOUND_STATUS_QUEUED) else current,
-                    execution.turnInitiator, identity, account,
-                )
-            ) return@withActiveInboundPlatformHandle false
-            val binding = routes.getForSession(execution.sessionId) ?: return@withActiveInboundPlatformHandle false
-            binding.pluginId == identity.pluginId && binding.installationInstanceId == identity.instanceId &&
-                binding.channelId == running.channelId && binding.accountId == running.accountId &&
-                binding.conversationId == running.conversationId && binding.actorId == running.actorId &&
-                binding.historyVisibility == running.historyVisibility
-        } ?: false
+        return false
     }
 
     private suspend fun isPlatformTurnControlCurrent(
@@ -7033,50 +6710,7 @@ class ElymBotSessionService internal constructor(
                             key.sessionId == MAIN_SESSION_ID && normalized.origin.scene == com.elymbot.core.contract.PlatformMessageScene.PRIVATE
                         },
                     )
-                } else {
-                val expected = AgentTurnInitiator(route.toOriginRoute(), inbound.messageId)
-                check(checkpoint.turnInitiator == expected && message.origin == expected.route &&
-                    message.target == route.toPlatformTargetRoute() && message.reference == route.toPlatformReplyReference())
-                val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
-                when (platformInstanceAvailability(identity)) {
-                    PluginInstanceAvailability.RESTORING, PluginInstanceAvailability.UNAVAILABLE -> return
-                    PluginInstanceAvailability.INVALIDATED -> error("Platform installation is unavailable")
-                    PluginInstanceAvailability.ACTIVE -> Unit
-                }
-                if (!isInboundPlatformInstanceActive(identity)) return
-                val allowed = withActiveInboundPlatformHandle(identity) { handle ->
-                    val settings = (handle as? QqPlatformSettingsHandle)?.settings?.value
-                        ?: return@withActiveInboundPlatformHandle false
-                    val runtime = handle.state.value
-                    when (platformHistoryRestoreGate(runtime.phase, runtime.accountId, inbound.accountId)) {
-                        PlatformAccountGate.WAITING_FOR_ACCOUNT -> null
-                        PlatformAccountGate.ACCOUNT_CHANGED -> false
-                        PlatformAccountGate.MATCH -> {
-                            val bound = if (key.sessionId == MAIN_SESSION_ID) {
-                                val owner = routes.getOwnerBinding(identity, inbound.accountId)
-                                owner != null && owner.ownerBound && owner.installationInstanceId == identity.instanceId &&
-                                    owner.accountId == inbound.accountId && owner.conversationId == inbound.conversationId &&
-                                    owner.actorId == inbound.actorId
-                            } else {
-                                val conversation = routes.getForSession(key.sessionId)
-                                conversation != null && conversation.pluginId == identity.pluginId &&
-                                    conversation.installationInstanceId == identity.instanceId &&
-                                    conversation.channelId == inbound.channelId && conversation.accountId == inbound.accountId &&
-                                    conversation.conversationId == inbound.conversationId &&
-                                    conversation.historyVisibility == inbound.historyVisibility &&
-                                    (inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name || conversation.actorId == inbound.actorId)
-                            }
-                            handle.platformId == QQ_PLATFORM_ID && settings.revision == inbound.policyRevision &&
-                                inboundPolicyAllows(inbound, settings.settings) && bound
-                        }
-                    }
-                } ?: return
-                check(allowed)
-                val ownerRoute = authorizedScheduledTaskQqRoute(key.sessionId, key.turnSequence)
-                initiator = expected.withHostScheduledTaskManagementOrigin(
-                    ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE.takeIf { ownerRoute == expected.route },
-                )
-                }
+                } else return
             } else if (scheduled != null) {
                 check(scheduled.status == SCHEDULED_RUN_STATUS_RUNNING &&
                     userId == stableHistoryMessageId("scheduled:${scheduled.runId}") &&
@@ -7935,7 +7569,8 @@ class ElymBotSessionService internal constructor(
                 PlatformDispatchOutcome.NO_CHANGE
             }
         }
-        val identity = ToolInstallationIdentity(pluginId, instanceId)
+        val identity = runtimePlatformIdentity(ToolInstallationIdentity(pluginId, instanceId))
+            ?: return failPendingCommandReceipt(item)
         when (platformInstanceAvailability(identity)) {
             PluginInstanceAvailability.RESTORING,
             PluginInstanceAvailability.UNAVAILABLE -> return PlatformDispatchOutcome.DEFERRED
@@ -7983,11 +7618,12 @@ class ElymBotSessionService internal constructor(
                     }
                     val reference = item.referenceMessageId?.let { MessageReference(target, it) }
                     val result = try {
+                        val outboundTarget = target.copy(installationIdentity = identity)
                         platform.send(
                             PlatformOutboundMessage(
-                                target = target,
+                                target = outboundTarget,
                                 segments = listOf(AgentMessageSegment.Text(item.commandReceiptText)),
-                                reference = reference,
+                                reference = reference?.copy(route = outboundTarget),
                             ),
                         )
                     } catch (cancelled: CancellationException) {
@@ -8032,32 +7668,11 @@ class ElymBotSessionService internal constructor(
         target: MessageRoute,
         platform: PlatformPluginHandle,
     ): Boolean {
-        val settingsHandle = platform as? QqPlatformSettingsHandle ?: return false
-        val settings = settingsHandle.settings.value
-        if (platform.platformId != QQ_PLATFORM_ID || item.pluginId != identity.pluginId ||
-            item.installationInstanceId != identity.instanceId || item.channelId != QQ_PLATFORM_ID ||
-            item.processing != PlatformInboundProcessing.TRIGGER_AGENT.name ||
-            item.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name ||
-            platform.state.value.accountId != item.accountId || target.accountId != item.accountId ||
-            target.channelId != item.targetChannelId || target.conversationId != item.targetConversationId ||
-            target.actorId != item.targetActorId || !inboundPolicyAllows(item, settings.settings)
-        ) return false
-        val origin = MessageRoute(item.channelId, item.conversationId, item.accountId, item.actorId)
-        if (!isAuthorizedQqReplyRoute(origin, target, settings.settings)) return false
-        if (item.sessionId == MAIN_SESSION_ID) {
-            val owner = repository.database.platformRouteDao().getOwnerBinding(identity, item.accountId) ?: return false
-            return owner.ownerBound && owner.installationInstanceId == identity.instanceId &&
-                owner.channelId == item.channelId && owner.accountId == item.accountId &&
-                owner.conversationId == item.conversationId && owner.actorId == item.actorId
-        }
-        val binding = repository.database.platformRouteDao().getBinding(
-            item.pluginId,
-            item.channelId,
-            item.accountId,
-            item.conversationId,
-        ) ?: return false
-        return binding.sessionId == item.sessionId && binding.installationInstanceId == identity.instanceId &&
-            binding.historyVisibility == item.historyVisibility
+        if (!item.isScopedPlatformRecord()) return false
+        val stable = ToolInstallationIdentity(item.pluginId, item.installationInstanceId)
+        val message = item.normalizedMessage(repository.database.platformRouteDao().inboundSegments(item.id)) ?: return false
+        return stablePlatformIdentity(identity) == stable && message.target == target &&
+            authorizeScopedInbound(item, platform, checkHosting = false)
     }
 
     private suspend fun failPendingCommandReceipt(
@@ -8152,7 +7767,7 @@ class ElymBotSessionService internal constructor(
                 outcome = PlatformDispatchOutcome.DEFERRED
                 return@withActiveInboundPlatformHandle false
             }
-            val authorized = (scoped || platform.platformId == QQ_PLATFORM_ID && route.channelId == QQ_PLATFORM_ID) &&
+            val authorized = scoped &&
                 accountAuthorization == PlatformAccountGate.MATCH &&
                 isPlatformDeliveryStillAuthorized(item, identity, route, platform)
             if (!authorized) {
@@ -8202,9 +7817,9 @@ class ElymBotSessionService internal constructor(
             sendResult = try {
                 platform.send(
                     PlatformOutboundMessage(
-                        target = route,
+                        target = route.copy(installationIdentity = identity),
                         segments = mentions + AgentMessageSegment.Text(item.text),
-                        reference = reference,
+                        reference = reference?.let { it.copy(route = it.route.copy(installationIdentity = identity)) },
                     ),
                 )
             } catch (cancelled: CancellationException) {
@@ -8600,65 +8215,7 @@ class ElymBotSessionService internal constructor(
                     com.elymbot.core.contract.PlatformSegmentType.MENTION in cap.segmentTypes) &&
                 scheduledActionId(request) != null && (request.retryActionIds == null || request.retryActionIds == setOf(scheduledActionId(request)))
         }
-        val settings = (platform as? QqPlatformSettingsHandle)?.settings?.value?.settings ?: return false
-        val route = repository.database.platformRouteDao().getTurnRoute(item.sessionId, item.turnSequence)
-        if (route != null) {
-            if (route.pluginId != identity.pluginId || route.installationInstanceId != identity.instanceId ||
-                route.targetChannelId != target.channelId || route.targetConversationId != target.conversationId ||
-                route.targetAccountId != target.accountId || route.targetActorId != target.actorId
-            ) return false
-            val inbound = repository.database.platformRouteDao()
-                .getTriggeredInboundForTurn(item.sessionId, item.turnSequence) ?: return false
-            if (inbound.pluginId != identity.pluginId || inbound.installationInstanceId != identity.instanceId ||
-                inbound.sessionId != item.sessionId || inbound.turnSequence != item.turnSequence ||
-                inboundPolicyAllows(inbound, settings).not()
-            ) return false
-            val origin = MessageRoute(inbound.channelId, inbound.conversationId, inbound.accountId, inbound.actorId)
-            val inboundTarget = MessageRoute(
-                inbound.targetChannelId ?: return false,
-                inbound.targetConversationId ?: return false,
-                inbound.targetAccountId,
-                inbound.targetActorId,
-            )
-            if (inboundTarget != target || !isAuthorizedQqReplyRoute(origin, inboundTarget, settings)) return false
-            if (inbound.historyVisibility == PlatformHistoryVisibility.PRIVATE.name) {
-                if (hasStaleAutomaticOwnerGrant(
-                        repository.database.platformRouteDao().listOwnerBindings(identity.pluginId), identity,
-                        inbound.accountId, inbound.actorId, inbound.conversationId, platform is QqAccountScopedSettingsHandle,
-                    )
-                ) return false
-            }
-            return true
-        }
-
-        if (item.sessionId == MAIN_SESSION_ID) {
-            val submission = repository.database.replySubmissionDao().get(item.delivery.messageId) ?: return false
-            val routes = repository.database.platformRouteDao()
-            val source = routes.activeOwnerTakeover(item.sessionId, item.turnSequence, submission.executionId, submission.attemptId)
-            if (source != null) {
-                return source.authorizedOwnerRoute(identity, routes.getOwnerBinding(identity, source.accountId), platform) == target
-            }
-            if (routes.ownerTakeover(item.sessionId, item.turnSequence, submission.executionId, submission.attemptId) != null) {
-                return false
-            }
-        }
-        val scheduled = repository.database.scheduledTaskRunInboxDao().getForTurn(item.sessionId, item.turnSequence)
-            ?: return false
-        if (scheduled.sessionId != item.sessionId || scheduled.turnSequence != item.turnSequence) return false
-        val owner = repository.database.platformRouteDao().getOwnerBinding(identity, target.accountId) ?: return false
-        return owner.ownerBound && owner.installationInstanceId == identity.instanceId && owner.channelId == target.channelId &&
-            owner.accountId == target.accountId && owner.conversationId == target.conversationId &&
-            owner.actorId == target.actorId && isAuthorizedPrivateQqRoute(target, settings)
-    }
-
-    private fun isAuthorizedPrivateQqRoute(route: MessageRoute, settings: QqPlatformSettings): Boolean {
-        if (!route.conversationId.startsWith("private:") || route.actorId.isNullOrBlank() ||
-            route.conversationId.removePrefix("private:") != route.actorId
-        ) return false
-        val userId = route.actorId
-        return !settings.whitelistEnabled || userId in settings.allowedUserIds ||
-            userId in settings.allowedPrivateUserIds ||
-            userId in settings.adminUserIds && settings.adminPrivateBypassWhitelistEnabled
+        return false
     }
 
     private suspend fun markPlatformDeliveryStale(

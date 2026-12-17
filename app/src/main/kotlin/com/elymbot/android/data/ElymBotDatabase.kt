@@ -28,6 +28,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PlatformOwnerBindingEntity::class,
         PlatformAccountPolicyEntity::class,
         PlatformHostingStateEntity::class,
+        PlatformRateStateEntity::class,
         PlatformObservedActorEntity::class,
         PlatformInboundInboxEntity::class,
         PlatformInboundSegmentEntity::class,
@@ -41,7 +42,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 20,
+    version = 21,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -546,6 +547,12 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_20_21 = object : Migration(20, 21) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("CREATE TABLE IF NOT EXISTS `platform_rate_states` (`pluginId` TEXT NOT NULL, `installationInstanceId` TEXT NOT NULL, `accountId` TEXT NOT NULL, `scopeId` TEXT NOT NULL, `stateJson` TEXT NOT NULL, PRIMARY KEY(`pluginId`, `installationInstanceId`, `accountId`, `scopeId`))")
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -570,6 +577,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_17_18,
                     MIGRATION_18_19,
                     MIGRATION_19_20,
+                    MIGRATION_20_21,
                 )
                 .build()
     }

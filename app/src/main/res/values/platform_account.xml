@@ -57,4 +57,8 @@
     <string name="pa_requests">并行模型请求数</string>
     <string name="pa_write_failed">性能设置保存失败</string>
     <string name="pa_reset_estimate">恢复设备建议</string>
+    <string name="qq_type_required">请先选择并保存账号类型</string>
+    <string name="qq_manual_only">无法识别 QQ 客户端人工发言</string>
+    <string name="qq_reply_hosting">人工代回复与托管</string>
+    <string name="qq_commands_enabled">响应命令</string>
 </resources>

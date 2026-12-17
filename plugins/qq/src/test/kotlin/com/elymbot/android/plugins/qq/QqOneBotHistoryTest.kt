@@ -203,7 +203,12 @@ class QqOneBotHistoryTest {
             val result = client.fetch(scope) as QqOneBotHistoryResult.Fetched
             assertTrue(result.trimmedThroughOwnReply)
             assertEquals(listOf("newer"), result.records.map { it.event.message.messageId })
-            assertEquals(OneBotPayloadParseResult.Ignored, OneBotMessageParser().parse(sent.toString()))
+            val live = OneBotMessageParser().parse(sent.toString())
+            if (scope.conversationKind == OneBotConversationKind.GROUP) {
+                assertTrue(live is OneBotPayloadParseResult.Message)
+            } else {
+                assertEquals(OneBotPayloadParseResult.Ignored, live)
+            }
         }
     }
 

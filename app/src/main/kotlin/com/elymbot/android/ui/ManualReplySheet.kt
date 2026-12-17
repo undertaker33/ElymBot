@@ -23,7 +23,10 @@ internal fun ManualReplyEntry(
     }.collectAsStateWithLifecycle(null)
     target?.let { reference ->
         Text(reference.destination(), color = Muted)
-        Action(stringResource(R.string.mr_reply), { open(ManualReplySelection(messageId, reference)) })
+        val action = if (reference.route.installationIdentity?.pluginId == QqPluginId) {
+            R.string.qq_reply_hosting
+        } else R.string.mr_reply
+        Action(stringResource(action), { open(ManualReplySelection(messageId, reference)) })
     }
 }
 

@@ -34,4 +34,10 @@
 
 - 按 W10 第三至七轮记录，补充 [T04PlatformHostTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/T04PlatformHostTest.kt) 的同账号双讨论串同号、回执晚到与重复、私聊等待期间第三人及公开消息隔离、群补拉不参与私人问答、两个显式目标失败后重试原目标。现有用例已覆盖的人工接管、公开模式收紧及未知投递继续复用。
 - `:app:compileDebugAndroidTestKotlin --offline --console=plain` 通过。新增用例已编译，设备运行待专职验收。合成平台与模型不提供真实服务证据。
+
+## 私聊与群聊限频
+
+- 在 [准入规则](../../../../app/src/main/kotlin/com/elymbot/android/session/PlatformAdmissionPolicy.kt) 增加独立私聊、群聊限频设置及 QQ 映射，保留命令别名和管理员限制字段。
+- [限频状态机](../../../../app/src/main/kotlin/com/elymbot/android/session/PlatformRateLimitPolicy.kt) 实现滑动窗口、丢弃、有限 FIFO 暂存、过期清理和下次唤醒时间。宿主按安装、账号、场景、会话和成员持久化状态，回放前复查授权。
+- [定向单测](../../../../app/src/test/kotlin/com/elymbot/android/session/PlatformRateLimitPolicyTest.kt) 覆盖独立来源、窗口释放、队列上限、过期、规则移除及 QQ 配置映射。本轮由宿主统一编译和运行。
 - 2026-12-17 页面适配后重跑同组命令，App 主编译与 Debug APK 构建成功。核对 JVM 报告，准入 4、托管 6、QQ 设置 3、历史恢复 2、定时路由 3，共 18 项通过。全套 App 测试仍有一项权限存储断言失败，仪器包编译待修复。独立审查确认 T04.07 的身份与切换判定，08 的事件去重和 09 的持久恢复、待发取消留宿主联验。

@@ -62,7 +62,9 @@ internal fun PlatformAccountSheet(
                 var binding by remember { mutableStateOf<String?>(null) }
                 fun save(settings: PlatformAccountSettings, full: Boolean = false) {
                     submit {
-                        service.savePlatformAccountSettings(sessionId, live.installation, account, live.policy?.revision, settings, full)
+                        service.savePlatformAccountSettings(sessionId, live.installation, account, live.policy?.revision, settings, full).also {
+                                if (pluginId == QqPluginId && it == PlatformUiActionResult.Completed) dismiss()
+                            }
                     }
                 }
                 Text(stringResource(R.string.pa_type), color = Ink)
@@ -137,7 +139,7 @@ internal fun PlatformAccountSheet(
                             }
                         }
                     }
-                    key(settings.rules, settings.hosting) { PlatformRulesEditor(settings, busy) { save(it) } }
+                    key(settings.rules, settings.hosting) { PlatformRulesEditor(settings, busy, pluginId == QqPluginId) { save(it) } }
                     if (confirmFull) AccountConfirmation(R.string.pa_full, stringResource(R.string.pa_full_warning), { confirmFull = false }) {
                         save(settings, true)
                     }
@@ -170,7 +172,7 @@ private fun AccountConfirmation(label: Int, message: String, dismiss: () -> Unit
 }
 
 @Composable
-private fun PlatformRulesEditor(settings: PlatformAccountSettings, busy: Boolean, save: (PlatformAccountSettings) -> Unit) {
+private fun PlatformRulesEditor(settings: PlatformAccountSettings, busy: Boolean, qq: Boolean, save: (PlatformAccountSettings) -> Unit) {
     val hosting = settings.hosting
     val rules = settings.rules
     var mode by remember { mutableStateOf(hosting.mode) }
@@ -211,8 +213,8 @@ private fun PlatformRulesEditor(settings: PlatformAccountSettings, busy: Boolean
     if (settings.type == PlatformAccountType.SHARED) {
         Field(stringResource(R.string.pa_pause), pause, { pause = it })
     }
-    TagChip(stringResource(R.string.pa_whitelist), whitelist) { whitelist = !whitelist }
-    if (whitelist) {
+    if (!qq) TagChip(stringResource(R.string.pa_whitelist), whitelist) { whitelist = !whitelist }
+    if (!qq && whitelist) {
         Field(stringResource(R.string.pa_users), users, { users = it }, multiline = true)
         Field(stringResource(R.string.pa_private), privateUsers, { privateUsers = it }, multiline = true)
         Field(stringResource(R.string.pa_groups), groups, { groups = it }, multiline = true)
@@ -233,7 +235,7 @@ private fun PlatformRulesEditor(settings: PlatformAccountSettings, busy: Boolean
                 humanPauseMillis = if (settings.type == PlatformAccountType.SHARED) pause.duration(hosting.humanPauseMillis) else hosting.humanPauseMillis,
             )
             require(mode != PlatformHostingMode.TIME_WINDOW || nextHosting.windowStart != nextHosting.windowEnd)
-            val nextRules = if (!whitelist) rules.copy(whitelistEnabled = false) else rules.copy(
+            val nextRules = if (qq) rules else if (!whitelist) rules.copy(whitelistEnabled = false) else rules.copy(
                 whitelistEnabled = true, users = users.ids(), privateUsers = privateUsers.ids(),
                 groups = groups.ids(), communityUsers = community.ids(),
                 groupMembers = members.ids().mapTo(mutableSetOf()) { row ->

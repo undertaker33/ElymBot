@@ -43,6 +43,7 @@ internal object AgentMessageJson {
             is AgentMessageSegment.Mention -> {
                 type("mention"); put("account", segment.accountId)
                 put("name", segment.displayName?.let(::JsonPrimitive) ?: JsonNull)
+                if (segment.all) put("all", true)
             }
             is AgentMessageSegment.Emoji -> {
                 type("emoji"); put("code", segment.code)
@@ -77,7 +78,8 @@ internal object AgentMessageJson {
             "audio" -> AgentMessageSegment.Audio(media())
             "video" -> AgentMessageSegment.Video(media())
             "file" -> AgentMessageSegment.File(media())
-            "mention" -> AgentMessageSegment.Mention(value.string("account"), value.stringOrNull("name"))
+            "mention" -> AgentMessageSegment.Mention(value.string("account"), value.stringOrNull("name"),
+                (value["all"] as? JsonPrimitive)?.booleanOrNull ?: false)
             "emoji" -> AgentMessageSegment.Emoji(value.string("code"), value.stringOrNull("name"))
             "link" -> AgentMessageSegment.Link(value.string("url"), value.stringOrNull("title"))
             "card" -> AgentMessageSegment.Card(value.string("title"), value.stringOrNull("url"),
@@ -97,7 +99,8 @@ internal object AgentMessageJson {
         is AgentMessageSegment.Audio -> "[Audio]"
         is AgentMessageSegment.Video -> "[Video]"
         is AgentMessageSegment.File -> "[File${segment.resource.displayName?.let { ": $it" }.orEmpty()}]"
-        is AgentMessageSegment.Mention -> "[Mention ${segment.accountId}${segment.displayName?.let { " ($it)" }.orEmpty()}]"
+        is AgentMessageSegment.Mention -> if (segment.all) "[Mention all]" else
+            "[Mention ${segment.accountId}${segment.displayName?.let { " ($it)" }.orEmpty()}]"
         is AgentMessageSegment.Emoji -> "[Emoji ${segment.code}${segment.displayName?.let { " ($it)" }.orEmpty()}]"
         is AgentMessageSegment.Link -> "[Link ${segment.url}${segment.title?.let { " $it" }.orEmpty()}]"
         is AgentMessageSegment.Card -> "[Card ${segment.title} ${segment.url.orEmpty()} ${segment.description.orEmpty()}]"

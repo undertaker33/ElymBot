@@ -42,7 +42,7 @@ class QqInboundPolicyTest {
 
         assertTrue(decision is QqInboundDecision.Trigger)
         val envelope = (decision as QqInboundDecision.Trigger).envelope
-        assertEquals("group:3000:member:2000", envelope.message.origin.conversationId)
+        assertEquals("group:3000", envelope.message.origin.conversationId)
         assertEquals("group:3000", envelope.message.target?.conversationId)
         assertEquals(PlatformInboundProcessing.TRIGGER_AGENT, envelope.processing)
         assertEquals(PlatformHistoryVisibility.GROUP_MEMBER, envelope.historyVisibility)
@@ -58,7 +58,7 @@ class QqInboundPolicyTest {
         assertEquals("group:3000", contextOnly.envelope.message.origin.conversationId)
         assertEquals(null, contextOnly.envelope.message.target)
         assertEquals(PlatformHistoryVisibility.GROUP_MEMBER, triggered.envelope.historyVisibility)
-        assertEquals("group:3000:member:2000", triggered.envelope.message.origin.conversationId)
+        assertEquals("group:3000", triggered.envelope.message.origin.conversationId)
         assertEquals("group:3000", triggered.envelope.message.target?.conversationId)
     }
 

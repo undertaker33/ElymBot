@@ -1,5 +1,6 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.MediaResourceReference
 import com.elymbot.core.contract.MessageReference
@@ -52,6 +53,7 @@ class QqOneBotInboundAdapterTest {
             conversationId = "private:2000",
             accountId = "1000",
             actorId = "2000",
+            scene = PlatformMessageScene.PRIVATE,
         )
         val payload = """{"post_type":"message","message_type":"private","self_id":"1000","user_id":"2000","message_id":"1","message":[{"type":"text","data":{"text":"See these"}},{"type":"reply","data":{"id":"reply-9"}},{"type":"image","data":{"file":"image-token","url":"https://media.invalid/image","name":"photo.png","size":12}},{"type":"record","data":{"file":"audio-token","name":"voice.ogg","size":15}},{"type":"video","data":{"file":"video-token","name":"clip.mp4","size":22}},{"type":"file","data":{"file":"file-token","name":"notes.txt","size":33}}]}"""
 
