@@ -62,5 +62,7 @@
 
 ## Downloads
 
-- `ElymBot-v0.3.0-release.apk` · `ElymBot-v0.3.0-debug.apk`
-- `qq-0.2.0.elymbot-plugin` · `scheduled-tasks-0.2.0.elymbot-plugin`
+- `ElymBot-v0.3.0-release.apk` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.3.0-stable/ElymBot-v0.3.0-release.apk) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.3.0-stable/ElymBot-v0.3.0-release.apk)
+- `ElymBot-v0.3.0-debug.apk` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.3.0-stable/ElymBot-v0.3.0-debug.apk) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.3.0-stable/ElymBot-v0.3.0-debug.apk)
+- `qq-0.2.0.elymbot-plugin` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.3.0-stable/qq-0.2.0.elymbot-plugin) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.3.0-stable/qq-0.2.0.elymbot-plugin)
+- `scheduled-tasks-0.2.0.elymbot-plugin` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.3.0-stable/scheduled-tasks-0.2.0.elymbot-plugin) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.3.0-stable/scheduled-tasks-0.2.0.elymbot-plugin)
