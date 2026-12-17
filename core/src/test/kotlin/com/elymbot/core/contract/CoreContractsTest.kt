@@ -9,6 +9,20 @@ import org.junit.Test
 
 class CoreContractsTest {
     @Test
+    fun accessContextPreservesOnlyHostStampedInitiatorAcrossInstallation() {
+        val route = MessageRoute("community", "thread", "account", "actor")
+        val initiator = AgentTurnInitiator(route, "message")
+        val base = ToolAccessContext(ToolScope.MAIN_SESSION)
+        assertNull(base.turnInitiator)
+        val authorized = base.withTurnInitiator(initiator, scheduled = true)
+        assertEquals(initiator, authorized.turnInitiator)
+        assertEquals(initiator, authorized.withInstallation(ToolInstallationIdentity("plugin", "instance")).turnInitiator)
+        assertTrue(authorized.isScheduledTurn)
+        assertNull(authorized.copy().turnInitiator)
+        assertNull(base.turnInitiator)
+    }
+
+    @Test
     fun structuredMessagesRetainScopeAndRejectUnsupportedActions() {
         val route = MessageRoute(
             "community", "conversation", "account", "author",
