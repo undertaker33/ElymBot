@@ -98,6 +98,9 @@ val AgentMessageSegment.type: PlatformSegmentType
 interface PlatformMonitoringHandle : PlatformPluginHandle {
     /** Query only the specified source; the cursor is opaque and scoped to that source. */
     suspend fun check(request: PlatformMonitorCheck): PlatformMonitorResult
+
+    /** Optional cold change signal. Collection must unregister listeners on cancellation. */
+    fun observeChanges(request: PlatformMonitorCheck): kotlinx.coroutines.flow.Flow<PlatformMonitorResult>? = null
 }
 
 data class PlatformMonitorCheck(

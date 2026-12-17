@@ -87,6 +87,13 @@ data class ToolAccessContext(
     val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
         get() = hostTurnInitiator?.scheduledTaskManagementOrigin
 
+    /** Narrow host-attested route for scheduled-task authorization. */
+    val scheduledTaskAuthorizationRoute: MessageRoute?
+        get() = hostTurnInitiator?.takeIf {
+            it.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE ||
+                it.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE
+        }?.route
+
     @Volatile
     private var hostTurnInitiator: AgentTurnInitiator? = null
     private var hostScheduledTurn: Boolean = false
@@ -193,6 +200,13 @@ data class ToolExecutionContext(
     /** Host-attested scheduled-task authority, without exposing the original route or actor ID. */
     val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
         get() = hostTurnInitiator?.scheduledTaskManagementOrigin
+
+    /** Original verified owner route for scheduled-task grant stamping. */
+    val scheduledTaskAuthorizationRoute: MessageRoute?
+        get() = hostTurnInitiator?.takeIf {
+            it.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE ||
+                it.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE
+        }?.route
 
     val isScheduledTurn: Boolean get() = hostScheduledTurn
 

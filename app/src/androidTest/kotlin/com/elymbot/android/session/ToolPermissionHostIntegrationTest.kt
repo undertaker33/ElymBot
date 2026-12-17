@@ -122,8 +122,10 @@ class ToolPermissionHostIntegrationTest {
             }
             val runtime = ReActAgentRuntime(gateway, ContextCompiler(history, history, gateway), history)
             val policy = AppToolAccessPolicy(
-                manager, store, { access, source -> requireNotNull(service).authorizeToolPermissionOrigin(access, source) },
-                { time.enabled.value },
+                pluginRuntimeManager = manager, permissionStore = store,
+                originVisible = { access, source -> requireNotNull(service).toolOriginVisible(access, source) },
+                authorizeOrigin = { access, source -> requireNotNull(service).authorizeToolPermissionOrigin(access, source) },
+                timeAwarenessEnabled = { time.enabled.value },
             )
             val host = ElymBotSessionService(
                 context = context, repository = repository, connectionProvider = RoomModelServiceConnectionProvider(repository),

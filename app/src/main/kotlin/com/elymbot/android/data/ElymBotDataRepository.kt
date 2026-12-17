@@ -307,6 +307,9 @@ class ElymBotDataRepository internal constructor(
                 continue
             }
             val createdAt = acceptedControl?.createdAtEpochMillis ?: projectedInputTime(message, turn)
+            val visibilityScopeId = if (message.role == MESSAGE_ROLE_USER && acceptedControl == null) {
+                database.platformRouteDao().getTriggeredInboundForTurn(message.sessionId, message.turnSequence)?.visibilityScopeId
+            } else null
             val projectionLeases = item.attachments.map { attachment ->
                 assets.retainReferenceLease(attachment.privatePath)
             }
@@ -328,6 +331,7 @@ class ElymBotDataRepository internal constructor(
                     status = message.status,
                     author = message.author,
                     scheduledTaskId = message.scheduledTaskId,
+                    visibilityScopeId = visibilityScopeId,
                     attachments = item.attachments.map { attachment ->
                         SessionHistoryAttachment(
                             id = attachment.id,
@@ -486,6 +490,15 @@ class ElymBotDataRepository internal constructor(
             null
         }
         val isScheduledResult = scheduledRun?.origin == ScheduledTaskRunOrigin.SCHEDULED.name
+        val publicScope = database.platformRouteDao().getTriggeredInboundForTurn(delivered.sessionId, delivered.turnSequence)
+            ?.takeIf { inbound ->
+                database.replyDeliveryDao().forMessage(delivered.messageId).any { delivery ->
+                    delivery.status == "DELIVERED" && delivery.targetKind == "PLATFORM" &&
+                        delivery.pluginId == inbound.pluginId && delivery.installationInstanceId == inbound.installationInstanceId &&
+                        delivery.channelId == inbound.channelId && delivery.accountId == inbound.accountId &&
+                        delivery.conversationId == inbound.targetConversationId
+                }
+            }?.visibilityScopeId
         val projected = SessionHistoryMessage(
             id = delivered.messageId,
             sessionId = delivered.sessionId,
@@ -499,6 +512,7 @@ class ElymBotDataRepository internal constructor(
             author = delivered.author,
             historyVisible = true,
             displayedAtEpochMillis = delivered.deliveredAtEpochMillis,
+            visibilityScopeId = publicScope,
         )
         val current = historyStore.message(sessionId, messageId)
         withContext(NonCancellable) {

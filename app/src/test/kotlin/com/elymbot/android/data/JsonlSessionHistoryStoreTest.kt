@@ -36,6 +36,28 @@ class JsonlSessionHistoryStoreTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
+    fun scopedSummariesCannotReadReplaceOrCoverOtherScopes() = runBlocking {
+        val root = temporaryFolder.newFolder("scoped-summary")
+        val history = store(root)
+        for ((sequence, scope) in listOf(1L to "public-a", 2L to "public-b", 3L to null)) {
+            history.appendTurnState("main", sequence, "COMPLETED")
+            history.appendMessage(message("u$sequence", sequence, 0, "USER", "input").copy(visibilityScopeId = scope))
+            history.appendMessage(message("a$sequence", sequence, 1, "ASSISTANT", "reply").copy(visibilityScopeId = scope))
+        }
+        val candidate = HistorySummaryCandidate("main", 1, 1, "summary", visibilityScopeId = "public-a")
+        val first = history.commitScoped(candidate) as SummaryCommitResult.Committed
+        assertTrue(history.read("main", 4).isEmpty())
+        assertTrue(history.readScoped("main", 4, "public-b").isEmpty())
+        assertEquals(listOf(first.summary), store(root).readScoped("main", 4, "public-a"))
+        assertTrue(history.commitScoped(candidate.copy(toTurnInclusive = 2, replacesSummaryIds = setOf(first.summary.id)))
+            is SummaryCommitResult.RejectedStaleCoverage)
+        assertTrue(history.commitScoped(candidate.copy(visibilityScopeId = "public-b", replacesSummaryIds = setOf(first.summary.id)))
+            is SummaryCommitResult.RejectedStaleCoverage)
+        val page = history.read(HistoryReadRequest("main", 4, pageSize = 20, tokenBudget = 100, visibilityScopeId = "public-a"))
+        assertEquals(listOf("u1", "a1"), page.records.map { it.messageId })
+    }
+
+    @Test
     fun toolTracesSurviveReopenAndAreRemovedAtCheckpointBoundary() = runBlocking {
         val root = temporaryFolder.newFolder("tool-traces")
         val history = store(root)

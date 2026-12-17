@@ -175,6 +175,19 @@ class AppReadOnlyTextFileRootResolverTest {
     }
 
     @Test
+    fun publicProjectionNeverExposesMainWorkspaceOrStoredResults() = runBlocking {
+        val filesRoot = newRoot()
+        Files.createDirectory(filesRoot.resolve("workspace"))
+        ToolResultFileStore(filesRoot.toFile(), sessionExists = { true }).persist("main", "private result")
+        val resolver = AppReadOnlyTextFileRootResolver(filesRoot.toFile(), { true }, { true })
+        val public = resolver.resolve(context("main", ToolScope.MAIN_SESSION).copy(publicScopeId = "public-scope"))
+        assertNull(public.mainWorkspaceRoot)
+        assertNull(public.toolResultTextRoot)
+        val mismatched = resolver.resolve(context("main", ToolScope.PERSONA_SESSION))
+        assertNull(mismatched.toolResultTextRoot)
+    }
+
+    @Test
     fun linkedWorkspaceAndSessionDirectoriesAreNeverGranted() = runBlocking {
         val filesRoot = newRoot()
         val outside = newRoot()

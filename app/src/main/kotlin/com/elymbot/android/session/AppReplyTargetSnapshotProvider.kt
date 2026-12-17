@@ -5,6 +5,9 @@ import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.android.data.ReplyDeliveryEntity
 import com.elymbot.android.data.ReplyDeliveryTargetKind
 import com.elymbot.android.data.PlatformTurnRouteEntity
+import com.elymbot.android.data.AgentMessageJson
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.contract.MessageRoute
@@ -23,6 +26,8 @@ internal class AppReplyTargetSnapshotProvider(
     private val database: ElymBotDatabase,
     private val pluginRuntimeManager: PluginRuntimeManager? = null,
     private val platformAccess: PlatformInboundRuntimeAccess? = null,
+    private val authorizeScopedTarget: suspend (PlatformInboundInboxEntity) -> Boolean = { false },
+    private val scheduledTarget: suspend (com.elymbot.core.contract.ScheduledTaskRunRequest) -> com.elymbot.core.contract.ScheduledTaskTarget? = { null },
 ) : ReplyTargetSnapshotProvider {
     private suspend fun <Result> withPlatform(
         identity: ToolInstallationIdentity,
@@ -47,6 +52,7 @@ internal class AppReplyTargetSnapshotProvider(
             val routes = database.platformRouteDao()
             val source = routes.activeOwnerTakeover(context.sessionId, context.turnSequence, context.executionId, context.attemptId)
             if (source != null) {
+                if (source.routeScopeId?.startsWith("legacy:") == false) return scopedTarget(source)
                 val identity = ToolInstallationIdentity(source.pluginId, source.installationInstanceId)
                 val route = withPlatform(identity) { platform ->
                     source.authorizedOwnerRoute(identity, routes.getOwnerBinding(identity, source.accountId), platform)
@@ -84,6 +90,7 @@ internal class AppReplyTargetSnapshotProvider(
             val route = platformTurn.toPlatformTargetRoute()
             val inbound = database.platformRouteDao().getTriggeredInboundForTurn(context.sessionId, context.turnSequence)
                 ?: throw ReplyTargetAuthorizationException()
+            if (inbound.routeScopeId?.startsWith("legacy:") == false) return scopedTarget(inbound)
             if (!isAuthorizedActiveQqTarget(identity, platformTurn, inbound)) throw ReplyTargetAuthorizationException()
             val key = route.deliveryTargetKey(identity)
             return ReplyTargetSnapshot(
@@ -98,19 +105,15 @@ internal class AppReplyTargetSnapshotProvider(
             val targets = mutableListOf(
                 ReplyDeliveryTarget(APP_TRANSCRIPT_TARGET_KEY, ReplyDeliveryTargetKind.APP_TRANSCRIPT),
             )
-            val owners = database.platformRouteDao().listOwnerBindings(QQ_PLUGIN_ID)
-            for (owner in owners.filter { it.ownerBound }.distinctBy { it.installationInstanceId }) {
-                val identity = ToolInstallationIdentity(QQ_PLUGIN_ID, owner.installationInstanceId)
-                val ownerRoute = scheduledOwnerRoute(identity)
-                if (ownerRoute != null) {
-                    val key = ownerRoute.deliveryTargetKey(identity)
-                    targets += ReplyDeliveryTarget(
-                        targetKey = key,
-                        kind = ReplyDeliveryTargetKind.PLATFORM,
-                        route = ownerRoute,
-                        installationIdentity = identity,
-                    )
-                }
+            val request = com.elymbot.android.data.ScheduledTaskRunCodec.decodeRequest(scheduledRun)
+                ?: throw ReplyTargetAuthorizationException()
+            val explicit = scheduledTarget(request)
+            if (explicit != null) {
+                val key = explicit.route.deliveryTargetKey(explicit.installationIdentity)
+                targets += ReplyDeliveryTarget(key, ReplyDeliveryTargetKind.PLATFORM, explicit.route,
+                    explicit.installationIdentity, explicit.reference, explicit.mentionAccountId)
+            } else if (request.target != null) {
+                throw ReplyTargetAuthorizationException()
             }
             return ReplyTargetSnapshot(targets, APP_TRANSCRIPT_TARGET_KEY)
         }
@@ -119,6 +122,22 @@ internal class AppReplyTargetSnapshotProvider(
             targets = listOf(ReplyDeliveryTarget(APP_TRANSCRIPT_TARGET_KEY, ReplyDeliveryTargetKind.APP_TRANSCRIPT)),
             historyVisibilityTargetKey = APP_TRANSCRIPT_TARGET_KEY,
         )
+    }
+
+    private suspend fun scopedTarget(inbound: PlatformInboundInboxEntity): ReplyTargetSnapshot {
+        if (!authorizeScopedTarget(inbound)) throw ReplyTargetAuthorizationException()
+        val message = inbound.normalizedRouteJson?.let {
+            runCatching { AgentMessageJson.decode(Json.parseToJsonElement(it).jsonObject) }.getOrNull()
+        } ?: throw ReplyTargetAuthorizationException()
+        val target = message.target ?: throw ReplyTargetAuthorizationException()
+        val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
+        val reference = if (target.scene in setOf(com.elymbot.core.contract.PlatformMessageScene.COMMENT,
+                com.elymbot.core.contract.PlatformMessageScene.DISCUSSION)) {
+            val id = message.messageId ?: throw ReplyTargetAuthorizationException()
+            MessageReference(target, id, message.reference?.rootMessageId ?: id, id)
+        } else null
+        val key = target.deliveryTargetKey(identity)
+        return ReplyTargetSnapshot(listOf(ReplyDeliveryTarget(key, ReplyDeliveryTargetKind.PLATFORM, target, identity, reference)), key)
     }
 
     private suspend fun scheduledOwnerRoute(identity: ToolInstallationIdentity): MessageRoute? =
@@ -194,12 +213,14 @@ internal class AppReplyTargetSnapshotProvider(
                 } else {
                     return null
                 }
-                val route = if (channelId != null && conversationId != null) {
+                val saved = targetMessageJson?.let { runCatching { AgentMessageJson.decode(Json.parseToJsonElement(it).jsonObject) }.getOrNull() }
+                val route = saved?.target ?: if (channelId != null && conversationId != null) {
                     MessageRoute(channelId, conversationId, accountId, actorId)
                 } else {
                     return null
                 }
-                ReplyDeliveryTarget(targetKey, ReplyDeliveryTargetKind.PLATFORM, route, identity)
+                val mention = saved?.segments?.filterIsInstance<com.elymbot.core.contract.AgentMessageSegment.Mention>()?.singleOrNull()?.accountId
+                ReplyDeliveryTarget(targetKey, ReplyDeliveryTargetKind.PLATFORM, route, identity, saved?.reference, mention)
             }
             else -> null
         }
@@ -213,6 +234,7 @@ internal class AppReplyTargetSnapshotProvider(
             accountId.orEmpty(),
             conversationId,
             actorId.orEmpty(),
+            scene.name, contentId.orEmpty(), threadId.orEmpty(),
         ).joinToString("\u0000")
         val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(material.toByteArray(StandardCharsets.UTF_8))
         return "platform:$encoded"

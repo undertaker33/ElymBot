@@ -10,7 +10,7 @@ import com.elymbot.core.contract.HistoryRecord
 import com.elymbot.core.contract.HistoryRole
 import com.elymbot.core.contract.HistorySummary
 import com.elymbot.core.contract.HistorySummaryCandidate
-import com.elymbot.core.contract.HistorySummaryStore
+import com.elymbot.core.contract.ScopedHistorySummaryStore
 import com.elymbot.core.contract.SummaryCommitResult
 import java.io.File
 import java.io.IOException
@@ -53,7 +53,7 @@ import kotlinx.serialization.json.put
 internal class JsonlSessionHistoryStore(
     rootDirectory: File,
     private val now: () -> Long = System::currentTimeMillis,
-) : HistoryReader, HistorySummaryStore {
+) : HistoryReader, ScopedHistorySummaryStore {
     private val root = rootDirectory.absoluteFile.toPath().normalize()
     private val json = Json
     private val locks = sessionLocks
@@ -416,6 +416,7 @@ internal class JsonlSessionHistoryStore(
             .filter { it.turnSequence < request.upperBoundExclusive }
             .filter { range == null || it.turnSequence in range.fromTurnInclusive..range.toTurnInclusive }
             .filter { it.historyVisible }
+            .filter { request.visibilityScopeId == null || it.visibilityScopeId == request.visibilityScopeId }
             .filter { message ->
                 cursor == null || when (request.direction) {
                     HistoryDirection.OLDEST_TO_NEWEST -> message.position > cursor.position()
@@ -480,11 +481,25 @@ internal class JsonlSessionHistoryStore(
     override suspend fun read(sessionId: String, upperBoundExclusive: Long): List<HistorySummary> =
         withSession(sessionId) { path ->
             readState(path, sessionId).summaries.values
-                .filter { it.toTurnInclusive < upperBoundExclusive }
+                .filter { it.toTurnInclusive < upperBoundExclusive && it.visibilityScopeId == null }
+                .sortedBy { it.fromTurnInclusive }
+        }
+
+    override suspend fun readScoped(sessionId: String, upperBoundExclusive: Long, visibilityScopeId: String): List<HistorySummary> =
+        withSession(sessionId) { path ->
+            if (visibilityScopeId.isBlank()) return@withSession emptyList()
+            readState(path, sessionId).summaries.values
+                .filter { it.toTurnInclusive < upperBoundExclusive && it.visibilityScopeId == visibilityScopeId }
                 .sortedBy { it.fromTurnInclusive }
         }
 
     override suspend fun commit(candidate: HistorySummaryCandidate): SummaryCommitResult =
+        if (candidate.visibilityScopeId != null) SummaryCommitResult.RejectedStaleCoverage else commitInScope(candidate)
+
+    override suspend fun commitScoped(candidate: HistorySummaryCandidate): SummaryCommitResult =
+        if (candidate.visibilityScopeId.isNullOrBlank()) SummaryCommitResult.RejectedStaleCoverage else commitInScope(candidate)
+
+    private suspend fun commitInScope(candidate: HistorySummaryCandidate): SummaryCommitResult =
         withSession(candidate.sessionId) { path ->
             if (candidate.text.isBlank() || candidate.fromTurnInclusive < 0 ||
                 candidate.fromTurnInclusive > candidate.toTurnInclusive || candidate.toTurnInclusive == Long.MAX_VALUE
@@ -492,8 +507,12 @@ internal class JsonlSessionHistoryStore(
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
             }
             val state = readState(path, candidate.sessionId)
+            if (candidate.replacesSummaryIds.any { id ->
+                    state.summaries[id]?.visibilityScopeId != candidate.visibilityScopeId || id !in state.summaries
+                }
+            ) return@withSession SummaryCommitResult.RejectedStaleCoverage
             state.summaries.values.firstOrNull { summary ->
-                summary.fromTurnInclusive == candidate.fromTurnInclusive &&
+                summary.visibilityScopeId == candidate.visibilityScopeId && summary.fromTurnInclusive == candidate.fromTurnInclusive &&
                     summary.toTurnInclusive == candidate.toTurnInclusive &&
                     summary.text == candidate.text
             }?.let { return@withSession SummaryCommitResult.Committed(it) }
@@ -514,9 +533,15 @@ internal class JsonlSessionHistoryStore(
             ) {
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
             }
+            if (candidate.visibilityScopeId != null && coveredTurns.any { turn ->
+                    state.messagesByPosition.values.none { it.turnSequence == turn.turnSequence &&
+                        it.category == CATEGORY_HISTORY && it.historyVisible && it.visibilityScopeId == candidate.visibilityScopeId }
+                }
+            ) return@withSession SummaryCommitResult.RejectedStaleCoverage
             if (state.messagesByPosition.values.any { message ->
                     message.turnSequence in candidate.fromTurnInclusive..candidate.toTurnInclusive &&
-                        message.category == CATEGORY_HISTORY && !message.historyVisible
+                        message.category == CATEGORY_HISTORY && (!message.historyVisible ||
+                        candidate.visibilityScopeId != null && message.visibilityScopeId != candidate.visibilityScopeId)
                 }
             ) {
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
@@ -525,13 +550,14 @@ internal class JsonlSessionHistoryStore(
             val replacementIds = candidate.replacesSummaryIds
             val replacements = state.summaries.values.filter { it.id in replacementIds }
             if (replacements.size != replacementIds.size || replacements.any {
-                    it.fromTurnInclusive < candidate.fromTurnInclusive || it.toTurnInclusive > candidate.toTurnInclusive
+                    it.visibilityScopeId != candidate.visibilityScopeId ||
+                        it.fromTurnInclusive < candidate.fromTurnInclusive || it.toTurnInclusive > candidate.toTurnInclusive
                 }
             ) {
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
             }
             if (state.summaries.values.any { summary ->
-                    summary.id !in replacementIds &&
+                    summary.visibilityScopeId == candidate.visibilityScopeId && summary.id !in replacementIds &&
                         summary.fromTurnInclusive <= candidate.toTurnInclusive &&
                         summary.toTurnInclusive >= candidate.fromTurnInclusive
                 }
@@ -545,6 +571,7 @@ internal class JsonlSessionHistoryStore(
                 fromTurnInclusive = candidate.fromTurnInclusive,
                 toTurnInclusive = candidate.toTurnInclusive,
                 text = candidate.text,
+                visibilityScopeId = candidate.visibilityScopeId,
             )
             appendEvent(
                 path,
@@ -556,6 +583,7 @@ internal class JsonlSessionHistoryStore(
                     put("fromTurnInclusive", summary.fromTurnInclusive)
                     put("toTurnInclusive", summary.toTurnInclusive)
                     put("text", summary.text)
+                    summary.visibilityScopeId?.let { put("visibilityScopeId", it) }
                     put("createdAtEpochMillis", now())
                     put("replacesSummaryIds", JsonArray(replacementIds.sorted().map(::JsonPrimitive)))
                 },
@@ -768,6 +796,7 @@ internal class JsonlSessionHistoryStore(
                     fromTurnInclusive = value.long("fromTurnInclusive"),
                     toTurnInclusive = value.long("toTurnInclusive"),
                     text = value.string("text"),
+                    visibilityScopeId = value.optionalString("visibilityScopeId"),
                 )
                 val replaced = value.array("replacesSummaryIds").map { element ->
                     (element as? JsonPrimitive)?.contentOrNull
@@ -912,6 +941,7 @@ internal class JsonlSessionHistoryStore(
         status?.let { put("status", it) }
         author?.let { put("author", it) }
         scheduledTaskId?.let { put("scheduledTaskId", it) }
+        visibilityScopeId?.let { put("visibilityScopeId", it) }
         put("historyVisible", historyVisible)
         put("attachments", buildJsonArray {
             attachments.forEach { attachment ->
@@ -941,6 +971,7 @@ internal class JsonlSessionHistoryStore(
         author = optionalString("author"),
         scheduledTaskId = optionalString("scheduledTaskId"),
         historyVisible = optionalBoolean("historyVisible") ?: true,
+        visibilityScopeId = optionalString("visibilityScopeId"),
         attachments = array("attachments").map { element ->
             val attachment = element as? JsonObject ?: throw IOException("Session history has an invalid attachment.")
             SessionHistoryAttachment(
@@ -970,6 +1001,7 @@ internal class JsonlSessionHistoryStore(
             role = if (role == ROLE_USER) HistoryRole.USER else HistoryRole.ASSISTANT,
             text = text,
             status = historyStatus,
+            visibilityScopeId = visibilityScopeId,
             successfulSilence = role == ROLE_USER && turnState?.let {
                 it.status == TURN_STATUS_COMPLETED && it.successfulSilence
             } == true,
@@ -1111,6 +1143,7 @@ internal data class SessionHistoryMessage(
     val historyVisible: Boolean = true,
     val attachments: List<SessionHistoryAttachment> = emptyList(),
     val displayedAtEpochMillis: Long? = null,
+    val visibilityScopeId: String? = null,
 ) {
     val position: SessionHistoryPosition
         get() = SessionHistoryPosition(turnSequence, messageIndex)
@@ -1126,6 +1159,7 @@ internal data class SessionHistoryMessage(
             createdAtEpochMillis == other.createdAtEpochMillis &&
             author == other.author &&
             scheduledTaskId == other.scheduledTaskId &&
+            visibilityScopeId == other.visibilityScopeId &&
             attachments == other.attachments
 }
 

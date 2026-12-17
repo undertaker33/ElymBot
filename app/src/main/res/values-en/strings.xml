@@ -49,9 +49,9 @@
     <string name="elym_guide_tools_unknown">Tool calling support could not be confirmed</string>
     <string name="elym_scheduled_tasks">Scheduled tasks</string>
     <string name="elym_task_first">Create your first scheduled task</string>
-    <string name="elym_task_enabled">Enabled</string>
+    <string name="elym_task_enabled">Running</string>
     <string name="elym_task_paused">Paused</string>
-    <string name="elym_task_ended">Ended</string>
+    <string name="elym_task_ended">Completed</string>
     <string name="elym_task_loading">Loading scheduled tasks</string>
     <string name="elym_task_unavailable">Scheduled tasks unavailable</string>
     <string name="elym_task_store_unavailable">Could not load or save tasks</string>

@@ -37,19 +37,30 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 
 private fun ToolPermissionCatalogItem.options(key: ToolPermissionKey) =
-    if (Matrix.scope(key.source) in scopes) Matrix.levels(key) else emptyList()
+    if (Matrix.scope(key.source) in scopes) Matrix.levels(key, access) else emptyList()
 
 private fun ToolPermissionCatalogItem.summary(settings: Map<ToolPermissionKey, ToolPermissionLevel>): Int {
-    val keys = ToolPermissionSource.entries.map { ToolPermissionKey(toolId, it) }.filter { options(it).isNotEmpty() }
+    val keys = ToolPermissionSource.entries.map { ToolPermissionKey(toolId, it, accountScope) }.filter { options(it).isNotEmpty() }
     return when {
         keys.isEmpty() -> R.string.tp_unsupported
-        keys.all { Matrix.effective(it, settings) == ToolPermissionLevel.DENY } -> R.string.tp_blocked
-        keys.any { Matrix.effective(it, settings) != options(it).first() } -> R.string.tp_limited
-        keys.all { Matrix.effective(it, settings) == ToolPermissionLevel.SESSION_ONLY } -> R.string.tp_results
-        keys.any { Matrix.effective(it, settings) == ToolPermissionLevel.SESSION_ONLY } -> R.string.tp_mixed
+        keys.all { Matrix.effective(it, settings, access) == ToolPermissionLevel.DENY } -> R.string.tp_blocked
+        keys.all { options(it).first() == ToolPermissionLevel.DENY } ->
+            if (keys.all { Matrix.effective(it, settings, access) == ToolPermissionLevel.ALLOW }) {
+                R.string.tp_allowed
+            } else R.string.tp_mixed
+        keys.any { Matrix.effective(it, settings, access) != options(it).first() } -> R.string.tp_limited
+        keys.all { Matrix.effective(it, settings, access) == ToolPermissionLevel.SESSION_ONLY } -> R.string.tp_results
+        keys.any { Matrix.effective(it, settings, access) == ToolPermissionLevel.SESSION_ONLY } -> R.string.tp_mixed
         else -> R.string.tp_default
     }
 }
+
+private val ToolPermissionCatalogItem.selectionId
+    get() = arrayListOf(toolId, accountScope?.pluginId, accountScope?.installationId, accountScope?.accountId, access?.name)
+
+@Composable
+private fun ToolPermissionCatalogItem.displayName(): String =
+    accountScope?.let { stringResource(R.string.tp_account_tool, name, it.accountId) } ?: name
 
 private val PluginToolAvailability.labelRes get() = when (this) {
     PluginToolAvailability.AVAILABLE -> R.string.tp_available
@@ -63,8 +74,8 @@ private val PluginToolAvailability.labelRes get() = when (this) {
 private val ToolPermissionSource.labelRes get() = when (this) {
     ToolPermissionSource.APP_MAIN -> R.string.tp_main
     ToolPermissionSource.APP_PERSONA -> R.string.tp_persona
-    ToolPermissionSource.QQ_OWNER -> R.string.tp_owner
-    ToolPermissionSource.QQ_OTHER -> R.string.tp_other
+    ToolPermissionSource.PLATFORM_OWNER -> R.string.tp_owner
+    ToolPermissionSource.PLATFORM_OTHER -> R.string.tp_other
     ToolPermissionSource.SCHEDULED -> R.string.tp_scheduled
 }
 
@@ -79,12 +90,12 @@ internal fun ToolPermissionsPage(
     val catalog = items
     val settings by settingsFlow.collectAsStateWithLifecycle(null)
     val saved = settings
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var selected by rememberSaveable { mutableStateOf<ArrayList<String?>?>(null) }
     var saving by remember { mutableStateOf(false) }
     var failed by remember(selected) { mutableStateOf<ToolPermissionKey?>(null) }
     val scope = rememberCoroutineScope()
     val listScroll = rememberScrollState()
-    val tool = catalog?.firstOrNull { it.toolId == selected }
+    val tool = catalog?.firstOrNull { it.selectionId == selected }
     LaunchedEffect(selected, catalog) {
         if (catalog != null && tool == null) selected = null
     }
@@ -100,7 +111,7 @@ internal fun ToolPermissionsPage(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             PermissionBackButton(enabled = !saving, onClick = goBack)
-            Text(tool?.name ?: stringResource(R.string.tp_title), color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(tool?.displayName() ?: stringResource(R.string.tp_title), color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         if (tool != null && saved != null) {
             PermissionEditor(tool, saved, saving, failed) { key, level ->
@@ -139,11 +150,11 @@ internal fun ToolPermissionsPage(
                 Section(stringResource(title)) {
                     tools.forEach { tool ->
                         ListRow(
-                            title = tool.name,
+                            title = tool.displayName(),
                             icon = if (tool.availability == null) R.drawable.elym_lock else R.drawable.elym_box,
                             subtitle = tool.availability?.let { stringResource(it.labelRes) },
                             badge = if (tool.available) stringResource(tool.summary(saved)) else null,
-                            onClick = { selected = tool.toolId },
+                            onClick = { selected = tool.selectionId },
                         )
                     }
                 }
@@ -191,9 +202,9 @@ private fun PermissionEditor(
         Group {
             ToolPermissionSource.entries.forEachIndexed { index, source ->
                 if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = Line)
-                val key = ToolPermissionKey(tool.toolId, source)
+                val key = ToolPermissionKey(tool.toolId, source, tool.accountScope)
                 val options = tool.options(key)
-                val current = Matrix.effective(key, saved)
+                val current = Matrix.effective(key, saved, tool.access)
                 val enabled = !saving && tool.available
                 val title = stringResource(source.labelRes)
                 when {
@@ -204,18 +215,19 @@ private fun PermissionEditor(
                         }
                     }
                     options.size == 2 -> {
-                        val checked = tool.available && current == options.first()
+                        val grant = options.single { it != ToolPermissionLevel.DENY }
+                        val checked = tool.available && current == grant
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 60.dp)
                                 .toggleable(checked, enabled, Role.Switch) { on ->
-                                    change(key, if (on) options.first() else options.last())
+                                    change(key, if (on) grant else ToolPermissionLevel.DENY)
                                 }.padding(horizontal = 16.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(title, color = Ink)
-                                if (options.first() == ToolPermissionLevel.SESSION_ONLY) {
+                                if (grant == ToolPermissionLevel.SESSION_ONLY) {
                                     val range = if (source == ToolPermissionSource.SCHEDULED) {
                                         R.string.tp_main_results
                                     } else R.string.tp_results

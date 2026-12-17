@@ -55,6 +55,32 @@ data class PlatformOwnerBindingEntity(
     val updatedAtEpochMillis: Long,
 )
 
+/** Host-owned policy is scoped to an installation and verified account. */
+@Entity(tableName = "platform_account_policies", primaryKeys = ["pluginId", "installationInstanceId", "accountId"])
+data class PlatformAccountPolicyEntity(
+    val pluginId: String,
+    val installationInstanceId: String,
+    val accountId: String,
+    val revision: Long,
+    val settingsJson: String,
+)
+
+@Entity(tableName = "platform_hosting_states", primaryKeys = ["pluginId", "installationInstanceId", "accountId", "scopeId"])
+data class PlatformHostingStateEntity(
+    val pluginId: String,
+    val installationInstanceId: String,
+    val accountId: String,
+    val scopeId: String,
+    val firstUnansweredAt: Long?,
+    val pausedUntil: Long?,
+)
+
+@Entity(tableName = "platform_observed_actors", primaryKeys = ["pluginId", "installationInstanceId", "accountId", "actorId"])
+data class PlatformObservedActorEntity(
+    val pluginId: String, val installationInstanceId: String, val accountId: String,
+    val actorId: String, val routeJson: String,
+)
+
 /** Stable inbound idempotency record and durable queue for accepted platform messages. */
 @Entity(
     tableName = "platform_inbound_inbox",
@@ -67,7 +93,7 @@ data class PlatformOwnerBindingEntity(
         ),
     ],
     indices = [
-        Index(value = ["pluginId", "channelId", "accountId", "conversationId", "messageId"], unique = true),
+        Index(value = ["pluginId", "installationInstanceId", "routeScopeId", "messageId"], unique = true),
         Index(value = ["sessionId", "status", "receivedAtEpochMillis"]),
         Index(value = ["accountId", "conversationId", "installationInstanceId", "receivedAtEpochMillis"]),
     ],
@@ -97,6 +123,8 @@ data class PlatformInboundInboxEntity(
     val receivedAtEpochMillis: Long,
     val updatedAtEpochMillis: Long,
     val normalizedRouteJson: String? = null,
+    val visibilityScopeId: String? = null,
+    val routeScopeId: String? = null,
 )
 
 /** Ordered host-owned projection of the normalized message, including unsupported media metadata. */
@@ -213,6 +241,41 @@ internal object PlatformCommandReceiptStatus {
 
 @Dao
 interface PlatformRouteDao {
+    @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance AND routeScopeId = :scope AND status IN ('QUEUED', 'RUNNING') ORDER BY receivedAtEpochMillis, rowid")
+    suspend fun scopedQueued(plugin: String, instance: String, scope: String): List<PlatformInboundInboxEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun observeActor(actor: PlatformObservedActorEntity)
+
+    @Query("SELECT * FROM platform_observed_actors WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account ORDER BY actorId")
+    suspend fun observedActors(plugin: String, instance: String, account: String): List<PlatformObservedActorEntity>
+
+    @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance AND routeScopeId = :scope AND messageId = :message LIMIT 1")
+    suspend fun scopedInbound(plugin: String, instance: String, scope: String, message: String): PlatformInboundInboxEntity?
+
+    @Query("""
+        SELECT i.* FROM platform_inbound_inbox i
+        JOIN reply_submissions s ON s.sessionId = i.sessionId AND s.turnSequence = i.turnSequence
+        JOIN reply_deliveries d ON d.messageId = s.messageId
+        WHERE d.pluginId = :plugin AND d.installationInstanceId = :instance AND d.accountId = :account
+            AND d.channelId = :channel AND d.remoteMessageId = :remoteId AND d.status = 'DELIVERED'
+            AND d.targetKind = 'PLATFORM' AND i.processing = 'TRIGGER_AGENT'
+        ORDER BY d.updatedAtEpochMillis DESC LIMIT 1
+    """)
+    suspend fun confirmedReplySource(plugin: String, instance: String, account: String, channel: String, remoteId: String): PlatformInboundInboxEntity?
+
+    @Query("SELECT * FROM platform_account_policies WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account LIMIT 1")
+    suspend fun accountPolicy(plugin: String, instance: String, account: String): PlatformAccountPolicyEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putAccountPolicy(policy: PlatformAccountPolicyEntity)
+
+    @Query("SELECT * FROM platform_hosting_states WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId = :scope LIMIT 1")
+    suspend fun hostingState(plugin: String, instance: String, account: String, scope: String): PlatformHostingStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putHostingState(state: PlatformHostingStateEntity)
+
     @Query(
         """
         SELECT inbox.receivedAtEpochMillis

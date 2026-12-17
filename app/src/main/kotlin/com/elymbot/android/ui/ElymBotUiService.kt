@@ -16,6 +16,17 @@ import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
 import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.PlatformCapabilities
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.MessageReference
+import com.elymbot.core.contract.ScheduledTaskMonitor
+import com.elymbot.core.contract.PluginConfigurationField
+import com.elymbot.android.session.PlatformConcurrencyLimits
+import com.elymbot.android.session.PlatformDeviceCapacity
+import com.elymbot.android.session.PlatformDeviceRecommendation
+import com.elymbot.android.session.PlatformAccountSettings
+import com.elymbot.android.session.PlatformAccountPolicySnapshot
 import com.elymbot.core.contract.ScheduledTaskAction
 import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskSnapshotResult
@@ -26,6 +37,31 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 
 interface ElymBotUiService {
+    fun pluginConfiguration(sessionId: String, pluginId: String): Flow<PluginConfigurationUiState?> = flowOf(null)
+    suspend fun updatePluginConfiguration(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    fun platformDeviceRecommendation(sessionId: String): Flow<PlatformDeviceUiState?> = flowOf(null)
+    suspend fun setPlatformConcurrencyLimits(sessionId: String, limits: PlatformConcurrencyLimits?): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    fun platformConversationHosting(sessionId: String, messageId: String): Flow<PlatformConversationHostingState?> = flowOf(null)
+    suspend fun setPlatformConversationPaused(sessionId: String, messageId: String, paused: Boolean): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+    fun scheduledTaskMonitorOptions(sessionId: String): Flow<List<PlatformMonitorOption>> = flowOf(emptyList())
+    suspend fun validateScheduledTaskMonitor(sessionId: String, monitor: ScheduledTaskMonitor): Boolean = false
+    fun manualReplyTarget(sessionId: String, messageId: String): Flow<MessageReference?> = flowOf(null)
+    suspend fun sendManualReply(sessionId: String, messageId: String, expectedTarget: MessageReference, text: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+    fun platformAccountSettings(sessionId: String, pluginId: String): Flow<PlatformAccountUiState?> = flowOf(null)
+    suspend fun savePlatformAccountSettings(
+        sessionId: String, installation: ToolInstallationIdentity, accountId: String?,
+        expectedRevision: Long?, settings: PlatformAccountSettings, confirmPublicFull: Boolean = false,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    suspend fun bindPlatformOwner(
+        sessionId: String, installation: ToolInstallationIdentity, accountId: String, actorId: String?,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    suspend fun resumePlatformHosting(
+        sessionId: String, installation: ToolInstallationIdentity, route: MessageRoute,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> get() = flowOf(emptyMap())
     val toolPermissionCatalog: Flow<List<ToolPermissionCatalogItem>> get() = flowOf(emptyList())
     suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
@@ -162,6 +198,33 @@ interface ElymBotUiService {
     suspend fun saveCommandNames(names: Map<ChatCommand, String>)
 }
 
+data class PluginConfigurationUiState(val installation: ToolInstallationIdentity, val fields: List<PluginConfigurationField>)
+data class PlatformDeviceUiState(val capacity: PlatformDeviceCapacity, val recommendation: PlatformDeviceRecommendation,
+    val override: PlatformConcurrencyLimits?, val effective: PlatformConcurrencyLimits)
+data class PlatformConversationHostingState(val pausedUntil: Long?, val firstUnansweredAt: Long?, val settings: com.elymbot.android.session.PlatformHostingSettings)
+
+data class PlatformMonitorOption(
+    val installation: ToolInstallationIdentity,
+    val channelId: String,
+    val accountId: String,
+    val sourceScenes: Set<com.elymbot.core.contract.PlatformMessageScene>,
+    val targetScenes: Set<com.elymbot.core.contract.PlatformMessageScene>,
+    val checkTools: List<String>,
+    val actionTools: List<String>,
+)
+
+data class PlatformAccountUiState(
+    val installation: ToolInstallationIdentity,
+    val accountId: String?,
+    val runtime: PlatformRuntimeState,
+    val capabilities: PlatformCapabilities,
+    val policy: PlatformAccountPolicySnapshot?,
+    val ownerActorId: String?,
+    val observedPrivateRoutes: List<MessageRoute>,
+) {
+    val supportedAccountTypes: Set<PlatformAccountType> get() = capabilities.accountTypes
+}
+
 data class ImagePosition(val x: Float = 0.5f, val y: Float = 0.5f)
 
 data class PersonaCard(
@@ -251,6 +314,8 @@ data class ChatDeliveryTarget(
     val conversationId: String?,
     val accountId: String?,
     val status: ChatDeliveryStatus,
+    val manual: Boolean = false,
+    val retryable: Boolean = false,
 )
 
 data class ChatDetachedDeliveryReceipt(

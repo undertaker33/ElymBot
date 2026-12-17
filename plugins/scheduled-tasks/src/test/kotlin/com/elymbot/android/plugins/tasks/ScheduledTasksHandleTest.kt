@@ -717,6 +717,38 @@ class ScheduledTasksHandleTest {
         executionId = executionId,
     )
 
+    @Test
+    fun grantProvenanceIsStampedByCallerAndCannotBeSuppliedByModel() = runBlocking {
+        val repository = InMemoryScheduledTaskRepository()
+        val handle = handle(repository)
+        val platform = ToolInstallationIdentity("platform", "platform-install")
+        val forged = com.elymbot.core.contract.ScheduledTaskToolGrant(platform, "send", "bot",
+            com.elymbot.core.contract.ScheduledTaskGrantOrigin.APP_MAIN)
+        val draft = draft("Review").copy(grants = listOf(forged))
+        val owner = boundOwnerAccess()
+        val confirmation = handle.requestAction(owner, "owner-create", ScheduledTaskAction.Create(draft)) as ScheduledTaskActionResult.ConfirmationRequired
+        val proposed = (confirmation.requestedAction as ScheduledTaskAction.Create).draft.grants.single()
+        assertEquals(com.elymbot.core.contract.ScheduledTaskGrantOrigin.BOUND_OWNER_PLATFORM_PRIVATE, proposed.authorizationOrigin)
+        assertEquals(owner.authorizationRoute, proposed.authorizationRoute)
+        val wrongRoute = owner.copy(authorizationRoute = owner.authorizationRoute?.copy(actorId = "other"))
+        val denied = handle.confirmAction(wrongRoute, confirmation.confirmationId, confirmation.initiatingExecutionId, true)
+        assertEquals(ScheduledTaskRejection.UNAUTHORIZED, (denied as ScheduledTaskActionResult.Rejected).reason)
+        val saved = handle.confirmAction(owner, confirmation.confirmationId, confirmation.initiatingExecutionId, true) as ScheduledTaskActionResult.Saved
+        assertEquals(proposed, saved.task.grants.single())
+        val panel = handle.requestAction(uiAccess(), "panel-create", ScheduledTaskAction.Create(
+            draft.copy(grants = listOf(proposed)))) as ScheduledTaskActionResult.Saved
+        assertEquals(com.elymbot.core.contract.ScheduledTaskGrantOrigin.APP_MAIN, panel.task.grants.single().authorizationOrigin)
+        assertNull(panel.task.grants.single().authorizationRoute)
+        val automatic = handle.requestAction(owner.copy(origin = ScheduledTaskAccessOrigin.OTHER), "auto-create", ScheduledTaskAction.Create(draft))
+        assertEquals(ScheduledTaskRejection.UNAUTHORIZED, (automatic as ScheduledTaskActionResult.Rejected).reason)
+        val forgedCall = handle.toolSources.single().execute(
+            ModelToolCall("forged", "ScheduledTasks", """{"action":"create","title":"Review","prompt":"Review","startLocalDateTime":"2026-11-23T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"},"grants":[{"identity":{"pluginId":"platform","instanceId":"platform-install"},"toolId":"send","accountId":"bot","authorizationOrigin":"APP_MAIN"}]}"""),
+            toolContext("app", "local-user"), {},
+        )
+        assertEquals(ToolResultStatus.REJECTED, forgedCall.status)
+        assertTrue(forgedCall.content.contains("supplied by the host"))
+    }
+
     private fun boundOwnerAccess(executionId: String = "execution-1") = ScheduledTaskAccessContext(
         origin = ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE,
         sessionId = "main",
@@ -724,6 +756,8 @@ class ScheduledTasksHandleTest {
         sessionScope = ToolScope.MAIN_SESSION,
         installationIdentity = identity,
         executionId = executionId,
+        authorizationRoute = MessageRoute("qq", "private", "bot", "owner", ToolInstallationIdentity("qq", "qq-install"),
+            com.elymbot.core.contract.PlatformMessageScene.PRIVATE),
     )
 
     private fun toolContext(

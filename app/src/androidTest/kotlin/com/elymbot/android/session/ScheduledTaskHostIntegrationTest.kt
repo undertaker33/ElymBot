@@ -911,9 +911,13 @@ class ScheduledTaskHostIntegrationTest {
             val scheduler = RecordingScheduler()
             val scheduledTaskHost = ScheduledTaskHost(repository, runtimeManager, scheduler)
             val appToolAccessPolicy = AppToolAccessPolicy(
-                runtimeManager, permissionStore,
-                { access, source -> requireNotNull(service).authorizeToolPermissionOrigin(access, source) },
-                { timeAwarenessPreferences.enabled.value },
+                pluginRuntimeManager = runtimeManager,
+                permissionStore = permissionStore,
+                originVisible = { access, source -> requireNotNull(service).toolOriginVisible(access, source) },
+                authorizeOrigin = { access, source -> requireNotNull(service).authorizeToolPermissionOrigin(access, source) },
+                platformToolVisible = { access, declaration -> requireNotNull(service).platformToolVisible(access, declaration) },
+                platformToolAccess = { access, declaration -> requireNotNull(service).platformToolAccess(access, declaration) },
+                timeAwarenessEnabled = { timeAwarenessPreferences.enabled.value },
             )
             val runtime = ReActAgentRuntime(
                 modelGateway = modelGateway,
@@ -1374,7 +1378,7 @@ class ScheduledTaskHostIntegrationTest {
                 ?.filterIsInstance<ModelContentPart.Text>()?.joinToString("") { it.value }.orEmpty()
             if (useQq && latestUser.contains("owner-revocation-probe")) {
                 val permission = com.elymbot.android.data.ToolPermissionKey(
-                    "elymbot.scheduled-tasks", com.elymbot.android.data.ToolPermissionSource.QQ_OWNER,
+                    "elymbot.scheduled-tasks", com.elymbot.android.data.ToolPermissionSource.PLATFORM_OWNER,
                 )
                 return when (revokedProbeStep.getAndIncrement()) {
                     0 -> toolCall("revoke-query", "ToolQuery", "{}")

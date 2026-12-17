@@ -582,6 +582,7 @@ internal fun PluginDetailPage(
     onBack: () -> Unit,
     onOpenQq: (() -> Unit)? = null,
     onOpenTasks: (() -> Unit)? = null,
+    sessionId: String? = null,
 ) {
     val detailKey = "$pluginId:${publisherId.orEmpty()}"
     var activeAction by remember(detailKey) { mutableStateOf<PluginDetailActionKind?>(null) }
@@ -871,6 +872,9 @@ internal fun PluginDetailPage(
                     }
 
                     if (installed != null) {
+                        if (current && sessionId != null && selectedItem.isInstalled && installed.enabled) {
+                            PluginSettingsEntry(model, sessionId, pluginId, name, enabled = !busy)
+                        }
                         if (quickEntry != null) {
                             PluginStorePrimaryButton(
                                 label = stringResource(quickEntry.first),

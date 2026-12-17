@@ -960,6 +960,7 @@ internal fun ElymBotApp(
                             }
                             Page.PluginDetail -> screen.pluginId?.let { id ->
                                 PluginDetailPage(
+                                    sessionId = mainId,
                                     model = model,
                                     pluginId = id,
                                     publisherId = screen.pluginPublisherId,

@@ -202,8 +202,10 @@ internal fun MessageBubble(
 ) {
     val reduced = LocalReducedMotion.current
     val density = LocalDensity.current
-    val onLeft = if (readOnlyExternal) !message.assistant else message.assistant
+    val manual = message.deliveryTargets.any { it.manual }
+    val onLeft = !manual && if (readOnlyExternal) !message.assistant else message.assistant
     val authorLabel = when {
+        manual -> stringResource(R.string.pc_manual)
         readOnlyExternal -> if (!message.assistant) message.author?.takeIf { it.isNotBlank() } else null
         message.assistant -> message.author ?: persona
         else -> null
@@ -338,10 +340,13 @@ private fun deliveryStatusLabelRes(status: ChatDeliveryStatus): Int? = when (sta
 }
 
 @Composable
-private fun deliveryTargetPlatformLabel(channelId: String?): String = when {
-    channelId == null -> stringResource(R.string.elym_reply_target_app)
-    channelId.equals("qq", ignoreCase = true) -> stringResource(R.string.elym_plugin_qq)
-    else -> stringResource(R.string.elym_platform)
+private fun deliveryTargetPlatformLabel(channelId: String?, accountId: String?, conversationId: String?): String {
+    val platform = when {
+        channelId == null -> stringResource(R.string.elym_reply_target_app)
+        channelId.equals("qq", ignoreCase = true) -> stringResource(R.string.elym_plugin_qq)
+        else -> channelId
+    }
+    return if (channelId == null) platform else listOfNotNull(platform, accountId, conversationId).joinToString(" · ")
 }
 
 private fun deliveryPrimaryStatus(targets: List<ChatDeliveryTarget>): ChatDeliveryStatus = when {
@@ -394,7 +399,7 @@ private fun MessageDeliveryStatusIndicator(
     val primaryTarget = visibleTargets.firstOrNull { it.status == primaryStatus } ?: visibleTargets.first()
     val summaryLabel = stringResource(
         R.string.elym_reply_target_status,
-        deliveryTargetPlatformLabel(primaryTarget.channelId),
+        deliveryTargetPlatformLabel(primaryTarget.channelId, primaryTarget.accountId, primaryTarget.conversationId),
         primaryStatusLabel,
     )
 
@@ -417,7 +422,7 @@ private fun MessageDeliveryStatusIndicator(
             maxWidth = 220.dp,
         ) {
             visibleTargets.forEach { target ->
-                val platformLabel = deliveryTargetPlatformLabel(target.channelId)
+                val platformLabel = deliveryTargetPlatformLabel(target.channelId, target.accountId, target.conversationId)
                 val statusLabel = deliveryStatusLabelRes(target.status)?.let { stringResource(it) }.orEmpty()
                 Row(
                     modifier = Modifier
@@ -432,10 +437,8 @@ private fun MessageDeliveryStatusIndicator(
                         color = if (target.status == ChatDeliveryStatus.Failed) Danger else Ink,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                    if (target.status == ChatDeliveryStatus.Failed && onRetryDelivery != null) {
+                    if (target.status == ChatDeliveryStatus.Failed && (!target.manual || target.retryable) && onRetryDelivery != null) {
                         Text(
                             stringResource(R.string.elym_retry),
                             modifier = Modifier
@@ -467,13 +470,14 @@ private fun MessageDeliveryStatusIndicator(
 @Composable
 internal fun ReplyDeliveryStatusLine(
     channelId: String?,
-    @Suppress("UNUSED_PARAMETER") conversationId: String?,
+    conversationId: String?,
     status: ChatDeliveryStatus,
     modifier: Modifier = Modifier,
     onRetry: (() -> Unit)? = null,
+    accountId: String? = null,
 ) {
     val statusLabel = deliveryStatusLabelRes(status) ?: return
-    val target = deliveryTargetPlatformLabel(channelId)
+    val target = deliveryTargetPlatformLabel(channelId, accountId, conversationId)
     Row(modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             stringResource(R.string.elym_reply_target_status, target, stringResource(statusLabel)),

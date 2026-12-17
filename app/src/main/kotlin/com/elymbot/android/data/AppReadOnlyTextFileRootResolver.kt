@@ -32,7 +32,9 @@ internal class AppReadOnlyTextFileRootResolver(
             sessionTextRoot = null,
             mainWorkspaceRoot = null,
         )
-        if (!SESSION_ID_PATTERN.matches(context.sessionId)) return empty
+        // A public view of the main session must never expose its private result files.
+        if (context.publicScopeId != null || !SESSION_ID_PATTERN.matches(context.sessionId)) return empty
+        if ((context.scope == ToolScope.MAIN_SESSION) != (context.sessionId == MAIN_SESSION_ID)) return empty
         val hasSession = try {
             sessionExists(context.sessionId)
         } catch (cancelled: CancellationException) {
@@ -41,11 +43,6 @@ internal class AppReadOnlyTextFileRootResolver(
             false
         }
         if (!hasSession) return empty
-        val canonicalFilesRoot = existingDirectory(filesRoot, expectedParent = null) ?: return empty
-        val sessionDirectory = existingChildDirectory(canonicalFilesRoot, context.sessionId, canonicalFilesRoot)
-        val resultRoot = sessionDirectory?.let {
-            existingChildDirectory(it, RESULTS_DIRECTORY, canonicalFilesRoot)
-        }
         val isMain = context.scope == ToolScope.MAIN_SESSION && context.sessionId == MAIN_SESSION_ID &&
             try {
                 isWorkspaceAuthorized(context)
@@ -54,6 +51,13 @@ internal class AppReadOnlyTextFileRootResolver(
             } catch (_: Exception) {
                 false
             }
+        // Full conversation context does not grant a public or unbound actor access to main files.
+        if (context.scope == ToolScope.MAIN_SESSION && !isMain) return empty
+        val canonicalFilesRoot = existingDirectory(filesRoot, expectedParent = null) ?: return empty
+        val sessionDirectory = existingChildDirectory(canonicalFilesRoot, context.sessionId, canonicalFilesRoot)
+        val resultRoot = sessionDirectory?.let {
+            existingChildDirectory(it, RESULTS_DIRECTORY, canonicalFilesRoot)
+        }
         val workspaceRoot = if (isMain) {
             existingChildDirectory(canonicalFilesRoot, WORKSPACE_DIRECTORY, canonicalFilesRoot)
         } else {

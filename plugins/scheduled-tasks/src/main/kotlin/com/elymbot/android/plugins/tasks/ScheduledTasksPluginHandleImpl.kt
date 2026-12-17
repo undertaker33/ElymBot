@@ -5,6 +5,16 @@ import com.elymbot.core.contract.PluginEntrypoint
 import com.elymbot.core.contract.PluginHandle
 import com.elymbot.core.contract.PluginHostContext
 import com.elymbot.core.contract.ScheduledTask
+import com.elymbot.core.contract.ScheduledTaskState
+import com.elymbot.core.contract.ScheduledTaskMonitorCheck
+import com.elymbot.core.contract.PlatformMonitorResult
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.ScheduledTaskTarget
+import com.elymbot.core.contract.ScheduledTaskMonitor
+import com.elymbot.core.contract.ScheduledTaskMonitorMode
+import com.elymbot.core.contract.ScheduledTaskToolGrant
+import com.elymbot.core.contract.ScheduledTaskGrantOrigin
 import com.elymbot.core.contract.ScheduledTaskAccessContext
 import com.elymbot.core.contract.ScheduledTaskAccessOrigin
 import com.elymbot.core.contract.ScheduledTaskAction
@@ -47,6 +57,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -85,6 +96,12 @@ internal class ScheduledTasksPluginHandleImpl(
 ) : ScheduledTasksPluginHandle, ScheduledTasksUiHandle {
     private val service = ScheduledTasksService(repository, installationIdentity, clock)
     private val scheduler = ScheduledTaskScheduler(repository, installationIdentity)
+    private data class PendingConfirmation(
+        val result: ScheduledTaskActionResult.ConfirmationRequired,
+        val origin: ScheduledTaskAccessContext,
+    )
+    private val confirmations = java.util.concurrent.ConcurrentHashMap<String, PendingConfirmation>()
+    private val confirmationRevision = MutableStateFlow(0L)
 
     override val toolSources: List<ToolSource> = listOf(ScheduledTasksToolSource(this, systemZoneIdProvider))
 
@@ -107,7 +124,13 @@ internal class ScheduledTasksPluginHandleImpl(
     override fun observeMainUiState(
         access: ScheduledTaskAccessContext,
         taskId: String?,
-    ): Flow<ScheduledTaskUiStateResult> = service.observeMainUiState(access, taskId).flowOn(Dispatchers.IO)
+    ): Flow<ScheduledTaskUiStateResult> = combine(
+        service.observeMainUiState(access, taskId).flowOn(Dispatchers.IO), confirmationRevision,
+    ) { result, _ ->
+        if (result is ScheduledTaskUiStateResult.Visible) {
+            ScheduledTaskUiStateResult.Visible(result.state.copy(pendingConfirmations = confirmations.values.map { it.result }))
+        } else result
+    }
 
     override suspend fun skipFirstTaskGuide(
         access: ScheduledTaskAccessContext,
@@ -130,6 +153,36 @@ internal class ScheduledTasksPluginHandleImpl(
         action: ScheduledTaskAction,
     ): ScheduledTaskActionResult {
         accessRejection(access, requireUi = false)?.let { return ScheduledTaskActionResult.Rejected(it) }
+        val stampedAction = stampAction(action, access)
+            ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        if (access.origin != ScheduledTaskAccessOrigin.APP_UI_MAIN) {
+            val draft = when (stampedAction) {
+                is ScheduledTaskAction.Create -> stampedAction.draft
+                is ScheduledTaskAction.Update -> stampedAction.draft
+                is ScheduledTaskAction.Resume -> stampedAction.draft
+                else -> null
+            }
+            if (draft != null && (draft.target != null || draft.monitor != null || draft.grants.isNotEmpty() ||
+                    draft.agentCompletionCondition != null)
+            ) {
+                val executionId = access.executionId ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+                val now = clock.instant()
+                confirmations.entries.removeIf { it.value.result.expiresAt <= now }
+                if (confirmations.size >= 100) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.STORE_UNAVAILABLE)
+                val kind = when (action) {
+                    is ScheduledTaskAction.Create -> com.elymbot.core.contract.ScheduledTaskActionKind.CREATE
+                    is ScheduledTaskAction.Update -> com.elymbot.core.contract.ScheduledTaskActionKind.UPDATE
+                    else -> com.elymbot.core.contract.ScheduledTaskActionKind.RESUME
+                }
+                val confirmation = ScheduledTaskActionResult.ConfirmationRequired(
+                    UUID.randomUUID().toString(), requestId, executionId, stampedAction,
+                    com.elymbot.core.contract.ScheduledTaskConfirmationSummary(kind, draft.title), now.plusSeconds(300),
+                )
+                confirmations[confirmation.confirmationId] = PendingConfirmation(confirmation, access)
+                confirmationRevision.value += 1L
+                return confirmation
+            }
+        }
         return try {
             withContext(Dispatchers.IO) {
                 val creationSource = if (access.origin == ScheduledTaskAccessOrigin.APP_UI_MAIN) {
@@ -137,7 +190,7 @@ internal class ScheduledTasksPluginHandleImpl(
                 } else {
                     TaskCreationSource.AGENT
                 }
-                service.apply(requestId, action, creationSource, clock.instant())
+                service.apply(requestId, stampedAction, creationSource, clock.instant())
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -146,15 +199,71 @@ internal class ScheduledTasksPluginHandleImpl(
         }
     }
 
-    @Suppress("UNUSED_PARAMETER")
+    /** Grant provenance comes exclusively from the host-attested caller. */
+    private fun stampAction(action: ScheduledTaskAction, access: ScheduledTaskAccessContext): ScheduledTaskAction? {
+        fun stamp(draft: ApiTaskDraft): ApiTaskDraft? {
+            val origin: ScheduledTaskGrantOrigin
+            val route: MessageRoute?
+            when (access.origin) {
+                ScheduledTaskAccessOrigin.APP_UI_MAIN, ScheduledTaskAccessOrigin.APP_AGENT_MAIN -> {
+                    origin = ScheduledTaskGrantOrigin.APP_MAIN
+                    route = null
+                }
+                ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE, ScheduledTaskAccessOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> {
+                    val owner = access.authorizationRoute ?: return null
+                    if (owner.scene != PlatformMessageScene.PRIVATE || owner.installationIdentity == null ||
+                        owner.accountId.isNullOrBlank() || owner.actorId.isNullOrBlank()
+                    ) return null
+                    origin = ScheduledTaskGrantOrigin.BOUND_OWNER_PLATFORM_PRIVATE
+                    route = owner
+                }
+                ScheduledTaskAccessOrigin.OTHER -> return null
+            }
+            fun grant(value: ScheduledTaskToolGrant) = value.copy(authorizationOrigin = origin, authorizationRoute = route)
+            return draft.copy(grants = draft.grants.map(::grant), monitor = draft.monitor?.let {
+                it.copy(checkTool = grant(it.checkTool), actionTool = grant(it.actionTool))
+            })
+        }
+        return when (action) {
+            is ScheduledTaskAction.Create -> action.copy(draft = stamp(action.draft) ?: return null)
+            is ScheduledTaskAction.Update -> action.copy(draft = stamp(action.draft) ?: return null)
+            is ScheduledTaskAction.Resume -> action.copy(draft = action.draft?.let { stamp(it) ?: return null })
+            else -> action
+        }
+    }
+
     override suspend fun confirmAction(
         accessNow: ScheduledTaskAccessContext,
         confirmationId: String,
         initiatingExecutionId: String,
         approved: Boolean,
     ): ScheduledTaskActionResult {
-        accessRejection(accessNow, requireUi = true)?.let { return ScheduledTaskActionResult.Rejected(it) }
-        return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_EXPIRED)
+        accessRejection(accessNow, requireUi = false)?.let { return ScheduledTaskActionResult.Rejected(it) }
+        val pending = confirmations[confirmationId]
+            ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_EXPIRED)
+        val originalCaller = accessNow.origin == pending.origin.origin && accessNow.sessionId == pending.origin.sessionId &&
+            accessNow.userId == pending.origin.userId && accessNow.authorizationRoute == pending.origin.authorizationRoute &&
+            !accessNow.executionId.isNullOrBlank()
+        if (accessNow.origin != ScheduledTaskAccessOrigin.APP_UI_MAIN && !originalCaller) {
+            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        }
+        if (pending.result.initiatingExecutionId != initiatingExecutionId || pending.result.expiresAt <= clock.instant()) {
+            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_EXPIRED)
+        }
+        if (!confirmations.remove(confirmationId, pending)) {
+            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_EXPIRED)
+        }
+        confirmationRevision.value += 1L
+        if (!approved) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_DECLINED)
+        return try {
+            withContext(Dispatchers.IO) {
+                service.apply(pending.result.requestId, pending.result.requestedAction, TaskCreationSource.AGENT, clock.instant())
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.STORE_UNAVAILABLE)
+        }
     }
 
     internal suspend fun validationErrorForTool(action: ScheduledTaskAction): String? = try {
@@ -179,6 +288,31 @@ internal class ScheduledTasksPluginHandleImpl(
         scheduler.collectPendingRuns(now, activeIdentity).map(TaskRunRequest::toApi)
     }
 
+    override suspend fun monitorChecks(activeIdentity: ToolInstallationIdentity, now: Instant): List<ScheduledTaskMonitorCheck> =
+        withContext(Dispatchers.IO) { scheduler.monitorChecks(activeIdentity, now) }
+
+    override suspend fun activeMonitors(activeIdentity: ToolInstallationIdentity): List<ScheduledTaskMonitorCheck> =
+        withContext(Dispatchers.IO) { scheduler.activeMonitors(activeIdentity) }
+
+    override suspend fun recordMonitorCheck(
+        activeIdentity: ToolInstallationIdentity,
+        check: ScheduledTaskMonitorCheck,
+        result: PlatformMonitorResult,
+        now: Instant,
+    ): List<ApiRunRequest> = withContext(Dispatchers.IO) {
+        scheduler.recordMonitorCheck(activeIdentity, check, result, now).map(TaskRunRequest::toApi)
+    }
+
+    override suspend fun setDependencyAvailability(
+        activeIdentity: ToolInstallationIdentity, taskId: String, revision: Long,
+        available: Boolean, reason: String?, now: Instant,
+    ) = withContext(Dispatchers.IO) {
+        scheduler.setDependencyAvailability(activeIdentity, taskId, revision, available, reason, now)
+    }
+
+    override suspend fun canContinueRun(activeIdentity: ToolInstallationIdentity, runId: String): Boolean =
+        withContext(Dispatchers.IO) { scheduler.canContinueRun(activeIdentity, runId) }
+
     override suspend fun recordRunReceipt(
         activeIdentity: ToolInstallationIdentity,
         receipt: ApiRunReceipt,
@@ -187,6 +321,8 @@ internal class ScheduledTasksPluginHandleImpl(
     }
 
     override fun close() {
+        confirmations.clear()
+        confirmationRevision.value += 1L
         service.close()
     }
 
@@ -206,14 +342,14 @@ internal class ScheduledTasksPluginHandleImpl(
         return when (access.origin) {
             ScheduledTaskAccessOrigin.APP_UI_MAIN -> null
             ScheduledTaskAccessOrigin.APP_AGENT_MAIN,
-            ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE -> {
+            ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE,
+            ScheduledTaskAccessOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> {
                 if (requireUi || access.executionId.isNullOrBlank()) {
                     ScheduledTaskRejection.UNAUTHORIZED
                 } else {
                     null
                 }
             }
-            ScheduledTaskAccessOrigin.BOUND_OWNER_PLATFORM_PRIVATE,
             ScheduledTaskAccessOrigin.OTHER -> ScheduledTaskRejection.UNAUTHORIZED
         }
     }
@@ -406,7 +542,8 @@ private class ScheduledTasksService(
                 is ScheduledTaskAction.Create -> create(state, requestId, fingerprint, action.draft, creationSource, now)
                 is ScheduledTaskAction.Update -> update(state, requestId, fingerprint, action, now)
                 is ScheduledTaskAction.Pause -> setEnabled(state, requestId, fingerprint, action.taskId, action.expectedRevision, false, now)
-                is ScheduledTaskAction.Resume -> setEnabled(state, requestId, fingerprint, action.taskId, action.expectedRevision, true, now)
+                is ScheduledTaskAction.Resume -> resume(state, requestId, fingerprint, action, now)
+                is ScheduledTaskAction.Complete -> complete(state, requestId, fingerprint, action, creationSource, now)
                 is ScheduledTaskAction.Delete -> delete(state, requestId, fingerprint, action.taskId, action.expectedRevision)
                 is ScheduledTaskAction.RunNow -> runNow(state, requestId, fingerprint, action, now)
             }
@@ -469,14 +606,19 @@ private class ScheduledTasksService(
             createdAt = existing.createdAt,
             updatedAt = now,
         )
+        val preserved = updated.copy(
+            state = existing.state,
+            completedAt = existing.completedAt,
+            completionReason = existing.completionReason,
+        )
         val nextRuns = invalidateQueuedRuns(state.runs, existing.id, updated.revision, now)
         val receipt = MutationReceipt(requestId, fingerprint, MutationResultKind.UPDATED, updated.id, updated.revision)
         val nextState = state.copy(
-            tasks = state.tasks + (updated.id to updated),
+            tasks = state.tasks + (preserved.id to preserved),
             runs = nextRuns,
             mutationReceipts = state.mutationReceipts + (requestId to receipt),
         )
-        return nextState to ScheduledTaskActionResult.Saved(updated.toApi(nextState, now))
+        return nextState to ScheduledTaskActionResult.Saved(preserved.toApi(nextState, now))
     }
 
     private fun setEnabled(
@@ -504,6 +646,10 @@ private class ScheduledTasksService(
             enabled = enabled,
             eligibleFrom = now,
             updatedAt = now,
+            state = if (enabled) ScheduledTaskState.RUNNING else ScheduledTaskState.PAUSED,
+            monitorInitialized = false,
+            monitorCursor = null,
+            lastCheckedAt = null,
         )
         val nextRuns = invalidateQueuedRuns(state.runs, task.id, updated.revision, now)
         val receipt = MutationReceipt(requestId, fingerprint, kind, taskId, updated.revision)
@@ -512,6 +658,68 @@ private class ScheduledTasksService(
             runs = nextRuns,
             mutationReceipts = state.mutationReceipts + (requestId to receipt),
         )
+        return nextState to ScheduledTaskActionResult.Saved(updated.toApi(nextState, now))
+    }
+
+    private fun resume(
+        state: TaskStoreState,
+        requestId: String,
+        fingerprint: String,
+        action: ScheduledTaskAction.Resume,
+        now: Instant,
+    ): Pair<TaskStoreState, ScheduledTaskActionResult> {
+        val task = state.tasks[action.taskId]
+            ?: return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.TASK_NOT_FOUND)
+        if (task.revision != action.expectedRevision) {
+            return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.REVISION_CONFLICT)
+        }
+        if (task.state != ScheduledTaskState.COMPLETED && action.draft == null) {
+            val future = ScheduleCalculator.nextOccurrenceAfter(task, now, task.acceptedCount)
+            if (!task.enabled && future == null && task.monitor == null) {
+                return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
+            }
+            return setEnabled(state, requestId, fingerprint, task.id, task.revision, true, now)
+        }
+        val draft = action.draft?.toDomain()
+            ?: return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
+        if (TaskDraftValidator.validationError(draft, now) != null) {
+            return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
+        }
+        val updated = draft.toTask(task.id, task.revision + 1, true, now, task.creationSource, task.createdAt, now)
+        if (ScheduleCalculator.nextOccurrenceAfter(updated, now, 0) == null) {
+            return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
+        }
+        val receipt = MutationReceipt(requestId, fingerprint, MutationResultKind.RESUMED, task.id, updated.revision)
+        val nextState = state.copy(tasks = state.tasks + (task.id to updated),
+            runs = invalidateQueuedRuns(state.runs, task.id, updated.revision, now),
+            mutationReceipts = state.mutationReceipts + (requestId to receipt))
+        return nextState to ScheduledTaskActionResult.Saved(updated.toApi(nextState, now))
+    }
+
+    private fun complete(
+        state: TaskStoreState,
+        requestId: String,
+        fingerprint: String,
+        action: ScheduledTaskAction.Complete,
+        source: TaskCreationSource,
+        now: Instant,
+    ): Pair<TaskStoreState, ScheduledTaskActionResult> {
+        val task = state.tasks[action.taskId]
+            ?: return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.TASK_NOT_FOUND)
+        if (task.revision != action.expectedRevision) {
+            return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.REVISION_CONFLICT)
+        }
+        if (source == TaskCreationSource.AGENT && task.agentCompletionCondition.isNullOrBlank()) {
+            return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        }
+        val updated = if (task.state == ScheduledTaskState.COMPLETED) task else task.copy(
+            revision = task.revision + 1, enabled = false, state = ScheduledTaskState.COMPLETED,
+            completedAt = now, completionReason = if (source == TaskCreationSource.APP) "USER_COMPLETED" else "AGENT_COMPLETED", updatedAt = now,
+        )
+        val receipt = MutationReceipt(requestId, fingerprint, MutationResultKind.COMPLETED, task.id, updated.revision)
+        val nextState = state.copy(tasks = state.tasks + (task.id to updated),
+            runs = invalidateQueuedRuns(state.runs, task.id, updated.revision, now),
+            mutationReceipts = state.mutationReceipts + (requestId to receipt))
         return nextState to ScheduledTaskActionResult.Saved(updated.toApi(nextState, now))
     }
 
@@ -600,7 +808,8 @@ private class ScheduledTasksService(
             MutationResultKind.CREATED,
             MutationResultKind.UPDATED,
             MutationResultKind.PAUSED,
-            MutationResultKind.RESUMED -> state.tasks[receipt.taskId]?.let { task ->
+            MutationResultKind.RESUMED,
+            MutationResultKind.COMPLETED -> state.tasks[receipt.taskId]?.let { task ->
                 ScheduledTaskActionResult.Saved(task.toApi(state, clock.instant()))
             } ?: ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.TASK_NOT_FOUND)
             MutationResultKind.DELETED -> ScheduledTaskActionResult.Deleted(receipt.taskId)
@@ -635,7 +844,7 @@ private class ScheduledTasksService(
             }?.plannedAt ?: ScheduleCalculator.nextOccurrenceAfter(
                 this,
                 now,
-                scheduledExecutionCount(state, id),
+                acceptedCount,
             )?.plannedAt
         },
         creationSource = when (creationSource) {
@@ -644,6 +853,14 @@ private class ScheduledTasksService(
         },
         createdAt = createdAt,
         updatedAt = updatedAt,
+        state = this.state,
+        completedAt = completedAt,
+        completionReason = completionReason,
+        target = target,
+        monitor = monitor,
+        grants = grants,
+        agentCompletionCondition = agentCompletionCondition,
+        dependencyReason = dependencyReason,
     )
 
     private fun TaskRepeatRule.toApi(): ApiRepeatRule = when (kind) {
@@ -679,6 +896,10 @@ private class ScheduledTasksService(
         timeZoneId = timeZoneId,
         repeatRule = repeatRule.toDomain(),
         endCondition = endCondition.toDomain(),
+        target = target,
+        monitor = monitor,
+        grants = grants,
+        agentCompletionCondition = agentCompletionCondition,
     )
 
     private fun TaskDraft.toTask(
@@ -703,6 +924,10 @@ private class ScheduledTasksService(
         creationSource = creationSource,
         createdAt = createdAt,
         updatedAt = updatedAt,
+        target = target,
+        monitor = monitor,
+        grants = grants,
+        agentCompletionCondition = agentCompletionCondition,
     )
 
     private fun TaskRunRecord.toApi(): ApiRunRecord = ApiRunRecord(
@@ -717,6 +942,7 @@ private class ScheduledTasksService(
         status = ApiRunStatus.valueOf(status.name),
         updatedAt = updatedAt,
         failureKind = failureKind?.let { ApiRunFailureKind.valueOf(it.name) },
+        actionReceipts = actionReceipts,
     )
 
     private fun TaskRunRecord.toApiRequest(task: TaskRecord): ApiRunRequest = ApiRunRequest(
@@ -731,6 +957,11 @@ private class ScheduledTasksService(
         timeZoneId = task.timeZoneId,
         origin = ApiRunOrigin.valueOf(origin.name),
         installationIdentity = installationIdentity,
+        target = target ?: task.target,
+        monitor = task.monitor,
+        grants = task.grants,
+        contentId = contentId,
+        retryActionIds = retryActionIds,
     )
 
     private fun TaskRunRequest.toApi(): ApiRunRequest = ApiRunRequest(
@@ -745,6 +976,10 @@ private class ScheduledTasksService(
         timeZoneId = timeZoneId,
         origin = ApiRunOrigin.valueOf(origin.name),
         installationIdentity = installationIdentity,
+        target = target,
+        monitor = monitor,
+        grants = grants,
+        contentId = contentId,
     )
 
     private fun ScheduledTaskAction.fingerprint(): String = MessageDigest.getInstance("SHA-256")
@@ -830,8 +1065,15 @@ private class ScheduledTasksToolSource(
                 }
                 rejected(call.callId, validationError ?: result.reason.message())
             }
-            is ScheduledTaskActionResult.ConfirmationRequired ->
-                rejected(call.callId, ScheduledTaskRejection.CONFIRMATION_EXPIRED)
+            is ScheduledTaskActionResult.ConfirmationRequired -> ToolExecutionResult(
+                callId = call.callId, status = ToolResultStatus.SUCCESS,
+                content = buildJsonObject {
+                    put("status", "CONFIRMATION_REQUIRED")
+                    put("confirmationId", result.confirmationId)
+                    put("initiatingExecutionId", result.initiatingExecutionId)
+                    put("expiresAt", result.expiresAt.toString())
+                }.toString(),
+            )
             else -> ToolExecutionResult(
                 callId = call.callId,
                 status = ToolResultStatus.SUCCESS,
@@ -845,7 +1087,7 @@ private class ScheduledTasksToolSource(
         val origin = when (scheduledTaskManagementOrigin) {
             ScheduledTaskManagementOrigin.APP_MAIN -> ScheduledTaskAccessOrigin.APP_AGENT_MAIN
             ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE
-            ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> ScheduledTaskAccessOrigin.OTHER
+            ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> ScheduledTaskAccessOrigin.BOUND_OWNER_PLATFORM_PRIVATE
             null -> ScheduledTaskAccessOrigin.OTHER
         }
         return ScheduledTaskAccessContext(
@@ -855,6 +1097,7 @@ private class ScheduledTasksToolSource(
             sessionScope = scope,
             installationIdentity = identity,
             executionId = executionId,
+            authorizationRoute = scheduledTaskAuthorizationRoute,
         )
     }
 
@@ -874,6 +1117,11 @@ private class ScheduledTasksToolSource(
         "resume" -> ScheduledTaskAction.Resume(
             taskId = requiredString("taskId", "resume"),
             expectedRevision = requiredPositiveLong("expectedRevision", "resume"),
+            draft = if ("startLocalDateTime" in this) taskDraft("resume") else null,
+        )
+        "complete" -> ScheduledTaskAction.Complete(
+            taskId = requiredString("taskId", "complete"),
+            expectedRevision = requiredPositiveLong("expectedRevision", "complete"),
         )
         "delete" -> ScheduledTaskAction.Delete(
             taskId = requiredString("taskId", "delete"),
@@ -883,7 +1131,7 @@ private class ScheduledTasksToolSource(
             taskId = requiredString("taskId", "run_now"),
             expectedRevision = requiredPositiveLong("expectedRevision", "run_now"),
         )
-        else -> throw ToolInputException("action must be one of list, create, update, pause, resume, delete, or run_now.")
+        else -> throw ToolInputException("action must be one of list, create, update, pause, resume, complete, delete, or run_now.")
     }
 
     private fun JsonObject.taskDraft(actionName: String): ApiTaskDraft {
@@ -908,7 +1156,51 @@ private class ScheduledTasksToolSource(
         } else {
             ApiEndCondition.Never
         }
-        return ApiTaskDraft(title, prompt, start, zone, repeat, end)
+        val target = (this["target"] as? JsonObject)?.toTarget()
+        val monitor = (this["monitor"] as? JsonObject)?.toMonitor()
+        val grants = (this["grants"] as? kotlinx.serialization.json.JsonArray)?.map {
+            (it as? JsonObject ?: throw ToolInputException("Each grant must be an object.")).toGrant()
+        }.orEmpty()
+        return ApiTaskDraft(title, prompt, start, zone, repeat, end, target, monitor, grants, string("agentCompletionCondition"))
+    }
+
+    private fun JsonObject.toIdentity(): ToolInstallationIdentity = ToolInstallationIdentity(
+        requiredString("pluginId", "identity"), requiredString("instanceId", "identity"),
+    )
+
+    private fun JsonObject.toRoute(): MessageRoute {
+        val identity = requiredObject("identity", "route").toIdentity()
+        val scene = try {
+            PlatformMessageScene.valueOf(requiredString("scene", "route"))
+        } catch (_: IllegalArgumentException) {
+            throw ToolInputException("route.scene must be a supported platform scene.")
+        }
+        return MessageRoute(requiredString("channelId", "route"), requiredString("conversationId", "route"),
+            requiredString("accountId", "route"), string("actorId"), identity, scene, string("contentId"), string("threadId"))
+    }
+
+    private fun JsonObject.toTarget(): ScheduledTaskTarget {
+        val route = requiredObject("route", "target").toRoute()
+        return ScheduledTaskTarget(requireNotNull(route.installationIdentity), route, mentionAccountId = string("mentionAccountId"))
+    }
+
+    private fun JsonObject.toGrant(): ScheduledTaskToolGrant {
+        if ("authorizationOrigin" in this || "authorizationRoute" in this) {
+            throw ToolInputException("Grant authorization is supplied by the host.")
+        }
+        return ScheduledTaskToolGrant(requiredObject("identity", "grant").toIdentity(),
+            requiredString("toolId", "grant"), string("accountId"))
+    }
+
+    private fun JsonObject.toMonitor(): ScheduledTaskMonitor {
+        val mode = try {
+            ScheduledTaskMonitorMode.valueOf(requiredString("mode", "monitor"))
+        } catch (_: IllegalArgumentException) {
+            throw ToolInputException("monitor.mode must be NEXT_CHANGE or EVERY_CHANGE.")
+        }
+        return ScheduledTaskMonitor(requiredObject("source", "monitor").toRoute(),
+            requiredObject("checkTool", "monitor").toGrant(), requiredObject("actionTool", "monitor").toGrant(),
+            mode, requiredObject("target", "monitor").toTarget())
     }
 
     private fun JsonObject.toRepeatRule(): ApiRepeatRule = when (requiredString("kind", "repeatRule")) {
@@ -998,10 +1290,53 @@ private class ScheduledTasksToolSource(
         put("repeatRule", repeatRule.toString())
         put("endCondition", endCondition.toString())
         put("enabled", enabled)
+        put("state", state.name)
+        put("completedAt", completedAt?.toString())
+        put("completionReason", completionReason)
+        put("dependencyReason", dependencyReason)
+        put("agentCompletionCondition", agentCompletionCondition)
+        put("target", target?.toJson() ?: JsonNull)
+        put("monitor", monitor?.let {
+            buildJsonObject {
+                put("source", it.source.toJson())
+                put("checkTool", it.checkTool.toJson())
+                put("actionTool", it.actionTool.toJson())
+                put("mode", it.mode.name)
+                put("target", it.target.toJson())
+            }
+        } ?: JsonNull)
+        put("grants", buildJsonArray { grants.forEach { add(it.toJson()) } })
         put("nextRunAt", nextRunAt?.toString())
         put("creationSource", creationSource.name)
         put("createdAt", createdAt.toString())
         put("updatedAt", updatedAt.toString())
+    }
+
+    private fun ToolInstallationIdentity.toJson() = buildJsonObject {
+        put("pluginId", pluginId)
+        put("instanceId", instanceId)
+    }
+
+    private fun MessageRoute.toJson() = buildJsonObject {
+        put("channelId", channelId)
+        put("conversationId", conversationId)
+        put("accountId", accountId)
+        put("actorId", actorId)
+        put("identity", installationIdentity?.toJson() ?: JsonNull)
+        put("scene", scene.name)
+        put("contentId", contentId)
+        put("threadId", threadId)
+    }
+
+    private fun ScheduledTaskTarget.toJson() = buildJsonObject {
+        put("route", route.toJson())
+        put("mentionAccountId", mentionAccountId)
+    }
+
+    private fun ScheduledTaskToolGrant.toJson() = buildJsonObject {
+        put("identity", installationIdentity.toJson())
+        put("toolId", toolId)
+        put("accountId", accountId)
     }
 
     private fun ApiRunRecord.toJson() = buildJsonObject {
@@ -1015,6 +1350,15 @@ private class ScheduledTasksToolSource(
         put("status", status.name)
         put("updatedAt", updatedAt.toString())
         put("failureKind", failureKind?.name)
+        put("actionReceipts", buildJsonArray {
+            actionReceipts.forEach { receipt ->
+                add(buildJsonObject {
+                    put("contentId", receipt.contentId)
+                    put("actionId", receipt.actionId)
+                    put("status", receipt.status.name)
+                })
+            }
+        })
     }
 
     private fun ScheduledTaskActionResult.toJson() = when (this) {
@@ -1054,12 +1398,21 @@ private class ScheduledTasksToolSource(
     private companion object {
         val LOCAL_DATE_TIME_PATTERN = Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$")
         val LOCAL_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm")
+        private const val IDENTITY_SCHEMA = """{"type":"object","properties":{"pluginId":{"type":"string"},"instanceId":{"type":"string"}},"required":["pluginId","instanceId"],"additionalProperties":false}"""
+        private const val ROUTE_SCHEMA = """{"type":"object","properties":{"identity":$IDENTITY_SCHEMA,"channelId":{"type":"string"},"conversationId":{"type":"string"},"accountId":{"type":"string"},"actorId":{"type":"string"},"scene":{"type":"string","enum":["PRIVATE","GROUP","CHANNEL","CONTENT","COMMENT","DISCUSSION"]},"contentId":{"type":"string"},"threadId":{"type":"string"}},"required":["identity","channelId","conversationId","accountId","scene"],"additionalProperties":false}"""
+        private const val TARGET_SCHEMA = """{"type":"object","properties":{"route":$ROUTE_SCHEMA,"mentionAccountId":{"type":"string"}},"required":["route"],"additionalProperties":false}"""
+        private const val GRANT_SCHEMA = """{"type":"object","properties":{"identity":$IDENTITY_SCHEMA,"toolId":{"type":"string"},"accountId":{"type":"string"}},"required":["identity","toolId"],"additionalProperties":false}"""
+        private const val MONITOR_SCHEMA = """{"type":"object","properties":{"source":$ROUTE_SCHEMA,"checkTool":$GRANT_SCHEMA,"actionTool":$GRANT_SCHEMA,"target":$TARGET_SCHEMA,"mode":{"type":"string","enum":["NEXT_CHANGE","EVERY_CHANGE"]}},"required":["source","checkTool","actionTool","target","mode"],"additionalProperties":false}"""
         private const val PARAMETERS_SCHEMA = """
             {
               "type": "object",
               "description": "Authorized actions apply immediately. Required fields by action are enforced below; endCondition defaults to NEVER for create/update when omitted.",
               "properties": {
-                "action": {"type":"string","enum":["list","create","update","pause","resume","delete","run_now"],"description":"list is read-only. Authorized create, update, pause, resume, delete, and run_now actions apply directly."},
+                "action": {"type":"string","enum":["list","create","update","pause","resume","complete","delete","run_now"],"description":"List tasks or manage one authorized task. Complete requires an explicitly authorized completion condition."},
+                "target": $TARGET_SCHEMA,
+                "monitor": $MONITOR_SCHEMA,
+                "grants": {"type":"array","items":$GRANT_SCHEMA,"maxItems":100},
+                "agentCompletionCondition": {"type":"string","description":"Explicit user-authorized condition for Agent completion."},
                 "taskId": {"type":"string","minLength":1,"description":"Required for update, pause, resume, delete, and run_now. Optional for list to request one task and its history."},
                 "expectedRevision": {"type":"integer","minimum":1,"description":"Required for update, pause, resume, delete, and run_now."},
                 "title": {"type":"string","minLength":1,"maxLength":40,"description":"Required for create and update; at most 40 characters."},
@@ -1104,6 +1457,7 @@ private class ScheduledTasksToolSource(
                 {"properties":{"action":{"const":"update"}},"required":["action","taskId","expectedRevision","title","prompt","startLocalDateTime","timeZoneId","repeatRule"]},
                 {"properties":{"action":{"const":"pause"}},"required":["action","taskId","expectedRevision"]},
                 {"properties":{"action":{"const":"resume"}},"required":["action","taskId","expectedRevision"]},
+                {"properties":{"action":{"const":"complete"}},"required":["action","taskId","expectedRevision"]},
                 {"properties":{"action":{"const":"delete"}},"required":["action","taskId","expectedRevision"]},
                 {"properties":{"action":{"const":"run_now"}},"required":["action","taskId","expectedRevision"]}
               ]
@@ -1124,4 +1478,9 @@ private fun TaskRunRequest.toApi(): ApiRunRequest = ApiRunRequest(
     timeZoneId = timeZoneId,
     origin = ApiRunOrigin.valueOf(origin.name),
     installationIdentity = installationIdentity,
+    target = target,
+    monitor = monitor,
+    grants = grants,
+    contentId = contentId,
+    retryActionIds = retryActionIds,
 )

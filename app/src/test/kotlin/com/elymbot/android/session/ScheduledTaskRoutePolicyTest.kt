@@ -1,6 +1,8 @@
 package com.elymbot.android.session
 
 import com.elymbot.core.contract.AgentTurnInitiator
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.ScheduledTaskManagementOrigin
 import com.elymbot.core.contract.ToolScope
@@ -9,7 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScheduledTaskRoutePolicyTest {
-    private val qq = MessageRoute("qq", "private:123", "account", "123")
+    private val qq = MessageRoute("platform", "private:123", "account", "123", ToolInstallationIdentity("platform", "runtime"), PlatformMessageScene.PRIVATE)
     private val initiator = AgentTurnInitiator(qq, "message")
 
     @Test
@@ -30,9 +32,9 @@ class ScheduledTaskRoutePolicyTest {
         for (route in listOf(
             qq.copy(accountId = null),
             qq.copy(actorId = null),
-            qq.copy(conversationId = "private:456"),
-            qq.copy(conversationId = "group:42:member:123"),
-            qq.copy(channelId = "other"),
+            qq.copy(installationIdentity = null),
+            qq.copy(scene = PlatformMessageScene.GROUP),
+            qq.copy(scene = PlatformMessageScene.COMMENT),
         )) {
             assertFalse(scheduledTaskRouteAllows(ToolScope.MAIN_SESSION, "main", route, AgentTurnInitiator(route, "message"), origin))
         }
@@ -41,7 +43,7 @@ class ScheduledTaskRoutePolicyTest {
     @Test
     fun appMainStillRequiresAppRouteAndAttestation() {
         val app = MessageRoute("app", "main", actorId = "local-user")
-        assertTrue(scheduledTaskRouteAllows(ToolScope.MAIN_SESSION, "main", app, null, ScheduledTaskManagementOrigin.APP_MAIN))
+        assertTrue(scheduledTaskRouteAllows(ToolScope.MAIN_SESSION, "main", app, AgentTurnInitiator(app, "message"), ScheduledTaskManagementOrigin.APP_MAIN))
         assertFalse(scheduledTaskRouteAllows(ToolScope.MAIN_SESSION, "main", app, null, null))
         assertFalse(scheduledTaskRouteAllows(ToolScope.MAIN_SESSION, "main", qq, initiator, ScheduledTaskManagementOrigin.APP_MAIN))
     }

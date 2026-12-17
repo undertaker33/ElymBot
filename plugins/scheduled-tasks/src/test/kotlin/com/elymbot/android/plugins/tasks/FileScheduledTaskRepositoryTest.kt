@@ -114,7 +114,7 @@ class FileScheduledTaskRepositoryTest {
 
             legacyRepository.transact { state -> state.copy(guideSkipped = true) to Unit }
             val migratedBytes = Files.readAllBytes(storeFile)
-            assertEquals(2, ByteBuffer.wrap(migratedBytes).getInt(4))
+            assertEquals(5, ByteBuffer.wrap(migratedBytes).getInt(4))
             val migratedState = FileScheduledTaskRepository(directory).snapshot()
             assertTrue(migratedState.firstTaskCreated)
             assertTrue(migratedState.guideSkipped)

@@ -96,6 +96,7 @@ internal fun ChatPage(
     var controlling by remember(id) { mutableStateOf(false) }
     var stopping by remember(id) { mutableStateOf(false) }
     var showMissingMainModel by remember { mutableStateOf(false) }
+    var manualReply by remember(id, current) { mutableStateOf<ManualReplySelection?>(null) }
     var scheduledTaskDetailId by remember(id, current) { mutableStateOf<String?>(null) }
     var confirmationId by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var confirmingTask by remember(id) { mutableStateOf(false) }
@@ -252,7 +253,10 @@ internal fun ChatPage(
         }
     }
     fun retryDelivery(messageId: String, deliveryId: String) {
-        if (writable) model.perform { service.retryDelivery(messageId, deliveryId) }
+        val manual = conversation.messages.firstOrNull { it.id == messageId }?.deliveryTargets?.any {
+            it.id == deliveryId && it.manual && it.retryable && it.status == ChatDeliveryStatus.Failed
+        } == true
+        if (current && (writable || manual)) model.perform { service.retryDelivery(messageId, deliveryId) }
     }
     fun submit(text: String, attachment: Uri?, clearAttachment: Boolean = true) {
         if (!writable || submitting || controlling || stopping) return
@@ -611,7 +615,9 @@ internal fun ChatPage(
                             if (trace != null) {
                                 ChatToolTraceCard(id, message.id, trace, service::readToolArtifactPreview)
                             } else if (taskId != null) {
-                                ScheduledTaskChatEntry(message.text, enabled = current) { scheduledTaskDetailId = taskId }
+                                val task = (taskState as? ScheduledTaskUiStateResult.Visible)?.state?.snapshot
+                                    ?.tasks?.firstOrNull { it.id == taskId }
+                                ScheduledTaskChatEntry(message.text, enabled = current, task = task) { scheduledTaskDetailId = taskId }
                             } else if (message.localReceipt) {
                                 val statusReceipt = message.statusReceipt
                                 if (statusReceipt != null && !conversation.readOnly) {
@@ -622,20 +628,25 @@ internal fun ChatPage(
                             } else {
                                 MessageBubble(
                                     message, persona.name,
-                                    onRetryDelivery = if (writable) ({ deliveryId -> retryDelivery(message.id, deliveryId) }) else null,
+                                    onRetryDelivery = if (writable || current && message.deliveryTargets.all { it.manual && it.retryable }) {
+                                        { deliveryId -> retryDelivery(message.id, deliveryId) }
+                                    } else null,
                                     readOnlyExternal = conversation.readOnly,
                                     popIn = message.id in popInIds,
                                 )
+                                if (current && !message.assistant && (main || conversation.readOnly)) {
+                                    ManualReplyEntry(service, id, message.id) { manualReply = it }
+                                }
                             }
                         }
                     }
                     items(receipts, key = { "detached:${it.id}" }) { receipt ->
                         val status = if (receipt.status == ChatDeliveryStatus.Sending) ChatDeliveryStatus.Unknown else receipt.status
-                        ReplyDeliveryStatusLine(receipt.channelId, receipt.conversationId, status)
+                        ReplyDeliveryStatusLine(receipt.channelId, receipt.conversationId, status, accountId = receipt.accountId)
                     }
                     items(unreleasedReceipts, key = { "unreleased:${it.id}" }) { delivery ->
                         ReplyDeliveryStatusLine(
-                            delivery.channelId, delivery.conversationId, delivery.status,
+                            delivery.channelId, delivery.conversationId, delivery.status, accountId = delivery.accountId,
                             onRetry = if (writable && delivery.status == ChatDeliveryStatus.Failed) {
                                 { retryDelivery(delivery.messageId, delivery.id) }
                             } else null,
@@ -749,6 +760,9 @@ internal fun ChatPage(
         onConfirm = { showMissingMainModel = false },
     )
 
+    manualReply?.let { selection ->
+        ManualReplySheet(model, id, selection) { if (manualReply == selection) manualReply = null }
+    }
     scheduledTaskDetailId?.takeIf { current }?.let { taskId ->
         key(id, taskId) {
             ScheduledTaskChatDetail(service, id, taskId) { scheduledTaskDetailId = null }

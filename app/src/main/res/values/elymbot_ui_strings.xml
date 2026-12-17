@@ -288,9 +288,9 @@
     <string name="elym_guide_tools_unknown">未能确认工具调用能力</string>
     <string name="elym_scheduled_tasks">定时任务</string>
     <string name="elym_task_first">创建第一个定时任务</string>
-    <string name="elym_task_enabled">已启用</string>
+    <string name="elym_task_enabled">运行中</string>
     <string name="elym_task_paused">已暂停</string>
-    <string name="elym_task_ended">已结束</string>
+    <string name="elym_task_ended">已完成</string>
     <string name="elym_task_loading">正在读取定时任务</string>
     <string name="elym_task_unavailable">定时任务不可用</string>
     <string name="elym_task_store_unavailable">无法读取或保存任务</string>

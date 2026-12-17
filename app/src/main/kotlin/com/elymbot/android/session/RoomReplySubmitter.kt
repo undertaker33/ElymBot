@@ -9,6 +9,7 @@ import com.elymbot.android.data.ReplyDeliveryTargetKind
 import com.elymbot.android.data.ReplySubmissionEntity
 import com.elymbot.android.data.MESSAGE_CATEGORY_PROJECTED_REPLY
 import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.ReplyFailureCode
@@ -27,6 +28,8 @@ data class ReplyDeliveryTarget(
     val kind: ReplyDeliveryTargetKind,
     val route: MessageRoute? = null,
     val installationIdentity: ToolInstallationIdentity? = null,
+    val reference: MessageReference? = null,
+    val mentionAccountId: String? = null,
 )
 
 data class ReplyTargetSnapshot(
@@ -238,6 +241,15 @@ internal class RoomReplySubmitter(
         val route = routes.getTurnRoute(context.sessionId, context.turnSequence)
         if (route != null) {
             val target = snapshot.targets.singleOrNull() ?: return false
+            val inbound = routes.getTriggeredInboundForTurn(context.sessionId, context.turnSequence)
+            if (inbound?.routeScopeId?.startsWith("legacy:") == false) {
+                val message = inbound.normalizedRouteJson?.let {
+                    runCatching { com.elymbot.android.data.AgentMessageJson.decode(kotlinx.serialization.json.Json.parseToJsonElement(it).let { value -> value as kotlinx.serialization.json.JsonObject }) }.getOrNull()
+                } ?: return false
+                return target.kind == ReplyDeliveryTargetKind.PLATFORM &&
+                    target.installationIdentity == ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId) &&
+                    target.route == message.target
+            }
             return target.kind == ReplyDeliveryTargetKind.PLATFORM &&
                 target.installationIdentity == ToolInstallationIdentity(route.pluginId, route.installationInstanceId) &&
                 target.route == route.toPlatformTargetRoute()
@@ -379,6 +391,12 @@ internal class RoomReplySubmitter(
         remoteMessageId = null,
         failureCode = null,
         updatedAtEpochMillis = updatedAtEpochMillis,
+        targetMessageJson = route?.let {
+            com.elymbot.android.data.AgentMessageJson.encode(
+                com.elymbot.core.contract.AgentMessage(origin = it, target = it, reference = reference,
+                    segments = mentionAccountId?.let { account -> listOf(com.elymbot.core.contract.AgentMessageSegment.Mention(account)) }.orEmpty()),
+            ).toString()
+        },
     )
 
     private companion object {

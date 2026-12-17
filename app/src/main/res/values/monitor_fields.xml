@@ -1,0 +1,15 @@
+<resources>
+    <string name="tm_none">无可用监控账号</string>
+    <string name="tm_account">监控账号</string>
+    <string name="tm_check">检查工具</string>
+    <string name="tm_action">执行工具</string>
+    <string name="tm_source">监控场景</string>
+    <string name="tm_author">作者 ID</string>
+    <string name="tm_source_id">监控对象 ID</string>
+    <string name="tm_target">目标场景</string>
+    <string name="tm_destination">目标会话 ID</string>
+    <string name="tm_content">内容 ID</string>
+    <string name="tm_thread">评论串 ID</string>
+    <string name="tm_mention">提及账号</string>
+    <string name="tm_rejected">监控核验未通过</string>
+</resources>

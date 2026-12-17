@@ -15,6 +15,7 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import com.elymbot.android.data.*
 import com.elymbot.android.ui.ElymBotTheme
 import com.elymbot.android.ui.ToolPermissionsPage
+import com.elymbot.core.contract.PluginToolAccess
 import com.elymbot.core.contract.PluginToolAvailability
 import com.elymbot.core.contract.ToolScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,9 +37,24 @@ class ToolPermissionsPageTest {
         compose.waitUntil(5_000) { compose.onAllNodes(tab).fetchSemanticsNodes().isNotEmpty() }
         compose.onNode(tab).performClick()
         compose.waitUntil(5_000) { compose.onAllNodes(entry).fetchSemanticsNodes().isNotEmpty() }
-        compose.onNode(entry).performScrollTo().performClick()
+        compose.onNode(entry).performScrollTo()
+        compose.waitForIdle()
+        val scroll = hasScrollAction() and hasAnyDescendant(entry)
+        val viewport = compose.onNode(scroll).fetchSemanticsNode().boundsInRoot
+        val bounds = compose.onNode(entry).fetchSemanticsNode().boundsInRoot
+        val offset = bounds.center.y - viewport.center.y
+        if (offset > 0f) {
+            compose.onNode(scroll).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) {
+                it(0f, offset)
+            }
+            compose.waitForIdle()
+        }
+        compose.onNode(entry).assertIsDisplayed().assertIsEnabled().performClick()
+        val back = label(R.string.elym_back)
+        compose.waitUntil(10_000) { compose.onAllNodesWithContentDescription(back).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription(back).assertIsDisplayed()
         val builtIn = label(R.string.tp_builtin)
-        compose.waitUntil(5_000) { compose.onAllNodesWithText(builtIn).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText(builtIn).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         compose.waitUntil(5_000) { compose.onAllNodes(entry).fetchSemanticsNodes().isNotEmpty() }
     }
@@ -49,8 +65,8 @@ class ToolPermissionsPageTest {
         val catalog = MutableStateFlow(emptyList<ToolPermissionCatalogItem>())
         val settings = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
         val activity = compose.activity
-        compose.runOnIdle {
-            activity.setContent {
+        compose.activityRule.scenario.onActivity { host ->
+            host.setContent {
                 ElymBotTheme(dark = false) {
                     CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.6f)) {
                         Box(Modifier.width(300.dp)) {
@@ -77,15 +93,15 @@ class ToolPermissionsPageTest {
         compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
             .assertCountEquals(6)
         val mainResults = choice(R.string.tp_main, R.string.tp_session)
-        val qqResults = choice(R.string.tp_owner, R.string.tp_session)
+        val ownerResults = choice(R.string.tp_owner, R.string.tp_session)
         mainResults.assertIsSelected()
         choice(R.string.tp_owner, R.string.tp_allow).assertIsSelected()
-        qqResults.assertIsNotSelected().performScrollTo().performClick().assertIsSelected()
+        ownerResults.assertIsNotSelected().performScrollTo().performClick().assertIsSelected()
         compose.runOnIdle {
             assertEquals(
                 mapOf(
                     ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN) to ToolPermissionLevel.SESSION_ONLY,
-                    ToolPermissionKey(tool.toolId, ToolPermissionSource.QQ_OWNER) to ToolPermissionLevel.SESSION_ONLY,
+                    ToolPermissionKey(tool.toolId, ToolPermissionSource.PLATFORM_OWNER) to ToolPermissionLevel.SESSION_ONLY,
                 ),
                 settings.value,
             )
@@ -102,9 +118,49 @@ class ToolPermissionsPageTest {
         compose.onNodeWithText(label(R.string.tp_title)).assertIsDisplayed()
         compose.onNodeWithText(tool.name).performClick()
         mainResults.assertIsSelected()
-        qqResults.assertIsSelected()
+        ownerResults.assertIsSelected()
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         compose.onNodeWithText(label(R.string.tp_title)).assertIsDisplayed()
+    }
+
+    @Test
+    fun accountActionStartsOffAndNeverTransfersToAnotherAccount() {
+        val first = ToolPermissionAccountScope("example", "install", "first")
+        val second = first.copy(accountId = "second")
+        val tool = ToolPermissionCatalogItem(
+            "example.action", "Action", setOf(ToolScope.MAIN_SESSION),
+            PluginToolAvailability.AVAILABLE, PluginToolAccess.PLATFORM_ACTION, first,
+        )
+        val catalog = MutableStateFlow(listOf(tool, tool.copy(accountScope = second)))
+        val settings = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
+        val activity = compose.activity
+        compose.activityRule.scenario.onActivity { host ->
+            host.setContent {
+                ElymBotTheme(dark = false) {
+                    ToolPermissionsPage(catalog, settings, { key, level ->
+                        settings.value = settings.value + (key to level)
+                    }, {})
+                }
+            }
+        }
+        fun open(account: ToolPermissionAccountScope) {
+            compose.onNodeWithText(activity.getString(R.string.tp_account_tool, tool.name, account.accountId))
+                .performScrollTo().performClick()
+        }
+        open(second)
+        val main = compose.onNodeWithText(label(R.string.tp_main))
+        main.assertIsOff().performClick().assertIsOn()
+        compose.onNodeWithText(label(R.string.tp_owner)).assertIsOff()
+        compose.runOnIdle {
+            assertEquals(
+                mapOf(ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN, second) to ToolPermissionLevel.ALLOW),
+                settings.value,
+            )
+            catalog.value = listOf(tool)
+        }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText(label(R.string.tp_title)).fetchSemanticsNodes().isNotEmpty() }
+        open(first)
+        main.assertIsOff()
     }
 
     @Test
@@ -116,9 +172,8 @@ class ToolPermissionsPageTest {
         val catalog = MutableStateFlow(listOf(tool))
         val settings = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
         var attempts = 0
-        val activity = compose.activity
-        compose.runOnIdle {
-            activity.setContent {
+        compose.activityRule.scenario.onActivity { host ->
+            host.setContent {
                 ElymBotTheme(dark = false) {
                     ToolPermissionsPage(catalog, settings, { key, level ->
                         attempts++

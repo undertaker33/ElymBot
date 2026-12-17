@@ -13,8 +13,10 @@
     <string name="tp_missing">Prerequisites missing</string>
     <string name="tp_main">Main session</string>
     <string name="tp_persona">Persona session</string>
-    <string name="tp_owner">Linked QQ private chat</string>
-    <string name="tp_other">Other QQ private and group chats</string>
+    <string name="tp_owner">Platform owner</string>
+    <string name="tp_other">Other platform sources</string>
+    <string name="tp_allowed">Allowed</string>
+    <string name="tp_account_tool">%1$s · %2$s</string>
     <string name="tp_scheduled">Scheduled tasks</string>
     <string name="tp_allow">Session tool results and main session workspace</string>
     <string name="tp_session">Session tool results only</string>

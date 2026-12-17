@@ -197,7 +197,8 @@ class ElymBotApplication : Application() {
             historyStore = historyStore,
         )
         val connectionProvider = RoomModelServiceConnectionProvider(repository)
-        val modelGateway = OpenAiCompatibleModelGateway(connectionProvider)
+        val workBudget = com.elymbot.android.session.PlatformWorkBudget(applicationContext)
+        val modelGateway = com.elymbot.android.session.BudgetedModelGateway(OpenAiCompatibleModelGateway(connectionProvider), workBudget)
         lateinit var sessionService: ElymBotSessionService
         val historyReader = AppAuthorizedHistoryReader(historyStore) { request ->
             sessionService.readAuthorizedHistoryImage(request)
@@ -207,18 +208,8 @@ class ElymBotApplication : Application() {
         val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyReader, continuationStore = repository.continuationStore)
         val cleanupCoordinator = CacheCleanupCoordinator()
         val toolResultFileStore = repository.toolResultFileStore
-        val workspaceAccess = AppMainWorkspaceAccess(repository.database) { identity, accountId, actorId ->
-            pluginRuntimeManager.withActivePluginHandle(
-                identity.pluginId, identity, PlatformPluginHandle::class.java,
-            ) { handle ->
-                val settings = (handle as? QqPlatformSettingsHandle)?.settings?.value?.settings
-                handle.platformId == identity.pluginId && handle.state.value.accountId == accountId &&
-                    settings != null && (
-                        !settings.whitelistEnabled || actorId in settings.allowedUserIds ||
-                            actorId in settings.allowedPrivateUserIds ||
-                            actorId in settings.adminUserIds && settings.adminPrivateBypassWhitelistEnabled
-                        )
-            } == true
+        val workspaceAccess = AppMainWorkspaceAccess(repository.database) { context ->
+            sessionService.authorizePlatformWorkspace(context)
         }
         val readOnlyTextFileRootResolver = AppReadOnlyTextFileRootResolver(
             filesDirectory = applicationContext.filesDir,
@@ -229,8 +220,8 @@ class ElymBotApplication : Application() {
             val roots = readOnlyTextFileRootResolver.resolve(context)
             val source = when (context.scheduledTaskManagementOrigin) {
                 com.elymbot.core.contract.ScheduledTaskManagementOrigin.APP_MAIN -> ToolPermissionSource.APP_MAIN
-                com.elymbot.core.contract.ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ToolPermissionSource.QQ_OWNER
-                com.elymbot.core.contract.ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> null
+                com.elymbot.core.contract.ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ToolPermissionSource.PLATFORM_OWNER
+                com.elymbot.core.contract.ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> ToolPermissionSource.PLATFORM_OWNER
                 null -> null
             }
             if (source != null && !context.isScheduledTurn &&
@@ -248,6 +239,8 @@ class ElymBotApplication : Application() {
             repository = repository,
             pluginRuntimeManager = pluginRuntimeManager,
             systemScheduler = ScheduledTaskSystemScheduler(applicationContext),
+            checkMonitor = { check -> sessionService.checkPlatformMonitor(check) },
+            observeMonitor = { check -> sessionService.observePlatformMonitor(check) },
         )
         val messageNotificationPreferences = SharedPreferencesPlatformMessageNotificationPreferenceStore(
             applicationContext,
@@ -264,6 +257,7 @@ class ElymBotApplication : Application() {
             contextBudgetProvider = contextBudgetProvider,
             connectionProvider = connectionProvider,
             modelGateway = modelGateway,
+            workBudget = workBudget,
             agentRuntime = agentRuntime,
             commandParser = DefaultSlashCommandParser(),
             scope = applicationScope,
@@ -274,6 +268,8 @@ class ElymBotApplication : Application() {
             replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(
                 database = repository.database,
                 pluginRuntimeManager = pluginRuntimeManager,
+                authorizeScopedTarget = { sessionService.authorizeScopedReply(it) },
+                scheduledTarget = { sessionService.authorizedScheduledTarget(it) },
             ),
             toolRegistrations = {
                 pluginRuntimeManager.activeRegistrations() +
@@ -283,7 +279,10 @@ class ElymBotApplication : Application() {
             toolAccessPolicy = AppToolAccessPolicy(
                 pluginRuntimeManager = pluginRuntimeManager,
                 permissionStore = toolPermissionStore,
+                originVisible = { context, source -> sessionService.toolOriginVisible(context, source) },
                 authorizeOrigin = { context, source -> sessionService.authorizeToolPermissionOrigin(context, source) },
+                platformToolVisible = { context, declaration -> sessionService.platformToolVisible(context, declaration) },
+                platformToolAccess = { context, declaration -> sessionService.platformToolAccess(context, declaration) },
                 timeAwarenessEnabled = { timeAwarenessPreferences.enabled.value },
             ),
             toolResultFileStore = toolResultFileStore,

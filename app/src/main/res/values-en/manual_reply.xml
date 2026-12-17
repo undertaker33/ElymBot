@@ -1,0 +1,14 @@
+<resources>
+    <string name="mr_reply">Reply manually</string>
+    <string name="mr_text">Reply</string>
+    <string name="mr_send">Send manual reply</string>
+    <string name="mr_unknown">Delivery unconfirmed</string>
+    <string name="mr_changed">Destination unavailable</string>
+    <string name="mr_private">Private chat %1$s</string>
+    <string name="mr_group">Group %1$s</string>
+    <string name="mr_channel">Channel %1$s</string>
+    <string name="mr_content">Content %1$s</string>
+    <string name="mr_comment">Comment %1$s</string>
+    <string name="mr_discussion">Discussion %1$s</string>
+    <string name="mr_other">Location %1$s</string>
+</resources>

@@ -13,8 +13,10 @@
     <string name="tp_missing">前置条件未满足</string>
     <string name="tp_main">App 主会话</string>
     <string name="tp_persona">App 专属会话</string>
-    <string name="tp_owner">已绑定的 QQ 私聊</string>
-    <string name="tp_other">其他 QQ 私聊和群聊</string>
+    <string name="tp_owner">平台主人</string>
+    <string name="tp_other">平台其他来源</string>
+    <string name="tp_allowed">已允许</string>
+    <string name="tp_account_tool">%1$s · %2$s</string>
     <string name="tp_scheduled">定时任务</string>
     <string name="tp_allow">本会话工具结果和主会话工作区</string>
     <string name="tp_session">仅本会话工具结果</string>

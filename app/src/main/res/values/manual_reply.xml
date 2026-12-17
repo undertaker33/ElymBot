@@ -1,0 +1,14 @@
+<resources>
+    <string name="mr_reply">人工代回复</string>
+    <string name="mr_text">回复内容</string>
+    <string name="mr_send">发送代回复</string>
+    <string name="mr_unknown">发送结果待核实</string>
+    <string name="mr_changed">目标已失效</string>
+    <string name="mr_private">私聊 %1$s</string>
+    <string name="mr_group">群聊 %1$s</string>
+    <string name="mr_channel">频道 %1$s</string>
+    <string name="mr_content">内容 %1$s</string>
+    <string name="mr_comment">评论 %1$s</string>
+    <string name="mr_discussion">讨论 %1$s</string>
+    <string name="mr_other">位置 %1$s</string>
+</resources>

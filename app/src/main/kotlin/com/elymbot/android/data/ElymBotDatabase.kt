@@ -26,6 +26,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ScheduledTaskRunInboxEntity::class,
         PlatformConversationBindingEntity::class,
         PlatformOwnerBindingEntity::class,
+        PlatformAccountPolicyEntity::class,
+        PlatformHostingStateEntity::class,
+        PlatformObservedActorEntity::class,
         PlatformInboundInboxEntity::class,
         PlatformInboundSegmentEntity::class,
         PlatformTurnRouteEntity::class,
@@ -38,7 +41,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 15,
+    version = 20,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -508,6 +511,41 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE `platform_inbound_inbox` ADD COLUMN `visibilityScopeId` TEXT")
+            }
+        }
+
+        internal val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("CREATE TABLE IF NOT EXISTS `platform_account_policies` (`pluginId` TEXT NOT NULL, `installationInstanceId` TEXT NOT NULL, `accountId` TEXT NOT NULL, `revision` INTEGER NOT NULL, `settingsJson` TEXT NOT NULL, PRIMARY KEY(`pluginId`, `installationInstanceId`, `accountId`))")
+                database.execSQL("CREATE TABLE IF NOT EXISTS `platform_hosting_states` (`pluginId` TEXT NOT NULL, `installationInstanceId` TEXT NOT NULL, `accountId` TEXT NOT NULL, `scopeId` TEXT NOT NULL, `firstUnansweredAt` INTEGER, `pausedUntil` INTEGER, PRIMARY KEY(`pluginId`, `installationInstanceId`, `accountId`, `scopeId`))")
+            }
+        }
+
+        internal val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE `platform_inbound_inbox` ADD COLUMN `routeScopeId` TEXT")
+                database.execSQL("CREATE TABLE IF NOT EXISTS `platform_observed_actors` (`pluginId` TEXT NOT NULL, `installationInstanceId` TEXT NOT NULL, `accountId` TEXT NOT NULL, `actorId` TEXT NOT NULL, `routeJson` TEXT NOT NULL, PRIMARY KEY(`pluginId`, `installationInstanceId`, `accountId`, `actorId`))")
+                database.execSQL("DROP INDEX IF EXISTS `index_platform_inbound_inbox_pluginId_channelId_accountId_conversationId_messageId`")
+                database.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_platform_inbound_inbox_pluginId_installationInstanceId_routeScopeId_messageId` ON `platform_inbound_inbox` (`pluginId`, `installationInstanceId`, `routeScopeId`, `messageId`)")
+            }
+        }
+
+        internal val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE `scheduled_task_run_inbox` ADD COLUMN `taskPayloadJson` TEXT")
+                database.execSQL("ALTER TABLE `scheduled_task_run_inbox` ADD COLUMN `actionReceiptsJson` TEXT")
+            }
+        }
+
+        internal val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE `reply_deliveries` ADD COLUMN `targetMessageJson` TEXT")
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -527,6 +565,11 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_12_13,
                     MIGRATION_13_14,
                     MIGRATION_14_15,
+                    MIGRATION_15_16,
+                    MIGRATION_16_17,
+                    MIGRATION_17_18,
+                    MIGRATION_18_19,
+                    MIGRATION_19_20,
                 )
                 .build()
     }

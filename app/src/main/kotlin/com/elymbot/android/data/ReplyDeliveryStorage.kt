@@ -106,6 +106,7 @@ data class ReplyDeliveryEntity(
     val remoteMessageId: String?,
     val failureCode: String?,
     val updatedAtEpochMillis: Long,
+    val targetMessageJson: String? = null,
 )
 
 data class ReplyDeliveryWithSubmission(
@@ -356,6 +357,17 @@ interface ReplySubmissionDao {
 
 @Dao
 interface ReplyDeliveryDao {
+    @Query("""SELECT EXISTS(SELECT 1 FROM reply_deliveries d JOIN reply_submissions s ON s.messageId = d.messageId
+        WHERE s.sessionId = :session AND s.turnSequence = :turn AND d.targetKind = 'PLATFORM' AND d.status = 'DELIVERED')""")
+    suspend fun hasDeliveredPlatformForTurn(session: String, turn: Long): Boolean
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM reply_deliveries d JOIN reply_submissions s ON s.messageId = d.messageId
+        WHERE s.sessionId = :session AND s.turnSequence = :turn AND d.targetKind = 'PLATFORM'
+        AND d.status IN ('PENDING', 'SENDING'))
+    """)
+    suspend fun hasPendingPlatformForTurn(session: String, turn: Long): Boolean
+
     @Query(
         """
         SELECT delivery.remoteMessageId AS remoteMessageId,

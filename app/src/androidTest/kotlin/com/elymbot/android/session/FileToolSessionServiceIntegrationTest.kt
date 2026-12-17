@@ -97,22 +97,31 @@ class FileToolSessionServiceIntegrationTest {
             database.turnDao().insert(turn)
             var activeAccount = "account"
             var allowedActor = "owner"
-            val access = AppMainWorkspaceAccess(database) { identity, account, actor ->
-                identity == ToolInstallationIdentity("qq", "install") && account == activeAccount && actor == allowedActor
+            val access = AppMainWorkspaceAccess(database) { context ->
+                val message = context.inputMessage ?: return@AppMainWorkspaceAccess false
+                val route = message.origin
+                val routes = database.platformRouteDao()
+                val owner = routes.getOwnerBinding("qq", "install", "account")
+                val inbound = routes.getTriggeredInboundForTurn("main", 1)
+                route.installationIdentity == ToolInstallationIdentity("qq", "install") &&
+                    route.accountId == activeAccount && route.actorId == allowedActor &&
+                    owner?.ownerBound == true && owner.installationInstanceId == "install" &&
+                    inbound != null && inbound.messageId == message.messageId && inbound.status == "RUNNING"
             }
             val appRoute = MessageRoute("app", "main", actorId = "local-user")
-            val qqRoute = MessageRoute("qq", "private:owner", "account", "owner")
+            val qqRoute = MessageRoute("qq", "private:owner", "account", "owner", ToolInstallationIdentity("qq", "install"))
             fun execution(route: MessageRoute, originalRoute: MessageRoute, originalId: String): ToolExecutionContext {
                 val raw = ToolExecutionContext(
                     sessionId = "main", turnSequence = 1, attemptId = "attempt",
                     historyUpperBoundExclusive = 2, scope = ToolScope.MAIN_SESSION, executionId = "execution",
-                    inputMessage = AgentMessage(messageId = "local-message", origin = route, segments = emptyList()),
+                    inputMessage = AgentMessage(messageId = if (route.channelId == "app") "local-message" else "external-message", origin = route, segments = emptyList()),
                 )
                 // Test-only bridge to Core's host stamping method. Production stamps inside ReActAgentRuntime.
                 val stamp = ToolExecutionContext::class.java.declaredMethods.single {
-                    it.name.startsWith("withTurnInitiator")
+                    it.name.startsWith("withTurnInitiator") && !java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                        it.parameterTypes.contentEquals(arrayOf(AgentTurnInitiator::class.java, java.lang.Boolean.TYPE))
                 }
-                return stamp.invoke(raw, AgentTurnInitiator(originalRoute, originalId)) as ToolExecutionContext
+                return stamp.invoke(raw, AgentTurnInitiator(originalRoute, originalId), false) as ToolExecutionContext
             }
             assertTrue(access.allows(execution(appRoute, appRoute, "local-message")))
             val scheduled = MessageRoute("scheduled", "run", actorId = "scheduler")
@@ -245,7 +254,7 @@ class FileToolSessionServiceIntegrationTest {
                 database.conversationDao().get(sessionId) != null
             }
             val resultStore = ToolResultFileStore(testRoot, sessionExists)
-            val workspaceAccess = AppMainWorkspaceAccess(database) { _, _, _ -> false }
+            val workspaceAccess = AppMainWorkspaceAccess(database) { false }
             val resolver = AppReadOnlyTextFileRootResolver(
                 filesDirectory = testRoot,
                 sessionExists = sessionExists,

@@ -89,6 +89,15 @@ internal fun PlatformPage(
         connection.availability == PlatformAvailability.Active && connection.runtime?.isShowingStartupProgress() == true
     }
     KeepScreenOnForStartup(current = current, startupActive = hasStartupProgress)
+    var selectedAccount by remember(sessionId, current) { mutableStateOf<String?>(null) }
+    val selected = installedConnections.firstOrNull { it.pluginId == selectedAccount }
+    if (current && model != null && sessionId != null && selected != null) {
+        PlatformAccountSheet(
+            model, sessionId, selected.pluginId, platformDisplayName(selected.pluginId),
+            stringResource(selected.statusLabel), connectionControls = true,
+        ) { selectedAccount = null }
+    }
+    var performanceOpen by remember(sessionId, current) { mutableStateOf(false) }
     var pickerOpen by remember { mutableStateOf(false) }
     var batchBusy by remember { mutableStateOf(false) }
     var batchAction by remember { mutableStateOf<PlatformBatchAction?>(null) }
@@ -101,6 +110,14 @@ internal fun PlatformPage(
 
     val showSplitFab = model != null && sessionId != null &&
         state?.authorized == true && state.restorationComplete && installedConnections.isNotEmpty()
+    if (showSplitFab && performanceOpen && model != null && sessionId != null) {
+        PlatformPerformanceSheet(
+            model.service, sessionId,
+            installedConnections.mapTo(linkedSetOf()) { it.pluginId },
+            selectedLaunchIds,
+            dismiss = { performanceOpen = false },
+        )
+    }
     val extraBottomClearance = if (showSplitFab) 76.dp else 0.dp
 
     Box(Modifier.fillMaxSize()) {
@@ -112,6 +129,9 @@ internal fun PlatformPage(
                 Modifier.fillMaxWidth().verticalScroll(browse).padding(clearance).padding(horizontal = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                if (showSplitFab && query == null) {
+                    ListRow(stringResource(R.string.pa_performance), R.drawable.elym_sliders, { performanceOpen = true })
+                }
                 when {
                     state != null && state.authorized && !state.restorationComplete ->
                         LinearProgressIndicator(Modifier.fillMaxWidth().semanticsLabel(stringResource(R.string.elym_platform_loading)))
@@ -140,7 +160,9 @@ internal fun PlatformPage(
                                 ListRow(
                                     title = platformDisplayName(conn.pluginId),
                                     icon = R.drawable.elym_platform,
-                                    onClick = { if (conn.pluginId == QqPluginId) onQq() },
+                                    onClick = {
+                                        if (conn.pluginId == QqPluginId) onQq() else selectedAccount = conn.pluginId
+                                    },
                                     subtitle = if (startingRuntime != null) {
                                         stringResource(startingRuntime.startupLabelRes())
                                     } else {
@@ -551,7 +573,7 @@ private fun PlatformBatchFeedbackBanner(
 }
 
 @Composable
-private fun platformDisplayName(pluginId: String): String = when (pluginId) {
+internal fun platformDisplayName(pluginId: String): String = when (pluginId) {
     QqPluginId -> stringResource(R.string.elym_plugin_qq)
     else -> pluginId
 }
@@ -579,6 +601,7 @@ internal fun QqPlatformPage(
 ) {
     var working by remember(sessionId) { mutableStateOf(false) }
     var failure by remember(sessionId) { mutableStateOf<PlatformUiActionResult.Rejected?>(null) }
+    var accountSettings by remember(sessionId, current) { mutableStateOf(false) }
     var chooseBinding by remember(sessionId) { mutableStateOf(false) }
     var confirmation by remember(sessionId) { mutableStateOf<QqConfirmation?>(null) }
     var editingSettings by remember(sessionId) { mutableStateOf<QqPlatformSettingsSnapshot?>(null) }
@@ -631,6 +654,15 @@ internal fun QqPlatformPage(
                 .padding(horizontal = 18.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (current && active && sessionId != null) {
+                ListRow(stringResource(R.string.pa_settings), R.drawable.elym_sliders, { accountSettings = true })
+                if (accountSettings) {
+                    PlatformAccountSheet(
+                        model, sessionId, QqPluginId, stringResource(R.string.pa_settings),
+                        stringResource(connection?.statusLabel ?: R.string.pa_unavailable), connectionControls = false,
+                    ) { accountSettings = false }
+                }
+            }
             Section(stringResource(R.string.elym_qq_account_connection)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(account?.let { stringResource(R.string.elym_qq_account, it) } ?: stringResource(R.string.elym_qq_signed_out), color = Ink)
@@ -1155,7 +1187,7 @@ private val PlatformConnectionState.statusLabel: Int get() = when (availability)
     PlatformAvailability.Disabled -> R.string.elym_plugin_disabled
     PlatformAvailability.Restoring -> R.string.elym_plugin_restoring
     PlatformAvailability.Unavailable -> R.string.elym_qq_unavailable
-    PlatformAvailability.Active -> when (runtime?.phase) {
+    PlatformAvailability.Active -> if (pluginId != QqPluginId) runtime?.phase.platformLabel else when (runtime?.phase) {
         null, PlatformRuntimePhase.STOPPED -> R.string.elym_qq_stopped
         PlatformRuntimePhase.PREPARING -> R.string.elym_qq_preparing
         PlatformRuntimePhase.STARTING -> R.string.elym_qq_starting
@@ -1187,3 +1219,14 @@ internal val PlatformUiFailure.label: Int get() = when (this) {
     PlatformUiFailure.SettingsUnavailable -> R.string.elym_qq_settings_unavailable
     PlatformUiFailure.SettingsConflict -> R.string.elym_qq_settings_conflict
 }
+
+internal val PlatformRuntimePhase?.platformLabel: Int get() = when (this) {
+        null, PlatformRuntimePhase.STOPPED -> R.string.elym_qq_stopped
+        PlatformRuntimePhase.PREPARING -> R.string.pa_preparing
+        PlatformRuntimePhase.STARTING -> R.string.elym_platform_starting
+        PlatformRuntimePhase.WAITING_FOR_LOGIN -> R.string.pa_waiting
+        PlatformRuntimePhase.CONNECTING -> R.string.pa_connecting
+        PlatformRuntimePhase.CONNECTED -> R.string.elym_qq_connected
+        PlatformRuntimePhase.STOPPING -> R.string.elym_platform_stopping
+        PlatformRuntimePhase.FAILED -> R.string.pa_failed
+    }

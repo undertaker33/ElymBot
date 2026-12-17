@@ -1,0 +1,23 @@
+<resources>
+    <string name="task_missing">依赖缺失</string>
+    <string name="task_complete">标记完成</string>
+    <string name="task_restart">重新启用</string>
+    <string name="task_completed_at">完成时间 %1$s</string>
+    <string name="task_user_done">用户已结束</string>
+    <string name="task_agent_done">助手已结束</string>
+    <string name="task_date_done">已到结束日期</string>
+    <string name="task_count_done">已达次数上限</string>
+    <string name="task_monitor_done">监控已完成</string>
+    <string name="task_pending">等待结果</string>
+    <string name="task_unknown">结果待核实</string>
+    <string name="task_next">下一次变化</string>
+    <string name="task_every">每次变化</string>
+    <string name="task_monitor">监控条件</string>
+    <string name="task_source">监控来源 %1$s</string>
+    <string name="task_target">目标位置 %1$s</string>
+    <string name="task_check">检查工具 %1$s</string>
+    <string name="task_action">执行动作 %1$s</string>
+    <string name="task_grant">授权 %1$s</string>
+    <string name="task_condition">助手完成条件</string>
+    <string name="task_condition_value">助手完成条件 %1$s</string>
+</resources>

@@ -1,13 +1,14 @@
 package com.elymbot.android.data
 
 import com.elymbot.core.contract.ToolScope
+import com.elymbot.core.contract.PluginToolAccess
 
 /** Host-classified turn origins. A missing or unverified origin has no permission entry. */
 enum class ToolPermissionSource {
     APP_MAIN,
     APP_PERSONA,
-    QQ_OWNER,
-    QQ_OTHER,
+    PLATFORM_OWNER,
+    PLATFORM_OTHER,
     SCHEDULED,
 }
 
@@ -18,13 +19,19 @@ enum class ToolPermissionLevel {
 }
 
 /** Tool IDs are stable registration IDs, never display names or installation instance IDs. */
-data class ToolPermissionKey(val toolId: String, val source: ToolPermissionSource)
+data class ToolPermissionKey(
+    val toolId: String,
+    val source: ToolPermissionSource,
+    val accountScope: ToolPermissionAccountScope? = null,
+)
 
 data class ToolPermissionCatalogItem(
     val toolId: String,
     val name: String,
     val scopes: Set<ToolScope>,
     val availability: com.elymbot.core.contract.PluginToolAvailability? = null,
+    val access: PluginToolAccess? = null,
+    val accountScope: ToolPermissionAccountScope? = null,
 )
 
 /** User settings can only narrow this host-owned baseline. Runtime lifecycle checks still apply. */
@@ -50,31 +57,43 @@ object AppToolPermissionMatrix {
     }
 
     fun scope(source: ToolPermissionSource): ToolScope = when (source) {
-        ToolPermissionSource.APP_PERSONA, ToolPermissionSource.QQ_OTHER -> ToolScope.PERSONA_SESSION
-        ToolPermissionSource.APP_MAIN, ToolPermissionSource.QQ_OWNER,
+        ToolPermissionSource.APP_PERSONA, ToolPermissionSource.PLATFORM_OTHER -> ToolScope.PERSONA_SESSION
+        ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER,
         ToolPermissionSource.SCHEDULED -> ToolScope.MAIN_SESSION
     }
 
-    fun levels(key: ToolPermissionKey): List<ToolPermissionLevel> = when {
+    fun levels(key: ToolPermissionKey, access: PluginToolAccess? = null): List<ToolPermissionLevel> = when {
         key.toolId in fileTools -> when (key.source) {
-            ToolPermissionSource.APP_MAIN, ToolPermissionSource.QQ_OWNER ->
+            ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER ->
                 listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.SESSION_ONLY, ToolPermissionLevel.DENY)
             else -> listOf(ToolPermissionLevel.SESSION_ONLY, ToolPermissionLevel.DENY)
         }
         key.toolId in commonTools || key.toolId == ASK_USER && key.source != ToolPermissionSource.SCHEDULED ->
             listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
         key.toolId == SCHEDULED_TASKS && key.source in setOf(
-            ToolPermissionSource.APP_MAIN, ToolPermissionSource.QQ_OWNER,
+            ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER,
         ) -> listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
         key.toolId == "official_plugin_catalog" && scope(key.source) == ToolScope.MAIN_SESSION ->
             listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
+        access == PluginToolAccess.PUBLIC_READ -> listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
+        access == PluginToolAccess.ACCOUNT_READ || access == PluginToolAccess.PLATFORM_ACTION ->
+            if (key.source in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER) &&
+                key.accountScope != null
+            ) listOf(ToolPermissionLevel.DENY, ToolPermissionLevel.ALLOW) else emptyList()
+        access == PluginToolAccess.TASK_MANAGEMENT && key.source in setOf(
+            ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER,
+        ) -> listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
         else -> emptyList()
     }
 
     fun isFileTool(toolId: String): Boolean = toolId in fileTools
 
-    fun effective(key: ToolPermissionKey, settings: Map<ToolPermissionKey, ToolPermissionLevel>): ToolPermissionLevel {
-        val allowed = levels(key)
+    fun effective(
+        key: ToolPermissionKey,
+        settings: Map<ToolPermissionKey, ToolPermissionLevel>,
+        access: PluginToolAccess? = null,
+    ): ToolPermissionLevel {
+        val allowed = levels(key, access)
         val selected = settings[key] ?: allowed.firstOrNull() ?: return ToolPermissionLevel.DENY
         return selected.takeIf { it in allowed } ?: ToolPermissionLevel.DENY
     }

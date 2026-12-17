@@ -1,0 +1,64 @@
+package com.elymbot.android.session
+
+import com.elymbot.android.data.AgentMessageJson
+import com.elymbot.android.data.ElymBotDatabase
+import com.elymbot.core.contract.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+
+internal data class PlatformAdmissionSnapshot(
+    val policy: PlatformAccountPolicySnapshot,
+    val decision: PlatformAdmissionDecision,
+    val confirmedParent: ConfirmedCommunityReply?,
+)
+
+/** Resolves only host-owned policy, live account facts and confirmed delivery receipts. */
+internal class PlatformHostAdmission(
+    private val database: ElymBotDatabase,
+    private val policies: PlatformAccountPolicyStore,
+    private val active: (ToolInstallationIdentity) -> Boolean,
+) {
+    suspend fun evaluate(
+        identity: ToolInstallationIdentity,
+        handle: PlatformPluginHandle,
+        message: AgentMessage,
+        authorship: PlatformMessageAuthorship,
+        source: PlatformInboundSource,
+    ): PlatformAdmissionSnapshot? {
+        val runtime = handle.state.value
+        val account = runtime.accountId?.takeIf(String::isNotBlank) ?: return null
+        if (!active(identity) || runtime.phase != PlatformRuntimePhase.CONNECTED || message.origin.accountId != account ||
+            message.origin.channelId != handle.platformId || message.origin.installationIdentity != identity
+        ) return null
+        val policy = policies.read(identity, account) ?: return null
+        val owner = database.platformRouteDao().getOwnerBinding(identity, account)
+            ?.verifiedOwnerIdentity(identity, runtime, active(identity), handle.platformId)
+        val reference = message.reference
+        val parent = reference?.let {
+            val row = database.platformRouteDao().confirmedReplySource(
+                identity.pluginId, identity.instanceId, account, handle.platformId, it.messageId,
+            ) ?: return@let null
+            val encoded = row.normalizedRouteJson ?: return@let null
+            val original = runCatching { AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject) }.getOrNull()
+                ?: return@let null
+            ConfirmedCommunityReply(
+                original.origin, it.messageId, original.reference?.rootMessageId ?: original.messageId ?: return@let null,
+                account, row.actorId,
+            )
+        }
+        // Echoes must correspond to a delivered host action on this installation and account.
+        val checkedAuthorship = if (authorship == PlatformMessageAuthorship.AGENT_ECHO) {
+            val id = message.messageId ?: return null
+            if (database.platformRouteDao().confirmedReplySource(identity.pluginId, identity.instanceId, account, handle.platformId, id) == null) {
+                PlatformMessageAuthorship.SELF_UNCERTAIN
+            } else authorship
+        } else authorship
+        val facts = PlatformAdmissionFacts(identity, active(identity), runtime, handle.capabilities, policy.settings.type, owner, handle.platformId)
+        val decision = platformAdmission(facts, policy.settings.rules, message, checkedAuthorship, source, parent)
+        val latest = policies.read(identity, account) ?: return null
+        if (latest.revision != policy.revision || !active(identity) || handle.state.value.accountId != account ||
+            handle.state.value.phase != PlatformRuntimePhase.CONNECTED
+        ) return null
+        return PlatformAdmissionSnapshot(policy, decision, parent)
+    }
+}

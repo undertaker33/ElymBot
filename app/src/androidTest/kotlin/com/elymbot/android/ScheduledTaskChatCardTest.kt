@@ -28,10 +28,12 @@ import com.elymbot.core.contract.ScheduledTaskCreationSource
 import com.elymbot.core.contract.ScheduledTaskEndCondition
 import com.elymbot.core.contract.ScheduledTaskRepeatRule
 import com.elymbot.core.contract.ScheduledTaskSnapshot
+import com.elymbot.core.contract.ScheduledTaskState
 import com.elymbot.core.contract.ScheduledTaskUiState
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import java.time.Instant
 import java.time.LocalDateTime
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import org.junit.Rule
 import org.junit.Test
@@ -65,6 +67,7 @@ class ScheduledTaskChatCardTest {
                 dataRevision = 1L,
             ),
         )
+        val updates = MutableStateFlow(uiState)
         compose.activityRule.scenario.onActivity { activity ->
             val realService = (activity.application as ElymBotApplication).uiService
             val service = object : ElymBotUiService by realService {
@@ -76,7 +79,7 @@ class ScheduledTaskChatCardTest {
                     Conversation(messages = listOf(ChatMessage("card", task.title, assistant = true, scheduledTaskId = task.id))),
                 )
                 override fun scheduledTasksAvailable(sessionId: String) = flowOf(sessionId == mainSummary.id)
-                override fun scheduledTaskUiState(sessionId: String, taskId: String?) = flowOf(uiState)
+                override fun scheduledTaskUiState(sessionId: String, taskId: String?) = updates
             }
             activity.viewModelStore.clear()
             activity.setContent {
@@ -98,6 +101,19 @@ class ScheduledTaskChatCardTest {
         val view = compose.activity.getString(R.string.elym_task_card_view)
         compose.waitUntil(timeoutMillis = 5_000) {
             compose.onAllNodes(hasText(view)).fetchSemanticsNodes().size == 1
+        }
+        for ((state, label) in listOf(
+            ScheduledTaskState.RUNNING to R.string.elym_task_enabled,
+            ScheduledTaskState.PAUSED to R.string.elym_task_paused,
+            ScheduledTaskState.DEPENDENCY_MISSING to R.string.task_missing,
+            ScheduledTaskState.COMPLETED to R.string.elym_task_ended,
+        )) {
+            val snapshot = uiState.state.snapshot.copy(tasks = listOf(other, task.copy(state = state)))
+            updates.value = uiState.copy(state = uiState.state.copy(snapshot = snapshot))
+            val text = compose.activity.getString(label)
+            compose.waitUntil("task card state $state", timeoutMillis = 5_000) {
+                compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+            }
         }
         compose.onNodeWithText(view).assertIsDisplayed().performClick()
         compose.onNodeWithText(task.prompt).assertIsDisplayed()

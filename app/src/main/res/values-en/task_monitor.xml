@@ -1,0 +1,23 @@
+<resources>
+    <string name="task_missing">Missing dependencies</string>
+    <string name="task_complete">Mark complete</string>
+    <string name="task_restart">Reactivate</string>
+    <string name="task_completed_at">Completed at %1$s</string>
+    <string name="task_user_done">Completed by user</string>
+    <string name="task_agent_done">Completed by assistant</string>
+    <string name="task_date_done">End date reached</string>
+    <string name="task_count_done">Run limit reached</string>
+    <string name="task_monitor_done">Monitoring complete</string>
+    <string name="task_pending">Pending</string>
+    <string name="task_unknown">Unconfirmed</string>
+    <string name="task_next">Next change</string>
+    <string name="task_every">Every change</string>
+    <string name="task_monitor">Monitor</string>
+    <string name="task_source">Source %1$s</string>
+    <string name="task_target">Destination %1$s</string>
+    <string name="task_check">Check tool %1$s</string>
+    <string name="task_action">Action %1$s</string>
+    <string name="task_grant">Grant %1$s</string>
+    <string name="task_condition">Assistant completion condition</string>
+    <string name="task_condition_value">Assistant completion condition %1$s</string>
+</resources>

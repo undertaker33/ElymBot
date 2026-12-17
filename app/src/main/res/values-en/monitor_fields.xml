@@ -1,0 +1,15 @@
+<resources>
+    <string name="tm_none">No monitoring account available</string>
+    <string name="tm_account">Monitoring account</string>
+    <string name="tm_check">Check tool</string>
+    <string name="tm_action">Action tool</string>
+    <string name="tm_source">Source scene</string>
+    <string name="tm_author">Author ID</string>
+    <string name="tm_source_id">Source ID</string>
+    <string name="tm_target">Destination scene</string>
+    <string name="tm_destination">Destination conversation ID</string>
+    <string name="tm_content">Content ID</string>
+    <string name="tm_thread">Thread ID</string>
+    <string name="tm_mention">Mention account</string>
+    <string name="tm_rejected">Monitor verification failed</string>
+</resources>
