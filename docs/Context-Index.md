@@ -21,23 +21,22 @@
 
 | 编号 | 工作包 | 状态 | 更新日期与验收证据 |
 | --- | --- | --- | --- |
-| T01 | [Core 和基础 App 重构](work/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `implemented_unarchived` | 2026-11-22 实体设备验收通过。[Checklist](work/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) · [交付回顾与补验边界](work/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭) |
-| T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `implemented_unarchived` | 2026-12-05 结项，PR #2、#3 先后合入。[验收汇总](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-final-checklist-2026-12-05) · [Stable 发行](work/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-stable-publication-2026-12-05) |
-| T03 | [会话运行可靠性与诊断](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `implemented_unarchived` | 2026-12-16 [实施进度与证据](#t03-实施进度) |
+| T01 | [Core 和基础 App 重构](work/archive/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `archived` | 2026-11-22 实体设备验收通过。[Checklist](work/archive/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) · [交付回顾与补验边界](work/archive/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭) |
+| T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `archived` | 2026-12-05 结项，PR #2、#3 先后合入。[验收汇总](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-final-checklist-2026-12-05) · [Stable 发行](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#t02-stable-publication-2026-12-05) |
+| T03 | [会话运行可靠性与诊断](work/archive/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `archived` | 2026-12-16 [实施进度与证据](#t03-实施进度) |
 
 ### T03 实施进度
 
-[T03 原始 Checklist](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 是唯一总进度口径：当前 **36/36**。实施与证据已闭合，工作包未归档。PR 和正式发行分别办理。[A2 增量](work/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md#alpha2-增量验收) **23/23** 仅作增量验证记录。单账号真实登录、心跳计数、授权历史窗口与候选集成已复核，多账号切换已撤销。现场证据见 [W07](work/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#真实下线回码与历史边界复验) 与 [W04](work/T03-会话运行可靠性与诊断/feedback/W04-Stable-登录恢复-feedback.md#过期回码与历史窗口真机复验)，独立包级审核见 [W08](work/T03-会话运行可靠性与诊断/feedback/W08-独立包级审核-feedback.md#最终单账号集成复核)。
 
-Stable `0.3.0`（`versionCode=9`）为本地候选。候选包含两页首次配置引导，完成范围与现场证据见 [W07 候选验收](work/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#首次配置两步引导)。正式发布版本仍见下方发布表。
+Stable `0.3.0`（`versionCode=9`）包含两页首次配置引导，完成范围与现场证据见 [W07](work/archive/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#首次配置两步引导)。正式发行信息见下方发布表。
 
-[W07 集成与分批验收记录](work/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) · [Alpha.3 候选验收](work/T03-会话运行可靠性与诊断/feedback/W07-A3-候选验收-feedback.md) · [Alpha.3 同轮控制界面复验](work/T03-会话运行可靠性与诊断/feedback/W06-A3-同轮控制-feedback.md)
+[W07 集成与分批验收记录](work/archive/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) · [Alpha.3 候选验收](work/archive/T03-会话运行可靠性与诊断/feedback/W07-A3-候选验收-feedback.md) · [Alpha.3 同轮控制界面复验](work/archive/T03-会话运行可靠性与诊断/feedback/W06-A3-同轮控制-feedback.md)
 
 ## 当前发布
 
 | 版本线 | 当前版本与状态 |
 | --- | --- |
-| Stable | [v0.2.0](../updates/stable/v0.2.0/CHANGELOG.md) 于 2026-12-05 双源发布，签名索引已核验。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.2.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.2.0-stable) |
-| Alpha | 当前为 [v0.3.0-alpha.3](../updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)（`versionCode=8`），2026-12-16 已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.3) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.3) 发布。双源签名索引已核验，两端内容一致，索引提交分别为 `9b79240`、`c41b286`。 |
+| Stable | [v0.3.0](../updates/stable/v0.3.0/CHANGELOG.md)（`versionCode=9`）已双源发布，QQ 与定时任务插件均为 0.2.0，最小宿主 code 9。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) |
+| Alpha | 当前为 [v0.3.0-alpha.3](../updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)（`versionCode=8`），2026-12-16 已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.3) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.3) 发布。QQ 为 0.2.0-alpha.2，定时任务为 0.2.0-alpha.1。最新双源签名索引已核验，两端内容一致。 |
 
 早期 `v0.2.0-alpha.1` 试制包沿用旧包名。安装与升级配对见[发布与签名规则](rules/发布与签名规则.md#app-内更新验收配对)。

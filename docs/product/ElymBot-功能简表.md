@@ -1,6 +1,6 @@
 # ElymBot 功能简表
 
-本表区分已公开发行能力、T03 候选范围与后续计划。详细旧版盘点及 D01–D16 原决定见[重构前功能盘点](ElymBot-重构前功能盘点.md)；当前包级状态见[工作包索引](../Context-Index.md#current-status)。
+本表区分已公开发行能力、T03 交付范围与后续计划。详细旧版盘点及 D01–D16 原决定见[重构前功能盘点](ElymBot-重构前功能盘点.md)；当前包级状态见[工作包索引](../Context-Index.md#current-status)。
 
 ## 已公开发行
 
@@ -12,16 +12,16 @@
 - App 可浏览和管理官方插件。当前仓库提供 QQ 与定时任务两个插件；QQ 私聊绑定后可接续主会话，其他 QQ 会话在 App 中只读查看。任务在 App 主会话创建和管理。
 - 设置包含主题、减少动效、常见问题、应用更新及双源插件下载。
 
-## T03 在研及待验范围
+## T03 交付范围
 
-Stable `0.3.0`（`versionCode=9`）为本地候选，尚未正式发行。原始 Checklist 已完成 36/36，PR 和正式发行分别办理。
+Stable `0.3.0`（`versionCode=9`）已双源发布。原始 Checklist 已完成 36/36，工作包已归档。
 
 [T03 实施进度](../Context-Index.md#t03-实施进度)区分原范围与各批增量。下列能力按实际交付范围说明。
 
 - `v0.3.0-alpha.3` 提供聊天暂停与继续、工具进度、历史分页和来源权限设置，支持纯文本选字与全文复制。设置中可切换语言，问题诊断支持本地预检和导出。见[更新说明](../../updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)。
-- JSONL 存储是当前分支的会话历史来源，Room 保存配置和会话状态。聊天从近期消息开始，向上翻看可加载更早记录。见 [ElymBotSessionService](../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) 与 [JsonlSessionHistoryStore](../../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt)。
-- App 主会话和已绑定的本人 QQ 私聊可在获得授权后直接管理定时任务。群聊、其他私聊和定时触发无任务管理权限。QQ 管理链的定向验证使用合成输入和发送句柄，真实在线收发证据另见[候选记录](../work/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md)。
-- Stable 候选的 QQ 保留单账号登录态、自动与手动登录、扫码及退出。显式退出阻止自动重登，账号变化撤销旧绑定和自动授权。多账号切换方案已撤销。真实下线回码、历史窗口和心跳计数的证据见[登录恢复复验](../work/T03-会话运行可靠性与诊断/feedback/W04-Stable-登录恢复-feedback.md)。
+- JSONL 存储是会话历史来源，Room 保存配置和会话状态。聊天从近期消息开始，向上翻看可加载更早记录。见 [ElymBotSessionService](../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) 与 [JsonlSessionHistoryStore](../../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt)。
+- App 主会话和已绑定的本人 QQ 私聊可在获得授权后直接管理定时任务。群聊、其他私聊和定时触发无任务管理权限。QQ 管理链的定向验证使用合成输入和发送句柄，真实在线收发证据另见[候选记录](../work/archive/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md)。
+- Stable 的 QQ 保留单账号登录态、自动与手动登录、扫码及退出。显式退出阻止自动重登，账号变化撤销旧绑定和自动授权。多账号切换方案已撤销。真实下线回码、历史窗口和心跳计数的证据见[登录恢复复验](../work/archive/T03-会话运行可靠性与诊断/feedback/W04-Stable-登录恢复-feedback.md)。
 - 恢复连接后，QQ 仅对已有授权绑定补拉历史，群聊还须启用公共群历史。每个会话最多读取 50 条，截去登录的机器人账号最近一次发言或已确认回复及之前的内容，补拉只提供语境。
 - 首次配置先处理模型和主会话，再进入通知与后台权限页。未就绪时可选择「稍后」进入第二页，第二页可稍后退出，也可返回第一页。权限设置不阻止开始聊天。
 
