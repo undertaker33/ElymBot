@@ -41,6 +41,7 @@ internal class WebPluginHandle(
     private val policy: PublicNetworkPolicy,
     private val reader: WebReader,
     private val service: TavilyService,
+    private val readKey: () -> String? = config::readKey,
 ) : PluginConfigurationHandle {
     override val toolSources: List<ToolSource> = listOf("web_fetch", "web_search", "web_extract").map { WebTool(it) }
     override val toolDeclarations = listOf("web_fetch", "web_search", "web_extract").map {
@@ -95,7 +96,7 @@ internal class WebPluginHandle(
                         })
                     }
                     else -> {
-                        val key = withContext(Dispatchers.IO) { config.readKey() } ?: return failure("missing_key")
+                        val key = withContext(Dispatchers.IO) { readKey() } ?: return failure("missing_key")
                         if (value.contains(key)) return failure("restricted_input")
                         val content = if (id == "web_search") {
                             if (Regex("(?i)https?://").containsMatchIn(value)) return failure("restricted_input")

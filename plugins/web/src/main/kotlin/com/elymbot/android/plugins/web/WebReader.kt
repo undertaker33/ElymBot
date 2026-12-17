@@ -7,9 +7,9 @@ import java.net.URI
 
 internal data class ReadPage(val url: String, val status: String, val title: String = "", val text: String = "")
 
-internal class WebReader(private val policy: PublicNetworkPolicy, private val transport: WebTransport) {
+internal class WebReader(private val policy: PublicNetworkPolicy, private val transport: WebTransport, private val timeoutMillis: Long = 30000) {
     suspend fun read(url: String): ReadPage =
-        withTimeoutOrNull(30000) { readPage(url) } ?: throw WebFailure("timeout")
+        withTimeoutOrNull(timeoutMillis) { readPage(url) } ?: throw WebFailure("timeout")
 
     private suspend fun readPage(url: String): ReadPage {
         var target = policy.validateUrl(url)
