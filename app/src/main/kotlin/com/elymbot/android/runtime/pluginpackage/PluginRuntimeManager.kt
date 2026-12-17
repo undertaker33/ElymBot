@@ -79,8 +79,18 @@ internal enum class PluginToolAccessState {
     UNAVAILABLE,
 }
 
+/** Read-only runtime facts used by the host tool policy. */
+internal interface ToolRuntimeAccess {
+    fun pluginToolDiscoverySnapshot(): List<PluginToolRuntimeSnapshot>
+    fun toolAccessState(identity: ToolInstallationIdentity): PluginToolAccessState
+    fun activeToolDeclaration(identity: ToolInstallationIdentity, toolId: String): PluginToolDeclaration?
+    fun isToolConfigured(identity: ToolInstallationIdentity, toolId: String): Boolean
+    fun isPlatformInstallation(identity: ToolInstallationIdentity): Boolean
+    fun activePlatformPermissionScope(identity: ToolInstallationIdentity): ToolPermissionAccountScope?
+}
+
 /** Host-owned install, activation and revocation boundary for verified plugin runtimes. */
-internal class PluginRuntimeManager(context: Context) {
+internal class PluginRuntimeManager(context: Context) : ToolRuntimeAccess {
     private val appContext = context.applicationContext
     private val packageStager = PluginPackageStager(appContext)
     private val runtimeLoader = PluginRuntimeLoader(appContext)
@@ -420,7 +430,7 @@ internal class PluginRuntimeManager(context: Context) {
     }
 
     /** Resolves exact plugin ownership and lifecycle state without consulting tool names. */
-    fun toolAccessState(identity: ToolInstallationIdentity): PluginToolAccessState = synchronized(stateLock) {
+    override fun toolAccessState(identity: ToolInstallationIdentity): PluginToolAccessState = synchronized(stateLock) {
         if (!isRestorationComplete) return@synchronized PluginToolAccessState.RESTORING
         val record = installed[identity.pluginId] ?: return@synchronized PluginToolAccessState.UNINSTALLED
         when {
@@ -433,7 +443,7 @@ internal class PluginRuntimeManager(context: Context) {
     }
 
     /** Rebuilds an exact-name catalog from active host-verified sources and retained lifecycle metadata. */
-    fun pluginToolDiscoverySnapshot(): List<PluginToolRuntimeSnapshot> = synchronized(stateLock) {
+    override fun pluginToolDiscoverySnapshot(): List<PluginToolRuntimeSnapshot> = synchronized(stateLock) {
         if (!isRestorationComplete) return@synchronized emptyList()
 
         buildList {
@@ -522,7 +532,7 @@ internal class PluginRuntimeManager(context: Context) {
     }
 
     /** Returns only the declaration captured from the current verified runtime. */
-    fun activeToolDeclaration(identity: ToolInstallationIdentity, toolId: String): PluginToolDeclaration? = synchronized(stateLock) {
+    override fun activeToolDeclaration(identity: ToolInstallationIdentity, toolId: String): PluginToolDeclaration? = synchronized(stateLock) {
         if (!isRestorationComplete || identity in retiring) return@synchronized null
         val runtime = active[identity.pluginId]?.takeIf { it.installationIdentity == identity } ?: return@synchronized null
         runtime.toolDeclarations[toolId]
@@ -536,20 +546,20 @@ internal class PluginRuntimeManager(context: Context) {
         }
     }
 
-    fun isToolConfigured(identity: ToolInstallationIdentity, toolId: String): Boolean = synchronized(stateLock) {
+    override fun isToolConfigured(identity: ToolInstallationIdentity, toolId: String): Boolean = synchronized(stateLock) {
         if (!isRestorationComplete || identity in retiring) return@synchronized false
         val runtime = active[identity.pluginId]?.takeIf { it.installationIdentity == identity } ?: return@synchronized false
         val declaration = runtime.toolDeclarations[toolId] ?: return@synchronized false
         runtime.configuredKeys.containsAll(declaration.configurationKeys)
     }
 
-    fun isPlatformInstallation(identity: ToolInstallationIdentity): Boolean = synchronized(stateLock) {
+    override fun isPlatformInstallation(identity: ToolInstallationIdentity): Boolean = synchronized(stateLock) {
         isRestorationComplete && identity !in retiring &&
             active[identity.pluginId]?.takeIf { it.installationIdentity == identity }?.pluginHandle is PlatformPluginHandle
     }
 
     /** The account grant belongs to this installed package and authenticated account. */
-    fun activePlatformPermissionScope(identity: ToolInstallationIdentity): ToolPermissionAccountScope? = synchronized(stateLock) {
+    override fun activePlatformPermissionScope(identity: ToolInstallationIdentity): ToolPermissionAccountScope? = synchronized(stateLock) {
         if (!isRestorationComplete || identity in retiring) return@synchronized null
         val runtime = active[identity.pluginId]?.takeIf { it.installationIdentity == identity } ?: return@synchronized null
         val platform = runtime.pluginHandle as? PlatformPluginHandle ?: return@synchronized null

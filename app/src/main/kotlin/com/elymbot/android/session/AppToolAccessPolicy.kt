@@ -4,7 +4,7 @@ import com.elymbot.android.data.AppToolPermissionStore
 import com.elymbot.android.data.ToolPermissionKey
 import com.elymbot.android.data.ToolPermissionLevel
 import com.elymbot.android.data.ToolPermissionSource
-import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
+import com.elymbot.android.runtime.pluginpackage.ToolRuntimeAccess
 import com.elymbot.android.runtime.pluginpackage.PluginToolAccessState
 import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.BuiltInOnlyToolAccessPolicy
@@ -27,12 +27,13 @@ import com.elymbot.core.contract.ToolScope
 
 /** Discovery is a projection of current grants; execution repeats all checks. */
 internal class AppToolAccessPolicy(
-    private val pluginRuntimeManager: PluginRuntimeManager,
+    private val pluginRuntimeManager: ToolRuntimeAccess,
     private val permissionStore: AppToolPermissionStore? = null,
     private val originVisible: (ToolAccessContext, ToolPermissionSource) -> Boolean = { _, _ -> false },
     private val authorizeOrigin: suspend (ToolAccessContext, ToolPermissionSource) -> Boolean = { _, _ -> false },
     private val platformToolVisible: (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
     private val platformToolAccess: suspend (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
+    private val authorizePlatformAction: suspend (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
     private val timeAwarenessEnabled: () -> Boolean = { true },
 ) : ToolAccessPolicy {
     override fun supportsPluginToolDiscovery(): Boolean = true
@@ -137,6 +138,11 @@ internal class AppToolAccessPolicy(
         if (declaration != null && identity != null && needsPlatformCheck(declaration, identity) &&
             !platformToolAccess(context, declaration)
         ) return deny()
+        val action = if (declaration?.access == PluginToolAccess.PLATFORM_ACTION && context.isToolInvocation) {
+            val candidate = context.platformAction ?: return deny()
+            if (!authorizePlatformAction(context, declaration)) return deny()
+            candidate
+        } else null
         if (identity != null) {
             lifecycleDenial(identity)?.let { return deny(it) }
             if (pluginRuntimeManager.activeToolDeclaration(identity, definition.id) != declaration) {
@@ -145,7 +151,7 @@ internal class AppToolAccessPolicy(
             if (!pluginRuntimeManager.isToolConfigured(identity, definition.id)) return deny(ToolAccessDenial.PRECONDITION_MISSING)
         }
         if (!permissionAllows(definition.id, context, declaration, identity)) return deny()
-        return ToolAccessDecision.Allowed
+        return if (action != null) ToolAccessDecision.PlatformActionAllowed(action) else ToolAccessDecision.Allowed
     }
 
     private fun declarationAllows(
@@ -176,12 +182,13 @@ internal class AppToolAccessPolicy(
         identity: ToolInstallationIdentity? = null,
     ): Boolean {
         val source = toolPermissionSource(context) ?: return false
-        if (context.scope == ToolScope.MAIN_SESSION && source == ToolPermissionSource.PLATFORM_OTHER &&
-            toolId in PRIVATE_FILE_TOOLS
-        ) return false
-        if (context.scope == ToolScope.MAIN_SESSION && source == ToolPermissionSource.PLATFORM_OTHER &&
-            context.publicScopeId == null && toolId == "core.history-read"
-        ) return false
+        if (!allowsToolMaterialAccess(context.scope, source, context.publicScopeId, toolId)) return false
+        // Scheduled platform actions are constrained by the persisted task grant and its live
+        // original-source permission, checked by the host's platform visibility callback.
+        if (source == ToolPermissionSource.SCHEDULED && declaration?.access == PluginToolAccess.PLATFORM_ACTION) {
+            return identity != null && pluginRuntimeManager.isPlatformInstallation(identity) &&
+                platformToolVisible(context, declaration)
+        }
         val store = permissionStore ?: return declaration == null
         val sensitive = declaration?.access == PluginToolAccess.ACCOUNT_READ ||
             declaration?.access == PluginToolAccess.PLATFORM_ACTION
@@ -200,12 +207,27 @@ internal class AppToolAccessPolicy(
 
     private companion object {
         val CONTROL_TOOLS = setOf("core.reply", "core.tool_query")
-        val PRIVATE_FILE_TOOLS = setOf("core.read_file", "core.glob", "core.grep", "core.tool_result_read")
         const val SCHEDULED_TASKS_TOOL_ID = "elymbot.scheduled-tasks"
         const val CONFIGURATION_PRECONDITION = "Configure the required plugin settings to use this tool."
         const val TIME_AWARENESS_PRECONDITION =
             "Enable time awareness to create, update, or list scheduled tasks."
     }
+}
+
+/** Public context cannot use file roots or unscoped result references, even if advertised by mistake. */
+internal fun allowsToolMaterialAccess(
+    scope: ToolScope,
+    source: ToolPermissionSource,
+    publicScopeId: String?,
+    toolId: String,
+): Boolean {
+    val privateFiles = toolId in setOf("core.read_file", "core.glob", "core.grep", "core.tool_result_read")
+    if (publicScopeId != null && privateFiles) return false
+    if (scope == ToolScope.MAIN_SESSION && source == ToolPermissionSource.PLATFORM_OTHER) {
+        if (privateFiles) return false
+        if (publicScopeId == null && toolId == "core.history-read") return false
+    }
+    return true
 }
 
 /** The origin marker is supplied by the host after checking the original binding. */

@@ -77,7 +77,8 @@ object AppToolPermissionMatrix {
             listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
         access == PluginToolAccess.PUBLIC_READ -> listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
         access == PluginToolAccess.ACCOUNT_READ || access == PluginToolAccess.PLATFORM_ACTION ->
-            if (key.source in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER) &&
+            if ((key.source in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER) ||
+                    access == PluginToolAccess.PLATFORM_ACTION && key.source == ToolPermissionSource.PLATFORM_OTHER) &&
                 key.accountScope != null
             ) listOf(ToolPermissionLevel.DENY, ToolPermissionLevel.ALLOW) else emptyList()
         access == PluginToolAccess.TASK_MANAGEMENT && key.source in setOf(

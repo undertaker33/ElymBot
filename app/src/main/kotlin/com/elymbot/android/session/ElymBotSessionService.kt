@@ -389,6 +389,21 @@ class ElymBotSessionService internal constructor(
     private val agentExecutionSnapshots = MutableStateFlow<Map<String, AgentExecutionSnapshot>>(emptyMap())
     private val commandMessages = MutableStateFlow<Map<String, List<CommandMessageGroup>>>(emptyMap())
     private val platformChangeVersion = MutableStateFlow(0L)
+    private val pendingPlatformActions = ConcurrentHashMap<String, Pair<com.elymbot.android.ui.PlatformActionConfirmation, CompletableDeferred<Boolean>>>()
+    private val mutablePlatformActionConfirmations = MutableStateFlow<List<com.elymbot.android.ui.PlatformActionConfirmation>>(emptyList())
+    override val platformActionConfirmations: StateFlow<List<com.elymbot.android.ui.PlatformActionConfirmation>> =
+        mutablePlatformActionConfirmations.asStateFlow()
+
+    override suspend fun confirmPlatformAction(id: String, approved: Boolean): PlatformUiActionResult {
+        val (confirmation, decision) = pendingPlatformActions.remove(id)
+            ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+        mutablePlatformActionConfirmations.update { items -> items.filterNot { it.id == id } }
+        if (System.currentTimeMillis() >= confirmation.expiresAtEpochMillis || !decision.complete(approved)) {
+            decision.complete(false)
+            return PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+        }
+        return PlatformUiActionResult.Completed
+    }
     private val activeExecutions = ConcurrentHashMap<String, ActiveExecution>()
     private val suspendedSessionProtections = ConcurrentHashMap<String, ToolResultSessionProtectionLease>()
     private val compactionRegistrationLock = Any()
@@ -4441,6 +4456,30 @@ class ElymBotSessionService internal constructor(
         if (verifiedPlatformAccounts[stable.pluginId] != (stable.instanceId to account)) return false
         val source = toolPermissionSource(context) ?: return false
         if (!toolOriginVisible(context, source) || context.publicScopeId != null) return false
+        if (declaration.access == com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION) {
+            if (!declaration.requiresTarget) return false
+            if (source == ToolPermissionSource.SCHEDULED) {
+                val run = context.sessionId?.let { activeExecutions[it]?.scheduledRun } ?: return false
+                val target = run.target ?: return false
+                val grant = run.monitor?.actionTool ?: run.grants.singleOrNull() ?: return false
+                if (grant !in run.grants || grant.toolId != declaration.toolId || grant.installationIdentity != stable ||
+                    grant.accountId != account || target.installationIdentity != stable || target.route.accountId != account
+                ) return false
+                val originalSource = when (grant.authorizationOrigin) {
+                    com.elymbot.core.contract.ScheduledTaskGrantOrigin.APP_MAIN -> ToolPermissionSource.APP_MAIN
+                    com.elymbot.core.contract.ScheduledTaskGrantOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> {
+                        val route = grant.authorizationRoute ?: return false
+                        if (verifiedPlatformOwners[stable.pluginId]?.let { it.installation == stable &&
+                                it.accountId == account && it.actorId == route.actorId } != true) return false
+                        ToolPermissionSource.PLATFORM_OWNER
+                    }
+                    null -> return false
+                }
+                return toolPermissionStore?.effective(ToolPermissionKey(declaration.toolId, originalSource,
+                    pluginRuntimeManager.activePlatformPermissionScope(runtime)), declaration.access) == ToolPermissionLevel.ALLOW
+            }
+            return true
+        }
         if (source == ToolPermissionSource.PLATFORM_OTHER) {
             val route = context.inputMessage?.origin ?: return false
             if (route.installationIdentity != stable || route.accountId != account) return false
@@ -4458,9 +4497,74 @@ class ElymBotSessionService internal constructor(
         return withActiveInboundPlatformHandle(runtime) { handle ->
             val target = context.inputMessage?.target
             handle.state.value.phase == PlatformRuntimePhase.CONNECTED &&
-                (!declaration.requiresTarget || target != null && handle.capabilities.scenes[target.scene]?.let { it.send || it.reply } == true) &&
+                (declaration.access == com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION ||
+                    !declaration.requiresTarget || target != null && handle.capabilities.scenes[target.scene]?.let { it.send || it.reply } == true) &&
                 platformToolVisible(context, declaration)
         } == true
+    }
+
+    /** Authorizes exactly one parsed action, then rechecks live authority after any user decision. */
+    internal suspend fun authorizePlatformAction(context: ToolAccessContext, declaration: com.elymbot.core.contract.PluginToolDeclaration): Boolean {
+        val action = context.platformAction ?: return false
+        val source = toolPermissionSource(context) ?: return false
+        suspend fun valid(): Boolean {
+            if (!context.isToolInvocation || !declaration.requiresTarget || !platformToolVisible(context, declaration) ||
+                !authorizeToolPermissionOrigin(context, source)) return false
+            val runtime = platformToolIdentity(declaration) ?: return false
+            val stable = stablePlatformIdentity(runtime) ?: return false
+            val scope = pluginRuntimeManager?.activePlatformPermissionScope(runtime) ?: return false
+            val target = action.target
+            if (context.installationIdentity != runtime || target.installationIdentity != runtime || target.accountId != scope.accountId ||
+                verifiedPlatformAccounts[stable.pluginId] != (stable.instanceId to scope.accountId)) return false
+            if (source == ToolPermissionSource.SCHEDULED) {
+                val run = context.sessionId?.let { activeExecutions[it]?.scheduledRun } ?: return false
+                if (authorizedScheduledTarget(run)?.route != target.copy(installationIdentity = stable)) return false
+                val grant = run.monitor?.actionTool ?: run.grants.singleOrNull() ?: return false
+                if (grant.toolId != declaration.toolId || !scheduledGrantAllowed(grant)) return false
+            } else {
+                if (source !in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER, ToolPermissionSource.PLATFORM_OTHER) ||
+                    toolPermissionStore?.effective(ToolPermissionKey(declaration.toolId, source, scope), declaration.access) != ToolPermissionLevel.ALLOW
+                ) return false
+            }
+            val settings = platformPolicies.read(stable, scope.accountId)?.settings ?: return false
+            if (source == ToolPermissionSource.PLATFORM_OTHER && settings.type != com.elymbot.core.contract.PlatformAccountType.BOT) return false
+            if (source == ToolPermissionSource.PLATFORM_OWNER && context.turnInitiator?.route?.scene !=
+                com.elymbot.core.contract.PlatformMessageScene.PRIVATE) return false
+            if (target.scene == com.elymbot.core.contract.PlatformMessageScene.PRIVATE && target.actorId.isNullOrBlank() ||
+                target.scene in setOf(com.elymbot.core.contract.PlatformMessageScene.COMMENT, com.elymbot.core.contract.PlatformMessageScene.DISCUSSION) &&
+                (target.contentId.isNullOrBlank() || target.threadId.isNullOrBlank())) return false
+            return withActiveInboundPlatformHandle(runtime) { handle ->
+                handle.platformId == target.channelId && handle.state.value.phase == PlatformRuntimePhase.CONNECTED &&
+                    handle.state.value.accountId == scope.accountId && handle.capabilities.scenes[target.scene]?.send == true &&
+                    platformToolVisible(context, declaration)
+            } == true
+        }
+        if (!valid()) return false
+        val origin = context.inputMessage ?: return false
+        val stable = stablePlatformIdentity(requireNotNull(action.target.installationIdentity)) ?: return false
+        val type = platformPolicies.read(stable, requireNotNull(action.target.accountId))?.settings?.type ?: return false
+        when (platformActionAuthority(source, type, origin.target == action.target.copy(installationIdentity = stable))) {
+            PlatformActionAuthority.DENIED -> return false
+            PlatformActionAuthority.ALLOWED -> return valid()
+            PlatformActionAuthority.CONFIRM -> Unit
+        }
+        val confirmation = com.elymbot.android.ui.PlatformActionConfirmation(
+            UUID.randomUUID().toString(), requireNotNull(context.sessionId), requireNotNull(action.target.installationIdentity),
+            requireNotNull(action.target.accountId), declaration.toolId,
+            pluginRuntimeManager?.pluginToolDiscoverySnapshot()?.singleOrNull { it.definition.id == declaration.toolId }?.definition?.name
+                ?: return false,
+            action.target, action.text, System.currentTimeMillis() + PLATFORM_ACTION_CONFIRMATION_MILLIS,
+        )
+        val decision = CompletableDeferred<Boolean>()
+        pendingPlatformActions[confirmation.id] = confirmation to decision
+        mutablePlatformActionConfirmations.update { it + confirmation }
+        return try {
+            kotlinx.coroutines.withTimeoutOrNull(PLATFORM_ACTION_CONFIRMATION_MILLIS) { decision.await() } == true && valid()
+        } finally {
+            pendingPlatformActions.remove(confirmation.id)
+            mutablePlatformActionConfirmations.update { items -> items.filterNot { it.id == confirmation.id } }
+            decision.cancel()
+        }
     }
 
     internal suspend fun authorizePlatformWorkspace(context: ToolExecutionContext): Boolean {
@@ -10042,6 +10146,7 @@ class ElymBotSessionService internal constructor(
     }
 
     private companion object {
+        const val PLATFORM_ACTION_CONFIRMATION_MILLIS = 120_000L
         const val OWNER_RESUME = "OWNER_RESUME"
         const val MAIN_SESSION_ID = "main"
         const val SESSION_KIND_MAIN = "MAIN"
@@ -10214,6 +10319,23 @@ internal fun QqAutoLoginSettingsUpdateResult.toPlatformUiActionResult(): Platfor
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
     is QqAutoLoginSettingsUpdateResult.Rejected ->
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+}
+
+internal enum class PlatformActionAuthority { DENIED, ALLOWED, CONFIRM }
+
+/** Called only after the host has checked the current installation, account, source and tool grant. */
+internal fun platformActionAuthority(
+    source: ToolPermissionSource,
+    type: com.elymbot.core.contract.PlatformAccountType,
+    matchesSourceTarget: Boolean,
+): PlatformActionAuthority = when (source) {
+    ToolPermissionSource.SCHEDULED -> PlatformActionAuthority.ALLOWED
+    ToolPermissionSource.APP_MAIN -> PlatformActionAuthority.CONFIRM
+    ToolPermissionSource.PLATFORM_OWNER -> if (type == com.elymbot.core.contract.PlatformAccountType.BOT && matchesSourceTarget)
+        PlatformActionAuthority.ALLOWED else PlatformActionAuthority.CONFIRM
+    ToolPermissionSource.PLATFORM_OTHER -> if (type == com.elymbot.core.contract.PlatformAccountType.BOT && matchesSourceTarget)
+        PlatformActionAuthority.ALLOWED else PlatformActionAuthority.DENIED
+    ToolPermissionSource.APP_PERSONA -> PlatformActionAuthority.DENIED
 }
 
 internal fun scheduledTaskCurrentInput(

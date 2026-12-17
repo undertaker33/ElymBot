@@ -753,6 +753,12 @@ internal fun ChatPage(
         }
     }
 
+    if (writable && manualReply == null && scheduledTaskDetailId == null && confirmationId == null &&
+        !menu && !chooseSessions && !rename && !delete && !showCheckpoints && !showMissingMainModel && taskIssue == null
+    ) {
+        PlatformActionPrompt(model, id)
+    }
+
     if (writable && showMissingMainModel) ElymDialog(
         onDismissRequest = { showMissingMainModel = false },
         message = stringResource(R.string.elym_main_missing),

@@ -283,6 +283,7 @@ class ElymBotApplication : Application() {
                 authorizeOrigin = { context, source -> sessionService.authorizeToolPermissionOrigin(context, source) },
                 platformToolVisible = { context, declaration -> sessionService.platformToolVisible(context, declaration) },
                 platformToolAccess = { context, declaration -> sessionService.platformToolAccess(context, declaration) },
+                authorizePlatformAction = { context, declaration -> sessionService.authorizePlatformAction(context, declaration) },
                 timeAwarenessEnabled = { timeAwarenessPreferences.enabled.value },
             ),
             toolResultFileStore = toolResultFileStore,

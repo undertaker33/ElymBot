@@ -28,7 +28,12 @@ interface PluginHandle {
     fun close()
 }
 
-/** A declaration is descriptive. The host verifies it against the active registration and policy. */
+/**
+ * A declaration is descriptive. The host verifies it against the active registration and policy.
+ * PLATFORM_ACTION requires requiresTarget and the text action arguments documented by
+ * PlatformActionArguments. Implementations must use ToolExecutionContext.authorizedPlatformAction
+ * for the destination and text, and reject calls without it.
+ */
 data class PluginToolDeclaration(
     val toolId: String,
     val access: PluginToolAccess,

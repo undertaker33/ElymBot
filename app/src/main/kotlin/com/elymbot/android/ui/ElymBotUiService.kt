@@ -35,8 +35,26 @@ import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.context.ContextBudget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+
+/** An exact, one-use action awaiting a host user decision. */
+data class PlatformActionConfirmation(
+    val id: String,
+    val sessionId: String,
+    val installation: ToolInstallationIdentity,
+    val accountId: String,
+    val toolId: String,
+    val toolName: String,
+    val target: MessageRoute,
+    val text: String,
+    val expiresAtEpochMillis: Long,
+)
 
 interface ElymBotUiService {
+    val platformActionConfirmations: StateFlow<List<PlatformActionConfirmation>> get() = MutableStateFlow(emptyList())
+    suspend fun confirmPlatformAction(id: String, approved: Boolean): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
     fun pluginConfiguration(sessionId: String, pluginId: String): Flow<PluginConfigurationUiState?> = flowOf(null)
     suspend fun updatePluginConfiguration(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
