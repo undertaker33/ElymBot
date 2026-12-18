@@ -27,6 +27,8 @@ data class PlatformHostingSettings(
     val zone: ZoneId = ZoneId.systemDefault(),
     val replyDelayMillis: Long = 10 * 60_000L,
     val humanPauseMillis: Long = 30 * 60_000L,
+    /** Master switch. Mode and its parameters remain stored while it is off. */
+    val autoReplyEnabled: Boolean = true,
 ) {
     init {
         require(replyDelayMillis > 0)
@@ -106,30 +108,25 @@ internal fun resolvePlatformPublicContext(
     return restrictPublicContextForIdentity(settings, verifiedOwner)
 }
 
-internal fun platformAccountDefaults(type: PlatformAccountType) = PlatformAccountSettings(
+internal fun platformAccountDefaults(type: PlatformAccountType, qq: Boolean = false) = PlatformAccountSettings(
     type = type,
     rules = PlatformAdmissionRules(),
     hosting = PlatformHostingSettings(
-        mode = if (type == PlatformAccountType.SHARED) PlatformHostingMode.MANUAL else PlatformHostingMode.ALWAYS,
+        mode = if (!qq && type == PlatformAccountType.SHARED) PlatformHostingMode.MANUAL else PlatformHostingMode.ALWAYS,
+        autoReplyEnabled = !qq || type != PlatformAccountType.SHARED,
     ),
 )
 
-/** Preview is read-only. Applying defaults requires a separate explicit user choice. */
-internal data class PlatformAccountTypePreview(
-    val preserved: PlatformAccountSettings,
-    val defaults: PlatformAccountSettings,
-)
-
-internal fun previewPlatformAccountType(
+/** Preserve account rules and hosting preferences when changing account type. */
+internal fun switchPlatformAccountType(
     supported: Set<PlatformAccountType>,
     current: PlatformAccountSettings,
     target: PlatformAccountType,
-): PlatformAccountTypePreview? {
+): PlatformAccountSettings? {
     if (target !in supported || current.type !in supported) return null
-    val preserved = if (target == current.type) current else {
+    return if (target == current.type) current else {
         current.copy(type = target, publicContext = PlatformPublicContext.Restricted)
     }
-    return PlatformAccountTypePreview(preserved, platformAccountDefaults(target))
 }
 
 /** Persist this key and state per conversation. Never transfer them to another login or installation. */
@@ -237,7 +234,7 @@ internal class PlatformHostingPolicy(private val clock: Clock = Clock.systemUTC(
         else PlatformHostingDecision(state, PlatformHostingAction.WAIT, dueAt = due)
     }
 
-    private fun enabledAt(settings: PlatformHostingSettings, now: Long): Boolean = when (settings.mode) {
+    private fun enabledAt(settings: PlatformHostingSettings, now: Long): Boolean = settings.autoReplyEnabled && when (settings.mode) {
         PlatformHostingMode.MANUAL -> settings.manualEnabled
         PlatformHostingMode.ALWAYS, PlatformHostingMode.AFTER_TIMEOUT -> true
         PlatformHostingMode.TIME_WINDOW -> {

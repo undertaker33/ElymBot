@@ -23,7 +23,10 @@ internal data class PlatformAccountHostingPause(val cutoffAt: Long?, val pausedU
 internal class PlatformAccountPolicyStore(private val database: ElymBotDatabase) {
     suspend fun read(identity: ToolInstallationIdentity, account: String): PlatformAccountPolicySnapshot? {
         val row = database.platformRouteDao().accountPolicy(identity.pluginId, identity.instanceId, account) ?: return null
-        return runCatching { PlatformAccountPolicySnapshot(row.revision, decodeSettings(row.settingsJson)) }.getOrNull()
+        return runCatching {
+            val settings = decodeSettings(row.settingsJson)
+            PlatformAccountPolicySnapshot(row.revision, if (identity.pluginId == "qq") normalizeQqHosting(settings) else settings)
+        }.getOrNull()
     }
 
     suspend fun save(
@@ -31,11 +34,12 @@ internal class PlatformAccountPolicyStore(private val database: ElymBotDatabase)
     ): PlatformAccountPolicySnapshot? = database.withTransaction {
         val current = read(identity, account)
         if (current?.revision != expectedRevision) return@withTransaction null
+        val normalized = if (identity.pluginId == "qq") normalizeQqHosting(settings) else settings
         val revision = (current?.revision ?: 0L) + 1
         database.platformRouteDao().putAccountPolicy(PlatformAccountPolicyEntity(
-            identity.pluginId, identity.instanceId, account, revision, encodeSettings(settings).toString(),
+            identity.pluginId, identity.instanceId, account, revision, encodeSettings(normalized).toString(),
         ))
-        PlatformAccountPolicySnapshot(revision, settings)
+        PlatformAccountPolicySnapshot(revision, normalized)
     }
 
     suspend fun hosting(key: PlatformHostingKey, route: MessageRoute): PlatformHostingState {
@@ -69,6 +73,13 @@ internal class PlatformAccountPolicyStore(private val database: ElymBotDatabase)
     }
 }
 
+/** The old manual mode stored the switch in manualEnabled. Keep its last usable mode as Always. */
+internal fun normalizeQqHosting(settings: PlatformAccountSettings): PlatformAccountSettings {
+    val hosting = settings.hosting
+    if (hosting.mode != PlatformHostingMode.MANUAL) return settings
+    return settings.copy(hosting = hosting.copy(mode = PlatformHostingMode.ALWAYS, autoReplyEnabled = hosting.manualEnabled))
+}
+
 private fun encodeSettings(settings: PlatformAccountSettings): JsonObject = buildJsonObject {
     put("type", settings.type.name)
     val r = settings.rules
@@ -93,7 +104,7 @@ private fun encodeSettings(settings: PlatformAccountSettings): JsonObject = buil
     put("privateRate", rate(r.privateRateLimit)); put("groupRate", rate(r.groupRateLimit))
     val h = settings.hosting
     put("hosting", buildJsonObject {
-        put("mode", h.mode.name); put("manual", h.manualEnabled); put("start", h.windowStart.toString())
+        put("mode", h.mode.name); put("manual", h.manualEnabled); put("autoReply", h.autoReplyEnabled); put("start", h.windowStart.toString())
         put("end", h.windowEnd.toString()); put("zone", h.zone.id); put("delay", h.replyDelayMillis); put("pause", h.humanPauseMillis)
     })
     put("persona", (settings.persona as? PlatformPersonaSelection.Persona)?.id?.let(::JsonPrimitive) ?: JsonNull)
@@ -138,7 +149,8 @@ private fun decodeSettings(value: String): PlatformAccountSettings {
         ),
         PlatformHostingSettings(PlatformHostingMode.valueOf(hs("mode")), h.getValue("manual").jsonPrimitive.boolean,
             LocalTime.parse(hs("start")), LocalTime.parse(hs("end")), ZoneId.of(hs("zone")),
-            h.getValue("delay").jsonPrimitive.long, h.getValue("pause").jsonPrimitive.long),
+            h.getValue("delay").jsonPrimitive.long, h.getValue("pause").jsonPrimitive.long,
+            (h["autoReply"] as? JsonPrimitive)?.booleanOrNull ?: true),
         o["persona"]?.jsonPrimitive?.contentOrNull?.let { PlatformPersonaSelection.Persona(it) } ?: PlatformPersonaSelection.FollowMain,
         (o["publicContext"] as? JsonObject)?.let { full ->
             runCatching {

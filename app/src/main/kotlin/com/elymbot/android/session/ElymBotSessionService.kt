@@ -2960,7 +2960,7 @@ class ElymBotSessionService internal constructor(
                                 val firstAccount = repository.database.platformRouteDao()
                                     .hasAccountPolicy(stable.pluginId, stable.instanceId) == 0
                                 val initial = if (firstAccount) startup.settings.copy(publicContext = PlatformPublicContext.Restricted)
-                                    else platformAccountDefaults(startup.settings.type)
+                                    else platformAccountDefaults(startup.settings.type, qq = stable.pluginId == QQ_PLATFORM_ID)
                                 platformPolicies.save(stable, observedAccount, null, initial)
                             }
                         }
@@ -3392,11 +3392,23 @@ class ElymBotSessionService internal constructor(
     override suspend fun savePlatformAccountSettings(
         sessionId: String, installation: ToolInstallationIdentity, accountId: String?, expectedRevision: Long?,
         settings: PlatformAccountSettings, confirmPublicFull: Boolean,
+    ): PlatformUiActionResult = if (installation.pluginId == QQ_PLATFORM_ID && accountId != null) {
+        qqAccountPauseLock(installation, accountId).withLock {
+            savePlatformAccountSettingsLocked(sessionId, installation, accountId, expectedRevision, settings, confirmPublicFull)
+        }
+    } else {
+        savePlatformAccountSettingsLocked(sessionId, installation, accountId, expectedRevision, settings, confirmPublicFull)
+    }
+
+    private suspend fun savePlatformAccountSettingsLocked(
+        sessionId: String, installation: ToolInstallationIdentity, accountId: String?, expectedRevision: Long?,
+        settings: PlatformAccountSettings, confirmPublicFull: Boolean,
     ): PlatformUiActionResult {
         fun rejected(reason: PlatformUiFailure) = PlatformUiActionResult.Rejected(reason)
         if (!isAuthorizedMainSession(sessionId)) return rejected(PlatformUiFailure.UnauthorizedSession)
         val runtime = runtimePlatformIdentity(installation)
             ?: return rejected(PlatformUiFailure.PluginUnavailable)
+        var canceled = emptyList<PlatformInboundInboxEntity>()
         val saved = withActiveInboundPlatformHandle(runtime) { handle ->
             val state = handle.state.value
             val liveAccount = verifiedPlatformAccount(installation, state)
@@ -3411,18 +3423,42 @@ class ElymBotSessionService internal constructor(
                     ?.verifiedOwnerIdentity(installation, handle.state.value, stablePlatformActive(installation), handle.platformId)
             }
             val current = platformPolicies.read(installation, accountId.orEmpty())
+            val edited = if (installation.pluginId == QQ_PLATFORM_ID && current != null && current.settings.type != settings.type) {
+                switchPlatformAccountType(handle.capabilities.accountTypes, current.settings, settings.type)
+                    ?: return@withActiveInboundPlatformHandle false
+            } else settings
             val permitted = resolvePlatformPublicContext(
-                settings, current?.settings, installation, accountId, owner,
+                edited, current?.settings, installation, accountId, owner,
                 stoppedEdit = liveAccount == null && editableAccount != null,
-                confirmPublicFull = confirmPublicFull,
+                confirmPublicFull = confirmPublicFull && !(installation.pluginId == QQ_PLATFORM_ID && current != null && current.settings.type != settings.type),
             )
             repository.database.withTransaction {
                 val result = platformPolicies.save(installation, accountId.orEmpty(), expectedRevision, permitted)
                     ?: return@withTransaction false
+                if (installation.pluginId == QQ_PLATFORM_ID && accountId != null &&
+                    current?.settings?.hosting?.autoReplyEnabled == true && !result.settings.hosting.autoReplyEnabled
+                ) {
+                    val routes = repository.database.platformRouteDao()
+                    val now = System.currentTimeMillis()
+                    canceled = routes.accountPendingAutomatic(installation.pluginId, installation.instanceId, accountId)
+                        .filterNot { isExplicitPlatformCommand(it, result.settings) }
+                    for (item in canceled) {
+                        if (item.status != INBOUND_STATUS_RUNNING) routes.updateInboundStatus(item.id, INBOUND_STATUS_STALE, now)
+                    }
+                    routes.clearHostingBatchTimes(installation.pluginId, installation.instanceId, accountId)
+                    val deliveries = repository.database.replyDeliveryDao()
+                    for (delivery in deliveries.pendingForPlatform(installation.pluginId, installation.instanceId, accountId)) {
+                        val submission = repository.database.replySubmissionDao().get(delivery.messageId) ?: continue
+                        val source = routes.getTriggeredInboundForTurn(submission.sessionId, submission.turnSequence) ?: continue
+                        if (source.pluginId == installation.pluginId && source.installationInstanceId == installation.instanceId &&
+                            source.accountId == accountId && !isExplicitPlatformCommand(source, result.settings)
+                        ) deliveries.cancelAutomaticPending(delivery.id, now)
+                    }
+                }
                 if (accountId != null) {
                     val startup = platformPolicies.read(installation, "")
                     val next = startup?.settings?.copy(type = result.settings.type)
-                        ?: platformAccountDefaults(result.settings.type)
+                        ?: platformAccountDefaults(result.settings.type, qq = installation.pluginId == QQ_PLATFORM_ID)
                     if (startup?.settings != next) {
                         platformPolicies.save(installation, "", startup?.revision, next) ?: return@withTransaction false
                     }
@@ -3431,6 +3467,13 @@ class ElymBotSessionService internal constructor(
             }
         } == true
         if (!saved) return rejected(PlatformUiFailure.SettingsConflict)
+        for (item in canceled) {
+            activeExecutions[item.sessionId]?.takeIf { it.platformInboxId == item.id }?.let { execution ->
+                val notEntered = synchronized(execution.startupLock) { execution.stopRequested = true; !execution.runBodyEntered }
+                execution.job?.cancel()
+                if (notEntered) scope.launch { finalizeExecution(execution, TURN_STATUS_STOPPED, null, false, null) }
+            }
+        }
         signalPlatformChanged()
         scope.launch { drainAllPlatformInboundQueues() }
         return PlatformUiActionResult.Completed

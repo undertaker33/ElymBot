@@ -100,13 +100,12 @@ class T04PlatformUiTest {
         account(PlatformAccountType.entries.toSet())
         click(R.string.pa_type)
         click(R.string.pa_shared)
-        compose.onNodeWithText(text(R.string.pa_shared)).assertIsSelected()
-        click(R.string.pa_defaults)
-        compose.onNodeWithText(text(R.string.pa_reset_warning)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.elym_cancel)).performClick()
-        click(R.string.elym_save)
-        val confirm = hasText(text(R.string.elym_save)) and hasClickAction() and
-            hasAnyAncestor(hasAnyDescendant(hasText(text(R.string.pa_change_warning))))
+        compose.onNodeWithText(text(R.string.pa_bot)).assertIsSelected()
+        compose.onNodeWithText(text(R.string.elym_save)).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(0, saved.size) }
+        click(R.string.pa_shared)
+        val confirm = hasText(text(R.string.pa_confirm_switch)) and hasClickAction()
         compose.onNode(confirm).performClick()
         compose.runOnIdle {
             assertEquals(listOf(settings.copy(type = PlatformAccountType.SHARED) to false), saved)

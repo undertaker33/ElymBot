@@ -300,3 +300,16 @@ QqPlatformUiTest#ownerPickerTracksIncomingPrivateRoutesAndDropsStaleSelection �
 - temporaryPauseIsImmediateAndIndependentOfReplySettings 从托管设置点击「暂停托管」。范围为当前账号全部会话，可选 15 分钟、30 分钟、1 小时或自定义分钟数。取消不提交，0、负数和溢出输入不可确认。输入 7 分钟确认后立即显示截止时间及「立即恢复」，恢复后原手动开关仍关闭。unsavedIdentityBlocksQqStartAndOfflinePauseIsDisabled 验证离线保护。代回复不触发账号暂停。
 - ownerPickerTracksIncomingPrivateRoutesAndDropsStaleSelection 复验打开绑定弹窗后收到新候选，换号清除旧选择。共享账号和 Bot 专属托管页均有独立暂停入口。通过 accountScreen 参数 sharedManual、hosting、pausePicker、pauseCustom、pauseActive、ownerCandidates 核对合成画面，未读取真实账号、聊天或登录码。
 - 首批弹层存在底字透出。应用覆盖至 F57673B35D7F、仪器包摘要不变，QqPlatformUiTest 全组复跑 27/27。重拍预设、自定义及候选三图，均无底字透出，键盘和系统栏未纳入画面。仅为真机合成结果，真实 QQ 联验仍暂停。
+
+### QQ 自动回复与账号类型即时生效（2026-12-18）
+
+- 正式入口由 QqPlatformPage 进入账号类型、首次登录及托管设置。首次点选类型即应用对应默认配置并启动登录。后续切换仅确认一次，取消不写入，原有完整主会话公开回复权限将回到受限时在确认框提示。单类型平台仍只展示当前类型。
+- QQ 共享和 Bot 专属均以「自动回复」控制三个互斥选项。关闭后收起并保留策略，时段输入无效或起止相同不可确认。托管变更按版本串行写入，写入期间合并后续点选，失败撤回未提交状态。账号暂停和立即恢复仍为独立操作。
+- 静态核对双语资源键一致。执行 `./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --offline`，JVM 284/284 通过，含 PlatformHostingPolicyTest 9/9，无跳过。对齐专属账号的三项交互后增量构建 Debug 应用及仪器包通过，SHA-256 前缀依次为 2DC51F9062D9、EF55EB40C0FD。
+- 更新 QqPlatformUiTest、T04PlatformUiTest 和 T04EntryFlowUiTest，覆盖延迟写入期间切换策略、拒绝后重试、暂停与策略独立、首次选择、取消及确认切换。此处仅记录编译与 JVM 结果，仪器执行、真实 QQ 和用户验收另计。
+
+### QQ 自动回复与账号类型 · 真机合成复验（2026-12-18）
+
+沿用 W04 本轮双包及临时用户。QqPlatformUiTest 27/27、T04PlatformUiTest 6/6、T04EntryFlowUiTest 首轮 3/4。最后一组的 platformRequiresSelectionBeforeStartAndPluginDetailsReadBackSamePolicy 第 96 行将非 QQ 共享平台按 QQ 的自动回复文字查找，单跑复现。应用不变，仅更新仪器包至 C95725654DE3，恢复非 QQ 手动模式及关闭状态检查后单项 1/1。含 W04 宿主组首轮 59/60，复验后所选 60 项均通过。
+
+QqPlatformUiTest#syntheticAccountPages 分别使用 accountScreen 的 first、type、typeConfirm、sharedManual、sharedAlways、sharedWindow、sharedHosting、hosting 运行并取图，八次均通过。首次点选类型进入合成登录流程，后续切换单次确认，取消保留原类型。共享账号关闭时收起策略，开启后始终回复、指定时段和等待后回复互斥。关闭重开保留原选择，Bot 专属也显示同组策略。结合延迟保存、失败回退和权限收紧提示断言，T04.23 本轮增补在合成界面范围通过。未登录真实账号，未执行外部发送。仅在普通合成应用前台留存不含系统栏的预览。已清除并卸载普通测试双包，临时用户短时保留供后续隔离验证。

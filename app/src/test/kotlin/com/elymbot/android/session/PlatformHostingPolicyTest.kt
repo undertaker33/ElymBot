@@ -45,6 +45,30 @@ class PlatformHostingPolicyTest {
     private val settings = PlatformHostingSettings(PlatformHostingMode.AFTER_TIMEOUT)
 
     @Test
+    fun qqMasterSwitchPreservesModesAndMigratesManualSettings() {
+        val defaults = platformAccountDefaults(PlatformAccountType.SHARED, qq = true)
+        assertFalse(defaults.hosting.autoReplyEnabled)
+        assertTrue(platformAccountDefaults(PlatformAccountType.BOT, qq = true).hosting.autoReplyEnabled)
+        for (enabled in listOf(false, true)) {
+            val legacy = defaults.copy(hosting = PlatformHostingSettings(PlatformHostingMode.MANUAL, manualEnabled = enabled))
+            val migrated = normalizeQqHosting(legacy).hosting
+            assertEquals(PlatformHostingMode.ALWAYS, migrated.mode)
+            assertEquals(enabled, migrated.autoReplyEnabled)
+            assertEquals(if (enabled) PlatformHostingAction.RESPOND else PlatformHostingAction.RECORD,
+                policy.onTrigger(initial, migrated, PlatformInboundSource.REAL_TIME).action)
+        }
+        val pending = policy.onTrigger(initial, settings, PlatformInboundSource.REAL_TIME).state
+        val off = settings.copy(autoReplyEnabled = false)
+        val stopped = policy.onDue(pending, off)
+        assertEquals(PlatformHostingAction.RECORD, stopped.action)
+        assertTrue(stopped.cancelUnsent)
+        assertNull(stopped.state.firstUnansweredAt)
+        val reopened = off.copy(autoReplyEnabled = true)
+        assertEquals(settings, reopened)
+        assertEquals(PlatformHostingAction.WAIT, policy.onTrigger(stopped.state, reopened, PlatformInboundSource.REAL_TIME).action)
+    }
+
+    @Test
     fun firstTriggerOwnsDeadlineAcrossRestartAndOtherConversations() {
         val first = policy.onTrigger(initial, settings, PlatformInboundSource.REAL_TIME)
         assertEquals(PlatformHostingAction.WAIT, first.action)
@@ -103,7 +127,7 @@ class PlatformHostingPolicyTest {
     }
 
     @Test
-    fun typePreviewPreservesCustomRulesUntilDefaultsAreChosen() {
+    fun typeSwitchPreservesCustomRulesAndHostingAcrossBothDirections() {
         val shared = platformAccountDefaults(PlatformAccountType.SHARED).copy(
             rules = PlatformAdmissionRules(users = setOf("friend")),
             persona = PlatformPersonaSelection.Persona("persona"),
@@ -111,12 +135,12 @@ class PlatformHostingPolicyTest {
         )
         assertEquals(PlatformHostingAction.RECORD, policy.onTrigger(initial,
             platformAccountDefaults(PlatformAccountType.SHARED).hosting, PlatformInboundSource.REAL_TIME).action)
-        val preview = requireNotNull(previewPlatformAccountType(PlatformAccountType.entries.toSet(), shared, PlatformAccountType.BOT))
-        assertEquals(shared.rules, preview.preserved.rules)
-        assertEquals(shared.hosting, preview.preserved.hosting)
-        assertEquals(shared.persona, preview.preserved.persona)
-        assertEquals(PlatformHostingMode.ALWAYS, preview.defaults.hosting.mode)
-        assertNull(previewPlatformAccountType(setOf(PlatformAccountType.SHARED), shared, PlatformAccountType.BOT))
+        val switched = requireNotNull(switchPlatformAccountType(PlatformAccountType.entries.toSet(), shared, PlatformAccountType.BOT))
+        assertEquals(shared.rules, switched.rules)
+        assertEquals(shared.hosting, switched.hosting)
+        assertEquals(shared.persona, switched.persona)
+        assertEquals(shared, switchPlatformAccountType(PlatformAccountType.entries.toSet(), switched, PlatformAccountType.SHARED))
+        assertNull(switchPlatformAccountType(setOf(PlatformAccountType.SHARED), shared, PlatformAccountType.BOT))
     }
 
     @Test
@@ -137,9 +161,8 @@ class PlatformHostingPolicyTest {
         assertFalse(allowsFullPublicContext(restricted, route, owner))
         val reinstalled = owner.copy(installation = ToolInstallationIdentity("platform", "new"))
         assertFalse(allowsFullPublicContext(confirmed, route, reinstalled))
-        val preview = requireNotNull(previewPlatformAccountType(PlatformAccountType.entries.toSet(), confirmed, PlatformAccountType.BOT))
-        assertFalse(allowsFullPublicContext(preview.preserved, route, owner))
-        assertFalse(allowsFullPublicContext(preview.defaults, route, owner))
+        val switched = requireNotNull(switchPlatformAccountType(PlatformAccountType.entries.toSet(), confirmed, PlatformAccountType.BOT))
+        assertFalse(allowsFullPublicContext(switched, route, owner))
     }
 
     @Test

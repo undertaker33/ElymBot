@@ -612,7 +612,17 @@ internal fun QqPlatformPage(
     var failure by remember(sessionId) { mutableStateOf<PlatformUiActionResult.Rejected?>(null) }
     val plugin = connection?.pluginId ?: QqPluginId
     val qq = plugin == QqPluginId
-    val live = accountState
+    val identity = accountState?.editingAccountId to accountState?.accountId
+    var pendingHosting by remember(sessionId, accountState?.installation, identity) {
+        mutableStateOf<PlatformHostingSettings?>(null)
+    }
+    var committed by remember(sessionId, accountState?.installation, identity) {
+        mutableStateOf<PlatformAccountPolicySnapshot?>(null)
+    }
+    // A successful write can precede the policy projection. Never display an older revision in between.
+    val observed = accountState?.policy
+    val policy = committed?.takeIf { observed != null && it.revision > observed.revision } ?: observed
+    val live = accountState?.copy(policy = policy)
     val runtime = connection?.runtime
     val phase = runtime?.phase
     val active = connection?.availability == PlatformAvailability.Active && connection.enabled && sessionId != null
@@ -689,6 +699,33 @@ internal fun QqPlatformPage(
     }
     fun save(next: PlatformAccountSettings, full: Boolean = false) {
         if (live == null) return
+        if (qq && page == AccountPage.Hosting && policy != null) {
+            if (pendingHosting != null) {
+                pendingHosting = next.hosting
+                return
+            }
+            if (!current || sessionId == null || working || cancelling || !active || next.hosting == policy.settings.hosting) return
+            pendingHosting = next.hosting
+            act { id ->
+                var base: PlatformAccountPolicySnapshot = policy
+                try {
+                    // Serialize writes and coalesce taps while the previous revision is in flight.
+                    while (true) {
+                        val target = pendingHosting ?: break
+                        if (target == base.settings.hosting) break
+                        val updated = base.settings.copy(hosting = target)
+                        val result = savePlatformAccountSettings(id, live.installation, live.editingAccountId, base.revision, updated)
+                        if (result is PlatformUiActionResult.Rejected) return@act result
+                        base = PlatformAccountPolicySnapshot(base.revision + 1, updated)
+                        committed = base
+                    }
+                    PlatformUiActionResult.Completed
+                } finally {
+                    pendingHosting = null
+                }
+            }
+            return
+        }
         val first = page == AccountPage.First
         act { id ->
             val result = savePlatformAccountSettings(id, live.installation, live.editingAccountId, live.policy?.revision, next, full)
@@ -829,11 +866,15 @@ internal fun QqPlatformPage(
                             else AccountLinks(live, settings, personas, onEditRules, model) { if (enabled) page = it }
                         }
                         (screen == AccountPage.Owner || screen == AccountPage.Hosting) && live.accountId != account -> Unit
-                        else -> key(live.policy, live.ownerActorId, live.editingAccountId) {
+                        else -> key(if (qq && screen == AccountPage.Hosting) live.installation else live.policy, live.ownerActorId, live.editingAccountId) {
                             val pauseAccount = live.accountId?.takeIf {
                                 enabled && it == runtime?.accountId && phase == PlatformRuntimePhase.CONNECTED
                             }
-                            AccountEditor(screen, live, personas, plugin, !enabled, ::save, pause = pauseAccount?.let { id ->
+                            val editing = pendingHosting?.takeIf { screen == AccountPage.Hosting && interactive && active }
+                            val editorState = if (editing != null && policy != null) {
+                                live.copy(policy = policy.copy(settings = policy.settings.copy(hosting = editing)))
+                            } else live
+                            AccountEditor(screen, editorState, personas, plugin, !enabled && editing == null, ::save, pause = pauseAccount?.let { id ->
                                 { minutes ->
                                     act { session ->
                                         val result = setPlatformAccountHostingPause(session, live.installation, id, minutes)

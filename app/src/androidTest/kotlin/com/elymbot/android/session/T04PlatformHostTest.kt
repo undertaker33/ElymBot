@@ -33,6 +33,47 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class T04PlatformHostTest {
     @Test
+    fun qqHostingSwitchPersistsAndDiscardsPendingWait() = runBlocking {
+        val fixture = Fixture.create(pluginId = "qq")
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val defaults = platformAccountDefaults(PlatformAccountType.SHARED, qq = true)
+            policies.save(fixture.identity, "", null, defaults)
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "123456")
+            fixture.awaitVerified("123456")
+            var snapshot = requireNotNull(policies.read(fixture.identity, "123456"))
+            assertFalse(snapshot.settings.hosting.autoReplyEnabled)
+            val waiting = snapshot.settings.copy(rules = snapshot.settings.rules.copy(whitelistEnabled = false), hosting = snapshot.settings.hosting.copy(
+                autoReplyEnabled = true, mode = PlatformHostingMode.AFTER_TIMEOUT, replyDelayMillis = 600_000,
+            ))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "123456", snapshot.revision, waiting, false,
+            ))
+            val route = MessageRoute("qq", "private:111", "123456", "111", fixture.identity, PlatformMessageScene.PRIVATE)
+            val key = PlatformHostingKey(fixture.identity, "123456", "private:111", actorId = "111")
+            assertEquals(PlatformInboundResult.Accepted, fixture.sink().accept(fixture.envelope(route, "waiting", "WAITING")))
+            assertNotNull(policies.hosting(key, route).firstUnansweredAt)
+            snapshot = requireNotNull(policies.read(fixture.identity, "123456"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "123456", snapshot.revision,
+                snapshot.settings.copy(hosting = snapshot.settings.hosting.copy(autoReplyEnabled = false)), false,
+            ))
+            assertNull(policies.hosting(key, route).firstUnansweredAt)
+            val inbox = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                "qq", fixture.identity.instanceId, platformConversationScopeId(fixture.identity, route, false), "waiting",
+            ))
+            assertEquals("STALE", inbox.status)
+            fixture.restart()
+            snapshot = requireNotNull(policies.read(fixture.identity, "123456"))
+            assertFalse(snapshot.settings.hosting.autoReplyEnabled)
+            assertEquals(PlatformHostingMode.AFTER_TIMEOUT, snapshot.settings.hosting.mode)
+            assertEquals(600_000L, snapshot.settings.hosting.replyDelayMillis)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun qqAccountPausePersistsAndOnlyNewAutomaticMessagesResume() = runBlocking {
         val fixture = Fixture.create(pluginId = "qq")
         try {
@@ -59,7 +100,7 @@ class T04PlatformHostTest {
             val current = requireNotNull(policies.read(fixture.identity, "123456"))
             assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
                 "main", fixture.identity, "123456", current.revision,
-                current.settings.copy(hosting = current.settings.hosting.copy(mode = PlatformHostingMode.ALWAYS)), false,
+                current.settings.copy(hosting = current.settings.hosting.copy(mode = PlatformHostingMode.ALWAYS, autoReplyEnabled = true)), false,
             ))
             fixture.gateway.holdMarker = "OLD_AUTO"
             val old = source("111", "old", "OLD_AUTO")

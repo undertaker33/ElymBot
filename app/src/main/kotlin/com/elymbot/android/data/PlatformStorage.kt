@@ -335,6 +335,9 @@ interface PlatformRouteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putHostingState(state: PlatformHostingStateEntity)
 
+    @Query("UPDATE platform_hosting_states SET firstUnansweredAt = NULL WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId != 'account-pause'")
+    suspend fun clearHostingBatchTimes(plugin: String, instance: String, account: String)
+
     @Query(
         """
         SELECT inbox.receivedAtEpochMillis

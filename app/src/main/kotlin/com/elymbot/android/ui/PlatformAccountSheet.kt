@@ -58,17 +58,14 @@ internal fun AccountLine(label: Int, value: String, click: (() -> Unit)? = null)
 }
 
 @Composable
-internal fun AccountChoice(label: String, selected: Boolean, icon: Int? = null, sub: String? = null, choose: () -> Unit) {
+internal fun AccountChoice(label: String, selected: Boolean, icon: Int? = null, choose: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = if (icon == null) 53.dp else 63.dp)
         .selectable(selected, role = Role.RadioButton, onClick = choose).padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(11.dp), verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) Box(Modifier.size(34.dp).background(Soft, RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
             Icon(painterResource(icon), null, Modifier.size(18.dp), tint = Accent)
         }
-        Column(Modifier.weight(1f)) {
-            Text(label, fontSize = 14.sp, color = if (selected) Accent else Ink, fontWeight = FontWeight.Bold)
-            sub?.let { Text(it, fontSize = 12.sp, color = Muted) }
-        }
+        Text(label, Modifier.weight(1f), fontSize = 14.sp, color = if (selected) Accent else Ink, fontWeight = FontWeight.Bold)
         RadioButton(selected, null, colors = RadioButtonDefaults.colors(selectedColor = Accent, unselectedColor = Muted))
     }
 }
@@ -149,43 +146,29 @@ internal fun AccountEditor(page: AccountPage, live: PlatformAccountUiState, pers
     val name = platformDisplayName(plugin)
     val account = live.accountId
     if (page == AccountPage.First || page == AccountPage.Type) {
-        val first = page == AccountPage.First
-        var type by remember { mutableStateOf(settings?.type ?: live.supportedAccountTypes.singleOrNull()
-            ?: PlatformAccountType.SHARED.takeIf { it in live.supportedAccountTypes }) }
-        var confirm by remember { mutableStateOf<Int?>(null) }
-        Section(stringResource(R.string.pa_platform)) {
-            ListRow(name, R.drawable.elym_platform, {}, subtitle = live.editingAccountId ?: stringResource(R.string.pa_signed_out), trailing = false)
-        }
-        Section(stringResource(R.string.pa_type)) {
+        var pending by remember(live.policy) { mutableStateOf<PlatformAccountType?>(null) }
+        Section(if (settings == null) stringResource(R.string.pa_type) else name) {
             live.supportedAccountTypes.sortedBy { it == PlatformAccountType.BOT }.forEachIndexed { i, option ->
                 if (i > 0) HorizontalDivider(color = Line)
-                AccountChoice(stringResource(option.label), type == option, option.icon,
-                    stringResource(if (option == PlatformAccountType.BOT) R.string.pa_bot_sub else R.string.pa_shared_sub)) { type = option }
-            }
-        }
-        val draft = type?.let { target -> if (settings == null) platformAccountDefaults(target)
-            else previewPlatformAccountType(live.supportedAccountTypes, settings, target)?.preserved }
-        if (draft != null) {
-            val bot = draft.type == PlatformAccountType.BOT
-            Section(stringResource(if (first) R.string.pa_default_rules else R.string.pa_identity_rules)) {
-                AccountLine(R.string.pa_reply, if (first) stringResource(if (bot) R.string.pa_allowed else R.string.pa_by_host) else hostingSummary(draft))
-                HorizontalDivider(color = Line)
-                if (plugin != QqPluginId) {
-                    AccountLine(R.string.pa_after, if (bot) stringResource(R.string.pa_continue)
-                        else stringResource(R.string.pa_pause_for, draft.hosting.humanPauseMillis / 60000))
-                    HorizontalDivider(color = Line)
+                AccountChoice(stringResource(option.label), settings?.type == option, option.icon) {
+                    if (!busy && settings?.type != option) {
+                        if (settings == null) save(platformAccountDefaults(option, qq = plugin == QqPluginId), false)
+                        else pending = option
+                    }
                 }
-                AccountLine(R.string.pa_contact, stringResource(if (bot) R.string.pa_scope else R.string.pa_delegated))
             }
         }
-        Action(stringResource(if (first) R.string.pa_next else R.string.elym_save), {
-            if (draft != null && first) save(draft, false) else confirm = R.string.elym_save
-        }, primary = true, enabled = !busy && draft != null && (first || draft.type != settings?.type))
-        if (!first && draft != null && draft.type != settings?.type) Action(stringResource(R.string.pa_defaults), { confirm = R.string.pa_defaults }, enabled = !busy)
-        confirm?.let { label ->
-            val reset = label == R.string.pa_defaults
-            if (draft != null) AccountConfirmation(label, stringResource(if (reset) R.string.pa_reset_warning else R.string.pa_change_warning),
-                { confirm = null }) { save(if (reset) platformAccountDefaults(draft.type) else draft, false) }
+        pending?.let { target ->
+            if (settings != null) AccountConfirmation(
+                R.string.pa_switch_type, stringResource(
+                    if (settings.publicContext is PlatformPublicContext.FullMain) R.string.pa_switch_public_warning
+                    else R.string.pa_change_warning,
+                    stringResource(target.label),
+                ),
+                { pending = null }, confirmLabel = R.string.pa_confirm_switch,
+            ) {
+                switchPlatformAccountType(live.supportedAccountTypes, settings, target)?.let { save(it, false) }
+            }
         }
         return
     }
@@ -266,10 +249,12 @@ internal fun AccountEditor(page: AccountPage, live: PlatformAccountUiState, pers
 }
 
 @Composable
-private fun AccountConfirmation(label: Int, message: String, dismiss: () -> Unit, apply: () -> Unit) {
+private fun AccountConfirmation(
+    label: Int, message: String, dismiss: () -> Unit, confirmLabel: Int = label, apply: () -> Unit,
+) {
     ElymDialog(
         onDismissRequest = dismiss, title = stringResource(label), message = message,
-        confirmLabel = stringResource(label), onConfirm = { dismiss(); apply() }, confirmDanger = true,
+        confirmLabel = stringResource(confirmLabel), onConfirm = { dismiss(); apply() }, confirmDanger = true,
         dismissLabel = stringResource(R.string.elym_cancel), onDismissAction = dismiss,
     )
 }

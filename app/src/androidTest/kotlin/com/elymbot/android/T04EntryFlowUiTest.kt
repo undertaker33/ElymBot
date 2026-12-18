@@ -86,7 +86,6 @@ class T04EntryFlowUiTest {
         compose.onNodeWithText(install.pluginId).performScrollTo().performClick()
         tap(R.string.pa_begin)
         tap(R.string.pa_shared)
-        tap(R.string.pa_next)
         tap(R.string.pa_login)
         compose.onNodeWithText("fixture-account").assertExists()
         compose.runOnIdle { details = true }
@@ -95,6 +94,7 @@ class T04EntryFlowUiTest {
         compose.onNodeWithText(label(R.string.pa_shared)).assertExists()
         tap(R.string.pa_host_page)
         compose.onNodeWithText(label(R.string.pa_manual)).assertIsSelected()
+        compose.onNodeWithContentDescription(label(R.string.pa_idle)).assertIsOff()
     }
 
     @Test

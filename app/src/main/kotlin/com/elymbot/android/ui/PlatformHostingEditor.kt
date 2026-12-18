@@ -39,6 +39,7 @@ private val PlatformHostingMode.label get() = when (this) {
 internal fun hostingSummary(settings: PlatformAccountSettings): String {
     val host = settings.hosting
     val bot = settings.type == PlatformAccountType.BOT
+    if (!host.autoReplyEnabled) return stringResource(R.string.pa_idle)
     return when (host.mode) {
         PlatformHostingMode.MANUAL -> stringResource(if (host.manualEnabled) R.string.pa_active else R.string.pa_idle)
         PlatformHostingMode.ALWAYS -> stringResource(if (bot) R.string.pa_active else R.string.pa_always)
@@ -50,35 +51,58 @@ internal fun hostingSummary(settings: PlatformAccountSettings): String {
 @Composable
 internal fun HostingEditor(name: String, account: String?, settings: PlatformAccountSettings, qq: Boolean,
     busy: Boolean, save: (PlatformAccountSettings) -> Unit) {
-    var host by remember { mutableStateOf(settings.hosting) }
+    var draft by remember(settings.hosting) { mutableStateOf(settings.hosting) }
+    val host = if (qq) settings.hosting else draft
+    fun update(next: PlatformHostingSettings) {
+        if (qq) save(settings.copy(hosting = next)) else draft = next
+    }
     val bot = settings.type == PlatformAccountType.BOT
     var help by remember { mutableStateOf<Int?>(null) }
     Section(name) {
         ListRow(account ?: name, settings.type.icon, {}, badge = stringResource(settings.type.label), trailing = false)
     }
-    val changed = host != settings.hosting
+    val changed = !qq && host != settings.hosting
     Section(
         stringResource(R.string.pa_strategy),
         scopeBadge = if (changed) ({ Text(stringResource(R.string.pa_unsaved), color = Accent, fontSize = 13.sp) }) else null,
         helpAction = { help = if (host.mode == PlatformHostingMode.AFTER_TIMEOUT) R.string.pa_delay_help else R.string.pa_host_help },
     ) {
-        if (bot && host.mode in setOf(PlatformHostingMode.MANUAL, PlatformHostingMode.ALWAYS)) {
+        if (qq) {
+            val mode = if (host.mode == PlatformHostingMode.MANUAL) PlatformHostingMode.ALWAYS else host.mode
+            val enabled = if (host.mode == PlatformHostingMode.MANUAL) host.manualEnabled else host.autoReplyEnabled
+            Column(Modifier.padding(horizontal = 14.dp)) {
+                PolicySwitch(R.string.pa_auto, enabled, !busy) {
+                    update(host.copy(mode = mode, autoReplyEnabled = it))
+                }
+            }
+            if (enabled) {
+                Column(Modifier.padding(start = 16.dp)) {
+                    for (option in listOf(PlatformHostingMode.ALWAYS, PlatformHostingMode.TIME_WINDOW, PlatformHostingMode.AFTER_TIMEOUT)) {
+                        HorizontalDivider(color = Line)
+                        AccountChoice(stringResource(option.label), mode == option) {
+                            if (!busy && mode != option) update(host.copy(mode = option))
+                        }
+                        if (mode == option) ReplyModeControls(host, busy, ::update)
+                    }
+                }
+            }
+        } else if (bot && host.mode in setOf(PlatformHostingMode.MANUAL, PlatformHostingMode.ALWAYS)) {
             Column(Modifier.padding(horizontal = 14.dp)) {
                 PolicySwitch(R.string.pa_auto, host.mode == PlatformHostingMode.ALWAYS || host.manualEnabled, !busy) {
-                    host = host.copy(mode = if (it) PlatformHostingMode.ALWAYS else PlatformHostingMode.MANUAL, manualEnabled = it)
+                    draft = host.copy(mode = if (it) PlatformHostingMode.ALWAYS else PlatformHostingMode.MANUAL, manualEnabled = it)
                 }
             }
         } else PlatformHostingMode.entries.forEachIndexed { index, mode ->
             if (index > 0) HorizontalDivider(color = Line)
-            AccountChoice(stringResource(mode.label), host.mode == mode) { if (!busy) host = host.copy(mode = mode) }
-            if (host.mode == mode) ReplyModeControls(host, busy) { host = it }
+            AccountChoice(stringResource(mode.label), host.mode == mode) { if (!busy) draft = host.copy(mode = mode) }
+            if (host.mode == mode) ReplyModeControls(host, busy) { draft = it }
         }
     }
     if (!qq) {
         val helpText = if (bot) R.string.pa_bot_takeover_help else R.string.pa_pause_help
         Section(stringResource(R.string.pa_takeover), helpAction = { help = helpText }) {
             if (bot) AccountLine(R.string.pa_after, stringResource(R.string.pa_continue))
-            else MinutesRow(R.string.pa_suspend, host.humanPauseMillis, !busy) { host = host.copy(humanPauseMillis = it) }
+            else MinutesRow(R.string.pa_suspend, host.humanPauseMillis, !busy) { draft = host.copy(humanPauseMillis = it) }
         }
     }
     if (changed) Action(stringResource(R.string.elym_save), { save(settings.copy(hosting = host)) },
@@ -173,6 +197,7 @@ private fun ReplyModeControls(host: PlatformHostingSettings, busy: Boolean, upda
                 Sheet(label, { start = null }) {
                     var value by remember { mutableStateOf((if (from) host.windowStart else host.windowEnd).toString()) }
                     val time = runCatching { LocalTime.parse(value.trim()) }.getOrNull()
+                        ?.takeUnless { it == (if (from) host.windowEnd else host.windowStart) }
                     Field(label, value, { value = it })
                     Action(stringResource(R.string.elym_done), {
                         if (time != null) update(if (from) host.copy(windowStart = time) else host.copy(windowEnd = time))
