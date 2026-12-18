@@ -120,12 +120,16 @@
     <string name="pa_resource">Read resources</string>
     <string name="pa_private_scene">Direct chats</string>
     <string name="pa_by_host">Hosting policy</string>
-    <string name="pa_scenario">Scenario</string>
-    <string name="pa_advice">Suggestion</string>
-    <string name="pa_daily">Daily use</string>
-    <string name="pa_daily_advice">Start only the platforms you use regularly</string>
-    <string name="pa_busy">Busy groups</string>
-    <string name="pa_busy_advice">Respond only to mentions or allowed senders</string>
-    <string name="pa_heat">Device running hot</string>
-    <string name="pa_heat_advice">Pause idle platforms and frequent tasks</string>
+    <string name="pa_processor">Processor</string>
+    <string name="pa_memory">Memory</string>
+    <string name="pa_simultaneous">Suggested platforms at once</string>
+    <string name="pa_memory_gb">%1$d GB</string>
+    <string name="pa_chip_6_gen_1">Snapdragon 6 Gen 1</string>
+    <string name="pa_chip_7_plus_gen_2">Snapdragon 7+ Gen 2</string>
+    <string name="pa_chip_8_gen_2">Snapdragon 8 Gen 2</string>
+    <string name="pa_chip_8_elite_gen_5">Snapdragon 8 Elite Gen 5</string>
+    <plurals name="pa_platform_count">
+        <item quantity="one">%1$d platform</item>
+        <item quantity="other">%1$d platforms</item>
+    </plurals>
 </resources>

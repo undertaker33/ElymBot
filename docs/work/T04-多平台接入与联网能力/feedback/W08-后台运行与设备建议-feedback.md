@@ -78,3 +78,9 @@
 - 平台页右上角图标可打开按场景列出的静态建议表。空平台不显示启动控件，表内无保存操作。QqPlatformUiTest 与 T04PlatformUiTest 覆盖已选平台状态、启停反馈及中英文建议。未评测真实服务负载或实际最大并发。
 
 T04.22 按增补通过。静态核对平台页右上角操作直达 PlatformPerformanceSheet，三个场景均为静态文字。结合六会话及平台页合成用例，原设备建议与预算编辑验收已由本轮替代。群队列的旧准入夹具单独在 W04 核验。
+
+### R6 性能建议表设备复验（2026-12-18）
+
+T04.22 按本轮增补保持通过。平台右上角进入性能建议表，三列为处理器、内存和建议同时开启的平台数。静态核对 PlatformPerformanceSheet.kt 只按固定资源显示四档建议，未读取设备状态、估算、保存预算或限制并发。表格内容取代 R5 场景表，原预算清理及独立会话回归证据仍适用。
+
+真机隔离仪器条件见 W09 同轮记录。T04PlatformUiTest 6/6，含中英文列名和行值。QqPlatformUiTest#emptyPlatformListShowsAdviceWithoutLaunchControls 验证右上角入口、空列表无启动控件和表内无保存操作。使用 accountScreen=performance 分别在浅色和 accountDark=true 下复跑，三列四行清晰，未见截断。静态建议不代表设备实际负载实测。

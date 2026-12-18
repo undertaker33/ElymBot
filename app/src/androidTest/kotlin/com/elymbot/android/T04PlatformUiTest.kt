@@ -244,9 +244,20 @@ class T04PlatformUiTest {
                 PlatformPerformanceSheet {}
             }
         }
-        for (label in listOf(R.string.pa_scenario, R.string.pa_advice, R.string.pa_daily_advice,
-            R.string.pa_busy_advice, R.string.pa_heat_advice)) {
+        for (label in listOf(R.string.pa_processor, R.string.pa_memory, R.string.pa_simultaneous)) {
             compose.onNodeWithText(resources.getString(label), useUnmergedTree = true).assertExists()
+        }
+        for ((processor, gb, count) in listOf(
+            Triple(R.string.pa_chip_6_gen_1, 6, 1),
+            Triple(R.string.pa_chip_7_plus_gen_2, 8, 2),
+            Triple(R.string.pa_chip_8_gen_2, 12, 3),
+            Triple(R.string.pa_chip_8_elite_gen_5, 16, 6),
+        )) {
+            compose.onNode(
+                hasText(resources.getString(processor)) and
+                    hasText(resources.getString(R.string.pa_memory_gb, gb)) and
+                    hasText(resources.getQuantityString(R.plurals.pa_platform_count, count, count)),
+            ).assertExists()
         }
         compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
     }

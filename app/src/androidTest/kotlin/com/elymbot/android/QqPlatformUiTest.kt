@@ -190,6 +190,38 @@ class QqPlatformUiTest {
     }
 
     @Test
+    fun reconnectShowsFullServiceCardBeforeProgressArrives() {
+        val done = CompletableDeferred<Unit>()
+        val live = qqAccount().connectedFixture()
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val model = ElymBotViewModel(object : ElymBotUiService by origin {
+                override suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
+                    done.await()
+                    return PlatformUiActionResult.Completed
+                }
+            })
+            activity.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active,
+                        live.runtime), current = true, back = {}, onPlugins = null, accountState = live)
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.pa_reconnect)).performScrollTo().performClick()
+        try {
+            compose.onNodeWithText(label(R.string.elym_qq_stage_starting_guest)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_qq_startup_notice_foreground)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_cancel)).assertIsEnabled()
+            compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)).assertIsDisplayed()
+            compose.onNodeWithText("%", substring = true).assertDoesNotExist()
+        } finally {
+            done.complete(Unit)
+        }
+        compose.onNodeWithText(label(R.string.pa_reconnect)).assertIsEnabled()
+    }
+
+    @Test
     fun completedStartWithoutRuntimeUpdateRestoresRetry() {
         compose.activityRule.scenario.onActivity { activity ->
             val origin = (activity.application as ElymBotApplication).uiService
@@ -940,10 +972,11 @@ class QqPlatformUiTest {
 
     @Test
     fun emptyPlatformListShowsAdviceWithoutLaunchControls() {
+        val args = androidx.test.platform.app.InstrumentationRegistry.getArguments()
         compose.activityRule.scenario.onActivity { activity ->
             val model = ElymBotViewModel((activity.application as ElymBotApplication).uiService)
             activity.setContent {
-                ElymBotTheme(dark = false, reducedMotion = true) {
+                ElymBotTheme(dark = args.getString("accountDark") == "true", reducedMotion = true) {
                     androidx.compose.material3.Surface(
                         androidx.compose.ui.Modifier.safeDrawingPadding(), color = com.elymbot.android.ui.Paper,
                     ) {
@@ -959,9 +992,9 @@ class QqPlatformUiTest {
         compose.onNodeWithContentDescription(label(R.string.elym_platform_pick_desc)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.pa_performance)).assertDoesNotExist()
         compose.onNodeWithContentDescription(label(R.string.pa_performance)).performClick()
-        compose.onNodeWithText(label(R.string.pa_daily_advice), useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.pa_chip_8_elite_gen_5), useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_save)).assertDoesNotExist()
-        if (androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("accountScreen") == "performance") {
+        if (args.getString("accountScreen") == "performance") {
             android.os.SystemClock.sleep(6000)
         }
     }
@@ -1089,11 +1122,24 @@ class QqPlatformUiTest {
             compose.onNodeWithText(label(R.string.pa_start)).assertDoesNotExist()
             compose.onNodeWithText(label(R.string.elym_cancel)).assertIsEnabled()
         }
+        fun serviceStage() {
+            compose.onNodeWithText(label(R.string.elym_qq_stage_starting_guest)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.elym_qq_startup_notice_foreground)).assertIsDisplayed()
+        }
+        fun cancelBounds() = compose.onNodeWithText(label(R.string.elym_cancel)).fetchSemanticsNode().boundsInRoot
         loading()
+        serviceStage()
+        val initialCancel = cancelBounds()
+        val initialBar = compose.onNode(meter).fetchSemanticsNode()
+        val barCenter = initialBar.boundsInRoot.center
+        assertEquals(androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate,
+            initialBar.config[SemanticsProperties.ProgressBarRangeInfo])
+        compose.onNodeWithText("%", substring = true).assertDoesNotExist()
         show("loading")
         for (phase in listOf(PlatformRuntimePhase.PREPARING, PlatformRuntimePhase.STARTING, PlatformRuntimePhase.CONNECTING)) {
             compose.runOnIdle { account.value = account.value.copy(runtime = PlatformRuntimeState(phase)) }
             loading()
+            if (phase == PlatformRuntimePhase.STARTING) serviceStage()
             val notice = if (phase == PlatformRuntimePhase.CONNECTING) R.string.elym_qq_startup_notice_connecting
                 else R.string.elym_qq_startup_notice_foreground
             compose.onNodeWithText(label(notice)).assertIsDisplayed()
@@ -1103,6 +1149,9 @@ class QqPlatformUiTest {
         }
         loading()
         compose.onNodeWithText(compose.activity.getString(R.string.elym_progress_approx_percent, 45)).assertIsDisplayed()
+        serviceStage()
+        assertEquals(initialCancel, cancelBounds())
+        assertEquals(barCenter, compose.onNode(meter).fetchSemanticsNode().boundsInRoot.center)
         show("starting")
         ready.complete(Unit)
         compose.onNode(meter).assertDoesNotExist()

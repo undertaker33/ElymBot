@@ -231,3 +231,19 @@
 T04.23 保持合成验收通过。选型、默认值与完整模式风险确认、权限撤销和缺少配置状态结合前轮证据。静态核对重连操作调用 launchPlatform 的重连分支，与启动共用登录状态及卡片；本轮真机验证状态转换、单卡与取消，未执行真实 QQ 重连。背景标题裁切限于空平台合成容器，正式平台入口标题完整。
 
 性能表补图已完成。仪器包 76D44DF2DE6B 为合成空平台容器增加系统栏安全边距后，按 performance 参数复验通过，重拍确认背景平台标题完整，建议表仍仅展示场景和建议。
+
+## T04.23 R6 首帧与性能建议表
+
+R5 在尚无启动投影时提前返回，仅画进度条和取消。R6 启动及重连从首帧显示「正在启动 QQ 服务」和前台提醒，沿用同一条进度，百分比按运行态原位更新。准备、连接阶段显示各自状态，其他平台使用通用文案。右上角性能建议改为处理器、内存与建议同时开启的平台数，取代 R5 场景表。四行是静态建议，未实测设备容量，不读取硬件或限制并发。
+
+合成取证沿用 `QqPlatformUiTest#syntheticAccountPages` 的 `accountScreen=loading` 和 `accountScreen=starting`，比较进度及取消按钮位置。重连等待见 `reconnectShowsFullServiceCardBeforeProgressArrives`。性能表由 `QqPlatformUiTest#emptyPlatformListShowsAdviceWithoutLaunchControls` 的 `accountScreen=performance` 打开。截图参数可加 `accountDark=true`。中英文表头和行值由 `T04PlatformUiTest#adviceInChinese`、`adviceInEnglish` 核对。
+
+离线执行 `gradlew.bat --offline :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --tests "*PlatformUiLogicTest"`，双包构建通过，JVM 页面逻辑 13/13 通过。双语资源键一致，文档链接、围栏及改动空白检查通过。设备和真实服务另行验收。
+
+### R6 首次加载与重连复验（2026-12-18）
+
+魅族 20 Pro、Flyme Android 16，新建独立次用户后仅对其关闭自动旋转并固定竖屏，切入回读两项为 0、窗口 ROTATION_0。普通 Debug 和仪器 APK 的 SHA-256 前缀为 B3872DA3217B、64493C1BA2C0。沿用 W10 分用户仪器命令。中断恢复时复用原临时用户及已装双包。恢复后首跑 QQ 22 项中 8 项失败，发现锁屏遮挡且 Compose 层级不可见。解除临时用户锁屏后整组复跑 QqPlatformUiTest 22/22，T04PlatformUiTest 6/6，均无跳过。
+
+T04.23 合成验收保持通过。reconnectShowsFullServiceCardBeforeProgressArrives 覆盖重连早期状态。syntheticAccountPages 的 loading 和 starting 分别取图复核，等待阶段已有「正在启动 QQ 服务」、前台提醒和可用的取消按钮，进度为不确定状态，无百分比。注入 45% 后在同一卡片原位更新，测试断言进度条中心与取消按钮边界一致。性能表结果见 W08。本轮仅在合成普通应用前台保留裁去系统栏的预览，未操作真实 QQ，未取扫码画面。
+
+已清除并卸载两个测试包，切回原用户并等待删除临时用户成功。复查用户总数恢复为 2，无临时用户或所属进程，原用户未安装 ElymBot，系统仅保留原有 Stable 4 和 Alpha 8 记录。

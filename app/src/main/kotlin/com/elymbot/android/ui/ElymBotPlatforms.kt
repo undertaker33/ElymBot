@@ -158,7 +158,7 @@ internal fun PlatformPage(
                                         if (conn.pluginId == QqPluginId) onQq() else selectedAccount = conn.pluginId
                                     },
                                     subtitle = if (startingRuntime != null) {
-                                        stringResource(startingRuntime.startupLabelRes())
+                                        stringResource(startingRuntime.startupLabelRes(conn.pluginId == QqPluginId))
                                     } else {
                                         conn.displayAccount(qqAccount) ?: if (conn.availability == PlatformAvailability.Active &&
                                             (conn.pluginId != QqPluginId || qqAccount?.policy == null)) stringResource(R.string.pa_first) else null
@@ -891,21 +891,23 @@ private fun QqLoginQr(challenge: PlatformLoginChallenge, modifier: Modifier = Mo
 @Composable
 private fun PlatformStartupProgress(runtime: PlatformRuntimeState?, qq: Boolean) {
     val percent = runtime?.progressPercent?.coerceIn(0, 100)
+    val stage = runtime.startupLabelRes(qq)
     PlatformCompactStartupBar(
         percent,
         Modifier.fillMaxWidth().semanticsLabel(stringResource(R.string.elym_platform_loading)),
     )
-    if (runtime == null) return
     Row(
         Modifier.fillMaxWidth().padding(top = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(stringResource(runtime.startupLabelRes()), Modifier.weight(1f), color = Ink,
+        Text(stringResource(stage), Modifier.weight(3f), color = Ink,
             fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        if (percent != null) {
-            Text(stringResource(R.string.elym_progress_approx_percent, percent), color = Accent,
-                fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+            if (percent != null) {
+                Text(stringResource(R.string.elym_progress_approx_percent, percent), color = Accent,
+                    fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
         }
     }
     if (qq) {
@@ -964,17 +966,17 @@ internal fun PlatformRuntimeState.isShowingStartupProgress(): Boolean =
         phase == PlatformRuntimePhase.STARTING ||
         phase == PlatformRuntimePhase.CONNECTING
 
-internal fun PlatformRuntimeState.startupLabelRes(): Int {
-    return startupStage?.labelRes ?: when (phase) {
+internal fun PlatformRuntimeState?.startupLabelRes(qq: Boolean = true): Int {
+    if (!qq) return this?.phase?.platformLabel ?: R.string.elym_platform_starting
+    return this?.startupStage?.labelRes ?: when (this?.phase) {
         PlatformRuntimePhase.PREPARING -> R.string.elym_qq_preparing
-        PlatformRuntimePhase.STARTING -> R.string.elym_qq_starting
         PlatformRuntimePhase.CONNECTING -> R.string.elym_qq_connecting
-        else -> R.string.elym_qq_starting
+        else -> R.string.elym_qq_stage_starting_guest
     }
 }
 
-internal fun PlatformRuntimeState.startupNoticeRes(): Int {
-    return if (phase == PlatformRuntimePhase.CONNECTING) {
+internal fun PlatformRuntimeState?.startupNoticeRes(): Int {
+    return if (this?.phase == PlatformRuntimePhase.CONNECTING) {
         R.string.elym_qq_startup_notice_connecting
     } else {
         R.string.elym_qq_startup_notice_foreground
