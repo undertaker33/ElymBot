@@ -21,7 +21,7 @@
 
 ## 产品与架构
 
-- [功能简表](product/ElymBot-功能简表.md)区分公开发行、T04 候选与后续计划。
+- [功能简表](product/ElymBot-功能简表.md)按 [Stable v0.3.0 交付范围](product/ElymBot-功能简表.md#t03-交付范围)与[未发布的 T04 候选](product/ElymBot-功能简表.md#t04-开发与验收范围)分别说明。升级前请查阅 [Stable 旧聊天存储清除范围](../updates/stable/v0.3.0/CHANGELOG.md)。
 - [重构前功能盘点](product/ElymBot-重构前功能盘点.md)第五节记录 D01–D16。
 - [Minimal Core 设计](architecture/ElymBot-Minimal-Core设计.md)说明 Agent、会话、上下文和插件的运行边界。
 - [代码组织](architecture/ElymBot-代码组织.md)说明 App、Core 和插件如何划分源码与构建依赖。

@@ -23,13 +23,12 @@
 | --- | --- | --- | --- |
 | T01 | [Core 和基础 App 重构](work/archive/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `archived` | 2026-11-22 实体设备验收通过。[Checklist](work/archive/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) · [交付回顾与补验边界](work/archive/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭) |
 | T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `archived` | 2026-12-05 结项，PR #2、#3 先后合入。[验收汇总](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#2026-12-05--发布后-checklist-证据对照) · [Stable 发行](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#2026-12-05--stable-双源发布) |
-| T03 | [会话运行可靠性与诊断](work/archive/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `archived` | 2026-12-16 [实施进度与证据](#t03-实施进度) |
+| T03 | [会话运行可靠性与诊断](work/archive/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `archived` | 2026-12-17 [实施进度与证据](#t03-实施进度) |
 | T04 | [多平台接入与联网能力](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md) | `not_implemented` | 实施与验收进行中。napcatqq 真实联验因 QQ 安全中心风险设备下线提醒暂停，跨端识别与同步未验证。[Tasks](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-tasks.md) · [Checklist](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-checklist.md) · [W11](work/T04-多平台接入与联网能力/feedback/W11-NapCat QQ接入-feedback.md) |
 
 ### T03 实施进度
 
-
-Stable `0.3.0`（`versionCode=9`）包含两页首次配置引导，完成范围与现场证据见 [W07](work/archive/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#首次配置两步引导)。正式发行信息见下方发布表。
+T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 已完成 36/36 并归档。Stable `0.3.0` 的同轮控制、上下文压缩、工具权限、QQ 恢复、定时管理、通知与诊断见[功能简表](product/ElymBot-功能简表.md#t03-交付范围)。首次配置两步引导见 [W07](work/archive/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#首次配置两步引导)。正式发行信息见下方发布表。
 
 [W07 集成与分批验收记录](work/archive/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) · [Alpha.3 候选验收](work/archive/T03-会话运行可靠性与诊断/feedback/W07-A3-候选验收-feedback.md) · [Alpha.3 同轮控制界面复验](work/archive/T03-会话运行可靠性与诊断/feedback/W06-A3-同轮控制-feedback.md)
 
@@ -39,6 +38,8 @@ Stable `0.3.0`（`versionCode=9`）包含两页首次配置引导，完成范围
 | --- | --- |
 | Stable | [v0.3.0](../updates/stable/v0.3.0/CHANGELOG.md)（`versionCode=9`）已双源发布，QQ 与定时任务插件均为 0.2.0，最小宿主 code 9。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) |
 | Alpha | 当前为 [v0.3.0-alpha.3](../updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)（`versionCode=8`），2026-12-16 已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.3) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.3) 发布。QQ 为 0.2.0-alpha.2，定时任务为 0.2.0-alpha.1。最新双源签名索引已核验，两端内容一致。 |
+
+从旧聊天存储版本覆盖升级会清除历史、摘要、检查点及历史附件引用，升级前请另存重要内容。保留项见 [Stable 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。
 
 早期 `v0.2.0-alpha.1` 试制包沿用旧包名。安装与升级配对见[发布与签名规则](rules/发布与签名规则.md#app-内更新验收配对)。
 

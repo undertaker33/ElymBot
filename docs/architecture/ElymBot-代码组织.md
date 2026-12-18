@@ -4,9 +4,9 @@ Core 与各插件保持物理隔离。当前 Gradle 包含 `:app`、`:core`、`:
 
 ## 当前模块与运行接线
 
-当前构建入口以 [`settings.gradle.kts`](../../settings.gradle.kts) 为准：App 通过 `implementation(project(":core"))` 依赖 Core；QQ 与定时任务是 Android library 插件模块，通过宿主契约接入，不作为 App 的 Gradle 实现依赖。App 的 [`ElymBotApplication`](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。插件包经宿主校验后由运行时加载器激活。
+当前构建入口以 [`settings.gradle.kts`](../../settings.gradle.kts) 为准：App 通过 `implementation(project(":core"))` 依赖 Core；napcatqq、定时任务和联网均为 Android library 插件模块，通过宿主契约接入，不作为 App 的 Gradle 实现依赖。App 的 [`ElymBotApplication`](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。插件包经宿主校验后由运行时加载器激活。
 
-当前源码包含 napcatqq、定时任务和联网插件。napcatqq 保留 `qq` 技术身份与模块目录。语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人属于后续能力。插件源码接线与签名构建的证据见 T04，设备安装与运行按各自验收记录核对。
+[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 随版本提供 QQ 与定时任务插件。联网插件属于 T04 候选。napcatqq 保留 `qq` 技术身份与模块目录。语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人属于后续能力。插件源码接线与签名构建的证据见 T04，设备安装与运行按各自验收记录核对。
 
 ## 先按职责定位，再看职责内部的分层
 
@@ -29,7 +29,7 @@ docs/                      产品决定、设计与工程说明
 插件的 `prepare` 只构造运行句柄和读取已有配置。候选可能加载失败、被取消或被宿主拒绝，因此准备阶段不得修改安装数据、登录状态或外部资源。持久化修订号、配置写入和资源启动须放在宿主激活后的显式操作中。宿主负责创建隔离的数据目录，更新失败时保留原安装与运行身份。
 
 - **源码边界。** 每个插件使用自己的 `plugins/<插件标识>/`。Core 不引用具体插件，插件之间不直接依赖彼此的实现。插件与宿主之间只通过实际接入需要的契约交互。
-- **编译边界。** 当前每个已接入插件都有独立的 Gradle 模块和签名插件制品；App 依赖 Core，并装配通用插件加载入口，不以 Gradle 依赖打包 QQ 或定时任务的实现。插件模块通过 Core 公共契约与宿主交互。模块内部优先收窄可见性，只有真实跨模块使用的类型才成为契约。
+- **编译边界。** 当前每个已接入插件都有独立的 Gradle 模块和签名插件制品；App 依赖 Core，并装配通用插件加载入口，基础 APK 不打包这三个插件的实现和专用资源。插件模块通过 Core 公共契约与宿主交互。模块内部优先收窄可见性，只有真实跨模块使用的类型才成为契约。
 - **拆分粒度。** `agent/`、`context/`、`model/` 可先作为 Core 内部的 Kotlin 包。需要强制依赖方向、独立构建或隔离平台依赖时，再升级成 Gradle 子模块。小功能也可先放在所属功能的包里。
 - **交付边界。** 先安装基础 APK，再按需安装和删除插件。App 包含通用插件分发、校验与动态加载宿主；各插件独立签名为 `.elymbot-plugin` 包，AAR 仅用于构建验证。napcatqq 所需的 Ubuntu rootfs、Linux QQ、NapCat 和运行附件按发行配置提供。宿主按安装身份以 `DexClassLoader` 加载插件代码。
 
