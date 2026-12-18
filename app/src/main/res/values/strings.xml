@@ -18,7 +18,7 @@
     <string name="elym_about_browser_unavailable">没有可打开此链接的应用</string>
     <string name="elym_platform_loading">正在读取平台</string>
     <string name="elym_platform_find_plugins">查找插件</string>
-    <string name="elym_faq_open_qq">打开 QQ 配置</string>
+    <string name="elym_faq_open_qq">打开 napcatqq 配置</string>
     <string name="elym_qq_account_connection">账号与连接</string>
     <string name="elym_qq_account">QQ %1$s</string>
     <string name="elym_qq_signed_out">未登录 QQ</string>
@@ -110,6 +110,7 @@
     <string name="elym_plugin_update_available">可更新</string>
     <string name="elym_plugin_update_badge">有可用更新</string>
     <string name="elym_update_badge">发现新版本</string>
+    <string name="elym_channel_qq">QQ</string>
     <string name="elym_channel_qq_group">QQ 群</string>
     <string name="elym_channel_qq_private">QQ 私聊</string>
     <string name="elym_external_conversation">外部会话</string>
@@ -279,7 +280,7 @@
     <string name="elym_plugin_requires_app_version">需要应用 %1$s</string>
     <string name="elym_plugin_version_option_with_size">v%1$s · %2$s</string>
     <string name="elym_plugin_qq_risk_title">风险提示</string>
-    <string name="elym_plugin_qq_risk_message">QQ 插件基于非官方协议接入，使用过程中可能触发账号安全风控，导致限制登录、功能受限或封号。请谨慎使用，建议优先使用备用账号。</string>
+    <string name="elym_plugin_qq_risk_message">napcatqq 插件基于非官方协议接入，使用过程中可能触发账号安全风控，导致限制登录、功能受限或封号。请谨慎使用，建议优先使用备用账号。</string>
     <string name="elym_plugin_qq_risk_acknowledge">我已知晓</string>
     <string name="elym_chat_weekday_monday">星期一</string>
     <string name="elym_chat_weekday_tuesday">星期二</string>

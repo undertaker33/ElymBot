@@ -48,7 +48,7 @@
     <string name="elym_command_compact_failed_commit">保存压缩摘要失败。</string>
     <string name="elym_command_compact_cancelled">压缩已停止。</string>
     <string name="elym_command_status_phase_compacting">正在压缩</string>
-    <string name="elym_command_help_qq">QQ 插件管理命令（仅 QQ 侧管理员可用）：\n/op &lt;QQ号&gt;：添加管理员。\n/deop &lt;QQ号&gt;：移除管理员。\n/wl &lt;目标&gt;：添加白名单（QQ号、群号或 群号_群员号）。\n/dwl &lt;目标&gt;：移除白名单。</string>
+    <string name="elym_command_help_qq">napcatqq 插件管理命令（仅 QQ 侧管理员可用）：\n/op &lt;QQ号&gt;：添加管理员。\n/deop &lt;QQ号&gt;：移除管理员。\n/wl &lt;目标&gt;：添加白名单（QQ号、群号或 群号_群员号）。\n/dwl &lt;目标&gt;：移除白名单。</string>
     <string name="elym_command_status">状态</string>
     <string name="elym_command_status_report">运行状态：%1$s\n文本模型：%2$s\n人格：%3$s\n上下文估算：%4$s\n压缩：%5$s\n摘要覆盖：%6$s\n当前检查点：%7$s</string>
     <string name="elym_command_status_phase_idle">空闲</string>
@@ -266,8 +266,8 @@
     <string name="elym_faq_checkpoints_answer">发送 /mark 可创建检查点，发送 /reset 可回到当前检查点，发送 /checkpoint 可列出检查点或按编号恢复（如 /checkpoint 1）。回退会删除当前会话中对应检查点之后的聊天记录和后续检查点。</string>
     <string name="elym_faq_plugins_question">安装后在哪里管理插件？</string>
     <string name="elym_faq_plugins_answer">在插件页切换到「已安装」，可查看版本与启用状态。打开插件详情可停用或启用插件，并查看版本与兼容状态。</string>
-    <string name="elym_faq_qq_question">在哪里进行 QQ 首次配置？</string>
-    <string name="elym_faq_qq_answer">启用 QQ 插件后，从底栏「平台」进入 QQ，选择「启动 QQ」，出现二维码时用手机 QQ 扫码。连接后可绑定当前账号与指定联系人的私聊以共享主会话。在「接入规则」中配置群聊权限。默认情况下，符合接入规则的群消息仅 @ 机器人也可触发回复。</string>
+    <string name="elym_faq_qq_question">在哪里进行 napcatqq 首次配置？</string>
+    <string name="elym_faq_qq_answer">启用 napcatqq 插件后，在「平台」打开 napcatqq。首次选择账号类型后进入登录，出现二维码时用手机 QQ 扫码。共享账号直接使用登录账号，Bot 专属账号可在「我的账号」绑定本人 QQ。群聊权限在「消息规则」中设置。</string>
     <string name="elym_faq_tasks_question">在哪里创建定时任务？</string>
     <string name="elym_faq_tasks_answer">打开 App 主会话的菜单，进入「定时任务」，点击「新建任务」。打开任务后可选择「立即运行」。</string>
     <string name="elym_guide_title">首次配置</string>
@@ -381,7 +381,7 @@
     <string name="elym_plugins_network_error">无法连接插件目录</string>
     <string name="elym_plugins_directory_invalid">插件目录校验失败</string>
     <string name="elym_plugins_directory_missing">未找到插件目录</string>
-    <string name="elym_plugin_qq">QQ</string>
+    <string name="elym_plugin_qq">napcatqq</string>
     <string name="elym_plugin_version">版本 %1$s</string>
     <string name="elym_plugin_publisher">发布者 %1$s</string>
     <string name="elym_plugin_incompatible">不兼容</string>

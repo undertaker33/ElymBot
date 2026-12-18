@@ -46,7 +46,7 @@
     <string name="qq_type_required">请先选择账号类型</string>
     <string name="qq_reply_hosting">人工代回复与托管</string>
     <string name="qq_commands_enabled">响应命令</string>
-    <string name="pa_qq">NapCat QQ</string>
+    <string name="pa_qq">@string/elym_plugin_qq</string>
     <string name="pa_first">首次登录</string>
     <string name="pa_host_page">托管设置</string>
     <string name="pa_persona_page">默认人格</string>

@@ -152,7 +152,7 @@ class QqPlatformUiTest {
 
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
         compose.onNode(tab and hasText(label(R.string.elym_platform))).performClick()
-        compose.onNodeWithText(label(R.string.pa_qq)).assertIsDisplayed()
+        compose.onNodeWithText("napcatqq").assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_no_platforms)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.elym_platform_find_plugins)).assertDoesNotExist()
         compose.onNodeWithText(label(R.string.elym_guide_activate_persona)).performClick()

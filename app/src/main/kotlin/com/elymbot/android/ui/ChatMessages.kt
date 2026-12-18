@@ -343,7 +343,7 @@ private fun deliveryStatusLabelRes(status: ChatDeliveryStatus): Int? = when (sta
 private fun deliveryTargetPlatformLabel(channelId: String?, accountId: String?, conversationId: String?): String {
     val platform = when {
         channelId == null -> stringResource(R.string.elym_reply_target_app)
-        channelId.equals("qq", ignoreCase = true) -> stringResource(R.string.elym_plugin_qq)
+        channelId.equals("qq", ignoreCase = true) -> stringResource(R.string.elym_channel_qq)
         else -> channelId
     }
     return if (channelId == null) platform else listOfNotNull(platform, accountId, conversationId).joinToString(" · ")

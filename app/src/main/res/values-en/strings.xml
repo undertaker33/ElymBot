@@ -27,8 +27,8 @@
     <string name="elym_faq_open_models">Open model settings</string>
     <string name="elym_faq_plugins_question">Where can I manage installed plugins?</string>
     <string name="elym_faq_plugins_answer">Switch to Installed on the Plugins page to see versions and which plugins are enabled. Open plugin details to disable or enable a plugin, and inspect versions and compatibility.</string>
-    <string name="elym_faq_qq_question">Where do I set up QQ?</string>
-    <string name="elym_faq_qq_answer">Enable the QQ plugin, then open QQ from Platforms in the bottom bar. Choose Start QQ and scan the code with QQ on your phone when prompted. After connecting, bind a direct chat between this account and a chosen contact to share the main conversation. Set group chat access in Connection rules. By default, an allowed group message that only mentions the bot can trigger a reply.</string>
+    <string name="elym_faq_qq_question">Where do I set up napcatqq?</string>
+    <string name="elym_faq_qq_answer">Enable the napcatqq plugin and open napcatqq under Platforms. Choose an account type to sign in. If a QR code appears, scan it with QQ on your phone. Shared accounts use the signed-in account. For a dedicated bot, link your own QQ account under My account. Set group permissions under Message rules.</string>
     <string name="elym_faq_tasks_question">Where do I create scheduled tasks?</string>
     <string name="elym_faq_tasks_answer">Open the menu in the main app conversation and choose Scheduled tasks. Select New task to create one. Open a task and choose Run now.</string>
     <string name="elym_guide_title">First-time setup</string>
@@ -144,7 +144,7 @@
     <string name="elym_plugins_network_error">Could not reach the plugin directory</string>
     <string name="elym_plugins_directory_invalid">Plugin directory verification failed</string>
     <string name="elym_plugins_directory_missing">Plugin directory unavailable</string>
-    <string name="elym_plugin_qq">QQ</string>
+    <string name="elym_plugin_qq">napcatqq</string>
     <string name="elym_plugin_version">Version %1$s</string>
     <string name="elym_plugin_publisher">Publisher %1$s</string>
     <string name="elym_plugin_incompatible">Incompatible</string>
@@ -164,7 +164,7 @@
     <string name="elym_faq_open_plugins">View installed plugins</string>
     <string name="elym_platform_loading">Loading platforms</string>
     <string name="elym_platform_find_plugins">Find plugins</string>
-    <string name="elym_faq_open_qq">Open QQ settings</string>
+    <string name="elym_faq_open_qq">Open napcatqq settings</string>
     <string name="elym_qq_account_connection">Account and connection</string>
     <string name="elym_qq_account">QQ %1$s</string>
     <string name="elym_qq_signed_out">Signed out of QQ</string>
@@ -258,6 +258,7 @@
     <string name="elym_plugin_update_available">Update available</string>
     <string name="elym_plugin_update_badge">Updates available</string>
     <string name="elym_update_badge">Update available</string>
+    <string name="elym_channel_qq">QQ</string>
     <string name="elym_channel_qq_group">QQ group</string>
     <string name="elym_channel_qq_private">QQ direct</string>
     <string name="elym_external_conversation">External conversation</string>
@@ -427,7 +428,7 @@
     <string name="elym_plugin_requires_app_version">Requires App %1$s</string>
     <string name="elym_plugin_version_option_with_size">v%1$s · %2$s</string>
     <string name="elym_plugin_qq_risk_title">Risk notice</string>
-    <string name="elym_plugin_qq_risk_message">The QQ plugin connects through an unofficial protocol. Using it may trigger account security checks, leading to sign-in restrictions, limited features, or account suspension. Use with caution—an alternate account is recommended.</string>
+    <string name="elym_plugin_qq_risk_message">The napcatqq plugin connects through an unofficial protocol. Using it may trigger account security checks, leading to sign-in restrictions, limited features, or account suspension. Use with caution—an alternate account is recommended.</string>
     <string name="elym_plugin_qq_risk_acknowledge">I understand</string>
     <string name="elym_chat_weekday_monday">Monday</string>
     <string name="elym_chat_weekday_tuesday">Tuesday</string>

@@ -46,7 +46,7 @@
     <string name="qq_type_required">Select an account type first</string>
     <string name="qq_reply_hosting">Manual reply and hosting</string>
     <string name="qq_commands_enabled">Respond to commands</string>
-    <string name="pa_qq">NapCat QQ</string>
+    <string name="pa_qq">@string/elym_plugin_qq</string>
     <string name="pa_first">First login</string>
     <string name="pa_host_page">Hosting settings</string>
     <string name="pa_persona_page">Default persona</string>

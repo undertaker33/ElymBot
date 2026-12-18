@@ -313,3 +313,7 @@ QqPlatformUiTest#ownerPickerTracksIncomingPrivateRoutesAndDropsStaleSelection �
 沿用 W04 本轮双包及临时用户。QqPlatformUiTest 27/27、T04PlatformUiTest 6/6、T04EntryFlowUiTest 首轮 3/4。最后一组的 platformRequiresSelectionBeforeStartAndPluginDetailsReadBackSamePolicy 第 96 行将非 QQ 共享平台按 QQ 的自动回复文字查找，单跑复现。应用不变，仅更新仪器包至 C95725654DE3，恢复非 QQ 手动模式及关闭状态检查后单项 1/1。含 W04 宿主组首轮 59/60，复验后所选 60 项均通过。
 
 QqPlatformUiTest#syntheticAccountPages 分别使用 accountScreen 的 first、type、typeConfirm、sharedManual、sharedAlways、sharedWindow、sharedHosting、hosting 运行并取图，八次均通过。首次点选类型进入合成登录流程，后续切换单次确认，取消保留原类型。共享账号关闭时收起策略，开启后始终回复、指定时段和等待后回复互斥。关闭重开保留原选择，Bot 专属也显示同组策略。结合延迟保存、失败回退和权限收紧提示断言，T04.23 本轮增补在合成界面范围通过。未登录真实账号，未执行外部发送。仅在普通合成应用前台留存不含系统栏的预览。已清除并卸载普通测试双包，临时用户短时保留供后续隔离验证。
+
+### napcatqq 展示名
+
+平台与插件入口共用 napcatqq 展示名，聊天渠道保留 QQ，技术标识仍为 `qq`。同步中英文帮助、风险提示与首次登录 FAQ。平台和插件列表仪器断言改为核对精确小写名称。PlatformUiLogicTest 13/13，`:app:compileDebugAndroidTestKotlin` 通过，FAQ 最终文案经 `:app:processDebugResources` 验证。以上未运行设备断言。

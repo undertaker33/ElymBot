@@ -56,7 +56,7 @@ val stableVersionPropertiesWereSupplied = listOf(
     "elymbotStableVersionCode",
 ).any { providers.gradleProperty(it).isPresent }
 val elymbotAlphaBaseVersionName = providers.gradleProperty("elymbotAlphaBaseVersionName")
-    .orElse("0.2.0")
+    .orElse("0.4.0")
     .get()
     .trim()
     .takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
@@ -64,11 +64,11 @@ val elymbotAlphaBaseVersionName = providers.gradleProperty("elymbotAlphaBaseVers
 if (!stableVersionNamePattern.matches(elymbotAlphaBaseVersionName)) {
     throw GradleException("elymbotAlphaBaseVersionName must be a pure x.y.z version.")
 }
-val elymbotAlphaSequence = providers.gradleProperty("elymbotAlphaSequence").orElse("2").get().trim().let { value ->
+val elymbotAlphaSequence = providers.gradleProperty("elymbotAlphaSequence").orElse("1").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotAlphaSequence must be a positive integer.")
 }
-val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orElse("3").get().trim().let { value ->
+val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orElse("9").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotAlphaVersionCode must be a positive integer.")
 }
