@@ -17,11 +17,11 @@
 | [能力欠账](OutstandingDebtList.md) | 工作包因后置依赖而明确暂缓的事项 |
 | [重构待办清单](重构待办清单.md) | F001–F059 的新版状态及新旧行为差异 |
 | [工作记录](records/工作记录.md) | 项目文件改动记录与工作包起止时间 |
-| [当前发布](Context-Index.md#当前发布) | Stable 与 Alpha 的公开发行链接、更新日志及 T04 候选状态 |
+| [当前发布](Context-Index.md#当前发布) | Stable 与 Alpha 的版本、更新日志及升级限制 |
 
 ## 产品与架构
 
-- [功能简表](product/ElymBot-功能简表.md)按 [Stable v0.3.0 交付范围](product/ElymBot-功能简表.md#t03-交付范围)与[未发布的 T04 候选](product/ElymBot-功能简表.md#t04-开发与验收范围)分别说明。升级前请查阅 [Stable 旧聊天存储清除范围](../updates/stable/v0.3.0/CHANGELOG.md)。
+- [功能简表](product/ElymBot-功能简表.md)按 [Stable v0.3.0 交付范围](product/ElymBot-功能简表.md#t03-交付范围)与[Alpha v0.4.0-alpha.1](product/ElymBot-功能简表.md#alpha-v040-alpha1)分别说明。升级前请查阅 [Stable 旧聊天存储清除范围](../updates/stable/v0.3.0/CHANGELOG.md)。
 - [重构前功能盘点](product/ElymBot-重构前功能盘点.md)第五节记录 D01–D16。
 - [Minimal Core 设计](architecture/ElymBot-Minimal-Core设计.md)说明 Agent、会话、上下文和插件的运行边界。
 - [代码组织](architecture/ElymBot-代码组织.md)说明 App、Core 和插件如何划分源码与构建依赖。

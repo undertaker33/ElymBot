@@ -6,7 +6,7 @@ Core 与各插件保持物理隔离。当前 Gradle 包含 `:app`、`:core`、`:
 
 当前构建入口以 [`settings.gradle.kts`](../../settings.gradle.kts) 为准：App 通过 `implementation(project(":core"))` 依赖 Core；napcatqq、定时任务和联网均为 Android library 插件模块，通过宿主契约接入，不作为 App 的 Gradle 实现依赖。App 的 [`ElymBotApplication`](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。插件包经宿主校验后由运行时加载器激活。
 
-[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 随版本提供 QQ 与定时任务插件。联网插件属于 T04 候选。napcatqq 保留 `qq` 技术身份与模块目录。语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人属于后续能力。插件源码接线与签名构建的证据见 T04，设备安装与运行按各自验收记录核对。
+[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 随版本提供 QQ 与定时任务插件。[Alpha v0.4.0-alpha.1](../../updates/alpha/v0.4.0-alpha.1/CHANGELOG.md) 提供 napcatqq、定时任务和联网插件。napcatqq 保留 `qq` 技术身份与模块目录。语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人属于后续能力。插件源码接线与签名构建的证据见 T04，设备安装与运行按各自验收记录核对。
 
 ## 先按职责定位，再看职责内部的分层
 
