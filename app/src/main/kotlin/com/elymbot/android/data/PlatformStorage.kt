@@ -276,6 +276,10 @@ interface PlatformRouteDao {
     @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance AND routeScopeId = :scope AND status IN ('QUEUED', 'RUNNING') ORDER BY receivedAtEpochMillis, rowid")
     suspend fun scopedQueued(plugin: String, instance: String, scope: String): List<PlatformInboundInboxEntity>
 
+    @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance " +
+        "AND accountId = :account AND processing = 'TRIGGER_AGENT' AND status IN ('QUEUED', 'RUNNING', 'RATE_STASHED')")
+    suspend fun accountPendingAutomatic(plugin: String, instance: String, account: String): List<PlatformInboundInboxEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun observeActor(actor: PlatformObservedActorEntity)
 

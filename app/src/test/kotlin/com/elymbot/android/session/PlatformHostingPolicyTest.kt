@@ -20,6 +20,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlatformHostingPolicyTest {
+    @Test
+    fun accountPauseBlocksOldWorkAfterExpiryAndEarlyResume() {
+        val paused = PlatformAccountHostingPause(cutoffAt = 100, pausedUntil = 200)
+        assertTrue(paused.blocksAutomatic(90, 150))
+        assertTrue(paused.blocksAutomatic(150, 250))
+        assertFalse(paused.blocksAutomatic(201, 250))
+        val resumed = PlatformAccountHostingPause(cutoffAt = 150, pausedUntil = null)
+        assertTrue(resumed.blocksAutomatic(120, 160))
+        assertFalse(resumed.blocksAutomatic(151, 160))
+    }
+
     private class TestClock(var now: Instant) : Clock() {
         override fun getZone(): ZoneId = ZoneOffset.UTC
         override fun withZone(zone: ZoneId): Clock = Clock.fixed(now, zone)

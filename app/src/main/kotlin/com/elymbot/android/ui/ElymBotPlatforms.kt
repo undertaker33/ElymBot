@@ -828,8 +828,21 @@ internal fun QqPlatformPage(
                             if (settings == null) PlatformCapabilitiesGroup(live, model)
                             else AccountLinks(live, settings, personas, onEditRules, model) { if (enabled) page = it }
                         }
+                        (screen == AccountPage.Owner || screen == AccountPage.Hosting) && live.accountId != account -> Unit
                         else -> key(live.policy, live.ownerActorId, live.editingAccountId) {
-                            AccountEditor(screen, live, personas, plugin, !enabled, ::save) { actor ->
+                            val pauseAccount = live.accountId?.takeIf {
+                                enabled && it == runtime?.accountId && phase == PlatformRuntimePhase.CONNECTED
+                            }
+                            AccountEditor(screen, live, personas, plugin, !enabled, ::save, pause = pauseAccount?.let { id ->
+                                { minutes ->
+                                    act { session ->
+                                        val result = setPlatformAccountHostingPause(session, live.installation, id, minutes)
+                                        if (result is PlatformUiActionResult.Rejected && result.reason == PlatformUiFailure.InvalidBinding) {
+                                            PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+                                        } else result
+                                    }
+                                }
+                            }) { actor ->
                                 live.accountId?.let { accountId ->
                                     act { id -> bindPlatformOwner(id, live.installation, accountId, actor) }
                                 }

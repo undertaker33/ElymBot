@@ -1,5 +1,12 @@
 # W04 · 会话与投递 Feedback
 
+### 主人绑定与账号定时暂停（2026-12-18）
+
+- 账号状态流订阅 QQ 候选变更，已打开的绑定弹窗可收到新的私聊。投影和绑定均核对当前账号、安装与私聊路由，排除自身、群和补拉。白名单拒绝的实时私聊仍可供选择。
+- QQ 托管设置提供当前已核实账号的定时暂停及提前恢复。暂停截止时间和恢复边界按安装、账号持久化，保留原托管策略及单会话暂停。暂停期间准入消息保留为背景，原自动队列和未发片段按来源取消，恢复或到期后仅新消息可触发。
+- 显式命令继续按原授权处理。人工发送与独立定时委托不受账号暂停拦截。QQ 代回复送达不自动触发暂停。
+- 宿主测试 `qqOwnerPickerObservesLiveRejectedPrivateRoutesAndRechecksAccount` 覆盖持续订阅、绑定、重启回读和换号。`qqAccountPausePersistsAndOnlyNewAutomaticMessagesResume` 覆盖持久化、暂停期间消息、人工发送、提前恢复、单会话暂停保留和换号。JVM 测试覆盖截止与恢复边界。设备结果见本文件末尾。
+
 ### R7 QQ 名单观察修复（2026-12-18）
 
 - 宿主在账号、安装及实时路由核验后观察 QQ 身份，发生在准入拒绝返回前。私聊保留最小路由，群与成员按群保存 ID。自身、补拉、非法路由和其他账号不可写入。拒绝的消息内容和引用不入库，观察失败不改变准入结果。
@@ -195,3 +202,13 @@
 使用 W09 同轮独立用户及普通双包，按 W10 分用户仪器命令执行 com.elymbot.android.session.T04PlatformHostTest，20/20，无跳过。确认 qqCandidatesIncludeRejectedLiveRoutesAndRemainScopedWithoutAdmittingMessages 和 ownerRebindingRevokesOnlyOwnerGrantsAndRejectsTheOldRunningTurn 均实际执行。覆盖实时拒绝后仍可观察合规候选、补拉与自身等不生成候选、换号隔离，以及主人变更后旧轮次权限复核。使用合成平台句柄和本地数据库，未登录真实账号或发送外部消息。
 
 最终权限写入修正后同一临时用户重跑宿主整组 20/20，名单观察与换绑两项均执行通过。最终包摘要与清理见 W05 的 R7 真机复验。
+
+### 账号定时暂停与主人绑定真机合成复验（2026-12-18）
+
+魅族 20 Pro、Android 16，新建独立临时用户，仅为该用户关闭自动旋转并指定竖屏，切入后核实两项回读 0 和 ROTATION_0。普通 Debug 与仪器包 SHA-256 前缀分别为 1AFC4B526240、3E15B86031DD 的中间方案已撤销。此次核对最终需求对应包前缀 CDBAB2FFA514、FD6DB27E10B2 后分用户安装，按 W10 仪器命令运行 com.elymbot.android.session.T04PlatformHostTest，22/22，零跳过。
+
+- qqAccountPausePersistsAndOnlyNewAutomaticMessagesResume 通过。显式设置暂停 7 分钟，作用于该安装下当前已核实 QQ 账号的所有会话。暂停期间自动消息仅保留背景，人工代回复可送达。重启宿主后截止时间一致，提前恢复保留原单会话暂停，旧请求仍被拒绝，未补答暂停期间消息。换号后旧账号不可继续设置，新账号不继承暂停。
+- qqOwnerPickerObservesLiveRejectedPrivateRoutesAndRechecksAccount 通过。已打开的候选订阅可收到未获准的合规实时私聊，排除群及自身，绑定后重开、重启和换号均核对身份。旧仪器测试在读取初始策略时失败，补齐登录前夹具后绑定及宿主整组通过，此次在新方案下再次通过。
+- 此处以隔离数据库、合成平台句柄和测试时钟边界为证据。未登录真实账号、未向外发送，未等待完整 7 分钟自然到期。手动提前恢复与 JVM 截止边界分别取证。
+
+弹层复验后已清除并卸载本轮两个测试包，切回原用户并等待临时用户删除成功。复核用户总数恢复为 2，临时用户、其所属进程和 Debug 包记录消失，原用户未安装 ElymBot，系统仍保留原有 Stable 4 与 Alpha 8 记录。

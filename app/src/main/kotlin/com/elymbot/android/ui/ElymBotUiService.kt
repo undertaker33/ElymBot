@@ -65,6 +65,9 @@ interface ElymBotUiService {
     suspend fun sendManualReply(sessionId: String, messageId: String, expectedTarget: MessageReference, text: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
     fun platformAccountSettings(sessionId: String, pluginId: String): Flow<PlatformAccountUiState?> = flowOf(null)
+    suspend fun setPlatformAccountHostingPause(
+        sessionId: String, installation: ToolInstallationIdentity, accountId: String, minutes: Long?,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     suspend fun savePlatformAccountSettings(
         sessionId: String, installation: ToolInstallationIdentity, accountId: String?,
         expectedRevision: Long?, settings: PlatformAccountSettings, confirmPublicFull: Boolean = false,
@@ -243,6 +246,7 @@ data class PlatformAccountUiState(
     val ownerActorId: String?,
     val observedPrivateRoutes: List<MessageRoute>,
     val editingAccountId: String? = accountId,
+    val hostingPausedUntil: Long? = null,
 ) {
     val supportedAccountTypes: Set<PlatformAccountType> get() = capabilities.accountTypes
 }

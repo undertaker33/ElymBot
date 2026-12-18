@@ -144,7 +144,7 @@ internal fun AccountLinks(live: PlatformAccountUiState, settings: PlatformAccoun
 
 @Composable
 internal fun AccountEditor(page: AccountPage, live: PlatformAccountUiState, personas: List<PersonaCard>, plugin: String,
-    busy: Boolean, save: (PlatformAccountSettings, Boolean) -> Unit, bind: (String?) -> Unit) {
+    busy: Boolean, save: (PlatformAccountSettings, Boolean) -> Unit, pause: ((Long?) -> Unit)?, bind: (String?) -> Unit) {
     val settings = live.policy?.settings
     val name = platformDisplayName(plugin)
     val account = live.accountId
@@ -170,8 +170,11 @@ internal fun AccountEditor(page: AccountPage, live: PlatformAccountUiState, pers
             Section(stringResource(if (first) R.string.pa_default_rules else R.string.pa_identity_rules)) {
                 AccountLine(R.string.pa_reply, if (first) stringResource(if (bot) R.string.pa_allowed else R.string.pa_by_host) else hostingSummary(draft))
                 HorizontalDivider(color = Line)
-                AccountLine(R.string.pa_after, if (bot) stringResource(R.string.pa_continue) else stringResource(R.string.pa_pause_for, draft.hosting.humanPauseMillis / 60000))
-                HorizontalDivider(color = Line)
+                if (plugin != QqPluginId) {
+                    AccountLine(R.string.pa_after, if (bot) stringResource(R.string.pa_continue)
+                        else stringResource(R.string.pa_pause_for, draft.hosting.humanPauseMillis / 60000))
+                    HorizontalDivider(color = Line)
+                }
                 AccountLine(R.string.pa_contact, stringResource(if (bot) R.string.pa_scope else R.string.pa_delegated))
             }
         }
@@ -200,8 +203,13 @@ internal fun AccountEditor(page: AccountPage, live: PlatformAccountUiState, pers
                 }
             }
         }
-        AccountPage.Hosting -> HostingEditor(name, live.editingAccountId, settings, plugin == QqPluginId && !live.capabilities.identifiesHumanMessages, busy) { save(it, false) }
-        AccountPage.Owner -> {
+        AccountPage.Hosting -> {
+            HostingEditor(name, live.editingAccountId, settings, plugin == QqPluginId, busy) { save(it, false) }
+            if (plugin == QqPluginId) key(live.installation, account) {
+                QqAccountPause(live.hostingPausedUntil, pause)
+            }
+        }
+        AccountPage.Owner -> key(live.installation, account) {
             var binding by remember { mutableStateOf<String?>(null) }
             var picking by remember { mutableStateOf(false) }
             val owner = live.ownerActorId
@@ -215,16 +223,26 @@ internal fun AccountEditor(page: AccountPage, live: PlatformAccountUiState, pers
                     if (owner != null) Action(stringResource(R.string.pa_unbind), { binding = "" }, enabled = !busy && account != null)
                 }
             }
-            if (picking) Sheet(stringResource(R.string.pa_bind_owner), { picking = false }) {
+            val candidates = remember(live.installation, account, owner, live.observedPrivateRoutes) {
+                live.observedPrivateRoutes.asSequence().filter {
+                    account != null && it.scene == PlatformMessageScene.PRIVATE &&
+                        it.accountId == account && it.installationIdentity == live.installation
+                }.mapNotNull { it.actorId }.filter { it.isNotBlank() && it != owner && it != account }.distinct().toList()
+            }
+            if (picking) Sheet(stringResource(R.string.pa_bind_owner), { picking = false }, opaque = true) {
                 var query by remember { mutableStateOf("") }
                 Field(stringResource(R.string.pa_search), query, { query = it })
-                val actors = live.observedPrivateRoutes.filter {
-                    it.scene == PlatformMessageScene.PRIVATE && it.accountId == account && it.installationIdentity == live.installation
-                }.mapNotNull { it.actorId }.distinct().filter { it != owner && it.isNotBlank() && it.contains(query.trim(), true) }
-                if (actors.isEmpty()) Text(stringResource(R.string.pa_no_owner), color = Muted)
-                actors.forEach { actor -> ListRow(actor, R.drawable.elym_person, { picking = false; binding = actor }) }
+                val actors = candidates.filter { it.contains(query.trim(), ignoreCase = true) }
+                if (actors.isEmpty()) {
+                    Text(stringResource(if (query.isBlank()) R.string.pa_no_owner else R.string.pa_owner_no_match), color = Muted)
+                }
+                actors.forEach { actor ->
+                    key(actor) {
+                        ListRow(actor, R.drawable.elym_person, { picking = false; binding = actor })
+                    }
+                }
             }
-            binding?.let { actor ->
+            binding?.takeIf { it.isBlank() || it in candidates }?.let { actor ->
                 val (action, message) = when {
                     actor.isBlank() -> R.string.pa_unbind to stringResource(R.string.pa_unbind_warning)
                     owner != null -> R.string.pa_replace to stringResource(R.string.pa_replace_warning, actor)

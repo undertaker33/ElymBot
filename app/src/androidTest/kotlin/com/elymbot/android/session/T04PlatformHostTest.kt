@@ -33,6 +33,122 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class T04PlatformHostTest {
     @Test
+    fun qqAccountPausePersistsAndOnlyNewAutomaticMessagesResume() = runBlocking {
+        val fixture = Fixture.create(pluginId = "qq")
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            policies.save(fixture.identity, "", null, platformAccountDefaults(PlatformAccountType.SHARED))
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "123456")
+            fixture.awaitVerified("123456")
+            val original = requireNotNull(policies.read(fixture.identity, "123456"))
+            val rules = PlatformAdmissionRules(privateUsers = setOf("111", "222", "333"))
+            val manual = original.settings.copy(rules = rules)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "123456", original.revision, manual, false,
+            ))
+            fun route(actor: String) = MessageRoute("qq", "private:$actor", "123456", actor, fixture.identity, PlatformMessageScene.PRIVATE)
+            fun scope(actor: String) = platformConversationScopeId(fixture.identity, route(actor), false)
+            suspend fun source(actor: String, id: String, text: String): PlatformInboundInboxEntity {
+                assertEquals(PlatformInboundResult.Accepted, fixture.sink().accept(fixture.envelope(route(actor), id, text)))
+                return requireNotNull(fixture.database.platformRouteDao().scopedInbound("qq", fixture.identity.instanceId, scope(actor), id))
+            }
+            val explicit = source("222", "explicit", "EXPLICIT")
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.setPlatformConversationPaused(explicit.sessionId, explicit.id, true))
+            val explicitKey = PlatformHostingKey(fixture.identity, "123456", "private:222", actorId = "222")
+            val explicitUntil = requireNotNull(policies.hosting(explicitKey, route("222")).pausedUntil)
+            val current = requireNotNull(policies.read(fixture.identity, "123456"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "123456", current.revision,
+                current.settings.copy(hosting = current.settings.hosting.copy(mode = PlatformHostingMode.ALWAYS)), false,
+            ))
+            fixture.gateway.holdMarker = "OLD_AUTO"
+            val old = source("111", "old", "OLD_AUTO")
+            fixture.awaitRequest("OLD_AUTO")
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "123456", 7))
+            val until = requireNotNull(policies.accountPause(fixture.identity, "123456").pausedUntil)
+            assertTrue(until > System.currentTimeMillis())
+            val paused = source("333", "paused", "PAUSED_AUTO")
+            assertEquals("CONTEXT_ONLY", paused.processing)
+            val target = requireNotNull(fixture.service.manualReplyTarget(paused.sessionId, paused.id).first { it != null })
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(paused.sessionId, paused.id, target, "MANUAL_DURING_PAUSE"))
+            fixture.awaitDelivery("MANUAL_DURING_PAUSE", "DELIVERED")
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("PAUSED_AUTO") })
+            fixture.restart()
+            val live = withTimeout(15_000) { fixture.service.platformAccountSettings("main", "qq").first { it?.accountId == "123456" } }
+            assertEquals(until, live?.hostingPausedUntil)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "123456", null))
+            assertEquals(explicitUntil, policies.hosting(explicitKey, route("222")).pausedUntil)
+            assertFalse(policies.accountPause(fixture.identity, "123456").blocksAutomatic(System.currentTimeMillis() + 1, System.currentTimeMillis()))
+            assertFalse(fixture.service.authorizeScopedReply(old))
+            source("333", "new", "NEW_AUTO")
+            fixture.awaitRequest("NEW_AUTO")
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("PAUSED_AUTO") })
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "654321")
+            fixture.awaitVerified("654321")
+            assertTrue(fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "123456", 1) is PlatformUiActionResult.Rejected)
+            assertNull(policies.accountPause(fixture.identity, "654321").pausedUntil)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOwnerPickerObservesLiveRejectedPrivateRoutesAndRechecksAccount() = runBlocking {
+        val fixture = Fixture.create(pluginId = "qq")
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            policies.save(fixture.identity, "", null, platformAccountDefaults(PlatformAccountType.BOT))
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "123456")
+            fixture.awaitVerified("123456")
+            val policy = requireNotNull(policies.read(fixture.identity, "123456"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "123456", policy.revision,
+                policy.settings.copy(rules = PlatformAdmissionRules(whitelistEnabled = true)), false,
+            ))
+            val states = fixture.service.platformAccountSettings("main", "qq")
+            val initial = withTimeout(15_000) { states.first { it?.accountId == "123456" } }
+            assertTrue(requireNotNull(initial).observedPrivateRoutes.isEmpty())
+            val updated = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(15_000) { states.first { state -> state?.observedPrivateRoutes?.any { it.actorId == "222" } == true } }
+            }
+            val sink = fixture.sink()
+            fun route(actor: String, group: Boolean = false) = MessageRoute(
+                "qq", if (group) "group:44" else "private:$actor", "123456", actor, fixture.identity,
+                if (group) PlatformMessageScene.GROUP else PlatformMessageScene.PRIVATE,
+            )
+            assertTrue(sink.accept(fixture.envelope(route("222"), "denied", "DENIED")) is PlatformInboundResult.Rejected)
+            val state = requireNotNull(updated.await())
+            assertEquals(listOf("222"), state.observedPrivateRoutes.map { it.actorId })
+            assertTrue(sink.accept(fixture.envelope(route("333", true), "group", "GROUP")) is PlatformInboundResult.Rejected)
+            assertTrue(sink.accept(fixture.envelope(route("123456"), "self", "SELF")) is PlatformInboundResult.Rejected)
+            val backfill = fixture.envelope(route("444"), "history", "HISTORY").copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
+            sink.accept(backfill, PlatformInboundSource.BACKFILL, "invalid")
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "222"))
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "333") is PlatformUiActionResult.Rejected)
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "444") is PlatformUiActionResult.Rejected)
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "123456") is PlatformUiActionResult.Rejected)
+            val reopened = withTimeout(15_000) { states.first { it?.ownerActorId == "222" } }
+            assertEquals(listOf("222"), reopened?.observedPrivateRoutes?.map { it.actorId })
+            fixture.restart()
+            val restored = withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", "qq").first { it?.accountId == "123456" }
+            }
+            assertEquals(listOf("222"), restored?.observedPrivateRoutes?.map { it.actorId })
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "654321")
+            fixture.awaitVerified("654321")
+            val switched = requireNotNull(withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", "qq").first { it?.accountId == "654321" }
+            })
+            assertTrue(switched.observedPrivateRoutes.isEmpty())
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "654321", "222") is PlatformUiActionResult.Rejected)
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "222") is PlatformUiActionResult.Rejected)
+            assertTrue(fixture.gateway.requests.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun qqCandidatesIncludeRejectedLiveRoutesAndRemainScopedWithoutAdmittingMessages() = runBlocking {
         val fixture = Fixture.create(pluginId = "qq")
         try {

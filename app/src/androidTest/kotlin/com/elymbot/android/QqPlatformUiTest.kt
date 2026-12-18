@@ -27,6 +27,9 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -157,7 +160,7 @@ class QqPlatformUiTest {
     }
 
     @Test
-    fun unsavedIdentityBlocksQqStartAndShowsManualDetectionLimit() {
+    fun unsavedIdentityBlocksQqStartAndOfflinePauseIsDisabled() {
         val state = mutableStateOf(qqAccount().copy(policy = null))
         compose.activityRule.scenario.onActivity { activity ->
             val model = ElymBotViewModel((activity.application as ElymBotApplication).uiService)
@@ -182,7 +185,7 @@ class QqPlatformUiTest {
         compose.onNodeWithText(label(R.string.pa_start)).assertIsEnabled()
         compose.onNodeWithText(label(R.string.pa_shared)).assertExists()
         compose.onNodeWithText(label(R.string.pa_host_page)).performScrollTo().performClick()
-        compose.onNodeWithText(label(R.string.qq_manual_only)).assertExists()
+        compose.onNodeWithText(label(R.string.pa_pause_hosting)).performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText(label(R.string.pa_manual)).assertExists()
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         compose.onNodeWithText(label(R.string.pa_persona_page)).performScrollTo().performClick()
@@ -207,6 +210,108 @@ class QqPlatformUiTest {
                         live.runtime), current = true, back = back, onPlugins = null, accountState = live)
                 }
             }
+        }
+    }
+
+    @Test
+    fun ownerPickerTracksIncomingPrivateRoutesAndDropsStaleSelection() {
+        val live = MutableStateFlow(qqAccount().connectedFixture().copy(
+            policy = PlatformAccountPolicySnapshot(1, platformAccountDefaults(PlatformAccountType.BOT)),
+        ))
+        val first = live.value
+        val candidate = com.elymbot.core.contract.MessageRoute(
+            QqPluginId, "private:231", first.accountId, "231", first.installation,
+            com.elymbot.core.contract.PlatformMessageScene.PRIVATE,
+        )
+        val submitted = mutableListOf<String?>()
+        val owner = object : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() }
+        val connections = MutableStateFlow(PlatformConnectionsState(
+            authorized = true, restorationComplete = true,
+            connections = listOf(PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active, first.runtime)),
+        ))
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override val mainSession = flowOf(ConversationSummary("main", "test-persona", "Test conversation"))
+                override val appGuide = flowOf(AppGuideState(AppGuideStatus.Skipped, ProbeStatus.Unknown))
+                override fun platformConnections(sessionId: String) = connections
+                override fun platformAccountSettings(sessionId: String, pluginId: String) = live
+                override fun qqPlatformSettings(sessionId: String) = flowOf(QqPlatformSettingsUiState())
+                override suspend fun bindPlatformOwner(
+                    sessionId: String, installation: ToolInstallationIdentity, accountId: String, actorId: String?,
+                ): PlatformUiActionResult {
+                    check(installation == live.value.installation && accountId == live.value.accountId)
+                    submitted.add(actorId)
+                    live.value = live.value.copy(ownerActorId = actorId)
+                    return PlatformUiActionResult.Completed
+                }
+            }
+            activity.setContent {
+                CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
+                    ElymBotApp(service, AppearanceMode.LIGHT, darkTheme = false, onAppearanceModeChange = {})
+                }
+            }
+        }
+        fun openPicker() {
+            compose.onNodeWithText(label(R.string.pa_owner)).performScrollTo().performClick()
+            compose.onNodeWithText(label(R.string.pa_bind_owner)).performScrollTo().performClick()
+        }
+        try {
+            val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+            compose.onNode(tab and hasText(label(R.string.elym_platform))).performClick()
+            compose.onNodeWithText(label(R.string.pa_qq)).performClick()
+            openPicker()
+            compose.onNodeWithText(label(R.string.pa_no_owner)).assertIsDisplayed()
+            val search = compose.onNodeWithContentDescription(label(R.string.pa_search))
+            search.performTextReplacement("23")
+            compose.onNodeWithText(label(R.string.pa_owner_no_match)).assertIsDisplayed()
+            compose.runOnIdle {
+                live.value = first.copy(observedPrivateRoutes = listOf(
+                    candidate, candidate,
+                    candidate.copy(actorId = "232", scene = com.elymbot.core.contract.PlatformMessageScene.GROUP),
+                    candidate.copy(actorId = "233", accountId = "other"),
+                    candidate.copy(actorId = "234", installationIdentity = ToolInstallationIdentity(QqPluginId, "old")),
+                ))
+            }
+            compose.onNodeWithText("231").assertIsDisplayed()
+            for (id in listOf("232", "233", "234")) compose.onNodeWithText(id).assertDoesNotExist()
+            search.performTextReplacement("99")
+            compose.onNodeWithText("231").assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.pa_owner_no_match)).assertIsDisplayed()
+            search.performTextReplacement("")
+            compose.onNodeWithText("231").assertIsDisplayed()
+            holdAccountFrame("ownerCandidates")
+            compose.onNodeWithText("231").performClick()
+            val warning = compose.activity.getString(R.string.pa_bind_warning, "231")
+            compose.onNodeWithText(warning).assertIsDisplayed()
+            val second = first.copy(accountId = "second", editingAccountId = "second",
+                runtime = first.runtime.copy(accountId = "second"))
+            compose.runOnIdle {
+                connections.value = connections.value.copy(connections = listOf(
+                    PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active, second.runtime),
+                ))
+            }
+            compose.onNodeWithText(warning).assertDoesNotExist()
+            compose.runOnIdle {
+                assertTrue(submitted.isEmpty())
+                live.value = second.copy(observedPrivateRoutes = listOf(candidate))
+            }
+            openPicker()
+            compose.onNodeWithText(label(R.string.pa_no_owner)).assertIsDisplayed()
+            compose.runOnIdle {
+                live.value = second.copy(observedPrivateRoutes = listOf(
+                    candidate.copy(conversationId = "private:345", actorId = "345", accountId = second.accountId),
+                ))
+            }
+            compose.onNodeWithText("345").performClick()
+            val confirmation = compose.activity.getString(R.string.pa_bind_warning, "345")
+            compose.onNodeWithText(confirmation).assertIsDisplayed()
+            compose.onNode(hasText(label(R.string.pa_bind_owner)) and hasClickAction() and
+                hasAnyAncestor(hasAnyDescendant(hasText(confirmation)))).performClick()
+            compose.onNodeWithText(label(R.string.pa_unbind)).assertExists()
+            compose.runOnIdle { assertEquals(listOf("345"), submitted) }
+        } finally {
+            compose.runOnIdle { owner.viewModelStore.clear() }
         }
     }
 
@@ -259,7 +364,7 @@ class QqPlatformUiTest {
             val entry = compose.onNodeWithText(label(id)).performScrollTo()
             compose.waitForIdle()
             sample("${name}Enter") { entry.performClick() }
-            compose.onNodeWithText(label(if (id == R.string.pa_type) R.string.pa_platform else R.string.pa_continue))
+            compose.onNodeWithText(label(if (id == R.string.pa_type) R.string.pa_platform else R.string.pa_pause_hosting))
                 .assertIsDisplayed()
             sample("${name}Return") {
                 compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
@@ -283,22 +388,92 @@ class QqPlatformUiTest {
         compose.onNodeWithText(label(R.string.pa_bot)).assertIsSelected()
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         tap(R.string.pa_host_page)
-        compose.onNodeWithText(label(R.string.pa_continue)).assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.qq_manual_only)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.pa_pause_hosting)).assertIsEnabled()
         back()
         compose.onNodeWithText(label(R.string.elym_qq_account_connection)).assertExists()
         compose.runOnIdle { assertEquals(0, outerReturns) }
     }
 
     @Test
-    fun botHostingKeepsClientLimitationInHelp() {
-        botDetail(reduced = true)
-        compose.onNodeWithText(label(R.string.pa_host_page)).performScrollTo().performClick()
-        compose.onNodeWithText(label(R.string.pa_continue)).assertIsDisplayed()
-        compose.onNodeWithText(label(R.string.qq_manual_only)).assertDoesNotExist()
-        val help = compose.activity.getString(R.string.elym_help_open, label(R.string.pa_takeover))
-        compose.onNodeWithContentDescription(help).performScrollTo().performClick()
-        compose.onNodeWithText(label(R.string.pa_bot_qq_help)).assertIsDisplayed()
+    fun temporaryPauseIsImmediateAndIndependentOfReplySettings() {
+        val live = mutableStateOf(qqAccount().connectedFixture())
+        val requests = mutableListOf<Long?>()
+        var reject = false
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val model = ElymBotViewModel(object : ElymBotUiService by origin {
+                override suspend fun setPlatformAccountHostingPause(
+                    sessionId: String, installation: ToolInstallationIdentity, accountId: String, minutes: Long?,
+                ): PlatformUiActionResult {
+                    check(installation == live.value.installation && accountId == live.value.accountId)
+                    requests.add(minutes)
+                    if (reject) return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
+                    live.value = live.value.copy(hostingPausedUntil = minutes?.let { System.currentTimeMillis() + it * 60000L })
+                    return PlatformUiActionResult.Completed
+                }
+            })
+            activity.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    androidx.compose.material3.Surface(androidx.compose.ui.Modifier.safeDrawingPadding(), color = com.elymbot.android.ui.Paper) {
+                        QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active,
+                            live.value.runtime), current = true, back = {}, onPlugins = null, accountState = live.value)
+                    }
+                }
+            }
+        }
+        fun tap(id: Int) = compose.onNodeWithText(label(id)).performScrollTo().performClick()
+        tap(R.string.pa_host_page)
+        tap(R.string.pa_pause_hosting)
+        compose.onNodeWithText(label(R.string.pa_pause_all)).assertIsDisplayed()
+        for (minutes in listOf(15, 30)) {
+            compose.onNodeWithText(compose.activity.resources.getQuantityString(R.plurals.pa_preset_minutes, minutes, minutes))
+                .assertIsDisplayed()
+        }
+        holdAccountFrame("pausePicker")
+        tap(R.string.pa_one_hour)
+        tap(R.string.elym_cancel)
+        compose.runOnIdle { assertTrue(requests.isEmpty()) }
+        tap(R.string.pa_pause_hosting)
+        tap(R.string.pa_custom)
+        val number = compose.onNodeWithContentDescription(label(R.string.pa_custom_minutes))
+        for (invalid in listOf("0", "-1", "99999999999999999999")) {
+            number.performTextReplacement(invalid)
+            compose.onNodeWithText(label(R.string.pa_confirm_pause)).assertIsNotEnabled()
+        }
+        number.performTextReplacement("7")
+        holdAccountFrame("pauseCustom")
+        tap(R.string.pa_confirm_pause)
+        compose.onNodeWithText(label(R.string.pa_resume_now)).performScrollTo().assertIsDisplayed()
+        val until = compose.runOnIdle { requireNotNull(live.value.hostingPausedUntil) }
+        val end = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+            .format(java.util.Date(until))
+        compose.onNodeWithText(compose.activity.getString(R.string.pa_paused_until, end)).assertIsDisplayed()
+        holdAccountFrame("pauseActive")
+        tap(R.string.pa_resume_now)
+        compose.onNodeWithContentDescription(label(R.string.pa_idle)).assertIsOff()
+        compose.onNodeWithText(label(R.string.pa_unsaved)).assertDoesNotExist()
+        tap(R.string.pa_window)
+        tap(R.string.pa_pause_hosting)
+        tap(R.string.pa_one_hour)
+        tap(R.string.pa_confirm_pause)
+        compose.onNodeWithText(label(R.string.pa_window)).assertIsSelected()
+        compose.onNodeWithText(label(R.string.pa_unsaved)).assertExists()
+        compose.runOnIdle {
+            assertEquals(listOf(7L, null, 60L), requests)
+            reject = true
+        }
+        tap(R.string.pa_resume_now)
+        compose.onNodeWithText(label(R.string.elym_qq_settings_conflict)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.elym_close)).performClick()
+        compose.onNodeWithText(label(R.string.pa_resume_now)).assertExists()
+        compose.runOnIdle { live.value = live.value.copy(hostingPausedUntil = System.currentTimeMillis() - 1) }
+        tap(R.string.pa_pause_hosting)
+        compose.runOnIdle {
+            live.value = live.value.copy(accountId = "other", editingAccountId = "other",
+                runtime = live.value.runtime.copy(accountId = "other"), hostingPausedUntil = null)
+        }
+        compose.onNodeWithText(label(R.string.pa_pause_all)).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf(7L, null, 60L, null), requests) }
     }
 
     @Test
@@ -1165,7 +1340,7 @@ class QqPlatformUiTest {
             return
         }
         val ready = CompletableDeferred<Unit>()
-        val shared = screen == "sharedHosting" || screen == "online"
+        val shared = screen in setOf("sharedHosting", "sharedManual", "sharedWindow", "online")
         val expectedType = if (shared) PlatformAccountType.SHARED else PlatformAccountType.BOT
         val scope = ToolPermissionAccountScope(QqPluginId, "test-installation", "1000")
         val ids = listOf("qq_friends", "qq_group_members", "qq_send", "qq_share", "qq_resource_read")
@@ -1281,11 +1456,27 @@ class QqPlatformUiTest {
             tap(R.string.pa_host_page)
             compose.onNodeWithText(label(R.string.pa_manual)).assertIsSelected()
             compose.onNodeWithText(label(R.string.pa_always)).assertExists()
-            compose.onNodeWithText(label(R.string.pa_window)).assertExists()
+            compose.onNodeWithContentDescription(label(R.string.pa_idle)).assertIsOff()
+            compose.onNodeWithText(label(R.string.pa_unsaved)).assertDoesNotExist()
+            show("sharedManual")
+            compose.onNodeWithContentDescription(label(R.string.pa_idle)).performClick()
+            compose.onNodeWithContentDescription(label(R.string.pa_active)).assertIsOn()
+            compose.onNodeWithText(label(R.string.pa_unsaved)).assertExists()
+            compose.onNodeWithContentDescription(label(R.string.pa_active)).performClick()
+            compose.onNodeWithText(label(R.string.pa_unsaved)).assertDoesNotExist()
+            tap(R.string.pa_window)
+            compose.onNodeWithContentDescription(label(R.string.pa_idle)).assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.pa_from)).assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.pa_until)).assertIsDisplayed()
+            show("sharedWindow")
             tap(R.string.pa_timeout)
+            compose.onNodeWithText(label(R.string.pa_from)).assertDoesNotExist()
             compose.onNodeWithText(label(R.string.pa_timeout)).assertIsSelected()
             compose.onNodeWithText(label(R.string.pa_unanswered)).assertExists()
+            compose.onNodeWithText(label(R.string.pa_pause_hosting)).assertIsEnabled()
+            compose.onNodeWithText(label(R.string.pa_unanswered)).performScrollTo()
             show("sharedHosting")
+            compose.onNodeWithText(label(R.string.elym_save)).performScrollTo().assertIsEnabled()
             return
         }
         for ((id, name) in listOf(R.string.pa_type to "type", R.string.pa_owner to "owner",
@@ -1294,6 +1485,9 @@ class QqPlatformUiTest {
             compose.onNodeWithText(label(if (id == R.string.pa_type) R.string.pa_platform else id)).assertIsDisplayed()
             compose.onNodeWithText(label(R.string.pa_signed_out)).assertDoesNotExist()
             if (name == "type" || name == "owner") compose.onNodeWithText("1000").assertIsDisplayed()
+            if (name == "hosting") {
+                compose.onNodeWithText(label(R.string.pa_pause_hosting)).assertIsEnabled()
+            }
             show(name)
             compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
             compose.onNodeWithText(label(R.string.elym_qq_account_connection)).assertExists()

@@ -97,3 +97,7 @@
 本轮三个临时包均已停止、清除数据并卸载，仅删除本次专用 ADB 回环转发并复核映射消失。切回原用户，等待删除临时用户完成，复查用户数为 2，临时用户、所属进程及临时包记录均已消失。系统保留原有 Stable 4 和 Alpha 8 记录，两个既有用户的安装状态与基线一致。清理仅针对临时用户，未修改原有应用数据。
 
 总控已停止本次回环模型服务，复查专用端口无监听。
+
+### NapCat 自身消息来源独立源码核验
+
+核对固定版本 [消息事件分发](https://github.com/XingYunStar/NapCatQQ/blob/9335843246e3b7a17944861f3ac8731a259732c2/packages/napcat-onebot/index.ts#L565-L620)、[消息转换](https://github.com/XingYunStar/NapCatQQ/blob/9335843246e3b7a17944861f3ac8731a259732c2/packages/napcat-onebot/api/msg.ts#L1108-L1161) 和[适配器配置](https://github.com/XingYunStar/NapCatQQ/blob/9335843246e3b7a17944861f3ac8731a259732c2/packages/napcat-onebot/config/config.ts#L26)：自身消息上报取决于适配器配置；`message_sent` 与 `message_sent_type=self` 基于发送者等于当前账号，不能区分客户端人工发送与程序发送。检查到的标准消息和扩展字段没有可据以可靠区分两者的来源证明。宿主已确认的发送回执可识别对应回声，未知回声不能反推人工。故不以自身消息推断客户端接管，使用应用内明确操作；此结论是源码静态核验，未进行真实客户端流量验证。

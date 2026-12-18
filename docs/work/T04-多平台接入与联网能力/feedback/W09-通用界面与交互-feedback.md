@@ -274,3 +274,29 @@ R7 联合复验使用 Gradle Wrapper，命令为 `./gradlew --offline :app:assem
 按本节 accountScreen 参数核对解绑确认、群成员选择、工具开关、在线详情、Bot 专属托管与账号类型及托管的进出早期帧。仅保留普通合成窗口去除系统栏后的预览。permissions 展示主动关闭好友查询后的状态，其余四项开启。Bot 托管页显示人工发言后继续托管，客户端限制仅在帮助内显示。进出坐标断言及本地返回销毁草稿通过。botDetail 合成容器未加安全边距，部分过渡帧及弹窗背景标题上缘裁切；正式布局的稳定托管页标题完整。仅限合成证据，无真实账号或消息。
 
 最终权限写入修正后 ToolPermissionsPageTest 5/5、RuleAndToolPagesTest 2/2，均在上述独立用户内完成。其余未改界面沿用首轮证据。最终包摘要和清理结果见 W05 的 R7 真机复验。
+
+## T04.23 QQ 接管与绑定
+
+平台设置在主会话启用期间持续收集账号状态。R7 私聊观察只更新名单版本，单独返回账号页不会重建订阅。绑定弹窗直接使用宿主账号投影中的同安装、同账号私聊路由。保留搜索内容，区分暂无候选和搜索无匹配。搜索不提供手输绑定，身份切换时销毁选择与确认。
+
+QQ 托管设置提供独立的账号临时暂停操作，覆盖当前账号所有会话。点击暂停托管后可选 15 分钟、30 分钟、1 小时或自定义正整数分钟，确认后直接请求宿主，按实际截止日期和时间显示暂停状态。可立即恢复，暂停和恢复均不保存编辑中的自动回复方式。会话级手动接管与恢复入口保留。
+
+合成测试入口为 `QqPlatformUiTest`。用 `ownerPickerTracksIncomingPrivateRoutesAndDropsStaleSelection` 的 `accountScreen=ownerCandidates` 检查正式入口中已打开弹窗随投影刷新、搜索、候选过滤、切号丢弃与选择提交。用 `temporaryPauseIsImmediateAndIndependentOfReplySettings` 的 `pausePicker`、`pauseCustom`、`pauseActive` 检查预设时长、手输和实际截止状态。用 `syntheticAccountPages` 的 `hosting` 和 `sharedHosting` 查看默认状态。合成投影不证明真实 QQ 私聊或实际发送。静态检查覆盖双语资源、旧提示引用、文档链接及围栏。
+
+本轮离线执行 `gradlew.bat --offline :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest`，Debug 与仪器包构建通过，App JVM 283/283 通过，无跳过。设备验证另记。
+
+共享账号的「自动回复方式」直接展开所选模式的控制项，手动控制显示开关状态，指定时段显示时区与起止时间，等待后自动回复显示等待时长。修改后显示待保存，保存后回读。用 `syntheticAccountPages` 的 `sharedManual`、`sharedWindow`、`sharedHosting` 依次核对手动关闭、时段与等待。
+
+### 主人绑定候选真机合成复验（2026-12-18）
+
+魅族 20 Pro、Android 16，独立临时用户仅对该用户关闭自动旋转，切换后确认竖屏。普通 Debug 应用与首版仪器包摘要前缀分别为 1AFC4B526240、3E15B86031DD。按 W10 分用户命令运行 QqPlatformUiTest 28/28、T04EntryFlowUiTest 4/4、T04PlatformUiTest 6/6、ManualReplySheetTest 1/1。此处仅将绑定相关断言用于验收。
+
+QqPlatformUiTest#ownerPickerTracksIncomingPrivateRoutesAndDropsStaleSelection 使用 accountScreen=ownerCandidates，从平台页进入我的账号并打开绑定弹窗。新私聊候选到达后原弹窗刷新，去重并排除群、其他账号和旧安装。搜索无结果后清空搜索恢复候选，换号清除旧选择，确认提交通过。合成图在键盘收起、普通测试应用前台且无遮挡时取得。未读取真实联系人、登录或发送。旧暂停方案画面已单独归为中间版，不作为后续暂停行为的验收证据。本轮已清除测试包、恢复原用户并删除临时用户。
+
+### 手动暂停与绑定设备验收（2026-12-18）
+
+在 W04 同轮魅族隔离用户上使用普通 Debug 应用及仪器包（摘要前缀 CDBAB2FFA514、FD6DB27E10B2），QqPlatformUiTest 27/27、T04EntryFlowUiTest 4/4、T04PlatformUiTest 6/6、ManualReplySheetTest 1/1。加上 W04 宿主 22/22，合计 60/60，未跳过。
+
+- temporaryPauseIsImmediateAndIndependentOfReplySettings 从托管设置点击「暂停托管」。范围为当前账号全部会话，可选 15 分钟、30 分钟、1 小时或自定义分钟数。取消不提交，0、负数和溢出输入不可确认。输入 7 分钟确认后立即显示截止时间及「立即恢复」，恢复后原手动开关仍关闭。unsavedIdentityBlocksQqStartAndOfflinePauseIsDisabled 验证离线保护。代回复不触发账号暂停。
+- ownerPickerTracksIncomingPrivateRoutesAndDropsStaleSelection 复验打开绑定弹窗后收到新候选，换号清除旧选择。共享账号和 Bot 专属托管页均有独立暂停入口。通过 accountScreen 参数 sharedManual、hosting、pausePicker、pauseCustom、pauseActive、ownerCandidates 核对合成画面，未读取真实账号、聊天或登录码。
+- 首批弹层存在底字透出。应用覆盖至 F57673B35D7F、仪器包摘要不变，QqPlatformUiTest 全组复跑 27/27。重拍预设、自定义及候选三图，均无底字透出，键盘和系统栏未纳入画面。仅为真机合成结果，真实 QQ 联验仍暂停。

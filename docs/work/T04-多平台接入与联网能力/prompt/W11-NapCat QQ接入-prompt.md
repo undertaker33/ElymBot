@@ -16,7 +16,7 @@
 
 ### [T04.28](../T04-多平台接入与联网能力-tasks.md#t0428-napcat-qq接口核实) NapCat QQ接口核实
 
-前置条件为 27 基座自测通过。核对单账号登录与退出、掉线恢复、好友私聊、群聊真实提及、人工发言与自身回传、分享卡片、目录查询和媒体。
+前置条件为 27 基座自测通过。核对单账号登录与退出、掉线恢复、好友私聊、群聊真实提及、QQ 客户端发言识别限制与自身回传、分享卡片、目录查询和媒体。按 2026-12-18 增补核对 OneBot 无可靠客户端人工标记，手动暂停仅作用当前账号的自动回复，ElymBot 代回复不触发暂停，回声去重保持有效。
 
 对照 既有 QqPluginEntrypoint、OneBotMessageParser、QqOneBotInboundAdapter、QqOneBotHistory 与运行附件，按 [Checklist T04.28](../T04-多平台接入与联网能力-checklist.md#t0428-napcat-qq接口核实) 核实 A02。
 

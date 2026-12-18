@@ -13,6 +13,12 @@ import kotlinx.serialization.json.*
 
 data class PlatformAccountPolicySnapshot(val revision: Long, val settings: PlatformAccountSettings)
 
+/** The cutoff prevents old automatic work from resuming after a timed pause. */
+internal data class PlatformAccountHostingPause(val cutoffAt: Long?, val pausedUntil: Long?) {
+    fun blocksAutomatic(receivedAt: Long, now: Long): Boolean =
+        (pausedUntil != null && pausedUntil > now) || receivedAt <= maxOf(cutoffAt ?: Long.MIN_VALUE, pausedUntil ?: Long.MIN_VALUE)
+}
+
 /** All writes are revision-checked and scoped to the current installation and account. */
 internal class PlatformAccountPolicyStore(private val database: ElymBotDatabase) {
     suspend fun read(identity: ToolInstallationIdentity, account: String): PlatformAccountPolicySnapshot? {
@@ -44,6 +50,22 @@ internal class PlatformAccountPolicyStore(private val database: ElymBotDatabase)
             key.installation.pluginId, key.installation.instanceId, key.accountId,
             platformConversationScopeId(key.installation, route, key.actorId == null), state.firstUnansweredAt, state.pausedUntil,
         ))
+    }
+
+    suspend fun accountPause(identity: ToolInstallationIdentity, account: String): PlatformAccountHostingPause {
+        val row = database.platformRouteDao().hostingState(identity.pluginId, identity.instanceId, account, ACCOUNT_PAUSE_SCOPE)
+        return PlatformAccountHostingPause(row?.firstUnansweredAt, row?.pausedUntil)
+    }
+
+    suspend fun saveAccountPause(identity: ToolInstallationIdentity, account: String, pause: PlatformAccountHostingPause) {
+        database.platformRouteDao().putHostingState(PlatformHostingStateEntity(
+            identity.pluginId, identity.instanceId, account, ACCOUNT_PAUSE_SCOPE, pause.cutoffAt, pause.pausedUntil,
+        ))
+    }
+
+    private companion object {
+        // Conversation scope IDs are SHA-256 hex strings.
+        const val ACCOUNT_PAUSE_SCOPE = "account-pause"
     }
 }
 
