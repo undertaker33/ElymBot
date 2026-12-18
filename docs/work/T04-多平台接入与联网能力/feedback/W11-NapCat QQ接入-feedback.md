@@ -101,3 +101,9 @@
 ### NapCat 自身消息来源独立源码核验
 
 核对固定版本 [消息事件分发](https://github.com/XingYunStar/NapCatQQ/blob/9335843246e3b7a17944861f3ac8731a259732c2/packages/napcat-onebot/index.ts#L565-L620)、[消息转换](https://github.com/XingYunStar/NapCatQQ/blob/9335843246e3b7a17944861f3ac8731a259732c2/packages/napcat-onebot/api/msg.ts#L1108-L1161) 和[适配器配置](https://github.com/XingYunStar/NapCatQQ/blob/9335843246e3b7a17944861f3ac8731a259732c2/packages/napcat-onebot/config/config.ts#L26)：自身消息上报取决于适配器配置；`message_sent` 与 `message_sent_type=self` 基于发送者等于当前账号，不能区分客户端人工发送与程序发送。检查到的标准消息和扩展字段没有可据以可靠区分两者的来源证明。宿主已确认的发送回执可识别对应回声，未知回声不能反推人工。故不以自身消息推断客户端接管，使用应用内明确操作；此结论是源码静态核验，未进行真实客户端流量验证。
+
+### 跨端同步验证暂停（2026-12-18）
+
+用户确认登录后，隔离计数通道建立。用户随后反馈收到 QQ 安全中心的风险设备下线提醒，立即停止实测。未完成受控手机端和电脑端发言验证，不据此判断跨端上报结果或风险提醒原因。
+
+已停止临时测试应用和来宾，确认计数器退出并移除设备端辅助文件。已清除测试应用数据并卸载，切回原用户后删除临时用户。复查临时用户和所属进程均已消失，用户数恢复为 2，原用户未安装 ElymBot，系统仍保留基线 Stable 4、Alpha 8 记录。未修改原用户应用数据。未重连、重启或再次探测账号。
