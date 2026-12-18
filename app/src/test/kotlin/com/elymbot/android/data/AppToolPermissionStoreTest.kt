@@ -107,6 +107,52 @@ class AppToolPermissionStoreTest {
         assertEquals(ToolPermissionLevel.DENY, AppToolPermissionStore(storage).effective(key, access))
     }
 
+    @Test
+    fun accountSwitchIsIndependentOfSourceGrantsAndOwnerRevocation() = runBlocking {
+        val storage = MemoryStorage()
+        val store = AppToolPermissionStore(storage)
+        val scope = ToolPermissionAccountScope("qq", "install", "account")
+        val access = PluginToolAccess.PLATFORM_ACTION
+        val app = ToolPermissionKey("qq_send", ToolPermissionSource.APP_MAIN, scope)
+        val owner = app.copy(source = ToolPermissionSource.PLATFORM_OWNER)
+        val other = app.copy(source = ToolPermissionSource.PLATFORM_OTHER)
+        assertTrue(store.platformToolEnabled(scope, "qq_send"))
+        store.set(app, ToolPermissionLevel.ALLOW, access)
+        store.set(owner, ToolPermissionLevel.ALLOW, access)
+        store.set(other, ToolPermissionLevel.DENY, access)
+        store.setPlatformToolEnabled(scope, "qq_send", false)
+        assertFalse(store.platformToolEnabled(scope, "qq_send"))
+        assertTrue(store.platformToolEnabled(scope, "qq_friends"))
+        assertTrue(store.platformToolEnabled(scope.copy(accountId = "other"), "qq_send"))
+        assertTrue(store.platformToolEnabled(scope.copy(installationId = "other"), "qq_send"))
+        assertTrue(store.platformToolEnabled(scope.copy(pluginId = "other"), "qq_send"))
+        assertEquals(ToolPermissionLevel.ALLOW, store.effective(app, access))
+        assertEquals(ToolPermissionLevel.ALLOW, store.effective(owner, access))
+
+        store.revokePlatformOwner(scope)
+        val restored = AppToolPermissionStore(storage)
+        assertFalse(restored.platformToolEnabled(scope, "qq_send"))
+        assertEquals(ToolPermissionLevel.ALLOW, restored.effective(app, access))
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(owner, access))
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(other, access))
+        restored.setPlatformToolEnabled(scope, "qq_send", true)
+        assertTrue(restored.platformToolEnabled(scope, "qq_send"))
+        assertEquals(ToolPermissionLevel.ALLOW, restored.effective(app, access))
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(owner, access))
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(other, access))
+    }
+
+    @Test
+    fun failedAccountSwitchWriteDoesNotChangeThePublishedState() = runBlocking {
+        val storage = MemoryStorage().apply { fail = true }
+        val store = AppToolPermissionStore(storage)
+        val scope = ToolPermissionAccountScope("qq", "install", "account")
+        assertTrue(runCatching { store.setPlatformToolEnabled(scope, "qq_send", false) }.isFailure)
+        assertTrue(store.platformToolEnabled(scope, "qq_send"))
+        assertTrue(store.platformTools.value.isEmpty())
+        assertTrue(AppToolPermissionStore(storage).platformToolEnabled(scope, "qq_send"))
+    }
+
     private class MemoryStorage : ToolPermissionStorage {
         val values = mutableMapOf<String, String>()
         var fail = false

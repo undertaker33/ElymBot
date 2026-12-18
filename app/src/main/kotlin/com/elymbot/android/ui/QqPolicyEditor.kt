@@ -34,6 +34,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.StateFlow
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -63,7 +65,7 @@ internal fun QqRulesScreen(
 ) {
     if (tools && accountState != null && sessionId != null) {
         key(sessionId, accountState.installation, accountState.accountId) {
-            QqToolsPage(model, accountState, current, back)
+            QqToolsPage(model, sessionId, accountState, current, back)
         }
         return
     }
@@ -97,6 +99,9 @@ internal fun QqRulesScreen(
             failure = failure,
             rejection = rejection,
             back = back,
+            directoryUpdates = remember(model.service) { model.service.qqObservedCandidatesVersion },
+            directoryAccount = accountState.accountId,
+            loadUsers = { model.service.listQqObservedUsers(sessionId) },
             loadFriends = { model.service.listQqFriends(sessionId) },
             loadGroups = { model.service.listQqGroups(sessionId) },
             loadGroupMembers = { groupId -> model.service.listQqGroupMembers(sessionId, groupId) },
@@ -225,6 +230,9 @@ internal fun QqPolicyPage(
     failure: PlatformUiFailure?,
     rejection: QqPlatformSettingsRejection?,
     back: () -> Unit,
+    directoryUpdates: StateFlow<Long>?,
+    directoryAccount: String?,
+    loadUsers: suspend () -> QqDirectoryResult,
     loadFriends: suspend () -> QqDirectoryResult,
     loadGroups: suspend () -> QqDirectoryResult,
     loadGroupMembers: suspend (String) -> QqDirectoryResult,
@@ -261,6 +269,9 @@ internal fun QqPolicyPage(
                 failure = failure,
                 rejection = rejection,
                 dismiss = back,
+                directoryUpdates = directoryUpdates,
+                directoryAccount = directoryAccount,
+                loadUsers = loadUsers,
                 loadFriends = loadFriends,
                 loadGroups = loadGroups,
                 loadGroupMembers = loadGroupMembers,
@@ -301,6 +312,9 @@ internal fun QqPolicyEditor(
             failure = failure,
             rejection = rejection,
             dismiss = dismiss,
+            directoryUpdates = null,
+            directoryAccount = null,
+            loadUsers = loadFriends,
             loadFriends = loadFriends,
             loadGroups = loadGroups,
             loadGroupMembers = loadGroupMembers,
@@ -319,6 +333,9 @@ private fun QqPolicyFormContent(
     failure: PlatformUiFailure?,
     rejection: QqPlatformSettingsRejection?,
     dismiss: () -> Unit,
+    directoryUpdates: StateFlow<Long>?,
+    directoryAccount: String?,
+    loadUsers: suspend () -> QqDirectoryResult,
     loadFriends: suspend () -> QqDirectoryResult,
     loadGroups: suspend () -> QqDirectoryResult,
     loadGroupMembers: suspend (String) -> QqDirectoryResult,
@@ -712,56 +729,65 @@ private fun QqPolicyFormContent(
 
 
 
-    when (activePicker) {
-        DirectoryTarget.AllowedSenders -> QqDirectoryIdPickerSheet(
-            title = stringResource(R.string.elym_qq_allowed_senders),
-            initialSelected = draft.allowedUserIds,
-            manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
-            loadCandidates = loadFriends,
-            onDismiss = { activePicker = null },
-            onConfirm = { changeDraft(draft.copy(allowedUserIds = it)); activePicker = null },
-        )
-        DirectoryTarget.AllowedPrivate -> QqDirectoryIdPickerSheet(
-            title = stringResource(R.string.elym_qq_allowed_private),
-            initialSelected = draft.allowedPrivateUserIds,
-            manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
-            loadCandidates = loadFriends,
-            onDismiss = { activePicker = null },
-            onConfirm = { changeDraft(draft.copy(allowedPrivateUserIds = it)); activePicker = null },
-        )
-        DirectoryTarget.AllowedGroups -> QqDirectoryIdPickerSheet(
-            title = stringResource(R.string.elym_qq_allowed_groups),
-            initialSelected = draft.allowedGroupIds,
-            manualPlaceholder = R.string.elym_qq_dir_search_or_add_group,
-            loadCandidates = loadGroups,
-            onDismiss = { activePicker = null },
-            onConfirm = { changeDraft(draft.copy(allowedGroupIds = it)); activePicker = null },
-        )
-        DirectoryTarget.AllowedGroupMembers -> QqDirectoryGroupMemberPickerSheet(
-            title = stringResource(R.string.elym_qq_group_members),
-            initialSelected = draft.allowedGroupMembers,
-            loadGroups = loadGroups,
-            loadGroupMembers = loadGroupMembers,
-            onDismiss = { activePicker = null },
-            onConfirm = { changeDraft(draft.copy(allowedGroupMembers = it)); activePicker = null },
-        )
-        DirectoryTarget.Admins -> QqDirectoryIdPickerSheet(
-            title = stringResource(R.string.elym_qq_admins),
-            initialSelected = draft.adminUserIds,
-            manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
-            loadCandidates = loadFriends,
-            onDismiss = { activePicker = null },
-            onConfirm = { changeDraft(draft.copy(adminUserIds = it)); activePicker = null },
-        )
-        DirectoryTarget.PublicHistoryGroups -> QqDirectoryIdPickerSheet(
-            title = stringResource(R.string.elym_qq_public_history_groups),
-            initialSelected = draft.publicGroupHistoryGroupIds,
-            manualPlaceholder = R.string.elym_qq_dir_search_or_add_group,
-            loadCandidates = loadGroups,
-            onDismiss = { activePicker = null },
-            onConfirm = { changeDraft(draft.copy(publicGroupHistoryGroupIds = it)); activePicker = null },
-        )
-        null -> Unit
+    if (activePicker != null) key(directoryAccount, activePicker) {
+        val directoryVersion = directoryUpdates?.collectAsStateWithLifecycle()?.value ?: 0L
+        when (activePicker) {
+            DirectoryTarget.AllowedSenders -> QqDirectoryIdPickerSheet(
+                directoryVersion = directoryVersion,
+                title = stringResource(R.string.elym_qq_allowed_senders),
+                initialSelected = draft.allowedUserIds,
+                manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
+                loadCandidates = loadUsers,
+                onDismiss = { activePicker = null },
+                onConfirm = { changeDraft(draft.copy(allowedUserIds = it)); activePicker = null },
+            )
+            DirectoryTarget.AllowedPrivate -> QqDirectoryIdPickerSheet(
+                directoryVersion = directoryVersion,
+                title = stringResource(R.string.elym_qq_allowed_private),
+                initialSelected = draft.allowedPrivateUserIds,
+                manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
+                loadCandidates = loadFriends,
+                onDismiss = { activePicker = null },
+                onConfirm = { changeDraft(draft.copy(allowedPrivateUserIds = it)); activePicker = null },
+            )
+            DirectoryTarget.AllowedGroups -> QqDirectoryIdPickerSheet(
+                directoryVersion = directoryVersion,
+                title = stringResource(R.string.elym_qq_allowed_groups),
+                initialSelected = draft.allowedGroupIds,
+                manualPlaceholder = R.string.elym_qq_dir_search_or_add_group,
+                loadCandidates = loadGroups,
+                onDismiss = { activePicker = null },
+                onConfirm = { changeDraft(draft.copy(allowedGroupIds = it)); activePicker = null },
+            )
+            DirectoryTarget.AllowedGroupMembers -> QqDirectoryGroupMemberPickerSheet(
+                directoryVersion = directoryVersion,
+                title = stringResource(R.string.elym_qq_group_members),
+                initialSelected = draft.allowedGroupMembers,
+                loadGroups = loadGroups,
+                loadGroupMembers = loadGroupMembers,
+                onDismiss = { activePicker = null },
+                onConfirm = { changeDraft(draft.copy(allowedGroupMembers = it)); activePicker = null },
+            )
+            DirectoryTarget.Admins -> QqDirectoryIdPickerSheet(
+                directoryVersion = directoryVersion,
+                title = stringResource(R.string.elym_qq_admins),
+                initialSelected = draft.adminUserIds,
+                manualPlaceholder = R.string.elym_qq_dir_search_or_add_user,
+                loadCandidates = loadUsers,
+                onDismiss = { activePicker = null },
+                onConfirm = { changeDraft(draft.copy(adminUserIds = it)); activePicker = null },
+            )
+            DirectoryTarget.PublicHistoryGroups -> QqDirectoryIdPickerSheet(
+                directoryVersion = directoryVersion,
+                title = stringResource(R.string.elym_qq_public_history_groups),
+                initialSelected = draft.publicGroupHistoryGroupIds,
+                manualPlaceholder = R.string.elym_qq_dir_search_or_add_group,
+                loadCandidates = loadGroups,
+                onDismiss = { activePicker = null },
+                onConfirm = { changeDraft(draft.copy(publicGroupHistoryGroupIds = it)); activePicker = null },
+            )
+            null -> Unit
+        }
     }
 
     helpTopic?.let { topic ->

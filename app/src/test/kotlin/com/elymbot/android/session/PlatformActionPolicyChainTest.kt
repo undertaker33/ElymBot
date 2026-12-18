@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Real registry and App policy with an in-memory installation and confirmation boundary. */
@@ -86,8 +87,66 @@ class PlatformActionPolicyChainTest {
     }
 
     @Test
+    fun accountSwitchBlocksEverySourceAndKeepsItsOriginalChoices() = runBlocking {
+        val runtime = Runtime()
+        val permissions = AppToolPermissionStore(Storage())
+        val policy = AppToolAccessPolicy(runtime, permissions, originVisible = { _, _ -> true },
+            authorizeOrigin = { _, _ -> true }, platformToolVisible = { _, _ -> true },
+            platformToolAccess = { _, _ -> true })
+        val tool = definition.copy(scopes = ToolScope.entries.toSet())
+        val owner = ToolRegistrationOwner.Plugin(identity)
+        val stamp = ToolAccessContext::class.java.declaredMethods.single {
+            it.name.startsWith("withTurnInitiator") && !java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                it.parameterTypes.contentEquals(arrayOf(AgentTurnInitiator::class.java, java.lang.Boolean.TYPE))
+        }
+        fun context(source: ToolPermissionSource): ToolAccessContext {
+            val route = when (source) {
+                ToolPermissionSource.APP_MAIN -> MessageRoute("app", "main", actorId = "local-user")
+                ToolPermissionSource.PLATFORM_OWNER -> MessageRoute("fixture", "private:owner", "account", "owner",
+                    identity, PlatformMessageScene.PRIVATE)
+                ToolPermissionSource.PLATFORM_OTHER -> MessageRoute("fixture", "group", "account", "other",
+                    identity, PlatformMessageScene.GROUP)
+                ToolPermissionSource.SCHEDULED -> MessageRoute("scheduled-task", "run", actorId = "scheduler")
+                else -> error("Unexpected source")
+            }
+            val origin = when (source) {
+                ToolPermissionSource.APP_MAIN -> ScheduledTaskManagementOrigin.APP_MAIN
+                ToolPermissionSource.PLATFORM_OWNER -> ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE
+                else -> null
+            }
+            val initiator = AgentTurnInitiator(route, "input").withHostScheduledTaskManagementOrigin(origin)
+            val input = AgentMessage("input", origin = route, segments = listOf(AgentMessageSegment.Text("test")))
+            val raw = ToolAccessContext(ToolScope.MAIN_SESSION, sessionId = "main", inputMessage = input)
+            return stamp.invoke(raw, initiator, source == ToolPermissionSource.SCHEDULED) as ToolAccessContext
+        }
+        val sources = listOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER,
+            ToolPermissionSource.PLATFORM_OTHER, ToolPermissionSource.SCHEDULED)
+        for (source in sources.filter { it != ToolPermissionSource.SCHEDULED }) {
+            permissions.set(ToolPermissionKey(tool.id, source, runtime.scope), ToolPermissionLevel.ALLOW, declaration.access)
+        }
+        for (source in sources) {
+            val context = context(source)
+            assertEquals(source, toolPermissionSource(context))
+            assertEquals(true, policy.canAdvertise(tool, owner, context))
+            assertEquals(ToolAccessDecision.Allowed, policy.authorize(tool, owner, context))
+        }
+        permissions.setPlatformToolEnabled(runtime.scope, tool.id, false)
+        for (source in sources) {
+            val context = context(source)
+            assertEquals(false, policy.canAdvertise(tool, owner, context))
+            assertTrue(policy.authorize(tool, owner, context) is ToolAccessDecision.Rejected)
+        }
+        permissions.set(ToolPermissionKey(tool.id, ToolPermissionSource.PLATFORM_OTHER, runtime.scope),
+            ToolPermissionLevel.DENY, declaration.access)
+        permissions.setPlatformToolEnabled(runtime.scope, tool.id, true)
+        assertEquals(true, policy.canAdvertise(tool, owner, context(ToolPermissionSource.APP_MAIN)))
+        assertEquals(true, policy.canAdvertise(tool, owner, context(ToolPermissionSource.PLATFORM_OWNER)))
+        assertEquals(false, policy.canAdvertise(tool, owner, context(ToolPermissionSource.PLATFORM_OTHER)))
+    }
+
+    @Test
     fun confirmationRechecksGrantAccountInstallationAndTargetBeforeCallingSource() = runBlocking {
-        for (change in listOf("none", "revoke", "account", "installation", "target")) {
+        for (change in listOf("none", "revoke", "switch-off", "account", "installation", "target")) {
             val runtime = Runtime()
             val permissions = AppToolPermissionStore(Storage())
             val key = ToolPermissionKey(definition.id, ToolPermissionSource.APP_MAIN, runtime.scope)
@@ -153,6 +212,7 @@ class PlatformActionPolicyChainTest {
             withTimeout(10_000) { entered.await() }
             when (change) {
                 "revoke" -> permissions.set(key, ToolPermissionLevel.DENY, declaration.access)
+                "switch-off" -> permissions.setPlatformToolEnabled(runtime.scope, definition.id, false)
                 "account" -> runtime.scope = runtime.scope.copy(accountId = "other")
                 "installation" -> runtime.active = false
                 "target" -> expectedTarget = "other"

@@ -94,10 +94,16 @@ internal fun HostingEditor(name: String, account: String?, settings: PlatformAcc
         }
         PlatformHostingMode.ALWAYS -> Unit
     }
-    Section(stringResource(R.string.pa_takeover), helpAction = { help = R.string.pa_pause_help }) {
+    val takeoverHelp = when {
+        bot && limited -> R.string.pa_bot_qq_help
+        bot -> R.string.pa_bot_takeover_help
+        limited -> R.string.pa_qq_pause_help
+        else -> R.string.pa_pause_help
+    }
+    Section(stringResource(R.string.pa_takeover), helpAction = { help = takeoverHelp }) {
         if (bot) AccountLine(R.string.pa_after, stringResource(R.string.pa_continue))
         else MinutesRow(R.string.pa_suspend, host.humanPauseMillis) { host = host.copy(humanPauseMillis = it) }
-        if (limited) Text(stringResource(R.string.qq_manual_only), Modifier.padding(14.dp), color = Muted, fontSize = 13.sp)
+        if (!bot && limited) Text(stringResource(R.string.qq_manual_only), Modifier.padding(14.dp), color = Muted, fontSize = 13.sp)
     }
     if (host != settings.hosting) Action(stringResource(R.string.elym_save), { save(settings.copy(hosting = host)) },
         primary = true, enabled = !busy && (host.mode != PlatformHostingMode.TIME_WINDOW || host.windowStart != host.windowEnd))

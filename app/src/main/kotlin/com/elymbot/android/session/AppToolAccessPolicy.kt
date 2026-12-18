@@ -51,6 +51,8 @@ internal class AppToolAccessPolicy(
             val declaration = pluginRuntimeManager.activeToolDeclaration(identity, snapshot.definition.id) ?: continue
             if (declaration.access != PluginToolAccess.PUBLIC_READ || declaration.requiresAccount) continue
             if (!pluginRuntimeManager.isToolConfigured(identity, declaration.toolId)) continue
+            val account = pluginRuntimeManager.activePlatformPermissionScope(identity)
+            if (account != null && !store.platformToolEnabled(account, declaration.toolId)) continue
             if (store.effective(ToolPermissionKey(declaration.toolId, source), declaration.access) != ToolPermissionLevel.DENY) {
                 ids += declaration.toolId
             }
@@ -183,6 +185,10 @@ internal class AppToolAccessPolicy(
     ): Boolean {
         val source = toolPermissionSource(context) ?: return false
         if (!allowsToolMaterialAccess(context.scope, source, context.publicScopeId, toolId)) return false
+        if (identity != null && pluginRuntimeManager.isPlatformInstallation(identity)) {
+            val account = pluginRuntimeManager.activePlatformPermissionScope(identity)
+            if (account != null && permissionStore?.platformToolEnabled(account, toolId) == false) return false
+        }
         // Scheduled platform actions are constrained by the persisted task grant and its live
         // original-source permission, checked by the host's platform visibility callback.
         if (source == ToolPermissionSource.SCHEDULED && declaration?.access == PluginToolAccess.PLATFORM_ACTION) {

@@ -47,6 +47,7 @@ internal val QqDirectoryFailure.label: Int
 @Composable
 internal fun QqDirectoryIdPickerSheet(
     title: String,
+    directoryVersion: Long = 0L,
     initialSelected: Set<String>,
     manualPlaceholder: Int,
     loadCandidates: suspend () -> QqDirectoryResult,
@@ -56,25 +57,12 @@ internal fun QqDirectoryIdPickerSheet(
     var selected by remember(initialSelected) { mutableStateOf(initialSelected) }
     var inputText by remember { mutableStateOf("") }
     var refreshKey by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(true) }
-    var result by remember { mutableStateOf<QqDirectoryResult?>(null) }
-
-    LaunchedEffect(refreshKey) {
-        loading = true
-        result = try {
-            loadCandidates()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            QqDirectoryResult.Failed(QqDirectoryFailure.QUERY_FAILED)
-        } finally {
-            loading = false
-        }
-    }
-
+    val (loading, result) = directoryResult(directoryVersion, refreshKey, null, loadCandidates)
     val entries = (result as? QqDirectoryResult.Available)?.entries.orEmpty()
     val entryById = remember(entries) { entries.associateBy { it.id } }
-    val manualOnlySelected = remember(selected, entryById) { selected.filter { it !in entryById }.sorted() }
+    val manualOnlySelected = remember(selected, entryById, inputText) {
+        selected.filter { it !in entryById && it.contains(inputText.trim()) }.sorted()
+    }
     val filteredEntries = remember(entries, inputText) {
         val needle = inputText.trim()
         if (needle.isEmpty()) entries
@@ -120,7 +108,7 @@ internal fun QqDirectoryIdPickerSheet(
             )
         }
 
-        if (manualOnlySelected.isNotEmpty()) {
+        if (result != null && manualOnlySelected.isNotEmpty()) {
             Group {
                 manualOnlySelected.forEachIndexed { index, id ->
                     if (index > 0) HorizontalDivider(color = Line)
@@ -130,13 +118,14 @@ internal fun QqDirectoryIdPickerSheet(
         }
 
         when {
-            loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            result == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
             result is QqDirectoryResult.Failed -> {
-                val failure = (result as QqDirectoryResult.Failed).reason
+                val failure = result.reason
                 DirectoryStatusBanner(stringResource(failure.label))
             }
-            entries.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_qq_dir_empty))
-            filteredEntries.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_no_search_results))
+            entries.isEmpty() && inputText.isBlank() -> DirectoryStatusBanner(stringResource(R.string.elym_qq_dir_empty))
+            filteredEntries.isEmpty() && manualOnlySelected.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_no_search_results))
+            filteredEntries.isEmpty() -> Unit
             else -> Group {
                 filteredEntries.forEachIndexed { index, entry ->
                     if (index > 0) HorizontalDivider(color = Line)
@@ -166,6 +155,7 @@ internal fun QqDirectoryIdPickerSheet(
 @Composable
 internal fun QqDirectoryGroupMemberPickerSheet(
     title: String,
+    directoryVersion: Long = 0L,
     initialSelected: Set<QqGroupMember>,
     loadGroups: suspend () -> QqDirectoryResult,
     loadGroupMembers: suspend (String) -> QqDirectoryResult,
@@ -176,23 +166,10 @@ internal fun QqDirectoryGroupMemberPickerSheet(
     var activeGroup by remember { mutableStateOf<QqDirectoryEntry?>(null) }
     var inputText by remember { mutableStateOf("") }
     var refreshKey by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(true) }
-    var result by remember { mutableStateOf<QqDirectoryResult?>(null) }
-
-    LaunchedEffect(activeGroup?.id, refreshKey) {
-        loading = true
-        val currentGroup = activeGroup
-        result = try {
-            if (currentGroup == null) loadGroups() else loadGroupMembers(currentGroup.id)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            QqDirectoryResult.Failed(QqDirectoryFailure.QUERY_FAILED)
-        } finally {
-            loading = false
-        }
+    val group = activeGroup
+    val (loading, result) = directoryResult(directoryVersion, refreshKey, group?.id) {
+        if (group == null) loadGroups() else loadGroupMembers(group.id)
     }
-
     val entries = (result as? QqDirectoryResult.Available)?.entries.orEmpty()
     val filteredEntries = remember(entries, inputText) {
         val needle = inputText.trim()
@@ -222,8 +199,8 @@ internal fun QqDirectoryGroupMemberPickerSheet(
         maxContentHeightFraction = 0.88f,
         deliberateSwipe = true,
     ) {
-        if (activeGroup != null) {
-            val groupTitle = activeGroup?.name?.takeIf { it.isNotBlank() } ?: activeGroup!!.id
+        if (group != null) {
+            val groupTitle = group.name?.takeIf { it.isNotBlank() } ?: group.id
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -254,12 +231,12 @@ internal fun QqDirectoryGroupMemberPickerSheet(
                 value = inputText,
                 onChange = { inputText = it },
                 hint = stringResource(
-                    if (activeGroup == null) R.string.qr_member
+                    if (group == null) R.string.qr_member
                     else R.string.elym_qq_dir_search_or_add_user,
                 ),
                 modifier = Modifier.weight(1f),
             )
-            if (activeGroup == null) {
+            if (group == null) {
                 Action(
                     label = stringResource(
                         if (directPair != null) R.string.elym_qq_dir_add else R.string.elym_qq_dir_open_group,
@@ -280,7 +257,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
                     enabled = directPair != null || manualNumericId != null,
                 )
             } else {
-                val currentGroupId = activeGroup!!.id
+                val currentGroupId = group.id
                 Action(
                     label = stringResource(R.string.elym_qq_dir_add),
                     onClick = {
@@ -313,14 +290,14 @@ internal fun QqDirectoryGroupMemberPickerSheet(
         }
 
         when {
-            loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            result == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
             result is QqDirectoryResult.Failed -> {
-                val failure = (result as QqDirectoryResult.Failed).reason
+                val failure = result.reason
                 DirectoryStatusBanner(stringResource(failure.label))
             }
-            entries.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_qq_dir_empty))
+            entries.isEmpty() && inputText.isBlank() -> DirectoryStatusBanner(stringResource(R.string.elym_qq_dir_empty))
             filteredEntries.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_no_search_results))
-            activeGroup == null -> Group {
+            group == null -> Group {
                 filteredEntries.forEachIndexed { index, group ->
                     if (index > 0) HorizontalDivider(color = Line)
                     val displayName = group.name?.takeIf { it.isNotBlank() } ?: group.id
@@ -339,7 +316,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
                 }
             }
             else -> {
-                val groupId = activeGroup!!.id
+                val groupId = group.id
                 Group {
                     filteredEntries.forEachIndexed { index, member ->
                         if (index > 0) HorizontalDivider(color = Line)
@@ -465,4 +442,33 @@ private fun DirectoryInput(value: String, onChange: (String) -> Unit, hint: Stri
             }
         },
     )
+}
+
+@Composable
+private fun directoryResult(
+    version: Long,
+    refresh: Int,
+    groupId: String?,
+    load: suspend () -> QqDirectoryResult,
+): Pair<Boolean, QqDirectoryResult?> {
+    val latestLoad by rememberUpdatedState(load)
+    val trigger by rememberUpdatedState(version to refresh)
+    var loading by remember(groupId) { mutableStateOf(true) }
+    var result by remember(groupId) { mutableStateOf<QqDirectoryResult?>(null) }
+    LaunchedEffect(groupId) {
+        // Preserve the last result during refresh, but never across groups.
+        snapshotFlow { trigger }.collect {
+            loading = true
+            result = try {
+                latestLoad()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                QqDirectoryResult.Failed(QqDirectoryFailure.QUERY_FAILED)
+            } finally {
+                loading = false
+            }
+        }
+    }
+    return loading to result
 }

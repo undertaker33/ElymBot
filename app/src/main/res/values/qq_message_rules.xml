@@ -7,7 +7,7 @@
     <string name="qr_wake_rules">唤醒规则</string>
     <string name="qr_commands">指令</string>
     <string name="qr_save">保存</string>
-    <string name="qr_granted">已授权 %1$d / %2$d</string>
+    <string name="qr_granted">已启用 %1$d / %2$d</string>
     <string name="qr_member">群号 / 成员账号</string>
     <string name="qr_group_history">群聊历史</string>
     <string name="qr_manual">手动添加</string>

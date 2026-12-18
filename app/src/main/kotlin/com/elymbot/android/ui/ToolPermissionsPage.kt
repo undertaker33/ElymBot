@@ -38,6 +38,8 @@ import com.elymbot.android.data.ToolPermissionSource
 import com.elymbot.core.contract.PluginToolAvailability
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 
 private fun ToolPermissionCatalogItem.options(key: ToolPermissionKey) =
@@ -83,21 +85,72 @@ private val ToolPermissionSource.labelRes get() = when (this) {
     ToolPermissionSource.SCHEDULED -> R.string.tp_scheduled
 }
 
+/** One writer per permission. Keep the latest choice visible until the stored value reaches Compose. */
+@Composable
+private fun <K : Any, V : Any> rememberPermissionChanges(
+    saved: Map<K, V>?,
+    saving: MutableState<Boolean>,
+    save: suspend (K, V) -> Unit,
+): PermissionChanges<K, V> {
+    val scope = rememberCoroutineScope()
+    val latest by rememberUpdatedState(saved)
+    val write by rememberUpdatedState(save)
+    val pending = remember { mutableStateMapOf<K, V>() }
+    val failed = remember { mutableStateMapOf<K, Boolean>() }
+    return PermissionChanges(pending, failed.keys) { key, level ->
+        failed.remove(key)
+        if (pending.put(key, level) == null) {
+            saving.value = true
+            scope.launch {
+                try {
+                    while (true) {
+                        val target = pending[key] ?: break
+                        try {
+                            write(key, target)
+                            if (pending[key] == target) {
+                                val confirmed = withTimeoutOrNull(3000L) {
+                                    snapshotFlow { pending[key] != target || latest?.get(key) == target }.first { it }
+                                }
+                                if (confirmed == null && pending[key] == target) failed[key] = true
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            if (pending[key] == target) failed[key] = true
+                        }
+                        if (pending[key] == target) break
+                    }
+                } finally {
+                    pending.remove(key)
+                    saving.value = pending.isNotEmpty()
+                }
+            }
+        }
+    }
+}
+
+private class PermissionChanges<K, V>(
+    val pending: Map<K, V>,
+    val failed: Set<K>,
+    val change: (K, V) -> Unit,
+)
+
 @Composable
 internal fun ToolPermissionsPage(
     catalogFlow: Flow<List<ToolPermissionCatalogItem>>,
     settingsFlow: Flow<Map<ToolPermissionKey, ToolPermissionLevel>>,
     save: suspend (ToolPermissionKey, ToolPermissionLevel) -> Unit,
     back: () -> Unit,
+    onOpenQqTools: (() -> Unit)? = null,
 ) {
     val items by catalogFlow.collectAsStateWithLifecycle(null)
     val catalog = items
     val settings by settingsFlow.collectAsStateWithLifecycle(null)
     val saved = settings
     var selected by rememberSaveable { mutableStateOf<ArrayList<String?>?>(null) }
-    var saving by remember { mutableStateOf(false) }
-    var failed by remember(selected) { mutableStateOf<ToolPermissionKey?>(null) }
-    val scope = rememberCoroutineScope()
+    val savingState = remember { mutableStateOf(false) }
+    val saving by savingState
+    val changes = rememberPermissionChanges(saved, savingState, save)
     val listScroll = rememberScrollState()
     val tool = catalog?.firstOrNull { it.selectionId == selected }
     LaunchedEffect(selected, catalog) {
@@ -118,23 +171,7 @@ internal fun ToolPermissionsPage(
             Text(tool?.displayName() ?: stringResource(R.string.tp_title), color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         if (tool != null && saved != null) {
-            PermissionEditor(tool, saved, saving, failed) { key, level ->
-                if (!saving) {
-                    saving = true
-                    failed = null
-                    scope.launch {
-                        try {
-                            save(key, level)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            failed = key
-                        } finally {
-                            saving = false
-                        }
-                    }
-                }
-            }
+            PermissionEditor(tool, saved + changes.pending, changes.failed, changes.change, onOpenQqTools)
             return@Column
         }
         Column(
@@ -157,7 +194,11 @@ internal fun ToolPermissionsPage(
                             title = tool.displayName(),
                             icon = if (tool.availability == null) R.drawable.elym_lock else R.drawable.elym_box,
                             subtitle = tool.availability?.let { stringResource(it.labelRes) },
-                            badge = if (tool.available) stringResource(tool.summary(saved)) else null,
+                            badge = when {
+                                !tool.accountEnabled -> stringResource(R.string.tp_platform_off)
+                                tool.available -> stringResource(tool.summary(saved))
+                                else -> null
+                            },
                             onClick = { selected = tool.selectionId },
                         )
                     }
@@ -193,23 +234,35 @@ private val ToolPermissionCatalogItem.available: Boolean
 private fun PermissionEditor(
     tool: ToolPermissionCatalogItem,
     saved: Map<ToolPermissionKey, ToolPermissionLevel>,
-    saving: Boolean,
-    failed: ToolPermissionKey?,
+    failed: Set<ToolPermissionKey>,
     change: (ToolPermissionKey, ToolPermissionLevel) -> Unit,
+    onOpenQqTools: (() -> Unit)?,
 ) {
     Column(
         Modifier.fillMaxWidth().then(LocalPageBodyMotion.current)
             .verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        tool.availability?.let { Text(stringResource(it.labelRes), color = Muted) }
+        if (tool.accountScope?.pluginId == QqPluginId && onOpenQqTools != null) {
+            Group {
+                ListRow(
+                    stringResource(R.string.tp_platform_switch), R.drawable.elym_lock, onOpenQqTools,
+                    badge = stringResource(if (tool.accountEnabled) R.string.tp_platform_on else R.string.tp_platform_off),
+                    selected = tool.accountEnabled,
+                )
+            }
+        } else if (!tool.accountEnabled) {
+            Text(stringResource(R.string.tp_platform_off), color = Muted)
+        } else {
+            tool.availability?.let { Text(stringResource(it.labelRes), color = Muted) }
+        }
         Group {
             ToolPermissionSource.entries.forEachIndexed { index, source ->
                 if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = Line)
                 val key = ToolPermissionKey(tool.toolId, source, tool.accountScope)
                 val options = tool.options(key)
                 val current = Matrix.effective(key, saved, tool.access)
-                val enabled = !saving && tool.available
+                val enabled = tool.available
                 val title = stringResource(source.labelRes)
                 when {
                     options.isEmpty() -> {
@@ -277,7 +330,7 @@ private fun PermissionEditor(
                         }
                     }
                 }
-                if (failed == key) {
+                if (key in failed) {
                     Text(
                         stringResource(R.string.tp_error),
                         Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
@@ -289,31 +342,24 @@ private fun PermissionEditor(
     }
 }
 
-private fun List<ToolPermissionCatalogItem>.accountTools(account: PlatformAccountUiState) = filter { item ->
-    val scope = item.accountScope
-    scope != null && scope.pluginId == account.installation.pluginId &&
-        scope.installationId == account.installation.instanceId && scope.accountId == account.accountId
-}
+private fun List<ToolPermissionCatalogItem>.accountTools(account: PlatformAccountUiState) =
+    filter { item ->
+        val scope = item.accountScope
+        scope != null && scope.pluginId == QqPluginId && scope.pluginId == account.installation.pluginId &&
+            scope.installationId == account.installation.instanceId && scope.accountId == account.accountId
+    }.distinctBy { it.toolId }
 
 @Composable
 internal fun qqToolSummary(model: ElymBotViewModel, accountState: PlatformAccountUiState?): String {
     if (accountState?.accountId == null) return stringResource(R.string.tp_empty)
     val catalog by remember(model.service) { model.service.toolPermissionCatalog }.collectAsStateWithLifecycle(null)
-    val permissions by model.service.toolPermissions.collectAsStateWithLifecycle(null)
     val items = catalog?.accountTools(accountState) ?: return stringResource(R.string.tp_loading)
-    val saved = permissions ?: return stringResource(R.string.tp_loading)
     if (items.isEmpty()) return stringResource(R.string.tp_empty)
-    val granted = items.count { item ->
-        ToolPermissionSource.entries.any { source ->
-            val key = ToolPermissionKey(item.toolId, source, item.accountScope)
-            item.options(key).isNotEmpty() && Matrix.effective(key, saved, item.access) == ToolPermissionLevel.ALLOW
-        }
-    }
-    return stringResource(R.string.qr_granted, granted, items.size)
+    return stringResource(R.string.qr_granted, items.count { it.accountEnabled }, items.size)
 }
 
 @Composable
-internal fun QqToolsPage(model: ElymBotViewModel, account: PlatformAccountUiState, current: Boolean, back: () -> Unit) {
+internal fun QqToolsPage(model: ElymBotViewModel, sessionId: String, account: PlatformAccountUiState, current: Boolean, back: () -> Unit) {
     val catalog by remember(model.service) { model.service.toolPermissionCatalog }.collectAsStateWithLifecycle(null)
     val saving = remember { mutableStateOf(false) }
     BackHandler(enabled = saving.value) {}
@@ -326,7 +372,30 @@ internal fun QqToolsPage(model: ElymBotViewModel, account: PlatformAccountUiStat
             Text(stringResource(R.string.tp_title), Modifier.semantics { heading() }, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Ink)
         }
         Column(Modifier.fillMaxWidth().then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp)) {
-            PluginToolSwitches(model, catalog?.accountTools(account), stringResource(R.string.pa_qq), current, saving)
+            val tools = catalog?.accountTools(account)
+            val switches = tools?.associate { (requireNotNull(it.accountScope) to it.toolId) to it.accountEnabled }
+            val changes = rememberPermissionChanges(switches, saving) { (scope, id), enabled ->
+                check(tools?.any { it.toolId == id && it.accountScope == scope && it.available } == true)
+                check(model.service.setPlatformToolEnabled(sessionId, scope, id, enabled) == PlatformUiActionResult.Completed)
+            }
+            if (tools.isNullOrEmpty()) {
+                EmptyMessage(stringResource(if (tools == null) R.string.tp_loading else R.string.tp_empty), R.drawable.elym_lock)
+            } else Section(stringResource(R.string.pa_qq)) {
+                tools.forEachIndexed { index, item ->
+                    if (index > 0) HorizontalDivider(color = Line)
+                    val id = item.toolId
+                    val switch = requireNotNull(item.accountScope) to id
+                    key(switch) {
+                        ToolSwitchRow(
+                            item = item,
+                            display = qqToolLabels[id]?.let { stringResource(it) } ?: item.name,
+                            checked = changes.pending[switch] ?: item.accountEnabled,
+                            enabled = current && item.available,
+                            failed = switch in changes.failed,
+                        ) { enabled -> changes.change(switch, enabled) }
+                    }
+                }
+            }
         }
     }
 }
@@ -342,12 +411,10 @@ internal fun PluginToolSwitches(
     missingKey: Boolean = false,
     initialSource: ToolPermissionSource = ToolPermissionSource.PLATFORM_OWNER,
 ) {
-    val permissions by model.service.toolPermissions.collectAsStateWithLifecycle(null)
+    val permissions by remember(model.service) { model.service.toolPermissions }.collectAsStateWithLifecycle(null)
     val saved = permissions
-    val scope = rememberCoroutineScope()
     var source by rememberSaveable { mutableStateOf(initialSource) }
-    var saving by savingState
-    var failed by remember { mutableStateOf<ToolPermissionKey?>(null) }
+    val changes = rememberPermissionChanges(saved, savingState, model.service::setToolPermission)
     if (tools.isNullOrEmpty() || saved == null) {
         EmptyMessage(stringResource(if (tools?.isEmpty() == true) R.string.tp_empty else R.string.tp_loading), R.drawable.elym_lock)
         return
@@ -360,54 +427,58 @@ internal fun PluginToolSwitches(
         EmptyMessage(stringResource(R.string.tp_unsupported), R.drawable.elym_lock)
         return
     }
-    if (sources.size > 1) RuleTabs(sources, selected, { stringResource(it.labelRes) }) { if (!saving) source = it }
+    if (sources.size > 1) RuleTabs(sources, selected, { stringResource(it.labelRes) }) { source = it }
     Section(title) {
         tools.filter { it.options(ToolPermissionKey(it.toolId, selected, it.accountScope)).isNotEmpty() }
             .forEachIndexed { index, item ->
                 if (index > 0) HorizontalDivider(color = Line)
                 val key = ToolPermissionKey(item.toolId, selected, item.accountScope)
-                val checked = Matrix.effective(key, saved, item.access) == ToolPermissionLevel.ALLOW
-                val enabled = current && !saving && item.available
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 63.dp)
-                        .toggleable(checked, enabled, Role.Switch) { allow ->
-                            if (!saving) {
-                                saving = true
-                                failed = null
-                                scope.launch {
-                                    try {
-                                        model.service.setToolPermission(key, if (allow) ToolPermissionLevel.ALLOW else ToolPermissionLevel.DENY)
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (_: Exception) {
-                                        failed = key
-                                    } finally {
-                                        saving = false
-                                    }
-                                }
-                            }
-                        }.padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.size(34.dp).background(Soft, RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
-                        Icon(painterResource(R.drawable.elym_plugin), null, Modifier.size(18.dp), tint = Accent)
-                    }
-                    Column(Modifier.weight(1f)) {
-                        val display = names[item.toolId] ?: qqToolLabels[item.toolId]?.let { stringResource(it) } ?: item.name
-                        Text(display, color = Ink, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        if (display != item.toolId) Text(item.toolId, color = Muted, fontSize = 12.sp)
-
-                        if (failed == key) Text(stringResource(R.string.tp_error), color = Danger, fontSize = 12.sp)
-                    }
-                    if (item.available) {
-                        RightAlignedSwitch(checked = checked, onCheckedChange = null, enabled = enabled)
-                    } else {
-                        Badge(stringResource(if (item.availability == PluginToolAvailability.PRECONDITION_MISSING && missingKey) {
-                            R.string.pc_missing_key
-                        } else item.availability?.labelRes ?: R.string.tp_unavailable), false)
-                    }
+                val checked = (changes.pending[key] ?: Matrix.effective(key, saved, item.access)) == ToolPermissionLevel.ALLOW
+                ToolSwitchRow(
+                    item = item,
+                    display = names[item.toolId] ?: item.name,
+                    checked = checked,
+                    enabled = current && item.available,
+                    failed = key in changes.failed,
+                    missingKey = missingKey,
+                ) { allow ->
+                    changes.change(key, if (allow) ToolPermissionLevel.ALLOW else ToolPermissionLevel.DENY)
                 }
             }
+    }
+}
+
+@Composable
+private fun ToolSwitchRow(
+    item: ToolPermissionCatalogItem,
+    display: String,
+    checked: Boolean,
+    enabled: Boolean,
+    failed: Boolean,
+    missingKey: Boolean = false,
+    change: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 63.dp)
+            .toggleable(checked, enabled, Role.Switch, onValueChange = change).padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(34.dp).background(Soft, RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
+            Icon(painterResource(R.drawable.elym_plugin), null, Modifier.size(18.dp), tint = Accent)
+        }
+        Column(Modifier.weight(1f)) {
+            Text(display, color = Ink, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            if (item.accountScope == null && display != item.toolId) Text(item.toolId, color = Muted, fontSize = 12.sp)
+
+            if (failed) Text(stringResource(R.string.tp_error), color = Danger, fontSize = 12.sp)
+        }
+        if (item.available) {
+            RightAlignedSwitch(checked = checked, onCheckedChange = null, enabled = enabled)
+        } else {
+            Badge(stringResource(if (item.availability == PluginToolAvailability.PRECONDITION_MISSING && missingKey) {
+                R.string.pc_missing_key
+            } else item.availability?.labelRes ?: R.string.tp_unavailable), false)
+        }
     }
 }

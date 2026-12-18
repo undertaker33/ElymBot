@@ -29,4 +29,7 @@
     <string name="tp_results">Session tool results</string>
     <string name="tp_main_results">Main session tool results</string>
     <string name="tp_choice">%1$s, %2$s</string>
+    <string name="tp_platform_switch">Platform tool switch</string>
+    <string name="tp_platform_off">Off for platform</string>
+    <string name="tp_platform_on">On for platform</string>
 </resources>

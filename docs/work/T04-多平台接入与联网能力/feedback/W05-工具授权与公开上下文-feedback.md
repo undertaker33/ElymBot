@@ -90,3 +90,19 @@
 ## 独立复审补充（2026-12-17）
 
 静态核对配置加载、更新、工具发现与执行复查：配置清除先关断，保存后按当前安装刷新字段；旧查询回执执行时仍重新经过授权与配置检查。新增仪器测试直接设置配置字段快照，覆盖实例和字段隔离，尚不证明实际配置页面、ToolQuery 旧回执及主动撤权的完整宿主链路。上述仍待设备联验；本次未运行构建或设备测试。
+
+## R7 账号工具总开关与主人授权
+
+- 平台工具新增按安装、登录账号和工具 ID 保存的独立总开关，缺省启用。开关状态由工具目录订阅，保存失败不更新已发布状态。来源设置及其显式拒绝继续生效。
+- 工具发现、执行前复核、主动动作确认和定时授权复核均检查总开关。普通入站回复继续使用原回复链路。
+- 首次绑定和重复绑定同一人保留来源设置。换绑及解绑撤回原平台主人来源授权，保留 App 主会话授权、其他来源拒绝和工具总开关。原主人在途轮次按当前绑定重新核对。
+- AppToolPermissionStoreTest 与 PlatformActionPolicyChainTest 新增账号隔离、持久化失败、来源保留、四类来源阻断和确认期间关闭开关的检查。T04PlatformHostTest 新增首次及重复绑定、换绑、解绑和原主人在途复核场景。
+- :app:testDebugUnitTest 定向执行 AppToolPermissionStoreTest、PlatformActionPolicyChainTest、ToolPermissionSourceTest，共 17 项通过，失败、错误及跳过均为 0。:app:assembleDebug 与 :app:assembleDebugAndroidTest 离线构建成功，总耗时 61 秒。APK 位于 app/build/outputs/apk/debug/app-debug.apk 与 app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk。
+- 新增 T04PlatformHostTest 换绑、解绑及旧主人在途复核已随仪器包编译，设备结果由设备负责人追加。真实平台账号与外发未参与此轮验证。
+- 账号来源设置在活跃平台句柄内复核账号与声明后保存。主人来源写入同时核对请求入口记录的已核实主人和绑定行，换绑或解绑导致变化时拒绝写入。未绑定时可预设来源权限。
+
+### R7 权限写入修正后真机复验（2026-12-18）
+
+在 W09 所述魅族独立临时用户中覆盖安装最终普通 Debug 与仪器包，SHA-256 前缀分别为 2ABDD35430E6、D761732C10C1。按 W10 分用户仪器命令执行 com.elymbot.android 下 session.T04PlatformHostTest 20/20、ToolPermissionsPageTest 5/5、RuleAndToolPagesTest 2/2。27 项均通过，无跳过。明确执行 ownerRebindingRevokesOnlyOwnerGrantsAndRejectsTheOldRunningTurn，验证换绑后仅撤回主人授权并拒绝原主人在途请求。合成页面覆盖来源权限与独立开关、连续反向操作和失败重试。未登录真实平台或对外发送。
+
+已清除并卸载本轮两个临时包，切回原用户并等待删除临时用户完成。用户数恢复为 2，临时用户、所属进程及 Debug 包记录均消失。原用户未安装 ElymBot，系统仅保留原有 Stable 4、Alpha 8 记录。

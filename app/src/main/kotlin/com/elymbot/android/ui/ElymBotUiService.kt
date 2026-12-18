@@ -3,6 +3,7 @@ package com.elymbot.android.ui
 import com.elymbot.core.contract.PlatformLoginException.Reason
 import com.elymbot.android.data.ToolPermissionCatalogItem
 import com.elymbot.android.data.ToolPermissionKey
+import com.elymbot.android.data.ToolPermissionAccountScope
 import com.elymbot.android.data.ToolPermissionLevel
 import android.net.Uri
 import android.content.Intent
@@ -79,6 +80,9 @@ interface ElymBotUiService {
     suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
         throw UnsupportedOperationException("Tool permission storage is unavailable")
     }
+    suspend fun setPlatformToolEnabled(
+        sessionId: String, scope: ToolPermissionAccountScope, toolId: String, enabled: Boolean,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>> get() = flowOf(emptyMap())
     val personas: Flow<List<PersonaCard>>
     val personaTags: Flow<List<String>>
@@ -162,6 +166,8 @@ interface ElymBotUiService {
         PlatformBatchActionResult(PlatformBatchAction.Stop, listOf(PlatformBatchActionOutcome.Skipped(null, PlatformBatchSkipReason.NoSelection)))
     fun platformConnections(sessionId: String): Flow<PlatformConnectionsState> = flowOf(PlatformConnectionsState())
     fun qqPlatformSettings(sessionId: String): Flow<QqPlatformSettingsUiState> = flowOf(QqPlatformSettingsUiState())
+    val qqObservedCandidatesVersion: StateFlow<Long> get() = MutableStateFlow(0L)
+    suspend fun listQqObservedUsers(sessionId: String): QqDirectoryResult = listQqFriends(sessionId)
     suspend fun listQqFriends(sessionId: String): QqDirectoryResult =
         QqDirectoryResult.Failed(QqDirectoryFailure.UNSUPPORTED)
     suspend fun listQqGroups(sessionId: String): QqDirectoryResult =

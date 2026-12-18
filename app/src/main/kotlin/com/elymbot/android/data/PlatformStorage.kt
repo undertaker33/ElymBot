@@ -279,6 +279,9 @@ interface PlatformRouteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun observeActor(actor: PlatformObservedActorEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun observeActorIfMissing(actor: PlatformObservedActorEntity): Long
+
     @Query("SELECT * FROM platform_observed_actors WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account ORDER BY actorId")
     suspend fun observedActors(plugin: String, instance: String, account: String): List<PlatformObservedActorEntity>
 
@@ -814,6 +817,11 @@ interface QqObservedCandidateDao {
         scopeId: String,
     ): List<QqObservedCandidateEntity>
 
+    @Query("SELECT * FROM qq_observed_candidates WHERE pluginId = :plugin AND channelId = :plugin " +
+        "AND accountId = :account AND installationInstanceId = :instance AND candidateKind = 'GROUP_MEMBER' " +
+        "ORDER BY candidateId, scopeId")
+    suspend fun observedGroupMembers(plugin: String, instance: String, account: String): List<QqObservedCandidateEntity>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfMissing(candidate: QqObservedCandidateEntity): Long
 
@@ -821,7 +829,8 @@ interface QqObservedCandidateDao {
         "UPDATE qq_observed_candidates SET displayName = COALESCE(:displayName, displayName) " +
             "WHERE pluginId = :pluginId AND channelId = :channelId AND accountId = :accountId " +
             "AND installationInstanceId = :installationInstanceId AND candidateKind = :candidateKind " +
-            "AND scopeId = :scopeId AND candidateId = :candidateId",
+            "AND scopeId = :scopeId AND candidateId = :candidateId AND :displayName IS NOT NULL " +
+            "AND (displayName IS NULL OR displayName != :displayName)",
     )
     suspend fun updateObservedName(
         pluginId: String,

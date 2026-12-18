@@ -96,7 +96,8 @@ class NavigationTransitionTest {
         val detail = Destination(Page.PluginDetail, pluginId = "fixture", pluginPublisherId = "publisher", backPages = listOf(Page.Faq))
         val config = detail.copy(page = Page.PluginConfiguration, mainId = "main", backPages = detail.backPages + Page.PluginDetail)
         val tools = Destination(Page.QqRules, mainId = "main", tools = true, backPages = listOf(Page.Models))
-        for ((page, parent) in listOf(config to detail, tools to Destination(Page.Models))) {
+        val advanced = tools.copy(backPages = listOf(Page.ToolPermissions))
+        for ((page, parent) in listOf(config to detail, tools to Destination(Page.Models), advanced to Destination(Page.ToolPermissions))) {
             val saved = with(Destination.Saver) { saverScope.save(page) }
             val restored = checkNotNull(Destination.Saver.restore(checkNotNull(saved)))
             assertEquals(page, restored)

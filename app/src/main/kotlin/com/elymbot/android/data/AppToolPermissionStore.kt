@@ -12,6 +12,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+/** A platform tool's independent switch for one installation and authenticated account. */
+internal data class PlatformToolPermissionKey(val scope: ToolPermissionAccountScope, val toolId: String)
+
 internal interface ToolPermissionStorage {
     fun read(): Map<String, String>
     fun write(key: String, value: String): Boolean
@@ -21,10 +24,28 @@ internal interface ToolPermissionStorage {
 internal class AppToolPermissionStore(private val storage: ToolPermissionStorage) {
     constructor(context: Context) : this(SharedPreferencesToolPermissionStorage(context))
 
-    private val mutablePermissions = MutableStateFlow(decode(storage.read()))
+    private val saved = storage.read()
+    private val mutablePermissions = MutableStateFlow(decode(saved))
+    private val mutablePlatformTools = MutableStateFlow(decodePlatformTools(saved))
     private val writeMutex = Mutex()
 
     val permissions: StateFlow<Map<ToolPermissionKey, ToolPermissionLevel>> = mutablePermissions.asStateFlow()
+    val platformTools: StateFlow<Map<PlatformToolPermissionKey, Boolean>> = mutablePlatformTools.asStateFlow()
+
+    fun platformToolEnabled(scope: ToolPermissionAccountScope, toolId: String): Boolean =
+        mutablePlatformTools.value[PlatformToolPermissionKey(scope, toolId)] ?: true
+
+    suspend fun setPlatformToolEnabled(scope: ToolPermissionAccountScope, toolId: String, enabled: Boolean) {
+        require(toolId.isNotBlank())
+        val key = PlatformToolPermissionKey(scope, toolId)
+        writeMutex.withLock {
+            withContext(NonCancellable) {
+                val committed = withContext(Dispatchers.IO) { storage.write(encodePlatformToolKey(key), enabled.toString()) }
+                check(committed) { "Could not save platform tool switch" }
+                mutablePlatformTools.value = mutablePlatformTools.value + (key to enabled)
+            }
+        }
+    }
 
     fun effective(key: ToolPermissionKey, access: PluginToolAccess? = null): ToolPermissionLevel =
         AppToolPermissionMatrix.effective(key, permissions.value, access)
@@ -42,11 +63,19 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
         }
     }
 
-    /** Switching accounts invalidates grants for the previous login, including after restart. */
-    suspend fun revokePlatformScope(scope: ToolPermissionAccountScope) {
+    /** A different authenticated account invalidates the old account's source grants. */
+    suspend fun revokePlatformScope(scope: ToolPermissionAccountScope) = revoke(scope) { true }
+
+    /** Changing the owner invalidates only that owner's source grants. */
+    suspend fun revokePlatformOwner(scope: ToolPermissionAccountScope) =
+        revoke(scope) { it.source == ToolPermissionSource.PLATFORM_OWNER }
+
+    private suspend fun revoke(scope: ToolPermissionAccountScope, matches: (ToolPermissionKey) -> Boolean) {
         writeMutex.withLock {
             withContext(NonCancellable + Dispatchers.IO) {
-                val keys = mutablePermissions.value.keys.filter { it.accountScope == scope }
+                val keys = mutablePermissions.value.filter { (key, level) ->
+                    key.accountScope == scope && level != ToolPermissionLevel.DENY && matches(key)
+                }.keys
                 for (key in keys) {
                     check(storage.write(encodeKey(key), ToolPermissionLevel.DENY.name)) { "Could not revoke tool permission" }
                     mutablePermissions.value = mutablePermissions.value + (key to ToolPermissionLevel.DENY)
@@ -56,6 +85,29 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
     }
 
     private companion object {
+        fun encodePart(value: String): String =
+            Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray(Charsets.UTF_8))
+
+        fun decodePart(value: String): String = String(Base64.getUrlDecoder().decode(value), Charsets.UTF_8)
+
+        fun encodePlatformToolKey(key: PlatformToolPermissionKey): String = with(key.scope) {
+            "platform-tool/v1/" + listOf(pluginId, installationId, accountId, key.toolId).joinToString("/", transform = ::encodePart)
+        }
+
+        fun decodePlatformTools(values: Map<String, String>): Map<PlatformToolPermissionKey, Boolean> = buildMap {
+            for ((storedKey, value) in values) {
+                val parts = storedKey.split('/')
+                if (parts.size != 6 || parts[0] != "platform-tool" || parts[1] != "v1") continue
+                val key = try {
+                    PlatformToolPermissionKey(
+                        ToolPermissionAccountScope(decodePart(parts[2]), decodePart(parts[3]), decodePart(parts[4])),
+                        decodePart(parts[5]).takeIf(String::isNotBlank) ?: continue,
+                    )
+                } catch (_: IllegalArgumentException) { continue }
+                put(key, value == "true")
+            }
+        }
+
         fun encodeKey(key: ToolPermissionKey): String {
             val scope = key.accountScope ?: return "${key.source.name}/${key.toolId}"
             fun encode(value: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray(Charsets.UTF_8))

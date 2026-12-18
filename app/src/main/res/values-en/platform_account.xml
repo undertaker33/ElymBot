@@ -14,7 +14,9 @@
     <string name="pa_no_owner">No eligible private contacts</string>
     <string name="pa_bind">Bind %1$s</string>
     <string name="pa_bind_owner">Link my account</string>
-    <string name="pa_bind_warning">Changing the linked account %1$s revokes tool access.</string>
+    <string name="pa_bind_warning">Private messages from %1$s will be recognized as messages from the owner.</string>
+    <string name="pa_unbind_warning">Private messages from the previously linked account will no longer be recognized as messages from the owner.</string>
+    <string name="pa_replace_warning">This replaces the current link. Private messages from %1$s will be recognized as messages from the owner. Messages from the previous account will lose that status.</string>
     <string name="pa_persona">Account persona</string>
     <string name="pa_follow">Follow main session</string>
     <string name="pa_public">Public replies</string>
@@ -44,7 +46,6 @@
     <string name="pa_failed">Connection failed</string>
     <string name="pa_performance">Performance</string>
     <string name="qq_type_required">Select and save an account type first</string>
-    <string name="qq_manual_only">Manual messages in the QQ client cannot be identified</string>
     <string name="qq_reply_hosting">Manual reply and hosting</string>
     <string name="qq_commands_enabled">Respond to commands</string>
     <string name="pa_qq">NapCat QQ</string>
@@ -105,7 +106,11 @@
     <string name="pa_delay_help">The timer starts with the first unanswered message. Later messages do not restart it.</string>
     <string name="pa_unanswered">First unanswered message</string>
     <string name="pa_takeover">Manual takeover</string>
-    <string name="pa_pause_help">A manual reply pauses hosting in this conversation for shared accounts. Bot accounts continue by default.</string>
+    <string name="qq_manual_only">Messages sent in the QQ client do not pause hosting automatically. You can take over in the app.</string>
+    <string name="pa_pause_help">A manual reply pauses hosting in this conversation for the selected duration.</string>
+    <string name="pa_bot_takeover_help">Bot accounts keep hosting after manual replies. Take over manually to pause this conversation.</string>
+    <string name="pa_bot_qq_help">Bot accounts keep hosting after manual replies. Messages sent manually in the QQ client cannot be detected. You can take over this conversation in the app.</string>
+    <string name="pa_qq_pause_help">Manual replies in the QQ client cannot be detected. Taking over in the app pauses hosting for the selected duration.</string>
     <string name="pa_suspend">Pause hosting</string>
     <string name="pa_minutes">%1$d min</string>
     <string name="pa_inc">Add one minute</string>

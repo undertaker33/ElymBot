@@ -29,4 +29,7 @@
     <string name="tp_results">本会话工具结果</string>
     <string name="tp_main_results">主会话工具结果</string>
     <string name="tp_choice">%1$s，%2$s</string>
+    <string name="tp_platform_switch">平台工具开关</string>
+    <string name="tp_platform_off">平台已关闭</string>
+    <string name="tp_platform_on">平台已开启</string>
 </resources>

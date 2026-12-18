@@ -211,4 +211,39 @@ class ToolPermissionsPageTest {
             )
         }
     }
+
+    @Test
+    fun platformSwitchStatusAndSourceGrantRemainIndependent() {
+        val scope = ToolPermissionAccountScope("qq", "fixture", "1000")
+        val item = ToolPermissionCatalogItem(
+            "qq_friends", "Contacts", ToolScope.entries.toSet(), PluginToolAvailability.AVAILABLE,
+            PluginToolAccess.ACCOUNT_READ, scope, accountEnabled = false,
+        )
+        val catalog = MutableStateFlow(listOf(item))
+        val settings = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
+        var visited = false
+        compose.activityRule.scenario.onActivity { host ->
+            host.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    ToolPermissionsPage(
+                        catalog, settings, { key, level -> settings.value = mapOf(key to level) }, {},
+                        onOpenQqTools = { visited = true },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.tp_platform_off)).performClick()
+        val main = compose.onNodeWithText(label(R.string.tp_main))
+        main.assertIsOff().performClick().assertIsOn()
+        compose.onNodeWithText(label(R.string.tp_platform_off)).assertExists()
+        compose.onNodeWithText(label(R.string.tp_platform_switch)).performClick()
+        compose.runOnIdle {
+            assertEquals(true, visited)
+            assertEquals(false, catalog.value.single().accountEnabled)
+            catalog.value = listOf(item.copy(accountEnabled = true))
+        }
+        compose.onNodeWithText(label(R.string.tp_platform_on)).assertExists()
+        main.assertIsOn()
+        compose.onNodeWithText(label(R.string.tp_owner)).assertIsOff()
+    }
 }

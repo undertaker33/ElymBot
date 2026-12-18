@@ -225,8 +225,12 @@ internal fun AccountEditor(page: AccountPage, live: PlatformAccountUiState, pers
                 actors.forEach { actor -> ListRow(actor, R.drawable.elym_person, { picking = false; binding = actor }) }
             }
             binding?.let { actor ->
-                AccountConfirmation(if (actor.isBlank()) R.string.pa_unbind else R.string.pa_bind_owner,
-                    stringResource(R.string.pa_bind_warning, actor.ifBlank { owner.orEmpty() }), { binding = null }) { bind(actor.ifBlank { null }) }
+                val (action, message) = when {
+                    actor.isBlank() -> R.string.pa_unbind to stringResource(R.string.pa_unbind_warning)
+                    owner != null -> R.string.pa_replace to stringResource(R.string.pa_replace_warning, actor)
+                    else -> R.string.pa_bind_owner to stringResource(R.string.pa_bind_warning, actor)
+                }
+                AccountConfirmation(action, message, { binding = null }) { bind(actor.ifBlank { null }) }
             }
         }
         AccountPage.Public -> {

@@ -8,6 +8,8 @@ import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.ui.unit.Density
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
@@ -124,6 +126,118 @@ internal enum class NavTransitionKind {
     Back,
 }
 
+internal fun AnimatedContentTransitionScope<*>.pageTransition(
+    kind: NavTransitionKind,
+    reducedMotion: Boolean,
+    density: Density,
+): ContentTransform = if (reducedMotion) {
+    (EnterTransition.None togetherWith ExitTransition.None).using(null)
+} else {
+    val enter: EnterTransition
+    val exit: ExitTransition
+    val zIndex: Float
+    when (kind) {
+        NavTransitionKind.Container -> {
+            val d = ElymBotMotion.PageContainerMillis
+            val ease = ElymBotMotion.SpringSpatialEasing
+            enter = slideInVertically(tween(d, easing = ease)) { with(density) { 26.dp.roundToPx() } } +
+                scaleIn(tween(d, easing = ease), initialScale = 0.91f, transformOrigin = TransformOrigin(0.5f, 0.5f)) +
+                fadeIn(tween(160, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.84f)
+            exit = ExitTransition.KeepUntilTransitionsFinished
+            zIndex = 2f
+        }
+        NavTransitionKind.Forward -> {
+            val d = ElymBotMotion.PageForwardMillis
+            val ease = ElymBotMotion.SpringForwardEasing
+            enter = slideInHorizontally(tween(d, easing = ease)) { with(density) { 30.dp.roundToPx() } } +
+                scaleIn(tween(d, easing = ease), initialScale = 0.972f) +
+                fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.80f)
+            exit = ExitTransition.KeepUntilTransitionsFinished
+            zIndex = 2f
+        }
+        NavTransitionKind.Tab -> {
+            val d = ElymBotMotion.PageTabMillis
+            val ease = ElymBotMotion.SpringTabEasing
+            enter = slideInVertically(tween(d, easing = ease)) { with(density) { 11.dp.roundToPx() } } +
+                scaleIn(tween(d, easing = ease), initialScale = 0.985f) +
+                fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.72f)
+            exit = ExitTransition.KeepUntilTransitionsFinished
+            zIndex = 2f
+        }
+        NavTransitionKind.Back -> {
+            enter = scaleIn(tween(ElymBotMotion.PageBackInMillis, easing = ElymBotMotion.SpringBackInEasing), initialScale = 0.955f) +
+                fadeIn(tween(240, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.82f)
+            exit = slideOutHorizontally(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing)) {
+                with(density) { 40.dp.roundToPx() }
+            } +
+                scaleOut(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing), targetScale = 0.88f) +
+                fadeOut(tween(240, easing = ElymBotMotion.SpringBackOutEasing))
+            zIndex = 0f
+        }
+    }
+    ContentTransform(enter, exit, targetContentZIndex = zIndex, sizeTransform = null)
+}
+
+internal class PageBackGesture {
+    val progress = Animatable(0f)
+    var fromRight by mutableStateOf(false)
+
+    fun pageModifier(reducedMotion: Boolean): Modifier = Modifier
+        .fillMaxSize()
+        .clipToBounds()
+        .graphicsLayer {
+            val gestureProgress = if (reducedMotion) 0f else progress.value
+            if (gestureProgress > 0.001f) {
+                val s = 1f - gestureProgress * 0.12f
+                scaleX = s
+                scaleY = s
+                val dir = if (fromRight) -1f else 1f
+                translationX = dir * gestureProgress * 36.dp.toPx()
+                shadowElevation = gestureProgress * 24.dp.toPx()
+                shape = RoundedCornerShape((gestureProgress * 30f).dp)
+                clip = true
+            }
+        }
+}
+
+@Composable
+internal fun rememberPageBackGesture(enabled: Boolean, reducedMotion: Boolean, back: () -> Unit): PageBackGesture {
+    val gesture = remember { PageBackGesture() }
+    PredictiveBackHandler(enabled = enabled) { progressFlow ->
+        try {
+            progressFlow.collect { event ->
+                gesture.fromRight = event.swipeEdge == BackEventCompat.EDGE_RIGHT
+                if (!reducedMotion) {
+                    gesture.progress.snapTo(event.progress.coerceIn(0f, 1f))
+                }
+            }
+            gesture.progress.snapTo(0f)
+            back()
+        } catch (cancelled: CancellationException) {
+            if (reducedMotion) {
+                gesture.progress.snapTo(0f)
+            } else {
+                gesture.progress.animateTo(0f, ElymBotMotion.plushSpring())
+            }
+            throw cancelled
+        }
+    }
+    return gesture
+}
+
+@Composable
+internal fun BoxScope.PageBackIndicator(gesture: PageBackGesture, reducedMotion: Boolean) {
+    if (!reducedMotion && gesture.progress.value > 0.01f) {
+        PredictiveBackEdgeDroplet(
+            progress = gesture.progress.value,
+            fromRight = gesture.fromRight,
+            modifier = Modifier
+                .align(if (gesture.fromRight) Alignment.CenterEnd else Alignment.CenterStart)
+                .padding(horizontal = 8.dp),
+        )
+    }
+}
+
 internal fun resolveNavTransitionKind(
     current: Destination,
     next: Destination,
@@ -184,7 +298,7 @@ internal data class Destination(
                 Page.PluginDetail -> if (backPages.isEmpty()) 1 else 2 + backPages.size
                 Page.Qq -> 1 + backPages.size
                 Page.PluginConfiguration -> back().depth + 1
-                Page.QqRules -> if (backPages.lastOrNull() == Page.Models) back().depth + 1 else 2 + backPages.size
+                Page.QqRules -> if (backPages.lastOrNull() in listOf(Page.Models, Page.ToolPermissions)) back().depth + 1 else 2 + backPages.size
                 Page.AppSetup -> 1 + backPages.size
                 Page.ScheduledTasks -> 2 + backPages.size
                 Page.ScheduledTaskDetail -> 3 + backPages.size
@@ -203,9 +317,10 @@ internal data class Destination(
         Page.PluginConfiguration -> if (backPages.lastOrNull() == Page.PluginDetail) {
             Destination(Page.PluginDetail, pluginId = pluginId, pluginPublisherId = pluginPublisherId, backPages = backPages.dropLast(1))
         } else Destination(Page.Models, backPages = backPages.dropLast(1))
-        Page.QqRules -> if (backPages.lastOrNull() == Page.Models) {
-            Destination(Page.Models, backPages = backPages.dropLast(1))
-        } else copy(page = Page.Qq, tools = false)
+        Page.QqRules -> when (val parent = backPages.lastOrNull()) {
+            Page.Models, Page.ToolPermissions -> Destination(parent, backPages = backPages.dropLast(1))
+            else -> copy(page = Page.Qq, tools = false)
+        }
         Page.PluginDetail -> Destination(Page.Plugins, backPages = backPages)
         Page.ScheduledTaskDetail -> copy(page = Page.ScheduledTasks, taskId = null)
         else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
@@ -414,9 +529,6 @@ internal fun ElymBotApp(
     }
     val reducedMotion = motionMode == MotionMode.REDUCED || !systemAnimatorsEnabled
 
-    val backProgress = remember { Animatable(0f) }
-    var backFromRight by remember { mutableStateOf(false) }
-
     fun navigate(next: Destination, returning: Boolean = false, container: Boolean = false) {
         if (destination.page == Page.AppSetup && next.page != Page.AppSetup &&
             next.page != Page.BackgroundSettings
@@ -432,25 +544,7 @@ internal fun ElymBotApp(
     }
     val back = { navigate(destination.back(), returning = true) }
     val canNavigateBack = destination.page != Page.Gallery || destination.backPages.isNotEmpty()
-    PredictiveBackHandler(enabled = canNavigateBack) { progressFlow ->
-        try {
-            progressFlow.collect { event ->
-                backFromRight = event.swipeEdge == BackEventCompat.EDGE_RIGHT
-                if (!reducedMotion) {
-                    backProgress.snapTo(event.progress.coerceIn(0f, 1f))
-                }
-            }
-            backProgress.snapTo(0f)
-            back()
-        } catch (cancelled: CancellationException) {
-            if (reducedMotion) {
-                backProgress.snapTo(0f)
-            } else {
-                backProgress.animateTo(0f, ElymBotMotion.plushSpring())
-            }
-            throw cancelled
-        }
-    }
+    val backGesture = rememberPageBackGesture(canNavigateBack, reducedMotion) { back() }
 
     val visibleChatId = destination.displayedChatId
     LifecycleStartEffect(visibleChatId) {
@@ -536,9 +630,6 @@ internal fun ElymBotApp(
         val pageBackground = pageBackgroundBrush()
         val imeVisible = WindowInsets.isImeVisible
         val density = LocalDensity.current
-        val gestureActive by remember(reducedMotion) {
-            derivedStateOf { !reducedMotion && backProgress.value > 0.01f }
-        }
         Box(
             Modifier.fillMaxSize()
                 .background(pageBackground)
@@ -546,73 +637,11 @@ internal fun ElymBotApp(
         ) {
             AnimatedContent(
                 targetState = destination,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clipToBounds()
-                    .graphicsLayer {
-                        val gestureProgress = if (reducedMotion) 0f else backProgress.value
-                        if (gestureProgress > 0.001f) {
-                            val s = 1f - gestureProgress * 0.12f
-                            scaleX = s
-                            scaleY = s
-                            val dir = if (backFromRight) -1f else 1f
-                            translationX = dir * gestureProgress * with(density) { 36.dp.toPx() }
-                            shadowElevation = gestureProgress * with(density) { 24.dp.toPx() }
-                            shape = RoundedCornerShape((gestureProgress * 30f).dp)
-                            clip = true
-                        }
-                    },
+                modifier = backGesture.pageModifier(reducedMotion),
                 contentKey = { it.key },
                 label = "Page navigation",
                 transitionSpec = {
-                    if (reducedMotion) {
-                        (EnterTransition.None togetherWith ExitTransition.None).using(null)
-                    } else {
-                        val kind = targetState.transition
-                        val enter: EnterTransition
-                        val exit: ExitTransition
-                        val zIndex: Float
-                        when (kind) {
-                            NavTransitionKind.Container -> {
-                                val d = ElymBotMotion.PageContainerMillis
-                                val ease = ElymBotMotion.SpringSpatialEasing
-                                enter = slideInVertically(tween(d, easing = ease)) { with(density) { 26.dp.roundToPx() } } +
-                                    scaleIn(tween(d, easing = ease), initialScale = 0.91f, transformOrigin = TransformOrigin(0.5f, 0.5f)) +
-                                    fadeIn(tween(160, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.84f)
-                                exit = ExitTransition.KeepUntilTransitionsFinished
-                                zIndex = 2f
-                            }
-                            NavTransitionKind.Forward -> {
-                                val d = ElymBotMotion.PageForwardMillis
-                                val ease = ElymBotMotion.SpringForwardEasing
-                                enter = slideInHorizontally(tween(d, easing = ease)) { with(density) { 30.dp.roundToPx() } } +
-                                    scaleIn(tween(d, easing = ease), initialScale = 0.972f) +
-                                    fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.80f)
-                                exit = ExitTransition.KeepUntilTransitionsFinished
-                                zIndex = 2f
-                            }
-                            NavTransitionKind.Tab -> {
-                                val d = ElymBotMotion.PageTabMillis
-                                val ease = ElymBotMotion.SpringTabEasing
-                                enter = slideInVertically(tween(d, easing = ease)) { with(density) { 11.dp.roundToPx() } } +
-                                    scaleIn(tween(d, easing = ease), initialScale = 0.985f) +
-                                    fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.72f)
-                                exit = ExitTransition.KeepUntilTransitionsFinished
-                                zIndex = 2f
-                            }
-                            NavTransitionKind.Back -> {
-                                enter = scaleIn(tween(ElymBotMotion.PageBackInMillis, easing = ElymBotMotion.SpringBackInEasing), initialScale = 0.955f) +
-                                    fadeIn(tween(240, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.82f)
-                                exit = slideOutHorizontally(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing)) {
-                                    with(density) { 40.dp.roundToPx() }
-                                } +
-                                    scaleOut(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing), targetScale = 0.88f) +
-                                    fadeOut(tween(240, easing = ElymBotMotion.SpringBackOutEasing))
-                                zIndex = 0f
-                            }
-                        }
-                        ContentTransform(enter, exit, targetContentZIndex = zIndex, sizeTransform = null)
-                    }
+                    pageTransition(targetState.transition, reducedMotion, density)
                 },
             ) { screen ->
                 val current = screen.key == destination.key
@@ -715,9 +744,18 @@ internal fun ElymBotApp(
                                 onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
                                 shouldRouteNotificationPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
                             )
-                            Page.ToolPermissions -> ToolPermissionsPage(
-                                service.toolPermissionCatalog, service.toolPermissions, service::setToolPermission, backFromScreen,
-                            )
+                            Page.ToolPermissions -> stateHolder.SaveableStateProvider(screen.key) {
+                                ToolPermissionsPage(
+                                    service.toolPermissionCatalog, service.toolPermissions, service::setToolPermission, backFromScreen,
+                                    onOpenQqTools = mainId?.takeIf { qqConnection != null }?.let { id ->
+                                        {
+                                            if (current) navigate(
+                                                Destination(Page.QqRules, mainId = id, tools = true, backPages = listOf(Page.ToolPermissions)),
+                                            )
+                                        }
+                                    },
+                                )
+                            }
                             Page.CacheSettings -> CacheSettingsPage(backFromScreen)
                             Page.About -> AboutPage(
                                 backFromScreen, appUpdate,
@@ -1123,15 +1161,7 @@ internal fun ElymBotApp(
                 }
             }
 
-            if (gestureActive) {
-                PredictiveBackEdgeDroplet(
-                    progress = backProgress.value,
-                    fromRight = backFromRight,
-                    modifier = Modifier
-                        .align(if (backFromRight) Alignment.CenterEnd else Alignment.CenterStart)
-                        .padding(horizontal = 8.dp),
-                )
-            }
+            PageBackIndicator(backGesture, reducedMotion)
 
             var selectedRoot by remember {
                 mutableStateOf(

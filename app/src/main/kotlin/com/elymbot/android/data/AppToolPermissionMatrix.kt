@@ -32,6 +32,7 @@ data class ToolPermissionCatalogItem(
     val availability: com.elymbot.core.contract.PluginToolAvailability? = null,
     val access: PluginToolAccess? = null,
     val accountScope: ToolPermissionAccountScope? = null,
+    val accountEnabled: Boolean = true,
 )
 
 /** User settings can only narrow this host-owned baseline. Runtime lifecycle checks still apply. */

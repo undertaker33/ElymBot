@@ -7,7 +7,7 @@
     <string name="qr_wake_rules">Wake rules</string>
     <string name="qr_commands">Commands</string>
     <string name="qr_save">Save</string>
-    <string name="qr_granted">Granted %1$d / %2$d</string>
+    <string name="qr_granted">Enabled %1$d / %2$d</string>
     <string name="qr_member">Group / member ID</string>
     <string name="qr_group_history">Group history</string>
     <string name="qr_manual">Added manually</string>

@@ -33,6 +33,163 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class T04PlatformHostTest {
     @Test
+    fun qqCandidatesIncludeRejectedLiveRoutesAndRemainScopedWithoutAdmittingMessages() = runBlocking {
+        val fixture = Fixture.create(pluginId = "qq")
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val settings = platformAccountDefaults(PlatformAccountType.SHARED).copy(
+                rules = PlatformAdmissionRules(whitelistEnabled = true, privateUsers = setOf("111"), groups = setOf("group:44")),
+            )
+            policies.save(fixture.identity, "", null, settings)
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "123456")
+            fixture.awaitVerified("123456")
+            val current = requireNotNull(policies.read(fixture.identity, "123456"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "123456", current.revision, settings, false,
+            ))
+            val sink = fixture.sink()
+            fun route(actor: String, group: String? = null) = MessageRoute(
+                "qq", group?.let { "group:$it" } ?: "private:$actor", "123456", actor, fixture.identity,
+                if (group == null) PlatformMessageScene.PRIVATE else PlatformMessageScene.GROUP,
+            )
+            suspend fun ids(result: QqDirectoryResult): Set<String> =
+                (result as QqDirectoryResult.Available).entries.map { it.id }.toSet()
+            assertTrue(ids(fixture.service.listQqObservedUsers("main")).isEmpty())
+            val privateTarget = route("111")
+            val accepted = fixture.envelope(privateTarget, "allowed", "ALLOWED").let {
+                it.copy(message = it.message.copy(target = privateTarget))
+            }
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(accepted))
+            val deniedTarget = route("222")
+            val denied = fixture.envelope(deniedTarget, "denied", "PRIVATE_DENIED").let {
+                it.copy(message = it.message.copy(target = deniedTarget, reference = MessageReference(deniedTarget, "parent")))
+            }
+            assertTrue(sink.accept(denied) is PlatformInboundResult.Rejected)
+            val groupOrigin = route("333", "44")
+            val groupTarget = groupOrigin.copy(actorId = null)
+            val group = fixture.envelope(groupOrigin, "group-ok", "GROUP_OK").let {
+                it.copy(message = it.message.copy(target = groupTarget, reference = MessageReference(groupTarget, "group-parent")))
+            }
+            assertTrue(sink.accept(group) is PlatformInboundResult.Accepted)
+            assertTrue(sink.accept(fixture.envelope(route("444", "45"), "group-denied", "GROUP_DENIED")) is PlatformInboundResult.Rejected)
+            assertEquals(setOf("111", "222"), ids(fixture.service.listQqFriends("main")))
+            assertEquals(setOf("44", "45"), ids(fixture.service.listQqGroups("main")))
+            assertEquals(setOf("333"), ids(fixture.service.listQqGroupMembers("main", "44")))
+            assertEquals(setOf("444"), ids(fixture.service.listQqGroupMembers("main", "45")))
+            assertTrue(ids(fixture.service.listQqGroupMembers("main", "46")).isEmpty())
+            assertEquals(setOf("111", "222", "333", "444"), ids(fixture.service.listQqObservedUsers("main")))
+            val version = fixture.service.qqObservedCandidatesVersion.value
+            assertTrue(sink.accept(denied) is PlatformInboundResult.Rejected)
+            val self = fixture.envelope(route("123456"), "self", "SELF")
+            assertTrue(sink.accept(self) is PlatformInboundResult.Rejected)
+            val backfill = fixture.envelope(route("555"), "backfill", "BACKFILL")
+                .copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
+            sink.accept(backfill, PlatformInboundSource.BACKFILL, "invalid")
+            val malformed = fixture.envelope(route("666").copy(conversationId = "private:222"), "malformed", "MALFORMED")
+            assertTrue(sink.accept(malformed) is PlatformInboundResult.Rejected)
+            assertEquals(version, fixture.service.qqObservedCandidatesVersion.value)
+            assertEquals(setOf("111", "222", "333", "444"), ids(fixture.service.listQqObservedUsers("main")))
+            val routes = fixture.database.platformRouteDao()
+            assertNull(routes.scopedInbound("qq", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route("222"), false), "denied"))
+            val observed = requireNotNull(routes.observedActors("qq", fixture.identity.instanceId, "123456").singleOrNull { it.actorId == "222" })
+            val minimal = AgentMessageJson.decode(Json.parseToJsonElement(observed.routeJson).jsonObject)
+            assertNull(minimal.messageId)
+            assertTrue(minimal.segments.isEmpty())
+            assertNull(minimal.reference)
+            assertTrue(fixture.gateway.requests.isEmpty())
+            assertTrue(fixture.service.listQqObservedUsers("not-main") is QqDirectoryResult.Failed)
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "333") is PlatformUiActionResult.Rejected)
+
+            val oldPrivate = route("777")
+            routes.observeActor(com.elymbot.android.data.PlatformObservedActorEntity(
+                "qq", fixture.identity.instanceId, "123456", "777",
+                AgentMessageJson.encode(AgentMessage(origin = oldPrivate, segments = emptyList())).toString(),
+            ))
+            assertEquals(setOf("111", "222", "777"), ids(fixture.service.listQqFriends("main")))
+
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "654321")
+            fixture.awaitVerified("654321")
+            assertTrue(ids(fixture.service.listQqObservedUsers("main")).isEmpty())
+            assertTrue(ids(fixture.service.listQqGroups("main")).isEmpty())
+            assertTrue(ids(fixture.service.listQqGroupMembers("main", "44")).isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun ownerRebindingRevokesOnlyOwnerGrantsAndRejectsTheOldRunningTurn() = runBlocking {
+        val fixture = Fixture.create(checkToolAccess = true)
+        try {
+            val permissions = requireNotNull(fixture.permissions)
+            val account = ToolPermissionAccountScope(fixture.identity.pluginId, fixture.identity.instanceId, "account")
+            val app = ToolPermissionKey("fixture_private", ToolPermissionSource.APP_MAIN, account)
+            val owner = app.copy(source = ToolPermissionSource.PLATFORM_OWNER)
+            val other = app.copy(source = ToolPermissionSource.PLATFORM_OTHER)
+            permissions.set(app, ToolPermissionLevel.ALLOW, PluginToolAccess.PLATFORM_ACTION)
+            permissions.set(owner, ToolPermissionLevel.ALLOW, PluginToolAccess.PLATFORM_ACTION)
+            permissions.set(other, ToolPermissionLevel.DENY, PluginToolAccess.PLATFORM_ACTION)
+            permissions.setPlatformToolEnabled(account, "fixture_private", false)
+
+            val dao = fixture.database.platformRouteDao()
+            val binding = requireNotNull(dao.getOwnerBinding(fixture.identity, "account"))
+            dao.deleteOwnerBinding(binding)
+            val originalRoute = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val replacementRoute = fixture.route(PlatformMessageScene.PRIVATE, "replacement")
+            for (route in listOf(originalRoute, replacementRoute)) {
+                val actor = requireNotNull(route.actorId)
+                val encoded = AgentMessageJson.encode(AgentMessage("observed-$actor", origin = route, segments = emptyList()))
+                dao.observeActor(PlatformObservedActorEntity(
+                    fixture.identity.pluginId, fixture.identity.instanceId, "account", actor, encoded.toString(),
+                ))
+            }
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", "owner"))
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", "owner"))
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(owner, PluginToolAccess.PLATFORM_ACTION))
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(app, PluginToolAccess.PLATFORM_ACTION))
+            assertTrue(!permissions.platformToolEnabled(account, "fixture_private"))
+
+            fixture.gateway.holdMarker = "OWNER_HELD"
+            val envelope = fixture.envelope(originalRoute, "owner-turn", "OWNER_HELD")
+            fixture.awaitAccount(envelope, fixture.sink())
+            fixture.awaitRequest("OWNER_HELD")
+            val turn = requireNotNull(fixture.database.turnDao().latest("main"))
+            val raw = ToolAccessContext(
+                ToolScope.MAIN_SESSION, sessionId = "main", executionId = turn.executionId,
+                attemptId = turn.attemptId, turnSequence = turn.sequence, inputMessage = envelope.message,
+            )
+            val stamp = ToolAccessContext::class.java.declaredMethods.single {
+                it.name.startsWith("withTurnInitiator") && !java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                    it.parameterTypes.contentEquals(arrayOf(AgentTurnInitiator::class.java, java.lang.Boolean.TYPE))
+            }
+            val initiator = AgentTurnInitiator(originalRoute, "owner-turn")
+                .withHostScheduledTaskManagementOrigin(ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE)
+            val context = stamp.invoke(raw, initiator, false) as ToolAccessContext
+            assertTrue(fixture.service.authorizeToolPermissionOrigin(context, ToolPermissionSource.PLATFORM_OWNER))
+
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", "replacement"))
+            assertFalse(fixture.service.authorizeToolPermissionOrigin(context, ToolPermissionSource.PLATFORM_OWNER))
+            assertEquals(ToolPermissionLevel.DENY, permissions.effective(owner, PluginToolAccess.PLATFORM_ACTION))
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(app, PluginToolAccess.PLATFORM_ACTION))
+            assertEquals(ToolPermissionLevel.DENY, permissions.effective(other, PluginToolAccess.PLATFORM_ACTION))
+            assertTrue(!permissions.platformToolEnabled(account, "fixture_private"))
+
+            permissions.set(owner, ToolPermissionLevel.ALLOW, PluginToolAccess.PLATFORM_ACTION)
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", null))
+            assertEquals(ToolPermissionLevel.DENY, permissions.effective(owner, PluginToolAccess.PLATFORM_ACTION))
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(app, PluginToolAccess.PLATFORM_ACTION))
+            assertTrue(!permissions.platformToolEnabled(account, "fixture_private"))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun newAccountDoesNotInheritPrivateRulesOwnerOrToolGrants() = runBlocking {
         val fixture = Fixture.create(checkToolAccess = true)
         try {
@@ -928,10 +1085,9 @@ class T04PlatformHostTest {
         }
     }
 
-    private class RecordingHandle : PlatformPluginHandle {
+    private class RecordingHandle(override val platformId: String = "fixture") : PlatformPluginHandle {
         val account = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"))
         override val state = account.asStateFlow()
-        override val platformId = "fixture"
         override val toolSources: List<ToolSource> = emptyList()
         override val capabilities = PlatformCapabilities(
             accountTypes = setOf(PlatformAccountType.BOT, PlatformAccountType.SHARED),
@@ -959,8 +1115,9 @@ class T04PlatformHostTest {
     }
 
     private class FixtureAccess(private val handle: PlatformPluginHandle) : PlatformInboundRuntimeAccess {
-        @Volatile var active = ToolInstallationIdentity("fixture", "installation")
+        @Volatile var active = ToolInstallationIdentity(handle.platformId, "installation")
         override fun isActive(identity: ToolInstallationIdentity) = identity == active
+        override fun activeIdentity(pluginId: String) = active.takeIf { it.pluginId == pluginId }
         override suspend fun <Result> withActivePlatformHandle(
             identity: ToolInstallationIdentity, action: suspend (PlatformPluginHandle) -> Result,
         ): Result? = if (isActive(identity)) action(handle) else null
@@ -1030,7 +1187,7 @@ class T04PlatformHostTest {
         private val root: File,
         private val createService: (CoroutineScope) -> ElymBotSessionService,
     ) {
-        val identity = ToolInstallationIdentity("fixture", "installation")
+        val identity = ToolInstallationIdentity(handle.platformId, "installation")
         suspend fun awaitVerified(accountId: String) = withTimeout(15_000) {
             service.awaitPlatformAccountVerification(identity, handle.state, accountId)
         }
@@ -1103,13 +1260,13 @@ class T04PlatformHostTest {
             root.deleteRecursively()
         }
         companion object {
-            suspend fun create(checkToolAccess: Boolean = false): Fixture {
+            suspend fun create(checkToolAccess: Boolean = false, pluginId: String = "fixture"): Fixture {
                 val context = ApplicationProvider.getApplicationContext<Context>()
                 val root = File(context.cacheDir, "t04-platform-${UUID.randomUUID()}").apply { check(mkdirs()) }
                 val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java).build()
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-                val identity = ToolInstallationIdentity("fixture", "installation")
-                val handle = RecordingHandle()
+                val identity = ToolInstallationIdentity(pluginId, "installation")
+                val handle = RecordingHandle(pluginId)
                 val history = JsonlSessionHistoryStore(File(root, "history"))
                 val repository = ElymBotDataRepository(context, database, historyStore = history)
                 database.personaDao().insert(PersonaEntity(
@@ -1125,7 +1282,7 @@ class T04PlatformHostTest {
                 )
                 PlatformAccountPolicyStore(database).save(identity, "account", null, settings)
                 database.platformRouteDao().upsertOwnerBinding(PlatformOwnerBindingEntity(
-                    "fixture", "installation", "fixture", "account", "private:owner", "owner", updatedAtEpochMillis = 1,
+                    pluginId, "installation", pluginId, "account", "private:owner", "owner", updatedAtEpochMillis = 1,
                 ))
                 val access = FixtureAccess(handle)
                 val gateway = RecordingGateway()

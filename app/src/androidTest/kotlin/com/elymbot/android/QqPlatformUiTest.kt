@@ -189,6 +189,118 @@ class QqPlatformUiTest {
         compose.onNodeWithText(label(R.string.pa_follow)).assertExists()
     }
 
+    private fun botDetail(reduced: Boolean, back: () -> Unit = {}) {
+        val base = qqAccount().connectedFixture()
+        val live = base.copy(
+            policy = PlatformAccountPolicySnapshot(1, platformAccountDefaults(PlatformAccountType.BOT)),
+            ownerActorId = "previous",
+            observedPrivateRoutes = listOf(com.elymbot.core.contract.MessageRoute(
+                QqPluginId, "private:candidate", base.accountId, "candidate", base.installation,
+                com.elymbot.core.contract.PlatformMessageScene.PRIVATE,
+            )),
+        )
+        compose.activityRule.scenario.onActivity { activity ->
+            val model = ElymBotViewModel((activity.application as ElymBotApplication).uiService)
+            activity.setContent {
+                ElymBotTheme(dark = false, reducedMotion = reduced) {
+                    QqPlatformPage(model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active,
+                        live.runtime), current = true, back = back, onPlugins = null, accountState = live)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun ownerUnlinkAndReplacementExplainDifferentEffects() {
+        botDetail(reduced = true)
+        fun tap(id: Int) = compose.onNodeWithText(label(id)).performScrollTo().performClick()
+        tap(R.string.pa_owner)
+        tap(R.string.pa_unbind)
+        compose.onNodeWithText(label(R.string.pa_unbind_warning)).assertIsDisplayed()
+        holdAccountFrame("unbind")
+        compose.onNodeWithText(label(R.string.elym_cancel)).performClick()
+        tap(R.string.pa_replace)
+        compose.onNodeWithText("candidate").performClick()
+        compose.onNodeWithText(compose.activity.getString(R.string.pa_replace_warning, "candidate")).assertIsDisplayed()
+        holdAccountFrame("replace")
+        compose.onNodeWithText(label(R.string.elym_cancel)).performClick()
+        compose.onNodeWithText("previous").assertExists()
+    }
+
+    private fun holdAccountFrame(name: String) {
+        if (androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("accountScreen") == name) {
+            compose.waitForIdle()
+            android.os.SystemClock.sleep(6000)
+        }
+    }
+
+    @Test
+    fun hostingAndTypeMoveOnEnterAndReturn() {
+        botDetail(reduced = false)
+        fun backX() = compose.onNodeWithContentDescription(label(R.string.elym_back))
+            .fetchSemanticsNode().boundsInRoot.center.x
+        fun sample(name: String, navigate: () -> Unit) {
+            compose.mainClock.autoAdvance = false
+            try {
+                navigate()
+                compose.mainClock.advanceTimeBy(64)
+                val early = backX()
+                holdAccountFrame(name)
+                compose.mainClock.advanceTimeBy(80)
+                val middle = backX()
+                compose.mainClock.advanceTimeBy(800)
+                val settled = backX()
+                assertTrue("$name back position: $early, $middle, $settled", early > middle && early > settled)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+        }
+        for ((id, name) in listOf(R.string.pa_host_page to "hosting", R.string.pa_type to "type")) {
+            val entry = compose.onNodeWithText(label(id)).performScrollTo()
+            compose.waitForIdle()
+            sample("${name}Enter") { entry.performClick() }
+            compose.onNodeWithText(label(if (id == R.string.pa_type) R.string.pa_platform else R.string.pa_continue))
+                .assertIsDisplayed()
+            sample("${name}Return") {
+                compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            }
+            compose.onNodeWithText(label(R.string.elym_qq_account_connection)).assertExists()
+        }
+    }
+
+    @Test
+    fun accountNavigationReturnsLocallyAndDiscardsEdits() {
+        var outerReturns = 0
+        botDetail(reduced = false) { outerReturns++ }
+        fun tap(id: Int) = compose.onNodeWithText(label(id)).performScrollTo().performClick()
+        fun back() = compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        tap(R.string.pa_type)
+        tap(R.string.pa_shared)
+        compose.onNodeWithText(label(R.string.pa_shared)).assertIsSelected()
+        back()
+        compose.onNodeWithText(label(R.string.elym_qq_account_connection)).assertExists()
+        tap(R.string.pa_type)
+        compose.onNodeWithText(label(R.string.pa_bot)).assertIsSelected()
+        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        tap(R.string.pa_host_page)
+        compose.onNodeWithText(label(R.string.pa_continue)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.qq_manual_only)).assertDoesNotExist()
+        back()
+        compose.onNodeWithText(label(R.string.elym_qq_account_connection)).assertExists()
+        compose.runOnIdle { assertEquals(0, outerReturns) }
+    }
+
+    @Test
+    fun botHostingKeepsClientLimitationInHelp() {
+        botDetail(reduced = true)
+        compose.onNodeWithText(label(R.string.pa_host_page)).performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.pa_continue)).assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.qq_manual_only)).assertDoesNotExist()
+        val help = compose.activity.getString(R.string.elym_help_open, label(R.string.pa_takeover))
+        compose.onNodeWithContentDescription(help).performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.pa_bot_qq_help)).assertIsDisplayed()
+    }
+
     @Test
     fun reconnectShowsFullServiceCardBeforeProgressArrives() {
         val done = CompletableDeferred<Unit>()
@@ -457,7 +569,7 @@ class QqPlatformUiTest {
         compose.activityRule.scenario.onActivity { activity ->
             val origin = (activity.application as ElymBotApplication).uiService
             val service = object : ElymBotUiService by origin {
-                override suspend fun listQqFriends(sessionId: String) =
+                override suspend fun listQqObservedUsers(sessionId: String) =
                     QqDirectoryResult.Available(listOf(QqDirectoryEntry("1000", "Test friend")))
 
                 override suspend fun savePlatformAccountSettings(
@@ -543,7 +655,7 @@ class QqPlatformUiTest {
                     emitAll(policy)
                 }
 
-                override suspend fun listQqFriends(sessionId: String) =
+                override suspend fun listQqObservedUsers(sessionId: String) =
                     QqDirectoryResult.Failed(QqDirectoryFailure.NOT_CONNECTED)
 
                 override suspend fun savePlatformAccountSettings(
@@ -1068,7 +1180,7 @@ class QqPlatformUiTest {
                 override val personas = flowOf(listOf(PersonaCard(id = "fixture", name = "Test persona")))
                 override val toolPermissionCatalog = flowOf(ids.map { id ->
                     ToolPermissionCatalogItem(id, id, ToolScope.entries.toSet(), PluginToolAvailability.AVAILABLE,
-                        if (id == "qq_send") PluginToolAccess.PLATFORM_ACTION else PluginToolAccess.ACCOUNT_READ, scope)
+                        if (id == "qq_send") PluginToolAccess.PLATFORM_ACTION else PluginToolAccess.ACCOUNT_READ, scope, accountEnabled = id != "qq_share")
                 })
                 override val toolPermissions = flowOf(ids.filterNot { it == "qq_send" }.associate {
                     ToolPermissionKey(it, ToolPermissionSource.PLATFORM_OWNER, scope) to ToolPermissionLevel.ALLOW

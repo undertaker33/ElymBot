@@ -1,5 +1,11 @@
 # W04 · 会话与投递 Feedback
 
+### R7 QQ 名单观察修复（2026-12-18）
+
+- 宿主在账号、安装及实时路由核验后观察 QQ 身份，发生在准入拒绝返回前。私聊保留最小路由，群与成员按群保存 ID。自身、补拉、非法路由和其他账号不可写入。拒绝的消息内容和引用不入库，观察失败不改变准入结果。
+- 全局和管理员候选合并当前账号私聊与群成员，群成员仍按群查询。沿用旧私聊观察和已有候选名称，组内昵称冲突时只显示 ID。仅新增候选或名称变化时通知名单刷新。
+- `T04PlatformHostTest.qqCandidatesIncludeRejectedLiveRoutesAndRemainScopedWithoutAdmittingMessages` 覆盖正常与拒绝入站、真实私聊及群目标和引用、重复、自身、补拉、错误路由、旧私聊、群绑定拒绝与换号隔离。设备结果见下。
+
 ## 当前交接
 
 ### T04.10 安装身份与会话归属
@@ -183,3 +189,9 @@
 - 9B0F5224D364：等待目标入站记录完成后整组 4/4，零跳过。覆盖同群成员隔离与排队、撤权或取消群共享后的队列清理、指令和媒体不得控制他人轮次、前轮失败后后续成员继续推进。仅证明合成宿主路径。
 
 本轮群共享上下文隔离另由 T04PlatformHostTest#communityContinuationAndGroupHistoryStayInsideTheirScope 验证。结束已分别清除并卸载普通 Debug 与仪器包，切回原用户并等待临时用户删除成功。复查用户数恢复为 2，临时用户、所属进程和测试包记录均消失，原用户未安装 ElymBot，系统仍保留原有 Stable 4、Alpha 8 记录。
+
+### R7 名单与主人绑定设备复验（2026-12-18）
+
+使用 W09 同轮独立用户及普通双包，按 W10 分用户仪器命令执行 com.elymbot.android.session.T04PlatformHostTest，20/20，无跳过。确认 qqCandidatesIncludeRejectedLiveRoutesAndRemainScopedWithoutAdmittingMessages 和 ownerRebindingRevokesOnlyOwnerGrantsAndRejectsTheOldRunningTurn 均实际执行。覆盖实时拒绝后仍可观察合规候选、补拉与自身等不生成候选、换号隔离，以及主人变更后旧轮次权限复核。使用合成平台句柄和本地数据库，未登录真实账号或发送外部消息。
+
+最终权限写入修正后同一临时用户重跑宿主整组 20/20，名单观察与换绑两项均执行通过。最终包摘要与清理见 W05 的 R7 真机复验。

@@ -247,3 +247,30 @@ R5 在尚无启动投影时提前返回，仅画进度条和取消。R6 启动�
 T04.23 合成验收保持通过。reconnectShowsFullServiceCardBeforeProgressArrives 覆盖重连早期状态。syntheticAccountPages 的 loading 和 starting 分别取图复核，等待阶段已有「正在启动 QQ 服务」、前台提醒和可用的取消按钮，进度为不确定状态，无百分比。注入 45% 后在同一卡片原位更新，测试断言进度条中心与取消按钮边界一致。性能表结果见 W08。本轮仅在合成普通应用前台保留裁去系统栏的预览，未操作真实 QQ，未取扫码画面。
 
 已清除并卸载两个测试包，切回原用户并等待删除临时用户成功。复查用户总数恢复为 2，无临时用户或所属进程，原用户未安装 ElymBot，系统仅保留原有 Stable 4 和 Alpha 8 记录。
+
+## T04.23 R7 账号导航、托管与绑定
+
+原页面只按当前子页替换内容，外层导航目的地没有变化。现在平台账号子页复用根导航的前进、返回、预测手势及减少动效设置。子页和返回过渡期间由内部处理返回。离场内容屏蔽操作和无障碍节点，保留详情滚动位置，离场后销毁编辑草稿。
+
+按原型与 T04.09，Bot 专属账号人工发言后继续托管，仅在帮助内解释 QQ 客户端识别限制和应用内手动接管。共享账号保留限制提示及暂停时长。首次绑定、换绑、解绑分别说明主人私聊身份变化。
+
+仪器测试入口均在 `QqPlatformUiTest`。标准动效用 `hostingAndTypeMoveOnEnterAndReturn` 对照导航后 64 毫秒、144 毫秒和结束时返回按钮的横坐标。可分别设置 `accountScreen` 为 `hostingEnter`、`hostingReturn`、`typeEnter`、`typeReturn` 停留在早期帧。用 `accountNavigationReturnsLocallyAndDiscardsEdits` 核对页面返回与草稿销毁，`botHostingKeepsClientLimitationInHelp` 核对减少动效与帮助。绑定确认用 `ownerUnlinkAndReplacementExplainDifferentEffects`，参数 `unbind`、`replace`。仅使用合成数据。编译、设备和用户验收由总控安排。
+
+## T04.23 R7 名单刷新与工具权限反馈
+
+全局白名单和管理员从当前账号已观察的私聊与群成员中选择，私聊白名单只读私聊候选，绑定证明的来源不变。名单打开后订阅候选变化，刷新期间保留当前列表和勾选。切换账号、群或选择器时隔离查询结果。空记录、筛选无匹配、离线和读取失败沿用独立状态，支持手动输入。
+
+来源权限开关按工具、账号和来源分别处理写入。点击后保留最新选择，等待持久化结果和权限流确认，失败仅恢复对应开关并反馈。平台工具按当前安装和在线账号筛选宿主声明，当前 QQ 为五项。单列表逐工具读写独立总开关，摘要按启用数统计。全局工具权限保留按来源设置，显示平台开关状态并可跳转到开关页。关闭总开关后保留原有来源选择，重新开启不会增加来源授权。
+
+合成仪器入口为 `RuleAndToolPagesTest#syntheticRulesAndTools`，覆盖打开期间新增候选、搜索无结果、刷新失败、离线、管理员和私聊范围、同一成员跨群隔离、连续反向操作及失败重试。切号用例在旧账号写入挂起并有反向操作排队时更换账号，核对新账号开关及写入次数。可选参数 `accountScreen=permissions`、`accountDark=true`。全局设置入口和来源隔离见 `ToolPermissionsPageTest#platformSwitchStatusAndSourceGrantRemainIndependent`，导航保存恢复见 `NavigationTransitionTest#toolRoutesRestoreTheOriginalEntryAndPlatformPermissionMode`。默认与英文资源引用、差异空白已核对。仪器和真实账号验证由总控安排。
+
+
+R7 联合复验使用 Gradle Wrapper，命令为 `./gradlew --offline :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --tests "*.PlatformUiLogicTest" --tests "*.NavigationTransitionTest" --tests "*.AppToolPermissionStoreTest" --tests "*.PlatformActionPolicyChainTest" --tests "*.ToolPermissionSourceTest" --tests "*.QqObservedCandidateScopeTest"`。修复 Compose 开关参数及测试断言导入后，两个 APK 构建成功。上述六类 JVM 测试依次通过 13、5、8、3、6、2 项，共 37 项，未跳过。仪器用例此处仅确认编译通过。
+
+### R7 真机隔离仪器及界面复验（2026-12-18）
+
+魅族 20 Pro、Flyme Android 16，新建独立完整次用户，仅在该用户禁用自动旋转、指定竖屏后切入，回读两个设置值均为 0、窗口为 ROTATION_0。未修改系统全局动画。普通 Debug 与仪器包 SHA-256 前缀分别为 52324F5D15D6、D761732C10C1。沿用 W10 分用户仪器命令，类相对 com.elymbot.android。QqPlatformUiTest 26/26、RuleAndToolPagesTest 2/2、ToolPermissionsPageTest 5/5、T04PlatformUiTest 6/6、T04EntryFlowUiTest 4/4，另见 W04 宿主 20/20，共 63/63。
+
+按本节 accountScreen 参数核对解绑确认、群成员选择、工具开关、在线详情、Bot 专属托管与账号类型及托管的进出早期帧。仅保留普通合成窗口去除系统栏后的预览。permissions 展示主动关闭好友查询后的状态，其余四项开启。Bot 托管页显示人工发言后继续托管，客户端限制仅在帮助内显示。进出坐标断言及本地返回销毁草稿通过。botDetail 合成容器未加安全边距，部分过渡帧及弹窗背景标题上缘裁切；正式布局的稳定托管页标题完整。仅限合成证据，无真实账号或消息。
+
+最终权限写入修正后 ToolPermissionsPageTest 5/5、RuleAndToolPagesTest 2/2，均在上述独立用户内完成。其余未改界面沿用首轮证据。最终包摘要和清理结果见 W05 的 R7 真机复验。
