@@ -40,9 +40,9 @@
 
 | 检查 | 命令或方法 | 实际结果 |
 | --- | --- | --- |
-| diagnostics JVM、App 与 AndroidTest 编译/组装 | `:app:testDebugUnitTest --tests com.elymbot.android.diagnostics.DiagnosticPipelineTest --tests com.elymbot.android.diagnostics.DiagnosticExportLifecycleTest --tests com.elymbot.android.diagnostics.DiagnosticSnapshotProjectionTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --no-daemon --console=plain` | `BUILD SUCCESSFUL`；JVM 37/37（30、3、4）通过；App 与 AndroidTest 源码编译通过。App APK 17,994,900 bytes，SHA-256 `1A4462234F389011394534A679C7BF0E33E2B43A0DE833C4BF538677F7F00BE3`；AndroidTest APK 2,224,303 bytes，SHA-256 `1664D686088E2069BCBFAD5E1DF552BD1B0CC66EE912D55E07BB903841351478`。 | `DiagnosticPipelineTest`、`DiagnosticExportLifecycleTest`、`DiagnosticSnapshotProjectionTest`；`app/src/androidTest/kotlin/com/elymbot/android/diagnostics/AndroidDiagnosticExportServiceTest.kt` |
-| Android 16 ARM64 实机 provider 与延迟读取回归 | `AndroidDiagnosticExportServiceTest#sharedExportSurvivesHandleReleaseAndCleanupForDelayedProviderRead`；`OfficialAppUpdateServiceTest#installerIntentUsesReadOnlyAppUpdateProviderUri` | `PASS`，2/2，0.301s。临时测试用户已删除，原用户已恢复。覆盖 diagnostics 延迟 ZIP 读取与 update URI provider 隔离。 | 上述两个 instrumentation selector |
-| 独立交叉审核 | Hydrogen 只读复审 | Provider 组件隔离及测试夹具更新后 `PASS`。 | A09 本批修复 |
+| diagnostics JVM、App 与 AndroidTest 编译/组装 | `:app:testDebugUnitTest --tests com.elymbot.android.diagnostics.DiagnosticPipelineTest --tests com.elymbot.android.diagnostics.DiagnosticExportLifecycleTest --tests com.elymbot.android.diagnostics.DiagnosticSnapshotProjectionTest :app:assembleDebug :app:assembleDebugAndroidTest --offline --no-daemon --console=plain` | `BUILD SUCCESSFUL`；JVM 37/37（30、3、4）通过；App 与 AndroidTest 源码编译通过。App APK 17,994,900 bytes，SHA-256 `1A4462234F389011394534A679C7BF0E33E2B43A0DE833C4BF538677F7F00BE3`；AndroidTest APK 2,224,303 bytes，SHA-256 `1664D686088E2069BCBFAD5E1DF552BD1B0CC66EE912D55E07BB903841351478`。<br>`DiagnosticPipelineTest`、`DiagnosticExportLifecycleTest`、`DiagnosticSnapshotProjectionTest`；`app/src/androidTest/kotlin/com/elymbot/android/diagnostics/AndroidDiagnosticExportServiceTest.kt` |
+| Android 16 ARM64 实机 provider 与延迟读取回归 | `AndroidDiagnosticExportServiceTest#sharedExportSurvivesHandleReleaseAndCleanupForDelayedProviderRead`；`OfficialAppUpdateServiceTest#installerIntentUsesReadOnlyAppUpdateProviderUri` | `PASS`，2/2，0.301s。临时测试用户已删除，原用户已恢复。覆盖 diagnostics 延迟 ZIP 读取与 update URI provider 隔离。<br>上述两个 instrumentation selector |
+| 独立交叉审核 | Hydrogen 只读复审 | Provider 组件隔离及测试夹具更新后 `PASS`。<br>A09 本批修复 |
 
 ### 限制
 

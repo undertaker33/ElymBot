@@ -14,7 +14,7 @@ ElymBot 在 Android 上独立运行。App 对话直接进入宿主，QQ 接入�
 | Re-UthCode 将原始对话和压缩后的 Timeline 分开，使用 `ActiveCheckpoint` 记录活跃轮次，并以检查点作为提交边界。 检查点、提交边界 | 借用原始历史与模型上下文分离的思路。ElymBot 的用户检查点锚定会话内的完整轮次，回退时删除后续记录。 |
 | `ProviderPort` 定义模型调用边界，工具执行器负责工具参数，General 有自己的助手提示词。 模型接口、工具执行、General 提示词 | Core 统一模型请求、文本与视觉协议及消息格式；App 管理服务配置、用途分配和凭据。默认人格面向日常助手，回应风格由当前人格定义。插件接口从实际插件所需能力逐步开放。 |
 
-旧版 ElymBot 已有模型调用和结果回填，App、QQ、定时任务也分别进入共用编排。这些链路用于核对新版的行为覆盖。ElymBot 的执行状态包含本轮输入、工具结果、压缩后的上下文、交付结果和结束原因。 ElymBot 旧编排入口
+旧版 ElymBot 已有模型调用和结果回填，App、QQ、定时任务也分别进入共用编排。这些链路用于核对新版的行为覆盖。ElymBot 的执行状态包含本轮输入、工具结果、压缩后的上下文、交付结果和结束原因。
 
 ## 当前代码接线
 
@@ -24,7 +24,7 @@ ElymBot 在 Android 上独立运行。App 对话直接进入宿主，QQ 接入�
 | 会话与持久化 | App 的 `ElymBotSessionService` 选择会话、人格和模型并提交 Agent 请求。`ElymBotDataRepository` 管理 Room 状态及投影；[`JsonlSessionHistoryStore`](../../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt) 保存按会话分区的追加式历史和摘要。 | Room 保存会话、轮次、投递及查询投影；JSONL 是上下文读取和历史回放使用的对话记录。 |
 | 模型配置 | `ElymBotModelConfigurationService`、Room 配置表和凭据库位于 App。Core 定义 `ModelGateway`、模型请求/响应及服务连接契约，并提供 OpenAI-compatible 适配器。 | Core 不负责用户模型配置界面或其持久化。凭据从 App 连接提供器交给适配器认证。 |
 | Agent 与上下文 | Core 的 `ReActAgentRuntime` 顺序执行模型调用和工具批次；`ContextCompiler` 估算预算、编译输入并支持上下文检查与压缩。 | 这是当前源码实现；设备上的具体模型能力与网络行为仍由相应运行证据确认。 |
-| 插件 | 当前 [`settings.gradle.kts`](../../settings.gradle.kts) 仅包含 QQ 和定时任务插件模块。App 的 `PluginRuntimeManager` 校验并动态加载已安装的签名插件。 | 语音识别、语音合成、音色克隆及通用独立工具插件目前没有对应 Gradle 模块，属于候选能力。 |
+| 插件 | 当前 [`settings.gradle.kts`](../../settings.gradle.kts) 包含 napcatqq、定时任务和联网插件模块。App 的 `PluginRuntimeManager` 校验并动态加载已安装的签名插件。napcatqq 保留 `qq` 技术身份。 | 语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人尚无对应模块。 |
 
 以上为源码接线。插件市场同步、设备安装、QQ 登录和后台唤醒以对应运行证据为准。
 
@@ -34,7 +34,8 @@ ElymBot 在 Android 上独立运行。App 对话直接进入宿主，QQ 接入�
 
 | 职责 | 归属 |
 | --- | --- |
-| QQ 安装、登录、收发、消息转换、去重、准入与群聊分流 | QQ 接入插件负责平台运行和消息适配，按 D07 处理平台规则，将统一消息及来源交给 App 会话入口，并负责向 QQ 投递回复。当前有独立插件模块和宿主接线。 |
+| QQ 安装、登录、收发与消息转换 | napcatqq 负责 NapCat QQ 运行与消息适配，将统一消息和来源交给宿主，负责按目标投递。宿主复查身份、准入和授权。当前有独立插件模块和宿主接线。 |
+| 联网读取、搜索与正文提取 | 联网插件提供 `web_fetch`、`web_search` 和 `web_extract`，分别授权。无 Tavily Key 时仅设备端网页读取可用。网页内容不改变宿主授权。 |
 | 保存用户选择的账号绑定、确定会话及生效人格、读取历史、保存执行与投递结果 | App 会话服务与数据层。界面、Room 状态和历史投影由 App 管理；上下文历史从 JSONL 会话记录读取。 |
 | 上下文装配、模型调用、工具执行和观察、结束状态 | Minimal Core。`ContextCompiler` 编译模型上下文，Agent 循环按序调用模型和工具并维护本次执行状态；App 提供本轮会话与配置。 |
 | 模型配置、文本和视觉模型接入协议 | App 管理服务连接、模型标识、能力记录、用途分配和凭据；Core 定义模型契约并实现文本与视觉请求协议。 |
@@ -42,7 +43,7 @@ ElymBot 在 Android 上独立运行。App 对话直接进入宿主，QQ 接入�
 | 定时任务配置、调度、触发与运行记录 | 当前定时任务插件模块通过 App 的 `ScheduledTaskHost` 接入共享 Agent；插件保存任务状态，App 保存会话执行与投递状态。实际设备后台唤醒表现仍需运行验收。 |
 | 实际业务工具 | Core 注册宿主工具，插件通过宿主贡献工具和平台能力。[工具注册表](../../core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt)筛选可调用定义，执行前复查[宿主授权](../../app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt)。 |
 
-独立选择、安装和删除插件是产品交付目标。目前 QQ 和定时任务有对应插件模块与宿主接线；不要把语音或其他尚未建立模块的能力描述为当前可安装功能。已安装插件的运行仍受安装状态、授权范围和具体平台环境影响。当前正式制品流程见[发布与签名规则](../rules/发布与签名规则.md)。
+独立选择、安装和删除插件是产品交付目标。当前源码中 napcatqq、定时任务和联网有对应模块与宿主接线，语音等后续能力尚未交付。已安装插件的运行受安装状态、授权范围和平台环境影响。T04 候选尚未公开发布，napcatqq 跨端识别与同步未完成真实联验。正式制品流程见[发布与签名规则](../rules/发布与签名规则.md)。
 
 当前采用单一宿主。若将来引入产品子代理，其上下文和生命周期须独立，权限不得超过父代理，中间过程不得默认写入主会话。
 

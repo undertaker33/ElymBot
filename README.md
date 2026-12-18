@@ -47,7 +47,9 @@ ElymBot 是独立运行的原生 Android 个人助手，基于 Kotlin 与 Jetpac
 
 首次配置分为两页，先配置模型与主会话，再设置通知和后台权限。模型尚未就绪时可选择「稍后」进入第二页，第二页也可稍后退出，返回可回到模型页。已配置完成时可进入下一页并开始对话。
 
-T04 开发版本的使用与验收范围见 [T04 Spec](docs/work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md)。平台页右上角的性能建议以处理器型号、内存容量和建议同时开启的平台数三列静态呈现。NapCat QQ 启动和重连共用一张加载卡，首帧显示「正在启动 QQ 服务」和进度条，收到真实百分比后原位更新，卡片可取消。相关行为以工作包复验结论为准。
+**开发候选** `v0.4.0-alpha.1` 尚未公开发布。源码增加联网插件，并调整 napcatqq 的接入与托管。napcatqq、定时任务和联网均为独立插件，可按需安装。基础 APK 不预装插件。安装、权限和验收限制见 [T04 工作包](docs/work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md)。napcatqq 依赖 NapCat QQ 的运行环境，登录可能触发 QQ 账号安全提醒或下线。用户反馈风险提醒后已暂停真实联验，跨端自身消息识别和同步尚未验证。
+
+升级 T04 受影响插件时，请先卸载旧版受影响插件，再安装新版插件，重新登录并配置账号、绑定和权限。新旧插件数据与绑定不迁移，无关 App 数据保留。联网插件的网页读取可无 Key 使用，搜索与正文提取需要 Tavily Key。
 
 ## 项目架构
 
@@ -62,8 +64,9 @@ ElymBot/
 ├── app/                         # Android 入口、Compose 界面、本地数据与依赖装配
 ├── core/                        # 纯 Kotlin/JVM 宿主 Agent、上下文与模型适配
 ├── plugins/
-│   ├── qq/                      # QQ 平台接入插件模块
-│   └── scheduled-tasks/         # 定时任务插件模块
+│   ├── qq/                      # napcatqq 平台接入插件模块
+│   ├── scheduled-tasks/         # 定时任务插件模块
+│   └── web/                     # 联网插件模块
 ├── scripts/                     # 签名索引与发布辅助脚本
 ├── updates/                     # Stable 与 Alpha 各版本更新日志
 ├── docs/                        # 产品决策、架构设计、规则与开发记录
@@ -116,7 +119,7 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 ./gradlew :app:connectedDebugAndroidTest
 
 # 单独构建可选插件模块 AAR
-./gradlew :plugins:qq:assembleDebug :plugins:scheduled-tasks:assembleDebug
+./gradlew :plugins:qq:assembleDebug :plugins:scheduled-tasks:assembleDebug :plugins:web:assembleDebug
 ```
 
 ## 文档与版本记录
