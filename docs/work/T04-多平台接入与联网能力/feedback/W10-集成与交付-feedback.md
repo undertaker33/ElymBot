@@ -301,10 +301,18 @@ W08 的并发、失败隔离、资源建议和诊断有 JVM 合成验证，前�
 - 复用定时 `0.3.0-t04.4`、联网 `0.3.0-t04.4`、QQ `0.3.0-t04.1` 三份独立签名包，使用原公开目录公钥通过 RSA/SHA-256 验签及载荷摘要核对。三包 SHA-256 依次为 `38E02F324580D44C8DB2F97808CCDA1796DBA79D1DE822B708EFE2B4EFF08495`、`ECB45A722B134B2A4D00D65464AFF685EEFCD9C5D085BECE3C9161C2CDE9FB75`、`A4C9BA5C41C9D5410C68993F42964108C2646996F672D4CB9A080B7C0E03F8BA`。APK 内置三包与原文件逐字节一致。
 - 正常 APK 和三包已复制至独立本地验收目录并核对摘要。临时源码接线和资产已撤销，受跟踪文件状态干净。未操作设备、账号或公开发布，跨端行为由设备验收另行记录。
 
-### T04 Alpha.1 本地 Release 候选（2026-12-19）
+### T04 Alpha.1 正式本地候选
+
+- 基线 `4447da5`，构建输入无未提交改动。使用 Alpha Release、`0.4.0-alpha.1`、代码 `9` 离线构建成功，Release lint 通过。工作区并行文档改动保留。
+- `aapt` 核对 `com.elymbot.android.alpha`、版本与代码，正式证书 SHA-256 `FD4EF592C4DDB82BB26411F977180F689313E8138F1795BA18064B301CF1928F` 通过。APK SHA-256 `DCA3BB1CE36634D6481957D67C82BDBDBEABB1AE8718DDC81612F8F5446E4709`，频道 alpha，目录根与仓库一致。Sidecar 校验通过。
+- QQ 和定时任务 `0.3.0-alpha.1`、联网 `0.1.0-alpha.1` 独立离线打包成功。三包发布者验签、载荷长度与摘要通过，均含 DEX，声明 API v2 和 arm64-v8a。QQ 内置 rootfs 摘要匹配固定值。候选目录根验签通过，保留历史记录并新增三条，最低宿主代码均为 9。
+- 独立复核正式 APK 全部 DEX 的类定义：classes.dex 8,748 个、classes2.dex 8,278 个、classes3.dex 5,565 个，共 22,591 个不同定义。插件实现命名空间 `com.elymbot.android.plugins.*` 与 `org.jsoup.*` 均为零，未发现历史本地预置目录适配类或临时验收门控类。
+- 四件附件已逐项核对 SHA-256。候选目录中的新增双源地址尚未发布和下载核验。未操作设备或账号，未修改线上索引，未公开发布。设备安装、覆盖更新和插件运行不在本次静态核验范围。
+
+### 联网搜索更名后发行复核（2026-12-19）
 
 - 从已推送产品基线 `78cc0ea1c9c0290dbf616816c543bf769f43a69d` 使用 PowerShell 7.7.0 执行 Alpha Release 离线构建：`:app:assembleRelease -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.4.0 -PelymbotAlphaSequence=1 -PelymbotAlphaVersionCode=9 --offline`。Gradle 构建及 Release lint 成功。
-- `aapt` 核对包名 `com.elymbot.android.alpha`、版本 `0.4.0-alpha.1`、代码 `9`；`apksigner` 正式证书 SHA-256 `FD4EF592C4DDB82BB26411F977180F689313E8138F1795BA18064B301CF1928F` 通过。APK 大小 15,045,354 字节，SHA-256 `063b295e609f329688f14ce01daeae8e31e95d60946b74b127bd9e68e918d196`；正式 sidecar 校验通过。APK 内目录根 DER 与仓库公开根一致，SHA-256 `ce097ac1f107e93d5d2f899376171c70f29a59ab60500924278b0358b1a871a2`。独立静态复核确认 DEX 定义共 22,591 类，插件实现与 jsoup 类均为零。
-- 原本地候选 APK 摘要从 `DCA3BB1CE36634D6481957D67C82BDBDBEABB1AE8718DDC81612F8F5446E4709` 更换为上述摘要。QQ `0.3.0-alpha.1`（65,898,805 字节，`0f756d97cb1bee7dc9cb97b5c4cdd2a9d6d1871726a0b422ab29f7cf1269567a`）与定时任务 `0.3.0-alpha.1`（270,031 字节，`3481d99bffdccc3535878b430fa317093882224bcbbd5dcc92ade151eea18516`）保持原字节。原 `web-0.1.0-alpha.1`（1,864,063 字节，`9849287cfa1956053d2d73689136723c635e725fbc7ecf0161fbd6092ed8ddb4`）已从本地四件目录移除，换为 `web-search-0.1.0-alpha.1`（1,864,078 字节，`c11e6d9113fc603dc3e3b2528748f4232b49c637f510f4bb259b75bebe5ed99b`）。W06 核验其 manifest 身份、载荷 SHA-256、DEX magic 和 RSA 签名；离线定向插件测试 14 项通过、1 项因显式联网条件为 false 跳过，App 测试 14 项通过，未发起网络请求。
-- 使用官方目录脚本从 Alpha.3 已验签历史目录及本版三个签名插件生成最终目录。保留历史记录，目录共 11 条，本版三项 `minHostVersionCode=9`、`minHostVersionName=0.4.0-alpha.1`；旧 ID `web` 为零，`web-search` 为一。QQ、定时任务和 web-search 的 GitHub/Gitee Release 直链均指向本版计划资产。最终目录 SHA-256 `f2ff199470a6b42a69903aed339b37358218d6d772c1ce95daaafe3cfefd6dcd`，RSA/SHA-256 根签名验证通过；根 DER SHA-256 `ce097ac1f107e93d5d2f899376171c70f29a59ab60500924278b0358b1a871a2`。Sidecar SHA-256 `56d975cdcca46577427c9ab1a9d93740fc0aa9a26843eeef4feb880270a54185`。
-- 本地 Release 附件现为唯一四件：APK、QQ、定时任务及 web-search；SHA256SUMS 与复制后摘要逐项一致。App `versionCode` 仍为 `9`，原候选与新候选不能自动升级。CHANGELOG 的下载清单已同步四件文件名；本轮未修改远端 Release、tag 或线上索引，目录中的双源链接是计划地址，尚未作线上下载核验。未进行设备安装、覆盖升级或插件运行验收。独立验收复核确认四件附件及插件目录签名有效。
+- `aapt` 核对包名 `com.elymbot.android.alpha`、版本 `0.4.0-alpha.1`、代码 `9`；`apksigner` 正式证书 SHA-256 `FD4EF592C4DDB82BB26411F977180F689313E8138F1795BA18064B301CF1928F` 通过。APK 大小 15,045,354 字节，SHA-256 `063b295e609f329688f14ce01daeae8e31e95d60946b74b127bd9e68e918d196`；sidecar 校验通过。独立静态复核确认 DEX 定义共 22,591 类，插件实现与 jsoup 类均为零。
+- 本地替换前后，APK 摘要由 `DCA3BB1CE36634D6481957D67C82BDBDBEABB1AE8718DDC81612F8F5446E4709` 改为上述新摘要；QQ 与定时任务仍为原字节。旧 `web-0.1.0-alpha.1`（1,864,063 字节，`9849287cfa1956053d2d73689136723c635e725fbc7ecf0161fbd6092ed8ddb4`）已移除，换为 `web-search-0.1.0-alpha.1`（1,864,078 字节，`c11e6d9113fc603dc3e3b2528748f4232b49c637f510f4bb259b75bebe5ed99b`）。W06 核验其 manifest、载荷摘要、DEX 和发布者签名；离线定向测试为 App 14 项通过、插件 14 项通过及 1 项联网条件跳过，未发起网络请求。
+- 使用官方目录脚本从 Alpha.3 已验签历史目录及本版三个签名插件生成最终目录。共 11 条，旧 ID `web` 为零，`web-search` 为一；本版三项 `minHostVersionCode=9`、`minHostVersionName=0.4.0-alpha.1`，双源链接指向本版计划资产。目录 SHA-256 `f2ff199470a6b42a69903aed339b37358218d6d772c1ce95daaafe3cfefd6dcd`，RSA/SHA-256 根签名验证通过。Sidecar SHA-256 `56d975cdcca46577427c9ab1a9d93740fc0aa9a26843eeef4feb880270a54185`。
+- 总控本轮从 GitHub 与 Gitee Raw 读取线上索引并以 App 公开根验签，两端均为 Alpha `0.3.0-alpha.3`，目录无 `web`。本地 `release-assets/` 现仅有 APK、QQ、定时任务和 web-search 四件，SHA256SUMS 逐项匹配；CHANGELOG 的下载清单已同步四件文件名。独立复核确认四件制品与签名目录有效。App 代码仍为 `9`，从原候选不能自动升级到新候选。未修改远端 Release、tag 或索引，也未进行设备安装、覆盖升级或插件运行验收。
