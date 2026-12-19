@@ -37,7 +37,7 @@ T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会�
 | 版本线 | 当前版本与状态 |
 | --- | --- |
 | Stable | [v0.3.0](../updates/stable/v0.3.0/CHANGELOG.md)（`versionCode=9`）已双源发布，QQ 与定时任务插件均为 0.2.0，最小宿主 code 9。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) |
-| Alpha | [v0.4.0-alpha.1](../updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)（`versionCode=9`）提供 napcatqq、定时任务和联网三个独立插件。基础 APK 不预装插件。 |
+| Alpha | [v0.4.0-alpha.1](../updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)（`versionCode=9`）提供 napcatqq、定时任务和联网三个独立插件。基础 APK 不预装插件。APK 和三个插件的双源附件名称、大小与 SHA-256 已核对。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.1) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.1) |
 | 历史 Alpha | [v0.3.0-alpha.3](../updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)（`versionCode=8`），2026-12-16 已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.3) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.3) 发布。QQ 为 0.2.0-alpha.2，定时任务为 0.2.0-alpha.1。该版双源签名索引已核验，两端内容一致。 |
 
 从旧聊天存储版本覆盖升级会清除历史、摘要、检查点及历史附件引用，升级前请另存重要内容。保留项见 [Stable 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。

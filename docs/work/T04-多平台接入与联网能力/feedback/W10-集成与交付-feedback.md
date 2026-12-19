@@ -316,3 +316,21 @@ W08 的并发、失败隔离、资源建议和诊断有 JVM 合成验证，前�
 - 本地替换前后，APK 摘要由 `DCA3BB1CE36634D6481957D67C82BDBDBEABB1AE8718DDC81612F8F5446E4709` 改为上述新摘要；QQ 与定时任务仍为原字节。旧 `web-0.1.0-alpha.1`（1,864,063 字节，`9849287cfa1956053d2d73689136723c635e725fbc7ecf0161fbd6092ed8ddb4`）已移除，换为 `web-search-0.1.0-alpha.1`（1,864,078 字节，`c11e6d9113fc603dc3e3b2528748f4232b49c637f510f4bb259b75bebe5ed99b`）。W06 核验其 manifest、载荷摘要、DEX 和发布者签名；离线定向测试为 App 14 项通过、插件 14 项通过及 1 项联网条件跳过，未发起网络请求。
 - 使用官方目录脚本从 Alpha.3 已验签历史目录及本版三个签名插件生成最终目录。共 11 条，旧 ID `web` 为零，`web-search` 为一；本版三项 `minHostVersionCode=9`、`minHostVersionName=0.4.0-alpha.1`，双源链接指向本版计划资产。目录 SHA-256 `f2ff199470a6b42a69903aed339b37358218d6d772c1ce95daaafe3cfefd6dcd`，RSA/SHA-256 根签名验证通过。Sidecar SHA-256 `56d975cdcca46577427c9ab1a9d93740fc0aa9a26843eeef4feb880270a54185`。
 - 总控本轮从 GitHub 与 Gitee Raw 读取线上索引并以 App 公开根验签，两端均为 Alpha `0.3.0-alpha.3`，目录无 `web`。本地 `release-assets/` 现仅有 APK、QQ、定时任务和 web-search 四件，SHA256SUMS 逐项匹配；CHANGELOG 的下载清单已同步四件文件名。独立复核确认四件制品与签名目录有效。App 代码仍为 `9`，从原候选不能自动升级到新候选。未修改远端 Release、tag 或索引，也未进行设备安装、覆盖升级或插件运行验收。
+
+### T04 Alpha.1 双源镜像与签名索引
+
+#### 双源镜像
+
+- 镜像执行者确认 GitHub 和 Gitee 的 `v0.4.0-alpha.1` 均为预发布，正文一致。Gitee Release ID 为 `1477313`。两端四件标准直链均匿名完整下载 HTTP 200，大小与 SHA-256 与本地制品及 `SHA256SUMS.txt` 逐项一致。
+- GitHub Release 使用新版 APK 和 `web-search`。总控核对远端标签仍指向 `e7f761b`，本次未修改 GitHub 标签。已安装同为代码 `9` 的旧候选无法通过应用内更新自动覆盖。
+- `ElymBot-v0.4.0-alpha.1.apk`，15,045,354 字节，`063b295e609f329688f14ce01daeae8e31e95d60946b74b127bd9e68e918d196`。
+- `qq-0.3.0-alpha.1.elymbot-plugin`，65,898,805 字节，`0f756d97cb1bee7dc9cb97b5c4cdd2a9d6d1871726a0b422ab29f7cf1269567a`。
+- `scheduled-tasks-0.3.0-alpha.1.elymbot-plugin`，270,031 字节，`3481d99bffdccc3535878b430fa317093882224bcbbd5dcc92ade151eea18516`。
+- `web-search-0.1.0-alpha.1.elymbot-plugin`，1,864,078 字节，`c11e6d9113fc603dc3e3b2528748f4232b49c637f510f4bb259b75bebe5ed99b`。
+
+#### 签名索引
+
+- 使用现有签名脚本从已验签的现行索引生成新版。旧索引 SHA-256 为 `55366616eb877a6a60e33a013ab379d484c19d96c954bcf916602c24367a7b34`。新版 24,981 字节，SHA-256 为 `732b7d3002de47bd3b737d7f6e6e20ce00135c00971a404f94388723b830551a`。公开根验签通过，Stable 记录保持一致，Alpha 为 `0.4.0-alpha.1`、代码 `9`，原有 8 条插件记录逐项保留。共 11 条，含 `web-search`，无 `web`。
+- GitHub `release-index` 已快进至 `6847aa56f58ffd4474648e6f85ce15a6b4920914`，Gitee `main` 已快进至 `08a8a55c0e7d2d65bcda38192c27bb5ac23a155d`。远端重新读取的提交均以预检 HEAD 为父提交，且仅根 `release-index.json` 变更。
+- 两端固定 Raw 地址匿名回读均为 HTTP 200，大小和 SHA-256 均与新版一致，公开根验签通过，Stable 保持一致，Alpha 版本和插件数核对通过。重新获取的 Git blob 均为 `a72ed59e1ede747cd06c569b0eafaf1dc5dfef40`，与各 Raw 原始字节一致。
+- 本次完成双源镜像与索引同步。设备上的应用内升级、插件安装和运行未在本次验收，T04 整包仍待用户验收。

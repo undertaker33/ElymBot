@@ -30,9 +30,9 @@
 
 ## Downloads
 
-[GitHub 发行页](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.1) · [Gitee 发行列表](https://gitee.com/untarz/elymbot-plugin-download/releases)
+[GitHub 发行页](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.1) · [Gitee 发行页](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.1)
 
-- `ElymBot-v0.4.0-alpha.1.apk`
-- `qq-0.3.0-alpha.1.elymbot-plugin`
-- `scheduled-tasks-0.3.0-alpha.1.elymbot-plugin`
-- `web-search-0.1.0-alpha.1.elymbot-plugin`
+- `ElymBot-v0.4.0-alpha.1.apk` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.1/ElymBot-v0.4.0-alpha.1.apk) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.1/ElymBot-v0.4.0-alpha.1.apk)
+- `qq-0.3.0-alpha.1.elymbot-plugin` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.1/qq-0.3.0-alpha.1.elymbot-plugin) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.1/qq-0.3.0-alpha.1.elymbot-plugin)
+- `scheduled-tasks-0.3.0-alpha.1.elymbot-plugin` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.1/scheduled-tasks-0.3.0-alpha.1.elymbot-plugin) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.1/scheduled-tasks-0.3.0-alpha.1.elymbot-plugin)
+- `web-search-0.1.0-alpha.1.elymbot-plugin` · [GitHub 下载](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.1/web-search-0.1.0-alpha.1.elymbot-plugin) · [Gitee 下载](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.1/web-search-0.1.0-alpha.1.elymbot-plugin)
