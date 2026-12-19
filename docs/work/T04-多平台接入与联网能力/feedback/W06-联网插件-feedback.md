@@ -12,10 +12,10 @@
 
 | Checklist 项 | 方法或命令 | 环境及版本 | 实际结果与证据等级 | 仓库相对证据 |
 | --- | --- | --- | --- | --- |
-| T04.16 | `./gradlew.bat :plugins:web:testDebugUnitTest --offline --console=plain`，设置 `ELYMBOT_WEB_LIVE_TEST=1` | JDK 17、Gradle 9.9.1、Android SDK 37、OkHttp 5.5.1、Jsoup 1.18.1 | JVM 自动化通过。安全策略 3 项，读取 5 项，含公开 example.com 无 Key 实际 HTTPS 读取，零跳过。受控响应覆盖正文、登录、限制、空壳、无正文、类型、重定向和云端预检。 | [测试](../../../../plugins/web/src/test/kotlin/com/elymbot/android/plugins/web/WebPluginTest.kt) |
-| T04.16 | `./gradlew.bat :plugins:web:packagePluginDex --offline`；`plugins/web/package-plugin.ps1` 一次性 RSA 签名 | JDK 17、Build Tools 37.0.0 | 构建与独立脚本通过。核对插件 ID、入口、RSA 签名、载荷 SHA-256、长度和 classes.dex。临时密钥与签名测试包已清除。 | [脚本](../../../../plugins/web/package-plugin.ps1) · [构建](../../../../plugins/web/build.gradle.kts) |
-| T04.17 | 同一 JVM 测试命令，受控服务响应 | JUnit 4、Kotlin/JVM | 3 项通过，覆盖摘要与全文、部分成功、空结果、无效 Key、配额、限频、错误响应及凭据回显清除。安全策略覆盖含凭据、私网和签名链接。 | [测试](../../../../plugins/web/src/test/kotlin/com/elymbot/android/plugins/web/WebPluginTest.kt) |
-| T04.17 | 声明与配置接线检查 | 静态检查 | 三个独立工具，搜索与提取各依赖同一配置键，读取无 Key。配置更新和读取不回传密钥。 | [入口](../../../../plugins/web/src/main/kotlin/com/elymbot/android/plugins/web/WebPluginEntrypoint.kt) · [配置](../../../../plugins/web/src/main/kotlin/com/elymbot/android/plugins/web/WebConfiguration.kt) |
+| T04.16 | `./gradlew.bat :plugins:web:testDebugUnitTest --offline --console=plain`，设置 `ELYMBOT_WEB_LIVE_TEST=1` | JDK 17、Gradle 9.9.1、Android SDK 37、OkHttp 5.5.1、Jsoup 1.18.1 | JVM 自动化通过。安全策略 3 项，读取 5 项，含公开 example.com 无 Key 实际 HTTPS 读取，零跳过。受控响应覆盖正文、登录、限制、空壳、无正文、类型、重定向和云端预检。 | [测试](../../../../plugins/web-search/src/test/kotlin/com/elymbot/android/plugins/web/WebPluginTest.kt) |
+| T04.16 | `./gradlew.bat :plugins:web:packagePluginDex --offline`；`plugins/web/package-plugin.ps1` 一次性 RSA 签名 | JDK 17、Build Tools 37.0.0 | 构建与独立脚本通过。核对插件 ID、入口、RSA 签名、载荷 SHA-256、长度和 classes.dex。临时密钥与签名测试包已清除。 | [脚本](../../../../plugins/web-search/package-plugin.ps1) · [构建](../../../../plugins/web-search/build.gradle.kts) |
+| T04.17 | 同一 JVM 测试命令，受控服务响应 | JUnit 4、Kotlin/JVM | 3 项通过，覆盖摘要与全文、部分成功、空结果、无效 Key、配额、限频、错误响应及凭据回显清除。安全策略覆盖含凭据、私网和签名链接。 | [测试](../../../../plugins/web-search/src/test/kotlin/com/elymbot/android/plugins/web/WebPluginTest.kt) |
+| T04.17 | 声明与配置接线检查 | 静态检查 | 三个独立工具，搜索与提取各依赖同一配置键，读取无 Key。配置更新和读取不回传密钥。 | [入口](../../../../plugins/web-search/src/main/kotlin/com/elymbot/android/plugins/web/WebPluginEntrypoint.kt) · [配置](../../../../plugins/web-search/src/main/kotlin/com/elymbot/android/plugins/web/WebConfiguration.kt) |
 
 ## 限制与待验
 
@@ -38,7 +38,7 @@
 
 | Checklist 项 | 方法 | 实际结果 |
 | --- | --- | --- |
-| T04.17 | [TavilyLiveTest](../../../../plugins/web/src/test/kotlin/com/elymbot/android/plugins/web/TavilyLiveTest.kt)，正式 TavilyService，测试专用官方 HTTPS 单次请求传输 | 搜索成功，5 条，来源域 www.iana.org、www.scribd.com |
+| T04.17 | [TavilyLiveTest](../../../../plugins/web-search/src/test/kotlin/com/elymbot/android/plugins/web/TavilyLiveTest.kt)，正式 TavilyService，测试专用官方 HTTPS 单次请求传输 | 搜索成功，5 条，来源域 www.iana.org、www.scribd.com |
 | T04.17 | 同一测试，独立提取一次 | 提取成功，1 条，来源域 www.iana.org |
 
 测试仅在显式启用时从测试进程环境指定的本地文件读取凭据。传输限定官方 HTTPS 主机和接口，禁用代理与重定向，使用固定长度请求避免重放。测试输出仅含类别、数量与来源域。JVM 测试 1 项通过，零跳过。此次结果证明服务返回成功及结果条数，未保留正文供复核。宿主逐项授权和设备加载仍待联验，Checklist 保持未勾选。
@@ -49,7 +49,7 @@
 
 ## 受控超时与私链复验（2026-12-17）
 
-- [WebToolFailureTest](../../../../plugins/web/src/test/kotlin/com/elymbot/android/plugins/web/WebToolFailureTest.kt) 通过正式工具入口覆盖 web_fetch 的协程期限、web_search 和 web_extract 的传输超时分类。断言失败状态与 timeout，提取在公开预检后模拟服务超时。
+- [WebToolFailureTest](../../../../plugins/web-search/src/test/kotlin/com/elymbot/android/plugins/web/WebToolFailureTest.kt) 通过正式工具入口覆盖 web_fetch 的协程期限、web_search 和 web_extract 的传输超时分类。断言失败状态与 timeout，提取在公开预检后模拟服务超时。
 - 受控重定向分别指向私网字面地址和解析为回环地址的域名。读取和云提取均拒绝，云服务零请求。搜索和提取的服务重定向返回失败，未继续访问私网。
 - 定向执行 `./gradlew.bat :plugins:web:testDebugUnitTest --tests '*WebToolFailureTest' --tests '*WebReaderTest' --tests '*NetworkSecurityPolicyTest' --tests '*TavilyServiceTest' --offline --console=plain`。14 项通过，1 项公开网络测试按默认条件跳过。未使用真实网络或 Key。
 - 为受控测试给内部构造函数提供默认读 Key 和期限参数。正式入口仍使用配置读取、30 秒期限及原有 HTTP 传输。
@@ -71,3 +71,27 @@
 - 真实 Tavily 搜索与提取各一次成功，来源与数量见上方真实服务记录。测试使用正式 TavilyService 和禁代理、禁重定向的官方 HTTPS 单次请求传输。
 - 受控响应覆盖无效 Key、配额、限频、空结果和部分成功；工具级测试覆盖搜索与提取超时、私网重定向和服务重定向拒绝。搜索凭据特征测试断言请求为零。
 - 宿主合成模型请求逐步断言配置 Key 未进入消息，通知内容不含 Key。插件配置只回传是否配置，服务适配仅在认证头使用 Key，响应字段清除 Key；源码无凭据日志输出。综合上述证据，本项通过。
+
+## `web-search` 改名后的离线构建与签包（2026-12-19）
+
+- 核对改名后的独立模块 `plugins/web-search`、Gradle 构建配置和 `package-plugin.ps1`。离线定向执行：
+
+  ```powershell
+  .\gradlew.bat :plugins:web-search:testDebugUnitTest --tests '*WebPluginTest' --tests '*WebToolFailureTest' :app:testDebugUnitTest --tests '*PlatformUiLogicTest' :app:compileDebugAndroidTestKotlin --offline --console=plain
+  ```
+
+  构建成功。结果 XML 显示 `WebToolFailureTest` 4 项通过、`PlatformUiLogicTest` 14 项通过，Android 测试 Kotlin 编译成功；源码中没有与 `*WebPluginTest` 匹配的测试类。
+- 随后按实际测试类名补跑：
+
+  ```powershell
+  .\gradlew.bat :plugins:web-search:testDebugUnitTest --tests '*NetworkSecurityPolicyTest' --tests '*WebReaderTest' --tests '*TavilyServiceTest' --offline --console=plain
+  ```
+
+  11 项中 10 项通过、1 项跳过、无失败。跳过项为 `WebReaderTest.publicWebsiteWhenExplicitlyEnabled`，JUnit 假设条件为 false；未发起网络请求。`TavilyLiveTest` 未纳入筛选。两轮合计插件测试 15 项，14 项通过、1 项跳过；App 定向测试 14 项通过。环境为 JDK 17、Gradle 9.9.1、Android Build Tools 37.0.0。Gradle 输出非阻断的 Gradle 10 弃用提示。
+- 使用 PowerShell 7、离线调用独立打包脚本，为 `web-search@0.1.0-alpha.1` 生成本地签名包：
+
+  ```powershell
+  ./plugins/web-search/package-plugin.ps1 -Version 0.1.0-alpha.1 -SigningPrivateKeyPath <本机授权的发布者私钥路径> -Offline
+  ```
+
+  私钥仅由签名脚本读取，未人工打开或输出。脚本完成 Gradle `:plugins:web-search:packagePluginDex`，并对生成签名执行 RSA PKCS#1 v1.5 / SHA-256 自验。生成物大小 1,864,078 bytes，SHA-256 `c11e6d9113fc603dc3e3b2528748f4232b49c637f510f4bb259b75bebe5ed99b`。独立检查确认 manifest 的 Plugin ID 为 `web-search`、发布者 `elymbot`、Host API `elymbot-plugin-api-v2`、ABI `arm64-v8a`、入口 `com.elymbot.android.plugins.web.WebPluginEntrypoint`；归档含 `manifest.json`、`signature.bin` 和 `payload/plugin.jar`。签名长度 384 bytes。载荷为 1,863,114 bytes，SHA-256 `621df561846a57b40e26754c37c53ef234cf75e8ba5cac212a445aaaddab193d`；载荷 JAR 含 `classes.dex`，DEX magic 校验通过。

@@ -35,7 +35,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 | 频道 | 当前版本 | 说明 | 获取方式 |
 | --- | --- | --- | --- |
 | Stable | `v0.3.0`，code 9 | 正式稳定版，适合日常使用（提供正式版与可共存调试版）。QQ 和定时任务插件均为 0.2.0。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) · [Stable v0.3.0 更新日志](updates/stable/v0.3.0/CHANGELOG.md) |
-| Alpha | `v0.4.0-alpha.1`，code 9 | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存。napcatqq（`qq`）和定时任务插件均为 0.3.0-alpha.1，联网插件为 0.1.0-alpha.1。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.1) · [Gitee 发行列表](https://gitee.com/untarz/elymbot-plugin-download/releases) · [Alpha v0.4.0-alpha.1 更新日志](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md) |
+| Alpha | `v0.4.0-alpha.1`，code 9 | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存。napcatqq（`qq`）和定时任务插件均为 0.3.0-alpha.1，联网搜索插件为 0.1.0-alpha.1。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.1) · [Gitee 发行列表](https://gitee.com/untarz/elymbot-plugin-download/releases) · [Alpha v0.4.0-alpha.1 更新日志](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md) |
 
 > 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传。Stable 的两个插件和 Alpha 的三个插件均仅支持 ARM64（`arm64-v8a`）设备。两个频道的 App 版本码均为 9，请按所装 App 的频道和上表版本选择插件，勿跨频道混装。
 
@@ -74,7 +74,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 - **napcatqq**。安装并启用插件，在「平台」打开 napcatqq，首次选择账号类型后登录，出现二维码时用手机 QQ 扫码。共享账号直接使用当前登录账号。Bot 专属账号在线时，可在「我的账号」从当前账号已核实的私聊中选择本人 QQ 进行绑定。群聊权限在「消息规则」中设置。
 - **自动回复**。在「托管设置」中开启「自动回复」，再选择始终回复、指定时段或等待后回复。需人工接管时，可手动暂停当前账号的托管 15 分钟、30 分钟、1 小时或自定义时长，也可提前恢复。恢复后只处理符合规则的新消息。
-- **联网**。安装联网插件后，设备端网页读取无需 Key。搜索和正文提取需要在插件配置中填写 Tavily Key。三个工具可分别授权。
+- **联网搜索（Web Search）**。在「插件」页搜索「联网搜索」或 `web-search` 并安装。设备端网页读取无需 Key；搜索和正文提取需要在插件配置中填写 Tavily Key。三个工具可分别授权。
 - **定时任务**。按运行中、已暂停、依赖缺失和已完成筛选任务。打开任务可查看运行记录，已完成的任务可点「重新启用」设置新的执行时间。未指定外部目标时，结果只写入 App。本版三个插件均不提供条件监控来源。
 
 ## 项目架构
@@ -92,7 +92,7 @@ ElymBot/
 ├── plugins/
 │   ├── qq/                      # napcatqq 平台接入插件模块
 │   ├── scheduled-tasks/         # 定时任务插件模块
-│   └── web/                     # 联网插件模块
+│   └── web-search/              # 联网搜索（Web Search）插件模块
 ├── scripts/                     # 签名索引与发布辅助脚本
 ├── updates/                     # Stable 与 Alpha 各版本更新日志
 ├── docs/                        # 产品决策、架构设计、规则与开发记录
@@ -145,7 +145,7 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 ./gradlew :app:connectedDebugAndroidTest
 
 # 单独构建可选插件模块 AAR
-./gradlew :plugins:qq:assembleDebug :plugins:scheduled-tasks:assembleDebug :plugins:web:assembleDebug
+./gradlew :plugins:qq:assembleDebug :plugins:scheduled-tasks:assembleDebug :plugins:web-search:assembleDebug
 ```
 
 ## 文档与版本记录

@@ -19,7 +19,7 @@
 | [W03 身份与托管规则](prompt/W03-身份与托管规则-prompt.md) | 07 → 08 → 09 | 07 等 02，08、09 用 07。先交策略输入和输出，再与 W04 接入。 |
 | [W04 会话与投递](prompt/W04-会话与投递-prompt.md) | 10 → 11 → 12 → 13 | 10 在 02、06、07 后先交存储和 UI 操作定义，11–13 按条目接入上游规则与任务目标。 |
 | [W05 工具授权与公开上下文](prompt/W05-工具授权与公开上下文-prompt.md) | 14 → 15 | 14 在 02、06、07 后，15 联用 03、10、14，交 W04、W07、W09。 |
-| [W06 联网插件](prompt/W06-联网插件-prompt.md) | 16 → 17 | 16 依赖 02、05，17 联用 06、14。W02 登记模块，W09 接配置。 |
+| [W06 联网搜索（Web Search）](prompt/W06-联网插件-prompt.md) | 16 → 17 | 16 依赖 02、05，17 联用 06、14。W02 登记模块，W09 接配置。 |
 | [W07 定时任务与监控](prompt/W07-定时任务与监控-prompt.md) | 18 → 19 → 20 | 18 在 02、05 后先交目标与运行事实，19、20 接入宿主、活跃实例与回执。 |
 | [W08 后台运行与设备建议](prompt/W08-后台运行与设备建议-prompt.md) | 21 → 22 | 21 依赖 02、06、10，22 清理旧估算实现，建议表入口交 W09。 |
 | [W09 通用界面与交互](prompt/W09-通用界面与交互-prompt.md) | 23 → 24 → 25 | 23–25 分别等真实状态和操作可用，在总控指定的页面工作树完成。 |
@@ -47,7 +47,7 @@
 | W03 | `app/session` 的 PlatformAccountGate、QqOwnerBindingAccess、QqHistoryScopeResolver、QqObservedCandidateScope、QqPlatformSettingsProjection 和新增通用准入、托管规则文件。 |
 | W04 | `app/session` 的 ElymBotSessionService、AppPlatformRuntimeHost、AppReplyTargetSnapshotProvider、RoomReplySubmitter、ExternalConversationTimeline、平台队列及媒体桥，`app/data` 的会话、平台、历史、投递、Room 总库与仓储，ElymBotApplication、ElymBotUiService。 |
 | W05 | `app/session/AppToolAccessPolicy.kt`、AuthorizedHistoryImages，`app/data` 的 AppToolPermissionMatrix、AppToolPermissionStore、AppMainWorkspaceAccess、只读根与 ToolResultFileStore。 |
-| W06 | 新 `plugins/web/` 的构建、脚本、资源、认证、读取、服务适配、Tool 与测试。 |
+| W06 | 新 `plugins/web-search/` 的构建、脚本、资源、认证、读取、服务适配、Tool 与测试。 |
 | W07 | `plugins/scheduled-tasks/` 实现与构建，`app/session` 的 ScheduledTaskHost、ScheduledTaskSystemScheduler 和 `app/data/ScheduledTaskRunStorage.kt`。05 交接后接管模块构建和独立脚本。 |
 | W08 | `app/runtime/background`、`app/diagnostics`、`app/session` 中 PlatformProcessRestart、PlatformBatchActions、PlatformLaunchSelection、AppPlatformNetworkRecoveryEvents，以及旧设备估算与偏好实现的清理。 |
 | W09 | `app/ui` 除 ElymBotUiService 外与本包相关页面、MainActivity 导航和 `app/src/main/res/values*/` 对应资源。 |
@@ -87,7 +87,7 @@
 | 插件 | 自有脚本 | 首次交接和验包 |
 | --- | --- | --- |
 | 定时任务 | `plugins/scheduled-tasks/package-plugin.ps1` | W02 拆出，W07 接管，05、18、26 |
-| 联网 | `plugins/web/package-plugin.ps1` | W06 创建，16、17、26 |
+| 联网搜索 | `plugins/web-search/package-plugin.ps1` | W06 创建，16、17、26 |
 | NapCat QQ | `plugins/qq/package-plugin.ps1` | W02 在 05 拆出，W11 接管，29、30 |
 | 微信 | `plugins/wechat/package-plugin.ps1` | W12 创建，33、34 |
 | Telegram | `plugins/telegram/package-plugin.ps1` | W13 创建，37、38 |
@@ -225,7 +225,7 @@ W05 · 前置 03、10、14 · [验收 A09](T04-多平台接入与联网能力-ch
 
 W06 · 前置 02、05 · [验收 P01 A01 A11](T04-多平台接入与联网能力-checklist.md#t0416-设备网页读取)
 
-- 负责 plugins/web 模块、web_fetch 与独立 package-plugin.ps1。
+- 负责 plugins/web-search 模块、web_fetch 与独立 package-plugin.ps1。
 - 指定网址优先设备 HTTP 读取和本地正文提取。限制公开目标、重定向、时间与体积，返回来源、定位与状态，长文本按需回读。
 - 参考与验证入口为 NetworkSecurityPolicyTest、ToolResultMaterializerTest、受控响应测试。
 
@@ -233,7 +233,7 @@ W06 · 前置 02、05 · [验收 P01 A01 A11](T04-多平台接入与联网能力
 
 W06 · 前置 06、14、16 · [验收 A01 A09 A11](T04-多平台接入与联网能力-checklist.md#t0417-搜索与云端提取)
 
-- 负责 plugins/web 的认证、Search 与 Extract 适配、配置状态。
+- 负责 plugins/web-search 的认证、Search 与 Extract 适配、配置状态。
 - 共用用户 Tavily Key，分别授权 web_search、web_extract。区分摘要、全文及部分成功，Agent 依据 ToolQuery 决定下一步。
 - 参考与验证入口为 Spec 中两份服务文档、授权测试及真实公开 URL。
 
