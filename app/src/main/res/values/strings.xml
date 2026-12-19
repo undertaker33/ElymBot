@@ -222,6 +222,7 @@
     <string name="elym_plugin_info_catalog_version">目录版本</string>
     <string name="elym_plugin_info_compatibility">兼容状态</string>
     <string name="elym_plugin_info_id">插件标识</string>
+    <string name="elym_plugin_web_search">联网搜索</string>
     <string name="elym_plugin_qq_intro">将 QQ 账号接入宿主助手，支持扫码直连、私聊绑定主会话，以及按群聊与联系人配置的准入、唤醒和限频规则。</string>
     <string name="elym_plugin_qq_shot1_title">扫码直连 QQ</string>
     <string name="elym_plugin_qq_shot1_desc">支持群聊与私聊消息双向收发及主会话绑定</string>

@@ -13,6 +13,13 @@ import org.junit.Test
 
 class PlatformUiLogicTest {
     @Test
+    fun webPluginHasALocalizedNameWithoutRenamingToolsOrUnknownPlugins() {
+        assertEquals(R.string.elym_plugin_web_search, pluginNameResource("web-search"))
+        assertEquals(null, pluginNameResource("web_search"))
+        assertEquals(null, pluginNameResource("unknown"))
+    }
+
+    @Test
     fun historyPageMatchesTheQqFetchLimit() {
         assertEquals(50, QqHistoryFetchLimit)
     }

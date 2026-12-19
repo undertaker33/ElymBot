@@ -317,3 +317,9 @@ QqPlatformUiTest#syntheticAccountPages 分别使用 accountScreen 的 first、ty
 ### napcatqq 展示名
 
 平台与插件入口共用 napcatqq 展示名，聊天渠道保留 QQ，技术标识仍为 `qq`。同步中英文帮助、风险提示与首次登录 FAQ。平台和插件列表仪器断言改为核对精确小写名称。PlatformUiLogicTest 13/13，`:app:compileDebugAndroidTestKotlin` 通过，FAQ 最终文案经 `:app:processDebugResources` 验证。以上未运行设备断言。
+
+### 联网搜索展示名
+
+插件市场、已安装列表、详情、卸载确认与配置标题将 `web-search` 显示为「联网搜索」或「Web Search」。市场和已安装列表同时匹配本地化名称和插件 ID，输入 `web` 可匹配 `web-search`。详情保留实际 ID，配置按安装身份读取，沿用通用插件图标。工具名保持不变。
+
+静态核对显示、搜索和配置引用，中英文资源 XML 解析通过。

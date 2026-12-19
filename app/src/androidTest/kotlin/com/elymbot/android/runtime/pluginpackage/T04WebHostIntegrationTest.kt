@@ -38,21 +38,21 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Signed web plugin, production configuration and ToolQuery paths. No network calls are made. */
+/** Signed web-search plugin, production configuration and ToolQuery paths. No network calls are made. */
 @RunWith(AndroidJUnit4::class)
 class T04WebHostIntegrationTest {
     @Test
     fun configurationAndRevocationAreCheckedAcrossRealQueries() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("t04WebProbe") == "true")
         val base = InstrumentationRegistry.getInstrumentation().targetContext
-        val artifacts = File(base.cacheDir, "t04-web-probe")
-        val packageFile = File(artifacts, "web-probe.elymbot-plugin")
+        val artifacts = File(base.cacheDir, "t04-web-search-probe")
+        val packageFile = File(artifacts, "web-search-probe.elymbot-plugin")
         val publicKey = KeyFactory.getInstance("RSA").generatePublic(
             X509EncodedKeySpec(File(artifacts, "probe-publisher-public.der").readBytes()),
         )
-        val expectation = PluginPackageExpectation("elymbot", "web", "0.3.0-t04.1", "elymbot-plugin-api-v2",
+        val expectation = PluginPackageExpectation("elymbot", "web-search", "0.3.0-t04.1", "elymbot-plugin-api-v2",
             setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"), publicKey)
-        val root = File(base.cacheDir, "t04-web-test-${UUID.randomUUID()}").apply { check(mkdirs()) }
+        val root = File(base.cacheDir, "t04-web-search-test-${UUID.randomUUID()}").apply { check(mkdirs()) }
         val context = object : ContextWrapper(base) {
             override fun getApplicationContext(): Context = this
             override fun getFilesDir(): File = root
@@ -74,7 +74,7 @@ class T04WebHostIntegrationTest {
                 aliases += "elymbot.web." + hash.joinToString("") { "%02x".format(it) }
             }
             rememberAlias(identity)
-            val stable = ToolInstallationIdentity("web", requireNotNull(manager.activeInstallationId(identity)))
+            val stable = ToolInstallationIdentity("web-search", requireNotNull(manager.activeInstallationId(identity)))
             val declarations = listOf("web_fetch", "web_search", "web_extract").associateWith {
                 requireNotNull(manager.activeToolDeclaration(identity, it))
             }
@@ -201,25 +201,25 @@ class T04WebHostIntegrationTest {
             assertTrue(notification.content?.body == "Probe complete")
             assertFalse(notification.content?.body?.contains(fakeKey) == true)
             assertEquals(PlatformUiActionResult.Completed, host.updatePluginConfiguration("main", stable, "tavily_key", fakeKey))
-            manager.disable("web")
+            manager.disable("web-search")
             assertFalse(manager.isToolConfigured(identity, "web_search"))
-            assertNull(manager.withActivePluginHandle("web", identity, PluginConfigurationHandle::class.java) { true })
-            val enabled = manager.enable("web", expectation).installationIdentity
+            assertNull(manager.withActivePluginHandle("web-search", identity, PluginConfigurationHandle::class.java) { true })
+            val enabled = manager.enable("web-search", expectation).installationIdentity
             assertNotEquals(identity, enabled)
             assertTrue(manager.isToolConfigured(enabled, "web_search"))
             assertFalse(manager.isToolConfigured(identity, "web_search"))
-            manager.uninstall("web", deleteData = true)
+            manager.uninstall("web-search", deleteData = true)
             val reinstalled = manager.install(packageFile, expectation).installationIdentity
             rememberAlias(reinstalled)
             assertFalse(manager.isToolConfigured(reinstalled, "web_search"))
             assertFalse(manager.isToolConfigured(enabled, "web_search"))
-            assertNull(manager.withActivePluginHandle("web", enabled, PluginConfigurationHandle::class.java) { true })
+            assertNull(manager.withActivePluginHandle("web-search", enabled, PluginConfigurationHandle::class.java) { true })
             assertTrue(manager.isToolConfigured(reinstalled, "web_fetch"))
             assertTrue(host.updatePluginConfiguration("main", stable, "tavily_key", fakeKey) is PlatformUiActionResult.Rejected)
             val extra = withTimeoutOrNull(1_000) { notifications.receive() }
             assertTrue("Unexpected additional notification", extra == null)
         } finally {
-            runCatching { manager.uninstall("web", deleteData = true) }
+            runCatching { manager.uninstall("web-search", deleteData = true) }
             service?.let { runCatching { it.stop("main") } }
             scope.cancel()
             database.close()

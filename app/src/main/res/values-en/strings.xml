@@ -370,6 +370,7 @@
     <string name="elym_plugin_info_catalog_version">Catalog version</string>
     <string name="elym_plugin_info_compatibility">Compatibility</string>
     <string name="elym_plugin_info_id">Plugin ID</string>
+    <string name="elym_plugin_web_search">Web Search</string>
     <string name="elym_plugin_qq_intro">Connects your QQ account to the host assistant with QR sign-in, main-session binding, and per-group access, wake-word, and rate-limit rules.</string>
     <string name="elym_plugin_qq_shot1_title">Direct QQ sign-in</string>
     <string name="elym_plugin_qq_shot1_desc">Send and receive group and direct messages with optional main-session binding</string>

@@ -76,7 +76,7 @@ private val PluginConfigurationUiState.statusLabel: Int
 
 @Composable
 internal fun PluginConfigurationUiState.configurationTitle(): String =
-    stringResource(R.string.pc_title, installation.pluginId)
+    stringResource(R.string.pc_title, pluginName(installation.pluginId))
 
 @Composable
 internal fun PluginConfigurationUiState.configurationSummary(): String {
@@ -103,7 +103,7 @@ internal fun PluginConfigurationPage(
         ) {
             RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), { if (!saving.value) back() })
             Text(
-                config?.configurationTitle() ?: stringResource(R.string.pc_title, pluginId),
+                config?.configurationTitle() ?: stringResource(R.string.pc_title, pluginName(pluginId)),
                 Modifier.semantics { heading() }, color = Ink, fontWeight = FontWeight.Bold, fontSize = 20.sp,
             )
         }
@@ -186,7 +186,7 @@ private fun ConfigurationFieldCard(
     }
     val provider = field.key.substringBeforeLast("_key", "").removeSuffix("_api")
         .takeIf { field.secret && it.isNotBlank() && it != "api" }
-    Section(provider?.replaceFirstChar { it.titlecase() } ?: config.installation.pluginId) {
+    Section(provider?.replaceFirstChar { it.titlecase() } ?: pluginName(config.installation.pluginId)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(label, Modifier.weight(1f), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)

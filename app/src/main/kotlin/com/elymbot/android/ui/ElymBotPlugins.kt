@@ -385,6 +385,7 @@ internal fun PluginsPage(
                         val groups = groupPluginDiscoverReleases(state).filter { group ->
                             val fields = buildList {
                                 add(pluginName(group.identity.pluginId))
+                                add(group.identity.pluginId)
                                 add(group.identity.publisherId)
                                 group.releases.forEach { add(it.reference.version) }
                             }
@@ -448,7 +449,7 @@ internal fun PluginsPage(
                         }
                         val plugins = state?.installed.orEmpty().filter {
                             query.matchesPageSearch(
-                                pluginName(it.pluginId), it.publisherId, it.version,
+                                pluginName(it.pluginId), it.pluginId, it.publisherId, it.version,
                                 configs[it.pluginId]?.configurationTitle().orEmpty(),
                             )
                         }
@@ -1899,10 +1900,13 @@ private fun formatRequiredHostVersion(versionCode: Long, versionName: String?): 
     }
 
 @Composable
-private fun pluginName(id: String): String = when (id) {
-    "scheduled-tasks" -> stringResource(R.string.elym_scheduled_tasks)
-    QqPluginId -> stringResource(R.string.elym_plugin_qq)
-    else -> id
+internal fun pluginName(id: String): String = pluginNameResource(id)?.let { stringResource(it) } ?: id
+
+internal fun pluginNameResource(id: String): Int? = when (id) {
+    "scheduled-tasks" -> R.string.elym_scheduled_tasks
+    QqPluginId -> R.string.elym_plugin_qq
+    "web-search" -> R.string.elym_plugin_web_search
+    else -> null
 }
 
 private fun pluginIcon(id: String): Int = when (id) {
