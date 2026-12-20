@@ -839,6 +839,7 @@ private fun ChatHeaderStatusBadge(label: String) {
 }
 
 internal fun externalChannelLabelRes(channelId: String?, kind: ExternalConversationKind?): Int = when {
+    channelId.equals(WechatPluginId, ignoreCase = true) -> R.string.wx_name
     channelId.equals("qq", ignoreCase = true) && kind == ExternalConversationKind.GROUP -> R.string.elym_channel_qq_group
     channelId.equals("qq", ignoreCase = true) && kind == ExternalConversationKind.PRIVATE -> R.string.elym_channel_qq_private
     else -> R.string.elym_external_conversation

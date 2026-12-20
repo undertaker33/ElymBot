@@ -527,7 +527,6 @@ class ElymBotSessionService internal constructor(
     private val compactionRegistrationLock = Any()
     private val activeCompactions = MutableStateFlow<Map<String, ActiveCompaction>>(emptyMap())
     private val inboundAssetLeases = ConcurrentHashMap<String, AssetReferenceLease>()
-    private val outboundMediaLeases = ConcurrentHashMap<Pair<ToolInstallationIdentity, String>, OutboundMediaLease>()
     private val permissionAuthorityLock = Mutex()
     private val permissionAuthorityRevisions = ConcurrentHashMap<String, Long>()
 
@@ -535,30 +534,6 @@ class ElymBotSessionService internal constructor(
         permissionAuthorityRevisions.merge(platform, 1L) { old, increment -> old + increment }
     }
 
-    private data class OutboundMediaLease(
-        val reference: MediaResourceReference,
-        val asset: com.elymbot.android.data.AttachmentEntity,
-        val source: PlatformInboundInboxEntity,
-        val handle: PlatformPluginHandle,
-        val stable: ToolInstallationIdentity,
-    )
-
-    private suspend fun copyAuthorizedOutboundMedia(
-        runtime: ToolInstallationIdentity, reference: MediaResourceReference, destination: java.io.OutputStream, maxBytes: Long,
-    ): com.elymbot.core.contract.PlatformMediaReadResult {
-        val lease = outboundMediaLeases[runtime to reference.resourceId] ?: return com.elymbot.core.contract.PlatformMediaReadResult.NotFound
-        if (lease.reference != reference || maxBytes <= 0 || !isInboundPlatformInstanceActive(runtime) ||
-            stablePlatformIdentity(runtime) != lease.stable || lease.handle.state.value.phase != PlatformRuntimePhase.CONNECTED ||
-            lease.handle.state.value.accountId != lease.source.accountId || !manualSourceAllowed(lease.source, lease.handle, lease.stable)
-        ) return com.elymbot.core.contract.PlatformMediaReadResult.NotFound
-        if (lease.asset.byteSize > maxBytes) return com.elymbot.core.contract.PlatformMediaReadResult.TooLarge
-        return withContext(Dispatchers.IO) {
-            val file = repository.assets.file(lease.asset.privatePath)
-            if (!file.isFile || file.length() != lease.asset.byteSize) return@withContext com.elymbot.core.contract.PlatformMediaReadResult.NotFound
-            file.inputStream().use { it.copyTo(destination) }
-            com.elymbot.core.contract.PlatformMediaReadResult.Copied(lease.asset.mediaType, lease.asset.byteSize)
-        }
-    }
     private val sessionLocks = ConcurrentHashMap<String, Mutex>()
     private val transcriptWindowLock = Mutex()
     private val platformRouteLocks = ConcurrentHashMap<String, Mutex>()
@@ -597,7 +572,6 @@ class ElymBotSessionService internal constructor(
                 requestInvalidContextMediaCleanup()
                 recoverScheduledTaskRuns()
                 repository.database.replyDeliveryDao().recoverSendingAsUnknown(System.currentTimeMillis())
-                clearTerminalManualReplyImages()
                 repository.database.platformRouteDao().recoverRunningAsUnknown(System.currentTimeMillis())
                 repository.database.platformRouteDao().recoverSendingCommandReceiptsAsUnknown(System.currentTimeMillis())
                 initializePlatformRunIntent(appContext, platformRuntimePreferences)
@@ -1916,9 +1890,6 @@ class ElymBotSessionService internal constructor(
         val sessionId = repository.database.replySubmissionDao().sessionForMessage(messageId)
             ?: fail(UiIssue.InvalidInput)
         if (current.targetKey.startsWith("manual:")) {
-            if (current.savedTargetMessage()?.segments?.any { it is AgentMessageSegment.Image } == true &&
-                repository.database.attachmentDao().forMessage(messageId).isEmpty()
-            ) fail(UiIssue.InvalidInput)
             val source = manualSource(sessionId, current.targetKey.removePrefix("manual:")) ?: fail(UiIssue.InvalidInput)
             if (current.failureCode?.endsWith("|true") != true || current.savedTargetMessage()?.reference != manualReference(source)) {
                 fail(UiIssue.InvalidInput)
@@ -2762,9 +2733,6 @@ class ElymBotSessionService internal constructor(
                                     prootGuestLauncher,
                                     historyScopeProvider = historyScopes,
                                     networkRecoveryContext = appContext,
-                                    outboundMedia = { reference, destination, maxBytes ->
-                                        copyAuthorizedOutboundMedia(identity, reference, destination, maxBytes)
-                                    },
                                 ),
                                 inboundSink = HostPlatformInboundSink(identity, handle.platformId, handle.state, handle),
                             )
@@ -3583,9 +3551,7 @@ class ElymBotSessionService internal constructor(
         val inbound = direct ?: message?.takeIf { it.sessionId == sessionId }?.let {
             routes.getTriggeredInboundForTurn(sessionId, it.turnSequence)
         } ?: return null
-        if (inbound.pluginId == WECHAT_PLATFORM_ID && messageId != inbound.id &&
-            messageId != stableHistoryMessageId("platform-inbound:${inbound.id}")
-        ) return null
+        if (inbound.pluginId == WECHAT_PLATFORM_ID) return null
         if (!inbound.isScopedPlatformRecord()) return null
         val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
         val runtime = runtimePlatformIdentity(identity) ?: return null
@@ -3594,6 +3560,7 @@ class ElymBotSessionService internal constructor(
     }
 
     private suspend fun manualSourceAllowed(inbound: PlatformInboundInboxEntity, handle: PlatformPluginHandle, identity: ToolInstallationIdentity): Boolean {
+        if (inbound.pluginId == WECHAT_PLATFORM_ID) return false
         val normalized = inbound.normalizedMessage(repository.database.platformRouteDao().inboundSegments(inbound.id)) ?: return false
         val decision = PlatformHostAdmission(repository.database, platformPolicies, ::stablePlatformActive)
             .evaluate(identity, handle, normalized, com.elymbot.core.contract.PlatformMessageAuthorship.OTHER, PlatformInboundSource.REAL_TIME)
@@ -3610,7 +3577,6 @@ class ElymBotSessionService internal constructor(
             if (it.scene == com.elymbot.core.contract.PlatformMessageScene.GROUP) it.copy(actorId = null) else it
         }
         val id = message.messageId ?: return null
-        if (inbound.pluginId == WECHAT_PLATFORM_ID) return MessageReference(route, id)
         return MessageReference(route, id, message.reference?.rootMessageId ?: id, id)
     }
 
@@ -3621,50 +3587,11 @@ class ElymBotSessionService internal constructor(
         if (text.isBlank() || text.length > MAX_PLATFORM_TEXT_CHARS) {
             return PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
         }
-        return enqueueManualReply(sessionId, messageId, expectedTarget, text, null)
-    }
-
-    override suspend fun sendManualImageReply(
-        sessionId: String, messageId: String, expectedTarget: MessageReference, image: Uri,
-    ): PlatformUiActionResult {
-        fun invalid() = PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
-        if (image.scheme != "content" || manualSource(sessionId, messageId)?.let { manualReference(it) } != expectedTarget) return invalid()
-        var asset: com.elymbot.android.data.StoredAsset? = null
-        var queued = false
-        try {
-            val imported = repository.assets.importPlatformMedia(MAX_PLATFORM_UNPROJECTED_MEDIA_BYTES) { output ->
-                val input = appContext.contentResolver.openInputStream(image)
-                    ?: return@importPlatformMedia com.elymbot.core.contract.PlatformMediaReadResult.NotFound
-                val size = input.use { it.copyTo(output) }
-                com.elymbot.core.contract.PlatformMediaReadResult.Copied("image/unknown", size)
-            } as? com.elymbot.android.data.PlatformAssetImportResult.Stored ?: return invalid()
-            asset = imported.asset
-            val file = repository.assets.file(imported.asset.relativePath)
-            val mime = detectPlatformImageMimeType(file)?.takeIf { it in setOf("image/jpeg", "image/png", "image/webp") }
-                ?: return invalid()
-            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            withContext(Dispatchers.IO) { android.graphics.BitmapFactory.decodeFile(file.path, bounds) }
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outWidth.toLong() * bounds.outHeight > 16_000_000L) return invalid()
-            val decoded = withContext(Dispatchers.IO) { android.graphics.BitmapFactory.decodeFile(file.path) } ?: return invalid()
-            decoded.recycle()
-            val result = enqueueManualReply(sessionId, messageId, expectedTarget, "", imported.asset.copy(mediaType = mime))
-            queued = result == PlatformUiActionResult.Completed
-            return result
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            return invalid()
-        } finally {
-            withContext(NonCancellable) {
-                asset?.referenceLease?.close()
-                if (!queued) asset?.relativePath?.let { repository.cleanupUnreferencedAssets(listOf(it)) }
-            }
-        }
+        return enqueueManualReply(sessionId, messageId, expectedTarget, text)
     }
 
     private suspend fun enqueueManualReply(
         sessionId: String, messageId: String, expectedTarget: MessageReference, text: String,
-        image: com.elymbot.android.data.StoredAsset?,
     ): PlatformUiActionResult {
         fun invalid() = PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
         val inbound = manualSource(sessionId, messageId) ?: return invalid()
@@ -3674,7 +3601,7 @@ class ElymBotSessionService internal constructor(
         val origin = inbound.normalizedMessage(emptyList())?.origin ?: return invalid()
         val settings = platformPolicies.read(identity, inbound.accountId)?.settings ?: return invalid()
         val key = hostingKey(identity, origin, inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name)
-        if (identity.pluginId != QQ_PLATFORM_ID && identity.pluginId != WECHAT_PLATFORM_ID) {
+        if (identity.pluginId != QQ_PLATFORM_ID) {
             platformIngressLock(identity, origin).withLock {
                 val pause = platformHosting.onHuman(platformPolicies.hosting(key, origin), settings.hosting, settings.type, true)
                 platformPolicies.saveHosting(pause.state, origin)
@@ -3699,19 +3626,14 @@ class ElymBotSessionService internal constructor(
             repository.database.messageDao().insert(MessageEntity(id, sessionId, turn.sequence,
                 repository.database.messageDao().nextIndex(sessionId, turn.sequence), MESSAGE_ROLE_ASSISTANT, text,
                 MESSAGE_CATEGORY_OUTBOX, null, APP_USER_ID))
-            if (image != null) repository.database.attachmentDao().insert(com.elymbot.android.data.AttachmentEntity(
-                UUID.randomUUID().toString(), id, image.relativePath, image.mediaType, image.byteSize,
-            ))
             val target = reference.route
             val targetKey = "manual:${inbound.id}"
             repository.database.replySubmissionDao().insert(com.elymbot.android.data.ReplySubmissionEntity(
                 id, sessionId, turn.sequence, turn.executionId, turn.attemptId, Int.MAX_VALUE, Int.MAX_VALUE,
                 0, "manual:${inbound.id}", 0, targetKey, now,
             ))
-            val imageSegments = image?.let { listOf(AgentMessageSegment.Image(MediaResourceReference(id, it.mediaType,
-                sizeBytes = it.byteSize, scope = target))) }.orEmpty()
             val encoded = AgentMessageJson.encode(AgentMessage(origin = target, target = target, reference = reference,
-                segments = imageSegments)).toString()
+                segments = emptyList())).toString()
             repository.database.replyDeliveryDao().insertAll(listOf(ReplyDeliveryEntity(
                 UUID.randomUUID().toString(), id, targetKey, ReplyDeliveryTargetKind.PLATFORM.name,
                 target.channelId, target.conversationId, target.accountId, target.actorId, identity.pluginId, identity.instanceId,
@@ -8270,23 +8192,6 @@ class ElymBotSessionService internal constructor(
         return contextual.sendWithContext(message, context)
     }
 
-    private suspend fun clearTerminalManualReplyImages() {
-        val ids = repository.database.attachmentDao().terminalManualReplyAttachments().map { it.messageId }.distinct()
-        ids.forEach { clearManualReplyImage(it) }
-    }
-
-    private suspend fun clearManualReplyImage(messageId: String) {
-        val submission = repository.database.replySubmissionDao().get(messageId) ?: return
-        if (!submission.toolCallId.startsWith("manual:")) return
-        val dao = repository.database.attachmentDao()
-        val paths = repository.database.withTransaction {
-            val paths = dao.forMessage(messageId).map { it.privatePath }
-            if (paths.isNotEmpty()) dao.deleteForMessage(messageId)
-            paths
-        }
-        if (paths.isNotEmpty()) repository.cleanupUnreferencedAssets(paths)
-    }
-
     private suspend fun dispatchPlatformDelivery(item: PendingPlatformDelivery): PlatformDispatchOutcome {
         val pluginId = item.delivery.pluginId ?: return markPlatformDeliveryStale(item, "missing-plugin")
         val instanceId = item.delivery.installationInstanceId ?: return markPlatformDeliveryStale(item, "missing-instance")
@@ -8333,33 +8238,6 @@ class ElymBotSessionService internal constructor(
                 .getTurnRoute(item.sessionId, item.turnSequence)
                 ?.toPlatformReplyReference()
             val mentions = saved?.segments?.filterIsInstance<AgentMessageSegment.Mention>().orEmpty()
-            val image = saved?.segments?.filterIsInstance<AgentMessageSegment.Image>()?.singleOrNull()
-            val leaseKey = identity to item.delivery.messageId
-            var outboundImage: AgentMessageSegment.Image? = null
-            if (image != null) {
-                val submission = repository.database.replySubmissionDao().get(item.delivery.messageId)
-                val sourceId = submission?.toolCallId?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
-                val source = sourceId?.let { repository.database.platformRouteDao().inboundById(it) }
-                val asset = repository.database.attachmentDao().forMessage(item.delivery.messageId).singleOrNull()
-                if (source == null || asset == null || image.resource.resourceId != item.delivery.messageId ||
-                    image.resource.scope != route || source.sessionId != item.sessionId
-                ) {
-                    val failed = failInvalidPendingPlatformDelivery(item)
-                    if (failed) outcome = PlatformDispatchOutcome.PROCESSED
-                    return@withActiveInboundPlatformHandle failed
-                }
-                val mediaReference = image.resource.copy(scope = route.copy(installationIdentity = identity))
-                outboundImage = AgentMessageSegment.Image(mediaReference)
-                outboundMediaLeases[leaseKey] = OutboundMediaLease(mediaReference, asset, source, platform,
-                    requireNotNull(stablePlatformIdentity(identity)))
-            }
-            val sendReference = if (identity.pluginId == WECHAT_PLATFORM_ID) {
-                val sourceId = repository.database.replySubmissionDao().get(item.delivery.messageId)?.toolCallId
-                    ?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
-                val originalImage = sourceId?.let { repository.database.platformRouteDao().inboundSegments(it) }
-                    ?.any { it.kind == INBOUND_SEGMENT_IMAGE } == true
-                reference.takeIf { outboundImage != null && originalImage }
-            } else reference
             val contextMessageId = if (identity.pluginId == WECHAT_PLATFORM_ID) {
                 val manualId = repository.database.replySubmissionDao().get(item.delivery.messageId)?.toolCallId
                     ?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
@@ -8413,7 +8291,6 @@ class ElymBotSessionService internal constructor(
                     scheduledTaskHost?.commitScheduledDelivery(scheduledRequest, ::commitDelivery) == true
                 } else commitDelivery()
             } catch (cancelled: CancellationException) {
-                outboundMediaLeases.remove(leaseKey)
                 withContext(NonCancellable) {
                     val resolved = repository.database.replyDeliveryDao().resolveAttempt(item.delivery.id, ReplyDeliveryStatus.UNKNOWN.name,
                         null, PlatformDeliveryFailure.CONNECTION_LOST.name, System.currentTimeMillis())
@@ -8423,7 +8300,6 @@ class ElymBotSessionService internal constructor(
                 throw cancelled
             }
             if (!claimed) {
-                outboundMediaLeases.remove(leaseKey)
                 if (!commitAttempted || invalidAction) {
                     markPlatformDeliveryStale(item, "scheduled-authorization-revoked")
                     outcome = PlatformDispatchOutcome.PROCESSED
@@ -8435,8 +8311,8 @@ class ElymBotSessionService internal constructor(
             sendResult = try {
                 sendPlatformMessage(platform, identity, PlatformOutboundMessage(
                         target = route.copy(installationIdentity = identity),
-                        segments = outboundImage?.let { listOf(it) } ?: (mentions + AgentMessageSegment.Text(item.text)),
-                        reference = sendReference?.let { it.copy(route = it.route.copy(installationIdentity = identity)) },
+                        segments = mentions + AgentMessageSegment.Text(item.text),
+                        reference = reference?.takeUnless { identity.pluginId == WECHAT_PLATFORM_ID }?.let { it.copy(route = it.route.copy(installationIdentity = identity)) },
                     ), contextMessageId)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
@@ -8449,13 +8325,10 @@ class ElymBotSessionService internal constructor(
                     )
                     if (resolved == 1 && scheduledRequest != null) recordScheduledDeliveryResult(scheduledRequest.runId,
                         PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
-                    clearManualReplyImage(item.delivery.messageId)
                 }
                 throw cancelled
             } catch (_: Exception) {
                 PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.INTERNAL)
-            } finally {
-                outboundMediaLeases.remove(leaseKey)
             }
             true
         }
@@ -8513,7 +8386,6 @@ class ElymBotSessionService internal constructor(
                 } else {
                     resolveDelivery()
                 }
-                clearManualReplyImage(item.delivery.messageId)
                 if (result is PlatformDeliveryResult.Delivered && scoped &&
                     !repository.database.replyDeliveryDao().hasPendingPlatformForTurn(item.sessionId, item.turnSequence)
                 ) completePlatformHostingDelivery(item.sessionId, item.turnSequence)
@@ -8820,6 +8692,7 @@ class ElymBotSessionService internal constructor(
             val submission = repository.database.replySubmissionDao().get(item.delivery.messageId)
             val manualId = submission?.toolCallId?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
             if (manualId != null) {
+                if (item.text.isBlank() || item.delivery.savedTargetMessage()?.segments?.any { it is AgentMessageSegment.Image } == true) return false
                 val source = repository.database.platformRouteDao().inboundById(manualId) ?: return false
                 if (source.sessionId != item.sessionId || source.pluginId != stable.pluginId || source.installationInstanceId != stable.instanceId ||
                     !manualSourceAllowed(source, platform, stable)) return false
@@ -8872,16 +8745,8 @@ class ElymBotSessionService internal constructor(
             }
             changed
         }
-        if (changed == 1) clearManualReplyImage(item.delivery.messageId)
         if (changed == 1) finishScheduledRunIfReady(item.sessionId, item.turnSequence)
         return if (changed == 1) PlatformDispatchOutcome.PROCESSED else PlatformDispatchOutcome.NO_CHANGE
-    }
-
-    /** Settle an invalid queued payload only while it remains the due head of its target queue. */
-    private suspend fun failInvalidPendingPlatformDelivery(item: PendingPlatformDelivery): Boolean {
-        val failed = failInvalidPendingPlatformHead(repository.database, item.delivery.id, item.delivery.targetKey, System.currentTimeMillis())
-        if (failed) clearManualReplyImage(item.delivery.messageId)
-        return failed
     }
 
     private suspend fun retireInvalidPlatformTargets() {
@@ -10537,16 +10402,6 @@ internal fun QqAutoLoginSettingsUpdateResult.toPlatformUiActionResult(): Platfor
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
     is QqAutoLoginSettingsUpdateResult.Rejected ->
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
-}
-
-/** Atomically retire only the due head that still owns this platform queue position. */
-internal suspend fun failInvalidPendingPlatformHead(
-    database: com.elymbot.android.data.ElymBotDatabase, deliveryId: String, targetKey: String, now: Long,
-): Boolean = database.withTransaction {
-    val dao = database.replyDeliveryDao()
-    val head = dao.pendingPlatformSnapshot().firstOrNull { it.delivery.targetKey == targetKey }
-    head?.delivery?.id == deliveryId &&
-        dao.failPendingPlatformIfDue(deliveryId, "${PlatformDeliveryFailure.INVALID_TARGET.name}|false", now) == 1
 }
 
 internal enum class PlatformActionAuthority { DENIED, ALLOWED, CONFIRM }

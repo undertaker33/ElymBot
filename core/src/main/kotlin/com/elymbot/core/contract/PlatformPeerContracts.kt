@@ -1,6 +1,5 @@
 package com.elymbot.core.contract
 
-import java.io.OutputStream
 import kotlinx.coroutines.flow.StateFlow
 
 /** Optional identity obtained from the platform's authenticated pairing response. */
@@ -16,16 +15,6 @@ interface PlatformLoginVerificationHandle {
 
     /** Submit a code for the current attempt. Codes must remain transient and private. */
     suspend fun submitVerificationCode(code: String)
-}
-
-/** Optional host capability for reading media authorized for the current outbound operation. */
-interface PlatformOutboundMediaProvider {
-    /** The host verifies ownership and authorization before copying any bytes. */
-    suspend fun copyOutboundMedia(
-        reference: MediaResourceReference,
-        destination: OutputStream,
-        maxBytes: Long,
-    ): PlatformMediaReadResult
 }
 
 /** Optional delivery using the exact inbound message's protocol context without requiring a native quote. */

@@ -68,8 +68,6 @@ interface ElymBotUiService {
     fun manualReplyTarget(sessionId: String, messageId: String): Flow<MessageReference?> = flowOf(null)
     suspend fun sendManualReply(sessionId: String, messageId: String, expectedTarget: MessageReference, text: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
-    suspend fun sendManualImageReply(sessionId: String, messageId: String, expectedTarget: MessageReference, image: android.net.Uri): PlatformUiActionResult =
-        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
     fun platformAccountSettings(sessionId: String, pluginId: String): Flow<PlatformAccountUiState?> = flowOf(null)
     suspend fun setPlatformAccountHostingPause(
         sessionId: String, installation: ToolInstallationIdentity, accountId: String, minutes: Long?,

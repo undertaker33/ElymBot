@@ -347,7 +347,7 @@ internal fun ToolPermissionsPage(
                                     PermissionTarget.Qq -> stringResource(R.string.tp_summary,
                                         if (bound) count(entry.source, R.string.tp_owner_count) else stringResource(R.string.pa_unbound),
                                         count(ToolPermissionSource.PLATFORM_OTHER, R.string.tp_other_count))
-                                    PermissionTarget.Wechat -> count(entry.source, R.string.tp_private_count)
+                                    PermissionTarget.Wechat -> count(entry.source, R.string.qr_granted)
                                     PermissionTarget.Scheduled -> count(entry.source, R.string.tp_task_count)
                                     else -> count(entry.source, R.string.qr_granted)
                                 }
@@ -382,10 +382,7 @@ internal fun ToolPermissionsPage(
                     Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Icon(painterResource(page.icon), null, tint = Accent)
-                        Column(Modifier.weight(1f)) {
-                            Text(stringResource(R.string.tp_private), color = Ink, fontWeight = FontWeight.Bold)
-                            Text(stringResource(page.label), color = Muted, fontSize = 12.sp)
-                        }
+                        Text(stringResource(page.label), Modifier.weight(1f), color = Ink, fontWeight = FontWeight.Bold)
                         Badge(stringResource(if (wechatOnline) R.string.elym_qq_connected else R.string.wx_offline), wechatOnline)
                     }
                 }

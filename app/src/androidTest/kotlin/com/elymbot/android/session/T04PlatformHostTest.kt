@@ -59,14 +59,9 @@ class T04PlatformHostTest {
             fixture.awaitDelivery("fixture response", "DELIVERED")
             assertEquals("first", fixture.handle.contexts.first().second)
             assertEquals(firstRoute, fixture.handle.contexts.first().first.target)
-            val target = requireNotNull(withTimeoutOrNull(15_000) {
-                fixture.service.manualReplyTarget("main", first.id).first { it != null }
-            })
-            assertEquals(MessageReference(firstRoute, "first"), target)
-            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply("main", first.id, target, "WECHAT_MANUAL"))
-            fixture.awaitDelivery("WECHAT_MANUAL", "DELIVERED")
-            assertEquals("first", fixture.handle.contexts.last().second)
-            assertEquals(firstRoute, fixture.handle.contexts.last().first.target)
+            val target = MessageReference(firstRoute, "first")
+            assertNull(fixture.service.manualReplyTarget("main", first.id).first())
+            assertTrue(fixture.service.sendManualReply("main", first.id, target, "WECHAT_MANUAL") is PlatformUiActionResult.Rejected)
 
             for (invalid in listOf(
                 route("stranger"),
@@ -87,6 +82,8 @@ class T04PlatformHostTest {
             assertEquals("peer-two", routes.getOwnerBinding(fixture.identity, "account")?.actorId)
             assertFalse(fixture.service.authorizeScopedReply(first))
             assertTrue(fixture.service.sendManualReply("main", first.id, target, "STALE_PEER") is PlatformUiActionResult.Rejected)
+            assertNull(fixture.service.manualReplyTarget("main", second.id).first())
+            assertTrue(fixture.service.sendManualReply("main", second.id, MessageReference(secondRoute, "second"), "WECHAT_MANUAL") is PlatformUiActionResult.Rejected)
             fixture.awaitRequest("WECHAT_SECOND")
             assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("WECHAT_DENIED") })
         } finally {

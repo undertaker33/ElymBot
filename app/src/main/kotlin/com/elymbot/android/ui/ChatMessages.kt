@@ -344,6 +344,7 @@ private fun deliveryTargetPlatformLabel(channelId: String?, accountId: String?, 
     val platform = when {
         channelId == null -> stringResource(R.string.elym_reply_target_app)
         channelId.equals("qq", ignoreCase = true) -> stringResource(R.string.elym_channel_qq)
+        channelId.equals(WechatPluginId, ignoreCase = true) -> stringResource(R.string.wx_name)
         else -> channelId
     }
     return if (channelId == null) platform else listOfNotNull(platform, accountId, conversationId).joinToString(" · ")

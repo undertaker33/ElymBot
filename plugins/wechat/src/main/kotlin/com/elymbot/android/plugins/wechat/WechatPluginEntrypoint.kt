@@ -1,7 +1,6 @@
 package com.elymbot.android.plugins.wechat
 
 import com.elymbot.core.contract.*
-import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,7 +49,6 @@ internal class WechatPlatformHandle(
     private val mutableVerification = MutableStateFlow(false)
     private var worker: Job? = null
     private var codes: Channel<String>? = null
-    private var host: PlatformRuntimeHost? = null
     private var sink: PlatformInboundSink? = null
     private var active: WechatAccount? = null
     private val sends = mutableSetOf<Job>()
@@ -71,7 +69,6 @@ internal class WechatPlatformHandle(
     override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) {
         lifecycle.withLock {
             check(!closed.get())
-            host = runtimeHost
             sink = inboundSink
             if (worker?.isActive != true) launchWorker(forceLogin = false)
         }
@@ -349,46 +346,19 @@ internal class WechatPlatformHandle(
         if (request.target.copy(actorId = null) != messages.route(account)) return failed(PlatformDeliveryFailure.INVALID_TARGET)
         capabilities.outboundRejection(request)?.let { return failed(it) }
         if (request.segments.isEmpty()) return failed(PlatformDeliveryFailure.MESSAGE_REJECTED)
-        val reference = request.reference
-        val quote = if (reference != null) {
-            if (request.segments.size != 1 || request.segments.single() !is AgentMessageSegment.Image) {
-                return failed(PlatformDeliveryFailure.UNSUPPORTED_REPLY)
-            }
-            messages.imageQuote(reference, account) ?: return failed(PlatformDeliveryFailure.UNSUPPORTED_REPLY)
-        } else null
+        // Contextual text replies use the inbound token without a native quote.
+        if (request.reference != null) return failed(PlatformDeliveryFailure.UNSUPPORTED_REPLY)
+        if (request.segments.any { it !is AgentMessageSegment.Text }) return failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
+        if (request.segments.filterIsInstance<AgentMessageSegment.Text>().any { it.value.isBlank() || it.value.length > 65536 }) {
+            return failed(PlatformDeliveryFailure.MESSAGE_REJECTED)
+        }
         val token = account.contexts[contextMessageId]
         if (token.isNullOrBlank()) return failed(PlatformDeliveryFailure.INVALID_TARGET)
         var delivered = false
         var lastId: String? = null
         for (segment in request.segments) {
-            val item = try {
-                when (segment) {
-                    is AgentMessageSegment.Text -> {
-                        if (segment.value.isBlank() || segment.value.length > 65536) return if (delivered)
-                            PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.MESSAGE_REJECTED)
-                        else failed(PlatformDeliveryFailure.MESSAGE_REJECTED)
-                        buildJsonObject { put("type", 1); put("text_item", buildJsonObject { put("text", segment.value) }) }
-                    }
-                    is AgentMessageSegment.Image -> {
-                        val provider = host as? PlatformOutboundMediaProvider ?: return if (delivered)
-                            PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
-                        else failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
-                        val output = ByteArrayOutputStream()
-                        val read = provider.copyOutboundMedia(segment.resource, output, MAX_IMAGE_BYTES.toLong())
-                        if (read !is PlatformMediaReadResult.Copied || output.size() > MAX_IMAGE_BYTES) return if (delivered)
-                            PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
-                        else failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
-                        val bytes = output.toByteArray()
-                        try { media.upload(account, bytes) } finally { bytes.fill(0) }
-                    }
-                    else -> return failed(PlatformDeliveryFailure.UNSUPPORTED_SEGMENT)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                return if (delivered) PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
-                    else failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
-            }
+            val text = (segment as AgentMessageSegment.Text).value
+            val item = buildJsonObject { put("type", 1); put("text_item", buildJsonObject { put("text", text) }) }
             val verified = synchronized(gate) { active?.botId == account.botId && active?.peerId == account.peerId }
             if (!verified) return if (delivered) PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST)
                 else failed(PlatformDeliveryFailure.NOT_CONNECTED)
@@ -400,12 +370,7 @@ internal class WechatPlatformHandle(
                     put("message_type", 2)
                     put("message_state", 2)
                     put("context_token", token)
-                    put("item_list", buildJsonArray {
-                        add(if (quote == null) item else buildJsonObject {
-                            item.forEach { (key, value) -> put(key, value) }
-                            put("ref_msg", quote)
-                        })
-                    })
+                    put("item_list", buildJsonArray { add(item) })
                 })
                 put("base_info", baseInfo())
             }

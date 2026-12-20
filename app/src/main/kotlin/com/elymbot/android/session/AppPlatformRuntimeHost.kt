@@ -11,7 +11,6 @@ import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
 import java.io.IOException
-import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.util.concurrent.atomic.AtomicReference
@@ -30,14 +29,8 @@ internal class AppPlatformRuntimeHost(
     private val guestLauncher: ProotGuestLauncher,
     private val historyScopeProvider: PlatformHistoryScopeProvider? = null,
     networkRecoveryContext: Context? = null,
-    private val outboundMedia: suspend (com.elymbot.core.contract.MediaResourceReference, OutputStream, Long) -> com.elymbot.core.contract.PlatformMediaReadResult =
-        { _, _, _ -> com.elymbot.core.contract.PlatformMediaReadResult.NotFound },
-) : PlatformRuntimeHost, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider, com.elymbot.core.contract.PlatformOutboundMediaProvider {
+) : PlatformRuntimeHost, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider {
     private val networkRecoveryEvents = networkRecoveryContext?.let { AppPlatformNetworkRecoveryEvents(it) }
-
-    override suspend fun copyOutboundMedia(
-        reference: com.elymbot.core.contract.MediaResourceReference, destination: OutputStream, maxBytes: Long,
-    ): com.elymbot.core.contract.PlatformMediaReadResult = outboundMedia(reference, destination, maxBytes)
 
     override suspend fun historyScopeSnapshot(): PlatformHistoryScopeSnapshot =
         historyScopeProvider?.historyScopeSnapshot() ?: CLOSED_HISTORY_SCOPE_SNAPSHOT

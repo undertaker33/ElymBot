@@ -28,8 +28,7 @@
     <string name="tp_choice">%1$s，%2$s</string>
     <string name="tp_platform_switch">QQ 账号工具开关</string>
     <string name="tp_platform_off">平台已关闭</string>
-    <string name="tp_wechat">微信 ClawBot</string>
-    <string name="tp_private">本人单聊</string>
+    <string name="tp_wechat">@string/wx_name</string>
     <string name="tp_platforms">已安装平台</string>
     <string name="tp_sessions">App 会话</string>
     <string name="tp_read">读取文件</string>
@@ -46,7 +45,6 @@
     <string name="tp_qq_tools">QQ 账号工具</string>
     <string name="tp_owner_count">本人 %1$d/%2$d</string>
     <string name="tp_other_count">其他 %1$d/%2$d</string>
-    <string name="tp_private_count">本人单聊 · 已启用 %1$d/%2$d</string>
     <string name="tp_task_count">执行时可用 · 已启用 %1$d/%2$d</string>
     <string name="tp_summary">%1$s · %2$s</string>
 </resources>

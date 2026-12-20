@@ -8,7 +8,9 @@ import com.elymbot.android.ui.*
 import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.ToolInstallationIdentity
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -16,6 +18,30 @@ import org.junit.Test
 class ManualReplySheetTest {
     @get:Rule
     val compose = createAndroidComposeRule<MainActivity>()
+
+    @Test
+    fun clawBotNeverOffersManualReplyEvenIfTargetIsProvided() {
+        val target = MessageReference(
+            MessageRoute("wechat", "chat", "account", installationIdentity = ToolInstallationIdentity("wechat", "test"),
+                scene = PlatformMessageScene.PRIVATE),
+            "message",
+        )
+        compose.activityRule.scenario.onActivity { activity ->
+            val original = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by original {
+                override fun manualReplyTarget(sessionId: String, messageId: String) = flowOf(target)
+            }
+            val model = ElymBotViewModel(service)
+            activity.setContent {
+                ElymBotTheme(dark = false) {
+                    ManualReplyEntry(service, "main", "message") {}
+                    ManualReplySheet(model, "main", ManualReplySelection("message", target)) {}
+                }
+            }
+        }
+        compose.onAllNodesWithText(compose.activity.getString(R.string.mr_reply)).assertCountEquals(0)
+        compose.onAllNodesWithText(compose.activity.getString(R.string.mr_send)).assertCountEquals(0)
+    }
 
     @Test
     fun switchedDestinationBlocksSendAndRejectedDraftStaysBoundToOriginalTarget() {

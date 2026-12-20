@@ -32,8 +32,6 @@ private const val MAX_JSON_BYTES = 8 * 1024 * 1024
 internal class WechatHttpFailure(val status: Int? = null, val timedOut: Boolean = false) :
     IOException("WeChat transport failed")
 
-internal class WechatResponse(val bytes: ByteArray, val encryptedParam: String?)
-
 internal interface WechatTransport {
     suspend fun api(
         base: String,
@@ -44,7 +42,7 @@ internal interface WechatTransport {
         timeoutMs: Long = 15_000,
     ): JsonObject
 
-    suspend fun cdn(url: String, body: ByteArray? = null): WechatResponse
+    suspend fun cdn(url: String): ByteArray
 }
 
 internal fun trustedWechatUrl(value: String): Boolean = try {
@@ -89,21 +87,19 @@ internal class OkHttpWechatTransport : WechatTransport {
         if (body != null) request.post(body.toString().toRequestBody("application/json".toMediaType()))
         val response = execute(request.build(), MAX_JSON_BYTES, timeoutMs)
         return try {
-            Json.parseToJsonElement(response.bytes.toString(Charsets.UTF_8)) as? JsonObject
+            Json.parseToJsonElement(response.toString(Charsets.UTF_8)) as? JsonObject
                 ?: throw WechatHttpFailure()
         } catch (_: IllegalArgumentException) {
             throw WechatHttpFailure()
         }
     }
 
-    override suspend fun cdn(url: String, body: ByteArray?): WechatResponse {
+    override suspend fun cdn(url: String): ByteArray {
         if (!trustedWechatUrl(url)) throw WechatHttpFailure()
-        val request = Request.Builder().url(url)
-        if (body != null) request.post(body.toRequestBody("application/octet-stream".toMediaType()))
-        return execute(request.build(), MAX_IMAGE_BYTES + 16, 45_000)
+        return execute(Request.Builder().url(url).build(), MAX_IMAGE_BYTES + 16, 45_000)
     }
 
-    private suspend fun execute(request: Request, limit: Int, timeoutMs: Long): WechatResponse =
+    private suspend fun execute(request: Request, limit: Int, timeoutMs: Long): ByteArray =
         suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
             call.timeout().timeout(timeoutMs.coerceIn(1_000, 60_000), TimeUnit.MILLISECONDS)
@@ -131,7 +127,7 @@ internal class OkHttpWechatTransport : WechatTransport {
                                     output.write(buffer, 0, count)
                                 }
                             }
-                            WechatResponse(output.toByteArray(), it.header("x-encrypted-param"))
+                            output.toByteArray()
                         }
                     } catch (failure: WechatHttpFailure) {
                         if (continuation.isActive) continuation.resumeWithException(failure)

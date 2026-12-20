@@ -68,18 +68,15 @@ internal fun WechatPlatformPage(
         }
         Column(Modifier.fillMaxWidth().then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Section(stringResource(if (waiting) R.string.wx_scan else R.string.wx_connection)) {
+            Section(stringResource(R.string.wx_connection)) {
                 Column(Modifier.fillMaxWidth().padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(R.string.wx_name), Modifier.weight(1f), color = Ink, fontWeight = FontWeight.Bold)
-                        val status = when {
-                            connection == null -> R.string.wx_unavailable
-                            active && stopped && !linked -> R.string.wx_offline
-                            else -> connection.statusLabel
-                        }
-                        Badge(stringResource(status), phase == PlatformRuntimePhase.CONNECTED)
+                    val status = when {
+                        connection == null -> R.string.wx_unavailable
+                        active && stopped && !linked -> R.string.wx_offline
+                        else -> connection.statusLabel
                     }
+                    Badge(stringResource(status), phase == PlatformRuntimePhase.CONNECTED)
                     if (busy || runtime?.isShowingStartupProgress() == true) LinearProgressIndicator(Modifier.fillMaxWidth())
                     (failure ?: runtime?.failure?.let { R.string.wx_failed })?.let { Text(stringResource(it), color = Danger) }
                     if (waiting) {
@@ -128,10 +125,7 @@ internal fun WechatPlatformPage(
             }
             if (!waiting) {
                 Section(stringResource(R.string.pa_identity)) {
-                    AccountLine(R.string.pa_type, stringResource(R.string.wx_bot))
-                    AccountLine(R.string.wx_peer, stringResource(if (linked) R.string.wx_self else R.string.wx_offline))
                     AccountLine(R.string.wx_chat, stringResource(R.string.wx_main))
-                    AccountLine(R.string.pa_persona_page, stringResource(R.string.wx_follow))
                 }
                 Group {
                     ListRow(stringResource(R.string.pa_tools), R.drawable.elym_lock, onPermissions)

@@ -14,10 +14,8 @@ import com.elymbot.core.contract.ToolInstallationIdentity
 import java.util.UUID
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
-internal class WechatQuote(val messageId: String, val itemId: String?, val type: String)
+internal class WechatQuote(val messageId: String, val itemId: String?)
 
 /** Only a verified account's private peer can create routes, references, or media leases. */
 internal class WechatMessages(private val installation: ToolInstallationIdentity) {
@@ -85,7 +83,7 @@ internal class WechatMessages(private val installation: ToolInstallationIdentity
                 "1" -> {
                     val text = item.obj("text_item")?.string("text")?.takeIf { it.length <= 65536 } ?: continue
                     if (text.isNotBlank()) segments += AgentMessageSegment.Text(text)
-                    if (quote == null) quote = WechatQuote(id, itemId, type)
+                    if (quote == null) quote = WechatQuote(id, itemId)
                 }
                 "2" -> {
                     val source = parseImageSource(item)
@@ -96,7 +94,7 @@ internal class WechatMessages(private val installation: ToolInstallationIdentity
                         images[resourceId] = origin to source
                         trim(images, 512)
                         segments += AgentMessageSegment.Image(MediaResourceReference(resourceId, "image/unknown", scope = origin))
-                        if (quote == null) quote = WechatQuote(id, itemId, type)
+                        if (quote == null) quote = WechatQuote(id, itemId)
                     }
                 }
                 else -> segments += AgentMessageSegment.Unknown("unsupported")
@@ -117,20 +115,6 @@ internal class WechatMessages(private val installation: ToolInstallationIdentity
     fun image(reference: MediaResourceReference): WechatImageSource? {
         val (route, source) = images[reference.resourceId] ?: return null
         return source.takeIf { reference.scope == route }
-    }
-
-    @Synchronized
-    fun imageQuote(reference: MessageReference, account: WechatAccount): JsonObject? {
-        if (reference.route.copy(actorId = null) != route(account)) return null
-        val quote = quotes[reference.messageId]?.takeIf { it.type == "2" && it.itemId != null } ?: return null
-        return buildJsonObject {
-            put("svr_id", quote.messageId)
-            put("title", "[图片]")
-            put("message_item", buildJsonObject {
-                put("type", 2)
-                put("msg_id", requireNotNull(quote.itemId))
-            })
-        }
     }
 
     @Synchronized

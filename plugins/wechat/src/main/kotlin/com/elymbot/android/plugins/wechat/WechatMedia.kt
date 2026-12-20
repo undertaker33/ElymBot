@@ -3,15 +3,11 @@ package com.elymbot.android.plugins.wechat
 import com.elymbot.core.contract.PlatformMediaReadResult
 import java.io.OutputStream
 import java.net.URLEncoder
-import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 internal class WechatImageSource(val url: String, val key: ByteArray)
 
@@ -59,21 +55,19 @@ internal fun imageMime(data: ByteArray): String? {
     }
 }
 
-private fun crypt(data: ByteArray, key: ByteArray, encrypt: Boolean): ByteArray {
+private fun decryptImage(data: ByteArray, key: ByteArray): ByteArray {
     val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
-    cipher.init(if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
+    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
     return cipher.doFinal(data)
 }
 
 internal class WechatMedia(private val transport: WechatTransport) {
-    private val random = SecureRandom()
-
     suspend fun copy(source: WechatImageSource, destination: OutputStream, maxBytes: Long): PlatformMediaReadResult {
         if (maxBytes <= 0) return PlatformMediaReadResult.TooLarge
         return try {
-            val encrypted = transport.cdn(source.url).bytes
+            val encrypted = transport.cdn(source.url)
             if (encrypted.size > minOf(maxBytes, MAX_IMAGE_BYTES.toLong()) + 16) return PlatformMediaReadResult.TooLarge
-            val plain = crypt(encrypted, source.key, false)
+            val plain = decryptImage(encrypted, source.key)
             try {
                 if (plain.size > minOf(maxBytes, MAX_IMAGE_BYTES.toLong())) return PlatformMediaReadResult.TooLarge
                 val mime = imageMime(plain) ?: return PlatformMediaReadResult.Unsupported
@@ -89,49 +83,6 @@ internal class WechatMedia(private val transport: WechatTransport) {
         }
     }
 
-    /** Uploading ciphertext does not deliver a chat message. No upload is retried implicitly. */
-    suspend fun upload(account: WechatAccount, bytes: ByteArray): JsonObject {
-        require(bytes.size in 1..MAX_IMAGE_BYTES && imageMime(bytes) != null)
-        val key = ByteArray(16).also(random::nextBytes)
-        val fileKey = ByteArray(16).also(random::nextBytes).hex()
-        val encrypted = crypt(bytes, key, true)
-        try {
-            val request = buildJsonObject {
-                put("filekey", fileKey)
-                put("media_type", 1)
-                put("to_user_id", account.peerId)
-                put("rawsize", bytes.size)
-                put("rawfilemd5", MessageDigest.getInstance("MD5").digest(bytes).hex())
-                put("filesize", encrypted.size)
-                put("no_need_thumb", true)
-                put("aeskey", key.hex())
-                put("base_info", baseInfo())
-            }
-            val result = transport.api(account.baseUrl, "ilink/bot/getuploadurl", account.token, request)
-            requireApiSuccess(result)
-            val url = result.string("upload_full_url")?.takeIf(::trustedWechatUrl)
-                ?: result.string("upload_param")?.takeIf { it.isNotBlank() && it.length <= 65536 }
-                    ?.let { "$CDN_BASE/upload?encrypted_query_param=${encodeQuery(it)}&filekey=$fileKey" }
-                ?: throw WechatHttpFailure()
-            val param = transport.cdn(url, encrypted).encryptedParam?.takeIf { it.isNotBlank() }
-                ?: throw WechatHttpFailure()
-            return buildJsonObject {
-                put("type", 2)
-                put("image_item", buildJsonObject {
-                    put("media", buildJsonObject {
-                        put("encrypt_query_param", param)
-                        // iLink expects base64 of the hexadecimal key for outbound images.
-                        put("aes_key", Base64.getEncoder().encodeToString(key.hex().toByteArray(Charsets.US_ASCII)))
-                        put("encrypt_type", 1)
-                    })
-                    put("mid_size", encrypted.size)
-                })
-            }
-        } finally {
-            key.fill(0)
-            encrypted.fill(0)
-        }
-    }
 }
 
 internal fun requireApiSuccess(result: JsonObject) {

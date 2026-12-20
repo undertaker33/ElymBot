@@ -28,8 +28,7 @@
     <string name="tp_choice">%1$s, %2$s</string>
     <string name="tp_platform_switch">QQ account tool switches</string>
     <string name="tp_platform_off">Off for platform</string>
-    <string name="tp_wechat">WeChat ClawBot</string>
-    <string name="tp_private">Personal chat</string>
+    <string name="tp_wechat">@string/wx_name</string>
     <string name="tp_platforms">Installed platforms</string>
     <string name="tp_sessions">App sessions</string>
     <string name="tp_read">Read files</string>
@@ -46,7 +45,6 @@
     <string name="tp_qq_tools">QQ account tools</string>
     <string name="tp_owner_count">Me %1$d/%2$d</string>
     <string name="tp_other_count">Others %1$d/%2$d</string>
-    <string name="tp_private_count">Personal chat · %1$d/%2$d enabled</string>
     <string name="tp_task_count">At runtime · %1$d/%2$d enabled</string>
     <string name="tp_summary">%1$s · %2$s</string>
 </resources>

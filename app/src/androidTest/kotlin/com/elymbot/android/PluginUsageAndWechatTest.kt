@@ -15,6 +15,7 @@ import com.elymbot.core.contract.PluginUsageResult
 import kotlinx.coroutines.flow.flowOf
 import org.junit.Rule
 import org.junit.Test
+import org.junit.Assert.assertEquals
 
 class PluginUsageAndWechatTest {
     @get:Rule
@@ -135,6 +136,9 @@ class PluginUsageAndWechatTest {
                 verificationRequired = pin.value,
             ), true, {}, {})
         }
+        assertEquals("ClawBot", compose.activity.getString(R.string.wx_name))
+        assertEquals("ClawBot", compose.activity.getString(R.string.tp_wechat))
+        compose.onAllNodesWithText("ClawBot").assertCountEquals(1)
         label(R.string.wx_pending).assertExists()
         label(R.string.wx_submit).assertDoesNotExist()
         label(R.string.pa_owner).assertDoesNotExist()

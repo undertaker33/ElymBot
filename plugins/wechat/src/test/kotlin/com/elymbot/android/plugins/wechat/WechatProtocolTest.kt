@@ -65,35 +65,6 @@ class WechatProtocolTest {
         assertNull(store.read())
     }
 
-    @Test fun uploadsAndReadsEncryptedImageWithoutExposingCdnMetadata() = runBlocking {
-        var ciphertext = byteArrayOf()
-        var key = ""
-        val transport = object : WechatTransport {
-            override suspend fun api(base: String, path: String, token: String?, body: JsonObject?,
-                query: Map<String, String>, timeoutMs: Long): JsonObject {
-                key = requireNotNull(body?.string("aeskey"))
-                return json("""{"upload_param":"upload"}""")
-            }
-            override suspend fun cdn(url: String, body: ByteArray?): WechatResponse {
-                if (body != null) ciphertext = body.copyOf()
-                return WechatResponse(if (body == null) ciphertext else byteArrayOf(), "download")
-            }
-        }
-        val image = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2)
-        val media = WechatMedia(transport)
-        val item = media.upload(account, image)
-        assertEquals("2", item.string("type"))
-        val source = requireNotNull(parseImageSource(item))
-        assertArrayEquals(requireNotNull(hexBytes(key)), source.key)
-        val output = ByteArrayOutputStream()
-        assertTrue(media.copy(source, output, 100) is PlatformMediaReadResult.Copied)
-        assertArrayEquals(image, output.toByteArray())
-        assertEquals(PlatformMediaReadResult.TooLarge, media.copy(source, ByteArrayOutputStream(), 1))
-        val inbound = json("""{"message_type":1,"from_user_id":"owner","message_id":"img","item_list":[]}""")
-        assertNull(messages.parse(account, inbound, false))
-        assertTrue(imageMime(image) == "image/png")
-    }
-
     @Test fun rejectsUntrustedRedirectsAndEncodesQr() {
         assertTrue(trustedWechatUrl("https://ilinkai.weixin.qq.com"))
         assertFalse(trustedWechatUrl("https://weixin.qq.com.example.org"))
@@ -128,9 +99,9 @@ class WechatProtocolTest {
                        "type":2,"image_item":{"media":{"encrypt_query_param":"quoted","aes_key":"$key64"}}}}}]}
                 ]}""")
             }
-            override suspend fun cdn(url: String, body: ByteArray?): WechatResponse {
+            override suspend fun cdn(url: String): ByteArray {
                 downloads++
-                return WechatResponse(aes, null)
+                return aes
             }
         }
         val received = CompletableDeferred<List<com.elymbot.core.contract.PlatformInboundEnvelope>>()
@@ -193,7 +164,7 @@ class WechatProtocolTest {
                     }
                 }
             }
-            override suspend fun cdn(url: String, body: ByteArray?): WechatResponse = error("unused")
+            override suspend fun cdn(url: String): ByteArray = error("unused")
         }
         val paired = WechatLogin(transport, {}, { if (it) verificationSeen = true }, codes).pair()
         assertEquals("bot", paired?.botId)
