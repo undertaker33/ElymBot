@@ -43,6 +43,7 @@ internal class WechatMessages(private val installation: ToolInstallationIdentity
         val items = (message["item_list"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: return null
         if (items.isEmpty() || items.size > 64) return null
         val route = route(account)
+        val origin = route.copy(actorId = account.peerId)
         val segments = mutableListOf<AgentMessageSegment>()
         var quote: WechatQuote? = null
         var reference: MessageReference? = null
@@ -71,10 +72,10 @@ internal class WechatMessages(private val installation: ToolInstallationIdentity
                             segments += AgentMessageSegment.Text("[引用内容]\n$inlineText")
                         server == null && nested == null && inlineImage != null -> {
                             val resourceId = UUID.randomUUID().toString()
-                            images[resourceId] = route to inlineImage
+                            images[resourceId] = origin to inlineImage
                             trim(images, 512)
                             segments += AgentMessageSegment.Text("[引用图片]")
-                            segments += AgentMessageSegment.Image(MediaResourceReference(resourceId, "image/unknown", scope = route))
+                            segments += AgentMessageSegment.Image(MediaResourceReference(resourceId, "image/unknown", scope = origin))
                         }
                         else -> segments += AgentMessageSegment.Unknown("reference_unavailable")
                     }
@@ -92,9 +93,9 @@ internal class WechatMessages(private val installation: ToolInstallationIdentity
                         segments += AgentMessageSegment.Unknown("image_unavailable")
                     } else {
                         val resourceId = UUID.randomUUID().toString()
-                        images[resourceId] = route to source
+                        images[resourceId] = origin to source
                         trim(images, 512)
-                        segments += AgentMessageSegment.Image(MediaResourceReference(resourceId, "image/unknown", scope = route))
+                        segments += AgentMessageSegment.Image(MediaResourceReference(resourceId, "image/unknown", scope = origin))
                         if (quote == null) quote = WechatQuote(id, itemId, type)
                     }
                 }
@@ -105,7 +106,7 @@ internal class WechatMessages(private val installation: ToolInstallationIdentity
         quote?.let { quotes[id] = it; trim(quotes, 512) }
         val timestamp = message.string("create_time_ms")?.toLongOrNull()?.takeIf { it > 0 }
         return PlatformInboundEnvelope(
-            AgentMessage(id, timestamp, route.copy(actorId = account.peerId), route, reference, segments),
+            AgentMessage(id, timestamp, origin, route, reference, segments),
             if (contextOnly) PlatformInboundProcessing.CONTEXT_ONLY else PlatformInboundProcessing.TRIGGER_AGENT,
             PlatformHistoryVisibility.PRIVATE,
             PlatformMessageAuthorship.OTHER,
@@ -115,7 +116,7 @@ internal class WechatMessages(private val installation: ToolInstallationIdentity
     @Synchronized
     fun image(reference: MediaResourceReference): WechatImageSource? {
         val (route, source) = images[reference.resourceId] ?: return null
-        return source.takeIf { reference.scope == null || reference.scope == route }
+        return source.takeIf { reference.scope == route }
     }
 
     @Synchronized

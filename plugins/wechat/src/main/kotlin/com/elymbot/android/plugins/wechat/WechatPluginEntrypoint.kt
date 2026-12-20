@@ -310,7 +310,7 @@ internal class WechatPlatformHandle(
         maxBytes: Long,
     ): PlatformMediaReadResult {
         val account = synchronized(gate) { active } ?: return PlatformMediaReadResult.NotFound
-        if (reference.scope?.copy(actorId = null) != messages.route(account)) return PlatformMediaReadResult.NotFound
+        if (reference.scope != messages.route(account, account.peerId)) return PlatformMediaReadResult.NotFound
         val source = messages.image(reference) ?: return PlatformMediaReadResult.NotFound
         return media.copy(source, destination, maxBytes)
     }

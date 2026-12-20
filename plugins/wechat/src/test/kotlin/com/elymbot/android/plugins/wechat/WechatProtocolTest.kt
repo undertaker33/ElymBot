@@ -1,12 +1,23 @@
 package com.elymbot.android.plugins.wechat
 
 import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.PlatformGuestProcess
+import com.elymbot.core.contract.PlatformInboundResult
+import com.elymbot.core.contract.PlatformInboundSink
+import com.elymbot.core.contract.PlatformRuntimeHost
+import com.elymbot.core.contract.PluginHostContext
 import com.elymbot.core.contract.PlatformMediaReadResult
 import com.elymbot.core.contract.PlatformInboundProcessing
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.ByteArrayOutputStream
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -90,6 +101,75 @@ class WechatProtocolTest {
         assertFalse(trustedWechatUrl("https://user@ilinkai.weixin.qq.com"))
         assertNotNull(wechatQr("https://example.org/login"))
         assertNull(wechatQr(""))
+    }
+
+    @Test fun readsOnlyImagesScopedToTheAuthenticatedOrigin() = runBlocking {
+        val directory = temporary.newFolder()
+        val cipher = TestWechatSecretCipher()
+        WechatAccountStore(directory, cipher).write(account)
+        val key = ByteArray(16) { it.toByte() }
+        val image = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2)
+        val aes = Cipher.getInstance("AES/ECB/PKCS5Padding").apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
+        }.doFinal(image)
+        val key64 = Base64.getEncoder().encodeToString(key)
+        var polls = 0
+        var downloads = 0
+        val transport = object : WechatTransport {
+            override suspend fun api(base: String, path: String, token: String?, body: JsonObject?,
+                query: Map<String, String>, timeoutMs: Long): JsonObject {
+                if (polls++ > 0) awaitCancellation()
+                return json("""{"msgs":[
+                    {"message_type":1,"from_user_id":"owner","to_user_id":"bot","message_id":"image",
+                     "item_list":[{"type":2,"msg_id":"image-item","image_item":{"media":{
+                       "encrypt_query_param":"param","aes_key":"$key64"}}}]},
+                    {"message_type":1,"from_user_id":"owner","to_user_id":"bot","message_id":"quote",
+                     "item_list":[{"type":1,"text_item":{"text":"reply"},"ref_msg":{"message_item":{
+                       "type":2,"image_item":{"media":{"encrypt_query_param":"quoted","aes_key":"$key64"}}}}}]}
+                ]}""")
+            }
+            override suspend fun cdn(url: String, body: ByteArray?): WechatResponse {
+                downloads++
+                return WechatResponse(aes, null)
+            }
+        }
+        val received = CompletableDeferred<List<com.elymbot.core.contract.PlatformInboundEnvelope>>()
+        val events = mutableListOf<com.elymbot.core.contract.PlatformInboundEnvelope>()
+        val identity = ToolInstallationIdentity("wechat", "instance")
+        val handle = WechatPlatformHandle(PluginHostContext(identity, directory), transport, cipher)
+        val host = object : PlatformRuntimeHost {
+            override suspend fun launchGuest(rootfsRelativePath: String, guestEntry: String): PlatformGuestProcess =
+                error("unused")
+        }
+        try {
+            handle.start(host, PlatformInboundSink {
+                events.add(it)
+                if (events.size == 2) received.complete(events.toList())
+                PlatformInboundResult.Accepted
+            })
+            val delivered = withTimeout(5000) { received.await() }
+            for (event in delivered) {
+                val resource = event.message.segments.filterIsInstance<AgentMessageSegment.Image>().single().resource
+                val origin = event.message.origin
+                assertEquals(origin, resource.scope)
+                val output = ByteArrayOutputStream()
+                assertTrue(handle.copyMedia(resource, output, 100) is PlatformMediaReadResult.Copied)
+                assertArrayEquals(image, output.toByteArray())
+                val wrongScopes = listOf(
+                    null,
+                    origin.copy(actorId = "other"),
+                    origin.copy(accountId = "other-bot"),
+                    origin.copy(installationIdentity = ToolInstallationIdentity("wechat", "other-instance")),
+                )
+                for (scope in wrongScopes) {
+                    assertEquals(PlatformMediaReadResult.NotFound, handle.copyMedia(resource.copy(scope = scope),
+                        ByteArrayOutputStream(), 100))
+                }
+            }
+            assertEquals(2, downloads)
+        } finally {
+            handle.close()
+        }
     }
 
     @Test fun pairsWithRedirectAndOptionalVerification() = runBlocking {
