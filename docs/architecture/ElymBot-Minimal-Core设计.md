@@ -24,7 +24,7 @@ ElymBot 在 Android 上独立运行。App 对话直接进入宿主，QQ 接入�
 | 会话与持久化 | App 的 `ElymBotSessionService` 选择会话、人格和模型并提交 Agent 请求。`ElymBotDataRepository` 管理 Room 状态及投影；[`JsonlSessionHistoryStore`](../../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt) 保存按会话分区的追加式历史和摘要。 | Room 保存会话、轮次、投递及查询投影；JSONL 是上下文读取和历史回放使用的对话记录。 |
 | 模型配置 | `ElymBotModelConfigurationService`、Room 配置表和凭据库位于 App。Core 定义 `ModelGateway`、模型请求/响应及服务连接契约，并提供 OpenAI-compatible 适配器。 | Core 不负责用户模型配置界面或其持久化。凭据从 App 连接提供器交给适配器认证。 |
 | Agent 与上下文 | Core 的 `ReActAgentRuntime` 顺序执行模型调用和工具批次；`ContextCompiler` 估算预算、编译输入并支持上下文检查与压缩。 | 这是当前源码实现；设备上的具体模型能力与网络行为仍由相应运行证据确认。 |
-| 插件 | 当前 [`settings.gradle.kts`](../../settings.gradle.kts) 包含 napcatqq、定时任务和联网插件模块。App 的 `PluginRuntimeManager` 校验并动态加载已安装的签名插件。napcatqq 保留 `qq` 技术身份。 | 语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人尚无对应模块。 |
+| 插件 | 当前 [`settings.gradle.kts`](../../settings.gradle.kts) 包含 napcatqq、定时任务、联网和微信插件模块。App 的 `PluginRuntimeManager` 校验并动态加载已安装的签名插件。napcatqq 保留 `qq` 技术身份。 | 微信为 T04 源码增补。语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人尚无对应模块。 |
 
 [Stable v0.3.0 升级说明](../../updates/stable/v0.3.0/CHANGELOG.md)记录了旧聊天存储的切换。从 v0.2.0 等旧存储版本覆盖升级至 v0.3.0 会清除旧对话、摘要、检查点和历史附件引用，重置未读状态，停止处理旧消息并停止投递旧回复。模型配置与凭据、人格、平台绑定和插件业务数据保留。[Alpha v0.4.0-alpha.1 插件升级](../../updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)另有要求，旧版 QQ 和定时任务插件须卸载重装，插件数据与绑定不迁移。
 
@@ -37,6 +37,7 @@ ElymBot 在 Android 上独立运行。App 对话直接进入宿主，QQ 接入�
 | 职责 | 归属 |
 | --- | --- |
 | QQ 安装、登录、收发与消息转换 | napcatqq 负责 NapCat QQ 运行与消息适配，将统一消息和来源交给宿主，负责按目标投递。宿主复查身份、准入和授权。当前有独立插件模块和宿主接线。 |
+| 微信扫码与本人消息 | 插件持有配对数据与协议令牌。宿主根据认证身份关联主会话，回复时按原消息 ID 指定上下文，插件核对并处理协议数据。真机调试范围见 [W12 记录](../work/T04-多平台接入与联网能力/feedback/W12-微信接入-feedback.md)。 |
 | 联网读取、搜索与正文提取 | 联网插件提供 `web_fetch`、`web_search` 和 `web_extract`，分别授权。无 Tavily Key 时仅设备端网页读取可用。网页内容不改变宿主授权。 |
 | 保存用户选择的账号绑定、确定会话及生效人格、读取历史、保存执行与投递结果 | App 会话服务与数据层。界面、Room 状态和历史投影由 App 管理；上下文历史从 JSONL 会话记录读取。 |
 | 上下文装配、模型调用、工具执行和观察、结束状态 | Minimal Core。`ContextCompiler` 编译模型上下文，Agent 循环按序调用模型和工具并维护本次执行状态；App 提供本轮会话与配置。 |
@@ -45,9 +46,17 @@ ElymBot 在 Android 上独立运行。App 对话直接进入宿主，QQ 接入�
 | 定时任务配置、调度、触发与运行记录 | 当前定时任务插件模块通过 App 的 `ScheduledTaskHost` 接入共享 Agent；插件保存任务状态，App 保存会话执行与投递状态。实际设备后台唤醒表现仍需运行验收。 |
 | 实际业务工具 | Core 注册宿主工具，插件通过宿主贡献工具和平台能力。[工具注册表](../../core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt)筛选可调用定义，执行前复查[宿主授权](../../app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt)。 |
 
-独立选择、安装和删除插件是产品交付目标。当前源码中 napcatqq、定时任务和联网有对应模块与宿主接线，语音等后续能力尚未交付。已安装插件的运行受安装状态、授权范围和平台环境影响。Alpha v0.4.0-alpha.1 的 napcatqq 跨端识别与同步未完成真实联验。正式制品流程见[发布与签名规则](../rules/发布与签名规则.md)。
+独立选择、安装和删除插件是产品交付目标。当前源码中 napcatqq、定时任务、联网和微信有对应模块与宿主接线。微信尚未随 Stable 或 Alpha 发行。已安装插件的运行受安装状态、授权范围和平台环境影响。napcatqq 真实联验已暂停，跨端识别与同步未完成真实联验。正式制品流程见[发布与签名规则](../rules/发布与签名规则.md)。
 
 当前采用单一宿主。若将来引入产品子代理，其上下文和生命周期须独立，权限不得超过父代理，中间过程不得默认写入主会话。
+
+## T04 权限与插件配置
+
+权限中心按已安装能力展示独立来源。QQ 账号工具总开关与来源授权分别配置，执行前复查授权交集。微信仅允许扫码本人。
+
+App 调用 `PluginUsageProvider` 查询额度，密钥由插件管理。套餐、Key 和按量额度分别报告。Key 未设独立上限时仍可按套餐估算基础搜索次数，套餐额度未知时不推算。探测失败不影响无 Key 网页读取。
+
+定时任务通过 `ScheduledTaskPendingActionProvider` 提供待确认的原动作。宿主在执行前核对版本、目标和授权，投递提交与暂停等变更串行处理。任务对外展示运行中、已暂停、已完成三态，恢复需显式操作。
 
 ## 一次助手执行
 

@@ -1,10 +1,10 @@
 # ElymBot 代码组织
 
-Core 与各插件保持物理隔离。当前 Gradle 包含 `:app`、`:core`、`:plugins:qq`、`:plugins:scheduled-tasks` 和 `:plugins:web-search`。
+Core 与各插件保持物理隔离。当前 Gradle 包含 `:app`、`:core`、`:plugins:qq`、`:plugins:scheduled-tasks`、`:plugins:web-search` 和 `:plugins:wechat`。
 
 ## 当前模块与运行接线
 
-当前构建入口以 [`settings.gradle.kts`](../../settings.gradle.kts) 为准：App 通过 `implementation(project(":core"))` 依赖 Core；napcatqq、定时任务和联网搜索均为 Android library 插件模块，通过宿主契约接入，不作为 App 的 Gradle 实现依赖。联网搜索的插件 ID 为 `web-search`，入口类沿用 `com.elymbot.android.plugins.web.WebPluginEntrypoint`。App 的 [`ElymBotApplication`](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。插件包经宿主校验后由运行时加载器激活。
+当前构建入口以 [`settings.gradle.kts`](../../settings.gradle.kts) 为准：App 通过 `implementation(project(":core"))` 依赖 Core；napcatqq、定时任务、联网搜索和微信均为 Android library 插件模块，通过宿主契约接入，不作为 App 的 Gradle 实现依赖。联网搜索的插件 ID 为 `web-search`，入口类沿用 `com.elymbot.android.plugins.web.WebPluginEntrypoint`。App 的 [`ElymBotApplication`](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。插件包经宿主校验后由运行时加载器激活。
 
 [Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 随版本提供 QQ 与定时任务插件。[Alpha v0.4.0-alpha.1](../../updates/alpha/v0.4.0-alpha.1/CHANGELOG.md) 提供 napcatqq、定时任务和联网搜索（Web Search）插件。napcatqq 保留 `qq` 技术身份与模块目录。语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人属于后续能力。插件源码接线与签名构建的证据见 T04，设备安装与运行按各自验收记录核对。
 
@@ -17,6 +17,7 @@ plugins/
   qq/                      QQ 安装登录、OneBot、收发和设置
   scheduled-tasks/         任务配置、调度和运行记录
   web-search/              联网搜索（Web Search）
+  wechat/                  T04 微信扫码、消息与媒体协议
 docs/                      产品决定、设计与工程说明
 ```
 
@@ -34,6 +35,14 @@ docs/                      产品决定、设计与工程说明
 - **交付边界。** 先安装基础 APK，再按需安装和删除插件。App 包含通用插件分发、校验与动态加载宿主；各插件独立签名为 `.elymbot-plugin` 包，AAR 仅用于构建验证。napcatqq 所需的 Ubuntu rootfs、Linux QQ、NapCat 和运行附件按发行配置提供。宿主按安装身份以 `DexClassLoader` 加载插件代码。
 
 ## T04 界面与运行边界
+
+[权限中心](../../app/src/main/kotlin/com/elymbot/android/ui/ToolPermissionsPage.kt)按实际安装能力展示来源入口。QQ 的账号工具总开关与来源权限分开保存，执行时由[宿主权限策略](../../app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt)复查授权交集。微信只提供扫码本人来源。
+
+[微信模块](../../plugins/wechat/)持有配对数据与协议令牌，负责认证和收发。宿主通过[可选平台契约](../../core/src/main/kotlin/com/elymbot/core/contract/PlatformPeerContracts.kt)读取已认证的配对身份，并按原消息 ID 指定回复上下文。插件核对对应消息并处理协议上下文。真机调试范围见 [W12 记录](../work/T04-多平台接入与联网能力/feedback/W12-微信接入-feedback.md)。
+
+App 通过 `PluginUsageProvider` 查询联网插件的服务状态和额度。插件读取密钥并传给服务请求，服务实现不保存密钥。套餐、Key 和按量额度分别报告。Key 未设独立上限时可按套餐估算基础搜索次数，套餐额度未知时不推算。无 Key 网页读取独立运行。
+
+[定时任务宿主](../../app/src/main/kotlin/com/elymbot/android/session/ScheduledTaskHost.kt)通过 `ScheduledTaskPendingActionProvider` 读取待确认的原动作，执行前核对版本、目标和当前授权。投递提交与暂停等任务变更串行处理。
 
 [T04 增补](../work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md)规定 App 平台页右上角展示处理器型号、内存容量和建议同时开启的平台数三列静态表。平台启停仍使用真实运行状态。QQ 插件提供实际启动、登录与重连状态，App 在同一加载卡首帧显示「正在启动 QQ 服务」和进度条，真实百分比到达后原位更新并处理取消。相关实现与验收状态以工作包记录为准。
 

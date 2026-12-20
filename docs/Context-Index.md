@@ -8,7 +8,8 @@
 | 首次配置与后台权限 | [配置引导](../app/src/main/kotlin/com/elymbot/android/ui/ElymBotHelp.kt) · [后台权限步骤](../app/src/main/kotlin/com/elymbot/android/ui/ElymBotBackgroundSettings.kt) |
 | 会话、人格与上下文 | [会话服务](../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt) · [历史存储](../app/src/main/kotlin/com/elymbot/android/data/JsonlSessionHistoryStore.kt) · [上下文编译](../core/src/main/kotlin/com/elymbot/core/context/ContextCompiler.kt) |
 | 工具调用与权限 | [ReAct 循环](../core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt) · [工具注册表](../core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt) · [宿主准入](../app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt) |
-| 平台与插件 | [平台契约](../core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt) · [平台宿主](../app/src/main/kotlin/com/elymbot/android/session/AppPlatformRuntimeHost.kt) · [插件运行时](../app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginRuntimeManager.kt) · [napcatqq](../plugins/qq/) · [定时任务](../plugins/scheduled-tasks/) · [联网搜索](../plugins/web-search/) |
+| 平台与插件 | [平台契约](../core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt) · [配对与引用契约](../core/src/main/kotlin/com/elymbot/core/contract/PlatformPeerContracts.kt) · [平台宿主](../app/src/main/kotlin/com/elymbot/android/session/AppPlatformRuntimeHost.kt) · [插件运行时](../app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginRuntimeManager.kt) · [napcatqq](../plugins/qq/) · [定时任务](../plugins/scheduled-tasks/) · [联网搜索](../plugins/web-search/) · [微信](../plugins/wechat/) |
+| 权限与平台配置 | [权限中心](../app/src/main/kotlin/com/elymbot/android/ui/ToolPermissionsPage.kt) · [权限矩阵](../app/src/main/kotlin/com/elymbot/android/data/AppToolPermissionMatrix.kt) · [微信平台页](../app/src/main/kotlin/com/elymbot/android/ui/WechatPlatformPage.kt) · [联网额度交互](../app/src/main/kotlin/com/elymbot/android/ui/PluginUsageActions.kt) |
 | QQ 历史授权与截断 | [宿主范围解析](../app/src/main/kotlin/com/elymbot/android/session/QqHistoryScopeResolver.kt) · [OneBot 历史窗口](../plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqOneBotHistory.kt) |
 | 后台与诊断 | [前台运行](../app/src/main/kotlin/com/elymbot/android/runtime/background/PlatformForegroundRuntime.kt) · [诊断服务](../app/src/main/kotlin/com/elymbot/android/diagnostics/AndroidDiagnosticService.kt) |
 | App、Core 和插件的实际构建边界 | [模块注册](../settings.gradle.kts) · [App 依赖](../app/build.gradle.kts) · [Core 配置](../core/build.gradle.kts) |
@@ -45,3 +46,5 @@ T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会�
 早期 `v0.2.0-alpha.1` 试制包沿用旧包名。安装与升级配对见[发布与签名规则](rules/发布与签名规则.md#app-内更新验收配对)。
 
 本版 Alpha 的功能和限制见[功能简表](product/ElymBot-功能简表.md#alpha-v040-alpha1)。升级前请记录任务和插件设置，卸载旧版 QQ 与定时任务插件后再安装新版，旧插件数据与绑定不迁移。安装与跨版本限制见 [T04 工作包](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md)。napcatqq 真实联验因 QQ 安全中心风险设备下线提醒暂停，原因尚未确认，跨端识别和同步未验证。
+
+当前源码的 T04 增补包含权限中心、三款原插件更新和微信插件，尚未作为上述版本发行。微信真机调试的范围与限制见 [W12 记录](work/T04-多平台接入与联网能力/feedback/W12-微信接入-feedback.md)。条件监控无可用来源。T04 验收状态以工作包记录为准。

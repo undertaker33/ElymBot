@@ -334,3 +334,64 @@ W08 的并发、失败隔离、资源建议和诊断有 JVM 合成验证，前�
 - GitHub `release-index` 已快进至 `6847aa56f58ffd4474648e6f85ce15a6b4920914`，Gitee `main` 已快进至 `08a8a55c0e7d2d65bcda38192c27bb5ac23a155d`。远端重新读取的提交均以预检 HEAD 为父提交，且仅根 `release-index.json` 变更。
 - 两端固定 Raw 地址匿名回读均为 HTTP 200，大小和 SHA-256 均与新版一致，公开根验签通过，Stable 保持一致，Alpha 版本和插件数核对通过。重新获取的 Git blob 均为 `a72ed59e1ede747cd06c569b0eafaf1dc5dfef40`，与各 Raw 原始字节一致。
 - 本次完成双源镜像与索引同步。设备上的应用内升级、插件安装和运行未在本次验收，T04 整包仍待用户验收。
+
+## 2026-12-20 T04.56 三插件与微信集成
+
+### 源码与构建
+
+本批从 T04 分支 `b6b64a1` 开始。增补基线 `d2e6474`、联网用量 `7e6e04d`、微信插件 `6e587f0`、定时插件 `01453d7`，App 及权限中心集成在 `672b1df`。下列模拟器制品使用该批提交前的同版源码和新增的签名集成测试。微信后续图片修复为 `bdb9e3b`，仅重新构建微信插件和隔离真机测试包。
+
+```powershell
+./gradlew :core:test :plugins:wechat:testDebugUnitTest :plugins:scheduled-tasks:testDebugUnitTest :plugins:web-search:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest `
+  --offline --no-parallel --max-workers=4 --console=plain `
+  "-PelymbotReleaseChannel=alpha" "-PelymbotAlphaBaseVersionName=0.4.0" `
+  "-PelymbotAlphaSequence=2" "-PelymbotAlphaVersionCode=10" --continue
+```
+
+- 首版和后续修复分别复验。最终 Core 260 项、App 295 项、定时 33 项、微信 8 项通过。联网搜索 18 项通过，2 项需联网的测试未启用。QQ 仅对 `QqPlatformToolsTest`、`QqInboundPolicyTest`、`QqPlatformSettingsStoreTest`、`QqAccountSettingsStoreTest` 做离线定向检查，26 项通过。累计 640 项通过，2 项跳过。未启动真实 QQ，未使用私密 Tavily Key。
+- 模拟器最终基础包为 `com.elymbot.android.alpha.debug`，版本 `0.4.0-alpha.2-debug`，代码 10。APK SHA-256 为 `1e453f49b929cd915a18a7bbc7954f0e31ab7bed6dcd9e5063b51b89feb93233`，仪器包为 `527214ac39f4df24e1c8f88f9e4dd125e9808aabc289473f0913d4594dd9e8d4`。使用 Build Tools 37.0.0 的 aapt 和 apksigner 核对，Debug 证书 SHA-256 为 `77d9e4ad129d8792d44b30ccb1d06a534633d8e568f6e99537230e44b6acdc52`。
+- `debugRuntimeClasspath` 中唯一项目依赖为 Core。基础 APK 的 DEX 未见四款插件实现包的类引用，assets 无插件归档或运行包，未包含临时真实联验入口。BuildConfig 频道为 alpha，APK 内目录根 DER 的 SHA-256 为 `ce097ac1f107e93d5d2f899376171c70f29a59ab60500924278b0358b1a871a2`，与仓库一致。
+- 经固定地址只读回查 GitHub 与 Gitee 签名索引，两端均通过公开根验签。Alpha 仍为 `0.4.0-alpha.1`、代码 9，最新 QQ 和定时任务为 `0.3.0-alpha.1`，联网搜索为 `0.1.0-alpha.1`。未上架微信及本次更新插件，未移动发行标签或更换索引。
+
+### 独立签名和模拟器
+
+用各自的 `package-plugin.ps1` 在 JDK 17 下离线单独打包。使用临时发布者密钥，插件 API 为 `elymbot-plugin-api-v2`，声明 `arm64-v8a`。每个包均包含清单、签名和 DEX 载荷。
+
+| 模拟器插件 | 归档字节 | SHA-256 |
+| --- | ---: | --- |
+| `wechat@0.1.0-dev.t04.2` | 2087314 | `91b40792f2752fae91e88f86d3240c60e6dc4b6b7c6456e5cc1bbe33898dab4e` |
+| `web-search@0.1.0-dev.t04.3` | 1869372 | `59f8c08ba429b95c3fb90c6fc1ef2ba0c0447022471cb37a96324cb25f118ae2` |
+| `scheduled-tasks@0.3.0-dev.t04.2` | 272481 | `7455e797bb4695a8f540b0e355da6ff2b8b82c554f531b34ef187001110310b2` |
+
+Android 15 模拟器用当前用户。将公钥和三份包放入测试应用私有缓存后，带 `signedPluginFixtures=true` 运行 `SignedPluginIntegrationTest`。真实运行时验证签名、单装、混装、停用、恢复、卸载和能力隔离。微信无工具也能激活，联网缺 Key 时保留网页读取，定时没有监控源。未走线上市场。QQ 使用既有签名包的清单和摘要，未在此轮装入运行。
+
+各轮去重后 63 项定向仪器用例通过，包括装卸 4 项、页面 26 项、平台宿主 26 项、定时宿主无参 4 项、定时主人授权 1 项、宿主工具权限 1 项、缺图队首 1 项。修复过程、初次失败与复验见 [W04](W04-会话与投递-feedback.md)、[W05](W05-工具授权与公开上下文-feedback.md)、[W09](W09-通用界面与交互-feedback.md)。最终构建复跑 11 项，全部通过。模拟器临时数据、签名测试输入与双包已清除，原有 Alpha 未变，模拟器已恢复原运行状态。
+
+### 2026-12-20 微信隔离真机准备
+
+用户指定真机，授权范围只包括扫码本人的单聊测试，外发固定文字与本机生成图。魅族 Android 16 建立独立临时用户，在创建后立即关闭自动旋转并锁定竖屏。调试包仅安装在临时用户中，原用户的 Stable 和 Alpha 版本保留。调试 APK 在独立工作树以相同频道、版本参数和 `:app:assembleDebug` 构建，构建时包含临时接线。
+
+- `com.elymbot.android.alpha.debug`，`0.4.0-alpha.2-debug`，代码 10，22,958,264 字节。SHA-256 为 `2dc2825c75b72065d1836e0c6ce3c2da39fa2553285f8f676e8b23f537b5f637`。aapt、apksigner 与 BuildConfig 核对通过，频道、调试证书及目录根与上节一致。只读核验双源签名索引，线上 Alpha 不含本次微信。
+- 本地预置的 `wechat@0.1.0-dev.t04.3` 使用 [W12](W12-微信接入-feedback.md) 所记的独立签名包，核对 APK 内归档和单独生成的包摘要相同。仅在该临时包中给出固定的测试公钥和包版本。仍由正式插件管理器验签安装。无 QQ、其他可选插件和外部模型。属于受限联验，不计线上市场实测。
+- 临时接线使用本人入站消息和人工回复入口，分别记录一次性发送意图与正式投递状态，最终发送前校验稳定身份、活动实例和原会话，测试图逐字节比对摘要。GPT-6.1 Terra High 在静态审查中发现并复核运行标识比对和本地图验证，二维码、原始消息及凭据不纳入记录。
+
+### 真机结果与最短验证步骤
+
+微信本人原会话图文与引用已按[本轮授权](../T04-多平台接入与联网能力.md#2026-12-20-用户增补--微信原会话验收)验证。用户手机截图和四次正式投递回执相符，回图下方显示正确的原图缩略图。停止、冷启后手动恢复无需重扫，随后移除本机连接并确认回到扫码入口。未在微信端解绑。具体能力和未验项见 [W12](W12-微信接入-feedback.md#2026-12-20-android-本人单聊真机联验)。
+
+复验以下入口需使用含本轮更新的宿主及对应签名插件。当前公开 Alpha 索引没有这些新包。
+
+1. 从「设置」进入「权限中心」。检查已安装来源，分别从 QQ 或微信的权限入口返回对应配置。停用、卸载或切换本人后，旧权限操作不得生效。QQ 操作仅使用合成测试，真实联验仍暂停。
+2. 单装联网搜索，确认无 Key 时网页读取可用。配置服务后点击「探测」和「剩余额度」，分别查看套餐、Key 与基础搜索估算。联网失败或额度未知时不沿用旧估算。本轮用量接口使用合成响应。
+3. 单装定时任务，打开任务列表，检查运行中、已暂停、已完成。撤销必要权限后执行应被阻止，重新授权不自动恢复暂停或完成任务。当前没有可选监控来源。
+4. 在另行获准的微信测试中，从「平台」扫码连接微信 ClawBot，向本人原会话依次发文字、图片和两条引用，分开核对回执与手机显示。停止并冷启后手动恢复，再移除本机连接。本轮没有接入真实模型，未验证模型读图。此前 Windows 文字原生出站未显示，Android 本轮只发普通文字。
+5. 仍待真实断网恢复、QQ 与微信并行运行、完整安装组合和用户验收。T04.31、T04.34 和 T04.35 未关闭。本批不启动后续平台，不改变发行状态。
+
+### T04.56 回归、清理与结论
+
+- 联验结束后移除微信测试包和私有数据。使用主工作区无预置的 Alpha Debug 复查微信与 QQ 的状态显示和批量失败提示。按上节相同版本参数执行 `:app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest`，295 项 App 单元测试通过。aapt、apksigner、BuildConfig 和目录根复核与模拟器基础包一致。最终 APK 的 SHA-256 为 `b01e6e21be78f2951a463305571a47c3dd4760b7e06f40ab5b56428603825ecc`，仪器包为 `224d661362c75184d771881a15267b53db598a3d5b85353e682ae650a8c30690`。不含测试门控和预置插件。
+- 真机三项合成页面用例均有通过记录，其中批量失败提示在首次 Compose 初始化失败后同版复跑通过。含模拟器既有一项，跨设备去重后共 65 项定向仪器用例通过。真实微信图文试验单独记在 [W12](W12-微信接入-feedback.md)。
+- 专职设备代理核实调试包、仪器包及私有数据已清除，切回原用户并删除本轮临时用户。原有两名用户保留，旋转设置未变。移除用户后先前整段包管理输出因临时用户记录消失而有差异，分用户复查确认原有 Stable 和 Alpha 版本、安装状态和最近更新时间未被测试替换。
+- T04.56 完成本批集成核对。[W18](W18-权限中心与三插件配置-feedback.md) 的权限与配置验收、T04.32 和 T04.33 的接口与插件验收通过。原任务未完项仍按 [Checklist](../T04-多平台接入与联网能力-checklist.md) 保留。用户对测试结果的确认不替代整轮验收。
+
+真机最终普通调试包使用 `133fc5f` 对应的界面实现。总控复核独立工作树与主项目的差异后，已移除临时工作树、联验程序、预置测试包副本、临时签名密钥和构建日志。主项目保留需显式启用的离线装卸仪器用例，未保留本轮专用密钥和个人消息。
