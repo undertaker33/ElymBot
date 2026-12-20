@@ -488,6 +488,8 @@ internal class QqMediaSourceRegistry(
         if (scope == null) return@synchronized current[resourceId]?.lastOrNull()?.source
         expireLocked()
         val route = scope.copy(installationIdentity = null)
+        val live = current[resourceId]?.lastOrNull { it.scope == route }
+        if (live != null) return@synchronized live.source
         retained[route to resourceId]?.source
     }
 
@@ -505,7 +507,7 @@ internal class QqMediaSourceRegistry(
         action: suspend () -> PlatformInboundResult,
     ): PlatformInboundResult {
         val startingGeneration = synchronized(lock) { generation }
-        val result = withEventSources(event.mediaSources, action)
+        val result = withEventSources(event.mediaSources, event.message.origin, action)
         if (result != PlatformInboundResult.Accepted) return result
         val route = event.message.origin.copy(installationIdentity = null)
         if (event.message.messageId.isNullOrBlank() || route.channelId != QQ_PLATFORM_ID ||
@@ -554,13 +556,14 @@ internal class QqMediaSourceRegistry(
 
     suspend fun <T> withEventSources(
         sources: List<OneBotMediaSource>,
+        scope: MessageRoute? = null,
         action: suspend () -> T,
     ): T {
         val lease = Any()
         synchronized(lock) {
             sources.forEach { source ->
                 current.getOrPut(source.resourceId) { mutableListOf() }
-                    .add(LeasedSource(lease, source))
+                    .add(LeasedSource(lease, source, scope?.copy(installationIdentity = null)))
             }
         }
         try {
@@ -579,6 +582,7 @@ internal class QqMediaSourceRegistry(
     private data class LeasedSource(
         val lease: Any,
         val source: OneBotMediaSource,
+        val scope: MessageRoute?,
     )
 
     private data class RetainedSource(val source: OneBotMediaSource, val expiresAt: Long)

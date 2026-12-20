@@ -52,6 +52,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.runtime.rememberCoroutineScope
 import com.elymbot.android.ElymBotApplication
 import com.elymbot.android.R
 import com.elymbot.android.data.AppearanceMode
@@ -504,6 +505,11 @@ internal fun ElymBotApp(
     val currentPersonas by rememberUpdatedState(personas)
     val currentActivePersona by rememberUpdatedState(active)
     val activeBackgroundPort = backgroundSettingsPort ?: rememberBackgroundSettingsPort()
+    val mediaRefreshScope = rememberCoroutineScope()
+    LifecycleResumeEffect(service) {
+        val refresh = mediaRefreshScope.launch { service.refreshMediaSpace() }
+        onPauseOrDispose { refresh.cancel() }
+    }
     var backgroundSummarySnapshot by remember(activeBackgroundPort) {
         mutableStateOf(activeBackgroundPort.refresh())
     }

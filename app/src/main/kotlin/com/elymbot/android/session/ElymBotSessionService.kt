@@ -16,6 +16,7 @@ import androidx.room.withTransaction
 import com.elymbot.android.R
 import com.elymbot.android.data.AppGuidePreferences
 import com.elymbot.android.data.AgentMessageJson
+import com.elymbot.android.data.MessageHistoryContent
 import com.elymbot.android.data.platformConversationScopeId
 import com.elymbot.android.data.platformVisibilityScopeId
 import com.elymbot.android.data.AttachmentEntity
@@ -103,6 +104,11 @@ import com.elymbot.android.ui.ChatToolTrace
 import com.elymbot.android.ui.ChatToolTraceState
 import com.elymbot.android.ui.ChatToolTraceStep
 import com.elymbot.android.ui.ChatMessage
+import com.elymbot.android.ui.ChatDisplayPart
+import com.elymbot.android.ui.ChatMessageReference
+import com.elymbot.android.ui.ChatMediaKind
+import com.elymbot.android.ui.ChatInputPart
+import com.elymbot.android.runtime.media.MediaProcessingLimits
 import com.elymbot.android.ui.PlatformAvailability
 import com.elymbot.android.ui.PlatformBatchAction
 import com.elymbot.android.ui.PlatformBatchActionOutcome
@@ -164,6 +170,18 @@ import com.elymbot.core.contract.AgentFailure
 import com.elymbot.core.contract.AgentFailureKind
 import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.ModelAudioTranscriber
+import com.elymbot.core.contract.MediaReplySubmitter
+import com.elymbot.core.contract.MediaReplySubmission
+import com.elymbot.core.contract.ReplyMediaKind
+import com.elymbot.core.contract.ReplyMediaSource
+import com.elymbot.core.contract.ReplyMediaOption
+import com.elymbot.core.contract.PlatformMediaReplyHandle
+import com.elymbot.core.contract.PlatformSegmentType
+import com.elymbot.core.contract.PlatformOutboundMediaReader
+import com.elymbot.core.contract.outboundRejection
+import com.elymbot.android.runtime.media.SharedMediaProcessor
+import com.elymbot.android.data.SessionContinuationInputPart
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentRuntime
 import com.elymbot.core.contract.AgentRuntimeContinuation
@@ -290,6 +308,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.update
@@ -550,11 +569,27 @@ class ElymBotSessionService internal constructor(
     private val platformRuntimePreferences = appContext.getSharedPreferences(PLATFORM_RUNTIME_PREFERENCES, Context.MODE_PRIVATE)
     private val scheduledServiceReady = CompletableDeferred<Unit>()
     private val ownerResumeLock = Mutex()
+    private val replyMediaAuthority by lazy {
+        AppReplyMediaAuthority(::replyMediaCandidatesForExecution, ::replyMediaSubmissionAuthorized) {
+            repository.assets.isAvailable(it.attachment.privatePath)
+        }
+    }
     private val roomReplies = RoomReplySubmitter(
         database = repository.database,
         targetSnapshotProvider = replyTargetSnapshotProvider,
+        availableMedia = { replyMediaAuthority.availableMedia(it) },
+        resolveForSubmission = { context, token -> replyMediaAuthority.resolveForSubmission(context, token) },
+        retainMediaLease = repository.assets::retainReferenceLease,
     )
-    internal val replySubmitter: ReplySubmitter = object : ReplySubmitter, AskUserReplyDeliveryLookup by roomReplies {
+    internal val replySubmitter: ReplySubmitter = object : MediaReplySubmitter, AskUserReplyDeliveryLookup by roomReplies {
+        override suspend fun availableMedia(key: AgentExecutionKey): List<ReplyMediaOption> = roomReplies.availableMedia(key)
+        override suspend fun submitMedia(submission: MediaReplySubmission): ReplySubmissionResult {
+            if (submission.context.sessionId == MAIN_SESSION_ID && ownerResumeLock.isLocked) {
+                kotlinx.coroutines.withTimeoutOrNull(5_000L) { ownerResumeLock.withLock { true } }
+                    ?: return ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+            }
+            return roomReplies.submitMedia(submission)
+        }
         override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult {
             // Core can issue Reply before control() returns. Wait outside the Room transaction for the route commit.
             if (submission.context.sessionId == MAIN_SESSION_ID && ownerResumeLock.isLocked) {
@@ -736,6 +771,62 @@ class ElymBotSessionService internal constructor(
 
     override val timeAwarenessEnabled: Flow<Boolean> = timeAwarenessPreferences.enabled
 
+    override val mediaSpace: Flow<com.elymbot.android.ui.MediaSpaceUiState>
+        get() = repository.assets.mediaSpace.state.onStart {
+            withContext(Dispatchers.IO) { repository.assets.mediaSpace.refresh() }
+        }.map { state ->
+            com.elymbot.android.ui.MediaSpaceUiState(state.displayName, state.treeUri != null, state.available)
+        }
+
+    override suspend fun setMediaSpace(treeUri: Uri, grantFlags: Int): Boolean {
+        val selected = withContext(Dispatchers.IO) { try {
+            repository.assets.mediaSpace.selectTree(treeUri, grantFlags)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        } }
+        if (selected) refreshMediaSpace()
+        return selected
+    }
+
+    override suspend fun clearMediaSpace() {
+        withContext(Dispatchers.IO) { repository.assets.mediaSpace.clearTree() }
+        refreshMediaSpace()
+    }
+
+    private val mediaDisplayRevision = MutableStateFlow(0L)
+    private val mediaDisplayMutex = Mutex()
+    private val mediaDisplayUris = LinkedHashMap<String, Uri?>()
+
+    override suspend fun refreshMediaSpace() {
+        withContext(Dispatchers.IO) { repository.assets.mediaSpace.refresh() }
+        mediaDisplayMutex.withLock {
+            mediaDisplayUris.clear()
+            mediaDisplayRevision.value += 1
+        }
+    }
+
+    private suspend fun displayAssetUri(path: String): Uri? {
+        if (!com.elymbot.android.data.MediaSpaceStore.isSpacePath(path)) return repository.assets.uri(path)
+        repeat(2) {
+            val revision = mediaDisplayRevision.value
+            mediaDisplayMutex.withLock {
+                if (mediaDisplayUris.containsKey(path)) return mediaDisplayUris[path]
+            }
+            val uri = repository.assets.verifiedUri(path)
+            mediaDisplayMutex.withLock {
+                if (revision == mediaDisplayRevision.value) {
+                    if (mediaDisplayUris.size >= 256) mediaDisplayUris.remove(mediaDisplayUris.keys.first())
+                    mediaDisplayUris[path] = uri
+                    return uri
+                }
+            }
+        }
+        return null
+    }
+
     override val commandNames: Flow<Map<ChatCommand, String>> = readyFlow {
         repository.database.commandNameDao().observeAll()
     }.map { rows ->
@@ -783,7 +874,7 @@ class ElymBotSessionService internal constructor(
             ConversationTranscriptSource(history, turns, delivery, live, commands)
         }.combine(historyStore.observeToolTraces(sessionId)) { source, traces ->
             source.copy(toolTraces = traces)
-        }
+        }.combine(mediaDisplayRevision) { source, _ -> source }
         val transcript = combine(
             transcriptSource,
             platformState,
@@ -1531,8 +1622,20 @@ class ElymBotSessionService internal constructor(
     }
 
     override suspend fun send(sessionId: String, text: String, image: Uri?) {
+        sendParts(sessionId, buildList {
+            if (text.isNotEmpty()) add(ChatInputPart.Text(text))
+            if (image != null) add(ChatInputPart.Attachment(image, ChatMediaKind.IMAGE))
+        })
+    }
+
+    override suspend fun sendParts(sessionId: String, parts: List<ChatInputPart>, replyToMessageId: String?) {
         repository.initialize()
-        val parsedSlashCommand = if (image == null && text.trimStart().startsWith('/')) {
+        if (parts.size > MAX_PLATFORM_INBOUND_SEGMENTS) {
+            throw com.elymbot.android.ui.ChatMediaLimitException(com.elymbot.android.ui.ChatMediaInputRejection.MaxPartsExceeded)
+        }
+        val text = parts.filterIsInstance<ChatInputPart.Text>().joinToString("") { it.text }
+        val attachments = parts.filterIsInstance<ChatInputPart.Attachment>()
+        val parsedSlashCommand = if (attachments.isEmpty() && replyToMessageId == null && text.trimStart().startsWith('/')) {
             val names = commandNamesForSession()
             names to commandParser.parse(text, names)
         } else {
@@ -1550,7 +1653,7 @@ class ElymBotSessionService internal constructor(
         }
 
         requireWritableConversation(sessionId)
-        if (text.isBlank() && image == null) fail(UiIssue.InvalidInput)
+        if (text.isBlank() && attachments.isEmpty() && replyToMessageId == null) fail(UiIssue.InvalidInput)
         parsedSlashCommand?.let { (names, result) ->
             when (result) {
                 CommandParseResult.NotCommand -> Unit
@@ -1566,7 +1669,7 @@ class ElymBotSessionService internal constructor(
                 }
             }
         }
-        startTurn(sessionId, text, image)
+        startTurn(sessionId, parts, replyToMessageId)
     }
 
     private suspend fun executeCompactCommand(sessionId: String, commandInput: String) {
@@ -4505,6 +4608,11 @@ class ElymBotSessionService internal constructor(
                     else -> null
                 }
                 val inboxId = UUID.randomUUID().toString()
+                val plannedSessionId = if (decision.useMainSession) MAIN_SESSION_ID else {
+                    repository.database.platformRouteDao().getBinding(
+                        identity.pluginId, origin.channelId, account, routeScope,
+                    )?.sessionId ?: UUID.randomUUID().toString()
+                }
                 val rateScope = platformConversationScopeId(identity, origin, false)
                 val rateDao = repository.database.platformRouteDao()
                 val rate = if (trigger && !command && source == PlatformInboundSource.REAL_TIME && rateRule != null) {
@@ -4536,45 +4644,72 @@ class ElymBotSessionService internal constructor(
                 val segments = mutableListOf<PlatformInboundSegmentEntity>()
                 val leases = linkedMapOf<String, AssetReferenceLease>()
                 val paths = mutableListOf<String>()
+                val importedAssets = mutableListOf<com.elymbot.android.data.StoredAsset>()
+                var remainingMediaBytes = MediaProcessingLimits.ATTACHMENT_TOTAL_BYTES
+                var remainingImageBytes = MediaProcessingLimits.IMAGE_TOTAL_BYTES
+                var committed = false
                 try {
                     for ((index, segment) in message.segments.withIndex()) {
                         val row = when (segment) {
                             is AgentMessageSegment.Text -> PlatformInboundSegmentEntity("", index, INBOUND_SEGMENT_TEXT, segment.value,
                                 null, null, null, null, null, null, INBOUND_SEGMENT_TEXT_READY)
-                            is AgentMessageSegment.Image -> {
-                                val resource = segment.resource
-                                if (resource.scope != null && resource.scope != origin) return@withActiveInboundPlatformHandle rejected()
-                                val imported = if (trigger) PlatformInboundMediaReader(repository.assets).copyImage(
-                                    handle, resource, runtimeIdentity, MAX_PLATFORM_IMAGE_BYTES,
-                                ) { snapshot()?.decision?.action == PlatformAdmissionAction.TRIGGER } else null
-                                when (imported) {
-                                    is PlatformInboundImageResult.Stored -> {
-                                        paths += imported.asset.relativePath
-                                        imported.asset.referenceLease?.let { leases[imported.asset.relativePath] = it }
-                                        PlatformInboundSegmentEntity("", index, INBOUND_SEGMENT_IMAGE,
-                                            if (resource.scope != null) AgentMessageJson.encodeSegment(segment).toString() else null,
-                                            resource.resourceId, imported.mediaType, resource.displayName, resource.sizeBytes,
-                                            imported.asset.relativePath, imported.asset.byteSize, INBOUND_SEGMENT_IMAGE_READY)
-                                    }
-                                    PlatformInboundImageResult.Unauthorized -> return@withActiveInboundPlatformHandle rejected()
-                                    else -> platformInboundMediaEntity(index, INBOUND_SEGMENT_IMAGE, resource, INBOUND_SEGMENT_NOT_PROJECTED)
-                                        .copy(textValue = if (resource.scope != null) AgentMessageJson.encodeSegment(segment).toString() else null)
-                                }
-                            }
-                            is AgentMessageSegment.Audio, is AgentMessageSegment.Video, is AgentMessageSegment.File -> {
+                            is AgentMessageSegment.Image, is AgentMessageSegment.Audio,
+                            is AgentMessageSegment.Video, is AgentMessageSegment.File -> {
                                 val resource = requireNotNull(segment.mediaResourceOrNull())
+                                if (resource.scope != null && resource.scope != origin) return@withActiveInboundPlatformHandle rejected()
                                 val kind = when (segment) {
+                                    is AgentMessageSegment.Image -> INBOUND_SEGMENT_IMAGE
                                     is AgentMessageSegment.Audio -> INBOUND_SEGMENT_AUDIO
                                     is AgentMessageSegment.Video -> INBOUND_SEGMENT_VIDEO
                                     else -> INBOUND_SEGMENT_FILE
                                 }
-                                platformInboundMediaEntity(index, kind, resource, mediaMetadataStatus(resource))
-                                    .copy(textValue = if (resource.scope != null) AgentMessageJson.encodeSegment(segment).toString() else null)
+                                val prefix = when (kind) {
+                                    INBOUND_SEGMENT_IMAGE -> "image/"
+                                    INBOUND_SEGMENT_AUDIO -> "audio/"
+                                    INBOUND_SEGMENT_VIDEO -> "video/"
+                                    else -> null
+                                }
+                                val limit = minOf(remainingMediaBytes, when (kind) {
+                                    INBOUND_SEGMENT_IMAGE -> minOf(MediaProcessingLimits.IMAGE_BYTES, remainingImageBytes)
+                                    INBOUND_SEGMENT_FILE -> MediaProcessingLimits.FILE_BYTES
+                                    else -> MediaProcessingLimits.AV_BYTES
+                                })
+                                val imported = if (limit <= 0 || resource.sizeBytes?.let { it > limit } == true) {
+                                    PlatformInboundMediaResult.Rejected(PlatformInboundMediaResult.Status.TOO_LARGE)
+                                } else PlatformInboundMediaReader(repository.assets).copyMedia(
+                                    handle, resource, runtimeIdentity, plannedSessionId, prefix, limit,
+                                ) {
+                                    val current = snapshot()
+                                    current != null && current.policy.revision == evaluated.policy.revision && current.decision.action == decision.action
+                                }
+                                when (imported) {
+                                    is PlatformInboundMediaResult.Stored -> {
+                                        paths += imported.asset.relativePath
+                                        importedAssets += imported.asset
+                                        imported.asset.referenceLease?.let { leases[imported.asset.relativePath] = it }
+                                        remainingMediaBytes -= imported.asset.byteSize
+                                        if (kind == INBOUND_SEGMENT_IMAGE) remainingImageBytes -= imported.asset.byteSize
+                                        PlatformInboundSegmentEntity("", index, kind,
+                                            AgentMessageJson.encodeSegment(segment).toString(),
+                                            resource.resourceId, imported.mediaType, resource.displayName, resource.sizeBytes,
+                                            imported.asset.relativePath, imported.asset.byteSize,
+                                            if (kind == INBOUND_SEGMENT_IMAGE) INBOUND_SEGMENT_IMAGE_READY else INBOUND_SEGMENT_MEDIA_READY)
+                                    }
+                                    PlatformInboundMediaResult.Unauthorized -> return@withActiveInboundPlatformHandle rejected()
+                                    else -> platformInboundMediaEntity(index, kind, resource,
+                                        if (imported is PlatformInboundMediaResult.Rejected &&
+                                            imported.status == PlatformInboundMediaResult.Status.TOO_LARGE) INBOUND_SEGMENT_TOO_LARGE
+                                        else INBOUND_SEGMENT_NOT_PROJECTED)
+                                        .copy(textValue = if (resource.scope != null) AgentMessageJson.encodeSegment(segment).toString() else null)
+                                }
                             }
                             else -> PlatformInboundSegmentEntity("", index, INBOUND_SEGMENT_STRUCTURED,
                                 AgentMessageJson.encodeSegment(segment).toString(), null, null, null, null, null, null, INBOUND_SEGMENT_NOT_PROJECTED)
                         }
-                        segments += row
+                        val details = envelope.segmentDetails[index]
+                        segments += row.copy(detailsJson = details?.let {
+                            com.elymbot.android.data.MessageHistoryContent.encodeDetails(it).toString()
+                        })
                     }
                     if (snapshot()?.policy?.revision != evaluated.policy.revision) return@withActiveInboundPlatformHandle rejected()
                     val publicSource = decision.useMainSession && origin.scene in setOf(
@@ -4590,7 +4725,8 @@ class ElymBotSessionService internal constructor(
                         hosting?.state.takeUnless { rate?.disposition == PlatformRateDisposition.STASHED }, inboxId,
                         rate?.let { result -> suspend {
                             commitPlatformRateDecision(identity, account, rateScope, result, handle, inboxId)
-                        } })
+                        } }, plannedSessionId = plannedSessionId)
+                    committed = persisted.result == PlatformInboundResult.Accepted
                     if (persisted.result == PlatformInboundResult.Accepted && rate?.nextWakeAt != null) {
                         schedulePlatformRateWake(identity, account, rateScope, rate.nextWakeAt)
                     }
@@ -4610,8 +4746,9 @@ class ElymBotSessionService internal constructor(
                     persisted.result
                 } finally {
                     withContext(NonCancellable) {
-                        leases.values.forEach(AssetReferenceLease::close)
-                        if (paths.isNotEmpty()) repository.cleanupUnreferencedAssets(paths)
+                        if (!committed) importedAssets.forEach { repository.assets.discardImport(it) }
+                        else leases.values.forEach(AssetReferenceLease::close)
+                        if (!committed && paths.isNotEmpty()) repository.cleanupUnreferencedAssets(paths)
                     }
                 }
             } ?: rejected()
@@ -5278,6 +5415,7 @@ class ElymBotSessionService internal constructor(
         hostingState: PlatformHostingState? = null,
         inboxId: String = UUID.randomUUID().toString(),
         commitRate: (suspend () -> Unit)? = null,
+        plannedSessionId: String,
     ): InboundAcceptResult {
         val origin = envelope.message.origin
         val accountId = origin.accountId.orEmpty()
@@ -5339,6 +5477,9 @@ class ElymBotSessionService internal constructor(
                             PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
                         )
                     }
+                    if (main.id != plannedSessionId) return@withTransaction InboundAcceptResult(
+                        PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
+                    )
                     sessionId = main.id
                 } else {
                     val accountKey = accountId
@@ -5352,6 +5493,9 @@ class ElymBotSessionService internal constructor(
                     if (existing != null && existing.installationInstanceId != identity.instanceId) {
                         return@withTransaction InboundAcceptResult(PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE))
                     }
+                    if (existing != null && existing.sessionId != plannedSessionId) return@withTransaction InboundAcceptResult(
+                        PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
+                    )
                     if (existing != null && !sharedGroup && existing.actorId != actorId) {
                         return@withTransaction InboundAcceptResult(
                             PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE),
@@ -5374,6 +5518,7 @@ class ElymBotSessionService internal constructor(
                             hasImage = segments.any { it.kind == INBOUND_SEGMENT_IMAGE && it.projectionStatus == INBOUND_SEGMENT_IMAGE_READY },
                         ),
                         now = now,
+                        id = plannedSessionId,
                     )
                     val routeBinding = PlatformConversationBindingEntity(
                         pluginId = identity.pluginId,
@@ -5401,6 +5546,20 @@ class ElymBotSessionService internal constructor(
 
                 val target = envelope.message.target
                 val isContextOnly = envelope.processing == PlatformInboundProcessing.CONTEXT_ONLY
+                // Bind to the host's immutable inbox ID while the original is known.
+                // A later message with the same remote ID must never replace this original.
+                val referenceInboxId = envelope.message.reference?.let { reference ->
+                    val route = reference.route
+                    val install = route.installationIdentity ?: return@let null
+                    val referenceAccount = route.accountId ?: return@let null
+                    if (install != identity || route.copy(actorId = null) != origin.copy(actorId = null)) return@let null
+                    routes.referenceCandidates(install.pluginId, install.instanceId, sessionId, route.channelId,
+                        referenceAccount, route.conversationId, reference.messageId).filter { original ->
+                        val originalRoute = original.normalizedMessage(emptyList())?.origin
+                        original.visibilityScopeId == visibilityScopeId && originalRoute != null &&
+                            matchesReferenceRoute(route, originalRoute)
+                    }.singleOrNull()?.id
+                }
                 val inbox = PlatformInboundInboxEntity(
                     id = inboxId,
                     pluginId = identity.pluginId,
@@ -5424,7 +5583,9 @@ class ElymBotSessionService internal constructor(
                     turnSequence = null,
                     receivedAtEpochMillis = envelope.message.createdAtEpochMillis?.takeIf { it > 0 } ?: now,
                     updatedAtEpochMillis = now,
-                    normalizedRouteJson = AgentMessageJson.encode(envelope.message.copy(segments = emptyList())).toString(),
+                    normalizedRouteJson = com.elymbot.android.data.MessageHistoryContent.encode(
+                        envelope.message.copy(segments = emptyList()), referenceInboxId = referenceInboxId,
+                    ),
                     routeScopeId = routeScopeId ?: "legacy:${origin.channelId}:${accountId}:${origin.conversationId}",
                     visibilityScopeId = visibilityScopeId,
                 )
@@ -5468,8 +5629,7 @@ class ElymBotSessionService internal constructor(
         return result
     }
 
-    private suspend fun createExternalPlatformSession(personaId: String, title: String, now: Long): String {
-        val id = UUID.randomUUID().toString()
+    private suspend fun createExternalPlatformSession(personaId: String, title: String, now: Long, id: String): String {
         val checkpointId = emptyCheckpointId(id)
         repository.database.conversationDao().insert(
             ConversationEntity(
@@ -5629,11 +5789,15 @@ class ElymBotSessionService internal constructor(
                     QueuedPlatformInboundAuthorization.AUTHORIZED -> Unit
                 }
                 val inboundSegments = routes.inboundSegments(item.id)
-                val readyImages = inboundSegments.filter {
-                    it.kind == INBOUND_SEGMENT_IMAGE && it.projectionStatus == INBOUND_SEGMENT_IMAGE_READY &&
+                val readyMedia = inboundSegments.filter {
+                    it.projectionStatus in setOf(INBOUND_SEGMENT_IMAGE_READY, INBOUND_SEGMENT_MEDIA_READY) &&
                         it.privatePath != null && it.byteSize != null && it.mediaType != null
                 }
-                if (item.text.isBlank() && readyImages.isEmpty() && inboundSegments.none { it.kind == INBOUND_SEGMENT_STRUCTURED }) {
+                val hasPlatformTranscript = inboundSegments.any {
+                    it.readDetails()?.let { detail -> detail.voice && !detail.transcript.isNullOrBlank() } == true
+                }
+                if (item.text.isBlank() && readyMedia.isEmpty() && !hasPlatformTranscript &&
+                    inboundSegments.none { it.kind == INBOUND_SEGMENT_STRUCTURED || it.projectionStatus == INBOUND_SEGMENT_TOO_LARGE }) {
                     val candidatePaths = inboundSegments.mapNotNull { it.privatePath }
                     repository.database.withTransaction {
                         routes.clearInboundMediaPaths(item.id)
@@ -5643,8 +5807,9 @@ class ElymBotSessionService internal constructor(
                     repository.cleanupUnreferencedAssets(candidatePaths)
                     continue
                 }
-                val pureText = inboundSegments.isNotEmpty() && inboundSegments.all {
-                    it.kind == INBOUND_SEGMENT_TEXT && it.projectionStatus == INBOUND_SEGMENT_TEXT_READY
+                val pureText = item.referenceMessageId == null && inboundSegments.isNotEmpty() && inboundSegments.all {
+                    it.kind == INBOUND_SEGMENT_TEXT && it.projectionStatus == INBOUND_SEGMENT_TEXT_READY &&
+                        it.readDetails()?.inlineQuote != true
                 }
                 if (pureText && item.text.trimStart().startsWith('/') &&
                     item.normalizedMessage(emptyList())?.origin?.scene in setOf(
@@ -5681,8 +5846,8 @@ class ElymBotSessionService internal constructor(
                             val sequence = current.nextTurnSequence
                             val startedAt = System.currentTimeMillis()
                             val queuedMedia = routes.inboundSegments(currentInbox.id)
-                            val images = queuedMedia.filter {
-                                it.kind == INBOUND_SEGMENT_IMAGE && it.projectionStatus == INBOUND_SEGMENT_IMAGE_READY &&
+                            val attachments = queuedMedia.filter {
+                                it.projectionStatus in setOf(INBOUND_SEGMENT_IMAGE_READY, INBOUND_SEGMENT_MEDIA_READY) &&
                                     it.privatePath != null && it.byteSize != null && it.mediaType != null
                             }
                             val userMessageId = stableHistoryMessageId("platform-inbound:${currentInbox.id}")
@@ -5721,16 +5886,34 @@ class ElymBotSessionService internal constructor(
                                     category = MESSAGE_CATEGORY_OUTBOX,
                                     status = null,
                                     author = currentInbox.actorId,
+                                    normalizedMessageJson = currentInbox.normalizedMessage(queuedMedia)?.let { message ->
+                                        val details = queuedMedia.mapNotNull { segment ->
+                                            segment.detailsJson?.let { encoded ->
+                                                val detail = runCatching {
+                                                    com.elymbot.android.data.MessageHistoryContent.decodeDetails(
+                                                        Json.parseToJsonElement(encoded).jsonObject,
+                                                    )
+                                                }.getOrNull()
+                                                detail?.let { segment.segmentIndex to it }
+                                            }
+                                        }.toMap()
+                                        com.elymbot.android.data.MessageHistoryContent.encode(
+                                            message, details,
+                                            com.elymbot.android.data.MessageHistoryContent.referenceInboxId(currentInbox.normalizedRouteJson),
+                                            queuedMedia.filter { it.projectionStatus == INBOUND_SEGMENT_TOO_LARGE }
+                                                .mapTo(mutableSetOf()) { it.segmentIndex },
+                                        )
+                                    },
                                 ),
                             )
-                            images.forEach { image ->
+                            attachments.forEach { attachment ->
                                 repository.database.attachmentDao().insert(
                                     AttachmentEntity(
-                                        id = "${currentInbox.id}:${image.segmentIndex}",
+                                        id = "${currentInbox.id}:${attachment.segmentIndex}",
                                         messageId = userMessageId,
-                                        privatePath = requireNotNull(image.privatePath),
-                                        mediaType = requireNotNull(image.mediaType),
-                                        byteSize = requireNotNull(image.byteSize),
+                                        privatePath = requireNotNull(attachment.privatePath),
+                                        mediaType = requireNotNull(attachment.mediaType),
+                                        byteSize = requireNotNull(attachment.byteSize),
                                     ),
                                 )
                             }
@@ -5755,7 +5938,7 @@ class ElymBotSessionService internal constructor(
                             check(routes.markRunning(item.id, sequence, startedAt) == 1)
                             repository.database.conversationDao().update(
                                 current.copy(
-                                    title = current.title ?: firstTurnTitle(currentInbox.text, hasImage = images.isNotEmpty()),
+                                    title = current.title ?: firstTurnTitle(currentInbox.text, hasImage = attachments.any { it.kind == INBOUND_SEGMENT_IMAGE }),
                                     nextTurnSequence = sequence + 1,
                                     unread = viewedSessionId.value != sessionId,
                                     lastActivityAt = startedAt,
@@ -5766,7 +5949,7 @@ class ElymBotSessionService internal constructor(
                                 userMessageId,
                                 PersonaPrompt(persona.id, persona.name, persona.prompt),
                                 current.kind,
-                                images.mapNotNull { it.privatePath }.distinct(),
+                                attachments.mapNotNull { it.privatePath }.distinct(),
                             )
                         }
                     }
@@ -6025,14 +6208,25 @@ class ElymBotSessionService internal constructor(
     )
 
     private suspend fun platformContextChatMessage(row: PlatformInboundInboxEntity): ChatMessage {
-        val imagePath = repository.database.platformRouteDao().inboundSegments(row.id)
-            .firstOrNull { it.kind == INBOUND_SEGMENT_IMAGE && it.privatePath != null }?.privatePath
+        val segments = repository.database.platformRouteDao().inboundSegments(row.id)
+        val message = row.normalizedMessage(segments)
+        val parts = platformDisplayParts(row, segments, false)
+        val inline = platformDisplayParts(row, segments, true)
+        val reference = message?.reference?.let {
+            chatReference(row.sessionId, row.visibilityScopeId, it,
+                com.elymbot.android.data.MessageHistoryContent.referenceInboxId(row.normalizedRouteJson))
+        }
+        val shownReference = if (inline.isNotEmpty()) {
+            ChatMessageReference(message?.reference?.messageId ?: "inline:${row.id}", reference?.author,
+                inline.filterIsInstance<ChatDisplayPart.Text>().joinToString("") { it.text }.takeIf(String::isNotBlank), inline)
+        } else reference
         return ChatMessage(
             id = "platform-context:${row.id}",
-            text = row.text,
+            text = if (message == null) row.text else parts.filterIsInstance<ChatDisplayPart.Text>().joinToString("") { it.text },
             assistant = false,
             author = row.actorId,
-            image = repository.assets.uri(imagePath),
+            parts = parts,
+            reference = shownReference,
             timestampEpochMillis = row.receivedAtEpochMillis,
         )
     }
@@ -6192,16 +6386,15 @@ class ElymBotSessionService internal constructor(
         val type = segment.mediaType?.takeIf { it.startsWith("image/", ignoreCase = true) } ?: return null
         val size = segment.byteSize ?: return null
         if (size !in 1..MAX_HISTORY_IMAGE_BYTES) return null
-        return withContext(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                val file = repository.assets.file(path)
-                if (file.length() != size || file.length() > MAX_HISTORY_IMAGE_BYTES) null
-                else ModelContentPart.Image(file.inputStream().use { it.readBytes() }, type)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                null
+        return try {
+            repository.assets.withAssetInput(path, MAX_HISTORY_IMAGE_BYTES) { input ->
+                val bytes = input.readBytes()
+                if (bytes.size.toLong() != size) null else ModelContentPart.Image(bytes, type)
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -6290,7 +6483,41 @@ class ElymBotSessionService internal constructor(
         runCatching { AgentMessageJson.decode(Json.parseToJsonElement(it).jsonObject) }.getOrNull()
     }
 
-    private suspend fun startTurn(sessionId: String, text: String, image: Uri?) {
+    private data class SelectedChatReference(val reference: MessageReference, val inboxId: String? = null)
+
+    /** A missing normalized message is accepted only when host records identify a local App turn. */
+    private suspend fun isLocalAppHistory(message: SessionHistoryMessage, sessionId: String): Boolean {
+        if (message.sessionId != sessionId || !message.historyVisible || message.scheduledTaskId != null ||
+            message.visibilityScopeId != null || message.role == MESSAGE_ROLE_USER &&
+            (message.author != null || message.messageIndex != 0)) return false
+        if (repository.database.platformRouteDao().getTurnRoute(sessionId, message.turnSequence) != null ||
+            repository.database.scheduledTaskRunInboxDao().getForTurn(sessionId, message.turnSequence) != null) return false
+        val encoded = message.normalizedMessageJson ?: return message.role == MESSAGE_ROLE_USER &&
+            message.author == null && message.messageIndex == 0
+        val decoded = runCatching { MessageHistoryContent.decode(encoded).first }.getOrNull() ?: return false
+        return decoded.origin == appReplyMediaRoute(sessionId) && decoded.target == null
+    }
+
+    private suspend fun selectedChatReference(sessionId: String, messageId: String): SelectedChatReference? {
+        val contextId = messageId.takeIf { it.startsWith("platform-context:") }?.removePrefix("platform-context:")
+        val stored = if (contextId == null) historyStore.message(sessionId, messageId) else null
+        val inbox = if (contextId != null) repository.database.platformRouteDao().inboundById(contextId)
+        else stored?.takeIf { it.role == MESSAGE_ROLE_USER }?.let {
+            repository.database.platformRouteDao().getTriggeredInboundForTurn(sessionId, it.turnSequence)
+        }?.takeIf { stored?.id == stableHistoryMessageId("platform-inbound:${it.id}") }
+        if (inbox != null && inbox.sessionId == sessionId) {
+            val origin = inbox.normalizedMessage(emptyList())?.origin ?: return null
+            if (inbox.visibilityScopeId != null || stored != null && stored.decodedContent()?.first?.origin != origin) return null
+            return SelectedChatReference(MessageReference(origin, inbox.messageId), inbox.id)
+        }
+        if (stored == null || contextId != null) return null
+        val route = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID)
+        if (!isLocalAppHistory(stored, sessionId)) return null
+        return SelectedChatReference(MessageReference(route, stored.id))
+    }
+
+    private suspend fun startTurn(sessionId: String, parts: List<ChatInputPart>, replyToMessageId: String?) {
+        val text = parts.filterIsInstance<ChatInputPart.Text>().joinToString("") { it.text }
         sessionLock(sessionId).withLock {
             ensureNoActiveCompactionLocked(sessionId)
             repository.reconcileHistoryProjectionOutbox(sessionId)
@@ -6299,20 +6526,51 @@ class ElymBotSessionService internal constructor(
             val session = repository.database.conversationDao().get(sessionId) ?: fail(UiIssue.InvalidInput)
             val active = activeExecutions[sessionId]
             if (active != null) {
-                if (image != null) fail(UiIssue.InvalidInput)
+                if (parts.any { it is ChatInputPart.Attachment } || replyToMessageId != null) fail(UiIssue.InvalidInput)
                 submitAppAnswerLocked(active, text)
                 return@withLock
             }
             if (repository.database.turnDao().isRunning(sessionId)) fail(UiIssue.Busy)
-            var importedPath: String? = null
-            var importedLease: AssetReferenceLease? = null
+            val imported = linkedMapOf<Int, com.elymbot.android.data.StoredAsset>()
             var persistedTurn: TurnEntity? = null
             var unlaunchedTurnFinalized = false
             try {
-                val asset = image?.let {
-                    repository.assets.import(it).also { copied ->
-                        importedPath = copied.relativePath
-                        importedLease = copied.referenceLease
+                val selectedReference = replyToMessageId?.let {
+                    selectedChatReference(sessionId, it) ?: fail(UiIssue.InvalidInput)
+                }
+                var remaining = MediaProcessingLimits.ATTACHMENT_TOTAL_BYTES
+                var remainingImages = MediaProcessingLimits.IMAGE_TOTAL_BYTES
+                parts.forEachIndexed { index, part ->
+                    if (part is ChatInputPart.Attachment) {
+                        val max = minOf(remaining, when (part.kind) {
+                            ChatMediaKind.IMAGE -> minOf(MediaProcessingLimits.IMAGE_BYTES, remainingImages)
+                            ChatMediaKind.VOICE, ChatMediaKind.AUDIO, ChatMediaKind.VIDEO -> MediaProcessingLimits.AV_BYTES
+                            ChatMediaKind.FILE -> MediaProcessingLimits.FILE_BYTES
+                        })
+                        val rejection = when {
+                            max == remaining -> com.elymbot.android.ui.ChatMediaInputRejection.TotalAttachmentSizeExceeded
+                            part.kind == ChatMediaKind.IMAGE && max == remainingImages ->
+                                com.elymbot.android.ui.ChatMediaInputRejection.ImageTotalSizeExceeded
+                            part.kind == ChatMediaKind.IMAGE -> com.elymbot.android.ui.ChatMediaInputRejection.SingleImageSizeExceeded
+                            part.kind == ChatMediaKind.FILE -> com.elymbot.android.ui.ChatMediaInputRejection.SingleFileSizeExceeded
+                            else -> com.elymbot.android.ui.ChatMediaInputRejection.SingleAudioVideoSizeExceeded
+                        }
+                        if (max <= 0) throw com.elymbot.android.ui.ChatMediaLimitException(rejection)
+                        val asset = try {
+                            repository.assets.import(part.uri, sessionId, max)
+                        } catch (_: com.elymbot.android.data.AssetTooLargeException) {
+                            throw com.elymbot.android.ui.ChatMediaLimitException(rejection)
+                        }
+                        imported[index] = asset
+                        val expected = when (part.kind) {
+                            ChatMediaKind.IMAGE -> "image/"
+                            ChatMediaKind.VOICE, ChatMediaKind.AUDIO -> "audio/"
+                            ChatMediaKind.VIDEO -> "video/"
+                            ChatMediaKind.FILE -> null
+                        }
+                        if (expected != null && !asset.mediaType.startsWith(expected, true)) fail(UiIssue.InvalidInput)
+                        remaining -= asset.byteSize
+                        if (part.kind == ChatMediaKind.IMAGE) remainingImages -= asset.byteSize
                     }
                 }
                 val executionId = UUID.randomUUID().toString()
@@ -6363,6 +6621,33 @@ class ElymBotSessionService internal constructor(
                     )
                     repository.database.turnDao().insert(turn)
                     val messageIndex = repository.database.messageDao().nextIndex(current.id, sequence)
+                    val origin = MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID)
+                    val segments = parts.mapIndexed { index, part ->
+                        when (part) {
+                            is ChatInputPart.Text -> AgentMessageSegment.Text(part.text)
+                            is ChatInputPart.Attachment -> {
+                                val stored = imported.getValue(index)
+                                val resource = MediaResourceReference(
+                                    resourceId = "$userMessageId:$index",
+                                    mediaType = stored.mediaType,
+                                    displayName = stored.displayName,
+                                    sizeBytes = stored.byteSize,
+                                    scope = origin,
+                                )
+                                when (part.kind) {
+                                    ChatMediaKind.IMAGE -> AgentMessageSegment.Image(resource)
+                                    ChatMediaKind.VOICE, ChatMediaKind.AUDIO -> AgentMessageSegment.Audio(resource)
+                                    ChatMediaKind.VIDEO -> AgentMessageSegment.Video(resource)
+                                    ChatMediaKind.FILE -> AgentMessageSegment.File(resource)
+                                }
+                            }
+                        }
+                    }
+                    val details = parts.mapIndexedNotNull { index, part ->
+                        if (part is ChatInputPart.Attachment && part.kind == ChatMediaKind.VOICE) {
+                            index to com.elymbot.core.contract.PlatformSegmentDetails(voice = true)
+                        } else null
+                    }.toMap()
                     repository.database.messageDao().insert(
                         MessageEntity(
                             id = userMessageId,
@@ -6374,12 +6659,16 @@ class ElymBotSessionService internal constructor(
                             category = MESSAGE_CATEGORY_OUTBOX,
                             status = null,
                             author = null,
+                            normalizedMessageJson = com.elymbot.android.data.MessageHistoryContent.encode(
+                                AgentMessage(userMessageId, now, origin, reference = selectedReference?.reference, segments = segments),
+                                details, selectedReference?.inboxId,
+                            ),
                         ),
                     )
-                    asset?.let { stored ->
+                    imported.forEach { (index, stored) ->
                         repository.database.attachmentDao().insert(
                             AttachmentEntity(
-                                id = UUID.randomUUID().toString(),
+                                id = "$userMessageId:$index",
                                 messageId = userMessageId,
                                 privatePath = stored.relativePath,
                                 mediaType = stored.mediaType,
@@ -6388,7 +6677,7 @@ class ElymBotSessionService internal constructor(
                         )
                     }
                     val title = if (current.kind == SESSION_KIND_DEDICATED && current.title == null) {
-                        firstTurnTitle(text, image != null)
+                        firstTurnTitle(text, imported.isNotEmpty())
                     } else {
                         current.title
                     }
@@ -6408,9 +6697,8 @@ class ElymBotSessionService internal constructor(
                     )
                 }
                 persistedTurn = prepared.turn
-                importedLease?.close()
-                importedLease = null
-                importedPath = null
+                imported.values.forEach { it.referenceLease?.close() }
+                imported.clear()
 
                 try {
                     repository.reconcileHistoryProjectionOutbox(sessionId)
@@ -6497,15 +6785,14 @@ class ElymBotSessionService internal constructor(
             } catch (failure: Throwable) {
                 if (failure is CancellationException && unlaunchedTurnFinalized) throw failure
                 val savedTurn = persistedTurn
-                importedLease?.close()
+                val paths = imported.values.map { it.relativePath }
                 if (savedTurn == null) {
-                    repository.assets.delete(importedPath)
+                    withContext(NonCancellable) { imported.values.forEach { repository.assets.discardImport(it) } }
                 } else {
+                    imported.values.forEach { it.referenceLease?.close() }
                     if (!unlaunchedTurnFinalized) {
                         markUnlaunchedTurnInterrupted(savedTurn)
-                        if (importedPath != null) {
-                            repository.cleanupUnreferencedAssets(listOf(importedPath))
-                        }
+                        withContext(NonCancellable) { repository.cleanupUnreferencedAssets(paths) }
                     }
                 }
                 if (savedTurn == null || failure is CancellationException || failure !is Exception) throw failure
@@ -7129,8 +7416,14 @@ class ElymBotSessionService internal constructor(
                 ?: requireNotNull(message.messageId)
             val user = requireNotNull(historyStore.message(key.sessionId, userId))
             check(user.turnSequence == key.turnSequence && user.role == MESSAGE_ROLE_USER)
-            check(input.inputParts.filterIsInstance<com.elymbot.android.data.SessionContinuationInputPart.Image>()
-                .map { it.resourceId }.sorted() == user.attachments.map { it.privatePath }.sorted())
+            val allowedPaths = continuationAttachmentPaths(key.sessionId, user, slot.platformInboxId)
+            val inputPaths = input.inputParts.mapNotNull { part -> when (part) {
+                is SessionContinuationInputPart.Text -> null
+                is SessionContinuationInputPart.Image -> part.resourceId
+                is SessionContinuationInputPart.Frame -> part.resourceId
+            } }
+            check(inputPaths.all { it in allowedPaths })
+            for (path in inputPaths.distinct()) check(repository.assets.isAvailable(path)) { "Input attachment is unavailable" }
             val scheduled = repository.database.scheduledTaskRunInboxDao().getForTurn(key.sessionId, key.turnSequence)
             var scheduledRun: ScheduledTaskRunRequest? = null
             val initiator: AgentTurnInitiator?
@@ -7174,7 +7467,7 @@ class ElymBotSessionService internal constructor(
             } else {
                 val expected = AgentTurnInitiator(MessageRoute(APP_CHANNEL_ID, key.sessionId, actorId = APP_USER_ID), userId)
                 check(checkpoint.turnInitiator == expected && message.origin == expected.route &&
-                    message.target == null && message.reference == null)
+                    message.target == null && (message.reference == null || user.decodedContent()?.first == message))
                 val main = repository.database.conversationDao().getMain()
                 val trustedMain = repository.database.conversationDao().countMain() == 1 &&
                     key.sessionId == MAIN_SESSION_ID && session.kind == SESSION_KIND_MAIN && session.mainKey == MAIN_SESSION_ID &&
@@ -7344,6 +7637,297 @@ class ElymBotSessionService internal constructor(
             )
         } == true
 
+    private fun SessionHistoryMessage.projectionSource(fallbackOrigin: MessageRoute): InputProjectionSource {
+        val content = decodedContent()
+        if (content != null) {
+            val indexed = attachments.mapNotNull { attachment ->
+                attachment.id.substringAfterLast(':').toIntOrNull()?.let { it to attachment }
+            }.toMap()
+            return InputProjectionSource(content.first, content.second, indexed, MessageHistoryContent.tooLargeIndices(normalizedMessageJson))
+        }
+        val indexed = mutableMapOf<Int, com.elymbot.android.data.SessionHistoryAttachment>()
+        val segments = buildList {
+            if (text.isNotEmpty()) add(AgentMessageSegment.Text(text))
+            for (attachment in attachments) {
+                indexed[size] = attachment
+                val resource = MediaResourceReference(attachment.id, attachment.mediaType, sizeBytes = attachment.byteSize)
+                add(when (mediaKind(attachment.mediaType)) {
+                    ChatMediaKind.IMAGE -> AgentMessageSegment.Image(resource)
+                    ChatMediaKind.AUDIO, ChatMediaKind.VOICE -> AgentMessageSegment.Audio(resource)
+                    ChatMediaKind.VIDEO -> AgentMessageSegment.Video(resource)
+                    ChatMediaKind.FILE -> AgentMessageSegment.File(resource)
+                })
+            }
+        }
+        return InputProjectionSource(AgentMessage(id, origin = fallbackOrigin, segments = segments), emptyMap(), indexed)
+    }
+
+    private suspend fun continuationAttachmentPaths(
+        sessionId: String,
+        user: SessionHistoryMessage,
+        platformInboxId: String?,
+    ): Set<String> {
+        val paths = user.attachments.mapTo(mutableSetOf()) { it.privatePath }
+        val reference = user.decodedContent()?.first?.reference ?: return paths
+        val route = reference.route
+        val identity = route.installationIdentity
+        if (identity == null) {
+            if (platformInboxId == null && route == MessageRoute(APP_CHANNEL_ID, sessionId, actorId = APP_USER_ID)) {
+                historyStore.message(sessionId, reference.messageId)?.takeIf { isLocalAppHistory(it, sessionId) }
+                    ?.attachments?.mapTo(paths) { it.privatePath }
+            }
+            return paths
+        }
+        val id = com.elymbot.android.data.MessageHistoryContent.referenceInboxId(user.normalizedMessageJson) ?: return paths
+        val routes = repository.database.platformRouteDao()
+        val original = routes.inboundById(id) ?: return paths
+        val origin = original.normalizedMessage(emptyList())?.origin ?: return paths
+        if (original.sessionId != sessionId || original.pluginId != identity.pluginId ||
+            original.installationInstanceId != identity.instanceId || original.messageId != reference.messageId ||
+            original.visibilityScopeId != user.visibilityScopeId || !matchesReferenceRoute(route, origin)) return paths
+        if (platformInboxId != null) {
+            val trigger = routes.inboundById(platformInboxId) ?: return paths
+            val triggerOrigin = trigger.normalizedMessage(emptyList())?.origin ?: return paths
+            if (original.visibilityScopeId != trigger.visibilityScopeId ||
+                route.copy(actorId = null) != triggerOrigin.copy(actorId = null)) return paths
+        }
+        val stored = historyStore.message(sessionId, stableHistoryMessageId("platform-inbound:${original.id}"))
+        if (stored != null) stored.attachments.mapTo(paths) { it.privatePath }
+        else routes.inboundSegments(id).mapNotNullTo(paths) { it.privatePath }
+        return paths
+    }
+
+    private suspend fun replyMediaSubmissionAuthorized(key: AgentExecutionKey): Boolean {
+        val execution = activeExecutions[key.sessionId] ?: return false
+        if (execution.executionKey() != key || execution.scheduledRun != null) return false
+        if (execution.platformInboxId != null) return isAuthorizedAskUserPlatformTurn(execution, key)
+        if (repository.database.platformRouteDao().activeOwnerTakeover(key.sessionId, key.turnSequence, key.executionId, key.attemptId) != null) return false
+        val expected = appReplyMediaRoute(key.sessionId)
+        return execution.turnInitiator?.route == expected &&
+            execution.turnInitiator?.messageId == execution.userMessageId
+    }
+
+    private suspend fun replyMediaCandidatesForExecution(key: AgentExecutionKey): List<ReplyMediaCandidate> {
+        val candidates = replyMediaCandidatesForTurn(key.sessionId, key.turnSequence)
+        val execution = activeExecutions[key.sessionId] ?: return emptyList()
+        val inboxId = execution.platformInboxId ?: return candidates
+        val inbound = repository.database.platformRouteDao().inboundById(inboxId) ?: return emptyList()
+        val target = inbound.normalizedMessage(emptyList())?.target ?: return emptyList()
+        val stable = target.installationIdentity ?: return emptyList()
+        val runtime = runtimePlatformIdentity(stable) ?: return emptyList()
+        return withActiveInboundPlatformHandle(runtime) { handle ->
+            if (handle !is PlatformMediaReplyHandle) return@withActiveInboundPlatformHandle emptyList()
+            val scene = handle.capabilities.scenes[target.scene] ?: return@withActiveInboundPlatformHandle emptyList()
+            if (!scene.send || !scene.reply) return@withActiveInboundPlatformHandle emptyList()
+            candidates.filter { candidate ->
+                val type = when (candidate.media.kind) {
+                    ReplyMediaKind.IMAGE -> PlatformSegmentType.IMAGE
+                    ReplyMediaKind.AUDIO -> PlatformSegmentType.AUDIO
+                    ReplyMediaKind.VIDEO -> PlatformSegmentType.VIDEO
+                    ReplyMediaKind.FILE -> PlatformSegmentType.FILE
+                }
+                type in scene.segmentTypes
+            }
+        }.orEmpty()
+    }
+
+    /** Reconstruct candidates from host history. No model-provided path or destination is accepted. */
+    private suspend fun replyMediaCandidatesForTurn(sessionId: String, turnSequence: Long): List<ReplyMediaCandidate> {
+        if (repository.database.scheduledTaskRunInboxDao().getForTurn(sessionId, turnSequence) != null) return emptyList()
+        val history = historyStore.messages(sessionId)
+        val current = history.singleOrNull {
+            it.turnSequence == turnSequence && it.messageIndex == 0 && it.role == MESSAGE_ROLE_USER && it.historyVisible
+        }
+            ?: return emptyList()
+        val content = current.decodedContent() ?: return emptyList()
+        val origin = content.first.origin
+        val routes = repository.database.platformRouteDao()
+        val inbound = routes.getTriggeredInboundForTurn(sessionId, turnSequence)
+        val target = if (inbound == null) {
+            if (origin != appReplyMediaRoute(sessionId) || content.first.messageId != current.id) return emptyList()
+            appReplyMediaRoute(sessionId)
+        } else {
+            if (current.id != stableHistoryMessageId("platform-inbound:${inbound.id}") ||
+                inbound.sessionId != sessionId || inbound.visibilityScopeId != current.visibilityScopeId) return emptyList()
+            val message = inbound.normalizedMessage(emptyList()) ?: return emptyList()
+            val destination = message.target ?: return emptyList()
+            if (message.origin != origin || origin.installationIdentity == null ||
+                destination.installationIdentity != origin.installationIdentity ||
+                destination.channelId != origin.channelId || destination.accountId != origin.accountId ||
+                destination.conversationId != origin.conversationId ||
+                destination.actorId != null && destination.actorId != origin.actorId ||
+                destination.scene != origin.scene || destination.contentId != origin.contentId ||
+                destination.threadId != origin.threadId) return emptyList()
+            destination
+        }
+        val source = current.projectionSource(origin)
+        val prose = currentUserProse(source, includeVoiceTranscript = true)
+        if (!requestsExistingMedia(prose)) return emptyList()
+        val prior = requestsPriorMedia(prose)
+        val result = mutableListOf<ReplyMediaCandidate>()
+        fun addCandidates(
+            messageId: String,
+            candidate: InputProjectionSource,
+            sourceKind: ReplyMediaSource,
+            inlineReference: Boolean = false,
+        ) {
+            if (candidate.message.origin != origin) return
+            for ((index, segment) in candidate.message.segments.withIndex()) {
+                if ((candidate.details[index]?.inlineQuote == true) != inlineReference) continue
+                if (inlineReference && segment.mediaResourceOrNull()?.scope != origin) continue
+                val attachment = candidate.attachments[index] ?: continue
+                val kind = when (segment) {
+                    is AgentMessageSegment.Image -> ReplyMediaKind.IMAGE
+                    is AgentMessageSegment.Audio -> {
+                        if (target.installationIdentity?.pluginId == WECHAT_PLATFORM_ID && candidate.details[index]?.voice == true) continue
+                        ReplyMediaKind.AUDIO
+                    }
+                    is AgentMessageSegment.Video -> ReplyMediaKind.VIDEO
+                    is AgentMessageSegment.File -> ReplyMediaKind.FILE
+                    else -> continue
+                }
+                val name = segment.mediaResourceOrNull()?.displayName
+                val hash = java.security.MessageDigest.getInstance("SHA-256").digest(
+                    listOf(sessionId, messageId, attachment.id, attachment.privatePath).joinToString("\u0000").toByteArray(Charsets.UTF_8),
+                ).joinToString("") { "%02x".format(it.toInt() and 255) }
+                val resource = MediaResourceReference("r_$hash", attachment.mediaType, name, attachment.byteSize, target)
+                result += ReplyMediaCandidate(ResolvedReplyMedia(resource, attachment, kind), sourceKind)
+            }
+        }
+        val explicitReference = Regex("引用|上面|这条消息|那条消息|(?i)\\b(?:quoted|referenced)\\b")
+            .containsMatchIn(unquotedRequestProse(prose))
+        val wantsReference = prior || explicitReference
+        if (!wantsReference) addCandidates(current.id, source, ReplyMediaSource.CURRENT)
+        if (result.isNotEmpty()) return result.distinctBy { it.media.resource.resourceId }.take(64)
+        val reference = content.first.reference
+        if (reference != null) {
+            if (inbound == null && reference.route == origin) {
+                val original = historyStore.message(sessionId, reference.messageId)
+                if (original != null && isLocalAppHistory(original, sessionId) && original.visibilityScopeId == current.visibilityScopeId &&
+                    original.turnSequence < turnSequence) addCandidates(original.id, original.projectionSource(origin), ReplyMediaSource.REFERENCE)
+            } else {
+                val id = MessageHistoryContent.referenceInboxId(current.normalizedMessageJson)
+                val original = id?.let { routes.inboundById(it) }
+                val originalMessage = original?.normalizedMessage(emptyList())
+                if (original != null && originalMessage != null && original.sessionId == sessionId &&
+                    original.visibilityScopeId == current.visibilityScopeId && original.messageId == reference.messageId &&
+                    originalMessage.origin == origin && matchesReferenceRoute(reference.route, originalMessage.origin)) {
+                    val stored = historyStore.message(sessionId, stableHistoryMessageId("platform-inbound:${original.id}"))
+                    if (stored != null && stored.turnSequence < turnSequence && stored.historyVisible) {
+                        addCandidates(stored.id, stored.projectionSource(origin), ReplyMediaSource.REFERENCE)
+                    } else if (stored == null) {
+                        val rows = routes.inboundSegments(original.id)
+                        val message = original.normalizedMessage(rows)
+                        if (message != null) {
+                            val details = rows.mapNotNull { row -> row.readDetails()?.let { row.segmentIndex to it } }.toMap()
+                            val attachments = rows.mapNotNull { row ->
+                                val path = row.privatePath ?: return@mapNotNull null
+                                val type = row.mediaType ?: return@mapNotNull null
+                                val size = row.byteSize ?: return@mapNotNull null
+                                row.segmentIndex to com.elymbot.android.data.SessionHistoryAttachment("${original.id}:${row.segmentIndex}", path, type, size)
+                            }.toMap()
+                            addCandidates(original.id, InputProjectionSource(message, details, attachments), ReplyMediaSource.REFERENCE)
+                        }
+                    }
+                }
+            }
+        }
+        if (reference == null && wantsReference && inbound?.pluginId == WECHAT_PLATFORM_ID &&
+            source.details.values.any { it.inlineQuote }) {
+            addCandidates(current.id, source, ReplyMediaSource.REFERENCE, inlineReference = true)
+        }
+        if (result.isNotEmpty()) return result.distinctBy { it.media.resource.resourceId }.take(64)
+        val unknownReference = source.message.segments.any {
+            it is AgentMessageSegment.Unknown && (it.kind.contains("reference", true) || it.kind.contains("quote", true))
+        }
+        if (reference != null || explicitReference || unknownReference || source.details.values.any { it.inlineQuote }) return emptyList()
+        val requestedKinds = buildSet {
+            if (Regex("图片|照片|原图|那张|这张|(?i)\\b(?:image|photo|picture)s?\\b").containsMatchIn(prose)) add(ReplyMediaKind.IMAGE)
+            if (Regex("视频|(?i)\\bvideos?\\b").containsMatchIn(prose)) add(ReplyMediaKind.VIDEO)
+            if (Regex("音频|语音|录音|(?i)\\b(?:audio|voice)s?\\b").containsMatchIn(prose)) add(ReplyMediaKind.AUDIO)
+            val fileProse = prose.replace(Regex("视频文件|音频文件|图片文件|照片文件"), "")
+            if (Regex("文件|文档|(?i)\\b(?:file|document)s?\\b").containsMatchIn(fileProse)) add(ReplyMediaKind.FILE)
+        }
+        val named = Regex("""[\p{L}\p{N}_-]+\.[A-Za-z0-9]{1,8}""").findAll(prose).map { it.value }.toList()
+        val recent = Regex("刚才|刚刚|上一|(?i)\\b(?:last|previous)\\b").containsMatchIn(prose)
+        val plural = Regex("这些|全部|所有|(?i)\\b(?:all|these)\\b").containsMatchIn(prose)
+        val matches = mutableListOf<ReplyMediaCandidate>()
+        for (previous in history.asReversed().take(200)) {
+            if (previous.turnSequence >= turnSequence || previous.messageIndex != 0 ||
+                previous.role != MESSAGE_ROLE_USER || !previous.historyVisible ||
+                previous.visibilityScopeId != current.visibilityScopeId) continue
+            if (inbound == null && !isLocalAppHistory(previous, sessionId)) continue
+            val previousOrigin = previous.decodedContent()?.first?.origin
+            if (previousOrigin != null && previousOrigin != origin || inbound != null && previousOrigin == null) continue
+            if (inbound != null) {
+                val sourceInbox = routes.getTriggeredInboundForTurn(sessionId, previous.turnSequence) ?: continue
+                if (previous.id != stableHistoryMessageId("platform-inbound:${sourceInbox.id}") ||
+                    sourceInbox.visibilityScopeId != current.visibilityScopeId ||
+                    sourceInbox.normalizedMessage(emptyList())?.target != target) continue
+            } else if (previous.decodedContent()?.first?.target != null) continue
+            val before = result.size
+            addCandidates(previous.id, previous.projectionSource(origin), ReplyMediaSource.HISTORY)
+            val found = result.drop(before).filter { candidate ->
+                (requestedKinds.isEmpty() || candidate.media.kind in requestedKinds) &&
+                    (named.isEmpty() || candidate.media.resource.displayName?.let { name ->
+                        named.any { it.equals(name, true) || it.endsWith(name, true) }
+                    } == true)
+            }
+            result.clear()
+            matches += found
+            if (matches.size > 64) return emptyList()
+            if (recent && found.isNotEmpty()) break
+        }
+        val unique = matches.distinctBy { it.media.resource.resourceId }
+        if (unique.size > 1 && !plural) return emptyList()
+        return unique.filter { repository.assets.isAvailable(it.media.attachment.privatePath) }
+    }
+
+    private suspend fun referencedProjectionSource(
+        execution: ActiveExecution,
+        user: SessionHistoryMessage,
+    ): InputProjectionSource? {
+        val content = user.decodedContent() ?: return null
+        val reference = content.first.reference ?: return null
+        val route = reference.route
+        if (route.installationIdentity == null) {
+            if (execution.platformInboxId != null || route != MessageRoute(APP_CHANNEL_ID, execution.sessionId, actorId = APP_USER_ID)) return null
+            val original = historyStore.message(execution.sessionId, reference.messageId) ?: return null
+            if (!isLocalAppHistory(original, execution.sessionId)) return null
+            return original.projectionSource(route)
+        }
+        val inboxId = com.elymbot.android.data.MessageHistoryContent.referenceInboxId(user.normalizedMessageJson) ?: return null
+        val routes = repository.database.platformRouteDao()
+        val original = routes.inboundById(inboxId) ?: return null
+        val segments = routes.inboundSegments(inboxId)
+        val message = original.normalizedMessage(segments) ?: return null
+        if (original.sessionId != execution.sessionId || original.messageId != reference.messageId ||
+            original.pluginId != route.installationIdentity?.pluginId ||
+            original.installationInstanceId != route.installationIdentity?.instanceId ||
+            original.visibilityScopeId != user.visibilityScopeId ||
+            !matchesReferenceRoute(route, message.origin)) return null
+        if (execution.platformInboxId != null) {
+            val trigger = routes.inboundById(execution.platformInboxId) ?: return null
+            val triggerRoute = trigger.normalizedMessage(emptyList())?.origin ?: return null
+            if (original.visibilityScopeId != trigger.visibilityScopeId ||
+                route.copy(actorId = null) != triggerRoute.copy(actorId = null)) return null
+            if (!isAuthorizedAskUserPlatformTurn(execution, execution.executionKey())) return null
+        }
+        val stored = historyStore.message(execution.sessionId, stableHistoryMessageId("platform-inbound:${original.id}"))
+        if (stored != null) return stored.projectionSource(message.origin)
+        val details = segments.mapNotNull { segment -> segment.readDetails()?.let { segment.segmentIndex to it } }.toMap()
+        val attachments = segments.mapNotNull { segment ->
+            val path = segment.privatePath ?: return@mapNotNull null
+            val type = segment.mediaType ?: return@mapNotNull null
+            val size = segment.byteSize ?: return@mapNotNull null
+            segment.segmentIndex to com.elymbot.android.data.SessionHistoryAttachment(
+                "${original.id}:${segment.segmentIndex}", path, type, size,
+            )
+        }.toMap()
+        return InputProjectionSource(message, details, attachments,
+            segments.filter { it.projectionStatus == INBOUND_SEGMENT_TOO_LARGE }.mapTo(mutableSetOf()) { it.segmentIndex })
+    }
+
     private suspend fun runTurn(execution: ActiveExecution) {
         var terminalStatus: String? = null
         var failureKind: String? = null
@@ -7360,69 +7944,51 @@ class ElymBotSessionService internal constructor(
             }
             val user = historyStore.message(execution.sessionId, execution.userMessageId)
                 ?: throw IllegalStateException("Turn input is unavailable")
-            if (user.attachments.any { !it.mediaType.startsWith("image/") }) {
-                throw IllegalArgumentException("Unsupported attachment type")
-            }
             val normalizedInbox = execution.platformInboxId?.let { repository.database.platformRouteDao().inboundById(it) }
             val normalizedPlatformSegments = execution.platformInboxId
                 ?.let { repository.database.platformRouteDao().inboundSegments(it) }.orEmpty()
-            val normalizedMessage = normalizedInbox?.normalizedMessage(normalizedPlatformSegments)
-            val quotedReference = normalizedMessage?.reference
-            val normalizedOrigin = normalizedMessage?.origin
-            val quoted = if (normalizedInbox?.pluginId == WECHAT_PLATFORM_ID && quotedReference != null &&
-                normalizedOrigin != null && quotedReference.route.copy(actorId = normalizedOrigin.actorId) == normalizedOrigin
-            ) {
-                repository.database.platformRouteDao().getInbound(
-                    normalizedInbox.pluginId, normalizedInbox.channelId, normalizedInbox.accountId,
-                    normalizedInbox.conversationId, quotedReference.messageId,
-                )?.takeIf {
-                    it.installationInstanceId == normalizedInbox.installationInstanceId &&
-                        it.sessionId == execution.sessionId && it.actorId == normalizedInbox.actorId
-                }?.let { historyStore.message(execution.sessionId, stableHistoryMessageId("platform-inbound:${it.id}")) }
-            } else null
-            val (primary, vision) = if (execution.restoredInput != null || user.attachments.isEmpty() && quoted?.attachments.isNullOrEmpty()) {
+            val normalizedMessage = user.decodedContent()?.first ?: normalizedInbox?.normalizedMessage(normalizedPlatformSegments)
+            val origin = normalizedMessage?.origin ?: MessageRoute(APP_CHANNEL_ID, execution.sessionId, actorId = APP_USER_ID)
+            val currentSource = user.projectionSource(origin)
+            val quoted = if (execution.restoredInput == null) referencedProjectionSource(execution, user) else null
+            val sources = listOfNotNull(quoted, currentSource)
+            val hasImages = sources.any { source -> source.message.segments.any { it is AgentMessageSegment.Image } }
+            val hasDerived = sources.any { source -> source.message.segments.any {
+                it is AgentMessageSegment.Video || it is AgentMessageSegment.File
+            } }
+            val models = if (execution.restoredInput != null || !hasImages && !hasDerived) {
                 execution.snapshot.primary to execution.snapshot.vision
-            } else {
-                resolveVisionModels(execution)
-            }
-            val orderedImagePaths = mutableListOf<String>()
-            val content = buildList {
-                if (normalizedInbox?.pluginId == WECHAT_PLATFORM_ID && quotedReference != null) {
-                    if (quoted == null) {
-                        add(ModelContentPart.Text("[Referenced message unavailable]"))
-                    } else {
-                        if (quoted.text.isNotBlank()) add(ModelContentPart.Text("[Referenced message]\n${quoted.text}"))
-                        quoted.attachments.forEach { attachment ->
-                            val bytes = runCatching { repository.assets.file(attachment.privatePath).readBytes() }.getOrNull()
-                            if (bytes == null) add(ModelContentPart.Text("[Referenced image unavailable]")) else {
-                                orderedImagePaths += attachment.privatePath
-                                add(ModelContentPart.Image(bytes, attachment.mediaType))
-                            }
-                        }
-                    }
+            } else if (hasImages) resolveVisionModels(execution) else {
+                try {
+                    resolveVisionModels(execution)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    execution.snapshot.primary to null
                 }
-                if (normalizedMessage != null) {
-                    normalizedPlatformSegments.forEach { segment ->
-                        val attachment = if (segment.kind == INBOUND_SEGMENT_IMAGE) {
-                            user.attachments.firstOrNull { it.id == "${segment.inboxId}:${segment.segmentIndex}" }
-                        } else null
-                        if (attachment != null) {
-                            orderedImagePaths += attachment.privatePath
-                            add(ModelContentPart.Image(repository.assets.file(attachment.privatePath).readBytes(), attachment.mediaType))
-                        } else {
-                            platformSegmentToAgentMessageSegment(segment)?.let { add(ModelContentPart.Text(AgentMessageJson.describe(it))) }
-                        }
-                    }
-                } else {
-                    if (user.text.isNotEmpty()) add(ModelContentPart.Text(user.text))
-                    user.attachments.forEach { attachment ->
-                        orderedImagePaths += attachment.privatePath
-                        val bytes = repository.assets.file(attachment.privatePath).readBytes()
-                        add(ModelContentPart.Image(bytes, attachment.mediaType))
-                    }
-                }
-                if (isEmpty()) add(ModelContentPart.Text(user.text))
             }
+            val (primary, vision) = models
+            val derivedVision = primary.selection.capabilities.vision == CapabilityStatus.SUPPORTED ||
+                primary.selection.capabilities.vision == CapabilityStatus.UNSUPPORTED &&
+                vision?.selection?.capabilities?.vision == CapabilityStatus.SUPPORTED
+            suspend fun stillAuthorized(): Boolean = execution.platformInboxId == null ||
+                isAuthorizedAskUserPlatformTurn(execution, execution.executionKey())
+            val projection = ModelInputProjection(repository.assets, ::stillAuthorized, { bytes, format ->
+                (modelGateway as? ModelAudioTranscriber)?.transcribe(primary.selection.reference, bytes, format)
+            }, derivedVision)
+            if (execution.restoredInput == null) {
+                val rangeText = currentUserProse(currentSource)
+                if (quoted != null) {
+                    projection.append(quoted, true, rangeText)
+                    projection.parts += ModelContentPart.Text("\n[Current message]\n")
+                }
+                else if (normalizedMessage?.reference != null && currentSource.details.values.none { it.inlineQuote }) {
+                    projection.parts += ModelContentPart.Text("[Referenced message unavailable]\n[Current message]\n")
+                }
+                projection.append(currentSource, false, rangeText, includeInlineQuote = quoted == null)
+                check(stillAuthorized()) { "Input authorization changed" }
+            }
+            val content = projection.parts.ifEmpty { mutableListOf(ModelContentPart.Text(user.text)) }
             val platformRoute = repository.database.platformRouteDao().getTurnRoute(
                 execution.sessionId,
                 execution.turnSequence,
@@ -7437,6 +8003,30 @@ class ElymBotSessionService internal constructor(
             val requestToolRegistrations = observeScheduledTaskMutations(modelPluginRegistrations).toMutableList()
             if (timeAwarenessForTurn) requestToolRegistrations += ToolRegistration(CurrentTimeToolSource())
             val supplemental = historyContextForExecution(execution)
+            val restoredFrames = mutableMapOf<SessionContinuationInputPart.Frame, ByteArray>()
+            val frameGroups = execution.restoredInput?.inputParts
+                ?.filterIsInstance<SessionContinuationInputPart.Frame>()?.groupBy { it.resourceId }.orEmpty()
+            for ((path, frames) in frameGroups) {
+                check(stillAuthorized()) { "Input authorization changed" }
+                val limit = if (frames.all { it.page != null }) MediaProcessingLimits.FILE_BYTES else MediaProcessingLimits.AV_BYTES
+                repository.assets.withAssetFile(path, limit) { file ->
+                    for (frame in frames.distinct()) {
+                        val result = SharedMediaProcessor.readFrame(file, frame.timeMs, frame.page, ::stillAuthorized)
+                            ?: error("Frame is unavailable")
+                        check(result.mediaType == frame.mediaType && stillAuthorized()) { "Frame is unavailable" }
+                        restoredFrames[frame] = result.bytes
+                    }
+                }
+            }
+            val currentInput = execution.restoredInput?.restoreCurrentInput(
+                loadFrame = { frame -> restoredFrames[frame] ?: error("Frame is unavailable") },
+                loadImage = { path ->
+                    check(stillAuthorized()) { "Input authorization changed" }
+                    repository.assets.withAssetInput(path, MediaProcessingLimits.IMAGE_BYTES) { it.readBytes() }
+                },
+            ) ?: execution.scheduledRun?.let { scheduledRun ->
+                scheduledTaskCurrentInput(scheduledRun.origin, content)
+            } ?: ModelMessage(ModelRole.USER, content)
             val request = AgentRequest(
                 sessionId = execution.sessionId,
                 executionId = execution.executionId,
@@ -7446,13 +8036,9 @@ class ElymBotSessionService internal constructor(
                 persona = execution.persona,
                 primaryModel = primary.selection,
                 visionModel = vision?.selection,
-                currentInput = execution.restoredInput?.restoreCurrentInput { path ->
-                    repository.assets.file(path).readBytes()
-                } ?: execution.scheduledRun?.let { scheduledRun ->
-                    scheduledTaskCurrentInput(scheduledRun.origin, content)
-                } ?: ModelMessage(ModelRole.USER, content),
+                currentInput = currentInput,
                 contextAccessProvider = com.elymbot.core.contract.AgentContextAccessProvider { key ->
-                    platformContextAccess(execution, key, ModelMessage(ModelRole.USER, content))
+                    platformContextAccess(execution, key, currentInput)
                 },
                 toolScope = if (execution.sessionKind == SESSION_KIND_MAIN) ToolScope.MAIN_SESSION else ToolScope.PERSONA_SESSION,
                 toolSources = toolSources(),
@@ -7493,6 +8079,7 @@ class ElymBotSessionService internal constructor(
                     isPlatformTurn = execution.platformInboxId != null,
                     platformExecutionKey = execution.executionKey(),
                     authorizePlatform = { key -> isAuthorizedAskUserPlatformTurn(execution, key) },
+                    authorizeAppMedia = ::replyMediaSubmissionAuthorized,
                 ),
                 supplementalContext = supplemental.contexts,
                 localTimeZoneId = if (execution.restoredInput != null) execution.restoredInput.localTimeZoneId
@@ -7502,10 +8089,22 @@ class ElymBotSessionService internal constructor(
                 isScheduledTurn = execution.scheduledRun != null,
             )
             var finished: AgentEvent.Finished? = null
-            val imagePaths = execution.restoredInput?.inputParts
-                ?.filterIsInstance<com.elymbot.android.data.SessionContinuationInputPart.Image>()
-                ?.map { it.resourceId } ?: orderedImagePaths
-            repository.continuationStore.register(request, imagePaths, execution.platformInboxId, supplemental.inboxIds)
+            val imagePaths = mutableListOf<String>()
+            val frameSources = mutableMapOf<Int, com.elymbot.android.data.SessionFrameSource>()
+            if (execution.restoredInput != null) {
+                for (part in execution.restoredInput.inputParts) when (part) {
+                    is SessionContinuationInputPart.Text -> Unit
+                    is SessionContinuationInputPart.Image -> imagePaths += part.resourceId
+                    is SessionContinuationInputPart.Frame -> {
+                        frameSources[imagePaths.size] = com.elymbot.android.data.SessionFrameSource(part.resourceId, part.timeMs, part.page)
+                        imagePaths += part.resourceId
+                    }
+                }
+            } else {
+                imagePaths += projection.imagePaths
+                frameSources += projection.frameSources
+            }
+            repository.continuationStore.register(request, imagePaths, execution.platformInboxId, supplemental.inboxIds, frameSources)
             val events = if (execution.restoredInput != null) {
                 (agentRuntime as? AgentRuntimeContinuation)?.resume(request)
                     ?: throw IllegalStateException("Continuation runtime is unavailable")
@@ -7961,10 +8560,31 @@ class ElymBotSessionService internal constructor(
     private suspend fun releaseDueAppTranscript(item: PendingAppTranscriptDelivery) {
         while (true) {
             awaitCompactionFinished(item.sessionId)
+            ensureSessionHistoryReady(item.sessionId)
+            val message = repository.database.messageDao().get(item.delivery.messageId)
+            val payload = message?.normalizedMessageJson
+            val content = payload?.let { runCatching { MessageHistoryContent.decode(it).first }.getOrNull() }
+            val media = content?.segments?.mapNotNull { it.mediaResourceOrNull() }.orEmpty()
+            val mediaValid = if (media.isEmpty()) true else {
+                val candidates = replyMediaCandidatesForTurn(item.sessionId, item.turnSequence)
+                val route = appReplyMediaRoute(item.sessionId)
+                val valid = content != null && content.origin == route && content.target == null &&
+                    media.all { resource -> resource.scope == route && candidates.any { it.media.resource == resource } }
+                val paths = if (valid) candidates.filter { it.media.resource in media }.map { it.media.attachment.privatePath }.distinct()
+                    else emptyList()
+                valid && paths.isNotEmpty() && paths.all { repository.assets.isAvailable(it) }
+            }
             var retryAfterCompaction = false
             sessionLock(item.sessionId).withLock {
                 if (isCompactionActive(item.sessionId)) {
                     retryAfterCompaction = true
+                    return@withLock
+                }
+                if (media.isNotEmpty() && (!mediaValid ||
+                        repository.database.messageDao().get(item.delivery.messageId)?.normalizedMessageJson != payload)) {
+                    repository.database.replyDeliveryDao().markPendingStale(
+                        item.delivery.id, "media-authorization-revoked", System.currentTimeMillis(),
+                    )
                     return@withLock
                 }
                 withContext(NonCancellable) {
@@ -8211,7 +8831,17 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun sendPlatformMessage(
         handle: PlatformPluginHandle, identity: ToolInstallationIdentity, message: PlatformOutboundMessage, contextMessageId: String?,
+        reader: PlatformOutboundMediaReader? = null,
     ): PlatformDeliveryResult {
+        if (message.segments.any { it.mediaResourceOrNull() != null }) {
+            val media = handle as? PlatformMediaReplyHandle
+                ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA, false)
+            val source = contextMessageId?.takeIf(String::isNotBlank)
+                ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false)
+            val access = reader ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false)
+            handle.capabilities.outboundRejection(message)?.let { return PlatformDeliveryResult.Failed(it, false) }
+            return media.sendMedia(message, source, access)
+        }
         if (identity.pluginId != WECHAT_PLATFORM_ID) return handle.send(message)
         val context = contextMessageId?.takeIf(String::isNotBlank)
             ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false)
@@ -8245,9 +8875,16 @@ class ElymBotSessionService internal constructor(
         var sendResult: PlatformDeliveryResult? = null
         val deliveredThroughActiveHandle = withActiveInboundPlatformHandle(identity) { platform ->
             val route = item.delivery.toMessageRoute() ?: return@withActiveInboundPlatformHandle false
-            val accountAuthorization = route.accountId?.let { platformAccountGate(platform.state.value.accountId, it) }
+            val state = platform.state.value
+            val accountAuthorization = route.accountId?.let { platformHistoryRestoreGate(state.phase, state.accountId, it) }
                 ?: PlatformAccountGate.ACCOUNT_CHANGED
             if (accountAuthorization == PlatformAccountGate.WAITING_FOR_ACCOUNT) {
+                if (state.phase in setOf(PlatformRuntimePhase.STOPPED, PlatformRuntimePhase.STOPPING) &&
+                    platformRuntimePreferences.getBoolean(platformStoppedKey(pluginId), false)) {
+                    markPlatformDeliveryStale(item, "platform-stopped")
+                    outcome = PlatformDispatchOutcome.PROCESSED
+                    return@withActiveInboundPlatformHandle true
+                }
                 outcome = PlatformDispatchOutcome.DEFERRED
                 return@withActiveInboundPlatformHandle false
             }
@@ -8262,11 +8899,10 @@ class ElymBotSessionService internal constructor(
 
 
             val saved = item.delivery.savedTargetMessage()
-            val reference = saved?.reference ?: repository.database.platformRouteDao()
-                .getTurnRoute(item.sessionId, item.turnSequence)
-                ?.toPlatformReplyReference()
-            val mentions = saved?.segments?.filterIsInstance<AgentMessageSegment.Mention>().orEmpty()
-            val contextMessageId = if (identity.pluginId == WECHAT_PLATFORM_ID) {
+            val reference = if (saved != null) saved.reference else repository.database.platformRouteDao()
+                .getTurnRoute(item.sessionId, item.turnSequence)?.toPlatformReplyReference()
+            val hasMedia = saved?.segments?.any { it.mediaResourceOrNull() != null } == true
+            val contextMessageId = if (identity.pluginId == WECHAT_PLATFORM_ID || hasMedia) {
                 val manualId = repository.database.replySubmissionDao().get(item.delivery.messageId)?.toolCallId
                     ?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
                 if (manualId != null) repository.database.platformRouteDao().inboundById(manualId)?.messageId
@@ -8337,11 +8973,36 @@ class ElymBotSessionService internal constructor(
             }
 
             sendResult = try {
+                val runtimeTarget = route.copy(installationIdentity = identity)
+                val segments = saved?.segments?.map { segment ->
+                    fun runtimeResource(resource: MediaResourceReference): MediaResourceReference {
+                        require(resource.scope == route) { "Media target changed" }
+                        return resource.copy(scope = runtimeTarget)
+                    }
+                    when (segment) {
+                        is AgentMessageSegment.Image -> segment.copy(resource = runtimeResource(segment.resource))
+                        is AgentMessageSegment.Audio -> segment.copy(resource = runtimeResource(segment.resource))
+                        is AgentMessageSegment.Video -> segment.copy(resource = runtimeResource(segment.resource))
+                        is AgentMessageSegment.File -> segment.copy(resource = runtimeResource(segment.resource))
+                        else -> segment
+                    }
+                } ?: listOf(AgentMessageSegment.Text(item.text))
+                val reader = if (!hasMedia) null else HostOutboundMediaReader(repository.assets, { resource ->
+                    if (resource.scope != runtimeTarget) null else {
+                        replyMediaCandidatesForTurn(item.sessionId, item.turnSequence).singleOrNull {
+                            it.media.resource == resource.copy(scope = route)
+                        }?.media?.attachment
+                    }
+                }) {
+                    val live = repository.database.replyDeliveryDao().get(item.delivery.id)
+                    live?.status == ReplyDeliveryStatus.SENDING.name && live.targetMessageJson == item.delivery.targetMessageJson &&
+                        isPlatformDeliveryStillAuthorized(item, identity, route, platform, scheduledRequest)
+                }
                 sendPlatformMessage(platform, identity, PlatformOutboundMessage(
-                        target = route.copy(installationIdentity = identity),
-                        segments = mentions + AgentMessageSegment.Text(item.text),
-                        reference = reference?.takeUnless { identity.pluginId == WECHAT_PLATFORM_ID }?.let { it.copy(route = it.route.copy(installationIdentity = identity)) },
-                    ), contextMessageId)
+                    target = runtimeTarget,
+                    segments = segments,
+                    reference = reference?.takeUnless { identity.pluginId == WECHAT_PLATFORM_ID }?.let { it.copy(route = it.route.copy(installationIdentity = identity)) },
+                ), contextMessageId, reader)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
                     val resolved = repository.database.replyDeliveryDao().resolveAttempt(
@@ -8720,7 +9381,7 @@ class ElymBotSessionService internal constructor(
             val submission = repository.database.replySubmissionDao().get(item.delivery.messageId)
             val manualId = submission?.toolCallId?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
             if (manualId != null) {
-                if (item.text.isBlank() || item.delivery.savedTargetMessage()?.segments?.any { it is AgentMessageSegment.Image } == true) return false
+                if (item.text.isBlank() || item.delivery.savedTargetMessage()?.segments?.any { it.mediaResourceOrNull() != null } == true) return false
                 val source = repository.database.platformRouteDao().inboundById(manualId) ?: return false
                 if (source.sessionId != item.sessionId || source.pluginId != stable.pluginId || source.installationInstanceId != stable.instanceId ||
                     !manualSourceAllowed(source, platform, stable)) return false
@@ -9314,7 +9975,7 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    private fun mergeCommandMessages(
+    private suspend fun mergeCommandMessages(
         stored: List<SessionHistoryMessage>,
         commandGroups: List<CommandMessageGroup>,
     ): MutableList<ChatMessage> {
@@ -9776,21 +10437,126 @@ class ElymBotSessionService internal constructor(
                     item.delivery.historyVisibilityGate)
         })
 
-    private fun SessionHistoryMessage.toChatMessage() = ChatMessage(
-        id = id,
-        text = text,
-        assistant = role == MESSAGE_ROLE_ASSISTANT,
-        author = author,
-        image = attachments.firstOrNull()?.let { repository.assets.uri(it.privatePath) },
-        status = when (status) {
-            TURN_STATUS_STOPPED -> MessageStatus.Stopped
-            TURN_STATUS_INTERRUPTED, TURN_STATUS_FAILED, TURN_STATUS_TIMED_OUT,
-            TURN_STATUS_CONTEXT_LIMIT, TURN_STATUS_OUTPUT_LIMIT -> MessageStatus.Interrupted
-            else -> null
-        },
-        scheduledTaskId = scheduledTaskId,
-        timestampEpochMillis = displayedAtEpochMillis ?: createdAtEpochMillis,
-    )
+    private fun PlatformInboundSegmentEntity.readDetails() = detailsJson?.let { encoded ->
+        runCatching {
+            com.elymbot.android.data.MessageHistoryContent.decodeDetails(Json.parseToJsonElement(encoded).jsonObject)
+        }.getOrNull()
+    }
+
+    private fun SessionHistoryMessage.decodedContent() = normalizedMessageJson?.let { encoded ->
+        runCatching { com.elymbot.android.data.MessageHistoryContent.decode(encoded) }.getOrNull()
+    }
+
+    private suspend fun SessionHistoryMessage.displayParts(inlineQuote: Boolean): List<ChatDisplayPart> =
+        withContext(Dispatchers.IO) {
+            val content = decodedContent()
+            if (content == null) {
+                if (inlineQuote) return@withContext emptyList()
+                buildList {
+                    if (text.isNotEmpty()) add(ChatDisplayPart.Text(text))
+                    attachments.forEach { attachment ->
+                        add(ChatDisplayPart.Attachment(displayAssetUri(attachment.privatePath), mediaKind(attachment.mediaType)))
+                    }
+                }
+            } else {
+                val indexed = attachments.mapNotNull { attachment ->
+                    attachment.id.substringAfterLast(':').toIntOrNull()?.let { it to attachment }
+                }.toMap()
+                val uris = mutableMapOf<Int, Uri?>()
+                for ((index, attachment) in indexed) uris[index] = displayAssetUri(attachment.privatePath)
+                chatDisplayParts(content.first.segments, content.second, { index ->
+                    uris[index]
+                }, inlineQuote, MessageHistoryContent.tooLargeIndices(normalizedMessageJson))
+            }
+        }
+
+    private fun mediaKind(mediaType: String): ChatMediaKind = when {
+        mediaType.startsWith("image/", true) -> ChatMediaKind.IMAGE
+        mediaType.startsWith("audio/", true) -> ChatMediaKind.AUDIO
+        mediaType.startsWith("video/", true) -> ChatMediaKind.VIDEO
+        else -> ChatMediaKind.FILE
+    }
+
+    /** Resolve only the original message in the same session and exact platform installation/route. */
+    private suspend fun chatReference(
+        sessionId: String,
+        visibilityScopeId: String?,
+        reference: MessageReference,
+        referenceInboxId: String? = null,
+    ): ChatMessageReference {
+        val unavailable = ChatMessageReference(reference.messageId)
+        val route = reference.route
+        val identity = route.installationIdentity
+        if (identity == null) {
+            if (route.channelId != APP_CHANNEL_ID || route.conversationId != sessionId ||
+                route.actorId != APP_USER_ID) return unavailable
+            val original = historyStore.message(sessionId, reference.messageId) ?: return unavailable
+            if (!isLocalAppHistory(original, sessionId)) return unavailable
+            val origin = original.decodedContent()?.first?.origin
+            if (origin != null && !matchesReferenceRoute(route, origin) || original.visibilityScopeId != visibilityScopeId) return unavailable
+            val parts = original.displayParts(false)
+            return ChatMessageReference(reference.messageId, original.author, parts.filterIsInstance<ChatDisplayPart.Text>()
+                .joinToString("") { it.text }.takeIf(String::isNotBlank), parts)
+        }
+        val row = referenceInboxId?.let { repository.database.platformRouteDao().inboundById(it) } ?: return unavailable
+        val segments = repository.database.platformRouteDao().inboundSegments(row.id)
+        val origin = row.normalizedMessage(segments)?.origin ?: return unavailable
+        if (row.sessionId != sessionId || row.messageId != reference.messageId || row.pluginId != identity.pluginId ||
+            row.installationInstanceId != identity.instanceId ||
+            row.visibilityScopeId != visibilityScopeId || !matchesReferenceRoute(route, origin)) return unavailable
+        val stored = historyStore.message(sessionId, stableHistoryMessageId("platform-inbound:${row.id}"))
+        val parts = stored?.displayParts(false) ?: platformDisplayParts(row, segments, false)
+        return ChatMessageReference(reference.messageId, row.actorId, parts.filterIsInstance<ChatDisplayPart.Text>()
+            .joinToString("") { it.text }.takeIf(String::isNotBlank), parts)
+    }
+
+    private suspend fun platformDisplayParts(
+        row: PlatformInboundInboxEntity,
+        segments: List<PlatformInboundSegmentEntity>,
+        inlineQuote: Boolean,
+    ): List<ChatDisplayPart> = withContext(Dispatchers.IO) {
+        val message = row.normalizedMessage(segments) ?: return@withContext emptyList()
+        val details = segments.mapNotNull { segment -> segment.readDetails()?.let { segment.segmentIndex to it } }.toMap()
+        val uris = mutableMapOf<Int, Uri?>()
+        for (segment in segments) segment.privatePath?.let { uris[segment.segmentIndex] = displayAssetUri(it) }
+        chatDisplayParts(message.segments, details, { index ->
+            uris[index]
+        }, inlineQuote, segments.filter { it.projectionStatus == INBOUND_SEGMENT_TOO_LARGE }
+            .mapTo(mutableSetOf()) { it.segmentIndex })
+    }
+
+    private suspend fun SessionHistoryMessage.toChatMessage(): ChatMessage {
+        val content = decodedContent()
+        val parts = displayParts(false)
+        val inline = displayParts(true)
+        val reference = content?.first?.reference?.let {
+            chatReference(sessionId, visibilityScopeId, it,
+                com.elymbot.android.data.MessageHistoryContent.referenceInboxId(normalizedMessageJson))
+        }
+        val shownReference = if (inline.isNotEmpty()) {
+            ChatMessageReference(content?.first?.reference?.messageId ?: "inline:$id", reference?.author,
+                inline.filterIsInstance<ChatDisplayPart.Text>().joinToString("") { it.text }.takeIf(String::isNotBlank), inline)
+        } else reference
+        return ChatMessage(
+            id = id,
+            text = if (content == null) text else parts.filterIsInstance<ChatDisplayPart.Text>().joinToString("") { it.text },
+            assistant = role == MESSAGE_ROLE_ASSISTANT,
+            author = author,
+            image = if (content == null) withContext(Dispatchers.IO) {
+                attachments.firstOrNull()?.let { displayAssetUri(it.privatePath) }
+            } else null,
+            status = when (status) {
+                TURN_STATUS_STOPPED -> MessageStatus.Stopped
+                TURN_STATUS_INTERRUPTED, TURN_STATUS_FAILED, TURN_STATUS_TIMED_OUT,
+                TURN_STATUS_CONTEXT_LIMIT, TURN_STATUS_OUTPUT_LIMIT -> MessageStatus.Interrupted
+                else -> null
+            },
+            scheduledTaskId = scheduledTaskId,
+            timestampEpochMillis = displayedAtEpochMillis ?: createdAtEpochMillis,
+            parts = if (content == null) emptyList() else parts,
+            reference = shownReference,
+        )
+    }
 
     private fun isActiveScheduledTaskRegistration(registration: ToolRegistration): Boolean {
         val owner = registration.owner as? ToolRegistrationOwner.Plugin ?: return false
@@ -10383,7 +11149,6 @@ class ElymBotSessionService internal constructor(
         const val MAX_PLATFORM_INBOUND_SEGMENTS = 32
         const val MAX_PLATFORM_RESOURCE_ID_CHARS = 512
         const val MAX_PLATFORM_MEDIA_TYPE_CHARS = 128
-        const val MAX_PLATFORM_IMAGE_BYTES = 12L * 1024 * 1024
         const val MAX_HISTORY_IMAGE_BYTES = 10L * 1024 * 1024
         const val MAX_HISTORY_CONTEXT_MESSAGES = 50
         const val MAX_PLATFORM_TOTAL_IMAGE_BYTES = 24L * 1024 * 1024
@@ -10407,6 +11172,7 @@ class ElymBotSessionService internal constructor(
         const val INBOUND_SEGMENT_STRUCTURED = "STRUCTURED"
         const val INBOUND_SEGMENT_TEXT_READY = "TEXT_READY"
         const val INBOUND_SEGMENT_IMAGE_READY = "IMAGE_READY"
+        const val INBOUND_SEGMENT_MEDIA_READY = "MEDIA_READY"
         const val INBOUND_SEGMENT_NOT_PROJECTED = "NOT_PROJECTED"
         const val INBOUND_SEGMENT_UNSUPPORTED = "UNSUPPORTED"
         const val INBOUND_SEGMENT_TOO_LARGE = "TOO_LARGE"
@@ -10561,6 +11327,7 @@ internal fun askUserScopedReplySubmitter(
     isPlatformTurn: Boolean,
     platformExecutionKey: AgentExecutionKey? = null,
     authorizePlatform: suspend (AgentExecutionKey) -> Boolean = { false },
+    authorizeAppMedia: suspend (AgentExecutionKey) -> Boolean = { false },
 ): ReplySubmitter {
     val lookup = delegate as? AskUserReplyDeliveryLookup
     if (lookup == null || isScheduledTurn) {
@@ -10575,7 +11342,7 @@ internal fun askUserScopedReplySubmitter(
         if (platformExecutionKey == null || !hasPlatformRoute ||
             turnInitiator?.messageId.isNullOrBlank()
         ) return object : ReplySubmitter by delegate {}
-        return object : ReplySubmitter by delegate, AskUserReplyDeliveryLookup {
+        val scoped = object : ReplySubmitter by delegate, AskUserReplyDeliveryLookup {
             override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult {
                 val context = submission.context
                 val key = AgentExecutionKey(context.sessionId, context.executionId, context.attemptId, context.turnSequence)
@@ -10589,15 +11356,41 @@ internal fun askUserScopedReplySubmitter(
                 executionKey == platformExecutionKey && authorizePlatform(executionKey) &&
                     lookup.isReplyDelivered(executionKey, submissionMessageId)
         }
+        val media = delegate as? MediaReplySubmitter ?: return scoped
+        return object : MediaReplySubmitter, AskUserReplyDeliveryLookup by scoped {
+            override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult = scoped.submit(submission)
+            override suspend fun availableMedia(key: AgentExecutionKey): List<ReplyMediaOption> =
+                if (key == platformExecutionKey && authorizePlatform(key)) media.availableMedia(key) else emptyList()
+            override suspend fun submitMedia(submission: MediaReplySubmission): ReplySubmissionResult {
+                val context = submission.context
+                val key = AgentExecutionKey(context.sessionId, context.executionId, context.attemptId, context.turnSequence)
+                if (key != platformExecutionKey || !authorizePlatform(key)) {
+                    return ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                }
+                return media.submitMedia(submission)
+            }
+        }
     }
     if (!hasExactTurnInitiator(turnInitiator, expectedAppRoute, expectedMessageId)) {
         return object : ReplySubmitter by delegate {}
     }
-    return object : ReplySubmitter by delegate, AskUserReplyDeliveryLookup {
+    val scoped = object : ReplySubmitter by delegate, AskUserReplyDeliveryLookup {
         override suspend fun isReplyDelivered(
             executionKey: AgentExecutionKey,
             submissionMessageId: String,
         ): Boolean = lookup.isReplyDelivered(executionKey, submissionMessageId)
+    }
+    val media = delegate as? MediaReplySubmitter ?: return scoped
+    return object : MediaReplySubmitter, AskUserReplyDeliveryLookup by scoped {
+        override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult = scoped.submit(submission)
+        override suspend fun availableMedia(key: AgentExecutionKey): List<ReplyMediaOption> =
+            if (key.sessionId == expectedAppRoute.conversationId && authorizeAppMedia(key)) media.availableMedia(key) else emptyList()
+        override suspend fun submitMedia(submission: MediaReplySubmission): ReplySubmissionResult {
+            val context = submission.context
+            val key = AgentExecutionKey(context.sessionId, context.executionId, context.attemptId, context.turnSequence)
+            return if (key.sessionId == expectedAppRoute.conversationId && authorizeAppMedia(key)) media.submitMedia(submission)
+            else ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+        }
     }
 }
 

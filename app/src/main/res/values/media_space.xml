@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="media_space_title">资料空间</string>
+    <string name="media_space_not_selected">未选择</string>
+    <string name="media_space_status_available">可用</string>
+    <string name="media_space_status_unavailable">不可用</string>
+    <string name="media_space_status_available_named">可用 · %1$s</string>
+    <string name="media_space_status_unavailable_named">不可用 · %1$s</string>
+    <string name="media_space_updating">正在更新…</string>
+    <string name="media_space_selected_directory">已选目录</string>
+    <string name="media_space_change_directory">更换目录</string>
+    <string name="media_space_revoke_access">解除授权</string>
+    <string name="media_space_unavailable_badge">资料空间不可用</string>
+    <string name="media_space_picker_unavailable">无法打开系统目录选择器</string>
+    <string name="media_space_update_failed">无法授权所选目录</string>
+    <string name="media_space_clear_failed">无法解除目录授权</string>
+</resources>

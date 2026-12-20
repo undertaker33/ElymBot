@@ -152,6 +152,7 @@ data class PlatformInboundSegmentEntity(
     val privatePath: String?,
     val byteSize: Long?,
     val projectionStatus: String,
+    val detailsJson: String? = null,
 )
 
 /** Source and original reply route for a platform-created Agent turn. */
@@ -537,6 +538,16 @@ interface PlatformRouteDao {
         conversationId: String,
         messageId: String,
     ): PlatformInboundInboxEntity?
+
+    @Query(
+        "SELECT * FROM platform_inbound_inbox WHERE pluginId = :pluginId AND installationInstanceId = :installationId " +
+            "AND sessionId = :sessionId AND channelId = :channelId AND accountId = :accountId " +
+            "AND conversationId = :conversationId AND messageId = :messageId",
+    )
+    suspend fun referenceCandidates(
+        pluginId: String, installationId: String, sessionId: String, channelId: String,
+        accountId: String, conversationId: String, messageId: String,
+    ): List<PlatformInboundInboxEntity>
 
     /** A public group message and its member-trigger route share the same QQ message ID. */
     @Query(

@@ -19,6 +19,14 @@ import kotlinx.serialization.json.JsonPrimitive
 
 internal const val QQ_PLATFORM_ID = "qq"
 
+private fun AgentMessageSegment.withMediaScope(route: MessageRoute): AgentMessageSegment = when (this) {
+    is AgentMessageSegment.Image -> copy(resource = resource.copy(scope = route))
+    is AgentMessageSegment.Audio -> copy(resource = resource.copy(scope = route))
+    is AgentMessageSegment.Video -> copy(resource = resource.copy(scope = route))
+    is AgentMessageSegment.File -> copy(resource = resource.copy(scope = route))
+    else -> this
+}
+
 internal enum class OneBotConversationKind {
     PRIVATE,
     GROUP,
@@ -225,7 +233,7 @@ internal class OneBotMessageParser(
             origin = originRoute,
             target = targetRoute,
             reference = reference,
-            segments = parsedSegments.segments,
+            segments = parsedSegments.segments.map { it.withMediaScope(originRoute) },
         )
         return OneBotPayloadParseResult.Message(
             OneBotInboundEvent(
@@ -375,7 +383,7 @@ internal class OneBotMessageParser(
                     origin = originRoute,
                     target = targetRoute,
                     reference = reference,
-                    segments = parsedSegments.segments,
+                    segments = parsedSegments.segments.map { it.withMediaScope(originRoute) },
                 ),
                 accountId = scope.accountId,
                 senderId = senderId,
@@ -448,7 +456,11 @@ internal class OneBotMessageParser(
         val array = message as? JsonArray
         if (array != null) {
             array.forEachIndexed { index, element ->
-                val segment = element as? JsonObject ?: return@forEachIndexed
+                val segment = element as? JsonObject
+                if (segment == null) {
+                    output += AgentMessageSegment.Unknown("unknown")
+                    return@forEachIndexed
+                }
                 consume(segment.scalar("type").orEmpty(), segment["data"] as? JsonObject, index)
             }
         } else {
@@ -486,7 +498,9 @@ internal class OneBotMessageParser(
             else -> return null
         }
         val resourceId = "$QQ_PLATFORM_ID:$accountId:$messageId:$segmentIndex"
-        val displayName = data?.scalar("name")?.takeIf(String::isNotBlank)
+        val displayName = data?.scalar("name")?.takeIf {
+            it.isNotBlank() && it.length <= 128 && it.none { char -> char == '/' || char == '\\' || char == ':' || char.isISOControl() }
+        }
         val sizeBytes = data?.scalar("size")?.toLongOrNull()?.takeIf { it >= 0 }
         val reference = MediaResourceReference(
             resourceId = resourceId,

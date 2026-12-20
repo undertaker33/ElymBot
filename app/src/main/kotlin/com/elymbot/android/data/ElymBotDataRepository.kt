@@ -321,6 +321,7 @@ class ElymBotDataRepository internal constructor(
                     messageIndex = message.messageIndex,
                     role = message.role,
                     text = message.text,
+                    normalizedMessageJson = message.normalizedMessageJson,
                     category = when {
                         acceptedControl != null -> MESSAGE_CATEGORY_HISTORY
                         message.scheduledTaskId != null -> MESSAGE_CATEGORY_SCHEDULED_TASK
@@ -499,6 +500,11 @@ class ElymBotDataRepository internal constructor(
                         delivery.conversationId == inbound.targetConversationId
                 }
             }?.visibilityScopeId
+        // Reply attachments retain the original segment index in their IDs. Preserve
+        // those IDs when projecting so mixed replies can be reconstructed in order.
+        val attachments = database.replyDeliveryDao().replyAttachments(delivered.messageId)
+            .sortedBy { it.id.substringAfterLast(':').toIntOrNull() ?: Int.MAX_VALUE }
+            .map { SessionHistoryAttachment(it.id, it.privatePath, it.mediaType, it.byteSize) }
         val projected = SessionHistoryMessage(
             id = delivered.messageId,
             sessionId = delivered.sessionId,
@@ -513,6 +519,8 @@ class ElymBotDataRepository internal constructor(
             historyVisible = true,
             displayedAtEpochMillis = delivered.deliveredAtEpochMillis,
             visibilityScopeId = publicScope,
+            attachments = attachments,
+            normalizedMessageJson = delivered.normalizedMessageJson,
         )
         val current = historyStore.message(sessionId, messageId)
         withContext(NonCancellable) {

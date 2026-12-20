@@ -130,6 +130,8 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 
 ## 构建与测试
 
+T04 当前源码的媒体输入、引用与资料空间用法见[功能简表的源码增补](docs/product/ElymBot-功能简表.md#t04-当前源码增补)。
+
 设备测试先按[隔离与清理规则](AGENTS.md#验证与交付)确认临时 Android 用户和安装目标。若无法确认测试在该用户下运行，请勿直接执行下方设备命令。结束后恢复原用户和原应用版本，清除临时数据。
 
 以下示例使用 `./gradlew`，在 Windows PowerShell 中替换为 `.\gradlew.bat`。

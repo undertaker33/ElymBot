@@ -6,6 +6,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.elymbot.core.contract.ModelToolCall
 import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformMediaReplyHandle
 import com.elymbot.core.contract.PlatformMonitoringHandle
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.PlatformRuntimePhase
@@ -190,12 +191,14 @@ class SignedPluginIntegrationTest {
                         assertTrue(handle.toolSources.isEmpty())
                         assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
                         assertFalse(handle is PlatformMonitoringHandle)
+                        assertTrue(handle is PlatformMediaReplyHandle)
                         handle.capabilities
                     }
                     val scene = requireNotNull(capabilities?.scenes?.get(PlatformMessageScene.PRIVATE))
                     assertTrue(scene.receive && scene.send && scene.reply)
                     assertFalse(scene.history || scene.monitor || scene.nestedReply)
-                    assertEquals(setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE), scene.segmentTypes)
+                    assertEquals(setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE, PlatformSegmentType.AUDIO,
+                        PlatformSegmentType.VIDEO, PlatformSegmentType.FILE), scene.segmentTypes)
                 }
                 "web-search" -> {
                     assertFalse(manager.isPlatformInstallation(identity))

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_input_add_audio">Add audio</string>
+    <string name="chat_input_add_video">Add video</string>
+    <string name="chat_input_add_file">Add file</string>
+    <string name="chat_input_segment_count">%1$d/%2$d</string>
+    <string name="chat_input_remove_item">Remove %1$s</string>
+    <string name="chat_input_remove_text_segment">Remove text segment</string>
+    <string name="chat_input_edit_text_segment">Return text segment to input</string>
+    <string name="chat_input_size_bytes">%1$d B</string>
+    <string name="chat_input_size_kib">%1$s KiB</string>
+    <string name="chat_input_size_mib">%1$s MiB</string>
+    <string name="chat_input_media_meta">%1$s · %2$s</string>
+    <string name="chat_input_picker_unavailable">Unable to open system picker</string>
+    <string name="chat_input_limit_max_parts">Up to %1$d segments per turn</string>
+    <string name="chat_input_limit_total_size">Total attachments cannot exceed %1$d MiB</string>
+    <string name="chat_input_limit_single_image">Each image cannot exceed %1$d MiB</string>
+    <string name="chat_input_limit_total_images">Total images cannot exceed %1$d MiB</string>
+    <string name="chat_input_limit_single_av">Each audio or video cannot exceed %1$d MiB</string>
+    <string name="chat_input_limit_single_file">Each file cannot exceed %1$d MiB</string>
+    <string name="chat_input_unsupported_source">Selected media source is unavailable</string>
+    <plurals name="chat_input_partial_skipped">
+        <item quantity="one">Skipped %1$d item: %2$s</item>
+        <item quantity="other">Skipped %1$d items: %2$s</item>
+    </plurals>
+</resources>

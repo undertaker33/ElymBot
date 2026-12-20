@@ -90,6 +90,15 @@ class OpenAiAudioTranscriptionTest {
     }
 
     @Test
+    fun distinguishesSuccessfulSilenceFromUntrustedBlankContent() {
+        fun reply(content: String) =
+            """{"choices":[{"message":{"content":$content},"finish_reason":"stop"}]}"""
+        assertEquals("", OpenAiAudioTranscription.transcript(reply("\"\"")))
+        assertNull(OpenAiAudioTranscription.transcript(reply("\"   \"")))
+        assertNull(OpenAiAudioTranscription.transcript(reply("null")))
+    }
+
+    @Test
     fun cancellationPropagatesDuringHttpResponse() = runBlocking {
         MockWebServer().use { server ->
             server.start()

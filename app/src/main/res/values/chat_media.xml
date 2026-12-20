@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="elym_media_image">图片</string>
+    <string name="elym_media_voice">语音</string>
+    <string name="elym_media_audio">音频</string>
+    <string name="elym_media_video">视频</string>
+    <string name="elym_media_file">文件</string>
+    <string name="elym_media_image_unavailable">图片不可用</string>
+    <string name="elym_media_voice_unavailable">语音不可用</string>
+    <string name="elym_media_audio_unavailable">音频不可用</string>
+    <string name="elym_media_video_unavailable">视频不可用</string>
+    <string name="elym_media_file_unavailable">文件不可用</string>
+    <string name="elym_media_too_large">%1$s超过大小限制</string>
+    <string name="elym_media_named_summary">%1$s · %2$s</string>
+    <string name="elym_media_unsupported">不支持的内容</string>
+    <string name="elym_media_unsupported_kind">不支持的内容 · %1$s</string>
+    <string name="elym_media_reference_label">引用</string>
+    <string name="elym_media_reference_image">引用图片缩略图</string>
+    <string name="elym_media_reference_unavailable">原消息不可用</string>
+</resources>

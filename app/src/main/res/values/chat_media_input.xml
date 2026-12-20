@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_input_add_audio">添加音频</string>
+    <string name="chat_input_add_video">添加视频</string>
+    <string name="chat_input_add_file">添加文件</string>
+    <string name="chat_input_segment_count">%1$d/%2$d</string>
+    <string name="chat_input_remove_item">移除 %1$s</string>
+    <string name="chat_input_remove_text_segment">移除文字段</string>
+    <string name="chat_input_edit_text_segment">回退文字段到输入框</string>
+    <string name="chat_input_size_bytes">%1$d B</string>
+    <string name="chat_input_size_kib">%1$s KiB</string>
+    <string name="chat_input_size_mib">%1$s MiB</string>
+    <string name="chat_input_media_meta">%1$s · %2$s</string>
+    <string name="chat_input_picker_unavailable">无法打开系统选择器</string>
+    <string name="chat_input_limit_max_parts">单轮最多包含 %1$d 段内容</string>
+    <string name="chat_input_limit_total_size">单轮附件合计不能超过 %1$d MiB</string>
+    <string name="chat_input_limit_single_image">单张图片不能超过 %1$d MiB</string>
+    <string name="chat_input_limit_total_images">图片合计不能超过 %1$d MiB</string>
+    <string name="chat_input_limit_single_av">单个音视频不能超过 %1$d MiB</string>
+    <string name="chat_input_limit_single_file">单个文件不能超过 %1$d MiB</string>
+    <string name="chat_input_unsupported_source">所选媒体来源不可用</string>
+    <plurals name="chat_input_partial_skipped">
+        <item quantity="other">已跳过 %1$d 项：%2$s</item>
+    </plurals>
+</resources>

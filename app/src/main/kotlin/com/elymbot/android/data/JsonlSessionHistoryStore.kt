@@ -941,6 +941,7 @@ internal class JsonlSessionHistoryStore(
         status?.let { put("status", it) }
         author?.let { put("author", it) }
         scheduledTaskId?.let { put("scheduledTaskId", it) }
+        normalizedMessageJson?.let { put("normalizedMessageJson", it) }
         visibilityScopeId?.let { put("visibilityScopeId", it) }
         put("historyVisible", historyVisible)
         put("attachments", buildJsonArray {
@@ -970,6 +971,7 @@ internal class JsonlSessionHistoryStore(
         status = optionalString("status"),
         author = optionalString("author"),
         scheduledTaskId = optionalString("scheduledTaskId"),
+        normalizedMessageJson = optionalString("normalizedMessageJson"),
         historyVisible = optionalBoolean("historyVisible") ?: true,
         visibilityScopeId = optionalString("visibilityScopeId"),
         attachments = array("attachments").map { element ->
@@ -1144,6 +1146,7 @@ internal data class SessionHistoryMessage(
     val attachments: List<SessionHistoryAttachment> = emptyList(),
     val displayedAtEpochMillis: Long? = null,
     val visibilityScopeId: String? = null,
+    val normalizedMessageJson: String? = null,
 ) {
     val position: SessionHistoryPosition
         get() = SessionHistoryPosition(turnSequence, messageIndex)
@@ -1160,6 +1163,7 @@ internal data class SessionHistoryMessage(
             author == other.author &&
             scheduledTaskId == other.scheduledTaskId &&
             visibilityScopeId == other.visibilityScopeId &&
+            normalizedMessageJson == other.normalizedMessageJson &&
             attachments == other.attachments
 }
 

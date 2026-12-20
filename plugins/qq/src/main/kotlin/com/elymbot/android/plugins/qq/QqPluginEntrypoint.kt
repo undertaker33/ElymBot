@@ -12,6 +12,8 @@ import com.elymbot.core.contract.PlatformMediaReadResult
 import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
 import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.PlatformMediaReplyHandle
+import com.elymbot.core.contract.PlatformOutboundMediaReader
 import com.elymbot.core.contract.PlatformRuntimeFailure
 import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import com.elymbot.core.contract.PlatformRuntimePhase
@@ -245,7 +247,7 @@ internal class QqPlatformPluginHandleImpl(
     private val loginThrottleOverride: QqLoginThrottle? = null,
     private val preparationNowNanos: () -> Long = System::nanoTime,
     private val loginNowNanos: () -> Long = System::nanoTime,
-) : PlatformPluginHandle, PlatformCommandParser, QqAccountScopedSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle {
+) : PlatformPluginHandle, PlatformMediaReplyHandle, PlatformCommandParser, QqAccountScopedSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle {
     override fun parseCommand(text: String, aliases: Map<String, String>) =
         QqPlatformCommandParser.parseCommand(text, aliases)
     private val installation = context.installationIdentity
@@ -375,7 +377,10 @@ internal class QqPlatformPluginHandleImpl(
         scenes = listOf(PlatformMessageScene.PRIVATE, PlatformMessageScene.GROUP).associateWith {
             PlatformSceneCapability(
                 receive = true, send = true, history = true, reply = true,
-                segmentTypes = setOf(PlatformSegmentType.TEXT) +
+                segmentTypes = setOf(
+                    PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE, PlatformSegmentType.AUDIO,
+                    PlatformSegmentType.VIDEO, PlatformSegmentType.FILE,
+                ) +
                     if (it == PlatformMessageScene.GROUP) setOf(PlatformSegmentType.MENTION) else emptySet(),
             )
         },
@@ -409,6 +414,7 @@ internal class QqPlatformPluginHandleImpl(
     override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) {
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
+            withContext(Dispatchers.IO) { assets.outboundMedia.cleanOrphans() }
             this.runtimeHost = runtimeHost
             this.activeInboundSink = inboundSink
             if (guestProcess != null &&
@@ -635,7 +641,24 @@ internal class QqPlatformPluginHandleImpl(
         }
     }
 
-    override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {
+    override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult =
+        sendParts(request, null)
+
+    override suspend fun sendMedia(
+        request: PlatformOutboundMessage,
+        contextMessageId: String,
+        reader: PlatformOutboundMediaReader,
+    ): PlatformDeliveryResult {
+        if (contextMessageId.isBlank()) {
+            return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, retryable = false)
+        }
+        return sendParts(request, reader)
+    }
+
+    private suspend fun sendParts(
+        request: PlatformOutboundMessage,
+        reader: PlatformOutboundMediaReader?,
+    ): PlatformDeliveryResult {
         val verified = synchronized(startupStateLock) {
             verifiedOutboundAccount?.takeIf {
                 mutableState.value.phase == PlatformRuntimePhase.CONNECTED &&
@@ -655,18 +678,13 @@ internal class QqPlatformPluginHandleImpl(
         if (reference != null && !isSameRoute(reference.route, request.target)) {
             return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, retryable = false)
         }
-        if (request.segments.any { it !is AgentMessageSegment.Text && it !is AgentMessageSegment.Mention }) {
-            return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA, retryable = false)
-        }
         if (request.segments.filterIsInstance<AgentMessageSegment.Mention>().any { !QQ_ID_PATTERN.matches(it.accountId) }) {
             return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MENTION, retryable = false)
         }
         if (request.segments.isEmpty() || request.segments.all { it is AgentMessageSegment.Text && it.value.isBlank() }) {
             return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.MESSAGE_REJECTED, retryable = false)
         }
-        val chunks = qqOutboundChunks(request.segments)
-        var lastId: String? = null
-        for ((index, chunk) in chunks.withIndex()) {
+        return deliverQqParts(request, reader, assets.outboundMedia) { index, chunk, mediaBytes ->
             val message = buildJsonArray {
                 if (index == 0) request.reference?.let { reference ->
                     add(buildJsonObject {
@@ -683,32 +701,34 @@ internal class QqPlatformPluginHandleImpl(
                 }
                 put("message", message)
             }
+            // Check the exact serialized action envelope before passing it to the socket.
+            if (!qqActionFitsFrame(destination.action, params)) {
+                return@deliverQqParts PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA, retryable = false)
+            }
             val stillVerified = synchronized(startupStateLock) {
                 verifiedOutboundAccount == verified && mutableState.value.phase == PlatformRuntimePhase.CONNECTED &&
                     mutableState.value.accountId == verified.accountId && isCurrentOneBotAccount(verified)
             }
-            val result = if (stillVerified) verified.server.sendAction(destination.action, params, verified.connectionRevision)
+            val result = if (stillVerified) verified.server.sendAction(
+                destination.action, params, verified.connectionRevision,
+                mediaBytes?.let(::qqMediaActionTimeout) ?: QQ_ONEBOT_ACTION_TIMEOUT_MILLIS,
+            )
                 else QqOneBotActionResult.NotConnected
             val delivery = when (result) {
                 QqOneBotActionResult.NotConnected -> PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = false)
                 QqOneBotActionResult.Unknown -> PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST)
                 is QqOneBotActionResult.Response -> result.json.toQqDeliveryResult()
             }
-            when (delivery) {
-                is PlatformDeliveryResult.Delivered -> {
-                    lastId = delivery.remoteMessageId
-                    lastId?.let { id ->
-                        synchronized(confirmedEchoes) {
-                            confirmedEchoes.add("${verified.accountId}:${request.target.conversationId}:$id")
-                            while (confirmedEchoes.size > 512) confirmedEchoes.remove(confirmedEchoes.first())
-                        }
+            if (delivery is PlatformDeliveryResult.Delivered) {
+                delivery.remoteMessageId?.let { id ->
+                    synchronized(confirmedEchoes) {
+                        confirmedEchoes.add("${verified.accountId}:${request.target.conversationId}:$id")
+                        while (confirmedEchoes.size > 512) confirmedEchoes.remove(confirmedEchoes.first())
                     }
                 }
-                is PlatformDeliveryResult.Failed -> return if (index == 0) delivery else PlatformDeliveryResult.Unknown(delivery.reason)
-                is PlatformDeliveryResult.Unknown -> return delivery
             }
+            delivery
         }
-        return PlatformDeliveryResult.Delivered(lastId)
     }
 
     private suspend fun sendManagementReply(
@@ -730,20 +750,24 @@ internal class QqPlatformPluginHandleImpl(
         destination: OutputStream,
         maxBytes: Long,
     ): PlatformMediaReadResult = withContext(Dispatchers.IO) {
-        val scope = reference.scope
-        if (scope != null && (scope.channelId != QQ_PLATFORM_ID ||
+        val scope = reference.scope ?: return@withContext PlatformMediaReadResult.NotFound
+        if (scope.channelId != QQ_PLATFORM_ID ||
                 scope.accountId != mutableState.value.accountId ||
-                scope.installationIdentity != null && scope.installationIdentity != installation)
+                scope.installationIdentity != null && scope.installationIdentity != installation
         ) return@withContext PlatformMediaReadResult.NotFound
         val source = mediaSources.find(reference.resourceId, scope) ?: return@withContext PlatformMediaReadResult.NotFound
-        assets.copyMedia(source, destination, maxBytes) { resolveOneBotImage(source) }
+        assets.copyMedia(source, destination, maxBytes) { resolveOneBotImage(source, scope.accountId) }
     }
 
-    private suspend fun resolveOneBotImage(source: OneBotMediaSource): OneBotMediaSource? {
+    private suspend fun resolveOneBotImage(source: OneBotMediaSource, accountId: String?): OneBotMediaSource? {
         val fileToken = source.fileToken?.takeIf(String::isNotBlank) ?: return null
-        val result = oneBotServer?.sendAction(
+        val verified = synchronized(startupStateLock) {
+            verifiedOutboundAccount?.takeIf { it.accountId == accountId && isCurrentOneBotAccount(it) }
+        } ?: return null
+        val result = verified.server.sendAction(
             action = "get_image",
             params = buildJsonObject { put("file", fileToken) },
+            expectedRevision = verified.connectionRevision,
         ) as? QqOneBotActionResult.Response ?: return null
         val response = result.json
         if ((response["status"] as? JsonPrimitive)?.contentOrNull != "ok" ||

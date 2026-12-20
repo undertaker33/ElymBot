@@ -292,9 +292,26 @@ internal fun MessageBubble(
                 .then(if (onLeft) Modifier.border(1.dp, Line, shape) else Modifier)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
-            message.image?.let { Photo(it, Modifier.widthIn(max = 210.dp).heightIn(max = 175.dp).clip(RoundedCornerShape(10.dp))) }
-            if (message.text.isNotEmpty()) ChatMessageBody(message.text)
-            else if (message.status == MessageStatus.Waiting) {
+            val displayParts = resolveChatDisplayParts(message)
+            val reference = message.reference
+            if (reference != null) {
+                ChatReferencePreview(
+                    reference = reference,
+                    onLeft = onLeft,
+                )
+                if (displayParts.isNotEmpty() || message.status == MessageStatus.Waiting) {
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+            if (displayParts.isNotEmpty()) {
+                displayParts.forEachIndexed { index, part ->
+                    if (index > 0) Spacer(Modifier.height(8.dp))
+                    ChatDisplayPartItem(
+                        part = part,
+                        onLeft = onLeft,
+                    )
+                }
+            } else if (message.status == MessageStatus.Waiting) {
                 WaitingDots(Modifier.semanticsLabel(stringResource(R.string.elym_waiting)))
             }
             MessageDeliveryStatusIndicator(
@@ -314,7 +331,7 @@ internal fun MessageBubble(
 }
 
 @Composable
-private fun ChatMessageBody(source: String) {
+internal fun ChatMessageBody(source: String) {
     val context = LocalContext.current
     val label = stringResource(R.string.elym_chat_copy_original)
     SelectionContainer(

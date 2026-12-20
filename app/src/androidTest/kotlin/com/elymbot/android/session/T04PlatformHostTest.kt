@@ -6,6 +6,10 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.android.data.*
 import com.elymbot.android.ui.PlatformUiActionResult
+import com.elymbot.android.ui.ChatDisplayPart
+import com.elymbot.android.ui.ChatMediaKind
+import com.elymbot.android.ui.ChatInputPart
+import com.elymbot.android.runtime.media.MediaProcessingLimits
 import com.elymbot.android.ui.UiServiceException
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.agent.ReActAgentRuntime
@@ -34,6 +38,325 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class T04PlatformHostTest {
+    @Test
+    fun unavailableVoiceKeepsUntimedPlatformTranscriptButCannotAnswerAnExcerpt() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val sink = fixture.sink()
+            fun voice(id: String, text: String, size: Long? = null): PlatformInboundEnvelope =
+                fixture.envelope(route, id, text).let {
+                    it.copy(message = it.message.copy(segments = listOf(
+                        AgentMessageSegment.Text(text),
+                        AgentMessageSegment.Audio(MediaResourceReference(id, "audio/ogg", sizeBytes = size, scope = route)),
+                    ))).withSegmentDetails(mapOf(1 to PlatformSegmentDetails(
+                        voice = true, transcript = "PLATFORM_VOICE_SENTINEL", durationMillis = null,
+                    )))
+                }
+            fixture.awaitAccount(voice("missing-voice", "VOICE_REQUEST"), sink)
+            val full = fixture.awaitRequest("PLATFORM_VOICE_SENTINEL")
+            assertTrue(full.messages.toString().contains("Audio original unavailable"))
+            fixture.awaitStage("voice completed") {
+                fixture.database.turnDao().observeForSession("main").first().any { it.status == "COMPLETED" }
+            }
+            fixture.awaitDelivery("fixture response", "DELIVERED")
+            fixture.awaitAccount(voice("range-voice", "RANGE_REQUEST 0:01-0:02"), sink)
+            val range = fixture.awaitRequest("RANGE_REQUEST")
+            assertFalse(range.messages.toString().contains("PLATFORM_VOICE_SENTINEL"))
+            assertTrue(range.messages.toString().contains("Time range unavailable"))
+            fixture.awaitStage("range completed") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 2
+            }
+            fixture.awaitAccount(voice("large-voice", "LARGE_REQUEST", MediaProcessingLimits.AV_BYTES + 1), sink)
+            val large = fixture.awaitRequest("LARGE_REQUEST")
+            assertTrue(large.messages.toString().contains("Audio exceeds the input limit"))
+            val display = withTimeout(15_000) {
+                fixture.service.conversation("main").first { conversation ->
+                    conversation.messages.any { it.text.contains("LARGE_REQUEST") }
+                }
+            }.messages.first { it.text.contains("LARGE_REQUEST") }
+            assertTrue(display.parts.any { it is ChatDisplayPart.Attachment && it.tooLarge })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun wechatInlineQuoteCanReturnItsOwnImage() = runBlocking {
+        val fixture = Fixture.create(pluginId = "wechat")
+        try {
+            fixture.gateway.supportsVision = true
+            fixture.gateway.replyWithMedia = true
+            fixture.handle.peer.value = "owner"
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account")
+            val route = MessageRoute("wechat", "owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE)
+            val bytes = java.util.Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Vx8AAAAASUVORK5CYII=",
+            )
+            fixture.handle.media["inline"] = route to bytes
+            val input = fixture.envelope(route, "inline-request", "请把引用的图片发回来").let {
+                it.copy(message = it.message.copy(segments = listOf(
+                    AgentMessageSegment.Image(MediaResourceReference("inline", "image/png", scope = route)),
+                    AgentMessageSegment.Text("请把引用的图片发回来"),
+                ))).withSegmentDetails(mapOf(0 to PlatformSegmentDetails(inlineQuote = true)))
+            }
+            fixture.awaitAccount(input, fixture.sink())
+            fixture.awaitDelivery("RETURNED", "DELIVERED")
+            assertArrayEquals(bytes, fixture.handle.mediaSent.single())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun priorImageIsSelectedPastAnUnrelatedDocument() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            fixture.gateway.supportsVision = true
+            val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val bytes = java.util.Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Vx8AAAAASUVORK5CYII=",
+            )
+            fixture.handle.media["image"] = route to bytes
+            fixture.handle.media["document"] = route to "document".toByteArray()
+            fixture.handle.mediaTypes["document"] = "text/plain"
+            val sink = fixture.sink()
+            suspend fun send(id: String, segment: AgentMessageSegment) {
+                val input = fixture.envelope(route, id, id).let {
+                    it.copy(message = it.message.copy(segments = listOf(AgentMessageSegment.Text(id), segment)))
+                }
+                fixture.awaitAccount(input, sink)
+                fixture.awaitStage("source completion") {
+                    fixture.database.turnDao().observeForSession("main").first().any { it.status == "COMPLETED" && it.sequence ==
+                        fixture.database.platformRouteDao().getTriggeredInboundForTurn("main", it.sequence)?.turnSequence }
+                }
+            }
+            send("image-source", AgentMessageSegment.Image(MediaResourceReference("image", "image/png", scope = route)))
+            send("document-source", AgentMessageSegment.File(MediaResourceReference("document", "text/plain", scope = route)))
+            fixture.awaitStage("both sources") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 2
+            }
+            fixture.gateway.replyWithMedia = true
+            fixture.awaitAccount(fixture.envelope(route, "request", "把刚才那张发回来"), sink)
+            fixture.awaitDelivery("RETURNED", "DELIVERED")
+            assertArrayEquals(bytes, fixture.handle.mediaSent.single())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun requestedMediaIsQueuedAndDeliveredToOriginalPlatformOnly() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            fixture.gateway.supportsVision = true
+            fixture.gateway.replyWithMedia = true
+            val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val bytes = java.util.Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Vx8AAAAASUVORK5CYII=",
+            )
+            fixture.handle.media["original-image"] = route to bytes
+            val envelope = fixture.envelope(route, "media-request", "请把这张图片发回来").let {
+                it.copy(message = it.message.copy(segments = listOf(
+                    AgentMessageSegment.Text("请把这张图片发回来"),
+                    AgentMessageSegment.Image(MediaResourceReference("original-image", "image/png", scope = route)),
+                )))
+            }
+            fixture.awaitAccount(envelope, fixture.sink())
+            fixture.awaitDelivery("RETURNED", "DELIVERED")
+            assertEquals(1, fixture.handle.mediaSent.size)
+            assertArrayEquals(bytes, fixture.handle.mediaSent.single())
+            val sent = fixture.handle.sent.single()
+            assertEquals(route, sent.target)
+            assertNull("Private delivery must follow the saved null reference", sent.reference)
+            assertTrue(sent.segments.any { it is AgentMessageSegment.Image })
+            assertTrue(sent.segments.none { it is AgentMessageSegment.File })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun appMediaReplyReturnsOnlyToItsLocalTranscript() = runBlocking {
+        val fixture = Fixture.create()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val file = File(context.cacheDir, "media-reply-${UUID.randomUUID()}.txt")
+        try {
+            file.writeText("local document")
+            fixture.gateway.replyWithMedia = true
+            fixture.service.sendParts("main", listOf(
+                ChatInputPart.Text("请把这个文件发回来"),
+                ChatInputPart.Attachment(android.net.Uri.fromFile(file), ChatMediaKind.FILE),
+            ))
+            val conversation = withTimeout(15_000) {
+                fixture.service.conversation("main").first { value ->
+                    value.messages.any { it.assistant && it.text.contains("RETURNED") &&
+                        it.parts.any { part -> part is ChatDisplayPart.Attachment } }
+                }
+            }
+            assertTrue(conversation.messages.any { it.assistant && it.text.contains("RETURNED") })
+            assertTrue(fixture.handle.sent.isEmpty())
+        } finally {
+            fixture.close()
+            file.delete()
+        }
+    }
+
+    @Test
+    fun mediaRevocationAndUnknownReceiptsNeverSendOrRetry() = runBlocking {
+        for (revoke in listOf(true, false)) {
+            val fixture = Fixture.create()
+            try {
+                fixture.gateway.supportsVision = true
+                fixture.gateway.replyWithMedia = true
+                val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+                val bytes = java.util.Base64.getDecoder().decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Vx8AAAAASUVORK5CYII=",
+                )
+                fixture.handle.media["image"] = route to bytes
+                val gate = CompletableDeferred<Unit>() to CompletableDeferred<Unit>()
+                if (revoke) fixture.handle.mediaGate = gate
+                else fixture.handle.results.add(PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
+                val input = fixture.envelope(route, "media-request", "请把这张图片发回来").let {
+                    it.copy(message = it.message.copy(segments = listOf(
+                        AgentMessageSegment.Text("请把这张图片发回来"),
+                        AgentMessageSegment.Image(MediaResourceReference("image", "image/png", scope = route)),
+                    )))
+                }
+                fixture.awaitAccount(input, fixture.sink())
+                if (revoke) {
+                    withTimeout(15_000) { gate.first.await() }
+                    fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "other")
+                    gate.second.complete(Unit)
+                    fixture.awaitDelivery("RETURNED", "FAILED")
+                    assertTrue(fixture.handle.sent.isEmpty())
+                    assertTrue(fixture.handle.mediaSent.isEmpty())
+                } else {
+                    fixture.awaitDelivery("RETURNED", "UNKNOWN")
+                    delay(300)
+                    assertEquals(1, fixture.handle.sent.size)
+                    assertEquals(1, fixture.handle.mediaSent.size)
+                }
+            } finally {
+                fixture.close()
+            }
+        }
+    }
+
+    @Test
+    fun explicitReferenceAndSameSourceHistoryWorkWithoutFallbackForMissingReference() = runBlocking {
+        for (explicit in listOf(true, false)) {
+            val fixture = Fixture.create()
+            try {
+                fixture.gateway.supportsVision = true
+                val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+                val bytes = java.util.Base64.getDecoder().decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Vx8AAAAASUVORK5CYII=",
+                )
+                fixture.handle.media["first"] = route to bytes
+                val original = fixture.envelope(route, "original", "Original image").let {
+                    it.copy(message = it.message.copy(segments = listOf(
+                        AgentMessageSegment.Text("Original image"),
+                        AgentMessageSegment.Image(MediaResourceReference("first", "image/png", scope = route)),
+                    )))
+                }
+                val sink = fixture.sink()
+                fixture.awaitAccount(original, sink)
+                fixture.awaitStage("original complete") {
+                    fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 1
+                }
+                fixture.awaitDelivery("fixture response", "DELIVERED")
+                fixture.gateway.replyWithMedia = true
+                val request = fixture.envelope(route, "request", if (explicit) "请把引用的图片发回来" else "把刚才那张发回来")
+                    .let { if (explicit) it.copy(message = it.message.copy(reference = MessageReference(route, "original"))) else it }
+                fixture.awaitAccount(request, sink)
+                fixture.awaitDelivery("RETURNED", "DELIVERED")
+                assertEquals(1, fixture.handle.mediaSent.size)
+                assertArrayEquals(bytes, fixture.handle.mediaSent.single())
+                assertNull("Private reply must preserve the saved null reference", fixture.handle.sent.last().reference)
+                val missing = fixture.envelope(route, "missing-request", "请把引用的图片发回来").let {
+                    it.copy(message = it.message.copy(reference = MessageReference(route, "missing")))
+                }
+                fixture.awaitAccount(missing, sink)
+                fixture.awaitStage("missing reference complete") {
+                    fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 3
+                }
+                assertEquals(1, fixture.handle.mediaSent.size)
+            } finally {
+                fixture.close()
+            }
+        }
+    }
+
+    @Test
+    fun orderedMediaAndReferencesSurviveHostRestartWithoutRebinding() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            fixture.gateway.supportsVision = true
+            val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val sink = fixture.sink()
+            val bytes = java.util.Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Vx8AAAAASUVORK5CYII=",
+            )
+            fixture.handle.media["image"] = route to bytes
+            val image = AgentMessageSegment.Image(MediaResourceReference("image", "image/png", scope = route))
+            val first = fixture.envelope(route, "original", "FIRST").let {
+                it.copy(message = it.message.copy(segments = listOf(
+                    AgentMessageSegment.Text("FIRST"), image, AgentMessageSegment.Text("AFTER_IMAGE"),
+                    AgentMessageSegment.Unknown("future"),
+                )))
+            }
+            fixture.awaitAccount(first, sink)
+            fixture.awaitRequest("FIRST")
+            fixture.awaitStage("original completion") {
+                fixture.database.turnDao().observeForSession("main").first().any { it.status == "COMPLETED" }
+            }
+            val second = fixture.envelope(route, "reply", "SECOND_START").let {
+                it.copy(message = it.message.copy(reference = MessageReference(route, "original"),
+                    segments = listOf(AgentMessageSegment.Text("SECOND_START"), image, AgentMessageSegment.Text("SECOND_END"))))
+            }
+            fixture.awaitAccount(second, sink)
+            val request = fixture.awaitRequest("SECOND_START")
+            val input = request.messages.last { it.role == ModelRole.USER }.content
+            assertTrue(input.any { it is ModelContentPart.Image })
+            val start = input.indexOfFirst { it is ModelContentPart.Text && it.value.contains("SECOND_START") }
+            val end = input.indexOfFirst { it is ModelContentPart.Text && it.value.contains("SECOND_END") }
+            assertTrue(start >= 0 && end > start)
+            assertTrue(input.subList(start + 1, end).any { it is ModelContentPart.Image })
+            fixture.awaitStage("reply completion") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 2
+            }
+            fixture.restart()
+            val replay = fixture.service.conversation("main").first { conversation ->
+                conversation.messages.any { it.text.contains("SECOND_START") }
+            }.messages.first { it.text.contains("SECOND_START") }
+            assertEquals("original", replay.reference?.messageId)
+            assertTrue(replay.reference?.parts?.any { it is ChatDisplayPart.Attachment && it.kind == ChatMediaKind.IMAGE && it.uri != null } == true)
+            assertTrue(replay.parts[0] is ChatDisplayPart.Text && replay.parts[1] is ChatDisplayPart.Attachment &&
+                replay.parts[2] is ChatDisplayPart.Text)
+            val originalChat = fixture.service.conversation("main").first().messages.first { it.text.contains("FIRST") }
+            fixture.service.sendParts("main", listOf(ChatInputPart.Text("APP_QUOTE")), originalChat.id)
+            val appRequest = fixture.awaitRequest("APP_QUOTE")
+            assertTrue(appRequest.messages.last { it.role == ModelRole.USER }.content.any { it is ModelContentPart.Image })
+            fixture.awaitStage("app quote completion") {
+                fixture.database.turnDao().observeForSession("main").first().count { it.status == "COMPLETED" } >= 3
+            }
+            val dao = fixture.database.platformRouteDao()
+            val original = requireNotNull(dao.scopedInbound("fixture", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route, false), "original"))
+            fixture.database.openHelper.writableDatabase.execSQL("DELETE FROM platform_inbound_inbox WHERE id = ?", arrayOf(original.id))
+            fixture.awaitAccount(fixture.envelope(route, "original", "REBOUND"), fixture.sink())
+            fixture.restart()
+            val after = fixture.service.conversation("main").first { conversation ->
+                conversation.messages.any { it.text.contains("SECOND_START") }
+            }.messages.first { it.text.contains("SECOND_START") }
+            assertEquals("original", after.reference?.messageId)
+            assertTrue(after.reference?.parts.orEmpty().isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
     @Test
     fun pairedPrivateTurnCanManageTasksAndCreateCardsUntilOwnerChanges() = runBlocking {
         val fixture = Fixture.create(pluginId = "wechat")
@@ -1415,7 +1738,7 @@ class T04PlatformHostTest {
     }
 
     private class RecordingHandle(override val platformId: String = "fixture") :
-        PlatformPluginHandle, PlatformAuthenticatedPeerProvider, PlatformContextReplyHandle {
+        PlatformPluginHandle, PlatformAuthenticatedPeerProvider, PlatformContextReplyHandle, PlatformMediaReplyHandle {
         val account = MutableStateFlow(
             if (platformId == "wechat") PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
             else PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"),
@@ -1440,6 +1763,10 @@ class T04PlatformHostTest {
         val sent = CopyOnWriteArrayList<PlatformOutboundMessage>()
         val contexts = CopyOnWriteArrayList<Pair<PlatformOutboundMessage, String>>()
         val results = ConcurrentLinkedQueue<PlatformDeliveryResult>()
+        val media = java.util.concurrent.ConcurrentHashMap<String, Pair<MessageRoute, ByteArray>>()
+        val mediaTypes = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val mediaSent = CopyOnWriteArrayList<ByteArray>()
+        @Volatile var mediaGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
         @Volatile var sendGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
         override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) = Unit
         override suspend fun stop() = Unit
@@ -1455,8 +1782,35 @@ class T04PlatformHostTest {
             contexts += request to contextMessageId
             return send(request)
         }
-        override suspend fun copyMedia(reference: MediaResourceReference, destination: OutputStream, maxBytes: Long) =
-            PlatformMediaReadResult.NotFound
+        override suspend fun sendMedia(
+            request: PlatformOutboundMessage, contextMessageId: String, reader: PlatformOutboundMediaReader,
+        ): PlatformDeliveryResult {
+            mediaGate?.let { (entered, release) -> entered.complete(Unit); release.await() }
+            for (segment in request.segments) {
+                val resource = when (segment) {
+                    is AgentMessageSegment.Image -> segment.resource
+                    is AgentMessageSegment.Audio -> segment.resource
+                    is AgentMessageSegment.Video -> segment.resource
+                    is AgentMessageSegment.File -> segment.resource
+                    else -> continue
+                }
+                if (!reader.isAuthorized(resource)) return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false)
+                val output = java.io.ByteArrayOutputStream()
+                val copied = reader.copyMedia(resource, output, 1024 * 1024)
+                if (copied !is PlatformMediaReadResult.Copied || !reader.isAuthorized(resource)) {
+                    return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false)
+                }
+                mediaSent += output.toByteArray()
+            }
+            return send(request)
+        }
+        override suspend fun copyMedia(reference: MediaResourceReference, destination: OutputStream, maxBytes: Long): PlatformMediaReadResult {
+            val (route, bytes) = media[reference.resourceId] ?: return PlatformMediaReadResult.NotFound
+            if (reference.scope != route) return PlatformMediaReadResult.NotFound
+            if (bytes.size > maxBytes) return PlatformMediaReadResult.TooLarge
+            destination.write(bytes)
+            return PlatformMediaReadResult.Copied(mediaTypes[reference.resourceId] ?: "image/png", bytes.size.toLong())
+        }
         override fun close() = Unit
     }
 
@@ -1475,6 +1829,10 @@ class T04PlatformHostTest {
     private class RecordingGateway : ModelGateway {
         val requests = CopyOnWriteArrayList<ModelRequest>()
         @Volatile var holdMarker: String? = null
+        @Volatile var supportsVision = false
+        @Volatile var replyWithMedia = false
+        @Volatile var mediaOptionsObserved = false
+        @Volatile var mediaCallSubmitted = false
         @Volatile var probeHistory = false
         @Volatile var probeReference: String? = null
         @Volatile var askOnMarker: String? = null
@@ -1483,10 +1841,26 @@ class T04PlatformHostTest {
         val release = CompletableDeferred<Unit>()
         override suspend fun listModels(serviceId: String): List<String> = listOf("test")
         override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
-            model, CapabilityStatus.SUPPORTED, CapabilityStatus.UNSUPPORTED, CapabilityStatus.SUPPORTED,
+            model, CapabilityStatus.SUPPORTED,
+            if (supportsVision) CapabilityStatus.SUPPORTED else CapabilityStatus.UNSUPPORTED, CapabilityStatus.SUPPORTED,
         )
+        override suspend fun probeVision(model: ModelReference): ModelCapabilityReport =
+            if (supportsVision) ModelCapabilityReport(model, CapabilityStatus.SUPPORTED,
+                CapabilityStatus.SUPPORTED, CapabilityStatus.SUPPORTED) else super<ModelGateway>.probeVision(model)
         override suspend fun complete(request: ModelRequest): ModelResponse {
             requests += request
+            if (replyWithMedia && request.messages.lastOrNull()?.role == ModelRole.USER) {
+                val description = request.tools.firstOrNull { it.name == "reply" }?.description.orEmpty()
+                val options = description.substringAfter("Available media: ", "")
+                if (options.isNotEmpty()) {
+                    mediaOptionsObserved = true
+                    val token = Json.parseToJsonElement(options).jsonArray.first().jsonObject.getValue("token").jsonPrimitive.content
+                    mediaCallSubmitted = true
+                    return ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(
+                        ModelToolCall("reply-media", "reply", """{"messages":[{"segments":[{"text":"RETURNED"},{"token":"$token"}]}]}"""),
+                    ))
+                }
+            }
             if (holdMarker?.let { request.messages.toString().contains(it) } == true) release.await()
             if (probeHistory) {
                 val last = request.messages.lastOrNull()
@@ -1617,7 +1991,8 @@ class T04PlatformHostTest {
                 val identity = ToolInstallationIdentity(pluginId, "installation")
                 val handle = RecordingHandle(pluginId)
                 val history = JsonlSessionHistoryStore(File(root, "history"))
-                val repository = ElymBotDataRepository(context, database, historyStore = history)
+                val repository = ElymBotDataRepository(context, database,
+                    assets = PrivateAssetStore(context, root = File(root, "media")), historyStore = history)
                 database.personaDao().insert(PersonaEntity(
                     "persona", "Fixture", "", "", "", false, null, 0, 0.5f, 0.5f, 0.5f, 0.5f, 0,
                 ))

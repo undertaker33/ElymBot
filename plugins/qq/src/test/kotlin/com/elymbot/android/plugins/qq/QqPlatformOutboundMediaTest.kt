@@ -48,7 +48,7 @@ class QqPlatformOutboundMediaTest {
             )
             mediaSegments.forEach { mediaSegment ->
                 assertEquals(
-                    PlatformDeliveryFailure.UNSUPPORTED_SEGMENT,
+                    null,
                     handle.capabilities.outboundRejection(
                         PlatformOutboundMessage(target, listOf(AgentMessageSegment.Text("hello"), mediaSegment)),
                     ),

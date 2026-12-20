@@ -25,7 +25,7 @@ class WechatLifecycleTest {
         val received = CompletableDeferred<PlatformInboundEnvelope>()
         var polls = 0
         var sends = 0
-        val transport = object : WechatTransport {
+        val transport = object : TestWechatTransport() {
             override suspend fun api(base: String, path: String, token: String?, body: JsonObject?,
                 query: Map<String, String>, timeoutMs: Long): JsonObject {
                 return when {
@@ -44,7 +44,6 @@ class WechatLifecycleTest {
                     else -> error("unexpected request")
                 }
             }
-            override suspend fun cdn(url: String): ByteArray = error("unused")
         }
         val identity = ToolInstallationIdentity("wechat", "instance")
         val handle = WechatPlatformHandle(PluginHostContext(identity, directory), transport, cipher)
@@ -85,7 +84,7 @@ class WechatLifecycleTest {
         val received = CompletableDeferred<PlatformInboundEnvelope>()
         val sent = mutableListOf<JsonObject>()
         var receivedCount = 0
-        val transport = object : WechatTransport {
+        val transport = object : TestWechatTransport() {
             override suspend fun api(base: String, path: String, token: String?, body: JsonObject?,
                 query: Map<String, String>, timeoutMs: Long): JsonObject = when {
                 path.endsWith("getupdates") -> {
@@ -103,7 +102,6 @@ class WechatLifecycleTest {
                 }
                 else -> error("unexpected request")
             }
-            override suspend fun cdn(url: String): ByteArray = error("unexpected download")
         }
         val host = object : PlatformRuntimeHost {
             override suspend fun launchGuest(rootfsRelativePath: String, guestEntry: String): PlatformGuestProcess =

@@ -20,10 +20,12 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.elymbot.android.AppLanguageMode
 import com.elymbot.android.R
 import com.elymbot.android.currentAppLanguageMode
@@ -67,6 +69,15 @@ internal fun SettingsPage(
     }
     val languageMode = remember(configuration, localeTags, languageRefreshTick) {
         currentAppLanguageMode()
+    }
+    val mediaSpace by remember(model.service) { model.service.mediaSpace }
+        .collectAsStateWithLifecycle(initialValue = MediaSpaceUiState())
+    val mediaSpaceController = rememberMediaSpaceSettingsController(
+        service = model.service,
+        current = current,
+    )
+    LaunchedEffect(mediaSpaceController, mediaSpace) {
+        mediaSpaceController.onStateChanged(mediaSpace)
     }
     val browseScroll = rememberScrollState()
     PrimaryPage(
@@ -117,6 +128,22 @@ internal fun SettingsPage(
                         ),
                     )
                 }
+                val mediaSpaceUnavailable = mediaSpace.configured && !mediaSpace.available && !mediaSpaceController.isBusy
+                add(
+                    SettingsEntry(
+                        title = stringResource(R.string.media_space_title),
+                        icon = R.drawable.elym_box,
+                        valueLabel = mediaSpaceSummaryLabel(mediaSpace, mediaSpaceController.isBusy),
+                        badgeDot = mediaSpaceUnavailable,
+                        badgeDotDescription = if (mediaSpaceUnavailable) {
+                            stringResource(R.string.media_space_unavailable_badge)
+                        } else {
+                            null
+                        },
+                        enabled = current && !mediaSpaceController.isBusy,
+                        onClick = { mediaSpaceController.onEntryClick(mediaSpace, current) },
+                    ),
+                )
                 if (onBackgroundSettings != null) {
                     add(
                         SettingsEntry(
@@ -264,6 +291,11 @@ internal fun SettingsPage(
             }, primary = true, enabled = edited.values.all { it.isNotBlank() })
         }
     }
+    MediaSpaceSettingsOverlays(
+        state = mediaSpace,
+        controller = mediaSpaceController,
+        current = current,
+    )
 }
 
 private val AppearanceMode.label: Int
@@ -292,6 +324,7 @@ private data class SettingsEntry(
     val valueLabel: String? = null,
     val badgeDot: Boolean = false,
     val badgeDotDescription: String? = null,
+    val enabled: Boolean = true,
     val onClick: () -> Unit,
 )
 
@@ -304,7 +337,7 @@ private fun SettingsGroup(entries: List<SettingsEntry>) {
             val interaction = remember { MutableInteractionSource() }
             val pressed by interaction.collectIsPressedAsState()
             val scale = animateFloatAsState(
-                targetValue = if (pressed && !reduced) 0.988f else 1f,
+                targetValue = if (pressed && entry.enabled && !reduced) 0.988f else 1f,
                 animationSpec = if (reduced) snap() else tween(430, easing = ElymBotMotion.SpringSnappyEasing),
                 label = "Settings row press",
             )
@@ -314,6 +347,7 @@ private fun SettingsGroup(entries: List<SettingsEntry>) {
                     .clickable(
                         interactionSource = interaction,
                         indication = ripple(bounded = true),
+                        enabled = entry.enabled,
                         role = Role.Button,
                         onClick = entry.onClick,
                     )
@@ -322,9 +356,32 @@ private fun SettingsGroup(entries: List<SettingsEntry>) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(painterResource(entry.icon), null, Modifier.size(24.dp), tint = Accent)
-                Text(entry.title, Modifier.weight(1f), color = Ink, fontSize = 16.sp)
                 if (entry.valueLabel != null) {
-                    Text(entry.valueLabel, color = Muted, fontSize = 13.sp)
+                    Text(
+                        entry.title,
+                        color = Ink,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                        Text(
+                            entry.valueLabel,
+                            color = Muted,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    Text(
+                        entry.title,
+                        Modifier.weight(1f),
+                        color = Ink,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (entry.badgeDot) {
                     UpdateDot(contentDescription = entry.badgeDotDescription)

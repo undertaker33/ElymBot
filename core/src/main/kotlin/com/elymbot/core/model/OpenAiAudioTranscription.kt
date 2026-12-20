@@ -68,7 +68,10 @@ internal object OpenAiAudioTranscription {
                 val value = message[key]
                 value != null && value != JsonNull
             }) return null
-        return string(message["content"])?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_TRANSCRIPT_CHARACTERS }
+        val content = string(message["content"]) ?: return null
+        if (content.length > MAX_TRANSCRIPT_CHARACTERS) return null
+        if (content.isEmpty()) return ""
+        return content.trim().takeIf { it.isNotEmpty() }
     }
 
     private fun cleanWav(bytes: ByteArray): ByteArray? {

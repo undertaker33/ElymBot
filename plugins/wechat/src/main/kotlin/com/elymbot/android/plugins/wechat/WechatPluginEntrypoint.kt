@@ -27,6 +27,8 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+private class MediaCopySize(val messageId: String, val size: Long, val image: Boolean)
+
 class WechatPluginEntrypoint : PluginEntrypoint {
     override fun prepare(context: PluginHostContext): PluginHandle = WechatPlatformHandle(context)
 }
@@ -35,13 +37,16 @@ internal class WechatPlatformHandle(
     context: PluginHostContext,
     private val transport: WechatTransport = OkHttpWechatTransport(),
     cipher: WechatSecretCipher = AndroidWechatSecretCipher(context.dataDirectory),
-) : PlatformPluginHandle, PlatformAuthenticatedPeerProvider, PlatformLoginVerificationHandle, PlatformContextReplyHandle {
+) : PlatformPluginHandle, PlatformAuthenticatedPeerProvider, PlatformLoginVerificationHandle, PlatformContextReplyHandle,
+    PlatformMediaReplyHandle {
     private val store = WechatAccountStore(context.dataDirectory, cipher)
     private val messages = WechatMessages(context.installationIdentity)
-    private val media = WechatMedia(transport)
+    private val media = WechatMedia(transport, context.dataDirectory)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycle = Mutex()
     private val outgoing = Mutex()
+    private val copiedSizes = LinkedHashMap<String, MediaCopySize>()
+    private val pendingSizes = mutableMapOf<String, MediaCopySize>()
     private val gate = Any()
     private val closed = AtomicBoolean(false)
     private val mutableState = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.STOPPED))
@@ -62,7 +67,8 @@ internal class WechatPlatformHandle(
         accountTypes = setOf(PlatformAccountType.BOT),
         scenes = mapOf(PlatformMessageScene.PRIVATE to PlatformSceneCapability(
             receive = true, send = true, reply = true,
-            segmentTypes = setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE),
+            segmentTypes = setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE, PlatformSegmentType.AUDIO,
+                PlatformSegmentType.VIDEO, PlatformSegmentType.FILE),
         )),
     )
 
@@ -126,6 +132,8 @@ internal class WechatPlatformHandle(
             mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
             codes?.close()
             sends.toList().forEach { it.cancel() }
+            copiedSizes.clear()
+            pendingSizes.clear()
         }
         scope.cancel()
         messages.clear()
@@ -138,6 +146,8 @@ internal class WechatPlatformHandle(
             mutableVerification.value = false
             mutableState.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPING)
             sends.toList().forEach { it.cancel() }
+            copiedSizes.clear()
+            pendingSizes.clear()
         }
         worker?.cancelAndJoin()
         worker = null
@@ -154,6 +164,7 @@ internal class WechatPlatformHandle(
         synchronized(gate) { codes = channel }
         worker = scope.launch {
             try {
+                runCatching { media.cleanOrphans() }
                 val previous = store.read()
                 var account = previous
                 if (forceLogin || account == null) {
@@ -305,11 +316,43 @@ internal class WechatPlatformHandle(
         reference: MediaResourceReference,
         destination: OutputStream,
         maxBytes: Long,
-    ): PlatformMediaReadResult {
-        val account = synchronized(gate) { active } ?: return PlatformMediaReadResult.NotFound
-        if (reference.scope != messages.route(account, account.peerId)) return PlatformMediaReadResult.NotFound
-        val source = messages.image(reference) ?: return PlatformMediaReadResult.NotFound
-        return media.copy(source, destination, maxBytes)
+    ): PlatformMediaReadResult = coroutineScope {
+        val job = requireNotNull(currentCoroutineContext()[Job])
+        val account = synchronized(gate) { active?.also { sends.add(job) } }
+            ?: return@coroutineScope PlatformMediaReadResult.NotFound
+        try {
+            if (reference.scope != messages.route(account, account.peerId)) return@coroutineScope PlatformMediaReadResult.NotFound
+            val resource = messages.resource(reference) ?: return@coroutineScope PlatformMediaReadResult.NotFound
+            val image = resource.source.kind == WechatMediaKind.IMAGE
+            val reservation = synchronized(gate) {
+                if (active?.token != account.token || reference.resourceId in pendingSizes) null else {
+                    val group = ((copiedSizes + pendingSizes).filterKeys { it != reference.resourceId }.values)
+                        .filter { it.messageId == resource.messageId }
+                    val total = group.sumOf { it.size }
+                    val images = if (image) group.filter { it.image }.sumOf { it.size } else 0L
+                    val limit = minOf(maxBytes, MEDIA_TURN_LIMIT - total, if (image) IMAGE_TURN_LIMIT - images else MEDIA_TURN_LIMIT)
+                    if (limit <= 0) null else MediaCopySize(resource.messageId, limit, image).also {
+                        pendingSizes[reference.resourceId] = it
+                    }
+                }
+            } ?: return@coroutineScope PlatformMediaReadResult.TooLarge
+            try {
+                val result = media.copy(resource.source, destination, reservation.size)
+                synchronized(gate) {
+                    if (pendingSizes[reference.resourceId] === reservation && result is PlatformMediaReadResult.Copied) {
+                        copiedSizes[reference.resourceId] = MediaCopySize(resource.messageId, result.sizeBytes, image)
+                        while (copiedSizes.size > 512) copiedSizes.remove(copiedSizes.keys.first())
+                    }
+                }
+                result
+            } finally {
+                synchronized(gate) {
+                    if (pendingSizes[reference.resourceId] === reservation) pendingSizes.remove(reference.resourceId)
+                }
+            }
+        } finally {
+            synchronized(gate) { sends.remove(job) }
+        }
     }
 
     override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult =
@@ -318,6 +361,18 @@ internal class WechatPlatformHandle(
     override suspend fun sendWithContext(
         request: PlatformOutboundMessage,
         contextMessageId: String,
+    ): PlatformDeliveryResult = dispatch(request, contextMessageId, null)
+
+    override suspend fun sendMedia(
+        request: PlatformOutboundMessage,
+        contextMessageId: String,
+        reader: PlatformOutboundMediaReader,
+    ): PlatformDeliveryResult = dispatch(request, contextMessageId, reader)
+
+    private suspend fun dispatch(
+        request: PlatformOutboundMessage,
+        contextMessageId: String,
+        reader: PlatformOutboundMediaReader?,
     ): PlatformDeliveryResult = coroutineScope {
         if (!validId(contextMessageId)) return@coroutineScope PlatformDeliveryResult.Failed(
             PlatformDeliveryFailure.INVALID_TARGET, false,
@@ -331,7 +386,7 @@ internal class WechatPlatformHandle(
             } else null
         } ?: return@coroutineScope PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, false)
         try {
-            outgoing.withLock { sendLocked(account, request, contextMessageId) }
+            outgoing.withLock { sendLocked(account, request, contextMessageId, reader) }
         } finally {
             synchronized(gate) { sends.remove(job) }
         }
@@ -341,27 +396,95 @@ internal class WechatPlatformHandle(
         account: WechatAccount,
         request: PlatformOutboundMessage,
         contextMessageId: String,
+        reader: PlatformOutboundMediaReader?,
     ): PlatformDeliveryResult {
         fun failed(reason: PlatformDeliveryFailure) = PlatformDeliveryResult.Failed(reason, false)
-        if (request.target.copy(actorId = null) != messages.route(account)) return failed(PlatformDeliveryFailure.INVALID_TARGET)
+        if (request.target != messages.route(account)) return failed(PlatformDeliveryFailure.INVALID_TARGET)
         capabilities.outboundRejection(request)?.let { return failed(it) }
         if (request.segments.isEmpty()) return failed(PlatformDeliveryFailure.MESSAGE_REJECTED)
+        if (request.segments.size > 32) return failed(PlatformDeliveryFailure.MESSAGE_REJECTED)
         // Contextual text replies use the inbound token without a native quote.
         if (request.reference != null) return failed(PlatformDeliveryFailure.UNSUPPORTED_REPLY)
-        if (request.segments.any { it !is AgentMessageSegment.Text }) return failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
+        if (reader == null && request.segments.any { it !is AgentMessageSegment.Text }) return failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
         if (request.segments.filterIsInstance<AgentMessageSegment.Text>().any { it.value.isBlank() || it.value.length > 65536 }) {
             return failed(PlatformDeliveryFailure.MESSAGE_REJECTED)
+        }
+        if (request.segments.filterIsInstance<AgentMessageSegment.Audio>().any { audioMime(it.resource.displayName) == null }) {
+            return failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
         }
         val token = account.contexts[contextMessageId]
         if (token.isNullOrBlank()) return failed(PlatformDeliveryFailure.INVALID_TARGET)
         var delivered = false
         var lastId: String? = null
+        var total = 0L
+        var imageTotal = 0L
+        fun incomplete(reason: PlatformDeliveryFailure): PlatformDeliveryResult =
+            if (delivered) PlatformDeliveryResult.Unknown(reason) else failed(reason)
+        suspend fun authorized(reader: PlatformOutboundMediaReader, resource: MediaResourceReference): Boolean = try {
+            reader.isAuthorized(resource)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        val mediaResources = request.segments.mapNotNull { segment ->
+            when (segment) {
+                is AgentMessageSegment.Image -> segment.resource
+                is AgentMessageSegment.Audio -> segment.resource
+                is AgentMessageSegment.Video -> segment.resource
+                is AgentMessageSegment.File -> segment.resource
+                else -> null
+            }
+        }
+        if (reader != null && mediaResources.any { !authorized(reader, it) }) {
+            return failed(PlatformDeliveryFailure.INVALID_TARGET)
+        }
         for (segment in request.segments) {
-            val text = (segment as AgentMessageSegment.Text).value
-            val item = buildJsonObject { put("type", 1); put("text_item", buildJsonObject { put("text", text) }) }
-            val verified = synchronized(gate) { active?.botId == account.botId && active?.peerId == account.peerId }
-            if (!verified) return if (delivered) PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST)
-                else failed(PlatformDeliveryFailure.NOT_CONNECTED)
+            val resource = when (segment) {
+                is AgentMessageSegment.Image -> segment.resource
+                is AgentMessageSegment.Audio -> segment.resource
+                is AgentMessageSegment.Video -> segment.resource
+                is AgentMessageSegment.File -> segment.resource
+                else -> null
+            }
+            val kind = when (segment) {
+                is AgentMessageSegment.Image -> WechatMediaKind.IMAGE
+                is AgentMessageSegment.Audio -> if (audioMime(segment.resource.displayName) != null) WechatMediaKind.AUDIO else null
+                is AgentMessageSegment.Video -> WechatMediaKind.VIDEO
+                is AgentMessageSegment.File -> WechatMediaKind.FILE
+                else -> null
+            }
+            val item = if (segment is AgentMessageSegment.Text) {
+                buildJsonObject { put("type", 1); put("text_item", buildJsonObject { put("text", segment.value) }) }
+            } else {
+                if (resource == null || kind == null || reader == null) return if (delivered)
+                    PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.UNSUPPORTED_MEDIA) else failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
+                val limit = minOf(kind.limit, MEDIA_TURN_LIMIT - total,
+                    if (kind == WechatMediaKind.IMAGE) IMAGE_TURN_LIMIT - imageTotal else MEDIA_TURN_LIMIT)
+                if (limit <= 0) return incomplete(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
+                if (!authorized(reader, resource)) return incomplete(PlatformDeliveryFailure.INVALID_TARGET)
+                val uploaded = try {
+                    media.upload(account, resource, kind, reader, limit)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: WechatMediaDenied) {
+                    return incomplete(PlatformDeliveryFailure.INVALID_TARGET)
+                } catch (_: MediaLimitExceeded) {
+                    return incomplete(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
+                } catch (_: WechatMediaRejected) {
+                    return incomplete(PlatformDeliveryFailure.UNSUPPORTED_MEDIA)
+                } catch (_: WechatApiRejected) {
+                    return incomplete(PlatformDeliveryFailure.MESSAGE_REJECTED)
+                } catch (_: WechatHttpFailure) {
+                    return incomplete(PlatformDeliveryFailure.CONNECTION_LOST)
+                } catch (_: Exception) {
+                    return incomplete(PlatformDeliveryFailure.INTERNAL)
+                }
+                total += uploaded.size
+                if (kind == WechatMediaKind.IMAGE) imageTotal += uploaded.size
+                if (!authorized(reader, resource)) return incomplete(PlatformDeliveryFailure.INVALID_TARGET)
+                uploaded.item
+            }
             val body = buildJsonObject {
                 put("msg", buildJsonObject {
                     put("from_user_id", "")
@@ -374,6 +497,15 @@ internal class WechatPlatformHandle(
                 })
                 put("base_info", baseInfo())
             }
+            // The whole mixed reply depends on these grants, including its text parts.
+            if (reader != null && mediaResources.any { !authorized(reader, it) }) {
+                return incomplete(PlatformDeliveryFailure.INVALID_TARGET)
+            }
+            val verified = synchronized(gate) {
+                active?.botId == account.botId && active?.peerId == account.peerId &&
+                    active?.token == account.token && active?.contexts?.get(contextMessageId) == token
+            }
+            if (!verified) return incomplete(PlatformDeliveryFailure.NOT_CONNECTED)
             val response = try {
                 transport.api(account.baseUrl, "ilink/bot/sendmessage", account.token, body).also(::requireApiSuccess)
             } catch (cancelled: CancellationException) {

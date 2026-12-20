@@ -11,6 +11,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.FileVisitResult
@@ -32,11 +33,18 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.withLock
 
-class AssetReferenceLease internal constructor(private val release: () -> Unit) : AutoCloseable {
+internal class AssetTooLargeException : IOException("Asset exceeds limit")
+
+class AssetReferenceLease internal constructor(private val release: (Boolean) -> Unit) : AutoCloseable {
     private val closed = AtomicBoolean(false)
+    internal val isClosed: Boolean get() = closed.get()
 
     override fun close() {
-        if (closed.compareAndSet(false, true)) release()
+        if (closed.compareAndSet(false, true)) release(true)
+    }
+
+    internal fun abandon() {
+        if (closed.compareAndSet(false, true)) release(false)
     }
 }
 
@@ -45,6 +53,8 @@ data class StoredAsset(
     val mediaType: String,
     val byteSize: Long,
     internal val referenceLease: AssetReferenceLease? = null,
+    internal val createdArchive: Boolean = false,
+    val displayName: String? = null,
 )
 
 sealed interface PlatformAssetImportResult {
@@ -57,12 +67,138 @@ class PrivateAssetStore(
     context: Context,
     private val resolver: ContentResolver = context.applicationContext.contentResolver,
     private val root: File = File(context.applicationContext.filesDir, "media"),
+    val mediaSpace: MediaSpaceStore = MediaSpaceStore(context, resolver, root),
 ) {
     private val assetLock = ReentrantLock()
     private val activePaths = mutableMapOf<String, Int>()
+    private val discardingPaths = mutableSetOf<String>()
     private var cleanupGeneration = 0L
 
     internal fun beginCleanupSnapshot(): Long = assetLock.withLock { cleanupGeneration }
+
+    /** Archives an incoming chat attachment in the selected tree, or uses legacy storage when none is selected. */
+    suspend fun importPlatformMedia(
+        sessionId: String,
+        displayName: String,
+        maxBytes: Long,
+        copy: suspend (OutputStream) -> PlatformMediaReadResult,
+    ): PlatformAssetImportResult = importPlatformMedia(sessionId, displayName, maxBytes, null, copy)
+
+    suspend fun importPlatformMedia(
+        sessionId: String,
+        displayName: String,
+        maxBytes: Long,
+        mediaType: String?,
+        copy: suspend (OutputStream) -> PlatformMediaReadResult,
+    ): PlatformAssetImportResult {
+        if (mediaSpace.selectedTree() == null) return importPlatformMedia(maxBytes, copy)
+        return when (val result = mediaSpace.archive(sessionId, displayName, maxBytes, mediaType, copy)) {
+            is PlatformAssetImportResult.Rejected -> result
+            is PlatformAssetImportResult.Stored -> result.copy(
+                asset = result.asset.copy(referenceLease = acquireLease(result.asset.relativePath, publishOnClose = true)),
+            )
+        }
+    }
+
+    /** Imports a document explicitly selected by the user. Its source permission is not retained. */
+    suspend fun import(uri: Uri, sessionId: String, maxBytes: Long): StoredAsset = withContext(Dispatchers.IO) {
+        require(maxBytes > 0 && sessionId.isNotBlank())
+        val name = try {
+            resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        } catch (_: Exception) { null }?.let { MediaSpaceStore.safeName(it) } ?: "附件"
+        mediaSpace.existing(uri, sessionId)?.let { existing ->
+            if (existing.byteSize > maxBytes) throw AssetTooLargeException()
+            return@withContext existing.copy(referenceLease = acquireLease(existing.relativePath), displayName = name)
+        }
+        val suppliedMime = resolver.getType(uri)
+        val mime = suppliedMime?.takeUnless { it.equals("application/octet-stream", ignoreCase = true) }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+            ?: "application/octet-stream"
+        mediaSpace.registerSelected(uri, sessionId, mime, maxBytes)?.let { selected ->
+            return@withContext selected.copy(referenceLease = acquireLease(selected.relativePath), displayName = name)
+        }
+        val copy: suspend (OutputStream) -> PlatformMediaReadResult = { output ->
+            val input = resolver.openInputStream(uri) ?: throw IOException("Unable to open selected document")
+            val coroutine = currentCoroutineContext()
+            var count = 0L
+            var tooLarge = false
+            input.use {
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    coroutine.ensureActive()
+                    val read = it.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    if (count > maxBytes - read) {
+                        tooLarge = true
+                        break
+                    }
+                    output.write(buffer, 0, read)
+                    count += read
+                }
+            }
+            if (tooLarge) PlatformMediaReadResult.TooLarge else PlatformMediaReadResult.Copied(mime, count, name)
+        }
+        val result = importPlatformMedia(sessionId, name, maxBytes, mime, copy)
+        if (result is PlatformAssetImportResult.Rejected && result.result == PlatformMediaReadResult.TooLarge) {
+            throw AssetTooLargeException()
+        }
+        (result as? PlatformAssetImportResult.Stored)?.asset?.copy(displayName = name)
+            ?: throw IOException("Unable to import selected document")
+    }
+
+    /** Reads verified content within the caller's bound. The file is valid only during the block. */
+    suspend fun <T> withAssetFile(relativePath: String, maxBytes: Long, block: suspend (File) -> T): T =
+        withContext(Dispatchers.IO) {
+            require(maxBytes > 0)
+            if (MediaSpaceStore.isSpacePath(relativePath)) {
+                mediaSpace.withVerifiedFile(relativePath, maxBytes, block)
+            } else {
+                val file = resolve(relativePath)
+                if (!file.isFile || file.length() > maxBytes) throw IOException("Asset is unavailable or exceeds limit")
+                currentCoroutineContext().ensureActive()
+                block(file)
+            }
+        }
+
+    suspend fun <T> withAssetInput(relativePath: String, maxBytes: Long, block: suspend (InputStream) -> T): T =
+        withAssetFile(relativePath, maxBytes) { file -> file.inputStream().use { block(it) } }
+
+    suspend fun isAvailable(relativePath: String): Boolean = withContext(Dispatchers.IO) {
+        if (MediaSpaceStore.isSpacePath(relativePath)) mediaSpace.isAvailable(relativePath)
+        else try { resolve(relativePath).isFile } catch (_: IllegalArgumentException) { false }
+    }
+
+    /** Roll back an import before it is committed to history. Reused archives are never deleted. */
+    suspend fun discardImport(asset: StoredAsset) = withContext(NonCancellable + Dispatchers.IO) {
+        val path = asset.relativePath
+        if (MediaSpaceStore.isSpacePath(path) && !asset.createdArchive) {
+            asset.referenceLease?.close()
+            return@withContext
+        }
+        if (asset.referenceLease == null || asset.referenceLease.isClosed) return@withContext
+        val reserved = assetLock.withLock {
+            val ownLease = if (asset.referenceLease != null) 1 else 0
+            if ((activePaths[path] ?: 0) > ownLease || !discardingPaths.add(path)) {
+                asset.referenceLease.abandon()
+                false
+            } else {
+                asset.referenceLease.abandon()
+                cleanupGeneration++
+                true
+            }
+        }
+        if (!reserved) return@withContext
+        try {
+            if (MediaSpaceStore.isSpacePath(path)) mediaSpace.discardCreated(path)
+            else resolve(path).delete()
+        } finally {
+            assetLock.withLock { discardingPaths.remove(path); cleanupGeneration++ }
+        }
+        Unit
+    }
 
     suspend fun importPlatformMedia(
         maxBytes: Long,
@@ -155,14 +291,20 @@ class PrivateAssetStore(
     }
 
     suspend fun delete(relativePath: String?) = withContext(Dispatchers.IO) {
-        if (relativePath != null) {
+        if (relativePath != null && !MediaSpaceStore.isSpacePath(relativePath)) {
             assetLock.withLock {
                 if (relativePath !in activePaths) resolve(relativePath).delete()
             }
         }
     }
 
-    fun uri(relativePath: String?): Uri? = relativePath?.let { Uri.fromFile(resolve(it)) }
+    /** Legacy private URI. Space documents require an asynchronous identity check. */
+    fun uri(relativePath: String?): Uri? = relativePath?.takeUnless { MediaSpaceStore.isSpacePath(it) }?.let { Uri.fromFile(resolve(it)) }
+
+    suspend fun verifiedUri(relativePath: String): Uri? = withContext(Dispatchers.IO) {
+        if (MediaSpaceStore.isSpacePath(relativePath)) mediaSpace.verifiedUri(relativePath)
+        else if (isAvailable(relativePath)) uri(relativePath) else null
+    }
 
     fun relativePath(uri: Uri): String? {
         if (uri.scheme != "file") return null
@@ -337,25 +479,31 @@ class PrivateAssetStore(
         val directories: List<Path>,
     )
 
-    private fun acquireLease(relativePath: String): AssetReferenceLease {
+    private fun acquireLease(relativePath: String, publishOnClose: Boolean = false): AssetReferenceLease {
         assetLock.withLock {
+            check(relativePath !in discardingPaths) { "Asset is being discarded" }
             activePaths[relativePath] = (activePaths[relativePath] ?: 0) + 1
             cleanupGeneration += 1
         }
-        return AssetReferenceLease {
-            assetLock.withLock {
+        return AssetReferenceLease { publish ->
+            val shouldPublish = assetLock.withLock {
+                val allowed = publish && publishOnClose && relativePath !in discardingPaths
                 val references = activePaths[relativePath]
                 if (references != null) {
                     if (references <= 1) activePaths.remove(relativePath)
                     else activePaths[relativePath] = references - 1
                     cleanupGeneration += 1
                 }
+                allowed
             }
+            if (shouldPublish) mediaSpace.publish(relativePath)
         }
     }
 
     internal fun retainReferenceLease(relativePath: String): AssetReferenceLease {
-        resolve(relativePath)
+        if (MediaSpaceStore.isSpacePath(relativePath)) {
+            require(relativePath.matches(Regex("space/[0-9a-fA-F-]{36}")))
+        } else resolve(relativePath)
         return acquireLease(relativePath)
     }
 

@@ -46,6 +46,14 @@ import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelResponse
 import com.elymbot.core.contract.ReplyMessage
+import com.elymbot.core.contract.MediaReplyMessage
+import com.elymbot.core.contract.MediaReplySubmission
+import com.elymbot.core.contract.MediaResourceReference
+import com.elymbot.core.contract.ReplyMediaKind
+import com.elymbot.core.contract.ReplyMediaOption
+import com.elymbot.core.contract.ReplyMediaSource
+import com.elymbot.core.contract.ReplyMediaSegment
+import com.elymbot.core.contract.ReplyRejectionCode
 import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ReplySubmissionResult
@@ -84,6 +92,195 @@ class RoomReplySubmitterTest {
     @After
     fun cleanupHistoryFiles() {
         historyRoots.forEach { it.deleteRecursively() }
+    }
+
+    @Test
+    fun mediaQueuePreservesOrderAndReplaysAfterOriginalDisappears() = runBlocking {
+        val database = newDatabase()
+        val original = File.createTempFile("reply-media-", ".png", context.cacheDir)
+        try {
+            original.writeBytes(byteArrayOf(1, 2, 3))
+            val turn = seedRunningTurn(database, sequence = 1)
+            val history = newHistoryStore()
+            history.seedRoomHistory(database, turn.sessionId)
+            val route = appReplyMediaRoute(turn.sessionId)
+            val option = ReplyMediaOption("opaque", ReplyMediaKind.IMAGE, "image.png", ReplyMediaSource.CURRENT)
+            var authorized = true
+            val submitter = RoomReplySubmitter(
+                database = database,
+                targetSnapshotProvider = appTranscriptTarget(),
+                availableMedia = { if (authorized) listOf(option) else emptyList() },
+                resolveForSubmission = { _, token ->
+                    if (authorized && token == option.token) ResolvedReplyMedia(
+                        MediaResourceReference("resource", "image/png", "image.png", 3, route),
+                        SessionHistoryAttachment("source:0", original.absolutePath, "image/png", 3),
+                        ReplyMediaKind.IMAGE,
+                    ) else null
+                },
+                retainMediaLease = { AutoCloseable {} },
+            )
+            val request = MediaReplySubmission(
+                submission(turn, 0, listOf("unused")).context,
+                listOf(
+                    MediaReplyMessage(listOf(
+                        ReplyMediaSegment.Text("before"),
+                        ReplyMediaSegment.Existing("opaque"),
+                        ReplyMediaSegment.Text("after"),
+                    ), 0),
+                    MediaReplyMessage(listOf(ReplyMediaSegment.Text("next")), 50),
+                ),
+            )
+            val accepted = submitter.submitMedia(request) as ReplySubmissionResult.Accepted
+            val firstId = accepted.messageIds.first()
+            val row = database.messageDao().get(firstId)!!
+            val decoded = com.elymbot.android.data.AgentMessageJson.decode(
+                kotlinx.serialization.json.Json.parseToJsonElement(row.normalizedMessageJson!!)
+                    .let { it as kotlinx.serialization.json.JsonObject },
+            )
+            assertEquals(3, decoded.segments.size)
+            assertTrue(decoded.segments[0] is com.elymbot.core.contract.AgentMessageSegment.Text)
+            assertTrue(decoded.segments[1] is com.elymbot.core.contract.AgentMessageSegment.Image)
+            assertTrue(decoded.segments[2] is com.elymbot.core.contract.AgentMessageSegment.Text)
+            val attachment = database.replyDeliveryDao().replyAttachments(firstId).single()
+            assertEquals("$firstId:1", attachment.id)
+            assertEquals(original.absolutePath, attachment.privatePath)
+            val delivery = database.replyDeliveryDao().forMessage(firstId).single()
+            assertEquals(ReplyDeliveryStatus.PENDING.name, delivery.status)
+            assertEquals(1, database.replyDeliveryDao().releaseDueAppTranscript(delivery.id, Long.MAX_VALUE))
+            assertTrue(repository(database, history).projectDeliveredHistoryMessage(turn.sessionId, firstId))
+            val projected = history.message(turn.sessionId, firstId)!!
+            assertEquals("$firstId:1", projected.attachments.single().id)
+            assertNotNull(projected.normalizedMessageJson)
+
+            val mediaOnly = request.copy(
+                context = request.context.copy(toolCallOrdinal = 2, toolCallId = "media-only"),
+                messages = listOf(MediaReplyMessage(listOf(ReplyMediaSegment.Existing("opaque")), 0)),
+            )
+            val mediaId = (submitter.submitMedia(mediaOnly) as ReplySubmissionResult.Accepted).messageIds.single()
+            val mediaDelivery = database.replyDeliveryDao().forMessage(mediaId).single()
+            assertEquals(1, database.replyDeliveryDao().releaseDueAppTranscript(mediaDelivery.id, Long.MAX_VALUE))
+            assertTrue(repository(database, history).projectDeliveredHistoryMessage(turn.sessionId, mediaId))
+            assertEquals("", history.message(turn.sessionId, mediaId)?.text)
+            assertEquals("$mediaId:0", history.message(turn.sessionId, mediaId)?.attachments?.single()?.id)
+
+            original.delete()
+            authorized = false
+            assertEquals(accepted, submitter.submitMedia(request))
+            val changed = request.copy(messages = request.messages.mapIndexed { index, message ->
+                if (index == 0) message.copy(segments = listOf(
+                    ReplyMediaSegment.Text("before"), ReplyMediaSegment.Existing("different"),
+                    ReplyMediaSegment.Text("after"),
+                )) else message
+            })
+            assertEquals(ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST), submitter.submitMedia(changed))
+            val newCall = request.copy(context = request.context.copy(toolCallOrdinal = 1, toolCallId = "new"))
+            assertEquals(ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED), submitter.submitMedia(newCall))
+            assertEquals(1, database.replyDeliveryDao().replyAttachments(firstId).size)
+        } finally {
+            original.delete()
+            database.close()
+        }
+    }
+
+    @Test
+    fun mediaQueueRejectsWrongRouteAndPartialAuthorizationBeforeWriting() = runBlocking {
+        val database = newDatabase()
+        try {
+            val turn = seedRunningTurn(database, sequence = 1)
+            val route = MessageRoute("test", "conversation-origin", accountId = "account")
+            val scopedRoute = route.copy(installationIdentity = ToolInstallationIdentity("plugin-origin", "instance-origin"))
+            val mentionedTarget = ReplyTargetSnapshotProvider {
+                ReplyTargetSnapshot(
+                    listOf(ReplyDeliveryTarget(
+                        "origin", ReplyDeliveryTargetKind.PLATFORM, route,
+                        scopedRoute.installationIdentity, mentionAccountId = "recipient",
+                    )),
+                    "origin",
+                )
+            }
+            val options = listOf("one", "two").map {
+                ReplyMediaOption(it, ReplyMediaKind.FILE, null, ReplyMediaSource.HISTORY)
+            }
+            var wrongRoute = true
+            var missing = false
+            var retained = 0
+            var released = 0
+            val resolve: suspend (ReplySubmissionContext, String) -> ResolvedReplyMedia? = { _, token ->
+                if (missing && token == "two") null else ResolvedReplyMedia(
+                    MediaResourceReference("resource-$token", "application/pdf", scope =
+                        if (wrongRoute) scopedRoute.copy(conversationId = "other") else scopedRoute),
+                    SessionHistoryAttachment("source:$token", "/test/$token", "application/pdf", 3),
+                    ReplyMediaKind.FILE,
+                )
+            }
+            val request = MediaReplySubmission(
+                submission(turn, 0, listOf("unused")).context,
+                listOf(MediaReplyMessage(listOf(ReplyMediaSegment.Existing("one"), ReplyMediaSegment.Existing("two")), 0)),
+            )
+            val submitter = RoomReplySubmitter(
+                database, mentionedTarget, availableMedia = { options }, resolveForSubmission = resolve,
+                retainMediaLease = { retained++; AutoCloseable { released++ } },
+            )
+            assertEquals(ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED), submitter.submitMedia(request))
+            wrongRoute = false
+            missing = true
+            assertEquals(ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED), submitter.submitMedia(request))
+            assertEquals(retained, released)
+            assertEquals(3, retained)
+            missing = false
+            val multipleTargets = RoomReplySubmitter(
+                database, externalTargets("origin", "mirror"), availableMedia = { options }, resolveForSubmission = resolve,
+            )
+            assertEquals(ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED), multipleTargets.submitMedia(request))
+            val duplicateOptions = RoomReplySubmitter(
+                database, mentionedTarget, availableMedia = { options + options.first() }, resolveForSubmission = resolve,
+                retainMediaLease = { AutoCloseable {} },
+            )
+            assertEquals(ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED), duplicateOptions.submitMedia(request))
+            val invalidResource = RoomReplySubmitter(
+                database, mentionedTarget, availableMedia = { options },
+                resolveForSubmission = { _, _ -> ResolvedReplyMedia(
+                    MediaResourceReference("", "application/pdf", scope = scopedRoute),
+                    SessionHistoryAttachment("source", "", "application/pdf", 0), ReplyMediaKind.FILE,
+                ) },
+                retainMediaLease = { AutoCloseable {} },
+            )
+            assertEquals(ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED), invalidResource.submitMedia(request))
+            val otherInstance = RoomReplySubmitter(
+                database, mentionedTarget, availableMedia = { options },
+                resolveForSubmission = { _, token -> ResolvedReplyMedia(
+                    MediaResourceReference("resource-$token", "application/pdf",
+                        scope = scopedRoute.copy(installationIdentity = ToolInstallationIdentity("plugin-origin", "other"))),
+                    SessionHistoryAttachment("source:$token", "/test/$token", "application/pdf", 3), ReplyMediaKind.FILE,
+                ) },
+                retainMediaLease = { AutoCloseable {} },
+            )
+            assertEquals(ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED), otherInstance.submitMedia(request))
+            assertTrue(database.replySubmissionDao().forCall(
+                turn.sessionId, turn.executionId, turn.attemptId, turn.sequence, 0, 0,
+            ).isEmpty())
+
+            val accepted = submitter.submitMedia(request) as ReplySubmissionResult.Accepted
+            assertEquals(retained, released)
+            val delivery = database.replyDeliveryDao().forMessage(accepted.messageIds.single()).single()
+            val target = com.elymbot.android.data.AgentMessageJson.decode(
+                kotlinx.serialization.json.Json.parseToJsonElement(delivery.targetMessageJson!!)
+                    .let { it as kotlinx.serialization.json.JsonObject },
+            )
+            assertEquals(scopedRoute, target.target)
+            val historyMessage = requireNotNull(database.messageDao().get(accepted.messageIds.single()))
+            val historyTarget = com.elymbot.android.data.MessageHistoryContent.decode(
+                requireNotNull(historyMessage.normalizedMessageJson),
+            ).first
+            assertEquals(scopedRoute, historyTarget.target)
+            assertEquals(scopedRoute, historyTarget.origin)
+            assertTrue(target.segments.first() is com.elymbot.core.contract.AgentMessageSegment.Mention)
+            assertEquals(listOf("resource-one", "resource-two"),
+                target.segments.filterIsInstance<com.elymbot.core.contract.AgentMessageSegment.File>().map { it.resource.resourceId })
+            assertEquals(2, database.replyDeliveryDao().replyAttachments(accepted.messageIds.single()).size)
+        } finally {
+            database.close()
+        }
     }
 
     @Test

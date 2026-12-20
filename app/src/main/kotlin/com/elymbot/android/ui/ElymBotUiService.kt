@@ -50,6 +50,10 @@ data class PlatformActionConfirmation(
 )
 
 interface ElymBotUiService {
+    val mediaSpace: Flow<MediaSpaceUiState> get() = flowOf(MediaSpaceUiState())
+    suspend fun setMediaSpace(treeUri: Uri, grantFlags: Int): Boolean = false
+    suspend fun clearMediaSpace() = Unit
+    suspend fun refreshMediaSpace() = Unit
     val platformActionConfirmations: StateFlow<List<PlatformActionConfirmation>> get() = MutableStateFlow(emptyList())
     suspend fun confirmPlatformAction(id: String, approved: Boolean): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
@@ -130,6 +134,13 @@ interface ElymBotUiService {
     suspend fun renameSession(sessionId: String, title: String)
     suspend fun deleteSessions(personaId: String, sessionIds: Set<String>)
     suspend fun send(sessionId: String, text: String, image: Uri?)
+    suspend fun sendParts(sessionId: String, parts: List<ChatInputPart>, replyToMessageId: String? = null) {
+        val text = parts.filterIsInstance<ChatInputPart.Text>().joinToString("") { it.text }
+        val attachments = parts.filterIsInstance<ChatInputPart.Attachment>()
+        require(replyToMessageId == null && attachments.size <= 1 &&
+            attachments.all { it.kind == ChatMediaKind.IMAGE })
+        send(sessionId, text, attachments.singleOrNull()?.uri)
+    }
     suspend fun stop(sessionId: String)
     suspend fun pauseTurn(sessionId: String)
     suspend fun resumeTurn(sessionId: String)
@@ -305,6 +316,37 @@ data class Conversation(
 
 enum class ExternalConversationKind { PRIVATE, GROUP }
 
+data class MediaSpaceUiState(
+    val directoryName: String? = null,
+    val configured: Boolean = false,
+    val available: Boolean = false,
+)
+
+enum class ChatMediaKind { IMAGE, VOICE, AUDIO, VIDEO, FILE }
+
+sealed interface ChatInputPart {
+    data class Text(val text: String) : ChatInputPart
+    data class Attachment(val uri: Uri, val kind: ChatMediaKind) : ChatInputPart
+}
+
+sealed interface ChatDisplayPart {
+    data class Text(val text: String) : ChatDisplayPart
+    data class Attachment(
+        val uri: Uri?,
+        val kind: ChatMediaKind,
+        val name: String? = null,
+        val tooLarge: Boolean = false,
+    ) : ChatDisplayPart
+    data class Unsupported(val kind: String) : ChatDisplayPart
+}
+
+data class ChatMessageReference(
+    val messageId: String,
+    val author: String? = null,
+    val text: String? = null,
+    val parts: List<ChatDisplayPart> = emptyList(),
+)
+
 data class ChatMessage(
     val id: String,
     val text: String = "",
@@ -318,6 +360,8 @@ data class ChatMessage(
     val timestampEpochMillis: Long? = null,
     val statusReceipt: ChatStatusReceipt? = null,
     val toolTrace: ChatToolTrace? = null,
+    val parts: List<ChatDisplayPart> = emptyList(),
+    val reference: ChatMessageReference? = null,
 )
 
 data class ChatToolTrace(

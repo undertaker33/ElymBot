@@ -44,6 +44,7 @@ data class MessageEntity(
     val status: String?,
     val author: String?,
     val scheduledTaskId: String? = null,
+    val normalizedMessageJson: String? = null,
 )
 
 @Entity(

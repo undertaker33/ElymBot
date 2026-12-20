@@ -41,7 +41,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CredentialEntity::class,
         PersonaTagEntity::class,
     ],
-    version = 22,
+    version = 23,
     exportSchema = false,
 )
 abstract class ElymBotDatabase : RoomDatabase() {
@@ -558,6 +558,22 @@ abstract class ElymBotDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_22_23 = object : Migration(22, 23) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                fun addColumnIfMissing(table: String, column: String) {
+                    val exists = database.query("PRAGMA table_info(`$table`)").use { cursor ->
+                        val name = cursor.getColumnIndexOrThrow("name")
+                        var found = false
+                        while (cursor.moveToNext()) if (cursor.getString(name) == column) found = true
+                        found
+                    }
+                    if (!exists) database.execSQL("ALTER TABLE `$table` ADD COLUMN `$column` TEXT")
+                }
+                addColumnIfMissing("messages", "normalizedMessageJson")
+                addColumnIfMissing("platform_inbound_segments", "detailsJson")
+            }
+        }
+
         fun open(context: Context): ElymBotDatabase = open(context, "elymbot.db")
 
         internal fun open(context: Context, databaseName: String): ElymBotDatabase =
@@ -584,6 +600,7 @@ abstract class ElymBotDatabase : RoomDatabase() {
                     MIGRATION_19_20,
                     MIGRATION_20_21,
                     MIGRATION_21_22,
+                    MIGRATION_22_23,
                 )
                 .build()
     }

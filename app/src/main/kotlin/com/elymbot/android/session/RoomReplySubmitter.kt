@@ -3,6 +3,9 @@ package com.elymbot.android.session
 import androidx.room.withTransaction
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.MessageEntity
+import com.elymbot.android.data.AttachmentEntity
+import com.elymbot.android.data.AgentMessageJson
+import com.elymbot.android.data.SessionHistoryAttachment
 import com.elymbot.android.data.ReplyDeliveryEntity
 import com.elymbot.android.data.ReplyDeliveryStatus
 import com.elymbot.android.data.ReplyDeliveryTargetKind
@@ -13,15 +16,30 @@ import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.AgentExecutionKey
 import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.ReplyFailureCode
-import com.elymbot.core.contract.ReplyMessage
+import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.MediaResourceReference
+import com.elymbot.core.contract.MediaReplyMessage
+import com.elymbot.core.contract.MediaReplySubmission
+import com.elymbot.core.contract.MediaReplySubmitter
+import com.elymbot.core.contract.ReplyMediaKind
+import com.elymbot.core.contract.ReplyMediaOption
+import com.elymbot.core.contract.ReplyMediaSegment
 import com.elymbot.core.contract.ReplyRejectionCode
 import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ReplySubmissionResult
-import com.elymbot.core.contract.ReplySubmitter
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.security.MessageDigest
 
 data class ReplyDeliveryTarget(
     val targetKey: String,
@@ -45,6 +63,12 @@ internal const val APP_TRANSCRIPT_TARGET_KEY = "app:transcript"
 
 internal class ReplyTargetAuthorizationException : Exception()
 
+internal data class ResolvedReplyMedia(
+    val resource: MediaResourceReference,
+    val attachment: SessionHistoryAttachment,
+    val kind: ReplyMediaKind,
+)
+
 internal class RoomReplySubmitter(
     private val database: ElymBotDatabase,
     private val targetSnapshotProvider: ReplyTargetSnapshotProvider = ReplyTargetSnapshotProvider {
@@ -59,7 +83,18 @@ internal class RoomReplySubmitter(
         )
     },
     private val now: () -> Long = System::currentTimeMillis,
-) : ReplySubmitter, AskUserReplyDeliveryLookup {
+    private val availableMedia: suspend (AgentExecutionKey) -> List<ReplyMediaOption> = { emptyList() },
+    private val resolveForSubmission: suspend (ReplySubmissionContext, String) -> ResolvedReplyMedia? = { _, _ -> null },
+    private val retainMediaLease: (String) -> AutoCloseable? = { null },
+) : MediaReplySubmitter, AskUserReplyDeliveryLookup {
+    override suspend fun availableMedia(key: AgentExecutionKey): List<ReplyMediaOption> =
+        offeredMedia(key) ?: emptyList()
+
+    private suspend fun offeredMedia(key: AgentExecutionKey): List<ReplyMediaOption>? {
+        val options = availableMedia.invoke(key)
+        if (options.any { it.token.isBlank() } || options.map { it.token }.distinct().size != options.size) return null
+        return options
+    }
     override suspend fun isReplyDelivered(
         executionKey: AgentExecutionKey,
         submissionMessageId: String,
@@ -103,9 +138,22 @@ internal class RoomReplySubmitter(
         true
     }
 
-    override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult {
+    override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult =
+        enqueue(MediaReplySubmission(submission.context, submission.messages.map {
+            MediaReplyMessage(listOf(ReplyMediaSegment.Text(it.text)), it.suggestedDelayMillis)
+        }))
+
+    override suspend fun submitMedia(submission: MediaReplySubmission): ReplySubmissionResult {
+        if (submission.messages.none { message -> message.segments.any { it is ReplyMediaSegment.Existing } }) {
+            return ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
+        }
+        return enqueue(submission)
+    }
+
+    private suspend fun enqueue(submission: MediaReplySubmission): ReplySubmissionResult {
         if (!submission.isValid()) return ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
 
+        val leases = mutableListOf<AutoCloseable>()
         return try {
             // The provider may acquire the platform handle lock. Resolve it before opening
             // the Room transaction, as platform delivery also writes to Room.
@@ -128,6 +176,33 @@ internal class RoomReplySubmitter(
                 }
             }
             val targets = if (alreadyStored) null else targetSnapshotProvider.snapshot(context)
+            val tokens = submission.messages.flatMap { it.segments }
+                .filterIsInstance<ReplyMediaSegment.Existing>().map { it.token }
+            if (!alreadyStored && tokens.isNotEmpty() && targets?.targets?.size != 1) {
+                return ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+            }
+            // Resolve only host-issued tokens, before opening Room. Replays use the stored
+            // payload and never require the original file to remain available.
+            val resolved = if (alreadyStored || tokens.isEmpty()) emptyMap() else {
+                val key = AgentExecutionKey(context.sessionId, context.executionId, context.attemptId, context.turnSequence)
+                val options = offeredMedia(key)?.associateBy { it.token }
+                    ?: return ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                val media = mutableMapOf<String, ResolvedReplyMedia>()
+                for (token in tokens) {
+                    val option = options[token] ?: return ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                    val item = resolveForSubmission(context, token)
+                        ?: return ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                    if (item.kind != option.kind || item.resource.resourceId.isBlank() ||
+                        item.attachment.privatePath.isBlank() || item.attachment.byteSize <= 0 ||
+                        item.resource.sizeBytes?.let { it <= 0 || it != item.attachment.byteSize } == true
+                    ) return ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                    val lease = retainMediaLease(item.attachment.privatePath)
+                        ?: return ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                    leases += lease
+                    media[token] = item
+                }
+                media
+            }
             database.withTransaction {
                 val session = database.conversationDao().get(context.sessionId)
                     ?: return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.SESSION_NOT_AVAILABLE)
@@ -159,8 +234,24 @@ internal class RoomReplySubmitter(
 
                 val currentTargets = targets
                     ?: return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.STALE_ATTEMPT)
+                if (tokens.isNotEmpty() && resolved.size != tokens.size) {
+                    return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                }
                 if (!currentTargets.isValid()) {
                     return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
+                }
+                if (tokens.isNotEmpty()) {
+                    val target = currentTargets.targets.single()
+                    val route = target.route
+                    if (target.kind == ReplyDeliveryTargetKind.PLATFORM &&
+                        (route == null || target.installationIdentity == null ||
+                            (route.installationIdentity != null && route.installationIdentity != target.installationIdentity))
+                    ) return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                    val originalRoute = route?.copy(installationIdentity = target.installationIdentity)
+                        ?: appReplyMediaRoute(context.sessionId)
+                    if (resolved.values.any { it.resource.scope != originalRoute }) {
+                        return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
+                    }
                 }
                 if (!matchesStoredRoutes(context, currentTargets)) {
                     return@withTransaction ReplySubmissionResult.Rejected(ReplyRejectionCode.NOT_AUTHORIZED)
@@ -175,10 +266,30 @@ internal class RoomReplySubmitter(
                 val acceptedAt = now()
                 val messageIds = mutableListOf<String>()
                 submission.messages.forEachIndexed { ordinal, reply ->
+                    val text = reply.segments.filterIsInstance<ReplyMediaSegment.Text>().joinToString("") { it.text }
                     val delayMillis = reply.plannedDelayMillis(isInitialMessage = previousPlannedAt == null && ordinal == 0)
                     val plannedAt = Math.addExact(previousPlannedAt ?: acceptedAt, delayMillis)
                     val availableAt = if (ordinal == 0) maxOf(acceptedAt, plannedAt) else plannedAt
                     val messageId = stableReplyMessageId(context, ordinal)
+                    val content = reply.segments.map { segment ->
+                        when (segment) {
+                            is ReplyMediaSegment.Text -> AgentMessageSegment.Text(segment.text)
+                            is ReplyMediaSegment.Existing -> resolved.getValue(segment.token).toSegment()
+                        }
+                    }
+                    val gate = currentTargets.targets.single { it.targetKey == currentTargets.historyVisibilityTargetKey }
+                    val historyRoute = gate.route?.let {
+                        if (tokens.isNotEmpty()) it.copy(installationIdentity = gate.installationIdentity) else it
+                    }
+                    val historyMessage = if (tokens.isEmpty()) null else AgentMessage(
+                        messageId = messageId,
+                        origin = historyRoute ?: appReplyMediaRoute(context.sessionId),
+                        target = historyRoute,
+                        reference = gate.reference?.let { ref ->
+                            if (historyRoute != null) ref.copy(route = ref.route.copy(installationIdentity = gate.installationIdentity)) else ref
+                        },
+                        segments = content,
+                    )
                     val messageIndex = database.messageDao().nextIndex(context.sessionId, context.turnSequence)
                     database.messageDao().insert(
                         MessageEntity(
@@ -187,12 +298,25 @@ internal class RoomReplySubmitter(
                             turnSequence = context.turnSequence,
                             messageIndex = messageIndex,
                             role = MESSAGE_ROLE_ASSISTANT,
-                            text = reply.text,
+                            text = text,
                             category = MESSAGE_CATEGORY_OUTBOX,
                             status = null,
                             author = turn.personaName,
+                            normalizedMessageJson = historyMessage?.let { encodeReplyHistory(it, reply) },
                         ),
                     )
+                    val attachments = reply.segments.mapIndexedNotNull { index, segment ->
+                        val item = (segment as? ReplyMediaSegment.Existing)?.let { resolved.getValue(it.token) }
+                            ?: return@mapIndexedNotNull null
+                        AttachmentEntity(
+                            id = "$messageId:$index",
+                            messageId = messageId,
+                            privatePath = item.attachment.privatePath,
+                            mediaType = item.attachment.mediaType,
+                            byteSize = item.attachment.byteSize,
+                        )
+                    }
+                    if (attachments.isNotEmpty()) database.attachmentDao().insertAll(attachments)
                     database.replySubmissionDao().insert(
                         ReplySubmissionEntity(
                             messageId = messageId,
@@ -216,6 +340,8 @@ internal class RoomReplySubmitter(
                                 historyVisibilityGate = target.targetKey == currentTargets.historyVisibilityTargetKey,
                                 availableAtEpochMillis = availableAt,
                                 updatedAtEpochMillis = acceptedAt,
+                                segments = content,
+                                stampMediaTarget = tokens.isNotEmpty(),
                             )
                         },
                     )
@@ -232,6 +358,8 @@ internal class RoomReplySubmitter(
             ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
         } catch (_: Exception) {
             ReplySubmissionResult.Failed(ReplyFailureCode.PERSISTENCE)
+        } finally {
+            leases.asReversed().forEach { lease -> runCatching { lease.close() } }
         }
     }
 
@@ -276,7 +404,7 @@ internal class RoomReplySubmitter(
 
     private suspend fun replayResult(
         stored: List<ReplySubmissionEntity>,
-        submission: ReplySubmission,
+        submission: MediaReplySubmission,
     ): ReplySubmissionResult {
         if (stored.size != submission.messages.size ||
             stored.map(ReplySubmissionEntity::messageOrdinal) != submission.messages.indices.toList() ||
@@ -288,25 +416,43 @@ internal class RoomReplySubmitter(
             val message = database.messageDao().get(record.messageId)
                 ?: return ReplySubmissionResult.Rejected(ReplyRejectionCode.STALE_ATTEMPT)
             val requested = submission.messages[index]
-            if (message.text != requested.text || record.suggestedDelayMillis != requested.suggestedDelayMillis) {
+            val fingerprint = message.normalizedMessageJson?.let { encoded ->
+                runCatching { Json.parseToJsonElement(encoded).jsonObject[REPLY_FINGERPRINT]?.jsonPrimitive?.contentOrNull }
+                    .getOrNull()
+            }
+            val sameContent = if (fingerprint != null) {
+                fingerprint == requested.fingerprint()
+            } else {
+                requested.segments.size == 1 && requested.segments.single() == ReplyMediaSegment.Text(message.text)
+            }
+            if (!sameContent || record.suggestedDelayMillis != requested.suggestedDelayMillis) {
                 return ReplySubmissionResult.Rejected(ReplyRejectionCode.INVALID_REQUEST)
             }
         }
         return ReplySubmissionResult.Accepted(stored.map(ReplySubmissionEntity::messageId))
     }
 
-    private fun ReplySubmission.isValid(): Boolean {
+    private fun MediaReplySubmission.isValid(): Boolean {
         val context = context
+        val tokens = messages.flatMap { it.segments }.filterIsInstance<ReplyMediaSegment.Existing>().map { it.token }
         return context.sessionId.isNotBlank() && context.executionId.isNotBlank() && context.attemptId.isNotBlank() &&
             context.turnSequence > 0 && context.toolStepOrdinal >= 0 && context.toolCallOrdinal >= 0 &&
             context.toolCallId.isNotBlank() && messages.isNotEmpty() &&
-            messages.all { it.text.isNotBlank() && it.suggestedDelayMillis >= 0 }
+            tokens.all(String::isNotBlank) && tokens.distinct().size == tokens.size &&
+            messages.all { message ->
+                message.suggestedDelayMillis >= 0 && message.segments.isNotEmpty() && message.segments.all {
+                    when (it) {
+                        is ReplyMediaSegment.Text -> it.text.isNotBlank()
+                        is ReplyMediaSegment.Existing -> it.token.isNotBlank()
+                    }
+                }
+            }
     }
 
-    private fun ReplyMessage.plannedDelayMillis(isInitialMessage: Boolean): Long {
+    private fun MediaReplyMessage.plannedDelayMillis(isInitialMessage: Boolean): Long {
         if (isInitialMessage) return suggestedDelayMillis.coerceAtMost(MAX_REPLY_SEGMENT_DELAY_MILLIS)
 
-        val typingBaseline = typingBaselineMillis(text)
+        val typingBaseline = typingBaselineMillis(segments.filterIsInstance<ReplyMediaSegment.Text>().joinToString("") { it.text })
         val suggestedPause = suggestedDelayMillis.coerceAtMost(MAX_REPLY_SEGMENT_DELAY_MILLIS - typingBaseline)
         return typingBaseline + suggestedPause
     }
@@ -374,6 +520,8 @@ internal class RoomReplySubmitter(
         historyVisibilityGate: Boolean,
         availableAtEpochMillis: Long,
         updatedAtEpochMillis: Long,
+        segments: List<AgentMessageSegment>,
+        stampMediaTarget: Boolean,
     ) = ReplyDeliveryEntity(
         id = UUID.randomUUID().toString(),
         messageId = messageId,
@@ -391,16 +539,48 @@ internal class RoomReplySubmitter(
         remoteMessageId = null,
         failureCode = null,
         updatedAtEpochMillis = updatedAtEpochMillis,
-        targetMessageJson = route?.let {
+        targetMessageJson = route?.let { original ->
+            val target = if (stampMediaTarget) original.copy(installationIdentity = installationIdentity) else original
             com.elymbot.android.data.AgentMessageJson.encode(
-                com.elymbot.core.contract.AgentMessage(origin = it, target = it, reference = reference,
-                    segments = mentionAccountId?.let { account -> listOf(com.elymbot.core.contract.AgentMessageSegment.Mention(account)) }.orEmpty()),
+                AgentMessage(origin = target, target = target, reference = reference?.let { ref ->
+                    if (stampMediaTarget) ref.copy(route = ref.route.copy(installationIdentity = installationIdentity)) else ref
+                },
+                    segments = mentionAccountId?.let { account -> listOf(AgentMessageSegment.Mention(account)) }.orEmpty() + segments),
             ).toString()
         },
     )
 
+    private fun ResolvedReplyMedia.toSegment(): AgentMessageSegment = when (kind) {
+        ReplyMediaKind.IMAGE -> AgentMessageSegment.Image(resource)
+        ReplyMediaKind.AUDIO -> AgentMessageSegment.Audio(resource)
+        ReplyMediaKind.VIDEO -> AgentMessageSegment.Video(resource)
+        ReplyMediaKind.FILE -> AgentMessageSegment.File(resource)
+    }
+
+    private fun encodeReplyHistory(message: AgentMessage, request: MediaReplyMessage): String =
+        buildJsonObject {
+            AgentMessageJson.encode(message).forEach { (key, value) -> put(key, value) }
+            put(REPLY_FINGERPRINT, request.fingerprint())
+        }.toString()
+
+    private fun MediaReplyMessage.fingerprint(): String {
+        val payload = buildJsonArray {
+            segments.forEach { segment ->
+                add(buildJsonObject {
+                    when (segment) {
+                        is ReplyMediaSegment.Text -> put("text", segment.text)
+                        is ReplyMediaSegment.Existing -> put("token", segment.token)
+                    }
+                })
+            }
+        }.toString()
+        return MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
     private companion object {
         const val RUNNING = "RUNNING"
+        const val REPLY_FINGERPRINT = "replyRequestFingerprint"
         const val MESSAGE_ROLE_ASSISTANT = "ASSISTANT"
         const val MESSAGE_CATEGORY_HISTORY = "HISTORY"
         const val MESSAGE_CATEGORY_OUTBOX = "OUTBOX"

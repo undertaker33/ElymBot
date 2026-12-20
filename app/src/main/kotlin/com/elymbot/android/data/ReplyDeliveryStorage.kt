@@ -142,6 +142,7 @@ data class DeliveredHistoryVisibilityMessage(
     val author: String?,
     val acceptedAtEpochMillis: Long,
     val deliveredAtEpochMillis: Long,
+    val normalizedMessageJson: String?,
 )
 
 @Entity(
@@ -357,6 +358,9 @@ interface ReplySubmissionDao {
 
 @Dao
 interface ReplyDeliveryDao {
+    @Query("SELECT * FROM attachments WHERE messageId = :messageId")
+    suspend fun replyAttachments(messageId: String): List<AttachmentEntity>
+
     @Query("""SELECT * FROM reply_deliveries WHERE pluginId = :plugin AND installationInstanceId = :instance
         AND accountId = :account AND targetKind = 'PLATFORM' AND status = 'PENDING' AND targetKey NOT LIKE 'manual:%'""")
     suspend fun pendingForPlatform(plugin: String, instance: String, account: String): List<ReplyDeliveryEntity>
@@ -433,13 +437,14 @@ interface ReplyDeliveryDao {
             messages.messageIndex AS messageIndex,
             messages.text AS text,
             messages.author AS author,
+            messages.normalizedMessageJson AS normalizedMessageJson,
             reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
             MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
         FROM reply_deliveries
         INNER JOIN reply_submissions ON reply_submissions.messageId = reply_deliveries.messageId
         INNER JOIN messages ON messages.id = reply_submissions.messageId
         WHERE reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
-            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND messages.category = 'OUTBOX' AND (LENGTH(TRIM(messages.text)) > 0 OR messages.normalizedMessageJson IS NOT NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM retired_reply_executions retired
                 WHERE retired.sessionId = reply_submissions.sessionId
@@ -459,6 +464,7 @@ interface ReplyDeliveryDao {
             messages.messageIndex AS messageIndex,
             messages.text AS text,
             messages.author AS author,
+            messages.normalizedMessageJson AS normalizedMessageJson,
             reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
             MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
         FROM reply_deliveries
@@ -466,7 +472,7 @@ interface ReplyDeliveryDao {
         INNER JOIN messages ON messages.id = reply_submissions.messageId
         WHERE reply_submissions.sessionId = :sessionId
             AND reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
-            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND messages.category = 'OUTBOX' AND (LENGTH(TRIM(messages.text)) > 0 OR messages.normalizedMessageJson IS NOT NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM retired_reply_executions retired
                 WHERE retired.sessionId = reply_submissions.sessionId
@@ -488,6 +494,7 @@ interface ReplyDeliveryDao {
             messages.messageIndex AS messageIndex,
             messages.text AS text,
             messages.author AS author,
+            messages.normalizedMessageJson AS normalizedMessageJson,
             reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
             MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
         FROM reply_deliveries
@@ -495,7 +502,7 @@ interface ReplyDeliveryDao {
         INNER JOIN messages ON messages.id = reply_submissions.messageId
         WHERE reply_submissions.sessionId = :sessionId AND reply_submissions.messageId = :messageId
             AND reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
-            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND messages.category = 'OUTBOX' AND (LENGTH(TRIM(messages.text)) > 0 OR messages.normalizedMessageJson IS NOT NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM retired_reply_executions retired
                 WHERE retired.sessionId = reply_submissions.sessionId

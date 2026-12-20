@@ -6,7 +6,7 @@ Core 与各插件保持物理隔离。当前 Gradle 包含 `:app`、`:core`、`:
 
 当前构建入口以 [`settings.gradle.kts`](../../settings.gradle.kts) 为准：App 通过 `implementation(project(":core"))` 依赖 Core；napcatqq、定时任务、联网搜索和微信均为 Android library 插件模块，通过宿主契约接入，不作为 App 的 Gradle 实现依赖。联网搜索的插件 ID 为 `web-search`，入口类沿用 `com.elymbot.android.plugins.web.WebPluginEntrypoint`。App 的 [`ElymBotApplication`](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。插件包经宿主校验后由运行时加载器激活。
 
-[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 随版本提供 QQ 与定时任务插件。[Alpha v0.4.0-alpha.1](../../updates/alpha/v0.4.0-alpha.1/CHANGELOG.md) 提供 napcatqq、定时任务和联网搜索（Web Search）插件。napcatqq 保留 `qq` 技术身份与模块目录。语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人属于后续能力。插件源码接线与签名构建的证据见 T04，设备安装与运行按各自验收记录核对。
+[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 随版本提供 QQ 与定时任务插件。[Alpha v0.4.0-alpha.2](../../updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) 提供微信、定时任务和联网搜索插件，napcatqq 沿用原版本并保留 `qq` 技术身份与模块目录。语音识别、语音合成、音色克隆、远端 MCP 和官方 QQ 机器人属于后续能力。插件源码接线与签名构建的证据见 T04，设备安装与运行按各自验收记录核对。
 
 ## 先按职责定位，再看职责内部的分层
 
@@ -45,6 +45,12 @@ App 通过 `PluginUsageProvider` 查询联网插件的服务状态和额度。�
 [定时任务宿主](../../app/src/main/kotlin/com/elymbot/android/session/ScheduledTaskHost.kt)通过 `ScheduledTaskPendingActionProvider` 读取待确认的原动作，执行前核对版本、目标和当前授权。投递提交与暂停等任务变更串行处理。
 
 [T04 增补](../work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md)规定 App 平台页右上角展示处理器型号、内存容量和建议同时开启的平台数三列静态表。平台启停仍使用真实运行状态。QQ 插件提供实际启动、登录与重连状态，App 在同一加载卡首帧显示「正在启动 QQ 服务」和进度条，真实百分比到达后原位更新并处理取消。相关实现与验收状态以工作包记录为准。
+
+## T04 消息与资料空间
+
+[Core 消息契约](../../core/src/main/kotlin/com/elymbot/core/contract/MessageContracts.kt)定义有序消息段、来源和引用。[App 输入投影](../../app/src/main/kotlin/com/elymbot/android/session/ModelInputProjection.kt)在授权与统一预算内处理媒体，Android 解码、字幕、抽帧和文件提取位于 App 的 `runtime/media/`。Core 提供模型音频转写契约，插件负责各自协议的媒体收发。宿主按来源和目标复核已有媒体。QQ 图、音、视频和文件已离线适配。本轮不接独立 STT，今后接入时须更新微信、QQ 等相关插件。此范围不提供媒体生成或语音合成。
+
+[资料空间](../../app/src/main/kotlin/com/elymbot/android/data/MediaSpaceStore.kt)由 App 持有系统目录授权与文档身份，按会话归档附件。未选目录时沿用原存储，旧数据仍可读取。手动放入会话目录的文件经用户选择后原位登记，其他位置的文件归档到会话目录，原处文件保留。宿主不后台扫描。归档原件移动或删除后保留消息及引用并显示失效。目录、文档身份和内容校验防止同名替换或换目录错取。源码接线与真实平台联验分别核对。
 
 ## 参考项目
 

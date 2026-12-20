@@ -86,7 +86,7 @@ class WechatProtocolTest {
         val key64 = Base64.getEncoder().encodeToString(key)
         var polls = 0
         var downloads = 0
-        val transport = object : WechatTransport {
+        val transport = object : TestWechatTransport() {
             override suspend fun api(base: String, path: String, token: String?, body: JsonObject?,
                 query: Map<String, String>, timeoutMs: Long): JsonObject {
                 if (polls++ > 0) awaitCancellation()
@@ -99,9 +99,10 @@ class WechatProtocolTest {
                        "type":2,"image_item":{"media":{"encrypt_query_param":"quoted","aes_key":"$key64"}}}}}]}
                 ]}""")
             }
-            override suspend fun cdn(url: String): ByteArray {
+            override suspend fun download(url: String, output: java.io.OutputStream, maxBytes: Long) {
                 downloads++
-                return aes
+                require(aes.size <= maxBytes)
+                output.write(aes)
             }
         }
         val received = CompletableDeferred<List<com.elymbot.core.contract.PlatformInboundEnvelope>>()
@@ -148,7 +149,7 @@ class WechatProtocolTest {
         codes.send("1234")
         var verificationSeen = false
         var polls = 0
-        val transport = object : WechatTransport {
+        val transport = object : TestWechatTransport() {
             override suspend fun api(base: String, path: String, token: String?, body: JsonObject?,
                 query: Map<String, String>, timeoutMs: Long): JsonObject {
                 if (path.endsWith("get_bot_qrcode")) return json("""{"qrcode":"q","qrcode_img_content":"https://example.org/q"}""")
@@ -164,7 +165,6 @@ class WechatProtocolTest {
                     }
                 }
             }
-            override suspend fun cdn(url: String): ByteArray = error("unused")
         }
         val paired = WechatLogin(transport, {}, { if (it) verificationSeen = true }, codes).pair()
         assertEquals("bot", paired?.botId)

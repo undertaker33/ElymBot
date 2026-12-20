@@ -3,6 +3,8 @@ package com.elymbot.android.plugins.wechat
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.io.File
+import java.io.OutputStream
 import java.net.URI
 import java.security.SecureRandom
 import java.util.Base64
@@ -10,6 +12,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -21,11 +26,11 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.Response
 
 internal const val ILINK_BASE = "https://ilinkai.weixin.qq.com"
 internal const val CDN_BASE = "https://novac2c.cdn.weixin.qq.com/c2c"
-internal const val MAX_IMAGE_BYTES = 20 * 1024 * 1024
 private const val MAX_JSON_BYTES = 8 * 1024 * 1024
 
 /** Never include response bodies, URLs, tokens, or request data in errors. */
@@ -42,7 +47,8 @@ internal interface WechatTransport {
         timeoutMs: Long = 15_000,
     ): JsonObject
 
-    suspend fun cdn(url: String): ByteArray
+    suspend fun download(url: String, output: OutputStream, maxBytes: Long)
+    suspend fun upload(url: String, ciphertext: File): String
 }
 
 internal fun trustedWechatUrl(value: String): Boolean = try {
@@ -55,14 +61,15 @@ internal fun trustedWechatUrl(value: String): Boolean = try {
     false
 }
 
-internal class OkHttpWechatTransport : WechatTransport {
-    private val client = OkHttpClient.Builder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .retryOnConnectionFailure(false)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+/** Media URLs may only use the official Weixin CDN domain. */
+internal fun trustedWechatCdnUrl(value: String): Boolean = try {
+    val host = URI(value).host?.lowercase()
+    trustedWechatUrl(value) && host != null && host.endsWith(".cdn.weixin.qq.com")
+} catch (_: Exception) {
+    false
+}
+
+internal class OkHttpWechatTransport(private val calls: Call.Factory = defaultCalls()) : WechatTransport {
     private val random = SecureRandom()
 
     override suspend fun api(
@@ -94,54 +101,106 @@ internal class OkHttpWechatTransport : WechatTransport {
         }
     }
 
-    override suspend fun cdn(url: String): ByteArray {
-        if (!trustedWechatUrl(url)) throw WechatHttpFailure()
-        return execute(Request.Builder().url(url).build(), MAX_IMAGE_BYTES + 16, 45_000)
+    override suspend fun download(url: String, output: OutputStream, maxBytes: Long) {
+        if (!trustedWechatCdnUrl(url)) throw WechatHttpFailure()
+        transfer(Request.Builder().url(url).build(), output, maxBytes, 180_000)
     }
 
-    private suspend fun execute(request: Request, limit: Int, timeoutMs: Long): ByteArray =
-        suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request)
-            call.timeout().timeout(timeoutMs.coerceIn(1_000, 60_000), TimeUnit.MILLISECONDS)
+    override suspend fun upload(url: String, ciphertext: File): String {
+        if (!trustedWechatCdnUrl(url)) throw WechatHttpFailure()
+        val request = Request.Builder().url(url)
+            .post(ciphertext.asRequestBody("application/octet-stream".toMediaType())).build()
+        val discard = object : OutputStream() { override fun write(value: Int) = Unit }
+        return transfer(request, discard, 65536, 180_000)
+            ?.takeIf { it.isNotBlank() && it.length <= 65536 } ?: throw WechatHttpFailure()
+    }
+
+    private suspend fun execute(request: Request, limit: Int, timeoutMs: Long): ByteArray {
+        val output = ByteArrayOutputStream()
+        transfer(request, output, limit.toLong(), timeoutMs)
+        return output.toByteArray()
+    }
+
+    private suspend fun transfer(request: Request, output: OutputStream, limit: Long, timeoutMs: Long): String? {
+        val call = try {
+            calls.newCall(request).also { it.timeout().timeout(timeoutMs.coerceIn(1_000, 180_000), TimeUnit.MILLISECONDS) }
+        } catch (_: Exception) {
+            throw WechatHttpFailure()
+        }
+        val finished = CompletableDeferred<Unit>()
+        return try {
+            suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
+            val callback = object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(
-                        WechatHttpFailure(timedOut = e is InterruptedIOException),
-                    )
+                    try {
+                        if (continuation.isActive) continuation.resumeWithException(
+                            WechatHttpFailure(timedOut = e is InterruptedIOException),
+                        )
+                    } finally {
+                        finished.complete(Unit)
+                    }
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    val result = try {
+                    try {
+                        val result =
                         response.use {
                             if (!it.isSuccessful) throw WechatHttpFailure(it.code)
                             val body = it.body
-                            if (body.contentLength() > limit) throw WechatHttpFailure()
-                            val output = ByteArrayOutputStream()
+                            if (body.contentLength() > limit) throw MediaLimitExceeded()
+                            val bounded = LimitedMediaOutput(output, limit)
                             body.byteStream().use { input ->
                                 val buffer = ByteArray(8192)
-                                while (true) {
-                                    val count = input.read(buffer)
-                                    if (count < 0) break
-                                    if (output.size().toLong() + count > limit) throw WechatHttpFailure()
-                                    output.write(buffer, 0, count)
+                                try {
+                                    while (true) {
+                                        if (call.isCanceled()) throw WechatHttpFailure()
+                                        val count = input.read(buffer)
+                                        if (count < 0) break
+                                        bounded.write(buffer, 0, count)
+                                    }
+                                } finally {
+                                    buffer.fill(0)
                                 }
                             }
-                            output.toByteArray()
+                            it.header("x-encrypted-param")
                         }
-                    } catch (failure: WechatHttpFailure) {
-                        if (continuation.isActive) continuation.resumeWithException(failure)
-                        return
-                    } catch (failure: Exception) {
-                        if (continuation.isActive) continuation.resumeWithException(
-                            WechatHttpFailure(timedOut = failure is InterruptedIOException),
-                        )
-                        return
+                        if (continuation.isActive) continuation.resume(result)
+                    } catch (failure: Throwable) {
+                        if (continuation.isActive) continuation.resumeWithException(when (failure) {
+                            is MediaLimitExceeded, is WechatHttpFailure -> failure
+                            is Exception -> WechatHttpFailure(timedOut = failure is InterruptedIOException)
+                            else -> failure
+                        })
+                    } finally {
+                        finished.complete(Unit)
                     }
-                    if (continuation.isActive) continuation.resume(result)
                 }
-            })
+            }
+            try {
+                call.enqueue(callback)
+            } catch (failure: Throwable) {
+                finished.complete(Unit)
+                if (continuation.isActive) continuation.resumeWithException(
+                    if (failure is Exception) WechatHttpFailure() else failure,
+                )
+            }
         }
+        } finally {
+            // Cancellation must finish the callback before the caller closes its output or file.
+            withContext(NonCancellable) { finished.await() }
+        }
+    }
+
+    private companion object {
+        fun defaultCalls(): Call.Factory = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
 }
 
 internal fun baseInfo(): JsonObject = buildJsonObject {

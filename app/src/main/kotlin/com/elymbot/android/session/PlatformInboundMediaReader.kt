@@ -1,7 +1,6 @@
 package com.elymbot.android.session
 
 import com.elymbot.android.data.PlatformAssetImportResult
-import com.elymbot.android.data.AssetReferenceLease
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.StoredAsset
 import com.elymbot.core.contract.MediaResourceReference
@@ -11,12 +10,12 @@ import com.elymbot.core.contract.ToolInstallationIdentity
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
-internal sealed interface PlatformInboundImageResult {
-    data class Stored(val asset: StoredAsset, val mediaType: String) : PlatformInboundImageResult
+internal sealed interface PlatformInboundMediaResult {
+    data class Stored(val asset: StoredAsset, val mediaType: String) : PlatformInboundMediaResult
 
-    data object Unauthorized : PlatformInboundImageResult
+    data object Unauthorized : PlatformInboundMediaResult
 
-    data class Rejected(val status: Status) : PlatformInboundImageResult
+    data class Rejected(val status: Status) : PlatformInboundMediaResult
 
     enum class Status {
         TOO_LARGE,
@@ -25,25 +24,28 @@ internal sealed interface PlatformInboundImageResult {
     }
 }
 
-/** Copies a normalized image only while the host's route and installation check remains valid. */
+/** Copies a normalized attachment only while the host's route and installation check remains valid. */
 internal class PlatformInboundMediaReader(private val assets: PrivateAssetStore) {
-    suspend fun copyImage(
+    suspend fun copyMedia(
         handle: PlatformPluginHandle,
         reference: MediaResourceReference,
         runtimeIdentity: ToolInstallationIdentity,
+        sessionId: String,
+        expectedPrefix: String?,
         maxBytes: Long,
         stillAuthorized: suspend () -> Boolean,
-    ): PlatformInboundImageResult {
-        if (!reference.mediaType.startsWith("image/", ignoreCase = true) || maxBytes <= 0) {
-            return PlatformInboundImageResult.Rejected(PlatformInboundImageResult.Status.UNSUPPORTED)
+    ): PlatformInboundMediaResult {
+        if (maxBytes <= 0 || reference.scope == null ||
+            expectedPrefix != null && !reference.mediaType.startsWith(expectedPrefix, ignoreCase = true)
+        ) {
+            return PlatformInboundMediaResult.Rejected(PlatformInboundMediaResult.Status.UNSUPPORTED)
         }
-        if (!stillAuthorized()) return PlatformInboundImageResult.Unauthorized
+        if (!stillAuthorized()) return PlatformInboundMediaResult.Unauthorized
 
-        var pendingAssetPath: String? = null
-        var pendingAssetLease: AssetReferenceLease? = null
+        var pendingAsset: StoredAsset? = null
         try {
             var authorizedBeforeCopy = true
-            val imported = assets.importPlatformMedia(maxBytes) { output ->
+            val imported = assets.importPlatformMedia(sessionId, reference.displayName ?: reference.resourceId, maxBytes, reference.mediaType) { output ->
                 if (!stillAuthorized()) {
                     authorizedBeforeCopy = false
                     PlatformMediaReadResult.Failed
@@ -53,34 +55,35 @@ internal class PlatformInboundMediaReader(private val assets: PrivateAssetStore)
                 }
             }
             if (imported is PlatformAssetImportResult.Stored) {
-                pendingAssetPath = imported.asset.relativePath
-                pendingAssetLease = imported.asset.referenceLease
+                pendingAsset = imported.asset
             }
-            if (!authorizedBeforeCopy || !stillAuthorized()) return PlatformInboundImageResult.Unauthorized
+            if (!authorizedBeforeCopy || !stillAuthorized()) return PlatformInboundMediaResult.Unauthorized
 
             return when (imported) {
                 is PlatformAssetImportResult.Stored -> {
-                    val mediaType = detectPlatformImageMimeType(assets.file(imported.asset.relativePath))
+                    val mediaType = if (expectedPrefix == "image/") {
+                        assets.withAssetFile(imported.asset.relativePath, maxBytes) { detectPlatformImageMimeType(it) }
+                    } else imported.contentType.takeIf {
+                        expectedPrefix == null || it.startsWith(expectedPrefix, ignoreCase = true)
+                    }
                     if (mediaType == null) {
-                        PlatformInboundImageResult.Rejected(PlatformInboundImageResult.Status.UNSUPPORTED)
+                        PlatformInboundMediaResult.Rejected(PlatformInboundMediaResult.Status.UNSUPPORTED)
                     } else {
-                        pendingAssetPath = null
-                        pendingAssetLease = null
-                        PlatformInboundImageResult.Stored(imported.asset, mediaType)
+                        pendingAsset = null
+                        PlatformInboundMediaResult.Stored(imported.asset, mediaType)
                     }
                 }
-                is PlatformAssetImportResult.Rejected -> PlatformInboundImageResult.Rejected(
+                is PlatformAssetImportResult.Rejected -> PlatformInboundMediaResult.Rejected(
                     when (imported.result) {
-                        PlatformMediaReadResult.TooLarge -> PlatformInboundImageResult.Status.TOO_LARGE
-                        PlatformMediaReadResult.Unsupported -> PlatformInboundImageResult.Status.UNSUPPORTED
-                        else -> PlatformInboundImageResult.Status.UNAVAILABLE
+                        PlatformMediaReadResult.TooLarge -> PlatformInboundMediaResult.Status.TOO_LARGE
+                        PlatformMediaReadResult.Unsupported -> PlatformInboundMediaResult.Status.UNSUPPORTED
+                        else -> PlatformInboundMediaResult.Status.UNAVAILABLE
                     },
                 )
             }
         } finally {
             withContext(NonCancellable) {
-                pendingAssetLease?.close()
-                pendingAssetPath?.let { assets.delete(it) }
+                pendingAsset?.let { assets.discardImport(it) }
             }
         }
     }
