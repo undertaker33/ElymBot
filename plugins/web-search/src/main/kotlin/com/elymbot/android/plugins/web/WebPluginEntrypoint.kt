@@ -6,6 +6,9 @@ import com.elymbot.core.contract.PluginEntrypoint
 import com.elymbot.core.contract.PluginHostContext
 import com.elymbot.core.contract.PluginToolAccess
 import com.elymbot.core.contract.PluginToolDeclaration
+import com.elymbot.core.contract.PluginUsageError
+import com.elymbot.core.contract.PluginUsageProvider
+import com.elymbot.core.contract.PluginUsageResult
 import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
@@ -42,7 +45,7 @@ internal class WebPluginHandle(
     private val reader: WebReader,
     private val service: TavilyService,
     private val readKey: () -> String? = config::readKey,
-) : PluginConfigurationHandle {
+) : PluginConfigurationHandle, PluginUsageProvider {
     override val toolSources: List<ToolSource> = listOf("web_fetch", "web_search", "web_extract").map { WebTool(it) }
     override val toolDeclarations = listOf("web_fetch", "web_search", "web_extract").map {
         PluginToolDeclaration(it, PluginToolAccess.PUBLIC_READ, configurationKeys = if (it == "web_fetch") emptySet() else setOf(TAVILY_KEY))
@@ -50,6 +53,11 @@ internal class WebPluginHandle(
 
     override suspend fun configuration() = config.fields()
     override suspend fun updateConfiguration(key: String, value: String) = config.update(key, value)
+    override suspend fun queryUsage(): PluginUsageResult {
+        val key = withContext(Dispatchers.IO) { readKey() }
+            ?: return PluginUsageResult.Failure(PluginUsageError.MISSING_KEY)
+        return service.usage(key)
+    }
     override fun close() = Unit
 
     private inner class WebTool(private val id: String) : ReadOnlyToolSource {

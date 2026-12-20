@@ -95,3 +95,18 @@
   ```
 
   私钥仅由签名脚本读取，未人工打开或输出。脚本完成 Gradle `:plugins:web-search:packagePluginDex`，并对生成签名执行 RSA PKCS#1 v1.5 / SHA-256 自验。生成物大小 1,864,078 bytes，SHA-256 `c11e6d9113fc603dc3e3b2528748f4232b49c637f510f4bb259b75bebe5ed99b`。独立检查确认 manifest 的 Plugin ID 为 `web-search`、发布者 `elymbot`、Host API `elymbot-plugin-api-v2`、ABI `arm64-v8a`、入口 `com.elymbot.android.plugins.web.WebPluginEntrypoint`；归档含 `manifest.json`、`signature.bin` 和 `payload/plugin.jar`。签名长度 384 bytes。载荷为 1,863,114 bytes，SHA-256 `621df561846a57b40e26754c37c53ef234cf75e8ba5cac212a445aaaddab193d`；载荷 JAR 含 `classes.dex`，DEX magic 校验通过。
+
+## 2026-12-20 T04.55 · V2 用量配置
+
+- 新增可选 PluginUsageProvider 与 WebPluginHandle 实现。仅 GET /usage，解析白名单额度，套餐与 Key 分列，按量独立；缺关键字段或有限额度缺用量返回无效响应。无 Key 网页读取保持独立。
+- 总控运行 :plugins:web-search:testDebugUnitTest，XML 共 19 项，17 通过、0 失败、2 项显式联网测试未启用。TavilyUsageTest 3/3 通过，覆盖请求方法与地址、额度计算、缺字段、错误及取消。未调用真实 Tavily，未使用真实 Key。
+
+### 2026-12-20 审核修复
+
+套餐剩余额度未知时不再用 Key 额度推算基础搜索次数。套餐已知且 Key 明确无独立上限时仅用套餐；按量账单单列。TavilyUsageTest 新增未知套餐、无 Key 上限和按量隔离合成用例，待总控复跑。
+
+### 2026-12-20 用量复验
+
+总控对照 [Tavily 用量接口](https://docs.tavily.com/documentation/api-reference/endpoint/usage)和[积分计费](https://docs.tavily.com/documentation/api-credits)核对探测与次数显示。探测只请求用量。每次基础搜索按 1 积分估算，套餐和 Key 同时有限额时取较小的剩余值，按量付费额度单列。
+
+GPT-6.1 Terra High 复查未知套餐处理后，执行 `./gradlew :plugins:web-search:testDebugUnitTest --offline`。20 项中 18 项通过，2 项真实联网用例未启用，`TavilyUsageTest` 4 项全部通过。未读取真实 Key，未实调用量接口。独立脚本以临时签名生成 `web-search@0.1.0-dev.t04.3`，入口、制品与设备验证集中记在 [W10](W10-集成与交付-feedback.md)。页面和定时任务合并验收前不勾选 T04.55。

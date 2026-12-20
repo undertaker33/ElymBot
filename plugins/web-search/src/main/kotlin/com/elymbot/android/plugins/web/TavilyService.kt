@@ -1,9 +1,14 @@
 package com.elymbot.android.plugins.web
 
+import com.elymbot.core.contract.PluginUsageError
+import com.elymbot.core.contract.PluginUsageResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -14,6 +19,60 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 /** Provider authentication stays in this adapter. No provider error body is exposed. */
 internal class TavilyService(private val transport: WebTransport) {
+    /** Read-only usage lookup. Only selected quota fields leave the adapter. */
+    suspend fun usage(key: String): PluginUsageResult {
+        if (key.isBlank()) return PluginUsageResult.Failure(PluginUsageError.MISSING_KEY)
+        val response = try {
+            transport.request(
+                Request.Builder().url("https://api.tavily.com/usage")
+                    .header("Authorization", "Bearer " + key).get().build(),
+                64 * 1024,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return PluginUsageResult.Failure(PluginUsageError.NETWORK)
+        }
+        val error = when (response.status) {
+            401, 403 -> PluginUsageError.INVALID_KEY
+            402, 432, 433 -> PluginUsageError.QUOTA_EXHAUSTED
+            429 -> PluginUsageError.RATE_LIMITED
+            in 200..299 -> null
+            else -> PluginUsageError.UNAVAILABLE
+        }
+        if (error != null) return PluginUsageResult.Failure(error)
+        val invalid = PluginUsageResult.Failure(PluginUsageError.INVALID_RESPONSE)
+        val body = try {
+            Json.parseToJsonElement(response.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return invalid
+        val keyData = body["key"] as? JsonObject ?: return invalid
+        val account = body["account"] as? JsonObject ?: return invalid
+        fun validNumber(obj: JsonObject, name: String): Boolean {
+            if (!obj.containsKey(name)) return false
+            val value = obj[name]
+            return value == JsonNull || (value is JsonPrimitive && !value.isString &&
+                (value.longOrNull?.let { it >= 0 } == true))
+        }
+        fun number(obj: JsonObject, name: String): Long? = (obj[name] as? JsonPrimitive)?.longOrNull
+        if (!validNumber(keyData, "limit") || !validNumber(keyData, "usage") ||
+            !validNumber(account, "plan_limit") || !validNumber(account, "plan_usage") ||
+            !validNumber(account, "paygo_limit") || !validNumber(account, "paygo_usage")
+        ) return invalid
+        val keyLimit = number(keyData, "limit")
+        val keyUsage = number(keyData, "usage")
+        val planLimit = number(account, "plan_limit")
+        val planUsage = number(account, "plan_usage")
+        if (keyUsage == null || (planLimit != null && planUsage == null)) return invalid
+        val planName = (account["current_plan"] as? JsonPrimitive)?.takeIf { it.isString }
+            ?.contentOrNull?.takeIf { it.isNotBlank() && it.length <= 100 && !it.contains(key) }
+        return PluginUsageResult.Success(
+            planName, planLimit, planUsage, keyLimit, keyUsage,
+            number(account, "paygo_limit"), number(account, "paygo_usage"),
+        )
+    }
+
     suspend fun search(query: String, key: String): JsonObject {
         if (!SearchInputPolicy.allows(query, key)) throw WebFailure("restricted_input")
         return request(
