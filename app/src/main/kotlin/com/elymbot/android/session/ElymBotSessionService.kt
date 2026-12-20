@@ -7984,6 +7984,21 @@ class ElymBotSessionService internal constructor(
                 else if (normalizedMessage?.reference != null && currentSource.details.values.none { it.inlineQuote }) {
                     projection.parts += ModelContentPart.Text("[Referenced message unavailable]\n[Current message]\n")
                 }
+                val hasUnknownReference = currentSource.message.segments.any {
+                    it is AgentMessageSegment.Unknown && (it.kind.contains("reference", true) || it.kind.contains("quote", true))
+                }
+                if (needsMissingQuoteHint(
+                        currentUserProse(currentSource, includeVoiceTranscript = true),
+                        hasReference = normalizedMessage?.reference != null || hasUnknownReference,
+                        hasInlineQuote = currentSource.details.values.any { it.inlineQuote },
+                        hasCandidate = currentSource.attachments.isNotEmpty() || quoted != null,
+                    )
+                ) {
+                    projection.parts += ModelContentPart.Text(
+                        "[Host: This request contains no quoted message. Ask the user to quote the original message and resend the request. " +
+                            "An unavailable transcript does not establish that the original file failed to download.]\n[Current message]\n",
+                    )
+                }
                 projection.append(currentSource, false, rangeText, includeInlineQuote = quoted == null)
                 check(stillAuthorized()) { "Input authorization changed" }
             }

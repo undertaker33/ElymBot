@@ -59,6 +59,19 @@ internal fun requestedMediaClause(text: String): String? {
 
 internal fun requestsExistingMedia(text: String): Boolean = requestedMediaClause(text) != null
 
+/** A missing quote is a host observation, independent of media transcription or download. */
+internal fun needsMissingQuoteHint(
+    text: String,
+    hasReference: Boolean,
+    hasInlineQuote: Boolean,
+    hasCandidate: Boolean,
+): Boolean {
+    if (hasReference || hasInlineQuote || hasCandidate) return false
+    val request = requestedMediaClause(text) ?: return false
+    if (requestsPriorMedia(request)) return false
+    return Regex("引用|(?i)\\b(?:quoted|referenced)\\b").containsMatchIn(request)
+}
+
 internal fun requestsPriorMedia(text: String): Boolean =
     Regex("刚才|刚刚|上一|上次|之前|历史|(?i)\\b(?:earlier|previous|last)\\b").containsMatchIn(unquotedRequestProse(text))
 

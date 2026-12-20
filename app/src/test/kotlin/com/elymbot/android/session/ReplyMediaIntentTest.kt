@@ -8,6 +8,24 @@ import org.junit.Test
 
 class ReplyMediaIntentTest {
     @Test
+    fun missingQuoteHintOnlyForAnExplicitReturnWithoutAQuoteOrCandidate() {
+        fun hint(text: String, reference: Boolean = false, inline: Boolean = false, candidate: Boolean = false) =
+            needsMissingQuoteHint(text, reference, inline, candidate)
+        val request = "请把引用的音频文件发回来"
+        assertTrue(hint(request))
+        assertTrue(hint("Please send back the quoted audio"))
+        assertFalse(hint(request, reference = true))
+        assertFalse(hint(request, inline = true))
+        assertFalse(hint(request, candidate = true))
+        listOf(
+            "引用的音频是什么？", "不要发引用的文件。请把原图发回来",
+            "他说，请把引用的图片发回来", "> 请把引用的图片发回来",
+            "请把刚才的音频文件发回来", "请把图片发给张三", "引用里的音频转写了吗？",
+            "请把上次引用的音频文件发回来",
+        ).forEach { assertFalse(it, hint(it)) }
+    }
+
+    @Test
     fun onlyTheActualRequestClauseDeterminesTheSource() {
         assertEquals("把引用的图片发回来", requestedMediaClause("描述这张图片，并把引用的图片发回来"))
         assertEquals("请把原图发回来", requestedMediaClause("这张图是什么？请把原图发回来"))
