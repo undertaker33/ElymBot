@@ -110,3 +110,15 @@ W18 负责协调与验收，不独占产品代码。W01 审核可选 Core 契约
 T04.57 从实际适配器和配置核对模型原生音频、视频、文件接口及转换能力，列出可支持的文件格式、大小、时长、帧数、时间段及处理资源限制。记录已证实能力、缺口和影响。依现有决定可实施的部分继续；需新增模型服务、改变已确认范围或确定尚无依据的限制时，提交用户决定，不将候选方案视为批准。不得真实外发。
 
 代码入口见 [消息契约](../../../core/src/main/kotlin/com/elymbot/core/contract/MessageContracts.kt)、[模型请求编码](../../../core/src/main/kotlin/com/elymbot/core/model/OpenAiCompatibleRequestEncoder.kt)、[会话服务](../../../app/src/main/kotlin/com/elymbot/android/session/ElymBotSessionService.kt)、[聊天展示](../../../app/src/main/kotlin/com/elymbot/android/ui/ChatMessages.kt)和[微信消息](../../../plugins/wechat/src/main/kotlin/com/elymbot/android/plugins/wechat/WechatMessages.kt)。外部引用目前在会话服务消息投影及聊天展示处处理，微信适配可能退化为内联内容，需沿链路核对持久化和展示。
+
+
+## 资料空间与媒体限制增补
+
+本节覆盖消息协议与媒体增补中对应的资源和输入边界，沿用 T04.57–62。
+
+- STT 仅使用平台已有转写或当前主模型原生能力，不引入独立转写服务。后续实现 STT 时更新涉及插件。
+- 可发送本轮、明确引用或同一来源会话内可回读的已有附件。资源与原目标按当轮授权复查，不跨账号、平台或会话借用。
+- 每轮音视频、文件和图片合计使用统一的 150 MiB 预算。音视频单件 100 MiB，单次最多 10 分钟、20 帧。文件单件 32 MiB，提取最多 4 万字符。图片单张 12 MiB、合计 24 MiB。超限明确提示。
+- 资料空间通过 Android 系统目录选择器选定目录。收到及用户选入的附件按会话归档。手动放入的文件仅经用户明确选择后进入助手，不后台扫描。
+- 系统文件管理器管理原件。原件移动或删除后保留消息和引用，标记原件失效，不保留隐形副本。身份与目录变化须避免同名错取。兼容未选目录和旧数据。
+- 微信不恢复人工代回复和手动选图。真实联验在开发与集成结束后进行，真实外发须事先授权。

@@ -233,7 +233,37 @@ data class PlatformInboundEnvelope(
     val historyVisibility: PlatformHistoryVisibility,
     /** Adapter observation from the authenticated platform event, rechecked by the host. */
     val authorship: PlatformMessageAuthorship = PlatformMessageAuthorship.UNKNOWN,
-)
+) {
+    private var storedSegmentDetails: Map<Int, PlatformSegmentDetails> = emptyMap()
+
+    /** Optional adapter observations indexed by the original segment position. */
+    val segmentDetails: Map<Int, PlatformSegmentDetails>
+        get() = storedSegmentDetails
+
+    /**
+     * Returns a new envelope with a defensive snapshot of the supplied details.
+     * The generated data-class copy retains its original JVM signature and does not
+     * carry these optional details. Reapply them after copying when positions still match.
+     */
+    fun withSegmentDetails(details: Map<Int, PlatformSegmentDetails>): PlatformInboundEnvelope {
+        require(details.keys.all { it in message.segments.indices }) { "Invalid segment index" }
+        return copy().also { envelope ->
+            envelope.storedSegmentDetails = Collections.unmodifiableMap(LinkedHashMap(details))
+        }
+    }
+}
+
+/** Optional source metadata; an absent detail does not imply a quote or voice message. */
+data class PlatformSegmentDetails(
+    val inlineQuote: Boolean = false,
+    val voice: Boolean = false,
+    val transcript: String? = null,
+    val durationMillis: Long? = null,
+) {
+    init {
+        require(durationMillis == null || durationMillis >= 0) { "Duration must be non-negative" }
+    }
+}
 
 /** Never infer human authorship from a display name or from message text. */
 enum class PlatformMessageAuthorship {
@@ -274,6 +304,33 @@ data class PlatformOutboundMessage(
     val segments: List<AgentMessageSegment>,
     val reference: MessageReference? = null,
 )
+
+/**
+ * Host-provided reader valid only during one sendMedia call. The host must recheck
+ * authorization and resource scope before copying, and enforce maxBytes while writing.
+ * The plugin must not retain the reader or the destination after the call returns.
+ */
+interface PlatformOutboundMediaReader {
+    suspend fun copyMedia(
+        reference: MediaResourceReference,
+        output: OutputStream,
+        maxBytes: Long,
+    ): PlatformMediaReadResult
+}
+
+/**
+ * Optional capability implemented alongside PlatformPluginHandle. The host checks
+ * the original context and scene capabilities before calling; implementations must
+ * reject unsupported segments without falling back to a different target or format.
+ * Unknown results must be reconciled before any retry.
+ */
+interface PlatformMediaReplyHandle {
+    suspend fun sendMedia(
+        request: PlatformOutboundMessage,
+        contextMessageId: String,
+        reader: PlatformOutboundMediaReader,
+    ): PlatformDeliveryResult
+}
 
 sealed interface PlatformDeliveryResult {
     data class Delivered(val remoteMessageId: String? = null) : PlatformDeliveryResult
