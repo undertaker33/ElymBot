@@ -84,3 +84,9 @@ T04.22 按增补通过。静态核对平台页右上角操作直达 PlatformPerf
 T04.22 按本轮增补保持通过。平台右上角进入性能建议表，三列为处理器、内存和建议同时开启的平台数。静态核对 PlatformPerformanceSheet.kt 只按固定资源显示四档建议，未读取设备状态、估算、保存预算或限制并发。表格内容取代 R5 场景表，原预算清理及独立会话回归证据仍适用。
 
 真机隔离仪器条件见 W09 同轮记录。T04PlatformUiTest 6/6，含中英文列名和行值。QqPlatformUiTest#emptyPlatformListShowsAdviceWithoutLaunchControls 验证右上角入口、空列表无启动控件和表内无保存操作。使用 accountScreen=performance 分别在浅色和 accountDark=true 下复跑，三列四行清晰，未见截断。静态建议不代表设备实际负载实测。
+
+### 2026-12-20 realme 后台回复延迟
+
+用户反馈 Alpha.2 在 realme、Android 17、ColorOS 17 上切回前台后才集中回复。系统未允许后台活动时，切到后台约 70 秒内 8 次观测到同一进程的 cgroup.freeze 为 1，前台服务和部分唤醒锁仍在。第一轮没有采到后台 frozen 完成位，也未主动发消息。切回前台后两位均为 0。
+
+用户开启系统「应用耗电管理 → 允许后台活动」后确认能收到回复。再次切后台，在 0、20、45、70、90 秒观察同一进程的 cgroup.freeze 和 cgroup.events frozen 均为 0，服务及锁保持。仅为短时对照，不代表长时间锁屏、其他系统或多实例验收。MuMu 上 PlatformForegroundServiceLifecycleTest 4 项和 PlatformForegroundRejectionTest 1 项通过。
