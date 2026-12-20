@@ -75,6 +75,98 @@ class T04PlatformUiTest {
         compose.runOnIdle { assertEquals(2, activations) }
     }
 
+    @Test
+    fun wechatRuntimeStatesNeverShowQqInListOrDetail() {
+        val phase = mutableStateOf(PlatformRuntimePhase.STARTING)
+        val detail = mutableStateOf(false)
+        val availability = mutableStateOf(PlatformAvailability.Active)
+        val plugin = mutableStateOf(WechatPluginId)
+        render { origin ->
+            val model = remember {
+                ElymBotViewModel(object : ElymBotUiService by origin {
+                    override fun platformAccountSettings(sessionId: String, pluginId: String) =
+                        flowOf<PlatformAccountUiState?>(null)
+                })
+            }
+            val connection = PlatformConnectionState(
+                plugin.value, true, availability.value, PlatformRuntimeState(
+                    phase.value,
+                    failure = if (phase.value == PlatformRuntimePhase.FAILED) {
+                        PlatformRuntimeFailure(PlatformRuntimeFailureReason.CONNECTION, true)
+                    } else null,
+                ),
+            )
+            if (detail.value) {
+                WechatPlatformPage(model, "main", connection, true, {}, {})
+            } else {
+                PlatformPage(PlatformConnectionsState(true, true, listOf(connection)), true, 0.dp, {}, null)
+            }
+        }
+        val phases = listOf(
+            PlatformRuntimePhase.STARTING to R.string.elym_platform_starting,
+            PlatformRuntimePhase.CONNECTING to R.string.pa_connecting,
+            PlatformRuntimePhase.STOPPING to R.string.elym_platform_stopping,
+            PlatformRuntimePhase.FAILED to R.string.pa_failed,
+        )
+        fun assertNoQq() {
+            for (id in listOf(R.string.elym_qq_starting, R.string.elym_qq_connecting,
+                R.string.elym_qq_stopping, R.string.elym_qq_failed, R.string.elym_qq_connect_failed)) {
+                compose.onAllNodesWithText(text(id)).assertCountEquals(0)
+            }
+        }
+        for (showDetail in listOf(false, true)) {
+            compose.runOnIdle { detail.value = showDetail }
+            for ((runtimePhase, label) in phases) {
+                compose.runOnIdle { phase.value = runtimePhase }
+                compose.onAllNodesWithText(text(label)).assertAny(hasText(text(label)))
+                if (showDetail && runtimePhase == PlatformRuntimePhase.FAILED) {
+                    compose.onNodeWithText(text(R.string.wx_failed)).assertExists()
+                }
+                assertNoQq()
+            }
+            compose.runOnIdle { phase.value = PlatformRuntimePhase.STOPPED }
+            val stopped = if (showDetail) R.string.wx_offline else R.string.elym_stopped
+            compose.onAllNodesWithText(text(stopped)).assertAny(hasText(text(stopped)))
+            assertNoQq()
+            compose.runOnIdle { availability.value = PlatformAvailability.Unavailable }
+            compose.onAllNodesWithText(text(R.string.wx_unavailable)).assertAny(hasText(text(R.string.wx_unavailable)))
+            assertNoQq()
+            compose.runOnIdle { availability.value = PlatformAvailability.Active }
+        }
+        compose.runOnIdle {
+            detail.value = false
+            plugin.value = QqPluginId
+            phase.value = PlatformRuntimePhase.FAILED
+        }
+        compose.onAllNodesWithText(text(R.string.elym_qq_failed)).assertAny(hasText(text(R.string.elym_qq_failed)))
+        compose.runOnIdle { phase.value = PlatformRuntimePhase.STARTING }
+        compose.onAllNodesWithText(text(R.string.elym_qq_starting)).assertAny(hasText(text(R.string.elym_qq_starting)))
+    }
+
+    @Test
+    fun batchFailuresUseTheSelectedPlatformsLabels() {
+        render {
+            PlatformBatchFeedbackBanner(
+                PlatformBatchActionResult(
+                    PlatformBatchAction.Start,
+                    listOf(
+                        PlatformBatchActionOutcome.Failed(WechatPluginId, PlatformUiFailure.RuntimeFailure),
+                        PlatformBatchActionOutcome.Failed(QqPluginId, PlatformUiFailure.InvalidBinding),
+                        PlatformBatchActionOutcome.Failed(null, PlatformUiFailure.UnauthorizedSession),
+                    ),
+                ),
+                selectionFailure = null,
+                onDismiss = {},
+            )
+        }
+        val wechat = compose.activity.getString(R.string.elym_platform_batch_failed, text(R.string.wx_name), text(R.string.wx_failed))
+        val qq = compose.activity.getString(R.string.elym_platform_batch_failed, text(R.string.pa_qq), text(R.string.qq_type_required))
+        compose.onNodeWithText(wechat).assertExists()
+        compose.onNodeWithText(qq).assertExists()
+        compose.onNodeWithText(text(R.string.elym_unavailable)).assertExists()
+        compose.onAllNodesWithText(text(R.string.elym_qq_unavailable)).assertCountEquals(0)
+    }
+
     private fun account(types: Set<PlatformAccountType>): MutableStateFlow<PlatformAccountUiState> {
         val state = MutableStateFlow(PlatformAccountUiState(
             installation, "account",

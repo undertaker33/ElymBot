@@ -339,3 +339,9 @@ MuMu Android 15。按本轮验收要求在模拟器原用户运行合成仪器�
 - 联网搜索配置提供「探测」和「剩余额度」。未配置时进入密钥设置，用量不可用时保留网页读取。定时任务直达列表，筛选、详情、卡片仅呈现三态，当前无真实监控来源。
 - GPT-6.1 Terra High 复查离线权限、连接徽标、单插件入口和页面操作。Android 15 模拟器实测发现文件范围弹层内外重复纵向滚动导致崩溃，已保留通用弹层的滚动。联网服务行与分组同名导致旧断言重复匹配，改为同时匹配同行的密钥状态。初次微信等待页没有取得 Compose 树，同版单跑和后续合跑均通过。
 - 修复后 `ToolPermissionsPageTest` 7 项、`PluginUsageAndWechatTest` 5 项、`RuleAndToolPagesTest` 2 项合跑全部通过。另有 `T04PlatformUiTest` 原 7 项及新增微信单装无主会话场景、`T04PlatformActionUiTest` 2 项、`ScheduledTaskChatCardTest` 和 `ScheduledTasksAvailabilityTest` 各 1 项通过。均为 Compose 合成数据，新增场景模拟主会话状态变化。签名插件装卸和真实服务的证据另见 [W10](W10-集成与交付-feedback.md)。
+
+### 2026-12-20 批量启动失败提示与微信单装复验
+
+批量启动失败按实际来源显示。微信使用微信提示，未关联平台的失败使用通用文案，QQ 保留账号类型与原有提示。微信停止状态使用通用文案。GPT-6.1 Terra High 复审指出并复核无来源失败分支。
+
+Android 16 隔离用户上用不预置插件的最终调试包运行 `T04PlatformUiTest` 的微信列表与详情运行状态、微信单装未启用人格、批量失败提示三项合成测试。前两项首跑通过。批量失败提示首次读取不到 Compose 树，同版单独复跑通过。未再扫码或外发。制品及清理结果见 [W10](W10-集成与交付-feedback.md)。

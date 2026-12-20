@@ -502,14 +502,14 @@ private fun PlatformSplitLaunchFab(
 }
 
 @Composable
-private fun PlatformBatchFeedbackBanner(
+internal fun PlatformBatchFeedbackBanner(
     result: PlatformBatchActionResult?,
     selectionFailure: PlatformUiFailure?,
     onDismiss: () -> Unit,
 ) {
     val lines = buildList {
         if (selectionFailure != null) {
-            add(stringResource(selectionFailure.label) to true)
+            add(stringResource(R.string.elym_failed) to true)
         }
         result?.outcomes?.forEach { outcome ->
             when (outcome) {
@@ -524,9 +524,15 @@ private fun PlatformBatchFeedbackBanner(
                 }
                 is PlatformBatchActionOutcome.Failed -> {
                     val reason = stringResource(
-                        if (result.action == PlatformBatchAction.Start && outcome.reason == PlatformUiFailure.InvalidBinding) {
+                        if (outcome.pluginId == QqPluginId && result.action == PlatformBatchAction.Start &&
+                            outcome.reason == PlatformUiFailure.InvalidBinding
+                        ) {
                             R.string.qq_type_required
-                        } else outcome.reason.label,
+                        } else when (outcome.pluginId) {
+                            null -> R.string.elym_unavailable
+                            WechatPluginId -> outcome.reason.wechatLabel
+                            else -> outcome.reason.label
+                        },
                     )
                     val text = if (outcome.pluginId != null) {
                         stringResource(R.string.elym_platform_batch_failed, platformDisplayName(outcome.pluginId), reason)
@@ -1132,8 +1138,16 @@ internal val PlatformUiFailure.label: Int get() = when (this) {
     PlatformUiFailure.SettingsConflict -> R.string.elym_qq_settings_conflict
 }
 
+private val PlatformUiFailure.wechatLabel: Int get() = when (this) {
+    PlatformUiFailure.UnauthorizedSession, PlatformUiFailure.PluginUnavailable -> R.string.wx_unavailable
+    PlatformUiFailure.RuntimeFailure -> R.string.wx_failed
+    PlatformUiFailure.LoginFailed, PlatformUiFailure.InvalidBinding -> R.string.wx_rejected
+    PlatformUiFailure.SettingsUnavailable -> R.string.pa_unavailable
+    PlatformUiFailure.SettingsConflict -> R.string.elym_failed
+}
+
 internal val PlatformRuntimePhase?.platformLabel: Int get() = when (this) {
-        null, PlatformRuntimePhase.STOPPED -> R.string.elym_qq_stopped
+        null, PlatformRuntimePhase.STOPPED -> R.string.elym_stopped
         PlatformRuntimePhase.PREPARING -> R.string.pa_preparing
         PlatformRuntimePhase.STARTING -> R.string.elym_platform_starting
         PlatformRuntimePhase.WAITING_FOR_LOGIN -> R.string.pa_waiting
