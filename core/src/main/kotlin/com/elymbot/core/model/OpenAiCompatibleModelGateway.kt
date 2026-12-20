@@ -2,6 +2,8 @@ package com.elymbot.core.model
 
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.ModelCapabilityReport
+import com.elymbot.core.contract.ModelAudioFormat
+import com.elymbot.core.contract.ModelAudioTranscriber
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelGateway
@@ -16,7 +18,12 @@ import com.elymbot.core.contract.ModelRequestException
 import com.elymbot.core.contract.ModelRole
 import com.elymbot.core.contract.ModelToolDefinition
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
@@ -59,7 +66,7 @@ class OpenAiCompatibleModelGateway(
     private val connectionProvider: ModelServiceConnectionProvider,
     client: OkHttpClient = OkHttpClient(),
     private val probeTimeoutMillis: Long = DEFAULT_PROBE_TIMEOUT_MILLIS,
-) : ModelGateway {
+) : ModelGateway, ModelAudioTranscriber {
     private val completionClient = client.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .callTimeout(0, TimeUnit.MILLISECONDS)
@@ -174,6 +181,29 @@ class OpenAiCompatibleModelGateway(
         return execute(completionClient, httpRequest) { response ->
             if (!response.isSuccessful) throw OpenAiCompatibleResponseDecoder.responseFailure(response, connection)
             OpenAiCompatibleResponseDecoder.parseCompletion(response.body.string(), connection)
+        }
+    }
+
+    override suspend fun transcribe(model: ModelReference, audio: ByteArray, format: ModelAudioFormat): String? {
+        currentCoroutineContext().ensureActive()
+        val body = withContext(Dispatchers.Default) {
+            ensureActive()
+            OpenAiAudioTranscription.request(model, audio, format).also { ensureActive() }
+        } ?: return null
+        return try {
+            withTimeoutOrNull(AUDIO_TRANSCRIPTION_TIMEOUT_MILLIS) {
+                val connection = resolveConnection(model.serviceId)
+                execute(completionClient, postRequest(connection, body)) { response ->
+                    if (!response.isSuccessful) return@execute null
+                    val source = response.body.source()
+                    if (source.request(OpenAiAudioTranscription.MAX_RESPONSE_BYTES.toLong() + 1)) return@execute null
+                    OpenAiAudioTranscription.transcript(source.readByteArray().toString(Charsets.UTF_8))
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -426,6 +456,7 @@ class OpenAiCompatibleModelGateway(
     )
 
     private companion object {
+        const val AUDIO_TRANSCRIPTION_TIMEOUT_MILLIS = 60_000L
         const val DEFAULT_PROBE_TIMEOUT_MILLIS = 15_000L
         const val PROBE_TOOL_NAME = "capability_probe"
         const val PROBE_TOOL_VALUE = "elymbot"

@@ -1,5 +1,7 @@
 package com.elymbot.core.contract
 
+import kotlinx.coroutines.runBlocking
+import java.io.OutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -8,6 +10,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlatformMediaContractsTest {
+    @Test
+    fun outboundReaderDeniesAuthorizationByDefault() = runBlocking {
+        val reader = object : PlatformOutboundMediaReader {
+            override suspend fun copyMedia(
+                reference: MediaResourceReference,
+                output: OutputStream,
+                maxBytes: Long,
+            ): PlatformMediaReadResult = PlatformMediaReadResult.Unsupported
+        }
+        assertFalse(reader.isAuthorized(MediaResourceReference("resource", "image/png")))
+    }
+
     private val envelope = PlatformInboundEnvelope(
         message = AgentMessage(
             origin = MessageRoute(channelId = "test", conversationId = "room"),

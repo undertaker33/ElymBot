@@ -738,7 +738,19 @@ class ReActAgentRuntime(
                 AgentFailure(AgentFailureKind.MODEL_REJECTED, retryable = false),
             )
         }
-        replyToolSource = ReplyToolSource(request.replySubmitter)
+        val mediaOptions = (request.replySubmitter as? com.elymbot.core.contract.MediaReplySubmitter)?.let { media ->
+            request.requireCurrentContextAccess()
+            val options = try {
+                media.availableMedia(request.executionKey)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            }
+            request.requireCurrentContextAccess()
+            options
+        }.orEmpty()
+        replyToolSource = ReplyToolSource(request.replySubmitter, mediaOptions)
         val registrations = buildList {
             addAll(request.toolRegistrations)
             add(ToolRegistration(replyToolSource))
@@ -1660,14 +1672,27 @@ class ReActAgentRuntime(
             CapabilityStatus.SUPPORTED -> Unit
         }
         while (true) {
-            val description = requestActiveStepOrControl(coordinator) {
-                request.requireCurrentContextAccess()
-                requestVisionDescription(vision, images)
+            val descriptions = requestActiveStepOrControl(coordinator) {
+                images.map { image ->
+                    request.requireCurrentContextAccess()
+                    val description = requestVisionDescription(vision, listOf(image))
+                    request.requireCurrentContextAccess()
+                    description
+                }
             }
-            if (description != null) {
+            if (descriptions != null) {
+                var imageIndex = 0
                 val content = buildList<ModelContentPart> {
-                    addAll(request.currentInput.content.filterIsInstance<Text>())
-                    add(Text("Image description:\n$description"))
+                    request.currentInput.content.forEach { part ->
+                        when (part) {
+                            is Text -> add(part)
+                            is ModelContentPart.Image -> {
+                                val description = descriptions[imageIndex++]
+                                val label = if (images.size == 1) "Image description" else "Image $imageIndex description"
+                                add(Text("\n$label:\n$description\n"))
+                            }
+                        }
+                    }
                 }
                 return request.withProjectedInput(request.currentInput.copy(content = content))
             }

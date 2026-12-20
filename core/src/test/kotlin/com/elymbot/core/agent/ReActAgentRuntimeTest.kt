@@ -3000,6 +3000,77 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
+    fun visionFallbackPreservesImagePositionsAndDoesNotCombineFrames() = runTest {
+        val gateway = FakeGateway { _, modelRequest ->
+            if (modelRequest.model.modelId == "vision") {
+                val image = modelRequest.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Image>().single()
+                ModelResponse("frame-${image.bytes.single()}", ModelFinishReason.STOP)
+            } else ModelResponse("", ModelFinishReason.STOP)
+        }
+        val input = request().copy(
+            primaryModel = selection("primary", CapabilityStatus.UNSUPPORTED),
+            visionModel = selection("vision", CapabilityStatus.SUPPORTED),
+            currentInput = ModelMessage(ModelRole.USER, listOf(
+                ModelContentPart.Image(byteArrayOf(1), "image/png"),
+                ModelContentPart.Text("at 00:10"),
+                ModelContentPart.Image(byteArrayOf(2), "image/png"),
+                ModelContentPart.Text("at 00:20"),
+                ModelContentPart.Image(byteArrayOf(3), "image/png"),
+            )),
+        )
+        runtime(gateway).run(input).toList()
+        assertEquals(listOf("vision", "vision", "vision", "primary"), gateway.requests.map { it.model.modelId })
+        val content = gateway.requests.last().messages.last().content.filterIsInstance<ModelContentPart.Text>().joinToString("") { it.value }
+        val markers = listOf("frame-1", "at 00:10", "frame-2", "at 00:20", "frame-3").map { content.indexOf(it) }
+        assertTrue(markers.all { it >= 0 })
+        assertEquals(markers.sorted(), markers)
+        assertTrue(content.contains("Image 2 description:"))
+        assertFalse(gateway.requests.last().messages.flatMap { it.content }.any { it is ModelContentPart.Image })
+    }
+
+    @Test
+    fun visionFallbackRechecksAccessBeforeSendingTheNextImage() = runTest {
+        var access: AgentContextAccess = AgentContextAccess.Full
+        val gateway = FakeGateway { _, _ ->
+            access = AgentContextAccess.Public("other", "rev", ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("safe"))))
+            ModelResponse("first image", ModelFinishReason.STOP)
+        }
+        val input = request().copy(
+            primaryModel = selection("primary", CapabilityStatus.UNSUPPORTED),
+            visionModel = selection("vision", CapabilityStatus.SUPPORTED),
+            contextAccessProvider = AgentContextAccessProvider { access },
+            currentInput = ModelMessage(ModelRole.USER, listOf(
+                ModelContentPart.Image(byteArrayOf(1), "image/png"),
+                ModelContentPart.Image(byteArrayOf(2), "image/png"),
+            )),
+        )
+        val events = runtime(gateway).run(input).toList()
+        assertEquals(listOf("vision"), gateway.requests.map { it.model.modelId })
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun mediaOptionLookupCannotHideAChangedContextAuthority() = runTest {
+        var access: AgentContextAccess = AgentContextAccess.Full
+        val host = object : com.elymbot.core.contract.MediaReplySubmitter {
+            override suspend fun availableMedia(key: AgentExecutionKey): List<com.elymbot.core.contract.ReplyMediaOption> {
+                access = AgentContextAccess.Public("other", "rev", ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("safe"))))
+                error("lookup unavailable")
+            }
+            override suspend fun submitMedia(submission: com.elymbot.core.contract.MediaReplySubmission): ReplySubmissionResult =
+                error("Unexpected media submission")
+            override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult = error("Unexpected text submission")
+        }
+        val gateway = FakeGateway { _, _ -> error("Changed authority must not call a model") }
+        val events = runtime(gateway).run(request().copy(
+            replySubmitter = host,
+            contextAccessProvider = AgentContextAccessProvider { access },
+        )).toList()
+        assertTrue(gateway.requests.isEmpty())
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
     fun historyImageIsReauthorizedAndDeliveredAfterTheToolBatch() = runTest {
         val reader = TestHistoryImageReader()
         val gateway = FakeGateway { call, _ ->

@@ -311,6 +311,9 @@ data class PlatformOutboundMessage(
  * The plugin must not retain the reader or the destination after the call returns.
  */
 interface PlatformOutboundMediaReader {
+    /** Rechecks the exact resource and destination immediately before the external send. */
+    suspend fun isAuthorized(reference: MediaResourceReference): Boolean = false
+
     suspend fun copyMedia(
         reference: MediaResourceReference,
         output: OutputStream,
