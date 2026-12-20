@@ -18,6 +18,8 @@
 
 前置条件为 02、06，联用 10。逐实例处理前台、网络恢复、显式退出和通知。异常、资源不足与失败可定位，敏感载荷不过诊断导出。
 
+微信断网自动恢复已由用户确认。原 QQ 与微信同时在线项仅改由 W13 在 T04.38 以微信与 Telegram 补验本人入口主队列、授权、原目标、前台服务、通知、诊断隔离和独立停止，回填 T04.21。NapCat QQ 真实测试继续暂停。
+
 对照 PlatformProcessRestartTest、PlatformForegroundRuntimeTest、PlatformNotificationActivityRouteTest，按 [Checklist T04.21](../T04-多平台接入与联网能力-checklist.md#t0421-前台通知与诊断隔离) 核实 A01 A16 A17。
 
 ### [T04.22](../T04-多平台接入与联网能力-tasks.md#t0422-设备并发建议) 设备并发建议

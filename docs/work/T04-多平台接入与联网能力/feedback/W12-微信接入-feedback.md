@@ -151,3 +151,19 @@ Core 260 项、App 295 项和微信插件 7 项 JVM 测试通过。前述两次�
 - 任务分支执行 `:plugins:wechat:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest`，双包构建成功，微信 JVM 16 项通过。新增 `expiredSavedLoginCanRequestQrWithoutReplacingSavedAccount` 用合成响应模拟已保存账号两次启动收到 `-14`，均未取码。一次刷新后生成挑战并开始等待扫码，旧账号仍保留。此处的错误码仅来自合成测试。
 
 - 模拟器的 `stoppedWechatStartsForBothUnlinkedAndLinkedAccounts` 通过，覆盖停止态首次扫码和已保存账号的正常恢复，均调用普通启动。首批的 `failedWechatScansDirectlyAndConnectedDoesNotStartAgain` 未取得 Compose 层级，没有执行到业务断言，不计通过。用户要求复用真机结果，已取消该项复跑。失败后取码以 realme 实际页面和上述插件回归为依据。本次不勾选 T04.34 或 T04.35。
+
+## 2026-12-20 微信阶段验收
+
+### T04.34 微信联验与交付
+
+用户确认已亲自验证断网后自动恢复成功。该项按用户实测记入，未指定测试所用构建，不将结果归到某个 APK，也不安排重复测试。
+
+本轮交付依据包括 [Android 真机联验](#2026-12-20-android-本人单聊真机联验)、模型读图补验、[W10 多模态联验](W10-集成与交付-feedback.md#t0462-消息与媒体分项集成)及上节 `904f820` 的扫码修复。微信正式插件版本为 `0.4.0-alpha.2`，扫码修复在 `0.4.0-alpha.2.local.2` 上验证。多模态联验使用 W10 记录的独立测试组合，不能据此扩大 Alpha.2 的发行范围。
+
+从「平台 → ClawBot」扫码连接，在微信发送图文并引用原消息，核对主会话记录和原会话回复。仅允许扫码者本人，未授权目标由隔离测试验证拒绝。网络恢复后应自动恢复连接。上述适用项已通过，双平台并行验证按本次用户决定移交 Telegram 轮次。
+
+### T04.35 微信用户验收
+
+2026-12-20 用户明确确认微信阶段验收通过。T04.34、T04.35 完成，[T04.36 Telegram 接口核实](../T04-多平台接入与联网能力-tasks.md#t0436-telegram接口核实)的前置条件已满足。
+
+本轮不再使用 NapCat QQ 做并行联验。由 T04.38 使用微信与 Telegram 同时在线，核对本人入口共享主队列、权限和原目标隔离、独立停止及 T04.21 的前台、通知和诊断要求。结果分别记入 W13 和 W08。T04.21 仍待验证，NapCat QQ 实测继续暂停，T04.28–31 和整包验收状态不变。
