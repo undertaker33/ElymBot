@@ -34,8 +34,6 @@ internal class ScheduledTaskScheduler(
             return now
         }
 
-        val dependencyWake = state.tasks.values.filter { it.state == ScheduledTaskState.DEPENDENCY_MISSING && it.monitor != null }
-            .map { maxOf(it.lastCheckedAt?.plus(RECOVERY_WINDOW) ?: now, now) }.minOrNull()
         val taskWake = state.tasks.values.asSequence()
             .filter { it.state == ScheduledTaskState.RUNNING && it.enabled }
             .mapNotNull { task ->
@@ -64,18 +62,18 @@ internal class ScheduledTaskScheduler(
                 }
             }
             .minOrNull()
-        return listOfNotNull(taskWake, dependencyWake).minOrNull()
+        return taskWake
     }
 
     fun monitorChecks(activeIdentity: ToolInstallationIdentity, now: Instant): List<ScheduledTaskMonitorCheck> {
         if (activeIdentity != installationIdentity) return emptyList()
         return repository.snapshot().tasks.values.mapNotNull { task ->
             val monitor = task.monitor ?: return@mapNotNull null
-            if (task.state !in setOf(ScheduledTaskState.RUNNING, ScheduledTaskState.DEPENDENCY_MISSING)) return@mapNotNull null
+            if (task.state != ScheduledTaskState.RUNNING || !task.enabled) return@mapNotNull null
             val last = task.lastCheckedAt
             val due = when {
                 last == null -> true
-                task.state == ScheduledTaskState.DEPENDENCY_MISSING || !task.monitorInitialized -> last.plus(RECOVERY_WINDOW) <= now
+                !task.monitorInitialized -> last.plus(RECOVERY_WINDOW) <= now
                 else -> ScheduleCalculator.nextOccurrenceAfter(task, last, task.acceptedCount)?.plannedAt?.let { it <= now } == true
             }
             if (!due) return@mapNotNull null
@@ -99,16 +97,13 @@ internal class ScheduledTaskScheduler(
         if (activeIdentity != installationIdentity) return
         repository.transact { state ->
             val task = state.tasks[taskId] ?: return@transact state to Unit
-            if (task.revision != revision || task.state !in setOf(ScheduledTaskState.RUNNING, ScheduledTaskState.DEPENDENCY_MISSING)) {
+            if (task.revision != revision || task.state != ScheduledTaskState.RUNNING) {
                 return@transact state to Unit
             }
             if (available && !task.hasGrantProvenance()) return@transact state to Unit
             val updated = when {
                 !available -> task.copy(enabled = false, state = ScheduledTaskState.DEPENDENCY_MISSING,
                     dependencyReason = reason ?: "DEPENDENCY_UNAVAILABLE", lastCheckedAt = now, updatedAt = now)
-                task.state == ScheduledTaskState.DEPENDENCY_MISSING -> task.copy(enabled = true,
-                    state = ScheduledTaskState.RUNNING, dependencyReason = null, eligibleFrom = now,
-                    monitorInitialized = false, monitorCursor = null, lastCheckedAt = null, updatedAt = now)
                 else -> task
             }
             state.copy(tasks = state.tasks + (taskId to updated)) to Unit
@@ -135,7 +130,7 @@ internal class ScheduledTaskScheduler(
             val monitor = task.monitor ?: return@transact state to Unit
             if (task.revision != check.revision || monitor != check.monitor ||
                 task.monitorCursor != check.cursor || task.monitorInitialized != check.initialized ||
-                task.state !in setOf(ScheduledTaskState.RUNNING, ScheduledTaskState.DEPENDENCY_MISSING)
+                task.state != ScheduledTaskState.RUNNING || !task.enabled
             ) return@transact state to Unit
             if (!task.hasGrantProvenance()) {
                 val updated = task.copy(enabled = false, state = ScheduledTaskState.DEPENDENCY_MISSING,
@@ -158,7 +153,7 @@ internal class ScheduledTaskScheduler(
                 return@transact state.copy(tasks = state.tasks + (task.id to updated)) to Unit
             }
             // A successful check while unavailable establishes a fresh baseline after host reauthorization.
-            val baseline = !task.monitorInitialized || task.state == ScheduledTaskState.DEPENDENCY_MISSING
+            val baseline = !task.monitorInitialized
             val changes = result as? PlatformMonitorResult.Changes
             val runs = state.runs.toMutableMap()
             var count = task.acceptedCount
@@ -251,6 +246,7 @@ internal class ScheduledTaskScheduler(
                         val task = tasks[run.taskId]
                         val isScheduleStale = task == null ||
                             run.scheduleRevision != task.revision ||
+                            task.state == ScheduledTaskState.DEPENDENCY_MISSING ||
                             run.origin == TaskRunOrigin.SCHEDULED && !task.enabled
                         if (isScheduleStale) {
                             runs[run.runId] = run.copy(
@@ -389,7 +385,8 @@ internal class ScheduledTaskScheduler(
                             updatedAt = receipt.updatedAt).toApi()
                     }
                     if (run.status != TaskRunStatus.QUEUED) return@transact state to null
-                    if (task == null || !task.hasGrantProvenance() || task.revision != run.scheduleRevision ||
+                    if (task == null || task.state == ScheduledTaskState.DEPENDENCY_MISSING ||
+                        !task.hasGrantProvenance() || task.revision != run.scheduleRevision ||
                         run.origin == TaskRunOrigin.SCHEDULED && !task.enabled
                     ) {
                         run.copy(

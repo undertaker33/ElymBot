@@ -86,3 +86,28 @@
 - T04.19　`ScheduledTaskAcceptanceTest.noChangeAndQueryFailureAdmitNoModelWorkAndRevocationIsDistinct` 检查旧内容、无变化及网络失败不产生运行，合成分发器的模型网关调用为零，新增内容正例调用一次。网络失败保留原因，失权进入依赖缺失。`continuousMonitorSurvivesSuccessAndInterruptedBatchDoesNotReplayDeliveredContent` 检查成功后持续监控、批内中断重开和去重。`ScheduledTaskMonitorLifecycleTest` 检查未知回执核实、部分失败重试及超限分页。第七轮签名 .3 宿主合成设备测试 3/3 通过。自然唤醒未执行成功验证，主动触发对照单列，模拟 Worker 回调不证明自然唤醒。
 - T04.20　`ScheduledTaskMonitorLifecycleTest` 覆盖单次成功判据、限次失败计数、复启保留历史和暂停不复活。`ScheduledTaskAcceptanceTest.expiryStopsSchedulingAndAgentCompletionRequiresTheSpecifiedTasksCondition` 覆盖日期截止和授权 Agent 仅完成指定任务。手动运行不计计划次数，空检查不增加计数。
 - `:plugins:scheduled-tasks:testDebugUnitTest --offline --console=plain` 通过，33 项零失败。首轮日期测试错误假定下次触发为午夜，修正后核对末次计划与午夜截止，复验通过。新增实现保存网络查询失败原因，后续有效检查清除原因。上述模型网关、平台回执均为合成测试；真实平台授权和发送仍按平台工作包验收。
+
+## 2026-12-20 T04.55 · V2 三态与授权
+
+- 保留旧四态枚举与持久字段，公开快照将依赖缺失映射已暂停，隐藏依赖原因，工具列表同步。缺依赖不再安排周期唤醒或自动恢复，显式恢复及执行前由宿主复核授权与原目标。旧队列缺依赖时拒绝领取，普通网络失败保留运行策略。
+- ScheduledTaskHost 增加当前目标、监控和授权复核入口，普通无目标且无授权的提醒独立运行。旧插件继续使用原契约。补充合成回归覆盖缺依赖停止、手动恢复与工具输出。W07 定向测试结果待总控回传。
+
+### 2026-12-20 审核修复
+
+- 敏感 Resume/RunNow 经已有确认路径，新增可选待办动作契约供宿主确认前复查当前任务版本与授权。拒绝和取消仍可关闭确认。无绑定能力的任务维持原流程。
+- 领取与恢复时发现失权，先停对应版本再取消运行。执行中复核失权先停任务，终结回执由运行方保留实际动作结果。宿主调用接线与复验待总控集成。
+- 合成用例检查敏感操作暂存后未变更任务、拒绝后清除待办，以及工具列表三态。当前修复待总控运行定向测试和宿主集成检查。
+
+宿主定向测试 ScheduledTaskAuthorizationTest 覆盖过期待办、版本冲突、确认时撤权、普通提醒和运行中撤权。策略由实际确认与运行复核路径共用。测试待总控复跑。
+
+### 投递与任务变更串行（2026-12-20）
+
+- 定时页面动作与 Agent 定时工具执行共用任务变更门。投递提交复核运行和版本，持有定时句柄至投递状态与动作回执提交完成，网络调用在释放后执行。
+- 新增可控门闩并发测试覆盖提交与暂停的先后顺序，等待网络时允许任务变更。实际测试由总控统一验证。
+
+### 2026-12-20 三态、确认与调度复验
+
+- 总控运行 `./gradlew :plugins:scheduled-tasks:testDebugUnitTest :app:testDebugUnitTest --offline`，定时插件 33 项通过。App 的 `ScheduledTaskAuthorizationTest` 及 `ScheduledDeliveryAuthorizationTest` 各 3 项通过。覆盖过期待办、原版本不匹配、撤权、普通提醒、原目标及运行变化，以及暂停在投递提交前后的顺序。并发用例使用可控的互斥顺序，不代表真实平台收发。
+- 由 GPT-6.1 Terra High 只读复审。任务变更和短暂的发送提交串行执行，提交时重查运行、授权及目标，将投递和回执写入同一事务。提交后才发起网络请求，未知结果不自动重发。详见 [W04](W04-会话与投递-feedback.md)。
+- 旧插件的普通提醒和取消不依赖新增接口。宿主不能从旧插件读取待确认的敏感动作时拒绝批准，需更新定时插件后重新操作。原有已暂停和已完成任务均不自动恢复。
+- JDK 17 下使用独立脚本生成临时签名包 `scheduled-tasks@0.3.0-dev.t04.2`。Android 15 模拟器上的单装、混装及无参定时宿主 4 项通过。未启用依赖旧临时插件的 5 项历史用例。实际装卸与限制见 [W10](W10-集成与交付-feedback.md)。

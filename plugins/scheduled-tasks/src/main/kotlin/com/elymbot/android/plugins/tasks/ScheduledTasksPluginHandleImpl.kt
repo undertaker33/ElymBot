@@ -39,6 +39,7 @@ import com.elymbot.core.contract.ScheduledTaskUiState
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ScheduledTasksPluginHandle
 import com.elymbot.core.contract.ScheduledTasksUiHandle
+import com.elymbot.core.contract.ScheduledTaskPendingActionProvider
 import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolExecutionResult
@@ -92,11 +93,11 @@ class ScheduledTasksPluginEntrypoint : PluginEntrypoint {
 }
 
 internal class ScheduledTasksPluginHandleImpl(
-    repository: ScheduledTaskRepository,
+    private val repository: ScheduledTaskRepository,
     private val installationIdentity: ToolInstallationIdentity,
     private val clock: Clock = Clock.systemUTC(),
     private val systemZoneIdProvider: () -> ZoneId = ZoneId::systemDefault,
-) : ScheduledTasksPluginHandle, ScheduledTasksUiHandle {
+) : ScheduledTasksPluginHandle, ScheduledTasksUiHandle, ScheduledTaskPendingActionProvider {
     private val service = ScheduledTasksService(repository, installationIdentity, clock)
     private val scheduler = ScheduledTaskScheduler(repository, installationIdentity)
     private data class PendingConfirmation(
@@ -105,6 +106,9 @@ internal class ScheduledTasksPluginHandleImpl(
     )
     private val confirmations = java.util.concurrent.ConcurrentHashMap<String, PendingConfirmation>()
     private val confirmationRevision = MutableStateFlow(0L)
+
+    override suspend fun pendingAction(confirmationId: String): ScheduledTaskAction? =
+        confirmations[confirmationId]?.result?.takeIf { it.expiresAt > clock.instant() }?.requestedAction
 
     override val toolSources: List<ToolSource> = listOf(ScheduledTasksToolSource(this, systemZoneIdProvider))
     override val toolDeclarations = listOf(PluginToolDeclaration(SCHEDULED_TASKS_TOOL_ID, PluginToolAccess.TASK_MANAGEMENT))
@@ -166,9 +170,17 @@ internal class ScheduledTasksPluginHandleImpl(
                 is ScheduledTaskAction.Resume -> stampedAction.draft
                 else -> null
             }
-            if (draft != null && (draft.target != null || draft.monitor != null || draft.grants.isNotEmpty() ||
-                    draft.agentCompletionCondition != null)
-            ) {
+            val existing = when (stampedAction) {
+                is ScheduledTaskAction.Resume -> withContext(Dispatchers.IO) { repository.snapshot().tasks[stampedAction.taskId] }
+                is ScheduledTaskAction.RunNow -> withContext(Dispatchers.IO) { repository.snapshot().tasks[stampedAction.taskId] }
+                else -> null
+            }
+            val sensitive = draft?.let {
+                it.target != null || it.monitor != null || it.grants.isNotEmpty() || it.agentCompletionCondition != null
+            } == true || existing?.let {
+                it.target != null || it.monitor != null || it.grants.isNotEmpty()
+            } == true
+            if (sensitive) {
                 val executionId = access.executionId ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
                 val now = clock.instant()
                 confirmations.entries.removeIf { it.value.result.expiresAt <= now }
@@ -176,11 +188,13 @@ internal class ScheduledTasksPluginHandleImpl(
                 val kind = when (action) {
                     is ScheduledTaskAction.Create -> com.elymbot.core.contract.ScheduledTaskActionKind.CREATE
                     is ScheduledTaskAction.Update -> com.elymbot.core.contract.ScheduledTaskActionKind.UPDATE
+                    is ScheduledTaskAction.RunNow -> com.elymbot.core.contract.ScheduledTaskActionKind.RUN_NOW
                     else -> com.elymbot.core.contract.ScheduledTaskActionKind.RESUME
                 }
                 val confirmation = ScheduledTaskActionResult.ConfirmationRequired(
                     UUID.randomUUID().toString(), requestId, executionId, stampedAction,
-                    com.elymbot.core.contract.ScheduledTaskConfirmationSummary(kind, draft.title), now.plusSeconds(300),
+                    com.elymbot.core.contract.ScheduledTaskConfirmationSummary(kind, draft?.title ?: existing?.title.orEmpty()),
+                    now.plusSeconds(300),
                 )
                 confirmations[confirmation.confirmationId] = PendingConfirmation(confirmation, access)
                 confirmationRevision.value += 1L
@@ -640,7 +654,8 @@ private class ScheduledTasksService(
             return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.REVISION_CONFLICT)
         }
         val kind = if (enabled) MutationResultKind.RESUMED else MutationResultKind.PAUSED
-        if (task.enabled == enabled) {
+        val desiredState = if (enabled) ScheduledTaskState.RUNNING else ScheduledTaskState.PAUSED
+        if (task.state == desiredState && task.enabled == enabled) {
             val receipt = MutationReceipt(requestId, fingerprint, kind, taskId, task.revision)
             val nextState = state.copy(mutationReceipts = state.mutationReceipts + (requestId to receipt))
             return nextState to ScheduledTaskActionResult.Saved(task.toApi(nextState, now))
@@ -650,7 +665,8 @@ private class ScheduledTasksService(
             enabled = enabled,
             eligibleFrom = now,
             updatedAt = now,
-            state = if (enabled) ScheduledTaskState.RUNNING else ScheduledTaskState.PAUSED,
+            state = desiredState,
+            dependencyReason = null,
             monitorInitialized = false,
             monitorCursor = null,
             lastCheckedAt = null,
@@ -676,6 +692,9 @@ private class ScheduledTasksService(
             ?: return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.TASK_NOT_FOUND)
         if (task.revision != action.expectedRevision) {
             return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.REVISION_CONFLICT)
+        }
+        if (!task.hasGrantProvenance() && action.draft == null) {
+            return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.TASK_NOT_ENABLED)
         }
         if (task.state != ScheduledTaskState.COMPLETED && action.draft == null) {
             val future = ScheduleCalculator.nextOccurrenceAfter(task, now, task.acceptedCount)
@@ -759,6 +778,9 @@ private class ScheduledTasksService(
             ?: return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.TASK_NOT_FOUND)
         if (task.revision != action.expectedRevision) {
             return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.REVISION_CONFLICT)
+        }
+        if (task.state == ScheduledTaskState.DEPENDENCY_MISSING || !task.hasGrantProvenance()) {
+            return state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.TASK_NOT_ENABLED)
         }
         val runId = UUID.nameUUIDFromBytes(
             "${installationIdentity.pluginId}|${installationIdentity.instanceId}|manual|$requestId"
@@ -857,14 +879,14 @@ private class ScheduledTasksService(
         },
         createdAt = createdAt,
         updatedAt = updatedAt,
-        state = this.state,
+        state = if (this.state == ScheduledTaskState.DEPENDENCY_MISSING) ScheduledTaskState.PAUSED else this.state,
         completedAt = completedAt,
         completionReason = completionReason,
         target = target,
         monitor = monitor,
         grants = grants,
         agentCompletionCondition = agentCompletionCondition,
-        dependencyReason = dependencyReason,
+        dependencyReason = null,
     )
 
     private fun TaskRepeatRule.toApi(): ApiRepeatRule = when (kind) {
@@ -1297,7 +1319,6 @@ private class ScheduledTasksToolSource(
         put("state", state.name)
         put("completedAt", completedAt?.toString())
         put("completionReason", completionReason)
-        put("dependencyReason", dependencyReason)
         put("agentCompletionCondition", agentCompletionCondition)
         put("target", target?.toJson() ?: JsonNull)
         put("monitor", monitor?.let {
