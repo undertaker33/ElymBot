@@ -493,3 +493,15 @@ MuMu API 35 使用同源码的调试宿主和上述三个正式签名插件，`S
 首次命令的 Gradle 属性被终端拆分，未运行用例。更正后使用 `./gradlew :app:testDebugUnitTest :app:assembleDebug --offline --no-parallel --no-daemon "-Pkotlin.compiler.execution.strategy=in-process" -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.4.0 -PelymbotAlphaSequence=2 -PelymbotAlphaVersionCode=10`。App JVM 331 项全部通过，包含 `ReplyMediaIntentTest` 的缺引用及不触发条件。独立审核提出的历史指向负例已补充并复核通过。普通调试 APK 的代码为 10，版本为 `0.4.0-alpha.2-debug`，SHA-256 为 `1e040ad1ac7fa312774dd960bd0885cb9ca806a80b935729e1dabdd4ae3625df`，无联验预置插件或临时验签公钥。此项提示在真机回传成功后补入，未再次向微信发送消息，实际模型措辞未复验。
 
 T04.62 的集成和微信适用分项已完成。T04.57–62 的结果不替代整包用户验收。
+
+## 2026-12-20 T04.36 Telegram接口核实
+
+### 独立审核
+
+对照任务书 Telegram 行、W13 Prompt 和 Checklist A02，独立审核确认 [W13 接口实测记录](W13-Telegram接入-feedback.md#t0436-telegram接口核实)满足本项。已核对专用 Bot 身份及事件轮询、本人私聊引文和文件回传、管理员群的实际提及和定向命令及原位回传、私有频道收帖、两个论坛话题各自原位回复，以及本人私聊主动发送原生图片和视频组成的媒体组、音频及语音的服务端回执。审核依据为脱敏记录及执行者回报。历史读取边界和频率约束按官方资料记录，频率上限未压测。
+
+### 本轮集成验收
+
+- 按 [Checklist T04.36](../T04-多平台接入与联网能力-checklist.md#t0436-telegram接口核实)通过 A02 接口核实，工作包进度为 43/65。历史上下文限已授权接收并保存的消息。群提及实测条件为 Bot 具有管理员权限。非管理员群提及、Bot 频道发帖和主动媒体端侧已读未验。本轮仅在获准范围内收发，频道仅收帖，全程未调用模型。
+- Android 16 设备在默认 Wi-Fi 的 shell HTTPS 对照中，Telegram DNS 成功，连接超时。另一台 Android 17 设备的 shell DNS、TCP 和 TLS 校验通过并收到 HTTP 302，官方 Telegram 客户端完成联网实测。ElymBot App 的网络路由及重连待正式入口验证。
+- 正式插件装配、工具授权、停止、显式退出、跨平台联验和用户验收分别由 T04.37–39 按其条目验证。Telegram 配置原型单独交用户确认。
