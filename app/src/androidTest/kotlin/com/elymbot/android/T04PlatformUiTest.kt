@@ -18,6 +18,7 @@ import java.time.ZoneOffset
 import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onEach
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -28,6 +29,117 @@ class T04PlatformUiTest {
     private val installation = ToolInstallationIdentity("test-platform", "fixture")
     private val agent = "main"
     private val button = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)
+
+    @Test
+    fun stoppedWechatStartsForBothUnlinkedAndLinkedAccounts() {
+        val phase = mutableStateOf(PlatformRuntimePhase.STOPPED)
+        fun account(linked: Boolean) = PlatformAccountUiState(
+            installation = ToolInstallationIdentity(WechatPluginId, "fixture"),
+            accountId = if (linked) "account" else null,
+            runtime = PlatformRuntimeState(PlatformRuntimePhase.STOPPED),
+            capabilities = PlatformCapabilities(),
+            policy = null,
+            ownerActorId = if (linked) "owner" else null,
+            automaticOwner = linked,
+        )
+        val accounts = MutableStateFlow<PlatformAccountUiState?>(account(false))
+        val observed = java.util.concurrent.atomic.AtomicReference<PlatformAccountUiState?>()
+        val starts = java.util.concurrent.atomic.AtomicInteger()
+        val refreshes = java.util.concurrent.atomic.AtomicInteger()
+        render { origin ->
+            val model = remember {
+                ElymBotViewModel(object : ElymBotUiService by origin {
+                    override fun platformAccountSettings(sessionId: String, pluginId: String) =
+                        accounts.onEach { observed.set(it) }
+                    override suspend fun startPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
+                        starts.incrementAndGet()
+                        phase.value = PlatformRuntimePhase.CONNECTED
+                        return PlatformUiActionResult.Completed
+                    }
+                    override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult {
+                        refreshes.incrementAndGet()
+                        return PlatformUiActionResult.Completed
+                    }
+                })
+            }
+            val connection = PlatformConnectionState(
+                WechatPluginId, true, PlatformAvailability.Active, PlatformRuntimeState(phase.value),
+            )
+            WechatPlatformPage(model, "main", connection, true, {}, {})
+        }
+        compose.waitUntil(5_000) { observed.get() != null && observed.get()?.automaticOwner == false }
+        compose.waitForIdle()
+        click(R.string.wx_scan)
+        compose.onNodeWithText(text(R.string.pa_stop)).assertExists()
+        assertEquals(1, starts.get())
+        assertEquals(0, refreshes.get())
+        compose.runOnIdle {
+            accounts.value = account(true)
+            phase.value = PlatformRuntimePhase.STOPPED
+        }
+        compose.waitUntil(5_000) { observed.get()?.automaticOwner == true }
+        compose.waitForIdle()
+        click(R.string.wx_resume)
+        compose.onNodeWithText(text(R.string.pa_stop)).assertExists()
+        assertEquals(2, starts.get())
+        assertEquals(0, refreshes.get())
+    }
+
+    @Test
+    fun failedWechatScansDirectlyAndConnectedDoesNotStartAgain() {
+        val phase = mutableStateOf(PlatformRuntimePhase.FAILED)
+        val accounts = MutableStateFlow<PlatformAccountUiState?>(null)
+        var starts = 0
+        var refreshes = 0
+        fun account(linked: Boolean) = PlatformAccountUiState(
+            installation = ToolInstallationIdentity(WechatPluginId, "fixture"),
+            accountId = if (linked) "account" else null,
+            runtime = PlatformRuntimeState(PlatformRuntimePhase.FAILED),
+            capabilities = PlatformCapabilities(),
+            policy = null,
+            ownerActorId = if (linked) "owner" else null,
+            automaticOwner = linked,
+        )
+        accounts.value = account(false)
+        render { origin ->
+            val model = remember {
+                ElymBotViewModel(object : ElymBotUiService by origin {
+                    override fun platformAccountSettings(sessionId: String, pluginId: String) = accounts
+                    override suspend fun startPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
+                        starts++
+                        phase.value = PlatformRuntimePhase.CONNECTED
+                        return PlatformUiActionResult.Completed
+                    }
+                    override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult {
+                        refreshes++
+                        phase.value = PlatformRuntimePhase.CONNECTED
+                        return PlatformUiActionResult.Completed
+                    }
+                })
+            }
+            val connection = PlatformConnectionState(
+                WechatPluginId, true, PlatformAvailability.Active,
+                PlatformRuntimeState(phase.value, failure = if (phase.value == PlatformRuntimePhase.FAILED) {
+                    PlatformRuntimeFailure(PlatformRuntimeFailureReason.AUTHENTICATION, false)
+                } else null),
+            )
+            WechatPlatformPage(model, "main", connection, true, {}, {})
+        }
+        for (linked in listOf(false, true)) {
+            compose.runOnIdle {
+                accounts.value = account(linked)
+                phase.value = PlatformRuntimePhase.FAILED
+            }
+            compose.onNodeWithText(text(R.string.wx_rejected)).assertExists()
+            click(R.string.wx_scan)
+            compose.onNodeWithText(text(R.string.pa_stop)).assertExists()
+            compose.onNodeWithText(text(R.string.wx_scan)).assertDoesNotExist()
+            compose.runOnIdle {
+                assertEquals(0, starts)
+                assertEquals(if (linked) 2 else 1, refreshes)
+            }
+        }
+    }
 
     private fun text(id: Int) = compose.activity.getString(id)
     private fun click(id: Int) = compose.onNodeWithText(text(id)).performScrollTo().performClick()

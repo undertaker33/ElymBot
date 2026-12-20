@@ -3,11 +3,13 @@ package com.elymbot.android.plugins.wechat
 import com.elymbot.core.contract.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -16,6 +18,75 @@ import org.junit.rules.TemporaryFolder
 class WechatLifecycleTest {
     @get:Rule val temporary = TemporaryFolder()
     private fun json(value: String) = Json.parseToJsonElement(value).jsonObject
+
+    @Test fun expiredSavedLoginCanRequestQrWithoutReplacingSavedAccount() = runBlocking {
+        val directory = temporary.newFolder()
+        val cipher = TestWechatSecretCipher()
+        val store = WechatAccountStore(directory, cipher)
+        store.write(WechatAccount("saved-bot", "saved-owner", "synthetic-token", ILINK_BASE))
+        val polls = AtomicInteger()
+        val qrRequests = AtomicInteger()
+        val otherRequests = AtomicInteger()
+        val qrPolling = CompletableDeferred<Unit>()
+        val transport = object : TestWechatTransport() {
+            override suspend fun api(base: String, path: String, token: String?, body: JsonObject?,
+                query: Map<String, String>, timeoutMs: Long): JsonObject = when (path) {
+                "ilink/bot/getupdates" -> {
+                    polls.incrementAndGet()
+                    json("""{"errcode":-14}""")
+                }
+                "ilink/bot/get_bot_qrcode" -> {
+                    qrRequests.incrementAndGet()
+                    json("""{"qrcode":"synthetic-qr","qrcode_img_content":"https://example.org/scan"}""")
+                }
+                "ilink/bot/get_qrcode_status" -> {
+                    qrPolling.complete(Unit)
+                    awaitCancellation()
+                }
+                else -> {
+                    otherRequests.incrementAndGet()
+                    error("Unexpected request")
+                }
+            }
+        }
+        val host = object : PlatformRuntimeHost {
+            override suspend fun launchGuest(rootfsRelativePath: String, guestEntry: String): PlatformGuestProcess =
+                error("unused")
+        }
+        val handle = WechatPlatformHandle(PluginHostContext(ToolInstallationIdentity("wechat", "instance"), directory),
+            transport, cipher)
+        val sink = PlatformInboundSink { error("Unexpected inbound") }
+        suspend fun awaitExpired() {
+            val state = withTimeout(5000) { handle.state.first { it.phase == PlatformRuntimePhase.FAILED } }
+            assertEquals(PlatformRuntimeFailureReason.AUTHENTICATION, state.failure?.reason)
+        }
+        try {
+            handle.start(host, sink)
+            awaitExpired()
+            assertEquals(1, polls.get())
+            assertEquals(0, qrRequests.get())
+            // stop joins the failed worker and preserves the saved account.
+            handle.stop()
+            handle.start(host, sink)
+            awaitExpired()
+            assertEquals(2, polls.get())
+            assertEquals(0, qrRequests.get())
+            handle.refreshLogin()
+            val challenge = withTimeout(5000) {
+                handle.state.first { it.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && it.loginChallenge != null }
+            }
+            withTimeout(5000) { qrPolling.await() }
+            assertNotNull(challenge.loginChallenge?.qrMatrix)
+            assertEquals(1, qrRequests.get())
+            assertEquals("saved-bot", store.read()?.botId)
+            assertEquals("saved-owner", store.read()?.peerId)
+            assertNull(handle.authenticatedPeerId.value)
+            assertEquals(0, otherRequests.get())
+        } finally {
+            handle.stop()
+            handle.close()
+        }
+    }
 
     @Test fun pollsOnceRoutesOnlyOwnerAndDoesNotRetryUnknownSend() = runBlocking {
         val directory = temporary.newFolder()

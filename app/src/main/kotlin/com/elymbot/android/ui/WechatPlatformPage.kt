@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.elymbot.android.R
 import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import kotlinx.coroutines.flow.flowOf
 
 internal const val WechatPluginId = "wechat"
@@ -78,7 +79,9 @@ internal fun WechatPlatformPage(
                     }
                     Badge(stringResource(status), phase == PlatformRuntimePhase.CONNECTED)
                     if (busy || runtime?.isShowingStartupProgress() == true) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    (failure ?: runtime?.failure?.let { R.string.wx_failed })?.let { Text(stringResource(it), color = Danger) }
+                    (failure ?: runtime?.failure?.let {
+                        if (it.reason == PlatformRuntimeFailureReason.AUTHENTICATION) R.string.wx_rejected else R.string.wx_failed
+                    })?.let { Text(stringResource(it), color = Danger) }
                     if (waiting) {
                         if (connection?.verificationRequired == true) {
                             var code by remember { mutableStateOf("") }
@@ -101,8 +104,11 @@ internal fun WechatPlatformPage(
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                         if (stopped || phase == PlatformRuntimePhase.FAILED) {
-                            Action(stringResource(if (linked) R.string.wx_resume else R.string.wx_scan), {
-                                act { id, plugin -> startPlatform(id, plugin) }
+                            Action(stringResource(if (linked && phase != PlatformRuntimePhase.FAILED) R.string.wx_resume else R.string.wx_scan), {
+                                act { id, plugin ->
+                                    if (phase == PlatformRuntimePhase.FAILED) refreshPlatformLogin(id, plugin)
+                                    else startPlatform(id, plugin)
+                                }
                             }, primary = true, enabled = enabled)
                         } else {
                             Action(stringResource(R.string.pa_stop), {
