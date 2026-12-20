@@ -95,9 +95,13 @@ internal class PublicHttpTransport(policy: PublicNetworkPolicy) : WebTransport {
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
-    override suspend fun request(request: Request, maxBytes: Int): WebResponse =
+    override suspend fun request(request: Request, maxBytes: Int): WebResponse = client.executeBounded(request, maxBytes)
+}
+
+/** Reads a bounded response and propagates coroutine cancellation to the HTTP call. */
+internal suspend fun OkHttpClient.executeBounded(request: Request, maxBytes: Int): WebResponse =
         suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request)
+            val call = newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -128,4 +132,3 @@ internal class PublicHttpTransport(policy: PublicNetworkPolicy) : WebTransport {
                 }
             })
         }
-}

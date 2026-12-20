@@ -35,7 +35,7 @@ class WebPluginEntrypoint : PluginEntrypoint {
         val policy = PublicNetworkPolicy()
         val transport = PublicHttpTransport(policy)
         val configuration = WebConfiguration(context.dataDirectory)
-        return WebPluginHandle(configuration, policy, WebReader(policy, transport), TavilyService(transport))
+        return WebPluginHandle(configuration, policy, WebReader(policy, transport), TavilyService(TavilyHttpTransport()))
     }
 }
 

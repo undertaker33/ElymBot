@@ -110,3 +110,9 @@
 总控对照 [Tavily 用量接口](https://docs.tavily.com/documentation/api-reference/endpoint/usage)和[积分计费](https://docs.tavily.com/documentation/api-credits)核对探测与次数显示。探测只请求用量。每次基础搜索按 1 积分估算，套餐和 Key 同时有限额时取较小的剩余值，按量付费额度单列。
 
 GPT-6.1 Terra High 复查未知套餐处理后，执行 `./gradlew :plugins:web-search:testDebugUnitTest --offline`。20 项中 18 项通过，2 项真实联网用例未启用，`TavilyUsageTest` 4 项全部通过。未读取真实 Key，未实调用量接口。独立脚本以临时签名生成 `web-search@0.1.0-dev.t04.3`，入口、制品与设备验证集中记在 [W10](W10-集成与交付-feedback.md)。页面和定时任务合并验收前不勾选 T04.55。
+
+### 2026-12-20 探测和额度同时报网络失败
+
+Alpha.2 在 realme Android 17 上两项操作均报网络连接失败。它们均调用 Tavily 的 `GET /usage`。获授权后，设备系统工具无凭据请求一次，连接落到非公网 IPv4 并收到 401。无法据此断定应用使用相同网络路径或判断凭据有效性。
+
+原传输会在解析到非公网地址时直接拒绝。现在仅对固定的 HTTPS 服务主机、默认端口及三种 API 路径和方法使用系统 DNS 与默认 TLS 校验，禁止自动重定向及 Cookie。任意网页及云端提取目标仍按原策略检查公网地址。独立静态审核通过。`:plugins:web-search:testDebugUnitTest --offline` 22 项通过，2 项真实服务测试未启用。未使用真实 Key，未在受影响设备验证修复后的插件。
