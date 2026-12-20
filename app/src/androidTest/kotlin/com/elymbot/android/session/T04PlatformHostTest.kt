@@ -134,56 +134,107 @@ class T04PlatformHostTest {
     }
 
     @Test
-    fun qqOwnerPickerObservesLiveRejectedPrivateRoutesAndRechecksAccount() = runBlocking {
+    fun qqOwnerBindsWithoutHistoryAndRechecksIdentityOnReplacementAndAccountChange() = runBlocking {
         val fixture = Fixture.create(pluginId = "qq")
         try {
             val policies = PlatformAccountPolicyStore(fixture.database)
             policies.save(fixture.identity, "", null, platformAccountDefaults(PlatformAccountType.BOT))
             fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "123456")
             fixture.awaitVerified("123456")
-            val policy = requireNotNull(policies.read(fixture.identity, "123456"))
-            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
-                "main", fixture.identity, "123456", policy.revision,
-                policy.settings.copy(rules = PlatformAdmissionRules(whitelistEnabled = true)), false,
-            ))
             val states = fixture.service.platformAccountSettings("main", "qq")
-            val initial = withTimeout(15_000) { states.first { it?.accountId == "123456" } }
-            assertTrue(requireNotNull(initial).observedPrivateRoutes.isEmpty())
-            val updated = async(start = CoroutineStart.UNDISPATCHED) {
-                withTimeout(15_000) { states.first { state -> state?.observedPrivateRoutes?.any { it.actorId == "222" } == true } }
+            withTimeout(15_000) { states.first { it?.accountId == "123456" } }
+            val routes = fixture.database.platformRouteDao()
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "222"))
+            val first = requireNotNull(routes.getOwnerBinding(fixture.identity, "123456"))
+            assertEquals("private:222", first.conversationId)
+            assertTrue(fixture.service.bindPlatformOwner("not-main", fixture.identity, "123456", "333") is PlatformUiActionResult.Rejected)
+            for (invalid in listOf("", " ", "222 ", "private:222", "123456", "nickname", "0", "0222")) {
+                assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", invalid) is PlatformUiActionResult.Rejected)
             }
-            val sink = fixture.sink()
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "wrong", "333") is PlatformUiActionResult.Rejected)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "333"))
+            assertEquals("333", routes.getOwnerBinding(fixture.identity, "123456")?.actorId)
             fun route(actor: String, group: Boolean = false) = MessageRoute(
                 "qq", if (group) "group:44" else "private:$actor", "123456", actor, fixture.identity,
                 if (group) PlatformMessageScene.GROUP else PlatformMessageScene.PRIVATE,
             )
-            assertTrue(sink.accept(fixture.envelope(route("222"), "denied", "DENIED")) is PlatformInboundResult.Rejected)
-            val state = requireNotNull(updated.await())
-            assertEquals(listOf("222"), state.observedPrivateRoutes.map { it.actorId })
-            assertTrue(sink.accept(fixture.envelope(route("333", true), "group", "GROUP")) is PlatformInboundResult.Rejected)
-            assertTrue(sink.accept(fixture.envelope(route("123456"), "self", "SELF")) is PlatformInboundResult.Rejected)
-            val backfill = fixture.envelope(route("444"), "history", "HISTORY").copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
-            sink.accept(backfill, PlatformInboundSource.BACKFILL, "invalid")
-            assertEquals(PlatformUiActionResult.Completed, fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "222"))
-            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "333") is PlatformUiActionResult.Rejected)
-            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "444") is PlatformUiActionResult.Rejected)
-            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "123456") is PlatformUiActionResult.Rejected)
-            val reopened = withTimeout(15_000) { states.first { it?.ownerActorId == "222" } }
-            assertEquals(listOf("222"), reopened?.observedPrivateRoutes?.map { it.actorId })
+            val sink = fixture.sink()
+            val current = requireNotNull(policies.read(fixture.identity, "123456"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "123456", current.revision,
+                current.settings.copy(rules = current.settings.rules.copy(whitelistEnabled = false)),
+            ))
+            val owner = fixture.envelope(route("333"), "first", "FIRST_OWNER")
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(owner))
+            val ownerRow = requireNotNull(routes.scopedInbound("qq", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route("333"), false), "first"))
+            assertEquals("main", ownerRow.sessionId)
+            val old = fixture.envelope(route("222"), "old", "OLD_OWNER")
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(old))
+            val oldRow = requireNotNull(routes.scopedInbound("qq", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route("222"), false), "old"))
+            assertTrue(oldRow.sessionId != "main")
+            val malformed = fixture.envelope(route("333").copy(conversationId = "private:222"), "bad", "BAD")
+            assertTrue(sink.accept(malformed) is PlatformInboundResult.Rejected)
+            val group = fixture.envelope(route("333", true), "group", "GROUP")
+            sink.accept(group)
+            val groupRow = routes.scopedInbound("qq", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route("333", true), false), "group")
+            assertTrue(groupRow?.sessionId != "main")
             fixture.restart()
-            val restored = withTimeout(15_000) {
-                fixture.service.platformAccountSettings("main", "qq").first { it?.accountId == "123456" }
-            }
-            assertEquals(listOf("222"), restored?.observedPrivateRoutes?.map { it.actorId })
+            assertEquals("333", routes.getOwnerBinding(fixture.identity, "123456")?.actorId)
+            assertEquals(PlatformInboundResult.Accepted, fixture.sink().accept(
+                fixture.envelope(route("333"), "after-restart", "RESTORED_OWNER"),
+            ))
+            val restored = requireNotNull(routes.scopedInbound("qq", fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route("333"), false), "after-restart"))
+            assertEquals("main", restored.sessionId)
             fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "654321")
             fixture.awaitVerified("654321")
-            val switched = requireNotNull(withTimeout(15_000) {
-                fixture.service.platformAccountSettings("main", "qq").first { it?.accountId == "654321" }
-            })
-            assertTrue(switched.observedPrivateRoutes.isEmpty())
-            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "654321", "222") is PlatformUiActionResult.Rejected)
             assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "222") is PlatformUiActionResult.Rejected)
-            assertTrue(fixture.gateway.requests.isEmpty())
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.bindPlatformOwner("main", fixture.identity, "654321", "222"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.bindPlatformOwner("main", fixture.identity, "654321", null))
+            assertTrue(routes.getOwnerBinding(fixture.identity, "654321")?.ownerBound != true)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun ownerRouteIsResolvedOnlyFromAnAdmittedLivePrivateMessage() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val routes = fixture.database.platformRouteDao()
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision,
+                current.settings.copy(rules = current.settings.rules.copy(blockedPatterns = listOf("BLOCKED"))),
+            ))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.bindPlatformOwner(
+                "main", fixture.identity, "account", "new-owner",
+            ))
+            val route = fixture.route(PlatformMessageScene.PRIVATE, "new-owner")
+            val sink = fixture.sink()
+            val blocked = fixture.envelope(route, "blocked", "BLOCKED")
+            assertTrue(sink.accept(blocked) is PlatformInboundResult.Rejected)
+            val backfill = fixture.envelope(route, "backfill", "BACKFILL")
+                .copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
+            assertTrue(sink.accept(backfill, PlatformInboundSource.BACKFILL, "invalid") is PlatformInboundResult.Rejected)
+            assertEquals("", routes.getOwnerBinding(fixture.identity, "account")?.conversationId)
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(route, "live", "LIVE")))
+            assertEquals(route.conversationId, routes.getOwnerBinding(fixture.identity, "account")?.conversationId)
+            val policy = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", policy.revision, policy.settings.copy(type = PlatformAccountType.SHARED),
+            ))
+            assertTrue(routes.getOwnerBinding(fixture.identity, "account")?.ownerBound != true)
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "account", "another") is PlatformUiActionResult.Rejected)
+            val shared = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", shared.revision, shared.settings.copy(type = PlatformAccountType.BOT),
+            ))
+            assertTrue(routes.getOwnerBinding(fixture.identity, "account")?.ownerBound != true)
         } finally {
             fixture.close()
         }
@@ -249,22 +300,8 @@ class T04PlatformHostTest {
             val routes = fixture.database.platformRouteDao()
             assertNull(routes.scopedInbound("qq", fixture.identity.instanceId,
                 platformConversationScopeId(fixture.identity, route("222"), false), "denied"))
-            val observed = requireNotNull(routes.observedActors("qq", fixture.identity.instanceId, "123456").singleOrNull { it.actorId == "222" })
-            val minimal = AgentMessageJson.decode(Json.parseToJsonElement(observed.routeJson).jsonObject)
-            assertNull(minimal.messageId)
-            assertTrue(minimal.segments.isEmpty())
-            assertNull(minimal.reference)
             assertTrue(fixture.gateway.requests.isEmpty())
             assertTrue(fixture.service.listQqObservedUsers("not-main") is QqDirectoryResult.Failed)
-            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "123456", "333") is PlatformUiActionResult.Rejected)
-
-            val oldPrivate = route("777")
-            routes.observeActor(com.elymbot.android.data.PlatformObservedActorEntity(
-                "qq", fixture.identity.instanceId, "123456", "777",
-                AgentMessageJson.encode(AgentMessage(origin = oldPrivate, segments = emptyList())).toString(),
-            ))
-            assertEquals(setOf("111", "222", "777"), ids(fixture.service.listQqFriends("main")))
-
             fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "654321")
             fixture.awaitVerified("654321")
             assertTrue(ids(fixture.service.listQqObservedUsers("main")).isEmpty())
@@ -293,14 +330,6 @@ class T04PlatformHostTest {
             val binding = requireNotNull(dao.getOwnerBinding(fixture.identity, "account"))
             dao.deleteOwnerBinding(binding)
             val originalRoute = fixture.route(PlatformMessageScene.PRIVATE, "owner")
-            val replacementRoute = fixture.route(PlatformMessageScene.PRIVATE, "replacement")
-            for (route in listOf(originalRoute, replacementRoute)) {
-                val actor = requireNotNull(route.actorId)
-                val encoded = AgentMessageJson.encode(AgentMessage("observed-$actor", origin = route, segments = emptyList()))
-                dao.observeActor(PlatformObservedActorEntity(
-                    fixture.identity.pluginId, fixture.identity.instanceId, "account", actor, encoded.toString(),
-                ))
-            }
             assertEquals(PlatformUiActionResult.Completed,
                 fixture.service.bindPlatformOwner("main", fixture.identity, "account", "owner"))
             assertEquals(PlatformUiActionResult.Completed,

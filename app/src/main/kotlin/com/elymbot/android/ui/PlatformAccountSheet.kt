@@ -3,18 +3,26 @@
 package com.elymbot.android.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -192,46 +200,53 @@ internal fun AccountEditor(page: AccountPage, live: PlatformAccountUiState, pers
                 QqAccountPause(live.hostingPausedUntil, pause)
             }
         }
-        AccountPage.Owner -> key(live.installation, account) {
-            var binding by remember { mutableStateOf<String?>(null) }
-            var picking by remember { mutableStateOf(false) }
+        AccountPage.Owner -> if (settings.type == PlatformAccountType.BOT) key(live.installation, account) {
             val owner = live.ownerActorId
+            val qq = plugin == QqPluginId
+            var input by remember(owner) { mutableStateOf("") }
+            var confirmUnbind by remember(owner) { mutableStateOf(false) }
+            val trimmed = input.trim()
+            val normalized = normalizePlatformOwnerId(plugin, account, input)
+            val canSubmit = !busy && account != null && normalized != null && normalized != owner
+            val invalid = trimmed.isNotEmpty() && normalized == null
+            val fieldLabel = stringResource(if (qq) R.string.pa_owner_qq_id else R.string.pa_owner_user_id)
             Section(stringResource(R.string.pa_bot_login)) {
                 ListRow(name, R.drawable.elym_plugin, {}, subtitle = live.editingAccountId ?: stringResource(R.string.pa_signed_out), trailing = false)
             }
             Section(stringResource(if (owner != null) R.string.pa_bound else R.string.pa_personal)) {
                 ListRow(owner ?: stringResource(R.string.pa_unbound), R.drawable.elym_person, {}, trailing = false)
-                FlowRow(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Action(stringResource(if (owner == null) R.string.pa_bind_owner else R.string.pa_replace), { picking = true }, true, enabled = !busy && account != null)
-                    if (owner != null) Action(stringResource(R.string.pa_unbind), { binding = "" }, enabled = !busy && account != null)
-                }
-            }
-            val candidates = remember(live.installation, account, owner, live.observedPrivateRoutes) {
-                live.observedPrivateRoutes.asSequence().filter {
-                    account != null && it.scene == PlatformMessageScene.PRIVATE &&
-                        it.accountId == account && it.installationIdentity == live.installation
-                }.mapNotNull { it.actorId }.filter { it.isNotBlank() && it != owner && it != account }.distinct().toList()
-            }
-            if (picking) Sheet(stringResource(R.string.pa_bind_owner), { picking = false }, opaque = true) {
-                var query by remember { mutableStateOf("") }
-                Field(stringResource(R.string.pa_search), query, { query = it })
-                val actors = candidates.filter { it.contains(query.trim(), ignoreCase = true) }
-                if (actors.isEmpty()) {
-                    Text(stringResource(if (query.isBlank()) R.string.pa_no_owner else R.string.pa_owner_no_match), color = Muted)
-                }
-                actors.forEach { actor ->
-                    key(actor) {
-                        ListRow(actor, R.drawable.elym_person, { picking = false; binding = actor })
+                HorizontalDivider(color = Line)
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OwnerIdField(
+                        label = fieldLabel,
+                        value = input,
+                        onChange = { input = it },
+                        numeric = qq,
+                        enabled = !busy && account != null,
+                        onDone = { if (canSubmit) bind(normalized) },
+                    )
+                    if (invalid) Text(stringResource(R.string.elym_invalid_input), color = Danger, fontSize = 12.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Action(
+                            stringResource(if (owner == null) R.string.pa_bind_owner else R.string.pa_replace),
+                            { if (canSubmit) bind(normalized) },
+                            primary = true,
+                            enabled = canSubmit,
+                        )
+                        if (owner != null) {
+                            Action(
+                                stringResource(R.string.pa_unbind),
+                                { confirmUnbind = true },
+                                enabled = !busy && account != null,
+                            )
+                        }
                     }
                 }
             }
-            binding?.takeIf { it.isBlank() || it in candidates }?.let { actor ->
-                val (action, message) = when {
-                    actor.isBlank() -> R.string.pa_unbind to stringResource(R.string.pa_unbind_warning)
-                    owner != null -> R.string.pa_replace to stringResource(R.string.pa_replace_warning, actor)
-                    else -> R.string.pa_bind_owner to stringResource(R.string.pa_bind_warning, actor)
+            if (confirmUnbind && owner != null && account != null) {
+                AccountConfirmation(R.string.pa_unbind, stringResource(R.string.pa_unbind_warning), { confirmUnbind = false }) {
+                    bind(null)
                 }
-                AccountConfirmation(action, message, { binding = null }) { bind(actor.ifBlank { null }) }
             }
         }
         AccountPage.Public -> {
@@ -257,6 +272,44 @@ private fun AccountConfirmation(
         confirmLabel = stringResource(confirmLabel), onConfirm = { dismiss(); apply() }, confirmDanger = true,
         dismissLabel = stringResource(R.string.elym_cancel), onDismissAction = dismiss,
     )
+}
+
+@Composable
+private fun OwnerIdField(
+    label: String,
+    value: String,
+    onChange: (String) -> Unit,
+    numeric: Boolean,
+    enabled: Boolean,
+    onDone: () -> Unit,
+) {
+    val shape = RoundedCornerShape(11.dp)
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Text(label, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        BasicTextField(
+            value = value,
+            onValueChange = onChange,
+            enabled = enabled,
+            singleLine = true,
+            textStyle = TextStyle(color = if (enabled) Ink else Muted, fontSize = 16.sp, lineHeight = 21.sp),
+            cursorBrush = SolidColor(Accent),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            modifier = Modifier.fillMaxWidth().semanticsLabel(label),
+            decorationBox = { field ->
+                Box(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .background(PaperTop, shape).border(1.dp, Line, shape).padding(11.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    field()
+                }
+            },
+        )
+    }
 }
 
 @Composable

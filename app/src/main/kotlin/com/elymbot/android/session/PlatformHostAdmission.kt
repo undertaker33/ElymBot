@@ -31,8 +31,13 @@ internal class PlatformHostAdmission(
             message.origin.channelId != handle.platformId || message.origin.installationIdentity != identity
         ) return null
         val policy = policies.read(identity, account) ?: return null
-        val owner = database.platformRouteDao().getOwnerBinding(identity, account)
-            ?.verifiedOwnerIdentity(identity, runtime, active(identity), handle.platformId)
+        val binding = database.platformRouteDao().getOwnerBinding(identity, account)
+        val owner = binding?.let { row ->
+            row.verifiedOwnerIdentity(identity, runtime, active(identity), handle.platformId)?.takeIf {
+                message.origin.scene != PlatformMessageScene.PRIVATE || row.conversationId.isEmpty() ||
+                    row.conversationId == message.origin.conversationId
+            }
+        }
         val reference = message.reference
         val parent = reference?.let {
             val row = database.platformRouteDao().confirmedReplySource(

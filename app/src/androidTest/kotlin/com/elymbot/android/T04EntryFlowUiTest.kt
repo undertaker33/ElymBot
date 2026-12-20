@@ -42,7 +42,7 @@ class T04EntryFlowUiTest {
     fun platformRequiresSelectionBeforeStartAndPluginDetailsReadBackSamePolicy() {
         val live = MutableStateFlow(PlatformAccountUiState(
             install, null, PlatformRuntimeState(PlatformRuntimePhase.STOPPED),
-            PlatformCapabilities(accountTypes = PlatformAccountType.entries.toSet()), null, null, emptyList(),
+            PlatformCapabilities(accountTypes = PlatformAccountType.entries.toSet()), null, null,
         ))
         val plugin = InstalledPluginSummary(install.pluginId, "publisher", "1.0.0", true, PluginRuntimeAvailability.Active, false)
         val management = PluginManagementState(

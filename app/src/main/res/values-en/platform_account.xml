@@ -12,12 +12,8 @@
     <string name="pa_switch_type">Switch account type</string>
     <string name="pa_owner">My account</string>
     <string name="pa_unbind">Unlink</string>
-    <string name="pa_no_owner">No eligible private contacts</string>
-    <string name="pa_bind">Bind %1$s</string>
     <string name="pa_bind_owner">Link my account</string>
-    <string name="pa_bind_warning">Private messages from %1$s will be recognized as messages from the owner.</string>
     <string name="pa_unbind_warning">Private messages from the previously linked account will no longer be recognized as messages from the owner.</string>
-    <string name="pa_replace_warning">This replaces the current link. Private messages from %1$s will be recognized as messages from the owner. Messages from the previous account will lose that status.</string>
     <string name="pa_persona">Account persona</string>
     <string name="pa_follow">Follow main session</string>
     <string name="pa_public">Public replies</string>
@@ -82,8 +78,8 @@
     <string name="pa_bound">Linked account</string>
     <string name="pa_personal">Personal account</string>
     <string name="pa_replace">Change account</string>
-    <string name="pa_owner_no_match">No matching private contacts</string>
-    <string name="pa_search">Search private contacts</string>
+    <string name="pa_owner_qq_id">QQ number</string>
+    <string name="pa_owner_user_id">User ID</string>
     <string name="pa_auto">Auto-replies</string>
     <string name="pa_active">Auto-replies on</string>
     <string name="pa_idle">Auto-replies off</string>
@@ -137,4 +133,5 @@
         <item quantity="one">%1$d platform</item>
         <item quantity="other">%1$d platforms</item>
     </plurals>
+    <string name="pa_owner_operation_failed">Owner binding operation failed</string>
 </resources>

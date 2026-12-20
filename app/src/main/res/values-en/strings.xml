@@ -205,12 +205,6 @@
     <string name="elym_qq_reconnect">Reconnect</string>
     <string name="elym_qq_logout_effect">Signing out ends the current session and prevents automatic sign-in.</string>
     <string name="elym_qq_logout">Sign out</string>
-    <string name="elym_qq_binding">Main conversation direct chat</string>
-    <string name="elym_qq_binding_values">Signed-in account %1$s · Direct chat with %2$s</string>
-    <string name="elym_qq_binding_inactive">Binding inactive for the current plugin instance</string>
-    <string name="elym_qq_bind">Bind a direct chat</string>
-    <string name="elym_qq_unbind">Unbind direct chat</string>
-    <string name="elym_qq_binding_user">QQ number of the direct chat contact</string>
     <string name="elym_qq_invalid_binding">Could not bind this direct chat</string>
     <string name="elym_qq_settings_unavailable">Connection rules unavailable</string>
     <string name="elym_qq_settings_conflict">Connection rules have changed</string>
@@ -318,7 +312,6 @@
     <string name="elym_duration_minutes">%1$s min</string>
     <string name="elym_help_open">%1$s help</string>
     <string name="elym_help_got_it">Got it</string>
-    <string name="elym_help_owner_binding">When bound, direct messages between this account and the selected contact join the main App conversation with shared history and persona.\n\nOther direct chats and group chats stay isolated and read-only inside the App.</string>
     <string name="elym_help_cmd_admin">When enabled, only users in the Administrators list can run slash commands on the platform.\n\nWhen disabled, allowlisted users can run regular commands; /op, /deop, /wl, and /dwl always require an administrator.</string>
     <string name="elym_help_cmd_deny">Permission denial notices apply only to commands from admitted messages.</string>
     <string name="elym_help_ignore_self">Ignores messages sent by the signed-in account itself to avoid reply loops.</string>

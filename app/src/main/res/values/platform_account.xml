@@ -12,12 +12,8 @@
     <string name="pa_switch_type">切换账号类型</string>
     <string name="pa_owner">我的账号</string>
     <string name="pa_unbind">解除绑定</string>
-    <string name="pa_no_owner">暂无可绑定的私聊用户</string>
-    <string name="pa_bind">绑定 %1$s</string>
     <string name="pa_bind_owner">绑定我的账号</string>
-    <string name="pa_bind_warning">绑定后，来自个人账号 %1$s 的私聊将被识别为主人消息。</string>
     <string name="pa_unbind_warning">解除绑定后，原个人账号的私聊将不再被识别为主人消息。</string>
-    <string name="pa_replace_warning">换绑后，原绑定失效。原个人账号的私聊将不再被识别为主人消息，来自 %1$s 的私聊将被识别为主人消息。</string>
     <string name="pa_persona">账号人格</string>
     <string name="pa_follow">跟随主会话</string>
     <string name="pa_public">公开回复</string>
@@ -82,8 +78,8 @@
     <string name="pa_bound">已绑定账号</string>
     <string name="pa_personal">个人账号</string>
     <string name="pa_replace">更换账号</string>
-    <string name="pa_owner_no_match">没有匹配的私聊账号</string>
-    <string name="pa_search">搜索私聊账号</string>
+    <string name="pa_owner_qq_id">QQ 号码</string>
+    <string name="pa_owner_user_id">用户 ID</string>
     <string name="pa_auto">自动回复</string>
     <string name="pa_active">自动回复已开启</string>
     <string name="pa_idle">自动回复已关闭</string>
@@ -135,4 +131,5 @@
     <plurals name="pa_platform_count">
         <item quantity="other">%1$d 个平台</item>
     </plurals>
+    <string name="pa_owner_operation_failed">主人绑定操作失败</string>
 </resources>

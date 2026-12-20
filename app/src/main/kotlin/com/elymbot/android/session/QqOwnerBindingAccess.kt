@@ -69,3 +69,11 @@ internal fun hasStaleAutomaticOwnerGrant(
             it.accountId == accountId && it.actorId == actorId && it.conversationId == conversationId
     }
 }
+
+/** Normalize a user-entered stable owner ID for the selected platform. */
+internal fun normalizePlatformOwnerId(plugin: String, accountId: String?, input: String): String? {
+    val id = input.trim()
+    if (id.isEmpty() || id == accountId || id.any { it.isWhitespace() || it.isISOControl() }) return null
+    if (plugin == "qq" && !Regex("[1-9][0-9]{0,19}").matches(id)) return null
+    return id
+}

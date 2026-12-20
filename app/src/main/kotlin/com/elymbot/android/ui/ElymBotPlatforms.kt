@@ -923,7 +923,14 @@ internal fun QqPlatformPage(
             Reason.ACCESS_DENIED -> stringResource(R.string.elym_qq_login_access_denied)
             Reason.REJECTED -> stringResource(R.string.elym_qq_login_request_rejected)
             Reason.UNKNOWN -> stringResource(R.string.elym_qq_login_outcome_unknown)
-            null -> stringResource(if (rejected.reason == PlatformUiFailure.InvalidBinding) R.string.qq_type_required else rejected.reason.label)
+            null -> stringResource(
+                when {
+                    page == AccountPage.Owner -> R.string.pa_owner_operation_failed
+                    rejected.reason != PlatformUiFailure.InvalidBinding -> rejected.reason.label
+                    settings == null -> R.string.qq_type_required
+                    else -> rejected.reason.label
+                },
+            )
         }
         ElymDialog(
             onDismissRequest = { failure = null },

@@ -218,3 +218,17 @@
 魅族 20 Pro、Android 16，新建独立临时用户，仅为该用户关闭自动旋转并固定竖屏。普通 Debug 与仪器包 SHA-256 前缀分别为 2DC51F9062D9、EF55EB40C0FD。按 W10 分用户仪器命令运行 com.elymbot.android.session.T04PlatformHostTest，23/23，无跳过。
 
 qqHostingSwitchPersistsAndDiscardsPendingWait 从共享账号初始关闭状态启用等待后回复。首条消息创建等待，关闭自动回复后等待起点清空、待处理记录变为 STALE。重启宿主后开关仍关闭，等待策略和 10 分钟时长保持。结合既有暂停和恢复测试，旧消息不补答，账号临时暂停与自动回复策略独立。T04.09 本轮增补在合成宿主范围通过，未以真实账号或真实网络收发验证。
+
+
+## 2026-12-20 · T04.07、T04.10、T04.23 直接绑定主人
+
+按[用户增补](../T04-多平台接入与联网能力.md#2026-12-20-用户增补--直接绑定主人)，App 在已登录的 Bot 专属账号下直接写入主人用户 ID。移除主人私聊候选的采集、观察、查询、旧绑定接口和对应确认流程。保留白名单目录。Room 21 → 22 只删除绑定候选表，保留主人绑定与目录数据。
+
+QQ 绑定时即可确定私聊目标。通用平台由已绑定用户的合规实时私聊补齐实际会话标识，不使用被拒消息或历史补拉。换绑、解绑和切回共享账号撤销旧主人权限。绑定与账号设置变更按平台串行处理，群聊继续隔离。
+
+### 验证与审查
+
+- 删除旧入口后首次编译发现两个仍有调用的 QQ 契约导入缺失，恢复后复编通过。
+- `.\gradlew.bat :app:testDebugUnitTest --tests "*PlatformAdmissionPolicyTest" --tests "*QqPlatformSettingsProjectionTest" --tests "*ScheduledTaskRoutePolicyTest" :app:assembleDebug :app:assembleDebugAndroidTest --offline --console=plain`。JVM 10/10 通过，无跳过。Debug 与仪器包构建成功。
+- Terra XHigh 审查界面，统一 QQ 输入校验并修正失败反馈。Helium High 复审宿主改动，已处理账号类型切换与绑定竞争、拒绝消息写入原会话的问题。撤销工具权限后若本地保存中断，可能需要重新设置授权。
+- 设备合成验证见 [W09](W09-通用界面与交互-feedback.md)。未恢复真实 QQ 联验。

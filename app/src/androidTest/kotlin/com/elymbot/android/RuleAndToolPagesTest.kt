@@ -46,7 +46,7 @@ class RuleAndToolPagesTest {
             ToolInstallationIdentity(QqPluginId, "fixture-install"), "9000",
             PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "9000"),
             PlatformCapabilities(accountTypes = PlatformAccountType.entries.toSet()),
-            PlatformAccountPolicySnapshot(1, policy), null, emptyList(),
+            PlatformAccountPolicySnapshot(1, policy), null,
         )
         val scope = ToolPermissionAccountScope(QqPluginId, account.installation.instanceId, "9000")
         val tools = mutableStateOf(false)

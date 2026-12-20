@@ -57,12 +57,6 @@
     <string name="elym_qq_reconnect">重新连接</string>
     <string name="elym_qq_logout_effect">退出后将停止当前会话，不再自动登录。</string>
     <string name="elym_qq_logout">退出登录</string>
-    <string name="elym_qq_binding">主会话私聊绑定</string>
-    <string name="elym_qq_binding_values">登录账号 %1$s · 私聊对方 %2$s</string>
-    <string name="elym_qq_binding_inactive">当前插件实例未绑定</string>
-    <string name="elym_qq_bind">绑定指定私聊</string>
-    <string name="elym_qq_unbind">解除私聊绑定</string>
-    <string name="elym_qq_binding_user">私聊对方 QQ 号码</string>
     <string name="elym_qq_invalid_binding">无法绑定此私聊</string>
     <string name="elym_qq_settings_unavailable">接入规则不可用</string>
     <string name="elym_qq_settings_conflict">接入规则已变更</string>
@@ -170,7 +164,6 @@
     <string name="elym_duration_minutes">%1$s 分钟</string>
     <string name="elym_help_open">%1$s 说明</string>
     <string name="elym_help_got_it">知道了</string>
-    <string name="elym_help_owner_binding">绑定后，当前平台账号与指定联系人的私聊会直接接入 App 全局主会话，共享同一段上下文与人格。\n\n其他未绑定的私聊和群聊会按会话自动隔离，在 App 内仅作只读查看。</string>
     <string name="elym_help_cmd_admin">开启后，只有「管理员」名单中的用户才能在平台内执行斜杠命令。\n\n关闭时，通过白名单的普通用户也可使用普通命令；/op、/deop、/wl、/dwl 始终仅限管理员执行。</string>
     <string name="elym_help_cmd_deny">仅对已获准的消息发送命令权限拒绝提示。</string>
     <string name="elym_help_ignore_self">忽略机器人当前登录账号自己发出的消息，防止自己回复自己导致循环。</string>

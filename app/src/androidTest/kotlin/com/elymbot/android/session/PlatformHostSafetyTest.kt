@@ -42,10 +42,6 @@ import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.QqPlatformSettings
-import com.elymbot.core.contract.QqPlatformSettingsHandle
-import com.elymbot.core.contract.QqPlatformSettingsRejection
-import com.elymbot.core.contract.QqPlatformSettingsSnapshot
-import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
 import com.elymbot.core.contract.SlashCommandParser
 import com.elymbot.core.contract.ToolSource
 import com.elymbot.core.contract.ToolInstallationIdentity
@@ -129,98 +125,6 @@ class PlatformHostSafetyTest {
         assertTrue(messageReferenceMatchesTarget(MessageReference(target, "remote-message"), target))
         assertFalse(messageReferenceMatchesTarget(MessageReference(origin, "remote-message"), target))
         assertTrue(messageReferenceMatchesTarget(MessageReference(target, "public-reference"), null, target))
-    }
-
-    @Test
-    fun ownerBindingCancellationAfterSettingsPersistRemovesOnlyAppGrant() = runBlocking {
-        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        val assetsRoot = File(context.cacheDir, "platform-owner-safety-${System.nanoTime()}")
-        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
-        repository.initialize()
-        val serviceJob = SupervisorJob()
-        val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
-        val service = ElymBotSessionService(
-            context = context,
-            repository = repository,
-            connectionProvider = RoomModelServiceConnectionProvider(repository),
-            modelGateway = UnusedModelGateway,
-            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
-            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
-            scope = serviceScope,
-        )
-        val settings = PersistThenCancelSettingsHandle()
-
-        try {
-            try {
-                service.persistOwnerBinding(
-                    identity = ToolInstallationIdentity("qq", "instance-1"),
-                    accountId = "bot-account",
-                    userId = "owner-user",
-                    settingsHandle = settings,
-                )
-                fail("Expected cancellation after the plugin published its first settings write")
-            } catch (_: CancellationException) {
-                // The host must reconcile the plugin's actual durable state before retiring its pending marker.
-            }
-
-            assertTrue(settings.settings.value.settings.allowedPrivateUserIds.isEmpty())
-            assertEquals(null, database.platformRouteDao().getOwnerBinding("qq", "instance-1", "bot-account"))
-        } finally {
-            withContext(NonCancellable) {
-                serviceJob.cancelAndJoin()
-                database.close()
-                assetsRoot.deleteRecursively()
-            }
-        }
-    }
-
-    @Test
-    fun uncertainOwnerGrantCompensationKeepsThePendingFailClosedMarker() = runBlocking {
-        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        val assetsRoot = File(context.cacheDir, "platform-owner-fail-closed-${System.nanoTime()}")
-        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
-        repository.initialize()
-        val serviceJob = SupervisorJob()
-        val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
-        val service = ElymBotSessionService(
-            context = context,
-            repository = repository,
-            connectionProvider = RoomModelServiceConnectionProvider(repository),
-            modelGateway = UnusedModelGateway,
-            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
-            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
-            scope = serviceScope,
-        )
-        val settings = PersistThenCancelSettingsHandle(rejectCompensation = true)
-
-        try {
-            try {
-                service.persistOwnerBinding(
-                    identity = ToolInstallationIdentity("qq", "instance-1"),
-                    accountId = "bot-account",
-                    userId = "owner-user",
-                    settingsHandle = settings,
-                )
-                fail("Expected cancellation after the plugin published its first settings write")
-            } catch (_: CancellationException) {
-                // An uncertain settings write keeps the host-owned grant provenance for fail-closed checks.
-            }
-
-            assertTrue("The uncertain permission remains in plugin state", "owner-user" in settings.settings.value.settings.allowedPrivateUserIds)
-            val binding = database.platformRouteDao().getOwnerBinding("qq", "instance-1", "bot-account")
-            assertFalse(binding?.ownerBound ?: true)
-            assertTrue(binding?.autoGrantedPrivatePermission ?: false)
-        } finally {
-            withContext(NonCancellable) {
-                serviceJob.cancelAndJoin()
-                database.close()
-                assetsRoot.deleteRecursively()
-            }
-        }
     }
 
     @Test
@@ -883,36 +787,6 @@ class PlatformHostSafetyTest {
             receivedAtEpochMillis = receivedAt,
             updatedAtEpochMillis = receivedAt,
         )
-
-    private class PersistThenCancelSettingsHandle(
-        private val rejectCompensation: Boolean = false,
-    ) : QqPlatformSettingsHandle {
-        private val mutableSettings = MutableStateFlow(QqPlatformSettingsSnapshot(0, QqPlatformSettings()))
-        override val settings = mutableSettings.asStateFlow()
-        override val toolSources: List<ToolSource> = emptyList()
-        private var cancelAfterFirstWrite = true
-
-        override suspend fun updateSettings(
-            expectedRevision: Long,
-            settings: QqPlatformSettings,
-        ): QqPlatformSettingsUpdateResult {
-            val current = mutableSettings.value
-            if (current.revision != expectedRevision) return QqPlatformSettingsUpdateResult.Conflict(current)
-            if (cancelAfterFirstWrite) {
-                cancelAfterFirstWrite = false
-                mutableSettings.value = QqPlatformSettingsSnapshot(current.revision + 1, settings)
-                throw CancellationException("Plugin published settings before returning Saved")
-            }
-            if (rejectCompensation) {
-                return QqPlatformSettingsUpdateResult.Rejected(QqPlatformSettingsRejection.STORE_UNAVAILABLE)
-            }
-            val saved = QqPlatformSettingsSnapshot(current.revision + 1, settings)
-            mutableSettings.value = saved
-            return QqPlatformSettingsUpdateResult.Saved(saved)
-        }
-
-        override fun close() = Unit
-    }
 
     private class RecordingPlatformHandle(
         private val bytes: ByteArray,

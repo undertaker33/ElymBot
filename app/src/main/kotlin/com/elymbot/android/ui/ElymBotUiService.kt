@@ -187,13 +187,6 @@ interface ElymBotUiService {
         PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
     suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-    suspend fun bindQqOwnerPrivate(
-        sessionId: String,
-        accountId: String,
-        userId: String,
-    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-    suspend fun unbindQqOwnerPrivate(sessionId: String): PlatformUiActionResult =
-        PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
     suspend fun updateQqPlatformSettings(
         sessionId: String,
         expectedRevision: Long,
@@ -244,7 +237,6 @@ data class PlatformAccountUiState(
     val capabilities: PlatformCapabilities,
     val policy: PlatformAccountPolicySnapshot?,
     val ownerActorId: String?,
-    val observedPrivateRoutes: List<MessageRoute>,
     val editingAccountId: String? = accountId,
     val hostingPausedUntil: Long? = null,
 ) {

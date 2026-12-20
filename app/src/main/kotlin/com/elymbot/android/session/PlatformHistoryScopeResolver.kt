@@ -29,6 +29,7 @@ internal class PlatformHistoryScopeResolver(
         val routes = database.platformRouteDao()
         val owner = routes.getOwnerBinding(identity, account)
             ?.verifiedOwnerIdentity(identity, before, true, channel)
+            ?.takeIf { policy.settings.type == PlatformAccountType.BOT }
         val scopes = mutableListOf<PlatformHistoryScope>()
         suspend fun add(route: MessageRoute, visibility: PlatformHistoryVisibility) {
             val group = visibility == PlatformHistoryVisibility.GROUP_PUBLIC
@@ -46,8 +47,10 @@ internal class PlatformHistoryScopeResolver(
         val main = database.conversationDao().getMain()
         if (owner != null && main?.id == "main" && main.kind == "MAIN" && database.conversationDao().countMain() == 1) {
             val binding = routes.getOwnerBinding(identity, account) ?: return closed
-            add(MessageRoute(channel, binding.conversationId, account, owner.actorId, identity, PlatformMessageScene.PRIVATE),
-                PlatformHistoryVisibility.PRIVATE)
+            if (binding.conversationId.isNotBlank()) {
+                add(MessageRoute(channel, binding.conversationId, account, owner.actorId, identity, PlatformMessageScene.PRIVATE),
+                    PlatformHistoryVisibility.PRIVATE)
+            }
         }
         val bindings = routes.dedicatedHistoryBindings(identity.pluginId, identity.instanceId, channel, account)
         for (binding in bindings) {

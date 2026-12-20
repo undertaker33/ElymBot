@@ -27,7 +27,7 @@ class PlatformAdmissionPolicyTest {
             scenes = PlatformMessageScene.entries.associateWith { PlatformSceneCapability(receive = true) },
             identifiesHumanMessages = true,
         ),
-        PlatformAccountType.SHARED,
+        PlatformAccountType.BOT,
         PlatformOwnerIdentity(installation, "account", "owner"),
     )
     private val rules = PlatformAdmissionRules(
@@ -56,7 +56,12 @@ class PlatformAdmissionPolicyTest {
         assertFalse(adminResult.useMainSession)
         val group = owner.copy(origin = route(PlatformMessageScene.GROUP, "owner"),
             segments = listOf(AgentMessageSegment.Mention("account")))
-        assertFalse(platformAdmission(facts, rules, group, PlatformMessageAuthorship.OTHER).useMainSession)
+        val groupDecision = platformAdmission(facts, rules, group, PlatformMessageAuthorship.OTHER)
+        assertFalse(groupDecision.useMainSession)
+        assertEquals(PlatformActorKind.OTHER, groupDecision.actor)
+        val shared = platformAdmission(facts.copy(accountType = PlatformAccountType.SHARED), rules, owner, PlatformMessageAuthorship.OTHER)
+        assertEquals(PlatformActorKind.OTHER, shared.actor)
+        assertFalse(shared.useMainSession)
         val changed = facts.copy(runtime = facts.runtime.copy(accountId = "new"))
         assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(changed, rules, owner, PlatformMessageAuthorship.OTHER).action)
         val reinstalled = facts.copy(installation = ToolInstallationIdentity("platform", "install-2"))

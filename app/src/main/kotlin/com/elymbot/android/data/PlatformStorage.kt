@@ -80,12 +80,6 @@ data class PlatformRateStateEntity(
     val pluginId: String, val installationInstanceId: String, val accountId: String, val scopeId: String, val stateJson: String,
 )
 
-@Entity(tableName = "platform_observed_actors", primaryKeys = ["pluginId", "installationInstanceId", "accountId", "actorId"])
-data class PlatformObservedActorEntity(
-    val pluginId: String, val installationInstanceId: String, val accountId: String,
-    val actorId: String, val routeJson: String,
-)
-
 /** Stable inbound idempotency record and durable queue for accepted platform messages. */
 @Entity(
     tableName = "platform_inbound_inbox",
@@ -279,15 +273,6 @@ interface PlatformRouteDao {
     @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance " +
         "AND accountId = :account AND processing = 'TRIGGER_AGENT' AND status IN ('QUEUED', 'RUNNING', 'RATE_STASHED')")
     suspend fun accountPendingAutomatic(plugin: String, instance: String, account: String): List<PlatformInboundInboxEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun observeActor(actor: PlatformObservedActorEntity)
-
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun observeActorIfMissing(actor: PlatformObservedActorEntity): Long
-
-    @Query("SELECT * FROM platform_observed_actors WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account ORDER BY actorId")
-    suspend fun observedActors(plugin: String, instance: String, account: String): List<PlatformObservedActorEntity>
 
     @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance AND routeScopeId = :scope AND messageId = :message LIMIT 1")
     suspend fun scopedInbound(plugin: String, instance: String, scope: String, message: String): PlatformInboundInboxEntity?

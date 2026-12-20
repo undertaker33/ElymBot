@@ -145,7 +145,8 @@ internal fun platformAdmission(
             PlatformActorKind.HUMAN
         self -> PlatformActorKind.UNVERIFIED_SELF
         authorship != PlatformMessageAuthorship.OTHER -> return reject
-        facts.owner?.let { it.installation == facts.installation && it.accountId == account && it.actorId == actor } == true ->
+        facts.accountType == PlatformAccountType.BOT && route.scene != PlatformMessageScene.GROUP &&
+            facts.owner?.let { it.installation == facts.installation && it.accountId == account && it.actorId == actor } == true ->
             PlatformActorKind.OWNER
         actor in rules.administrators -> PlatformActorKind.ADMINISTRATOR
         else -> PlatformActorKind.OTHER

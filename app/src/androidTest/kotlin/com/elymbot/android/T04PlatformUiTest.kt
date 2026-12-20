@@ -43,13 +43,14 @@ class T04PlatformUiTest {
         rules = PlatformAdmissionRules(users = setOf("contact-a"), groups = setOf("group:b")),
     )
     private val saved = mutableListOf<Pair<PlatformAccountSettings, Boolean>>()
+    private val ownerBindings = mutableListOf<String?>()
 
-    private fun account(types: Set<PlatformAccountType>) {
+    private fun account(types: Set<PlatformAccountType>): MutableStateFlow<PlatformAccountUiState> {
         val state = MutableStateFlow(PlatformAccountUiState(
             installation, "account",
             PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"),
             PlatformCapabilities(types, mapOf(PlatformMessageScene.COMMENT to PlatformSceneCapability(send = true))),
-            PlatformAccountPolicySnapshot(7, settings), "owner", emptyList(),
+            PlatformAccountPolicySnapshot(7, settings), "owner",
         ))
         render { origin ->
             val model = remember {
@@ -68,10 +69,19 @@ class T04PlatformUiTest {
                         state.value = state.value.copy(policy = PlatformAccountPolicySnapshot(8, effective))
                         return PlatformUiActionResult.Completed
                     }
+                    override suspend fun bindPlatformOwner(
+                        sessionId: String, installation: ToolInstallationIdentity, accountId: String, actorId: String?,
+                    ): PlatformUiActionResult {
+                        check(installation == state.value.installation && accountId == "account")
+                        ownerBindings += actorId
+                        state.value = state.value.copy(ownerActorId = actorId)
+                        return PlatformUiActionResult.Completed
+                    }
                 })
             }
             PlatformAccountSheet(model, agent, installation.pluginId) {}
         }
+        return state
     }
 
     @Test
@@ -110,6 +120,50 @@ class T04PlatformUiTest {
         compose.runOnIdle {
             assertEquals(listOf(settings.copy(type = PlatformAccountType.SHARED) to false), saved)
         }
+    }
+
+    @Test
+    fun genericBotOwnerBindingUsesUserIdAndSharedSkipsSeparateBinding() {
+        val state = account(PlatformAccountType.entries.toSet())
+        click(R.string.pa_owner)
+        val field = compose.onNodeWithContentDescription(text(R.string.pa_owner_user_id))
+        field.assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.pa_owner_qq_id)).assertDoesNotExist()
+        compose.onNodeWithText("owner").assertIsDisplayed()
+        field.performTextReplacement("account")
+        compose.onNodeWithText(text(R.string.elym_invalid_input)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.pa_replace)).assertIsNotEnabled()
+        field.performTextReplacement("bad id")
+        compose.onNodeWithText(text(R.string.elym_invalid_input)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.pa_replace)).assertIsNotEnabled()
+        val longId = "u".repeat(160)
+        field.performTextReplacement(longId)
+        compose.onNodeWithText(text(R.string.elym_invalid_input)).assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.pa_replace)).assertIsEnabled()
+        field.performScrollTo().performTextReplacement("user_new-2")
+        compose.onNodeWithText(text(R.string.elym_invalid_input)).assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.pa_replace)).performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithText("user_new-2").assertIsDisplayed()
+        compose.onNodeWithText("owner").assertDoesNotExist()
+        click(R.string.pa_unbind)
+        compose.onNodeWithText(text(R.string.pa_unbind_warning)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.elym_cancel)).performClick()
+        compose.onNodeWithText("user_new-2").assertIsDisplayed()
+        click(R.string.pa_unbind)
+        compose.onNode(
+            hasText(text(R.string.pa_unbind)) and hasClickAction() and
+                hasAnyAncestor(hasAnyDescendant(hasText(text(R.string.pa_unbind_warning)))),
+        ).performClick()
+        compose.onNodeWithText(text(R.string.pa_unbound)).assertIsDisplayed()
+        compose.runOnIdle { assertEquals(listOf("user_new-2", null), ownerBindings) }
+        compose.onNodeWithContentDescription(text(R.string.elym_back)).performClick()
+        compose.runOnIdle {
+            state.value = state.value.copy(
+                policy = PlatformAccountPolicySnapshot(8, settings.copy(type = PlatformAccountType.SHARED)),
+            )
+        }
+        compose.onNodeWithText(text(R.string.pa_current)).assertExists()
+        compose.onNodeWithText(text(R.string.pa_owner)).assertIsNotEnabled()
     }
 
     @Test
