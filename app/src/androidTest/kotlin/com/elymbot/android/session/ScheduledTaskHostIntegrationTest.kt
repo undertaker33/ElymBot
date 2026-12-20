@@ -53,6 +53,13 @@ import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformDeliveryResult
 import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.PlatformAuthenticatedPeerProvider
+import com.elymbot.core.contract.PlatformContextReplyHandle
+import com.elymbot.core.contract.PlatformCapabilities
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformSceneCapability
+import com.elymbot.core.contract.PlatformSegmentType
 import com.elymbot.core.contract.QqPlatformSettingsHandle
 import com.elymbot.core.contract.PersonaPrompt
 import com.elymbot.core.contract.ReadOnlyToolSource
@@ -111,6 +118,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -806,19 +814,28 @@ class ScheduledTaskHostIntegrationTest {
         runNaturalLanguageTaskManagement(useQq = true)
     }
 
-    private suspend fun runNaturalLanguageTaskManagement(useQq: Boolean) {
+    @Test
+    fun pairedWechatUsesRealScheduledTool() = runBlocking {
+        org.junit.Assume.assumeTrue(
+            "Signed release fixtures were not requested",
+            androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("signedPluginFixtures") == "true",
+        )
+        runNaturalLanguageTaskManagement(useQq = true, useWechat = true)
+    }
+
+    private suspend fun runNaturalLanguageTaskManagement(useQq: Boolean, useWechat: Boolean = false) {
         assumeTrue(
             "Run only when the root has injected the signed W05 probe fixture.",
-            InstrumentationRegistry.getArguments().getString("t02ScheduleProbe") == "true",
+            useWechat || InstrumentationRegistry.getArguments().getString("t02ScheduleProbe") == "true",
         )
         val baseContext = InstrumentationRegistry.getInstrumentation().targetContext
         val isolatedFiles = File(baseContext.cacheDir, "t03-natural-task-host-${UUID.randomUUID()}")
         check(isolatedFiles.mkdirs())
         val context = IsolatedPluginContext(baseContext, isolatedFiles)
         val permissionStore = com.elymbot.android.data.AppToolPermissionStore(context)
-        val artifactDirectory = File(baseContext.cacheDir, "t02-scheduled-probe")
-        val packageFile = File(artifactDirectory, "scheduled-tasks-probe.elymbot-plugin")
-        val publisherKeyFile = File(artifactDirectory, "probe-publisher-public.der")
+        val artifactDirectory = File(baseContext.cacheDir, if (useWechat) "signed-plugin-integration" else "t02-scheduled-probe")
+        val packageFile = File(artifactDirectory, if (useWechat) "scheduled-tasks.elymbot-plugin" else "scheduled-tasks-probe.elymbot-plugin")
+        val publisherKeyFile = File(artifactDirectory, if (useWechat) "fixture.der" else "probe-publisher-public.der")
         val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -832,8 +849,24 @@ class ScheduledTaskHostIntegrationTest {
                 allowedPrivateUserIds = setOf("owner"), allowedGroupIds = setOf("group-1"),
             ),
         ))
-        val qqAccess = PlatformMessageNotificationProducerTest.FakePlatformInboundRuntimeAccess(qqIdentity, qqHandle)
-        val qqRoute = MessageRoute("qq", "private:owner", "bot-account", "owner")
+        val wechatHandle = object : PlatformPluginHandle by qqHandle, PlatformAuthenticatedPeerProvider, PlatformContextReplyHandle {
+            override val platformId = "wechat"
+            override val authenticatedPeerId = MutableStateFlow<String?>("owner")
+            override val capabilities = PlatformCapabilities(setOf(PlatformAccountType.BOT), mapOf(
+                PlatformMessageScene.PRIVATE to PlatformSceneCapability(receive = true, send = true, reply = true,
+                    segmentTypes = setOf(PlatformSegmentType.TEXT)),
+            ))
+            override suspend fun sendWithContext(request: PlatformOutboundMessage, contextMessageId: String): PlatformDeliveryResult {
+                check(contextMessageId.startsWith("owner-task-"))
+                return qqHandle.send(request)
+            }
+            override fun close() = Unit
+        }
+        val platformIdentity = if (useWechat) ToolInstallationIdentity("wechat", "owner-wechat-probe") else qqIdentity
+        val platformHandle: PlatformPluginHandle = if (useWechat) wechatHandle else qqHandle
+        val qqAccess = PlatformMessageNotificationProducerTest.FakePlatformInboundRuntimeAccess(platformIdentity, platformHandle)
+        val qqRoute = if (useWechat) MessageRoute("wechat", "owner", "bot-account", "owner", platformIdentity, PlatformMessageScene.PRIVATE)
+            else MessageRoute("qq", "private:owner", "bot-account", "owner")
         val routes = database.platformRouteDao()
         val ownerBinding = com.elymbot.android.data.PlatformOwnerBindingEntity(
             "qq", qqIdentity.instanceId, "qq", "bot-account", "private:owner", "owner",
@@ -860,10 +893,10 @@ class ScheduledTaskHostIntegrationTest {
             val publisherKey = KeyFactory.getInstance("RSA")
                 .generatePublic(X509EncodedKeySpec(publisherKeyFile.readBytes()))
             val expectation = PluginPackageExpectation(
-                publisherId = "synthetic.elymbot.tests",
+                publisherId = if (useWechat) "elymbot" else "synthetic.elymbot.tests",
                 pluginId = "scheduled-tasks",
-                version = "0.0.1-probe",
-                hostApi = "host-api-test-1",
+                version = if (useWechat) "0.4.0-alpha.2" else "0.0.1-probe",
+                hostApi = if (useWechat) com.elymbot.android.runtime.pluginpackage.OfficialPluginDistributionConfiguration.CURRENT_HOST_API else "host-api-test-1",
                 supportedAbis = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64"),
                 trustedPublisherKey = publisherKey,
             )
@@ -951,7 +984,10 @@ class ScheduledTaskHostIntegrationTest {
                 pluginRuntimeManager = runtimeManager,
                 toolPermissionStore = permissionStore,
                 platformInboundRuntimeAccess = qqAccess.takeIf { useQq },
-                replyTargetSnapshotProvider = if (useQq) AppReplyTargetSnapshotProvider(database, runtimeManager, qqAccess)
+                replyTargetSnapshotProvider = if (useQq) AppReplyTargetSnapshotProvider(
+                    database, runtimeManager, qqAccess,
+                    authorizeScopedTarget = { requireNotNull(service).authorizeScopedReply(it) },
+                )
                     else AppReplyTargetSnapshotProvider(database, runtimeManager),
                 toolRegistrations = runtimeManager::activeRegistrations,
                 toolAccessPolicy = appToolAccessPolicy,
@@ -959,8 +995,8 @@ class ScheduledTaskHostIntegrationTest {
             )
 
             val runningService = requireNotNull(service)
-            val sink = runningService.HostPlatformInboundSink(qqIdentity, "qq", qqHandle.state)
-            if (useQq) routes.upsertOwnerBinding(ownerBinding)
+            val sink = runningService.HostPlatformInboundSink(platformIdentity, platformHandle.platformId, platformHandle.state, platformHandle)
+            if (useQq && !useWechat) routes.upsertOwnerBinding(ownerBinding)
             var inputOrdinal = 0
             suspend fun sendInput(text: String) {
                 if (!useQq) {
@@ -974,13 +1010,48 @@ class ScheduledTaskHostIntegrationTest {
                     ),
                     processing = PlatformInboundProcessing.TRIGGER_AGENT,
                     historyVisibility = PlatformHistoryVisibility.PRIVATE,
+                    authorship = com.elymbot.core.contract.PlatformMessageAuthorship.OTHER,
                 )
                 val stage = "owner-input-$inputOrdinal"
                 assertEquals("stage=$stage", PlatformInboundResult.Accepted, sink.accept(envelope))
-                val inbound = requireNotNull(routes.getInbound("qq", "qq", "bot-account", "private:owner", "owner-task-$inputOrdinal")) {
+                val inbound = requireNotNull(routes.getInbound(platformIdentity.pluginId, platformHandle.platformId, "bot-account",
+                    qqRoute.conversationId, "owner-task-$inputOrdinal")) {
                     "stage=$stage inbound missing"
                 }
                 awaitInboundTurn(database, inbound.id, inbound.sessionId, stage)
+            }
+            if (useWechat) {
+                suspend fun awaitWechatTurn(sequence: Long, stage: String) {
+                    try {
+                        awaitCompletedTurn(database, main.id, sequence, stage)
+                    } catch (failure: AssertionError) {
+                        val turn = database.turnDao().get(main.id, sequence)
+                        throw AssertionError(
+                            "stage=$stage status=${turn?.status} failureKind=${turn?.failureKind} " +
+                                "step=${modelGateway.scriptedStep} trace=${modelGateway.requestTrace}",
+                            failure,
+                        )
+                    }
+                }
+                sendInput(createInput)
+                awaitWechatTurn(1L, "wechat-create")
+                val created = (runningService.scheduledTasksSnapshot(main.id) as ScheduledTaskSnapshotResult.Visible)
+                    .snapshot.tasks.single()
+                assertTrue(historyStore.messages(main.id).any { it.scheduledTaskId == created.id })
+                sendInput(updateInput)
+                awaitWechatTurn(2L, "wechat-update")
+                val updated = (runningService.scheduledTasksSnapshot(main.id, created.id) as ScheduledTaskSnapshotResult.Visible)
+                    .snapshot.tasks.single()
+                assertEquals(2L, updated.revision)
+                assertEquals(updateStart, updated.startLocalDateTime)
+                assertEquals(9, modelGateway.scriptedStep)
+                assertTrue(updated.target == null)
+                sendInput("wechat-revocation-probe")
+                awaitWechatTurn(3L, "wechat-revocation")
+                val afterRevocation = (runningService.scheduledTasksSnapshot(main.id, created.id) as ScheduledTaskSnapshotResult.Visible)
+                    .snapshot.tasks.single()
+                assertEquals(updated.revision, afterRevocation.revision)
+                return
             }
             val lifecycle = verifyNaturalTaskLifecycle(
                 useQq, runningService, database, main.id, scheduler, modelGateway, historyStore,
@@ -1361,6 +1432,7 @@ class ScheduledTaskHostIntegrationTest {
         @Volatile var groupQueryStatus = "unobserved"
         @Volatile
         var scriptedStep = 0
+        val requestTrace = CopyOnWriteArrayList<String>()
         var createdTaskId: String? = null
         var queuedRunId: String? = null
 
@@ -1374,8 +1446,52 @@ class ScheduledTaskHostIntegrationTest {
         )
 
         override suspend fun complete(request: ModelRequest): ModelResponse {
+            val results = request.messages.filter { it.role == ModelRole.TOOL }.takeLast(1).map { message ->
+                val content = message.content.filterIsInstance<ModelContentPart.Text>().joinToString("") { it.value }
+                val status = runCatching { JSONObject(content).optString("status") }.getOrNull()
+                val category = when {
+                    status in setOf("available", "success", "ok", "denied", "source_denied", "session_denied") -> status
+                    content.contains("not authorized") -> "denied"
+                    else -> "other"
+                }
+                "${message.toolCallId}:$category"
+            }
+            requestTrace += "step=$scriptedStep tools=${request.tools.map { it.name }} result=$results"
+            return try {
+                completeScript(request)
+            } catch (failure: Throwable) {
+                val line = failure.stackTrace.firstOrNull { it.className.contains("ScheduledTaskHostIntegrationTest") }?.lineNumber
+                requestTrace += "failure=${failure.javaClass.simpleName} line=$line"
+                throw failure
+            }
+        }
+
+        private suspend fun completeScript(request: ModelRequest): ModelResponse {
             val latestUser = request.messages.lastOrNull { it.role == ModelRole.USER }?.content
                 ?.filterIsInstance<ModelContentPart.Text>()?.joinToString("") { it.value }.orEmpty()
+            if (useQq && latestUser.contains("wechat-revocation-probe")) {
+                val permission = com.elymbot.android.data.ToolPermissionKey(
+                    "elymbot.scheduled-tasks", com.elymbot.android.data.ToolPermissionSource.PLATFORM_OWNER,
+                    platformId = "wechat",
+                )
+                return when (revokedProbeStep.getAndIncrement()) {
+                    0 -> toolCall("wechat-revoke-query", "ToolQuery", "{}")
+                    1 -> {
+                        assertTrue(request.toolResultText("wechat-revoke-query").contains("\"status\":\"available\""))
+                        permissionStore.set(permission, com.elymbot.android.data.ToolPermissionLevel.DENY)
+                        toolCall("wechat-revoke-list", "ScheduledTasks", """{"action":"list"}""")
+                    }
+                    2 -> {
+                        val denied = request.toolResultText("wechat-revoke-list")
+                        assertTrue(denied.contains("not authorized") || denied.contains("no longer authorized") || denied.contains("source_denied"))
+                        assertFalse(request.tools.any { it.name == "ScheduledTasks" })
+                        permissionStore.set(permission, com.elymbot.android.data.ToolPermissionLevel.ALLOW)
+                        toolCall("wechat-revoke-reply", "reply", """{"messages":[{"text":"Access revoked."}]}""")
+                    }
+                    3 -> ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                    else -> error("Unexpected WeChat revocation probe request")
+                }
+            }
             if (useQq && latestUser.contains("owner-revocation-probe")) {
                 val permission = com.elymbot.android.data.ToolPermissionKey(
                     "elymbot.scheduled-tasks", com.elymbot.android.data.ToolPermissionSource.PLATFORM_OWNER,

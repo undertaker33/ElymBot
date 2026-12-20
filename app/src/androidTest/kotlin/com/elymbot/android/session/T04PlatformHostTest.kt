@@ -35,6 +35,46 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class T04PlatformHostTest {
     @Test
+    fun pairedPrivateTurnCanManageTasksAndCreateCardsUntilOwnerChanges() = runBlocking {
+        val fixture = Fixture.create(pluginId = "wechat")
+        try {
+            fixture.handle.peer.value = "peer"
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "bot")
+            fixture.gateway.holdMarker = "TASK_OWNER"
+            val route = MessageRoute("wechat", "peer", "bot", "peer", fixture.identity, PlatformMessageScene.PRIVATE)
+            val envelope = fixture.envelope(route, "owner-message", "TASK_OWNER")
+            fixture.awaitAccount(envelope, fixture.sink())
+            fixture.awaitRequest("TASK_OWNER")
+            val turn = requireNotNull(fixture.database.turnDao().latest("main"))
+            val taskPlugin = ToolInstallationIdentity("scheduled-tasks", "tasks")
+            val stamp = ToolExecutionContext::class.java.declaredMethods.single {
+                it.name.startsWith("withTurnInitiator") && !java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                    it.parameterTypes.contentEquals(arrayOf(AgentTurnInitiator::class.java, java.lang.Boolean.TYPE))
+            }
+            fun context(session: String = "main", message: AgentMessage = envelope.message): ToolExecutionContext {
+                val raw = ToolExecutionContext(session, turn.sequence, turn.attemptId, turn.sequence, ToolScope.MAIN_SESSION,
+                    turn.executionId, message, taskPlugin)
+                val initiator = AgentTurnInitiator(message.origin, message.messageId)
+                    .withHostScheduledTaskManagementOrigin(ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE)
+                return stamp.invoke(raw, initiator, false) as ToolExecutionContext
+            }
+            val owner = context()
+            assertTrue(fixture.service.isCurrentScheduledTaskAuthority(taskPlugin, owner))
+            assertTrue(fixture.service.isAuthorizedMainTaskCreate(taskPlugin, ModelToolCall("create", "ScheduledTasks",
+                """{"action":"create"}"""), owner))
+            assertFalse(fixture.service.isCurrentScheduledTaskAuthority(taskPlugin, context(session = "dedicated")))
+            assertFalse(fixture.service.isCurrentScheduledTaskAuthority(taskPlugin,
+                context(message = envelope.message.copy(origin = route.copy(actorId = "other")))))
+            fixture.handle.peer.value = "replacement"
+            assertFalse(fixture.service.isCurrentScheduledTaskAuthority(taskPlugin, owner))
+            assertFalse(fixture.service.isAuthorizedMainTaskCreate(taskPlugin, ModelToolCall("create", "ScheduledTasks",
+                """{"action":"create"}"""), owner))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun wechatPairsFirstPrivateMessageAndRevokesOldPeerOnChange() = runBlocking {
         val fixture = Fixture.create(pluginId = "wechat")
         try {

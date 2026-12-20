@@ -1032,7 +1032,7 @@ private class ScheduledTasksToolSource(
     override val definition = ToolDefinition(
         id = SCHEDULED_TASKS_TOOL_ID,
         name = "ScheduledTasks",
-        description = "For the App main session or the bound owner's private QQ conversation. list is read-only and returns the current local time and time zone. Authorized changes apply directly; reply from the action result and do not poll with list.",
+        description = "For the App main session or a bound owner's authorized private platform conversation. list is read-only and returns the current local time and time zone. Authorized changes apply directly; reply from the action result and do not poll with list.",
         parametersJsonSchema = PARAMETERS_SCHEMA,
         scopes = setOf(ToolScope.MAIN_SESSION),
     )

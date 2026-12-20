@@ -2007,17 +2007,16 @@ class ElymBotSessionService internal constructor(
         val installation = activePlatformIdentity(SCHEDULED_TASKS_PLUGIN_ID)
             ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INACTIVE_INSTALLATION)
         val inbound = repository.database.platformRouteDao().getTriggeredInboundForTurn(sessionId, turn.sequence)
+        if (inbound == null && repository.database.platformRouteDao().getTurnRoute(sessionId, turn.sequence) != null) {
+            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        }
         val route = if (inbound == null) null else {
             if (!inbound.isScopedPlatformRecord()) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
-            val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
-            val runtime = runtimePlatformIdentity(identity)
-                ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
-            val authorized = withActiveInboundPlatformHandle(runtime) { authorizeScopedInbound(inbound, it, false) } == true
-            val message = inbound.normalizedMessage(emptyList())
-            if (!authorized || message?.origin?.scene != com.elymbot.core.contract.PlatformMessageScene.PRIVATE || sessionId != MAIN_SESSION_ID) {
+            val route = authorizedScopedOwnerRoute(sessionId, turn.sequence, allowCompleted = true)
+            if (route == null || route != inbound.normalizedMessage(emptyList())?.origin) {
                 return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
             }
-            message.origin
+            route
         }
         val access = com.elymbot.core.contract.ScheduledTaskAccessContext(
             origin = if (route == null) com.elymbot.core.contract.ScheduledTaskAccessOrigin.APP_AGENT_MAIN
@@ -2025,7 +2024,34 @@ class ElymBotSessionService internal constructor(
             sessionId = sessionId, userId = APP_USER_ID, sessionScope = ToolScope.MAIN_SESSION,
             installationIdentity = installation, executionId = initiatingExecutionId, authorizationRoute = route,
         )
-        val result = host.confirmOriginalAction(access, confirmationId, initiatingExecutionId, approved)
+        val pending = if (approved) pluginRuntimeManager?.withActivePluginHandle(
+            installation.pluginId, installation, com.elymbot.core.contract.ScheduledTaskPendingActionProvider::class.java,
+        ) { it.pendingAction(confirmationId) } else null
+        val platform = route?.let { it.installationIdentity?.pluginId ?: it.channelId }
+        val revision = platform?.let { permissionAuthorityRevisions[it] ?: 0L }
+        val live = if (route != null) scheduledAuthorityLiveState(sessionId, turn.sequence) else null
+        val result = host.confirmOriginalAction(access, confirmationId, initiatingExecutionId, approved) {
+            val currentTurn = repository.database.turnDao().forExecution(sessionId, initiatingExecutionId)
+                ?: return@confirmOriginalAction false
+            if (currentTurn.sequence != turn.sequence || currentTurn.status !in setOf(TURN_STATUS_RUNNING, TURN_STATUS_COMPLETED)) {
+                return@confirmOriginalAction false
+            }
+            scheduledAuthorityFactsUnchanged(sessionId, turn.sequence, route, platform, revision, live, allowCompleted = true) {
+                currentTurn.status == TURN_STATUS_COMPLETED || activeExecutions[sessionId]?.let {
+                    it.executionId == initiatingExecutionId && it.turnSequence == turn.sequence && !it.stopRequested
+                } == true
+            }
+        }
+        if (pending is com.elymbot.core.contract.ScheduledTaskAction.Create && result is ScheduledTaskActionResult.Saved) {
+            withContext(NonCancellable) {
+                try {
+                    appendScheduledTaskCard(sessionId, turn.sequence, stableHistoryMessageId("scheduled-task-confirmation:$confirmationId"),
+                        SavedScheduledTask(result.task.id, result.task.title))
+                } catch (_: Exception) {
+                    // The confirmed creation has already committed.
+                }
+            }
+        }
         if (result is ScheduledTaskActionResult.RunQueued) enqueueScheduledTaskRuns(listOf(result.run))
         return result
     }
@@ -4978,11 +5004,13 @@ class ElymBotSessionService internal constructor(
         return stableHistoryMessageId("scheduled-action:${request.taskId}:$content:${target.route.threadId.orEmpty()}")
     }
 
-    private suspend fun authorizedScopedOwnerRoute(sessionId: String, sequence: Long): MessageRoute? {
+    private suspend fun authorizedScopedOwnerRoute(sessionId: String, sequence: Long, allowCompleted: Boolean = false): MessageRoute? {
         if (sessionId != MAIN_SESSION_ID) return null
         val routes = repository.database.platformRouteDao()
         val item = routes.getTriggeredInboundForTurn(sessionId, sequence) ?: return null
-        if (!item.isScopedPlatformRecord() || item.status != INBOUND_STATUS_RUNNING) return null
+        if (!item.isScopedPlatformRecord() || item.status != INBOUND_STATUS_RUNNING &&
+            !(allowCompleted && item.status == INBOUND_STATUS_COMPLETED)
+        ) return null
         val stable = ToolInstallationIdentity(item.pluginId, item.installationInstanceId)
         val runtime = runtimePlatformIdentity(stable) ?: return null
         return withActiveInboundPlatformHandle(runtime) { handle ->
@@ -9794,12 +9822,16 @@ class ElymBotSessionService internal constructor(
                         context: ToolExecutionContext,
                         onProgress: suspend (com.elymbot.core.contract.ToolProgress) -> Unit,
                     ): ToolExecutionResult {
+                        val sourcePlatform = context.inputMessage?.origin?.let { it.installationIdentity?.pluginId ?: it.channelId }
+                        val sourceRevision = sourcePlatform?.let { permissionAuthorityRevisions[it] ?: 0L }
                         if (!isCurrentScheduledTaskAuthority(owner, context)) {
                             return ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Scheduled task access is no longer authorized.")
                         }
+                        val live = if (context.scheduledTaskManagementOrigin != ScheduledTaskManagementOrigin.APP_MAIN)
+                            scheduledAuthorityLiveState(context) else null
                         val result = host.withTaskMutation {
-                            if (!manager.isActive(owner)) {
-                                ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Scheduled task installation changed.")
+                            if (!scheduledAuthorityUnchanged(context, sourcePlatform, sourceRevision, live) || !manager.isActive(owner)) {
+                                ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Scheduled task access is no longer authorized.")
                             } else source.execute(call, context, onProgress)
                         }
                         val savedTask = result.savedScheduledTaskOrNull()
@@ -9850,7 +9882,77 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    private suspend fun isCurrentScheduledTaskAuthority(
+    private data class ScheduledAuthorityLiveState(
+        val inboundId: String, val runtime: StateFlow<PlatformRuntimeState>, val peer: StateFlow<String?>?,
+    )
+
+    /** Capture live flows while holding the platform handle, before entering the task mutation gate. */
+    private suspend fun scheduledAuthorityLiveState(context: ToolExecutionContext): ScheduledAuthorityLiveState? {
+        return scheduledAuthorityLiveState(context.sessionId, context.turnSequence)
+    }
+
+    private suspend fun scheduledAuthorityLiveState(sessionId: String, sequence: Long): ScheduledAuthorityLiveState? {
+        val inbound = repository.database.platformRouteDao().getTriggeredInboundForTurn(sessionId, sequence) ?: return null
+        val runtime = runtimePlatformIdentity(ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)) ?: return null
+        return withActiveInboundPlatformHandle(runtime) { handle ->
+            ScheduledAuthorityLiveState(inbound.id, handle.state,
+                (handle as? com.elymbot.core.contract.PlatformAuthenticatedPeerProvider)?.authenticatedPeerId)
+        }
+    }
+
+    /** Recheck host-owned facts and live platform state without taking a platform handle lock. */
+    private suspend fun scheduledAuthorityUnchanged(
+        context: ToolExecutionContext, platform: String?, revision: Long?, live: ScheduledAuthorityLiveState?,
+    ): Boolean {
+        val message = context.inputMessage ?: return false
+        if (!context.matchesHostTurnInitiator(message.origin, message.messageId)) return false
+        val source = when (context.scheduledTaskManagementOrigin) {
+            ScheduledTaskManagementOrigin.APP_MAIN -> ToolPermissionSource.APP_MAIN
+            ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE, ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ToolPermissionSource.PLATFORM_OWNER
+            null -> return false
+        }
+        return scheduledAuthorityFactsUnchanged(context.sessionId, context.turnSequence,
+            message.origin.takeIf { source == ToolPermissionSource.PLATFORM_OWNER }, platform, revision, live,
+            allowCompleted = false) {
+            val execution = activeExecutions[context.sessionId] ?: return@scheduledAuthorityFactsUnchanged false
+            execution.executionId == context.executionId && execution.attemptId == context.attemptId &&
+                execution.turnSequence == context.turnSequence && !execution.stopRequested &&
+                (source != ToolPermissionSource.PLATFORM_OWNER || execution.platformInboxId == live?.inboundId)
+        }
+    }
+
+    /** Read persistent facts first. The final live checks do not suspend or acquire platform locks. */
+    private suspend fun scheduledAuthorityFactsUnchanged(
+        sessionId: String, sequence: Long, route: MessageRoute?, platform: String?, revision: Long?,
+        live: ScheduledAuthorityLiveState?, allowCompleted: Boolean, executionCurrent: () -> Boolean = { true },
+    ): Boolean {
+        val source = if (route == null) ToolPermissionSource.APP_MAIN else ToolPermissionSource.PLATFORM_OWNER
+        if (route != null) {
+            if (platform == null || live == null) return false
+            val routes = repository.database.platformRouteDao()
+            val inbound = routes.getTriggeredInboundForTurn(sessionId, sequence) ?: return false
+            val stable = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
+            val owner = verifiedPlatformOwners[platform] ?: return false
+            val binding = routes.getOwnerBinding(stable, inbound.accountId) ?: return false
+            val policy = platformPolicies.read(stable, inbound.accountId) ?: return false
+            if (inbound.id != live.inboundId || inbound.status != INBOUND_STATUS_RUNNING &&
+                !(allowCompleted && inbound.status == INBOUND_STATUS_COMPLETED) ||
+                policy.revision != inbound.policyRevision || !binding.ownerBound || binding.actorId != route.actorId
+            ) return false
+            // All suspendable reads are complete. Recheck live state at the admission boundary.
+            val state = live.runtime.value
+            if (revision != (permissionAuthorityRevisions[platform] ?: 0L) || !stablePlatformActive(stable) ||
+                verifiedPlatformAccounts[platform] != (stable.instanceId to inbound.accountId) ||
+                verifiedPlatformOwners[platform] !== owner || owner.installation != stable || owner.accountId != inbound.accountId ||
+                owner.actorId != route.actorId || state.phase != PlatformRuntimePhase.CONNECTED || state.accountId != route.accountId ||
+                (platform == WECHAT_PLATFORM_ID && live.peer == null) || (live.peer != null && live.peer.value != route.actorId)
+            ) return false
+        }
+        return executionCurrent() && toolPermissionStore?.effective(ToolPermissionKey("elymbot.scheduled-tasks", source,
+            platformId = platform.takeIf { source == ToolPermissionSource.PLATFORM_OWNER })) == ToolPermissionLevel.ALLOW
+    }
+
+    internal suspend fun isCurrentScheduledTaskAuthority(
         owner: ToolInstallationIdentity,
         context: ToolExecutionContext,
     ): Boolean {
@@ -9867,32 +9969,31 @@ class ElymBotSessionService internal constructor(
                 val route = authorizedScheduledTaskQqRoute(context.sessionId, context.turnSequence) ?: return false
                 route == inputRoute && context.matchesHostTurnInitiator(route, inbound.messageId)
             }
-            ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> false
+            ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> {
+                val inbound = repository.database.platformRouteDao()
+                    .getTriggeredInboundForTurn(context.sessionId, context.turnSequence) ?: return false
+                val execution = activeExecutions[context.sessionId] ?: return false
+                if (execution.platformInboxId != inbound.id || execution.executionId != context.executionId ||
+                    execution.attemptId != context.attemptId || execution.turnSequence != context.turnSequence) return false
+                val route = authorizedScopedOwnerRoute(context.sessionId, context.turnSequence) ?: return false
+                route == inputRoute && context.matchesHostTurnInitiator(route, inbound.messageId)
+            }
             null -> false
         }
     }
 
-    private fun isAuthorizedMainTaskCreate(
+    internal suspend fun isAuthorizedMainTaskCreate(
         owner: ToolInstallationIdentity,
         call: ModelToolCall,
         context: ToolExecutionContext,
     ): Boolean {
-        val route = context.inputMessage?.origin ?: return false
         return context.installationIdentity == owner &&
             owner.pluginId == SCHEDULED_TASKS_PLUGIN_ID &&
             context.scope == ToolScope.MAIN_SESSION &&
             context.sessionId == MAIN_SESSION_ID &&
             call.name == SCHEDULED_TASK_TOOL_NAME &&
             call.scheduledTaskAction() == SCHEDULED_TASK_CREATE_ACTION &&
-            when (context.scheduledTaskManagementOrigin) {
-                ScheduledTaskManagementOrigin.APP_MAIN -> route.channelId == APP_CHANNEL_ID &&
-                    route.conversationId == MAIN_SESSION_ID && route.actorId == APP_USER_ID
-                ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> route.channelId == QQ_PLATFORM_ID &&
-                    !route.accountId.isNullOrBlank() && !route.actorId.isNullOrBlank() &&
-                    route.conversationId == "private:${route.actorId}"
-                ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> false
-                null -> false
-            }
+            isCurrentScheduledTaskAuthority(owner, context)
     }
 
     private suspend fun persistScheduledTaskCard(
@@ -9902,12 +10003,16 @@ class ElymBotSessionService internal constructor(
         task: SavedScheduledTask,
     ) {
         val messageId = scheduledTaskCardMessageId(owner, context, call, task.id)
-        if (repository.database.turnDao().get(context.sessionId, context.turnSequence) == null) return
+        appendScheduledTaskCard(context.sessionId, context.turnSequence, messageId, task)
+    }
+
+    private suspend fun appendScheduledTaskCard(sessionId: String, sequence: Long, messageId: String, task: SavedScheduledTask) {
+        if (repository.database.turnDao().get(sessionId, sequence) == null) return
         appendSessionHistoryMessage(
             SessionHistoryMessage(
                 id = messageId,
-                sessionId = context.sessionId,
-                turnSequence = context.turnSequence,
+                sessionId = sessionId,
+                turnSequence = sequence,
                 messageIndex = 0,
                 role = MESSAGE_ROLE_ASSISTANT,
                 text = task.title,

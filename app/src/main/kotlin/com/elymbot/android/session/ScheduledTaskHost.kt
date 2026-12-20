@@ -333,6 +333,8 @@ internal class ScheduledTaskHost(
         confirmationId: String,
         initiatingExecutionId: String,
         approved: Boolean,
+        /** Host-only recheck. Must not acquire a plugin handle or the task mutation gate. */
+        authorizeOriginal: suspend () -> Boolean,
     ): ScheduledTaskActionResult {
         val active = activeIdentityOrNull()
             ?: return ScheduledTaskActionResult.Rejected(com.elymbot.core.contract.ScheduledTaskRejection.INACTIVE_INSTALLATION)
@@ -347,7 +349,8 @@ internal class ScheduledTaskHost(
             }
         }
         val result = withTaskMutation { withActiveHandle(active) {
-            it.confirmAction(accessNow, confirmationId, initiatingExecutionId, approved)
+            if (!authorizeOriginal()) ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+            else it.confirmAction(accessNow, confirmationId, initiatingExecutionId, approved)
         } } ?: ScheduledTaskActionResult.Rejected(com.elymbot.core.contract.ScheduledTaskRejection.INACTIVE_INSTALLATION)
         refreshSchedule()
         return result
