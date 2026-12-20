@@ -399,7 +399,10 @@ internal class WechatPlatformHandle(
         reader: PlatformOutboundMediaReader?,
     ): PlatformDeliveryResult {
         fun failed(reason: PlatformDeliveryFailure) = PlatformDeliveryResult.Failed(reason, false)
-        if (request.target != messages.route(account)) return failed(PlatformDeliveryFailure.INVALID_TARGET)
+        val target = request.target
+        if (target.actorId != null && target.actorId != account.peerId ||
+            target.copy(actorId = null) != messages.route(account)
+        ) return failed(PlatformDeliveryFailure.INVALID_TARGET)
         capabilities.outboundRejection(request)?.let { return failed(it) }
         if (request.segments.isEmpty()) return failed(PlatformDeliveryFailure.MESSAGE_REJECTED)
         if (request.segments.size > 32) return failed(PlatformDeliveryFailure.MESSAGE_REJECTED)

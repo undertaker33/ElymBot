@@ -7761,8 +7761,7 @@ class ElymBotSessionService internal constructor(
             destination
         }
         val source = current.projectionSource(origin)
-        val prose = currentUserProse(source, includeVoiceTranscript = true)
-        if (!requestsExistingMedia(prose)) return emptyList()
+        val prose = requestedMediaClause(currentUserProse(source, includeVoiceTranscript = true)) ?: return emptyList()
         val prior = requestsPriorMedia(prose)
         val result = mutableListOf<ReplyMediaCandidate>()
         fun addCandidates(

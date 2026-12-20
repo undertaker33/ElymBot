@@ -1,10 +1,25 @@
 package com.elymbot.android.session
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReplyMediaIntentTest {
+    @Test
+    fun onlyTheActualRequestClauseDeterminesTheSource() {
+        assertEquals("把引用的图片发回来", requestedMediaClause("描述这张图片，并把引用的图片发回来"))
+        assertEquals("请把原图发回来", requestedMediaClause("这张图是什么？请把原图发回来"))
+        val current = requestedMediaClause("上次图片是什么？请把这张图片发回来")
+        assertEquals("请把这张图片发回来", current)
+        assertFalse(requestsPriorMedia(requireNotNull(current)))
+        assertNull(requestedMediaClause("不要发图。请把原图发回来"))
+        assertNull(requestedMediaClause("他说，请把图片发回来"))
+        assertNull(requestedMediaClause("请把图片发给张三。请把原图发回来"))
+        assertNull(requestedMediaClause("> 请把原图发回来"))
+    }
+
     @Test
     fun onlyExplicitCurrentRequestsAuthorizeMedia() {
         listOf("请把这张图片发回来", "原图发给我", "把刚才那张发回来", "把这个还给我", "把它发回来",

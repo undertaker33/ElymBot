@@ -216,6 +216,7 @@ class WechatMediaProtocolTest {
         var failUpload = false
         var revokeOnUpload = true
         var revokeOnSend = false
+        var expectedResource: MediaResourceReference? = null
         val sent = mutableListOf<JsonObject>()
         val transport = object : TestWechatTransport() {
             override suspend fun api(base: String, path: String, token: String?, body: JsonObject?,
@@ -242,8 +243,12 @@ class WechatMediaProtocolTest {
             }
         }
         val reader = object : PlatformOutboundMediaReader {
-            override suspend fun isAuthorized(reference: MediaResourceReference) = authorized
+            override suspend fun isAuthorized(reference: MediaResourceReference): Boolean {
+                expectedResource?.let { assertSame(it, reference) }
+                return authorized
+            }
             override suspend fun copyMedia(reference: MediaResourceReference, output: OutputStream, maxBytes: Long): PlatformMediaReadResult {
+                expectedResource?.let { assertSame(it, reference) }
                 val bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
                 output.write(bytes)
                 return PlatformMediaReadResult.Copied("image/png", bytes.size.toLong())
@@ -298,6 +303,36 @@ class WechatMediaProtocolTest {
             assertEquals(2, sent.size)
             val imageItem = (sent.last().obj("msg")?.get("item_list") as kotlinx.serialization.json.JsonArray).first() as JsonObject
             assertEquals("2", imageItem.string("type"))
+
+            authorized = true
+            revokeOnSend = false
+            val originalResource = MediaResourceReference("host-asset", "image/png", scope = event.message.origin)
+            expectedResource = originalResource
+            val scopedMedia = request.copy(segments = listOf(AgentMessageSegment.Image(originalResource)))
+            val text = PlatformOutboundMessage(target, listOf(AgentMessageSegment.Text("reply")))
+            val ownerTarget = target.copy(actorId = "owner")
+            for (validTarget in listOf(target, ownerTarget)) {
+                assertTrue(handle.sendWithContext(text.copy(target = validTarget), "original") is PlatformDeliveryResult.Delivered)
+                assertTrue(handle.sendMedia(scopedMedia.copy(target = validTarget), "original", reader) is PlatformDeliveryResult.Delivered)
+                assertEquals("original-context", sent.last().obj("msg")?.string("context_token"))
+            }
+            assertEquals(6, sent.size)
+            assertEquals(6, uploads)
+            val invalidTargets = listOf(
+                target.copy(actorId = "stranger"),
+                ownerTarget.copy(accountId = "other-bot"),
+                ownerTarget.copy(conversationId = "other-peer"),
+                ownerTarget.copy(channelId = "other-platform"),
+                ownerTarget.copy(installationIdentity = ToolInstallationIdentity("wechat", "other-instance")),
+                ownerTarget.copy(scene = PlatformMessageScene.GROUP),
+            )
+            for (invalid in invalidTargets) {
+                val rejection = PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false)
+                assertEquals(rejection, handle.sendWithContext(text.copy(target = invalid), "original"))
+                assertEquals(rejection, handle.sendMedia(scopedMedia.copy(target = invalid), "original", reader))
+            }
+            assertEquals(6, sent.size)
+            assertEquals(6, uploads)
             assertTrue(directory.listFiles().orEmpty().none { it.name.startsWith(".wechat-media-") })
         } finally {
             handle.close()
