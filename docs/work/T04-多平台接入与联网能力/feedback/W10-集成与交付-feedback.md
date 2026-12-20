@@ -395,3 +395,11 @@ Android 15 模拟器用当前用户。将公钥和三份包放入测试应用私
 - T04.56 完成本批集成核对。[W18](W18-权限中心与三插件配置-feedback.md) 的权限与配置验收、T04.32 和 T04.33 的接口与插件验收通过。原任务未完项仍按 [Checklist](../T04-多平台接入与联网能力-checklist.md) 保留。用户对测试结果的确认不替代整轮验收。
 
 真机最终普通调试包使用 `133fc5f` 对应的界面实现。总控复核独立工作树与主项目的差异后，已移除临时工作树、联验程序、预置测试包副本、临时签名密钥和构建日志。主项目保留需显式启用的离线装卸仪器用例，未保留本轮专用密钥和个人消息。
+
+## 2026-12-20 Alpha v0.4.0-alpha.2 发行产物
+
+源码基线为 T04 分支 `c479079`。构建前无已跟踪改动，保留原有未跟踪的 Gradle 守护进程配置。主工程执行 `./gradlew :app:assembleRelease --offline --no-parallel --max-workers=4 --console=plain -PelymbotReleaseChannel=alpha -PelymbotAlphaBaseVersionName=0.4.0 -PelymbotAlphaSequence=2 -PelymbotAlphaVersionCode=10`。插件在同提交的独立 JDK 17 工作树用各模块的 `package-plugin.ps1` 离线打包，使用正式发布者签名。已清理临时工作树。
+
+- aapt、apksigner 与 sidecar 复核通过。APK 为 `com.elymbot.android.alpha`，版本 `0.4.0-alpha.2`，代码 10。正式证书 SHA-256 为 `fd4ef592c4ddb82bb26411f977180f689313e8138f1795ba18064b301cf1928f`。BuildConfig 频道为 alpha，包内目录根与源码一致，未预置插件或联验程序。
+- 四件上传文件为 APK、`wechat@0.1.0-alpha.1`、`scheduled-tasks@0.3.0-alpha.2`、`web-search@0.1.0-alpha.2`。QQ 插件源码未变，沿用 `qq@0.3.0-alpha.1` 原地址。详见[发行说明](../../../../updates/alpha/v0.4.0-alpha.2/CHANGELOG.md)。
+- 两端线上索引均验签通过，字节与 Alpha.1 留档一致，当前 Alpha 代码 9。本地新目录保留原有 11 条，新增 3 条要求宿主代码 10。已核对目录、索引签名、Stable 不变和四件附件的名称、大小、摘要与目标地址。尚未发布和同步，远端附件和实际升级待核验。此前真机验证使用隔离调试包，此次未安装发行包。

@@ -1,20 +1,20 @@
 # ElymBot
 
 ![Stable](https://img.shields.io/badge/stable-v0.3.0-f59e0b)
-![Alpha](https://img.shields.io/badge/alpha-v0.4.0--alpha.1-0ea5e9)
+![Alpha](https://img.shields.io/badge/alpha-v0.4.0--alpha.2-0ea5e9)
 ![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.4.21-7F52FF?logo=kotlin&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
 ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容模型服务，就能在手机上用文字或图片对话。助手处理请求时，你可以查看工具进度、暂停、补充要求，或切到另一个会话继续聊天。
 
-基础 App 可独立使用，基础 APK 不预装插件。按需安装 QQ 和定时任务插件后，你可以在本人 QQ 私聊里接着 App 主会话聊，也可以直接告诉助手何时提醒你。
+基础 App 可独立使用，基础 APK 不预装插件。按需安装平台和定时任务插件后，你可以在获授权的本人私聊里接着 App 主会话聊，也可以直接告诉助手何时提醒你。
 
 [核心功能](#核心功能) · [下载与安装](#下载与安装) · [快速上手](#快速上手) · [项目架构](#项目架构) · [开发环境](#开发环境) · [构建与测试](#构建与测试) · [文档与版本记录](#文档与版本记录)
 
 ## 核心功能
 
-**Stable v0.3.0** 的主要功能如下。**Alpha v0.4.0-alpha.1** 还支持联网读取和搜索、按账号设置 QQ 自动回复、手动暂停托管和重新启用已完成的定时任务，详见 [Alpha 插件上手](#alpha-插件上手)。
+**Stable v0.3.0** 的主要功能如下。**Alpha v0.4.0-alpha.2** 还提供微信本人私聊接入、权限中心、联网服务探测与额度查看，详见 [Alpha 插件上手](#alpha-插件上手)。
 
 | 方向 | 主要能力 |
 | --- | --- |
@@ -35,14 +35,14 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 | 频道 | 当前版本 | 说明 | 获取方式 |
 | --- | --- | --- | --- |
 | Stable | `v0.3.0`，code 9 | 正式稳定版，适合日常使用（提供正式版与可共存调试版）。QQ 和定时任务插件均为 0.2.0。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) · [Stable v0.3.0 更新日志](updates/stable/v0.3.0/CHANGELOG.md) |
-| Alpha | `v0.4.0-alpha.1`，code 9 | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存。napcatqq（`qq`）和定时任务插件均为 0.3.0-alpha.1，联网搜索插件为 0.1.0-alpha.1。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.1) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.1) · [Alpha v0.4.0-alpha.1 更新日志](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md) |
+| Alpha | `v0.4.0-alpha.2`，code 10 | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存。微信为 0.1.0-alpha.1，定时任务为 0.3.0-alpha.2，联网搜索为 0.1.0-alpha.2，napcatqq（`qq`）沿用 0.3.0-alpha.1。 | [GitHub 发行页](https://github.com/undertaker33/ElymBot/releases) · [Gitee 发行页](https://gitee.com/untarz/elymbot-plugin-download/releases) · [Alpha v0.4.0-alpha.2 更新日志](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) |
 
-> 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传。Stable 的两个插件和 Alpha 的三个插件均仅支持 ARM64（`arm64-v8a`）设备。两个频道的 App 版本码均为 9，请按所装 App 的频道和上表版本选择插件，勿跨频道混装。
+> 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传。Stable 的两个插件和 Alpha 的四个插件均仅支持 ARM64（`arm64-v8a`）设备。请按所装 App 的频道和上表版本选择插件，勿跨频道混装。
 
 > [!WARNING]
 > **从 Stable v0.2.0 等使用旧聊天存储的版本升级前，请另行保存重要内容。** 应用内暂无聊天备份与恢复入口。覆盖升级会清除旧聊天记录、摘要、检查点和历史附件引用，重置未读状态。待处理的旧消息和回复会停止处理，旧回复不会重新投递。模型服务与凭据、人格、平台绑定和插件业务数据会保留。
 >
-> **升级 Alpha v0.4.0-alpha.1 前**，请先记录需要保留的插件设置和任务，卸载旧版 QQ 和定时任务插件，再安装新版。napcatqq 需重新登录并配置账号、绑定与权限。旧插件数据与绑定不迁移，其他 App 数据保留。
+> **从 Alpha v0.4.0-alpha.1 升级**，请更新联网搜索和定时任务插件以使用新版探测、额度与任务确认功能。napcatqq 沿用原版本。微信需首次扫码连接。更早版本升级至 Alpha.1 的插件卸载重装要求见 [Alpha.1 更新日志](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)。
 
 > [!CAUTION]
 > **Alpha 的 napcatqq 通过非官方协议接入 QQ，存在登录受限、被迫下线或封号风险。** 已有测试账号收到 QQ 安全中心的风险设备下线提醒，具体原因未确认。手机或电脑端手动发言不会自动暂停托管，跨端自身消息识别与同步尚未验证。请先评估风险，接管前手动暂停托管。
@@ -60,7 +60,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ### 工具权限与插件
 
-以下为 Stable 的权限与插件设置。
+以下为 Stable v0.3.0 的权限与插件设置。Alpha.2 的权限入口见 [Alpha 插件上手](#alpha-插件上手)。
 
 在「工具权限」中分别设置 App 主会话、专属会话、已绑定的本人 QQ 私聊、其他 QQ 会话和定时任务的权限。只读文件工具可禁用或限定为本会话的工具结果。获授权的 App 主会话和已绑定且获授权的本人 QQ 私聊还可读取主会话私有工作区。其他来源最多只能读取获准的本会话工具结果。这些权限不提供对手机其他文件的访问。
 
@@ -72,20 +72,12 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ### Alpha 插件上手
 
-- **napcatqq**。安装并启用插件，在「平台」打开 napcatqq，首次选择账号类型后登录，出现二维码时用手机 QQ 扫码。共享账号直接使用当前登录账号。Bot 专属账号在线时，在「我的账号」从已核实的私聊中选择本人 QQ。群聊权限在「消息规则」中设置。
+- **napcatqq**。安装并启用插件，在「平台」打开 napcatqq，首次选择账号类型后登录，出现二维码时用手机 QQ 扫码。共享账号直接使用当前登录账号。Bot 专属账号在线时，在「我的账号」输入个人 QQ 号码绑定或更换。群聊权限在「消息规则」中设置。
 - **自动回复**。在「托管设置」中开启「自动回复」，再选择始终回复、指定时段或等待后回复。需人工接管时，可手动暂停当前账号的托管 15 分钟、30 分钟、1 小时或自定义时长，也可提前恢复。恢复后只处理符合规则的新消息。
-- **联网搜索（Web Search）**。在「插件」页搜索「联网搜索」或 `web-search` 并安装。设备端网页读取无需 Key；搜索和正文提取需要在插件配置中填写 Tavily Key。三个工具可分别授权。
-- **定时任务**。按运行中、已暂停、依赖缺失和已完成筛选任务。打开任务可查看运行记录，已完成的任务可点「重新启用」设置新的执行时间。未指定外部目标时，结果只写入 App。本版三个插件均不提供条件监控来源。
-
-### 当前源码中的 T04 更新
-
-T04 仍在实施与验收，以下入口尚未随上述版本发行。
-
-- 「权限中心」按已安装能力分别展示 App 主会话、专属会话、QQ、微信和定时执行权限。QQ 账号工具总开关与本人、其他用户来源权限分别设置。撤权或停用后执行前会再次核查。
-- QQ 仍支持手动暂停托管和原有托管规则。Bot 专属账号在线时可直接输入个人 QQ 号码绑定或更换。真实 QQ 登录和收发实测已暂停，跨端自身消息识别与同步尚未验证。
-- 微信插件在「平台」中扫码，扫码本人单聊自动接续主会话，无需另绑账号。Android 真机调试使用预置签名插件和固定回复，未接入模型。已验证本人图文收发，微信客户端可显示回复图下的原图引用缩略图。停止并冷启动后可手动恢复连接，无需重扫。文字原生出站未通过验证，文件、语音和视频仍待支持。详见 [W12 记录](docs/work/T04-多平台接入与联网能力/feedback/W12-微信接入-feedback.md)。
-- 更新联网插件后，可在配置页探测 Tavily 服务并分别查看套餐和 Key 额度。基础搜索剩余次数按可用额度估算。未设 Key 独立上限时仍可按套餐估算，套餐额度未知时不推算。无 Key 网页读取仍可使用。
-- 定时任务入口直达任务列表，统一显示运行中、已暂停、已完成。缺少依赖时阻止执行，恢复前复核目标与授权。新版宿主无法核实旧定时插件的敏感确认动作时会拒绝确认，请更新定时插件后再操作。无监控来源时不显示新建条件监控入口。
+- **微信**。安装微信插件后，在「平台」打开微信并扫码。扫码本人单聊自动接续主会话，无需另绑账号。停止并冷启动后可手动恢复连接，无需重扫。支持图文和入站引用还原，图片回复可显示原图引用缩略图。真机调试包使用固定回复，未接入模型验证读图。文字原生出站未通过验证，文件、语音和视频暂不支持。
+- **权限中心**。从「设置」进入「权限中心」，按已安装能力分别设置 App 主会话、专属会话、QQ、微信和定时执行权限。QQ 账号工具总开关与本人、其他用户来源权限分别设置。微信仅授权扫码本人。
+- **联网搜索（Web Search）**。在「插件」页搜索「联网搜索」或 `web-search` 并安装。设备端网页读取无需 Key；搜索和正文提取需要 Tavily Key。配置页可探测服务并分别查看套餐和 Key 额度，基础搜索剩余次数为估算。三个工具可分别授权。
+- **定时任务**。从平台页直达任务列表，按运行中、已暂停、已完成筛选。打开任务可查看运行记录，已完成的任务可点「重新启用」。缺少依赖时阻止执行，恢复前复核目标与授权。没有监控来源时不显示新建条件监控入口。
 
 ## 项目架构
 
@@ -164,7 +156,7 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 - **总览与状态**：[文档索引](docs/README.md) · [当前上下文与工作包状态](docs/Context-Index.md)
 - **产品与架构**：[功能简表](docs/product/ElymBot-功能简表.md) · [重构前功能盘点（历史资料）](docs/product/ElymBot-重构前功能盘点.md) · [Minimal Core 设计](docs/architecture/ElymBot-Minimal-Core设计.md) · [代码组织](docs/architecture/ElymBot-代码组织.md) · [重构待办清单](docs/重构待办清单.md)
 - **开发与发布规范**：[项目边界与协作流程](AGENTS.md) · [界面约束](docs/rules/界面约束.md) · [发布与签名规则](docs/rules/发布与签名规则.md)
-- **更新日志**：[Stable v0.3.0](updates/stable/v0.3.0/CHANGELOG.md) · [Alpha v0.4.0-alpha.1](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)
+- **更新日志**：[Stable v0.3.0](updates/stable/v0.3.0/CHANGELOG.md) · [Alpha v0.4.0-alpha.2](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) · [Alpha v0.4.0-alpha.1](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)
 
 ## 许可证
 
