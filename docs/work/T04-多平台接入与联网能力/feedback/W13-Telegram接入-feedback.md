@@ -51,6 +51,12 @@
 - [Android TDLib 示例](https://github.com/tdlib/td/blob/master/example/android/README.md)涉及 NDK 和原生依赖。现有 `PluginRuntimeLoader.kt` 的 DexClassLoader 未提供原生库搜索路径，需核实签名插件内 ABI 库提取、加载及清理。Bot API 无此原生依赖要求。
 - `ToolPermissionsPage.kt` 当前平台入口限既有平台。接入需核对权限中心、资料空间与工具授权接线；`PlatformAdmissionPolicy.kt` 核对实际来源，`AppToolAccessPolicy.kt` 限制工具范围，`ElymBotSessionService.kt` 管理主人绑定。独装插件不自带定时任务插件。`MessageContracts.kt` 已有 threadId，仍需验证话题映射和独装实际入口。
 
+### 2026-12-20 产品决定
+
+- 用户明确选用 Telegram Bot API。
+- 首版原型仅以 Token 作为配置输入，配置覆盖不足。现有交互验证不能替代配置设计。应依据已完成的接口探索设计具体配置项及默认行为，待用户确认后实施。
+- T04.36 已通过。T04.37 等待配置决定后启动。
+
 ### 限制与待验
 
 - 本机专用 Bot 私聊身份、引文、媒体上传下载和回传已验证。App 正式入口的断网恢复、停止、显式退出和工具调用尚待验证。设备 shell 网络结果不能证明 App 的代理路由。
