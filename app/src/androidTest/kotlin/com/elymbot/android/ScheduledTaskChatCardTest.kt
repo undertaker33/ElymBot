@@ -105,7 +105,7 @@ class ScheduledTaskChatCardTest {
         for ((state, label) in listOf(
             ScheduledTaskState.RUNNING to R.string.elym_task_enabled,
             ScheduledTaskState.PAUSED to R.string.elym_task_paused,
-            ScheduledTaskState.DEPENDENCY_MISSING to R.string.task_missing,
+            ScheduledTaskState.DEPENDENCY_MISSING to R.string.elym_task_paused,
             ScheduledTaskState.COMPLETED to R.string.elym_task_ended,
         )) {
             val snapshot = uiState.state.snapshot.copy(tasks = listOf(other, task.copy(state = state)))

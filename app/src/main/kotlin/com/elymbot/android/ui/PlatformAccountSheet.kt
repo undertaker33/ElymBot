@@ -142,7 +142,7 @@ internal fun AccountLinks(live: PlatformAccountUiState, settings: PlatformAccoun
         }
         if (edit != null && !offline) {
             HorizontalDivider(color = Line)
-            ListRow(stringResource(R.string.pa_tools), R.drawable.elym_lock, { edit(true) }, subtitle = qqToolSummary(model, live))
+            ListRow(stringResource(R.string.pa_tools), R.drawable.elym_lock, { edit(true) })
         }
     }
 }

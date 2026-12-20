@@ -1,5 +1,4 @@
 <resources>
-    <string name="task_missing">依赖缺失</string>
     <string name="task_complete">标记完成</string>
     <string name="task_restart">重新启用</string>
     <string name="task_completed_at">完成时间 %1$s</string>

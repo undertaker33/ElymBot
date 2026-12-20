@@ -122,7 +122,8 @@ class PlatformActionPolicyChainTest {
         val sources = listOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER,
             ToolPermissionSource.PLATFORM_OTHER, ToolPermissionSource.SCHEDULED)
         for (source in sources.filter { it != ToolPermissionSource.SCHEDULED }) {
-            permissions.set(ToolPermissionKey(tool.id, source, runtime.scope), ToolPermissionLevel.ALLOW, declaration.access)
+            val platform = "fixture".takeIf { source == ToolPermissionSource.PLATFORM_OWNER || source == ToolPermissionSource.PLATFORM_OTHER }
+            permissions.set(ToolPermissionKey(tool.id, source, runtime.scope, platform), ToolPermissionLevel.ALLOW, declaration.access)
         }
         for (source in sources) {
             val context = context(source)
@@ -136,7 +137,7 @@ class PlatformActionPolicyChainTest {
             assertEquals(false, policy.canAdvertise(tool, owner, context))
             assertTrue(policy.authorize(tool, owner, context) is ToolAccessDecision.Rejected)
         }
-        permissions.set(ToolPermissionKey(tool.id, ToolPermissionSource.PLATFORM_OTHER, runtime.scope),
+        permissions.set(ToolPermissionKey(tool.id, ToolPermissionSource.PLATFORM_OTHER, runtime.scope, "fixture"),
             ToolPermissionLevel.DENY, declaration.access)
         permissions.setPlatformToolEnabled(runtime.scope, tool.id, true)
         assertEquals(true, policy.canAdvertise(tool, owner, context(ToolPermissionSource.APP_MAIN)))

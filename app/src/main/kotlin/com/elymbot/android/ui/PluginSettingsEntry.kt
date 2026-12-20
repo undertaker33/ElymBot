@@ -14,9 +14,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.elymbot.android.data.ToolPermissionSource
 import com.elymbot.core.contract.PluginConfigurationField
-import com.elymbot.core.contract.PluginToolAccess
 import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.*
 import androidx.compose.ui.res.stringResource
@@ -31,6 +29,7 @@ internal fun PluginSettingsEntry(
     enabled: Boolean,
     onConfigure: () -> Unit,
 ) {
+    if (pluginId == WechatPluginId) return
     val service = model.service
     val configuration = pluginConfigurationState(model, sessionId, pluginId)
     val platform by remember(service, sessionId, pluginId) {
@@ -111,32 +110,17 @@ internal fun PluginConfigurationPage(
             EmptyMessage(stringResource(R.string.tp_unavailable), R.drawable.elym_plugin)
             return@Column
         }
-        key(config.installation) {
+        key(sessionId, config.installation) {
             Column(
                 Modifier.fillMaxWidth().then(LocalPageBodyMotion.current).verticalScroll(rememberScrollState())
                     .padding(horizontal = 18.dp),
             ) {
                 config.fields.forEach { field ->
                     key(field.key, field.configured) {
-                        ConfigurationFieldCard(model, sessionId, config, field, current && !saving.value)
-                    }
-                }
-                if (config.toolIds.isNotEmpty()) {
-                    val catalog by remember(model.service) { model.service.toolPermissionCatalog }
-                        .collectAsStateWithLifecycle(null)
-                    val tools = catalog?.let { items ->
-                        config.toolIds.distinct().mapNotNull { id ->
-                            items.singleOrNull { item ->
-                                item.toolId == id && item.accountScope == null && item.access == PluginToolAccess.PUBLIC_READ
-                            }
+                        ConfigurationFieldCard(model, sessionId, config, field, current && !saving.value) {
+                            saving.value = it
                         }
                     }
-                    PluginToolSwitches(
-                        model, tools, stringResource(R.string.pc_grant), current, saving,
-                        names = config.toolNames,
-                        missingKey = config.fields.any { it.secret && !it.configured },
-                        initialSource = ToolPermissionSource.APP_MAIN,
-                    )
                 }
             }
         }
@@ -150,9 +134,11 @@ private fun ConfigurationFieldCard(
     config: PluginConfigurationUiState,
     field: PluginConfigurationField,
     enabled: Boolean,
+    onSaving: (Boolean) -> Unit,
 ) {
     val service = model.service
     val label = if (field.secret && config.fields.size == 1) stringResource(R.string.pc_api_key) else field.key.replace('_', ' ')
+    var revision by remember { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -167,6 +153,8 @@ private fun ConfigurationFieldCard(
     fun save(value: String) {
         if (!busy) {
             busy = true
+            revision++
+            onSaving(true)
             input = ""
             model.perform {
                 try {
@@ -180,6 +168,7 @@ private fun ConfigurationFieldCard(
                     failure = R.string.pc_failed
                 } finally {
                     busy = false
+                    onSaving(false)
                 }
             }
         }
@@ -196,12 +185,12 @@ private fun ConfigurationFieldCard(
                     else -> R.string.pc_missing
                 }), field.configured)
             }
-            Box(
+            if (!field.secret) Box(
                 Modifier.fillMaxWidth().heightIn(min = 49.dp).border(1.dp, Line, RoundedCornerShape(17.dp)).padding(14.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Text(
-                    if (field.secret || field.value == null) stringResource(if (field.configured) R.string.pc_set else R.string.pc_missing)
+                    if (field.value == null) stringResource(if (field.configured) R.string.pc_set else R.string.pc_missing)
                     else field.value.orEmpty(),
                     color = Muted, fontSize = 13.sp,
                 )
@@ -215,6 +204,17 @@ private fun ConfigurationFieldCard(
                 { input = if (field.secret) "" else field.value.orEmpty(); editing = true },
                 primary = true, enabled = enabled && !busy,
             )
+        }
+    }
+    if (field.secret && config.fields.size == 1 && (config.supportsUsage || config.installation.pluginId == "web-search")) {
+        key(revision, config.supportsUsage) {
+            PluginUsageActions(
+                enabled = enabled && !busy,
+                supportsUsage = config.supportsUsage,
+                configured = field.configured,
+                webTools = if (config.installation.pluginId == "web-search") config.toolIds else emptyList(),
+                configure = { input = ""; editing = true },
+            ) { service.queryPluginUsage(sessionId, config.installation) }
         }
     }
     if (editing) {

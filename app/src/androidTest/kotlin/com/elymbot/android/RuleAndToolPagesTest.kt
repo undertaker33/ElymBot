@@ -102,9 +102,13 @@ class RuleAndToolPagesTest {
             activity.setContent {
                 ElymBotTheme(dark = args.getString("accountDark") == "true", reducedMotion = true) {
                     Surface(Modifier.safeDrawingPadding(), color = Paper) {
-                        QqRulesScreen(
+                        if (tools.value) ToolPermissionsPage(
+                            live, permissions, model.service::setToolPermission, {},
+                            installed = setOf(QqPluginId), initial = PermissionTarget.Qq,
+                            account = currentAccount.value, model = model, sessionId = "main", qqActive = true,
+                        ) else QqRulesScreen(
                             model, "main", PlatformConnectionState(QqPluginId, true, PlatformAvailability.Active, account.runtime),
-                            current = true, back = {}, accountState = currentAccount.value, tools = tools.value,
+                            current = true, back = {}, accountState = currentAccount.value,
                         )
                     }
                 }
@@ -162,6 +166,7 @@ class RuleAndToolPagesTest {
         tap(R.string.qr_rate)
         show("rate")
         compose.runOnIdle { tools.value = true }
+        tap(R.string.tp_platform_switch)
         compose.onNodeWithText("Other account").assertDoesNotExist()
         compose.onNodeWithText("Older install").assertDoesNotExist()
         compose.onNodeWithText("qq_friends").assertDoesNotExist()
@@ -201,22 +206,15 @@ class RuleAndToolPagesTest {
     @Test
     fun syntheticConfiguration() {
         val settings = PluginConfigurationUiState(
-            ToolInstallationIdentity("fixture", "installation"),
+            ToolInstallationIdentity("web-search", "installation"),
             listOf(PluginConfigurationField("api_key", secret = true, configured = false)),
-            toolIds = listOf("read", "search", "extract"),
+            toolIds = listOf("web_fetch", "web_search", "web_extract"),
+            supportsUsage = true,
         )
         val permissions = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
-        val tools = settings.toolIds.map { id ->
-            ToolPermissionCatalogItem(
-                id, id, ToolScope.entries.toSet(),
-                if (id == "read") PluginToolAvailability.AVAILABLE else PluginToolAvailability.PRECONDITION_MISSING,
-                PluginToolAccess.PUBLIC_READ,
-            )
-        }
         compose.activityRule.scenario.onActivity { activity ->
             val model = ElymBotViewModel(object : ElymBotUiService by (activity.application as ElymBotApplication).uiService {
                 override fun pluginConfiguration(sessionId: String, pluginId: String) = flowOf(settings)
-                override val toolPermissionCatalog = flowOf(tools + tools.first().copy(toolId = "other", name = "Other plugin"))
                 override val toolPermissions = permissions
                 override suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
                     permissions.value = permissions.value + (key to level)
@@ -225,17 +223,32 @@ class RuleAndToolPagesTest {
             activity.setContent {
                 ElymBotTheme(dark = args.getString("accountDark") == "true", reducedMotion = true) {
                     Surface(Modifier.safeDrawingPadding(), color = Paper) {
-                        PluginConfigurationPage(model, "fixture", "main", true) {}
+                        PluginConfigurationPage(model, "web-search", "main", true) {}
                     }
                 }
             }
         }
-        compose.onNodeWithText("Other plugin").assertDoesNotExist()
-        compose.onNodeWithText("read").assertIsOn()
-        compose.onNodeWithText("search").assertIsNotEnabled()
-        compose.onNodeWithText("extract").assertIsNotEnabled()
+        fun label(id: Int) = compose.onNodeWithText(compose.activity.getString(id))
+        label(R.string.su_fetch).assertExists()
+        label(R.string.su_available).assertExists()
+        label(R.string.su_extract).assertExists()
+        label(R.string.su_extract).performScrollTo()
+        val searchName = compose.activity.getString(R.string.elym_plugin_web_search)
+        val missingKey = compose.activity.getString(R.string.pc_missing_key)
+        val searchLabels = compose.onAllNodesWithText(searchName, useUnmergedTree = true).fetchSemanticsNodes()
+        val missingLabels = compose.onAllNodesWithText(missingKey, useUnmergedTree = true).fetchSemanticsNodes()
+        // The section heading shares the service name. Match the service row by its status.
+        val serviceRows = searchLabels.filter { name ->
+            val bounds = name.boundsInRoot
+            bounds.height > 0 && missingLabels.any { status ->
+                status.boundsInRoot.height > 0 && kotlin.math.abs(status.boundsInRoot.center.y - bounds.center.y) < 4f
+            }
+        }
+        assertEquals(1, serviceRows.size)
+        label(R.string.su_quota).assertIsEnabled()
         show("configuration")
-        compose.onNodeWithText("read").performClick().assertIsOff()
-        assertEquals(mapOf(ToolPermissionKey("read", ToolPermissionSource.APP_MAIN) to ToolPermissionLevel.DENY), permissions.value)
+        label(R.string.su_probe).performScrollTo().performClick()
+        label(R.string.elym_save).assertIsNotEnabled()
+        assertEquals(emptyMap<ToolPermissionKey, ToolPermissionLevel>(), permissions.value)
     }
 }

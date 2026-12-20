@@ -9,6 +9,68 @@ import org.junit.Test
 
 class AppToolPermissionStoreTest {
     @Test
+    fun platformWritesRequireTheRenderedAuthorityForSensitiveAndPublicTools() {
+        for (platform in listOf("qq", "wechat")) {
+            val source = ToolPermissionSourceSnapshot(platform, "install", "account", "owner", 4)
+            val scope = ToolPermissionAccountScope("tool-plugin", "tool-install", "tool-account")
+            for (key in listOf(
+                ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = platform),
+                ToolPermissionKey("platform.send", ToolPermissionSource.PLATFORM_OWNER, scope, platform),
+            )) {
+                assertTrue(isCurrentPlatformPermissionRequest(key, source, source))
+                assertFalse(isCurrentPlatformPermissionRequest(key, source, null))
+                assertFalse(isCurrentPlatformPermissionRequest(key, source, source.copy(accountId = "replacement")))
+                assertFalse(isCurrentPlatformPermissionRequest(key, source, source.copy(ownerActorId = "replacement")))
+                assertFalse(isCurrentPlatformPermissionRequest(key, source, source.copy(installationId = "replacement")))
+                assertFalse(isCurrentPlatformPermissionRequest(key, source, source.copy(revision = 5)))
+                assertFalse(isCurrentPlatformPermissionRequest(key.copy(platformId = "other"), source, source))
+            }
+            val unbound = source.copy(ownerActorId = null)
+            assertFalse(isCurrentPlatformPermissionRequest(
+                ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = platform), unbound, unbound,
+            ))
+            assertTrue(isCurrentPlatformPermissionRequest(
+                ToolPermissionKey("elymbot.current-time", ToolPermissionSource.PLATFORM_OTHER, platformId = platform), unbound, unbound,
+            ))
+        }
+    }
+
+    @Test
+    fun emergencyDenialRemainsDeniedInMemoryWhenStorageFails() = runBlocking {
+        val storage = MemoryStorage()
+        val store = AppToolPermissionStore(storage)
+        val key = ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = "qq")
+        store.set(key, ToolPermissionLevel.ALLOW)
+        storage.fail = true
+        assertTrue(runCatching { store.deny(key) }.isFailure)
+        assertEquals(ToolPermissionLevel.DENY, store.effective(key))
+    }
+
+    @Test
+    fun platformSourcesRemainIndependentAndLegacyRestrictionsDoNotExpand() = runBlocking {
+        val storage = MemoryStorage().apply {
+            values["QQ_OWNER/core.read_file"] = "SESSION_ONLY"
+            values["QQ_OWNER/core.glob"] = "ALLOW"
+            values["QQ_OTHER/core.history-read"] = "DENY"
+        }
+        val store = AppToolPermissionStore(storage)
+        val owner = ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = "wechat")
+        assertEquals(ToolPermissionLevel.SESSION_ONLY, store.effective(owner))
+        assertEquals(ToolPermissionLevel.SESSION_ONLY, store.effective(owner.copy(platformId = "qq")))
+        val glob = owner.copy(toolId = "core.glob")
+        assertEquals(ToolPermissionLevel.ALLOW, store.effective(glob.copy(platformId = "qq")))
+        assertFalse(store.permissions.value.containsKey(glob))
+        assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey(
+            "core.history-read", ToolPermissionSource.PLATFORM_OTHER, platformId = "wechat",
+        )))
+        store.set(owner, ToolPermissionLevel.DENY)
+        assertEquals(ToolPermissionLevel.DENY, AppToolPermissionStore(storage).effective(owner))
+        assertEquals(ToolPermissionLevel.SESSION_ONLY, store.effective(owner.copy(platformId = "qq")))
+        store.revokePlatformOwner(ToolPermissionAccountScope("wechat", "install", "account"))
+        assertEquals(ToolPermissionLevel.ALLOW, store.effective(glob.copy(platformId = "qq")))
+    }
+
+    @Test
     fun filePermissionsCannotExpandTheSourceBoundary() {
         for (tool in listOf("core.read_file", "core.glob", "core.grep")) {
             for (source in ToolPermissionSource.entries) {

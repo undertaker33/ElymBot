@@ -86,6 +86,7 @@ internal fun PlatformPage(
     selectedLaunchIds: Set<String> = emptySet(),
     onActivatePersona: (() -> Unit)? = null,
     qqAccount: PlatformAccountUiState? = null,
+    onWechat: (() -> Unit)? = null,
 ) {
     val browse = rememberScrollState()
     val installedConnections = remember(state) {
@@ -134,7 +135,7 @@ internal fun PlatformPage(
                     state != null && state.authorized && !state.restorationComplete ->
                         LinearProgressIndicator(Modifier.fillMaxWidth().semanticsLabel(stringResource(R.string.elym_platform_loading)))
                     sessionId == null && onActivatePersona != null ->
-                        EmptyMessage(platformDisplayName(QqPluginId), R.drawable.elym_platform) {
+                        EmptyMessage(stringResource(R.string.elym_platform), R.drawable.elym_platform) {
                             if (query == null) Action(stringResource(R.string.elym_guide_activate_persona), onActivatePersona)
                         }
                     installedConnections.isEmpty() -> EmptyMessage(stringResource(R.string.elym_no_platforms), R.drawable.elym_platform) {
@@ -159,19 +160,25 @@ internal fun PlatformPage(
                                     title = platformDisplayName(conn.pluginId),
                                     icon = R.drawable.elym_platform,
                                     onClick = {
-                                        if (conn.pluginId == QqPluginId) onQq() else selectedAccount = conn.pluginId
+                                        when (conn.pluginId) {
+                                            QqPluginId -> onQq()
+                                            WechatPluginId -> onWechat?.invoke()
+                                            else -> selectedAccount = conn.pluginId
+                                        }
                                     },
                                     subtitle = if (startingRuntime != null) {
                                         stringResource(startingRuntime.startupLabelRes(conn.pluginId == QqPluginId))
                                     } else {
                                         conn.displayAccount(qqAccount) ?: if (conn.availability == PlatformAvailability.Active &&
-                                            (conn.pluginId != QqPluginId || qqAccount?.policy == null)) stringResource(R.string.pa_first) else null
+                                            conn.pluginId != WechatPluginId && (conn.pluginId != QqPluginId || qqAccount?.policy == null)) stringResource(R.string.pa_first) else null
                                     },
                                     badge = if (startingRuntime != null && percent != null) {
                                         stringResource(R.string.elym_progress_approx_percent, percent)
                                     } else {
                                         stringResource(conn.statusLabel)
                                     },
+                                    enabled = conn.pluginId != WechatPluginId ||
+                                        (onWechat != null && conn.enabled && conn.availability == PlatformAvailability.Active),
                                     selected = conn.availability == PlatformAvailability.Active &&
                                         runtime?.phase == PlatformRuntimePhase.CONNECTED,
                                 )
@@ -578,11 +585,12 @@ private fun PlatformBatchFeedbackBanner(
 @Composable
 internal fun platformDisplayName(pluginId: String): String = when (pluginId) {
     QqPluginId -> stringResource(R.string.pa_qq)
+    WechatPluginId -> stringResource(R.string.wx_name)
     else -> pluginId
 }
 
 private fun PlatformConnectionState.displayAccount(qq: PlatformAccountUiState?): String? =
-    runtime?.accountId ?: qq?.editingAccountId?.takeIf {
+    if (pluginId == WechatPluginId) null else runtime?.accountId ?: qq?.editingAccountId?.takeIf {
         pluginId == QqPluginId && availability == PlatformAvailability.Active && runtime?.phase == PlatformRuntimePhase.STOPPED
     }
 
@@ -942,7 +950,7 @@ internal fun QqPlatformPage(
 }
 
 @Composable
-private fun QqLoginQr(challenge: PlatformLoginChallenge, modifier: Modifier = Modifier) {
+internal fun QqLoginQr(challenge: PlatformLoginChallenge, modifier: Modifier = Modifier, label: Int = R.string.elym_qq_login_qr) {
     val expiresAt = challenge.expiresAtEpochMillis
     var expired by remember(challenge) { mutableStateOf(expiresAt != null && expiresAt <= System.currentTimeMillis()) }
     LaunchedEffect(challenge) {
@@ -957,7 +965,7 @@ private fun QqLoginQr(challenge: PlatformLoginChallenge, modifier: Modifier = Mo
         val matrix = challenge.qrMatrix
         val quietZone = 4
         Canvas(modifier.widthIn(max = 248.dp).fillMaxWidth().aspectRatio(1f)
-            .semanticsLabel(stringResource(R.string.elym_qq_login_qr))) {
+            .semanticsLabel(stringResource(label))) {
             drawRect(Color.White)
             val cells = matrix.dimension + quietZone * 2
             val modulePx = (minOf(size.width, size.height) / cells).toInt()
@@ -1086,11 +1094,11 @@ internal val PlatformStartupStage.labelRes: Int get() = when (this) {
 private val PlatformRuntimeState.isQqManualLoginWait: Boolean
     get() = phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && progressPercent == null && loginChallenge == null
 
-private val PlatformConnectionState.statusLabel: Int get() = when (availability) {
+internal val PlatformConnectionState.statusLabel: Int get() = when (availability) {
     PlatformAvailability.NotInstalled -> R.string.elym_plugin_not_installed
     PlatformAvailability.Disabled -> R.string.elym_plugin_disabled
     PlatformAvailability.Restoring -> R.string.elym_plugin_restoring
-    PlatformAvailability.Unavailable -> R.string.elym_qq_unavailable
+    PlatformAvailability.Unavailable -> if (pluginId == WechatPluginId) R.string.wx_unavailable else R.string.elym_qq_unavailable
     PlatformAvailability.Active -> if (pluginId != QqPluginId) runtime?.phase.platformLabel else when (runtime?.phase) {
         null, PlatformRuntimePhase.STOPPED -> R.string.elym_qq_stopped
         PlatformRuntimePhase.PREPARING -> R.string.elym_qq_preparing

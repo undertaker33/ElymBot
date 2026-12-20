@@ -61,14 +61,7 @@ internal fun QqRulesScreen(
     current: Boolean,
     back: () -> Unit,
     accountState: PlatformAccountUiState?,
-    tools: Boolean = false,
 ) {
-    if (tools && accountState != null && sessionId != null) {
-        key(sessionId, accountState.installation, accountState.accountId) {
-            QqToolsPage(model, sessionId, accountState, current, back)
-        }
-        return
-    }
     val policy = accountState?.policy
     if (accountState == null || policy == null || sessionId == null || connection?.enabled != true ||
         connection.availability != PlatformAvailability.Active
@@ -79,7 +72,7 @@ internal fun QqRulesScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), back)
-                Text(stringResource(if (tools) R.string.tp_title else R.string.pa_rules), Modifier.semantics { heading() }, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Ink)
+                Text(stringResource(R.string.pa_rules), Modifier.semantics { heading() }, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Ink)
             }
             EmptyMessage(stringResource(R.string.elym_qq_settings_unavailable), R.drawable.elym_sliders)
         }

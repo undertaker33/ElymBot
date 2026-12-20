@@ -39,12 +39,12 @@ internal class AppToolAccessPolicy(
     override fun supportsPluginToolDiscovery(): Boolean = true
 
     /** Upper bound for a public reply. The live source and target are checked again on use. */
-    fun visiblePublicToolIds(source: ToolPermissionSource): Set<String> {
+    fun visiblePublicToolIds(source: ToolPermissionSource, platformId: String? = null): Set<String> {
         if (source != ToolPermissionSource.PLATFORM_OTHER) return emptySet()
         val store = permissionStore ?: return emptySet()
         val ids = mutableSetOf<String>()
         val clock = "elymbot.current-time"
-        if (store.effective(ToolPermissionKey(clock, source)) != ToolPermissionLevel.DENY) ids += clock
+        if (store.effective(ToolPermissionKey(clock, source, platformId = platformId)) != ToolPermissionLevel.DENY) ids += clock
         for (snapshot in pluginRuntimeManager.pluginToolDiscoverySnapshot()) {
             val identity = snapshot.installationIdentity ?: continue
             if (snapshot.availability != PluginToolAvailability.AVAILABLE || ToolScope.MAIN_SESSION !in snapshot.definition.scopes) continue
@@ -53,7 +53,7 @@ internal class AppToolAccessPolicy(
             if (!pluginRuntimeManager.isToolConfigured(identity, declaration.toolId)) continue
             val account = pluginRuntimeManager.activePlatformPermissionScope(identity)
             if (account != null && !store.platformToolEnabled(account, declaration.toolId)) continue
-            if (store.effective(ToolPermissionKey(declaration.toolId, source), declaration.access) != ToolPermissionLevel.DENY) {
+            if (store.effective(ToolPermissionKey(declaration.toolId, source, platformId = platformId), declaration.access) != ToolPermissionLevel.DENY) {
                 ids += declaration.toolId
             }
         }
@@ -199,7 +199,7 @@ internal class AppToolAccessPolicy(
         val sensitive = declaration?.access == PluginToolAccess.ACCOUNT_READ ||
             declaration?.access == PluginToolAccess.PLATFORM_ACTION
         val accountScope = if (sensitive) identity?.let(pluginRuntimeManager::activePlatformPermissionScope) ?: return false else null
-        return store.effective(ToolPermissionKey(toolId, source, accountScope), declaration?.access) != ToolPermissionLevel.DENY
+        return store.effective(ToolPermissionKey(toolId, source, accountScope, permissionPlatformId(context, source)), declaration?.access) != ToolPermissionLevel.DENY
     }
 
     private fun lifecycleDenial(identity: ToolInstallationIdentity): ToolAccessDenial? =
@@ -219,6 +219,10 @@ internal class AppToolAccessPolicy(
             "Enable time awareness to create, update, or list scheduled tasks."
     }
 }
+
+internal fun permissionPlatformId(context: ToolAccessContext, source: ToolPermissionSource): String? =
+    if (source == ToolPermissionSource.PLATFORM_OWNER || source == ToolPermissionSource.PLATFORM_OTHER)
+        context.inputMessage?.origin?.installationIdentity?.pluginId else null
 
 /** Public context cannot use file roots or unscoped result references, even if advertised by mistake. */
 internal fun allowsToolMaterialAccess(

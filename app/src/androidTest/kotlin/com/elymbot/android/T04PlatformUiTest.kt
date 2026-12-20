@@ -8,6 +8,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
 import com.elymbot.android.session.*
 import com.elymbot.android.ui.*
 import com.elymbot.core.contract.*
@@ -44,6 +45,35 @@ class T04PlatformUiTest {
     )
     private val saved = mutableListOf<Pair<PlatformAccountSettings, Boolean>>()
     private val ownerBindings = mutableListOf<String?>()
+
+    @Test
+    fun wechatOnlyWithoutMainOffersPersonaActivationAfterExit() {
+        val mainId = mutableStateOf<String?>(null)
+        var activations = 0
+        val connections = PlatformConnectionsState(
+            authorized = true,
+            restorationComplete = true,
+            connections = listOf(PlatformConnectionState(WechatPluginId, true, PlatformAvailability.Active)),
+        )
+        render {
+            PlatformPage(
+                state = connections, current = true, footerClearance = 0.dp,
+                onQq = {}, onPlugins = null, sessionId = mainId.value,
+                onActivatePersona = if (mainId.value == null) {
+                    { activations++; mainId.value = "main" }
+                } else null,
+                onWechat = {},
+            )
+        }
+        compose.onNodeWithText(text(R.string.pa_qq)).assertDoesNotExist()
+        click(R.string.elym_guide_activate_persona)
+        compose.onNodeWithText(text(R.string.wx_name)).assertExists()
+        compose.onNodeWithText(text(R.string.pa_qq)).assertDoesNotExist()
+        compose.runOnIdle { mainId.value = null }
+        compose.onNodeWithText(text(R.string.pa_qq)).assertDoesNotExist()
+        click(R.string.elym_guide_activate_persona)
+        compose.runOnIdle { assertEquals(2, activations) }
+    }
 
     private fun account(types: Set<PlatformAccountType>): MutableStateFlow<PlatformAccountUiState> {
         val state = MutableStateFlow(PlatformAccountUiState(
@@ -203,11 +233,11 @@ class T04PlatformUiTest {
     }
 
     @Test
-    fun fourFiltersAndCompletedTaskReactivationRetainOldFailure() {
+    fun legacyPauseAndCompletedTaskReactivationRetainOldFailure() {
         val labels = mapOf(
             ScheduledTaskState.RUNNING to R.string.elym_task_enabled,
             ScheduledTaskState.PAUSED to R.string.elym_task_paused,
-            ScheduledTaskState.DEPENDENCY_MISSING to R.string.task_missing,
+            ScheduledTaskState.DEPENDENCY_MISSING to R.string.elym_task_paused,
             ScheduledTaskState.COMPLETED to R.string.elym_task_ended,
         )
         val tasks = labels.keys.map { state ->
@@ -258,12 +288,12 @@ class T04PlatformUiTest {
                 ScheduledTaskDetailPage(model, agent, selected, true, true) { detail = null }
             }
         }
-        for ((state, label) in labels) {
+        for (label in labels.values.distinct()) {
             val chip = compose.onNode(hasText(text(label)) and button and SemanticsMatcher.keyIsDefined(SemanticsProperties.Selected))
             chip.performScrollTo().performClick().assertIsSelected()
             tasks.forEach { task ->
                 val row = compose.onNodeWithText(task.title)
-                if (task.state == state) row.assertExists() else row.assertDoesNotExist()
+                if (labels[task.state] == label) row.assertExists() else row.assertDoesNotExist()
             }
         }
         compose.onNodeWithText(completed.title).performScrollTo().performClick()

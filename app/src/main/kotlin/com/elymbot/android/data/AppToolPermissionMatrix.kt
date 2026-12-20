@@ -23,7 +23,23 @@ data class ToolPermissionKey(
     val toolId: String,
     val source: ToolPermissionSource,
     val accountScope: ToolPermissionAccountScope? = null,
+    val platformId: String? = null,
 )
+
+/** Host-issued identity of the platform authority displayed when a permission is edited. */
+data class ToolPermissionSourceSnapshot(
+    val platformId: String,
+    val installationId: String,
+    val accountId: String,
+    val ownerActorId: String?,
+    val revision: Long,
+)
+
+internal fun isCurrentPlatformPermissionRequest(
+    key: ToolPermissionKey, requested: ToolPermissionSourceSnapshot, current: ToolPermissionSourceSnapshot?,
+): Boolean = key.source in setOf(ToolPermissionSource.PLATFORM_OWNER, ToolPermissionSource.PLATFORM_OTHER) &&
+    key.platformId == requested.platformId && requested == current &&
+    (key.source != ToolPermissionSource.PLATFORM_OWNER || requested.ownerActorId != null)
 
 data class ToolPermissionCatalogItem(
     val toolId: String,
@@ -96,7 +112,11 @@ object AppToolPermissionMatrix {
         access: PluginToolAccess? = null,
     ): ToolPermissionLevel {
         val allowed = levels(key, access)
-        val selected = settings[key] ?: allowed.firstOrNull() ?: return ToolPermissionLevel.DENY
+        val legacy = if (key.platformId != null) settings[key.copy(platformId = null)] else null
+        val selected = settings[key] ?: legacy?.takeIf {
+            it == ToolPermissionLevel.DENY || it == ToolPermissionLevel.SESSION_ONLY || key.platformId == "qq"
+        }
+            ?: allowed.firstOrNull() ?: return ToolPermissionLevel.DENY
         return selected.takeIf { it in allowed } ?: ToolPermissionLevel.DENY
     }
 }

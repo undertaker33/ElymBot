@@ -611,6 +611,7 @@ internal fun PluginDetailPage(
     onOpenTasks: (() -> Unit)? = null,
     sessionId: String? = null,
     onConfigure: () -> Unit = {},
+    onOpenWechat: (() -> Unit)? = null,
 ) {
     val detailKey = "$pluginId:${publisherId.orEmpty()}"
     var activeAction by remember(detailKey) { mutableStateOf<PluginDetailActionKind?>(null) }
@@ -678,6 +679,8 @@ internal fun PluginDetailPage(
     }
     val quickEntry = if (installed?.availability == PluginRuntimeAvailability.Active) {
         when {
+            pluginId == WechatPluginId && onOpenWechat != null ->
+                Triple(R.string.wx_open, R.drawable.elym_platform, onOpenWechat)
             pluginId == QqPluginId && onOpenQq != null ->
                 Triple(R.string.elym_faq_open_qq, R.drawable.elym_platform, onOpenQq)
             pluginId == "scheduled-tasks" && onOpenTasks != null ->
@@ -1904,6 +1907,7 @@ internal fun pluginName(id: String): String = pluginNameResource(id)?.let { stri
 
 internal fun pluginNameResource(id: String): Int? = when (id) {
     "scheduled-tasks" -> R.string.elym_scheduled_tasks
+    WechatPluginId -> R.string.wx_name
     QqPluginId -> R.string.elym_plugin_qq
     "web-search" -> R.string.elym_plugin_web_search
     else -> null

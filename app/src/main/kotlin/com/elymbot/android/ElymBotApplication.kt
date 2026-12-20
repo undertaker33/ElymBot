@@ -224,7 +224,9 @@ class ElymBotApplication : Application() {
                 null -> null
             }
             if (source != null && !context.isScheduledTurn &&
-                toolPermissionStore.effective(ToolPermissionKey(toolId, source)) == ToolPermissionLevel.ALLOW
+                toolPermissionStore.effective(ToolPermissionKey(toolId, source,
+                    platformId = context.inputMessage?.origin?.installationIdentity?.pluginId
+                        .takeIf { source == ToolPermissionSource.PLATFORM_OWNER })) == ToolPermissionLevel.ALLOW
             ) roots else roots.copy(mainWorkspaceRoot = null).let { restricted ->
                 roots.toolResultTextRoot?.let { restricted.withToolResultTextRoot(it.directory) } ?: restricted
             }
@@ -240,6 +242,7 @@ class ElymBotApplication : Application() {
             systemScheduler = ScheduledTaskSystemScheduler(applicationContext),
             checkMonitor = { check -> sessionService.checkPlatformMonitor(check) },
             observeMonitor = { check -> sessionService.observePlatformMonitor(check) },
+            authorizeTask = { target, monitor, grants -> sessionService.authorizeScheduledTask(target, monitor, grants) },
         )
         val messageNotificationPreferences = SharedPreferencesPlatformMessageNotificationPreferenceStore(
             applicationContext,

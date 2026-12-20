@@ -63,18 +63,31 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
         }
     }
 
+    /** Fail closed if the authority changed while a permission write was in progress. */
+    suspend fun deny(key: ToolPermissionKey) {
+        writeMutex.withLock {
+            withContext(NonCancellable) {
+                mutablePermissions.value = mutablePermissions.value + (key to ToolPermissionLevel.DENY)
+                val committed = withContext(Dispatchers.IO) { storage.write(encodeKey(key), ToolPermissionLevel.DENY.name) }
+                check(committed) { "Could not revoke tool permission" }
+            }
+        }
+    }
+
     /** A different authenticated account invalidates the old account's source grants. */
-    suspend fun revokePlatformScope(scope: ToolPermissionAccountScope) = revoke(scope) { true }
+    suspend fun revokePlatformScope(scope: ToolPermissionAccountScope) = revoke { it.accountScope == scope }
 
     /** Changing the owner invalidates only that owner's source grants. */
-    suspend fun revokePlatformOwner(scope: ToolPermissionAccountScope) =
-        revoke(scope) { it.source == ToolPermissionSource.PLATFORM_OWNER }
+    suspend fun revokePlatformOwner(scope: ToolPermissionAccountScope) = revoke {
+        it.source == ToolPermissionSource.PLATFORM_OWNER &&
+            (it.platformId == scope.pluginId || it.platformId == null && it.accountScope == scope)
+    }
 
-    private suspend fun revoke(scope: ToolPermissionAccountScope, matches: (ToolPermissionKey) -> Boolean) {
+    private suspend fun revoke(matches: (ToolPermissionKey) -> Boolean) {
         writeMutex.withLock {
             withContext(NonCancellable + Dispatchers.IO) {
                 val keys = mutablePermissions.value.filter { (key, level) ->
-                    key.accountScope == scope && level != ToolPermissionLevel.DENY && matches(key)
+                    level != ToolPermissionLevel.DENY && matches(key)
                 }.keys
                 for (key in keys) {
                     check(storage.write(encodeKey(key), ToolPermissionLevel.DENY.name)) { "Could not revoke tool permission" }
@@ -109,6 +122,10 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
         }
 
         fun encodeKey(key: ToolPermissionKey): String {
+            key.platformId?.let { platform ->
+                require(platform.isNotBlank())
+                return "v3/${encodePart(platform)}/${encodePart(encodeKey(key.copy(platformId = null)))}"
+            }
             val scope = key.accountScope ?: return "${key.source.name}/${key.toolId}"
             fun encode(value: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray(Charsets.UTF_8))
             return "v2/${key.source.name}/${encode(key.toolId)}/${encode(scope.pluginId)}/${encode(scope.installationId)}/${encode(scope.accountId)}"
@@ -116,6 +133,16 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
 
         fun decode(values: Map<String, String>): Map<ToolPermissionKey, ToolPermissionLevel> = buildMap {
             for ((storedKey, value) in values) {
+                if (storedKey.startsWith("v3/")) {
+                    val parts = storedKey.split('/')
+                    if (parts.size != 3) continue
+                    val platform = try { decodePart(parts[1]).takeIf(String::isNotBlank) ?: continue }
+                        catch (_: IllegalArgumentException) { continue }
+                    val inner = try { decodePart(parts[2]) } catch (_: IllegalArgumentException) { continue }
+                    if (inner.startsWith("v3/")) continue
+                    for ((key, level) in decode(mapOf(inner to value))) put(key.copy(platformId = platform), level)
+                    continue
+                }
                 if (storedKey.startsWith("v2/")) {
                     val parts = storedKey.split('/')
                     if (parts.size != 6) continue
@@ -142,7 +169,6 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
             // Grants and plugin settings never transfer to another platform or account.
             val builtInIds = AppToolPermissionMatrix.builtInCatalog().mapTo(mutableSetOf()) { it.toolId }
             for ((storedKey, value) in values) {
-                if (value != ToolPermissionLevel.DENY.name) continue
                 val separator = storedKey.indexOf('/')
                 if (separator <= 0) continue
                 val source = when (storedKey.substring(0, separator)) {
@@ -151,7 +177,12 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
                     else -> continue
                 }
                 val toolId = storedKey.substring(separator + 1)
-                if (toolId in builtInIds) putIfAbsent(ToolPermissionKey(toolId, source), ToolPermissionLevel.DENY)
+                if (toolId !in builtInIds) continue
+                val level = ToolPermissionLevel.entries.firstOrNull { it.name == value } ?: ToolPermissionLevel.DENY
+                if (level == ToolPermissionLevel.DENY || level == ToolPermissionLevel.SESSION_ONLY) {
+                    putIfAbsent(ToolPermissionKey(toolId, source), level)
+                }
+                putIfAbsent(ToolPermissionKey(toolId, source, platformId = "qq"), level)
             }
         }
     }

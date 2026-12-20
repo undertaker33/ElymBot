@@ -362,7 +362,55 @@ class ElymBotSessionService internal constructor(
         }
     }
 
+    override val toolPermissionSourceSnapshots: Flow<Map<String, com.elymbot.android.data.ToolPermissionSourceSnapshot>> get() =
+        platformChangeVersion.map {
+            permissionAuthorityLock.withLock {
+                verifiedPlatformAccounts.keys.mapNotNull { platform ->
+                    permissionSourceSnapshotLocked(platform)?.let { platform to it }
+                }.toMap()
+            }
+        }
+
+    private suspend fun permissionSourceSnapshotLocked(platform: String): com.elymbot.android.data.ToolPermissionSourceSnapshot? {
+        val account = verifiedPlatformAccounts[platform] ?: return null
+        val stable = ToolInstallationIdentity(platform, account.first)
+        val runtime = runtimePlatformIdentity(stable) ?: return null
+        if (!stablePlatformActive(stable)) return null
+        return withActiveInboundPlatformHandle(runtime) { handle ->
+            val state = handle.state.value
+            if (state.phase != PlatformRuntimePhase.CONNECTED || state.accountId != account.second || handle.platformId != platform) {
+                return@withActiveInboundPlatformHandle null
+            }
+            val owner = verifiedPlatformOwners[platform]?.takeIf { it.installation == stable && it.accountId == account.second }
+            val binding = owner?.let { repository.database.platformRouteDao().getOwnerBinding(stable, account.second) }
+            val verifiedOwner = binding?.verifiedOwnerIdentity(stable, state, true, handle.platformId)?.takeIf { it == owner }
+            if (platform == WECHAT_PLATFORM_ID && (handle as? com.elymbot.core.contract.PlatformAuthenticatedPeerProvider)
+                    ?.authenticatedPeerId?.value != verifiedOwner?.actorId) return@withActiveInboundPlatformHandle null
+            com.elymbot.android.data.ToolPermissionSourceSnapshot(platform, stable.instanceId, account.second,
+                verifiedOwner?.actorId, permissionAuthorityRevisions[platform] ?: 0L)
+        }
+    }
+
     override suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
+        require(key.source != ToolPermissionSource.PLATFORM_OWNER && key.source != ToolPermissionSource.PLATFORM_OTHER && key.platformId == null)
+        writeToolPermission(key, level)
+    }
+
+    override suspend fun setPlatformToolPermission(
+        key: ToolPermissionKey, level: ToolPermissionLevel, source: com.elymbot.android.data.ToolPermissionSourceSnapshot,
+    ) = permissionAuthorityLock.withLock {
+        require(com.elymbot.android.data.isCurrentPlatformPermissionRequest(key, source, permissionSourceSnapshotLocked(source.platformId))) {
+            "Platform permission source changed"
+        }
+        writeToolPermission(key, level)
+        if (permissionSourceSnapshotLocked(source.platformId) != source) {
+            toolPermissionStore?.deny(key)
+            error("Platform permission source changed")
+        }
+        Unit
+    }
+
+    private suspend fun writeToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
         val store = toolPermissionStore ?: throw UnsupportedOperationException("Tool permission storage is unavailable")
         val snapshot = pluginRuntimeManager?.pluginToolDiscoverySnapshot()?.singleOrNull { it.definition.id == key.toolId }
         val declaration = snapshot?.installationIdentity?.let { pluginRuntimeManager?.activeToolDeclaration(it, key.toolId) }
@@ -377,17 +425,21 @@ class ElymBotSessionService internal constructor(
         val manager = pluginRuntimeManager ?: throw IllegalArgumentException("Platform installation is unavailable")
         val runtime = manager.activeIdentity(scope.pluginId, scope.installationId)
             ?: throw IllegalArgumentException("Platform installation is unavailable")
-        val ownerAtRequest = if (key.source == ToolPermissionSource.PLATFORM_OWNER) verifiedPlatformOwners[scope.pluginId] else null
+        val sourcePlatform = key.platformId ?: scope.pluginId
+        val ownerAtRequest = if (key.source == ToolPermissionSource.PLATFORM_OWNER) verifiedPlatformOwners[sourcePlatform] else null
         val stable = ToolInstallationIdentity(scope.pluginId, scope.installationId)
-        val bindingAtRequest = if (key.source == ToolPermissionSource.PLATFORM_OWNER) {
-            repository.database.platformRouteDao().getOwnerBinding(stable, scope.accountId)
-        } else null
+        val bindingAtRequest = ownerAtRequest?.let {
+            repository.database.platformRouteDao().getOwnerBinding(it.installation, it.accountId)
+        }
         val saved = withActiveInboundPlatformHandle(runtime) {
             require(manager.activePlatformPermissionScope(runtime) == scope &&
                 verifiedPlatformAccounts[scope.pluginId] == (scope.installationId to scope.accountId))
             if (key.source == ToolPermissionSource.PLATFORM_OWNER) {
-                require(verifiedPlatformOwners[scope.pluginId] === ownerAtRequest &&
-                    repository.database.platformRouteDao().getOwnerBinding(stable, scope.accountId) == bindingAtRequest)
+                require(ownerAtRequest != null && bindingAtRequest?.ownerBound == true &&
+                    stablePlatformActive(ownerAtRequest.installation) &&
+                    verifiedPlatformAccounts[sourcePlatform] == (ownerAtRequest.installation.instanceId to ownerAtRequest.accountId) &&
+                    verifiedPlatformOwners[sourcePlatform] === ownerAtRequest &&
+                    repository.database.platformRouteDao().getOwnerBinding(ownerAtRequest.installation, ownerAtRequest.accountId) == bindingAtRequest)
             }
             val current = manager.activeToolDeclaration(runtime, key.toolId)
             require(current != null && current.access in setOf(
@@ -475,6 +527,38 @@ class ElymBotSessionService internal constructor(
     private val compactionRegistrationLock = Any()
     private val activeCompactions = MutableStateFlow<Map<String, ActiveCompaction>>(emptyMap())
     private val inboundAssetLeases = ConcurrentHashMap<String, AssetReferenceLease>()
+    private val outboundMediaLeases = ConcurrentHashMap<Pair<ToolInstallationIdentity, String>, OutboundMediaLease>()
+    private val permissionAuthorityLock = Mutex()
+    private val permissionAuthorityRevisions = ConcurrentHashMap<String, Long>()
+
+    private fun invalidatePermissionAuthority(platform: String) {
+        permissionAuthorityRevisions.merge(platform, 1L) { old, increment -> old + increment }
+    }
+
+    private data class OutboundMediaLease(
+        val reference: MediaResourceReference,
+        val asset: com.elymbot.android.data.AttachmentEntity,
+        val source: PlatformInboundInboxEntity,
+        val handle: PlatformPluginHandle,
+        val stable: ToolInstallationIdentity,
+    )
+
+    private suspend fun copyAuthorizedOutboundMedia(
+        runtime: ToolInstallationIdentity, reference: MediaResourceReference, destination: java.io.OutputStream, maxBytes: Long,
+    ): com.elymbot.core.contract.PlatformMediaReadResult {
+        val lease = outboundMediaLeases[runtime to reference.resourceId] ?: return com.elymbot.core.contract.PlatformMediaReadResult.NotFound
+        if (lease.reference != reference || maxBytes <= 0 || !isInboundPlatformInstanceActive(runtime) ||
+            stablePlatformIdentity(runtime) != lease.stable || lease.handle.state.value.phase != PlatformRuntimePhase.CONNECTED ||
+            lease.handle.state.value.accountId != lease.source.accountId || !manualSourceAllowed(lease.source, lease.handle, lease.stable)
+        ) return com.elymbot.core.contract.PlatformMediaReadResult.NotFound
+        if (lease.asset.byteSize > maxBytes) return com.elymbot.core.contract.PlatformMediaReadResult.TooLarge
+        return withContext(Dispatchers.IO) {
+            val file = repository.assets.file(lease.asset.privatePath)
+            if (!file.isFile || file.length() != lease.asset.byteSize) return@withContext com.elymbot.core.contract.PlatformMediaReadResult.NotFound
+            file.inputStream().use { it.copyTo(destination) }
+            com.elymbot.core.contract.PlatformMediaReadResult.Copied(lease.asset.mediaType, lease.asset.byteSize)
+        }
+    }
     private val sessionLocks = ConcurrentHashMap<String, Mutex>()
     private val transcriptWindowLock = Mutex()
     private val platformRouteLocks = ConcurrentHashMap<String, Mutex>()
@@ -513,6 +597,7 @@ class ElymBotSessionService internal constructor(
                 requestInvalidContextMediaCleanup()
                 recoverScheduledTaskRuns()
                 repository.database.replyDeliveryDao().recoverSendingAsUnknown(System.currentTimeMillis())
+                clearTerminalManualReplyImages()
                 repository.database.platformRouteDao().recoverRunningAsUnknown(System.currentTimeMillis())
                 repository.database.platformRouteDao().recoverSendingCommandReceiptsAsUnknown(System.currentTimeMillis())
                 initializePlatformRunIntent(appContext, platformRuntimePreferences)
@@ -1831,6 +1916,9 @@ class ElymBotSessionService internal constructor(
         val sessionId = repository.database.replySubmissionDao().sessionForMessage(messageId)
             ?: fail(UiIssue.InvalidInput)
         if (current.targetKey.startsWith("manual:")) {
+            if (current.savedTargetMessage()?.segments?.any { it is AgentMessageSegment.Image } == true &&
+                repository.database.attachmentDao().forMessage(messageId).isEmpty()
+            ) fail(UiIssue.InvalidInput)
             val source = manualSource(sessionId, current.targetKey.removePrefix("manual:")) ?: fail(UiIssue.InvalidInput)
             if (current.failureCode?.endsWith("|true") != true || current.savedTargetMessage()?.reference != manualReference(source)) {
                 fail(UiIssue.InvalidInput)
@@ -2150,6 +2238,9 @@ class ElymBotSessionService internal constructor(
                         enabled = plugin?.enabled == true,
                         availability = availability,
                         runtime = runtimeState ?: flowOf(PlatformRuntimeState(PlatformRuntimePhase.STOPPED)),
+                        verification = identity?.let { active -> withActiveInboundPlatformHandle(active) { handle ->
+                            (handle as? com.elymbot.core.contract.PlatformLoginVerificationHandle)?.verificationRequired
+                        } } ?: flowOf(false),
                         ownerBindings = if (pluginId == QQ_PLATFORM_ID) ownerBindings else emptyList(),
                         identity = identity,
                     ),
@@ -2162,7 +2253,9 @@ class ElymBotSessionService internal constructor(
         } else {
             combine(runtimeFlows) { runtimes -> runtimes.toList() }
         }
-        return runtimeUpdates.map { runtimes ->
+        val verificationUpdates = if (projections.isEmpty()) flowOf(emptyList()) else
+            combine(projections.map { it.verification }) { it.toList() }
+        return combine(runtimeUpdates, verificationUpdates) { runtimes, verification ->
             PlatformRuntimeObservationSnapshot(
                 restorationComplete = state.restorationComplete,
                 connections = projections.mapIndexed { index, projection ->
@@ -2171,6 +2264,7 @@ class ElymBotSessionService internal constructor(
                         enabled = projection.enabled,
                         availability = projection.availability,
                         runtime = runtimes[index],
+                        verificationRequired = verification[index],
                         ownerBinding = projection.ownerBindings.currentOwnerBinding()?.takeIf { owner ->
                             val runtime = runtimes[index]
                             runtime.phase == PlatformRuntimePhase.CONNECTED &&
@@ -2329,6 +2423,7 @@ class ElymBotSessionService internal constructor(
     override suspend fun stopPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
         awaitScheduledServiceReady()
+        permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
         return try {
             val stopped = platformOperationLocks.computeIfAbsent(pluginId) { Mutex() }.withLock {
                 withContext(NonCancellable) {
@@ -2368,10 +2463,15 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult =
-        platformAction(sessionId, pluginId, requireSelectedType = true, fallback = PlatformUiFailure.LoginFailed) { handle -> handle.refreshLogin() }
+    override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult {
+        if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
+        return platformAction(sessionId, pluginId, requireSelectedType = true, fallback = PlatformUiFailure.LoginFailed) { handle -> handle.refreshLogin() }
+    }
 
     override suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
+        if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
         awaitScheduledServiceReady()
         val result = platformAction(sessionId, pluginId, markRunning = true, requireSelectedType = true) { handle -> handle.reconnect() }
         if (result == PlatformUiActionResult.Completed) {
@@ -2381,13 +2481,16 @@ class ElymBotSessionService internal constructor(
         return result
     }
 
-    override suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
-        platformAction(sessionId, pluginId) { handle ->
+    override suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
+        if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
+        return platformAction(sessionId, pluginId) { handle ->
             activePlatformIdentity(pluginId)?.let(::stablePlatformIdentity)?.let { stable ->
                 withContext(Dispatchers.IO) { platformRuntimePreferences.edit().remove(stoppedEditKey(stable)).commit() }
             }
             handle.logout()
         }
+    }
 
     private suspend fun removeAutomaticOwnerGrant(
         binding: PlatformOwnerBindingEntity,
@@ -2407,6 +2510,14 @@ class ElymBotSessionService internal constructor(
     }
 
     override suspend fun updateQqPlatformSettings(
+        sessionId: String,
+        expectedRevision: Long,
+        settings: QqPlatformSettings,
+    ): QqPlatformSettingsUiResult = permissionAuthorityLock.withLock {
+        updateQqPlatformSettingsLocked(sessionId, expectedRevision, settings)
+    }
+
+    private suspend fun updateQqPlatformSettingsLocked(
         sessionId: String,
         expectedRevision: Long,
         settings: QqPlatformSettings,
@@ -2434,6 +2545,8 @@ class ElymBotSessionService internal constructor(
                 owner.actorId !in result.snapshot.settings.allowedPrivateUserIds &&
                 owner.actorId !in result.snapshot.settings.allowedUserIds
             ) {
+                if (!revokePreviousPlatformOwner(owner)) return QqPlatformSettingsUiResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+                invalidatePermissionAuthority(identity.pluginId)
                 repository.database.platformRouteDao().markOwnerUnbound(
                     owner.pluginId, owner.installationInstanceId, owner.accountId,
                     autoGrantedPrivatePermission = false,
@@ -2632,7 +2745,7 @@ class ElymBotSessionService internal constructor(
                         ) return@withActivePluginHandle false
                         val stable = stablePlatformIdentity(identity) ?: return@withActivePluginHandle false
                         failure = PlatformUiFailure.InvalidBinding
-                        val selectedType = platformPolicies.read(stable, "")?.settings?.type
+                        val selectedType = selectedPlatformType(stable, handle)
                             ?: return@withActivePluginHandle false
                         if (selectedType !in handle.capabilities.accountTypes) return@withActivePluginHandle false
                         withContext(Dispatchers.IO) { platformRuntimePreferences.edit().remove(stoppedEditKey(stable)).commit() }
@@ -2649,8 +2762,11 @@ class ElymBotSessionService internal constructor(
                                     prootGuestLauncher,
                                     historyScopeProvider = historyScopes,
                                     networkRecoveryContext = appContext,
+                                    outboundMedia = { reference, destination, maxBytes ->
+                                        copyAuthorizedOutboundMedia(identity, reference, destination, maxBytes)
+                                    },
                                 ),
-                                inboundSink = HostPlatformInboundSink(identity, handle.platformId, handle.state),
+                                inboundSink = HostPlatformInboundSink(identity, handle.platformId, handle.state, handle),
                             )
                             startedHere = true
                         }
@@ -2711,8 +2827,22 @@ class ElymBotSessionService internal constructor(
 
     internal fun observePlatformAccount(identity: ToolInstallationIdentity, state: StateFlow<PlatformRuntimeState>) {
         val watcher = scope.launch {
+            if (identity.pluginId == WECHAT_PLATFORM_ID) {
+                val handle = withActiveInboundPlatformHandle(identity) { it } ?: return@launch
+                val peer = (handle as? com.elymbot.core.contract.PlatformAuthenticatedPeerProvider)?.authenticatedPeerId
+                    ?: return@launch
+                combine(state, peer) { runtime, actor -> Triple(runtime.phase, runtime.accountId, actor) }.distinctUntilChanged().collect {
+                    ensureWechatIdentity(identity, handle)
+                    signalPlatformChanged()
+                    platformDeliveryWake.update { it + 1L }
+                    scope.launch { drainAllPlatformInboundQueues() }
+                }
+                return@launch
+            }
             state.map { it.phase to it.accountId }.distinctUntilChanged().collect { (phase, observedAccount) ->
                 if (!isInboundPlatformInstanceActive(identity)) return@collect
+                permissionAuthorityLock.withLock {
+                invalidatePermissionAuthority(identity.pluginId)
                 if (phase == PlatformRuntimePhase.CONNECTED && observedAccount != null) {
                     val installation = stablePlatformIdentity(identity)?.instanceId ?: return@collect
                     verifiedPlatformAccounts.remove(identity.pluginId)
@@ -2727,6 +2857,7 @@ class ElymBotSessionService internal constructor(
                             }
                         }
                         for (binding in bindings.filter { it.accountId != observedAccount || it.installationInstanceId != installation }) {
+                            if (!revokePreviousPlatformOwner(binding)) error("Could not revoke previous platform owner")
                             val oldIdentity = ToolInstallationIdentity(binding.pluginId, binding.installationInstanceId)
                             platformPolicies.read(oldIdentity, binding.accountId)?.let { old ->
                                 val restricted = restrictPublicContextForIdentity(old.settings, null)
@@ -2735,7 +2866,10 @@ class ElymBotSessionService internal constructor(
                         }
                         toolPermissionStore?.permissions?.value?.keys?.mapNotNull { it.accountScope }
                             ?.filter { it.pluginId == identity.pluginId && (it.installationId != installation || it.accountId != observedAccount) }
-                            ?.distinct()?.forEach { toolPermissionStore?.revokePlatformScope(it) }
+                            ?.distinct()?.forEach {
+                                toolPermissionStore?.revokePlatformScope(it)
+                                toolPermissionStore?.revokePlatformOwner(it)
+                            }
                         val stable = ToolInstallationIdentity(identity.pluginId, installation)
                         verifiedPlatformOwners.remove(identity.pluginId)
                         routes.getOwnerBinding(stable, observedAccount)?.verifiedOwnerIdentity(stable, state.value, true, identity.pluginId)
@@ -2766,6 +2900,7 @@ class ElymBotSessionService internal constructor(
                     verifiedPlatformAccounts.remove(identity.pluginId)
                     verifiedPlatformOwners.remove(identity.pluginId)
                 }
+                }
                 if (identity.pluginId == QQ_PLATFORM_ID) {
                     requestInvalidContextMediaCleanup()
                 }
@@ -2776,6 +2911,58 @@ class ElymBotSessionService internal constructor(
         }
         platformAccountObservers.put(identity.pluginId, watcher)?.cancel()
     }
+
+    /** Pairing and first ingress share this host-side barrier without reacquiring the plugin handle lock. */
+    private suspend fun ensureWechatIdentity(runtime: ToolInstallationIdentity, handle: PlatformPluginHandle): Boolean =
+        permissionAuthorityLock.withLock {
+            val stable = stablePlatformIdentity(runtime) ?: return@withLock false
+            val state = handle.state.value
+            val account = state.accountId?.takeIf { state.phase == PlatformRuntimePhase.CONNECTED && it.isNotBlank() }
+            val peer = (handle as? com.elymbot.core.contract.PlatformAuthenticatedPeerProvider)
+                ?.authenticatedPeerId?.value?.takeIf { it.isNotBlank() && it != account }
+            if (handle.platformId != WECHAT_PLATFORM_ID || !isInboundPlatformInstanceActive(runtime) || account == null || peer == null) {
+                if (verifiedPlatformAccounts.containsKey(runtime.pluginId) || verifiedPlatformOwners.containsKey(runtime.pluginId)) {
+                    invalidatePermissionAuthority(runtime.pluginId)
+                }
+                verifiedPlatformAccounts.remove(runtime.pluginId)
+                verifiedPlatformOwners.remove(runtime.pluginId)
+                return@withLock false
+            }
+            val dao = repository.database.platformRouteDao()
+            for (old in dao.listOwnerBindings(stable.pluginId).filter {
+                it.ownerBound && (it.installationInstanceId != stable.instanceId || it.accountId != account)
+            }) {
+                if (!revokePreviousPlatformOwner(old)) return@withLock false
+                toolPermissionStore?.revokePlatformScope(ToolPermissionAccountScope(old.pluginId, old.installationInstanceId, old.accountId))
+                dao.markOwnerUnbound(old.pluginId, old.installationInstanceId, old.accountId, false, System.currentTimeMillis())
+            }
+            val previous = dao.getOwnerBinding(stable, account)
+            if (previous?.ownerBound == true && previous.actorId != peer) {
+                if (!revokePreviousPlatformOwner(previous)) return@withLock false
+                dao.markOwnerUnbound(stable.pluginId, stable.instanceId, account, false, System.currentTimeMillis())
+            }
+            val policy = platformPolicies.read(stable, account)
+            if (policy == null) {
+                platformPolicies.save(stable, account, null, platformAccountDefaults(PlatformAccountType.BOT)) ?: return@withLock false
+            } else if (policy.settings.type != PlatformAccountType.BOT) {
+                platformPolicies.save(stable, account, policy.revision, policy.settings.copy(type = PlatformAccountType.BOT))
+                    ?: return@withLock false
+            }
+            if (previous?.ownerBound != true || previous.actorId != peer) {
+                dao.upsertOwnerBinding(PlatformOwnerBindingEntity(stable.pluginId, stable.instanceId, WECHAT_PLATFORM_ID,
+                    account, peer, peer, true, false, System.currentTimeMillis()))
+            }
+            val current = handle.state.value
+            if (!isInboundPlatformInstanceActive(runtime) || current.phase != PlatformRuntimePhase.CONNECTED || current.accountId != account ||
+                (handle as? com.elymbot.core.contract.PlatformAuthenticatedPeerProvider)?.authenticatedPeerId?.value != peer
+            ) return@withLock false
+            if (verifiedPlatformAccounts[stable.pluginId] != (stable.instanceId to account) ||
+                verifiedPlatformOwners[stable.pluginId]?.actorId != peer
+            ) invalidatePermissionAuthority(stable.pluginId)
+            verifiedPlatformOwners[stable.pluginId] = PlatformOwnerIdentity(stable, account, peer)
+            verifiedPlatformAccounts[stable.pluginId] = stable.instanceId to account
+            true
+        }
 
     private fun verifiedPlatformAccount(installation: ToolInstallationIdentity, state: PlatformRuntimeState): String? =
         state.accountId?.takeIf {
@@ -2876,7 +3063,7 @@ class ElymBotSessionService internal constructor(
                     }
                     if (requireSelectedType) {
                         val stable = stablePlatformIdentity(identity)
-                        val type = stable?.let { platformPolicies.read(it, "")?.settings?.type }
+                        val type = stable?.let { selectedPlatformType(it, handle) }
                         if (type == null || type !in handle.capabilities.accountTypes) {
                             return@withActivePluginHandle PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
                         }
@@ -2929,6 +3116,15 @@ class ElymBotSessionService internal constructor(
         } catch (_: Exception) {
             signalPlatformChanged()
             PlatformUiActionResult.Rejected(fallback)
+        }
+    }
+
+    private suspend fun selectedPlatformType(stable: ToolInstallationIdentity, handle: PlatformPluginHandle): PlatformAccountType? {
+        val current = platformPolicies.read(stable, "")
+        if (stable.pluginId != WECHAT_PLATFORM_ID) return current?.settings?.type
+        if (handle.platformId != WECHAT_PLATFORM_ID || PlatformAccountType.BOT !in handle.capabilities.accountTypes) return null
+        return if (current?.settings?.type == PlatformAccountType.BOT) PlatformAccountType.BOT else {
+            platformPolicies.save(stable, "", current?.revision, platformAccountDefaults(PlatformAccountType.BOT))?.settings?.type
         }
     }
 
@@ -2998,6 +3194,7 @@ class ElymBotSessionService internal constructor(
                     stable, account, state, handle.capabilities, policy, owner?.actorId, editingAccount,
                     if (pluginId == QQ_PLATFORM_ID && account != null) platformPolicies.accountPause(stable, account)
                         .pausedUntil?.takeIf { it > System.currentTimeMillis() } else null,
+                    automaticOwner = pluginId == WECHAT_PLATFORM_ID,
                 )
             }
         }
@@ -3075,9 +3272,45 @@ class ElymBotSessionService internal constructor(
                 }.map { it.definition }
                 com.elymbot.android.ui.PluginConfigurationUiState(
                     stable, fields, tools.map { it.id }, tools.associate { it.id to it.name },
+                    supportsUsage = handle is com.elymbot.core.contract.PluginUsageProvider,
                 )
             }
         }
+
+    override suspend fun queryPluginUsage(
+        sessionId: String, installation: ToolInstallationIdentity,
+    ): com.elymbot.core.contract.PluginUsageResult {
+        val unavailable = com.elymbot.core.contract.PluginUsageResult.Failure(com.elymbot.core.contract.PluginUsageError.UNAVAILABLE)
+        if (!isAuthorizedMainSession(sessionId)) return unavailable
+        val manager = pluginRuntimeManager ?: return unavailable
+        val runtime = runtimePlatformIdentity(installation) ?: return unavailable
+        return try {
+            val result = manager.withActivePluginHandle(runtime.pluginId, runtime,
+                com.elymbot.core.contract.PluginUsageProvider::class.java) { it.queryUsage() } ?: return unavailable
+            if (stablePlatformIdentity(runtime) != installation || !manager.isActive(runtime)) unavailable else result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { unavailable }
+    }
+
+    override suspend fun submitPlatformVerificationCode(sessionId: String, pluginId: String, code: String): PlatformUiActionResult {
+        fun unavailable() = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+        if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        if (code.isBlank()) return unavailable()
+        val runtime = activePlatformIdentity(pluginId) ?: return unavailable()
+        return try {
+            val submitted = withActiveInboundPlatformHandle(runtime) { handle ->
+                val verification = handle as? com.elymbot.core.contract.PlatformLoginVerificationHandle
+                    ?: return@withActiveInboundPlatformHandle false
+                if (!verification.verificationRequired.value) return@withActiveInboundPlatformHandle false
+                verification.submitVerificationCode(code.trim())
+                true
+            } == true
+            if (submitted) PlatformUiActionResult.Completed else unavailable()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { unavailable() }
+    }
 
     override suspend fun updatePluginConfiguration(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
@@ -3111,6 +3344,7 @@ class ElymBotSessionService internal constructor(
     override fun platformConversationHosting(sessionId: String, messageId: String): Flow<com.elymbot.android.ui.PlatformConversationHostingState?> =
         platformChangeVersion.map {
             val inbound = manualSource(sessionId, messageId) ?: return@map null
+            if (inbound.pluginId == WECHAT_PLATFORM_ID) return@map null
             val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
             val origin = inbound.normalizedMessage(emptyList())?.origin ?: return@map null
             val settings = platformPolicies.read(identity, inbound.accountId)?.settings?.hosting ?: return@map null
@@ -3121,6 +3355,7 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun setPlatformConversationPaused(sessionId: String, messageId: String, paused: Boolean): PlatformUiActionResult {
         val inbound = manualSource(sessionId, messageId) ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+        if (inbound.pluginId == WECHAT_PLATFORM_ID) return PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
         val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
         val origin = inbound.normalizedMessage(emptyList())?.origin ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
         val settings = platformPolicies.read(identity, inbound.accountId)?.settings ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
@@ -3139,13 +3374,15 @@ class ElymBotSessionService internal constructor(
     override suspend fun savePlatformAccountSettings(
         sessionId: String, installation: ToolInstallationIdentity, accountId: String?, expectedRevision: Long?,
         settings: PlatformAccountSettings, confirmPublicFull: Boolean,
-    ): PlatformUiActionResult = platformOperationLocks.computeIfAbsent(installation.pluginId) { Mutex() }.withLock {
+    ): PlatformUiActionResult = permissionAuthorityLock.withLock {
+        platformOperationLocks.computeIfAbsent(installation.pluginId) { Mutex() }.withLock {
         if (installation.pluginId == QQ_PLATFORM_ID && accountId != null) {
             qqAccountPauseLock(installation, accountId).withLock {
                 savePlatformAccountSettingsLocked(sessionId, installation, accountId, expectedRevision, settings, confirmPublicFull)
             }
         } else {
             savePlatformAccountSettingsLocked(sessionId, installation, accountId, expectedRevision, settings, confirmPublicFull)
+        }
         }
     }
 
@@ -3160,6 +3397,10 @@ class ElymBotSessionService internal constructor(
         var canceled = emptyList<PlatformInboundInboxEntity>()
         val saved = withActiveInboundPlatformHandle(runtime) { handle ->
             val state = handle.state.value
+            if (installation.pluginId == WECHAT_PLATFORM_ID && settings.type != PlatformAccountType.BOT) {
+                return@withActiveInboundPlatformHandle false
+            }
+            if (installation.pluginId == WECHAT_PLATFORM_ID) return@withActiveInboundPlatformHandle false
             val liveAccount = verifiedPlatformAccount(installation, state)
             val editableAccount = liveAccount ?: stoppedEditAccount(installation, state)
             if (settings.type !in handle.capabilities.accountTypes ||
@@ -3233,7 +3474,10 @@ class ElymBotSessionService internal constructor(
                 }
                 true
             }
-            if (committed && retiring.isNotEmpty()) verifiedPlatformOwners.remove(installation.pluginId)
+            if (committed && retiring.isNotEmpty()) {
+                verifiedPlatformOwners.remove(installation.pluginId)
+                invalidatePermissionAuthority(installation.pluginId)
+            }
             committed
         } == true
         if (!saved) return rejected(PlatformUiFailure.SettingsConflict)
@@ -3251,9 +3495,16 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun bindPlatformOwner(
         sessionId: String, installation: ToolInstallationIdentity, accountId: String, actorId: String?,
+    ): PlatformUiActionResult = permissionAuthorityLock.withLock {
+        bindPlatformOwnerLocked(sessionId, installation, accountId, actorId)
+    }
+
+    private suspend fun bindPlatformOwnerLocked(
+        sessionId: String, installation: ToolInstallationIdentity, accountId: String, actorId: String?,
     ): PlatformUiActionResult {
         fun rejected(reason: PlatformUiFailure) = PlatformUiActionResult.Rejected(reason)
         if (!isAuthorizedMainSession(sessionId)) return rejected(PlatformUiFailure.UnauthorizedSession)
+        if (installation.pluginId == WECHAT_PLATFORM_ID) return rejected(PlatformUiFailure.InvalidBinding)
         val runtime = runtimePlatformIdentity(installation)
             ?: return rejected(PlatformUiFailure.PluginUnavailable)
         val saved = platformOperationLocks.computeIfAbsent(installation.pluginId) { Mutex() }.withLock {
@@ -3294,6 +3545,7 @@ class ElymBotSessionService internal constructor(
                 }
                 verifiedPlatformOwners.remove(installation.pluginId)
                 if (actorId != null) verifiedPlatformOwners[installation.pluginId] = PlatformOwnerIdentity(installation, accountId, actorId)
+                invalidatePermissionAuthority(installation.pluginId)
                 platformPolicies.read(installation, accountId)?.let { snapshot ->
                     val restricted = restrictPublicContextForIdentity(snapshot.settings, verifiedPlatformOwners[installation.pluginId])
                     if (restricted != snapshot.settings) platformPolicies.save(installation, accountId, snapshot.revision, restricted)
@@ -3331,6 +3583,9 @@ class ElymBotSessionService internal constructor(
         val inbound = direct ?: message?.takeIf { it.sessionId == sessionId }?.let {
             routes.getTriggeredInboundForTurn(sessionId, it.turnSequence)
         } ?: return null
+        if (inbound.pluginId == WECHAT_PLATFORM_ID && messageId != inbound.id &&
+            messageId != stableHistoryMessageId("platform-inbound:${inbound.id}")
+        ) return null
         if (!inbound.isScopedPlatformRecord()) return null
         val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
         val runtime = runtimePlatformIdentity(identity) ?: return null
@@ -3355,6 +3610,7 @@ class ElymBotSessionService internal constructor(
             if (it.scene == com.elymbot.core.contract.PlatformMessageScene.GROUP) it.copy(actorId = null) else it
         }
         val id = message.messageId ?: return null
+        if (inbound.pluginId == WECHAT_PLATFORM_ID) return MessageReference(route, id)
         return MessageReference(route, id, message.reference?.rootMessageId ?: id, id)
     }
 
@@ -3362,8 +3618,55 @@ class ElymBotSessionService internal constructor(
         platformChangeVersion.map { manualSource(sessionId, messageId)?.let { manualReference(it) } }
 
     override suspend fun sendManualReply(sessionId: String, messageId: String, expectedTarget: MessageReference, text: String): PlatformUiActionResult {
+        if (text.isBlank() || text.length > MAX_PLATFORM_TEXT_CHARS) {
+            return PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+        }
+        return enqueueManualReply(sessionId, messageId, expectedTarget, text, null)
+    }
+
+    override suspend fun sendManualImageReply(
+        sessionId: String, messageId: String, expectedTarget: MessageReference, image: Uri,
+    ): PlatformUiActionResult {
         fun invalid() = PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
-        if (text.isBlank() || text.length > MAX_PLATFORM_TEXT_CHARS) return invalid()
+        if (image.scheme != "content" || manualSource(sessionId, messageId)?.let { manualReference(it) } != expectedTarget) return invalid()
+        var asset: com.elymbot.android.data.StoredAsset? = null
+        var queued = false
+        try {
+            val imported = repository.assets.importPlatformMedia(MAX_PLATFORM_UNPROJECTED_MEDIA_BYTES) { output ->
+                val input = appContext.contentResolver.openInputStream(image)
+                    ?: return@importPlatformMedia com.elymbot.core.contract.PlatformMediaReadResult.NotFound
+                val size = input.use { it.copyTo(output) }
+                com.elymbot.core.contract.PlatformMediaReadResult.Copied("image/unknown", size)
+            } as? com.elymbot.android.data.PlatformAssetImportResult.Stored ?: return invalid()
+            asset = imported.asset
+            val file = repository.assets.file(imported.asset.relativePath)
+            val mime = detectPlatformImageMimeType(file)?.takeIf { it in setOf("image/jpeg", "image/png", "image/webp") }
+                ?: return invalid()
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            withContext(Dispatchers.IO) { android.graphics.BitmapFactory.decodeFile(file.path, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outWidth.toLong() * bounds.outHeight > 16_000_000L) return invalid()
+            val decoded = withContext(Dispatchers.IO) { android.graphics.BitmapFactory.decodeFile(file.path) } ?: return invalid()
+            decoded.recycle()
+            val result = enqueueManualReply(sessionId, messageId, expectedTarget, "", imported.asset.copy(mediaType = mime))
+            queued = result == PlatformUiActionResult.Completed
+            return result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return invalid()
+        } finally {
+            withContext(NonCancellable) {
+                asset?.referenceLease?.close()
+                if (!queued) asset?.relativePath?.let { repository.cleanupUnreferencedAssets(listOf(it)) }
+            }
+        }
+    }
+
+    private suspend fun enqueueManualReply(
+        sessionId: String, messageId: String, expectedTarget: MessageReference, text: String,
+        image: com.elymbot.android.data.StoredAsset?,
+    ): PlatformUiActionResult {
+        fun invalid() = PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
         val inbound = manualSource(sessionId, messageId) ?: return invalid()
         val reference = manualReference(inbound) ?: return invalid()
         if (reference != expectedTarget) return invalid()
@@ -3371,7 +3674,7 @@ class ElymBotSessionService internal constructor(
         val origin = inbound.normalizedMessage(emptyList())?.origin ?: return invalid()
         val settings = platformPolicies.read(identity, inbound.accountId)?.settings ?: return invalid()
         val key = hostingKey(identity, origin, inbound.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC.name)
-        if (identity.pluginId != QQ_PLATFORM_ID) {
+        if (identity.pluginId != QQ_PLATFORM_ID && identity.pluginId != WECHAT_PLATFORM_ID) {
             platformIngressLock(identity, origin).withLock {
                 val pause = platformHosting.onHuman(platformPolicies.hosting(key, origin), settings.hosting, settings.type, true)
                 platformPolicies.saveHosting(pause.state, origin)
@@ -3379,13 +3682,13 @@ class ElymBotSessionService internal constructor(
             }
         }
         val now = System.currentTimeMillis()
-        repository.database.withTransaction {
+        val stored = repository.database.withTransaction {
             val conversations = repository.database.conversationDao()
-            val conversation = conversations.get(sessionId) ?: return@withTransaction
+            val conversation = conversations.get(sessionId) ?: return@withTransaction false
             val turns = repository.database.turnDao()
             val turn = inbound.turnSequence?.let { turns.get(sessionId, it) } ?: run {
                 val sequence = conversation.nextTurnSequence
-                val persona = repository.database.personaDao().get(conversation.personaId) ?: return@withTransaction
+                val persona = repository.database.personaDao().get(conversation.personaId) ?: return@withTransaction false
                 val created = TurnEntity(sessionId, sequence, UUID.randomUUID().toString(), UUID.randomUUID().toString(),
                     TURN_STATUS_COMPLETED, now, now, persona.id, persona.name, persona.prompt, null, null, null, null, null, false)
                 turns.insert(created)
@@ -3396,20 +3699,27 @@ class ElymBotSessionService internal constructor(
             repository.database.messageDao().insert(MessageEntity(id, sessionId, turn.sequence,
                 repository.database.messageDao().nextIndex(sessionId, turn.sequence), MESSAGE_ROLE_ASSISTANT, text,
                 MESSAGE_CATEGORY_OUTBOX, null, APP_USER_ID))
+            if (image != null) repository.database.attachmentDao().insert(com.elymbot.android.data.AttachmentEntity(
+                UUID.randomUUID().toString(), id, image.relativePath, image.mediaType, image.byteSize,
+            ))
             val target = reference.route
             val targetKey = "manual:${inbound.id}"
             repository.database.replySubmissionDao().insert(com.elymbot.android.data.ReplySubmissionEntity(
                 id, sessionId, turn.sequence, turn.executionId, turn.attemptId, Int.MAX_VALUE, Int.MAX_VALUE,
                 0, "manual:${inbound.id}", 0, targetKey, now,
             ))
+            val imageSegments = image?.let { listOf(AgentMessageSegment.Image(MediaResourceReference(id, it.mediaType,
+                sizeBytes = it.byteSize, scope = target))) }.orEmpty()
             val encoded = AgentMessageJson.encode(AgentMessage(origin = target, target = target, reference = reference,
-                segments = emptyList())).toString()
+                segments = imageSegments)).toString()
             repository.database.replyDeliveryDao().insertAll(listOf(ReplyDeliveryEntity(
                 UUID.randomUUID().toString(), id, targetKey, ReplyDeliveryTargetKind.PLATFORM.name,
                 target.channelId, target.conversationId, target.accountId, target.actorId, identity.pluginId, identity.instanceId,
                 ReplyDeliveryStatus.PENDING.name, true, now, null, null, now, encoded,
             )))
+            true
         }
+        if (!stored) return invalid()
         platformDeliveryWake.update { it + 1 }
         signalPlatformChanged()
         return PlatformUiActionResult.Completed
@@ -3763,12 +4073,18 @@ class ElymBotSessionService internal constructor(
         private val identity: ToolInstallationIdentity,
         private val runtimePlatformId: String,
         private val runtimeState: StateFlow<PlatformRuntimeState>,
+        private val handle: PlatformPluginHandle? = null,
     ) : PlatformInboundSourceAwareSink, QqInboundCandidateObservationSink {
         override suspend fun accept(
             message: PlatformInboundEnvelope,
             source: PlatformInboundSource,
             policyRevision: String?,
-        ): PlatformInboundResult = acceptPlatformInbound(identity, message, source, policyRevision)
+        ): PlatformInboundResult {
+            if (identity.pluginId == WECHAT_PLATFORM_ID && (handle == null || !ensureWechatIdentity(identity, handle))) {
+                return PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE)
+            }
+            return acceptPlatformInbound(identity, message, source, policyRevision)
+        }
 
         override suspend fun observe(observation: QqInboundCandidateObservation) {
             persistQqInboundCandidateObservation(identity, runtimePlatformId, runtimeState, observation)
@@ -4445,7 +4761,8 @@ class ElymBotSessionService internal constructor(
                     null -> return false
                 }
                 return toolPermissionStore?.effective(ToolPermissionKey(declaration.toolId, originalSource,
-                    pluginRuntimeManager.activePlatformPermissionScope(runtime)), declaration.access) == ToolPermissionLevel.ALLOW
+                    pluginRuntimeManager.activePlatformPermissionScope(runtime),
+                    grant.authorizationRoute?.installationIdentity?.pluginId), declaration.access) == ToolPermissionLevel.ALLOW
             }
             return true
         }
@@ -4492,7 +4809,8 @@ class ElymBotSessionService internal constructor(
                 if (grant.toolId != declaration.toolId || !scheduledGrantAllowed(grant)) return false
             } else {
                 if (source !in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER, ToolPermissionSource.PLATFORM_OTHER) ||
-                    toolPermissionStore?.effective(ToolPermissionKey(declaration.toolId, source, scope), declaration.access) != ToolPermissionLevel.ALLOW
+                    toolPermissionStore?.effective(ToolPermissionKey(declaration.toolId, source, scope,
+                        permissionPlatformId(context, source)), declaration.access) != ToolPermissionLevel.ALLOW
                 ) return false
             }
             val settings = platformPolicies.read(stable, scope.accountId)?.settings ?: return false
@@ -4577,8 +4895,36 @@ class ElymBotSessionService internal constructor(
         }
         val sensitive = declaration.access in setOf(com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ,
             com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION)
-        val key = ToolPermissionKey(grant.toolId, source, accountScope.takeIf { sensitive })
+        val key = ToolPermissionKey(grant.toolId, source, accountScope.takeIf { sensitive },
+            grant.authorizationRoute?.installationIdentity?.pluginId)
         return toolPermissionStore?.effective(key, declaration.access) == ToolPermissionLevel.ALLOW
+    }
+
+    internal suspend fun authorizeScheduledTask(
+        target: com.elymbot.core.contract.ScheduledTaskTarget?, monitor: com.elymbot.core.contract.ScheduledTaskMonitor?,
+        grants: List<com.elymbot.core.contract.ScheduledTaskToolGrant>,
+    ): Boolean {
+        if (target == null && monitor == null && grants.isEmpty()) return true
+        if (grants.isEmpty() || grants.distinct().size != grants.size || grants.any { !scheduledGrantAllowed(it) }) return false
+        if (monitor != null) {
+            if (target != monitor.target || monitor.checkTool !in grants || monitor.actionTool !in grants) return false
+            val check = com.elymbot.core.contract.ScheduledTaskMonitorCheck("authorization", 0, monitor, null, false)
+            if (authorizedMonitorRuntime(check) == null) return false
+        }
+        if (target == null) return monitor == null
+        if (target.route.installationIdentity != target.installationIdentity || target.route.accountId.isNullOrBlank()) return false
+        val manager = pluginRuntimeManager ?: return false
+        val runtime = manager.activeIdentity(target.installationIdentity.pluginId, target.installationIdentity.instanceId) ?: return false
+        val action = monitor?.actionTool ?: grants.singleOrNull() ?: return false
+        if (action.installationIdentity != target.installationIdentity || action.accountId != target.route.accountId ||
+            manager.activeToolDeclaration(runtime, action.toolId)?.access != com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION
+        ) return false
+        return withActiveInboundPlatformHandle(runtime) { handle ->
+            val cap = handle.capabilities.scenes[target.route.scene]
+            handle.state.value.phase == PlatformRuntimePhase.CONNECTED && handle.state.value.accountId == target.route.accountId &&
+                (cap?.send == true || cap?.reply == true) && (target.mentionAccountId == null ||
+                    com.elymbot.core.contract.PlatformSegmentType.MENTION in cap.segmentTypes)
+        } == true
     }
 
     private suspend fun authorizedMonitorRuntime(check: com.elymbot.core.contract.ScheduledTaskMonitorCheck): ToolInstallationIdentity? {
@@ -4731,6 +5077,9 @@ class ElymBotSessionService internal constructor(
         execution: ActiveExecution, key: AgentExecutionKey, publicInput: ModelMessage,
     ): com.elymbot.core.contract.AgentContextAccess {
         check(execution.executionKey() == key) { "Execution changed" }
+        execution.scheduledRun?.let { run ->
+            check(scheduledTaskHost?.recheckRunningAuthorization(run) == true) { "Scheduled task authorization changed" }
+        }
         val id = execution.platformInboxId ?: return com.elymbot.core.contract.AgentContextAccess.Full
         val routes = repository.database.platformRouteDao()
         val item = routes.inboundById(id) ?: error("Platform source unavailable")
@@ -4752,7 +5101,9 @@ class ElymBotSessionService internal constructor(
             if (!public || allowsFullPublicContext(evaluated.policy.settings, message.origin, verifiedPlatformOwners[stable.pluginId])) {
                 com.elymbot.core.contract.AgentContextAccess.Full
             } else {
-                val allowed = (toolAccessPolicy as? AppToolAccessPolicy)?.visiblePublicToolIds(ToolPermissionSource.PLATFORM_OTHER).orEmpty()
+                val allowed = (toolAccessPolicy as? AppToolAccessPolicy)?.visiblePublicToolIds(
+                    ToolPermissionSource.PLATFORM_OTHER, stable.pluginId,
+                ).orEmpty()
                 com.elymbot.core.contract.AgentContextAccess.Public(
                     platformVisibilityScopeId(stable, message.origin), "${evaluated.policy.revision}", publicInput, allowed,
                 )
@@ -4898,7 +5249,7 @@ class ElymBotSessionService internal constructor(
         if (result != PlatformInboundResult.Accepted ||
             envelope.processing != PlatformInboundProcessing.TRIGGER_AGENT ||
             envelope.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC ||
-            envelope.message.origin.channelId != QQ_PLATFORM_ID || envelope.message.target == null
+            envelope.message.origin.channelId !in setOf(QQ_PLATFORM_ID, WECHAT_PLATFORM_ID) || envelope.message.target == null
         ) {
             return null
         }
@@ -7062,21 +7413,44 @@ class ElymBotSessionService internal constructor(
             if (user.attachments.any { !it.mediaType.startsWith("image/") }) {
                 throw IllegalArgumentException("Unsupported attachment type")
             }
-            val (primary, vision) = if (execution.restoredInput != null || user.attachments.isEmpty()) {
+            val normalizedInbox = execution.platformInboxId?.let { repository.database.platformRouteDao().inboundById(it) }
+            val normalizedPlatformSegments = execution.platformInboxId
+                ?.let { repository.database.platformRouteDao().inboundSegments(it) }.orEmpty()
+            val normalizedMessage = normalizedInbox?.normalizedMessage(normalizedPlatformSegments)
+            val quotedReference = normalizedMessage?.reference
+            val normalizedOrigin = normalizedMessage?.origin
+            val quoted = if (normalizedInbox?.pluginId == WECHAT_PLATFORM_ID && quotedReference != null &&
+                normalizedOrigin != null && quotedReference.route.copy(actorId = normalizedOrigin.actorId) == normalizedOrigin
+            ) {
+                repository.database.platformRouteDao().getInbound(
+                    normalizedInbox.pluginId, normalizedInbox.channelId, normalizedInbox.accountId,
+                    normalizedInbox.conversationId, quotedReference.messageId,
+                )?.takeIf {
+                    it.installationInstanceId == normalizedInbox.installationInstanceId &&
+                        it.sessionId == execution.sessionId && it.actorId == normalizedInbox.actorId
+                }?.let { historyStore.message(execution.sessionId, stableHistoryMessageId("platform-inbound:${it.id}")) }
+            } else null
+            val (primary, vision) = if (execution.restoredInput != null || user.attachments.isEmpty() && quoted?.attachments.isNullOrEmpty()) {
                 execution.snapshot.primary to execution.snapshot.vision
             } else {
                 resolveVisionModels(execution)
             }
-            val normalizedInbox = execution.platformInboxId?.let { repository.database.platformRouteDao().inboundById(it) }
-            val normalizedPlatformSegments = execution.platformInboxId
-                ?.let { repository.database.platformRouteDao().inboundSegments(it) }.orEmpty()
-            val normalizedMessage = normalizedInbox?.normalizedRouteJson?.let { encoded ->
-                AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject).copy(
-                    segments = normalizedPlatformSegments.mapNotNull(::platformSegmentToAgentMessageSegment),
-                )
-            }
             val orderedImagePaths = mutableListOf<String>()
             val content = buildList {
+                if (normalizedInbox?.pluginId == WECHAT_PLATFORM_ID && quotedReference != null) {
+                    if (quoted == null) {
+                        add(ModelContentPart.Text("[Referenced message unavailable]"))
+                    } else {
+                        if (quoted.text.isNotBlank()) add(ModelContentPart.Text("[Referenced message]\n${quoted.text}"))
+                        quoted.attachments.forEach { attachment ->
+                            val bytes = runCatching { repository.assets.file(attachment.privatePath).readBytes() }.getOrNull()
+                            if (bytes == null) add(ModelContentPart.Text("[Referenced image unavailable]")) else {
+                                orderedImagePaths += attachment.privatePath
+                                add(ModelContentPart.Image(bytes, attachment.mediaType))
+                            }
+                        }
+                    }
+                }
                 if (normalizedMessage != null) {
                     normalizedPlatformSegments.forEach { segment ->
                         val attachment = if (segment.kind == INBOUND_SEGMENT_IMAGE) {
@@ -7763,13 +8137,11 @@ class ElymBotSessionService internal constructor(
                     val reference = item.referenceMessageId?.let { MessageReference(target, it) }
                     val result = try {
                         val outboundTarget = target.copy(installationIdentity = identity)
-                        platform.send(
-                            PlatformOutboundMessage(
+                        sendPlatformMessage(platform, identity, PlatformOutboundMessage(
                                 target = outboundTarget,
                                 segments = listOf(AgentMessageSegment.Text(item.commandReceiptText)),
-                                reference = reference?.copy(route = outboundTarget),
-                            ),
-                        )
+                                reference = reference?.copy(route = outboundTarget).takeUnless { identity.pluginId == WECHAT_PLATFORM_ID },
+                            ), item.messageId)
                     } catch (cancelled: CancellationException) {
                         withContext(NonCancellable) {
                             routes.finishCommandReceipt(
@@ -7887,6 +8259,34 @@ class ElymBotSessionService internal constructor(
         drainPlatformCommandReceipts()
     }
 
+    private suspend fun sendPlatformMessage(
+        handle: PlatformPluginHandle, identity: ToolInstallationIdentity, message: PlatformOutboundMessage, contextMessageId: String?,
+    ): PlatformDeliveryResult {
+        if (identity.pluginId != WECHAT_PLATFORM_ID) return handle.send(message)
+        val context = contextMessageId?.takeIf(String::isNotBlank)
+            ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false)
+        val contextual = handle as? com.elymbot.core.contract.PlatformContextReplyHandle
+            ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_REPLY, false)
+        return contextual.sendWithContext(message, context)
+    }
+
+    private suspend fun clearTerminalManualReplyImages() {
+        val ids = repository.database.attachmentDao().terminalManualReplyAttachments().map { it.messageId }.distinct()
+        ids.forEach { clearManualReplyImage(it) }
+    }
+
+    private suspend fun clearManualReplyImage(messageId: String) {
+        val submission = repository.database.replySubmissionDao().get(messageId) ?: return
+        if (!submission.toolCallId.startsWith("manual:")) return
+        val dao = repository.database.attachmentDao()
+        val paths = repository.database.withTransaction {
+            val paths = dao.forMessage(messageId).map { it.privatePath }
+            if (paths.isNotEmpty()) dao.deleteForMessage(messageId)
+            paths
+        }
+        if (paths.isNotEmpty()) repository.cleanupUnreferencedAssets(paths)
+    }
+
     private suspend fun dispatchPlatformDelivery(item: PendingPlatformDelivery): PlatformDispatchOutcome {
         val pluginId = item.delivery.pluginId ?: return markPlatformDeliveryStale(item, "missing-plugin")
         val instanceId = item.delivery.installationInstanceId ?: return markPlatformDeliveryStale(item, "missing-instance")
@@ -7901,6 +8301,13 @@ class ElymBotSessionService internal constructor(
             PluginInstanceAvailability.ACTIVE -> Unit
         }
 
+        // The authorization callback may inspect this platform, so run it before taking its handle lock.
+        val scheduledRow = repository.database.scheduledTaskRunInboxDao().getForTurn(item.sessionId, item.turnSequence)
+        val scheduledRequest = scheduledRow?.let { ScheduledTaskRunCodec.decodeRequest(it) }
+        if (scheduledRow != null && (scheduledRequest == null || scheduledRow.status != SCHEDULED_RUN_STATUS_RUNNING ||
+                scheduledTaskHost?.recheckRunningAuthorization(scheduledRequest) != true)
+        ) return markPlatformDeliveryStale(item, "scheduled-authorization-revoked")
+
         var outcome = PlatformDispatchOutcome.NO_CHANGE
         var sendResult: PlatformDeliveryResult? = null
         val deliveredThroughActiveHandle = withActiveInboundPlatformHandle(identity) { platform ->
@@ -7913,7 +8320,7 @@ class ElymBotSessionService internal constructor(
             }
             val authorized = scoped &&
                 accountAuthorization == PlatformAccountGate.MATCH &&
-                isPlatformDeliveryStillAuthorized(item, identity, route, platform)
+                isPlatformDeliveryStillAuthorized(item, identity, route, platform, scheduledRequest)
             if (!authorized) {
                 markPlatformDeliveryStale(item, "authorization-revoked")
                 outcome = PlatformDispatchOutcome.PROCESSED
@@ -7921,67 +8328,134 @@ class ElymBotSessionService internal constructor(
             }
 
 
-            val claimAt = System.currentTimeMillis()
-            val claimed = repository.database.withTransaction {
-                val currentHead = repository.database.replyDeliveryDao().pendingPlatformSnapshot()
-                    .firstOrNull { it.delivery.targetKey == item.delivery.targetKey }
-                currentHead?.delivery?.id == item.delivery.id &&
-                    repository.database.replyDeliveryDao().markPlatformSendingIfDue(item.delivery.id, claimAt) == 1
-            }
-            if (!claimed) return@withActiveInboundPlatformHandle false
-
-            val scheduled = repository.database.scheduledTaskRunInboxDao().getForTurn(item.sessionId, item.turnSequence)
-            if (scheduled != null && scoped) {
-                val request = ScheduledTaskRunCodec.decodeRequest(scheduled) ?: return@withActiveInboundPlatformHandle false
-                val actionId = scheduledActionId(request) ?: return@withActiveInboundPlatformHandle false
-                val receipts = ScheduledTaskRunCodec.decodeActions(scheduled.actionReceiptsJson) ?: return@withActiveInboundPlatformHandle false
-                val previous = repository.database.scheduledTaskRunInboxDao().forTask(request.taskId)
-                    .flatMap { row -> ScheduledTaskRunCodec.decodeActions(row.actionReceiptsJson).orEmpty() }
-                    .filter { it.actionId == actionId }
-                val retryAllowed = request.retryActionIds?.contains(actionId) == true && previous.isNotEmpty() &&
-                    previous.all { it.status == com.elymbot.core.contract.ScheduledTaskActionStatus.FAILED &&
-                        (it.delivery as? PlatformDeliveryResult.Failed)?.retryable == true }
-                if (receipts.any { it.actionId == actionId } || previous.isNotEmpty() && !retryAllowed ||
-                    request.retryActionIds != null && !retryAllowed) {
-                    repository.database.replyDeliveryDao().resolveAttempt(item.delivery.id, ReplyDeliveryStatus.FAILED.name, null,
-                        "DUPLICATE_ACTION|false", claimAt)
-                    return@withActiveInboundPlatformHandle false
-                }
-                val pending = com.elymbot.core.contract.ScheduledTaskActionReceipt(request.contentId,
-                    com.elymbot.core.contract.ScheduledTaskActionStatus.PENDING, actionId = actionId)
-                if (repository.database.scheduledTaskRunInboxDao().updateActionReceipts(scheduled.runId,
-                        ScheduledTaskRunCodec.encodeActions(receipts.filterNot { it.actionId == actionId } + pending), claimAt) != 1
-                ) return@withActiveInboundPlatformHandle false
-            }
-
             val saved = item.delivery.savedTargetMessage()
             val reference = saved?.reference ?: repository.database.platformRouteDao()
                 .getTurnRoute(item.sessionId, item.turnSequence)
                 ?.toPlatformReplyReference()
             val mentions = saved?.segments?.filterIsInstance<AgentMessageSegment.Mention>().orEmpty()
+            val image = saved?.segments?.filterIsInstance<AgentMessageSegment.Image>()?.singleOrNull()
+            val leaseKey = identity to item.delivery.messageId
+            var outboundImage: AgentMessageSegment.Image? = null
+            if (image != null) {
+                val submission = repository.database.replySubmissionDao().get(item.delivery.messageId)
+                val sourceId = submission?.toolCallId?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
+                val source = sourceId?.let { repository.database.platformRouteDao().inboundById(it) }
+                val asset = repository.database.attachmentDao().forMessage(item.delivery.messageId).singleOrNull()
+                if (source == null || asset == null || image.resource.resourceId != item.delivery.messageId ||
+                    image.resource.scope != route || source.sessionId != item.sessionId
+                ) {
+                    val failed = failInvalidPendingPlatformDelivery(item)
+                    if (failed) outcome = PlatformDispatchOutcome.PROCESSED
+                    return@withActiveInboundPlatformHandle failed
+                }
+                val mediaReference = image.resource.copy(scope = route.copy(installationIdentity = identity))
+                outboundImage = AgentMessageSegment.Image(mediaReference)
+                outboundMediaLeases[leaseKey] = OutboundMediaLease(mediaReference, asset, source, platform,
+                    requireNotNull(stablePlatformIdentity(identity)))
+            }
+            val sendReference = if (identity.pluginId == WECHAT_PLATFORM_ID) {
+                val sourceId = repository.database.replySubmissionDao().get(item.delivery.messageId)?.toolCallId
+                    ?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
+                val originalImage = sourceId?.let { repository.database.platformRouteDao().inboundSegments(it) }
+                    ?.any { it.kind == INBOUND_SEGMENT_IMAGE } == true
+                reference.takeIf { outboundImage != null && originalImage }
+            } else reference
+            val contextMessageId = if (identity.pluginId == WECHAT_PLATFORM_ID) {
+                val manualId = repository.database.replySubmissionDao().get(item.delivery.messageId)?.toolCallId
+                    ?.takeIf { it.startsWith("manual:") }?.removePrefix("manual:")
+                if (manualId != null) repository.database.platformRouteDao().inboundById(manualId)?.messageId
+                else repository.database.platformRouteDao().getTriggeredInboundForTurn(item.sessionId, item.turnSequence)?.messageId
+            } else null
+            val claimAt = System.currentTimeMillis()
+            var commitAttempted = false
+            var invalidAction = false
+            suspend fun commitDelivery(): Boolean = repository.database.withTransaction {
+                commitAttempted = true
+                if (scheduledRequest != null && scheduledRequest.grants.any { !scheduledGrantAllowed(it) }) {
+                    invalidAction = true
+                    return@withTransaction false
+                }
+                val currentHead = repository.database.replyDeliveryDao().pendingPlatformSnapshot()
+                    .firstOrNull { it.delivery.targetKey == item.delivery.targetKey }
+                if (currentHead?.delivery?.id != item.delivery.id) return@withTransaction false
+                val scheduled = repository.database.scheduledTaskRunInboxDao().getForTurn(item.sessionId, item.turnSequence)
+                var pendingReceipt: String? = null
+                if (scheduledRequest != null) {
+                    if (scheduled == null || !matchesScheduledDelivery(scheduled, scheduledRequest, item.sessionId, item.turnSequence)) {
+                        invalidAction = true
+                        return@withTransaction false
+                    }
+                    val actionId = scheduledActionId(scheduledRequest) ?: return@withTransaction false
+                    val receipts = ScheduledTaskRunCodec.decodeActions(scheduled.actionReceiptsJson) ?: return@withTransaction false
+                    val previous = repository.database.scheduledTaskRunInboxDao().forTask(scheduledRequest.taskId)
+                        .flatMap { row -> ScheduledTaskRunCodec.decodeActions(row.actionReceiptsJson).orEmpty() }
+                        .filter { it.actionId == actionId }
+                    val retryAllowed = scheduledRequest.retryActionIds?.contains(actionId) == true && previous.isNotEmpty() &&
+                        previous.all { it.status == com.elymbot.core.contract.ScheduledTaskActionStatus.FAILED &&
+                            (it.delivery as? PlatformDeliveryResult.Failed)?.retryable == true }
+                    if (receipts.any { it.actionId == actionId } || previous.isNotEmpty() && !retryAllowed ||
+                        scheduledRequest.retryActionIds != null && !retryAllowed) {
+                        invalidAction = true
+                        return@withTransaction false
+                    }
+                    val pending = com.elymbot.core.contract.ScheduledTaskActionReceipt(scheduledRequest.contentId,
+                        com.elymbot.core.contract.ScheduledTaskActionStatus.PENDING, actionId = actionId)
+                    pendingReceipt = ScheduledTaskRunCodec.encodeActions(receipts.filterNot { it.actionId == actionId } + pending)
+                }
+                if (repository.database.replyDeliveryDao().markPlatformSendingIfDue(item.delivery.id, claimAt) != 1) return@withTransaction false
+                if (scheduled != null && pendingReceipt != null) {
+                    check(repository.database.scheduledTaskRunInboxDao().updateActionReceipts(scheduled.runId, pendingReceipt, claimAt) == 1)
+                }
+                true
+            }
+            val claimed = try {
+                if (scheduledRequest != null) {
+                    scheduledTaskHost?.commitScheduledDelivery(scheduledRequest, ::commitDelivery) == true
+                } else commitDelivery()
+            } catch (cancelled: CancellationException) {
+                outboundMediaLeases.remove(leaseKey)
+                withContext(NonCancellable) {
+                    val resolved = repository.database.replyDeliveryDao().resolveAttempt(item.delivery.id, ReplyDeliveryStatus.UNKNOWN.name,
+                        null, PlatformDeliveryFailure.CONNECTION_LOST.name, System.currentTimeMillis())
+                    if (resolved == 1 && scheduledRequest != null) recordScheduledDeliveryResult(scheduledRequest.runId,
+                        PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
+                }
+                throw cancelled
+            }
+            if (!claimed) {
+                outboundMediaLeases.remove(leaseKey)
+                if (!commitAttempted || invalidAction) {
+                    markPlatformDeliveryStale(item, "scheduled-authorization-revoked")
+                    outcome = PlatformDispatchOutcome.PROCESSED
+                    return@withActiveInboundPlatformHandle true
+                }
+                return@withActiveInboundPlatformHandle false
+            }
+
             sendResult = try {
-                platform.send(
-                    PlatformOutboundMessage(
+                sendPlatformMessage(platform, identity, PlatformOutboundMessage(
                         target = route.copy(installationIdentity = identity),
-                        segments = mentions + AgentMessageSegment.Text(item.text),
-                        reference = reference?.let { it.copy(route = it.route.copy(installationIdentity = identity)) },
-                    ),
-                )
+                        segments = outboundImage?.let { listOf(it) } ?: (mentions + AgentMessageSegment.Text(item.text)),
+                        reference = sendReference?.let { it.copy(route = it.route.copy(installationIdentity = identity)) },
+                    ), contextMessageId)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
-                    if (scheduled != null && scoped) recordScheduledDeliveryResult(scheduled.runId,
-                        PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
-                    repository.database.replyDeliveryDao().resolveAttempt(
+                    val resolved = repository.database.replyDeliveryDao().resolveAttempt(
                         item.delivery.id,
                         ReplyDeliveryStatus.UNKNOWN.name,
                         null,
                         PlatformDeliveryFailure.CONNECTION_LOST.name,
                         System.currentTimeMillis(),
                     )
+                    if (resolved == 1 && scheduledRequest != null) recordScheduledDeliveryResult(scheduledRequest.runId,
+                        PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
+                    clearManualReplyImage(item.delivery.messageId)
                 }
                 throw cancelled
             } catch (_: Exception) {
                 PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.INTERNAL)
+            } finally {
+                outboundMediaLeases.remove(leaseKey)
             }
             true
         }
@@ -8039,6 +8513,7 @@ class ElymBotSessionService internal constructor(
                 } else {
                     resolveDelivery()
                 }
+                clearManualReplyImage(item.delivery.messageId)
                 if (result is PlatformDeliveryResult.Delivered && scoped &&
                     !repository.database.replyDeliveryDao().hasPendingPlatformForTurn(item.sessionId, item.turnSequence)
                 ) completePlatformHostingDelivery(item.sessionId, item.turnSequence)
@@ -8172,6 +8647,11 @@ class ElymBotSessionService internal constructor(
         val platformRoutes = database.platformRouteDao()
         val target = if (sessionId == MAIN_SESSION_ID) {
             val source = sourceRoute ?: return PlatformNotificationConversationIdentity(personaName, null, null, false)
+            if (source.pluginId == WECHAT_PLATFORM_ID && source.channelId == WECHAT_PLATFORM_ID) {
+                val owner = platformRoutes.getOwnerBinding(source.pluginId, source.installationInstanceId, source.accountId)
+                return PlatformNotificationConversationIdentity(personaName, null,
+                    source.actorId.takeIf { includeInboundSenderName && owner?.ownerBound == true && owner.actorId == source.actorId }, false)
+            }
             if (source.pluginId != QQ_PLATFORM_ID || source.channelId != QQ_PLATFORM_ID) {
                 return PlatformNotificationConversationIdentity(personaName, null, null, false)
             }
@@ -8330,6 +8810,7 @@ class ElymBotSessionService internal constructor(
         identity: ToolInstallationIdentity,
         target: MessageRoute,
         platform: PlatformPluginHandle,
+        scheduledRequest: ScheduledTaskRunRequest? = null,
     ): Boolean {
         val stable = stablePlatformIdentity(identity)
         if (target.installationIdentity != null && stable != null) {
@@ -8352,6 +8833,7 @@ class ElymBotSessionService internal constructor(
             }
             val scheduled = repository.database.scheduledTaskRunInboxDao().getForTurn(item.sessionId, item.turnSequence) ?: return false
             val request = ScheduledTaskRunCodec.decodeRequest(scheduled) ?: return false
+            if (scheduledRequest == null || !matchesScheduledDelivery(scheduled, scheduledRequest, item.sessionId, item.turnSequence)) return false
             val explicit = request.target ?: return false
             val action = request.monitor?.actionTool ?: request.grants.singleOrNull() ?: return false
             val cap = platform.capabilities.scenes[target.scene] ?: return false
@@ -8367,12 +8849,39 @@ class ElymBotSessionService internal constructor(
         item: PendingPlatformDelivery,
         reason: String,
     ): PlatformDispatchOutcome {
-        val changed = repository.database.replyDeliveryDao().markPendingStale(
-            item.delivery.id,
-            reason,
-            System.currentTimeMillis(),
-        )
+        val changed = repository.database.withTransaction {
+            val changed = repository.database.replyDeliveryDao().markPendingStale(
+                item.delivery.id, reason, System.currentTimeMillis(),
+            )
+            if (changed == 1) {
+                val dao = repository.database.scheduledTaskRunInboxDao()
+                val row = dao.getForTurn(item.sessionId, item.turnSequence)
+                val request = row?.let(ScheduledTaskRunCodec::decodeRequest)
+                val actionId = request?.let(::scheduledActionId)
+                val receipts = row?.let { ScheduledTaskRunCodec.decodeActions(it.actionReceiptsJson) }
+                if (row != null && request != null && row.status == SCHEDULED_RUN_STATUS_RUNNING && actionId != null && receipts != null &&
+                    receipts.none { it.actionId == actionId && it.status != com.elymbot.core.contract.ScheduledTaskActionStatus.PENDING }
+                ) {
+                    val failed = com.elymbot.core.contract.ScheduledTaskActionReceipt(
+                        request.contentId, com.elymbot.core.contract.ScheduledTaskActionStatus.FAILED,
+                        PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false), actionId,
+                    )
+                    dao.updateActionReceipts(row.runId, ScheduledTaskRunCodec.encodeActions(receipts.filterNot { it.actionId == actionId } + failed),
+                        System.currentTimeMillis())
+                }
+            }
+            changed
+        }
+        if (changed == 1) clearManualReplyImage(item.delivery.messageId)
+        if (changed == 1) finishScheduledRunIfReady(item.sessionId, item.turnSequence)
         return if (changed == 1) PlatformDispatchOutcome.PROCESSED else PlatformDispatchOutcome.NO_CHANGE
+    }
+
+    /** Settle an invalid queued payload only while it remains the due head of its target queue. */
+    private suspend fun failInvalidPendingPlatformDelivery(item: PendingPlatformDelivery): Boolean {
+        val failed = failInvalidPendingPlatformHead(repository.database, item.delivery.id, item.delivery.targetKey, System.currentTimeMillis())
+        if (failed) clearManualReplyImage(item.delivery.messageId)
+        return failed
     }
 
     private suspend fun retireInvalidPlatformTargets() {
@@ -9423,7 +9932,11 @@ class ElymBotSessionService internal constructor(
                         if (!isCurrentScheduledTaskAuthority(owner, context)) {
                             return ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Scheduled task access is no longer authorized.")
                         }
-                        val result = source.execute(call, context, onProgress)
+                        val result = host.withTaskMutation {
+                            if (!manager.isActive(owner)) {
+                                ToolExecutionResult(call.callId, ToolResultStatus.REJECTED, "Scheduled task installation changed.")
+                            } else source.execute(call, context, onProgress)
+                        }
                         val savedTask = result.savedScheduledTaskOrNull()
                         val persistCreatedTaskCard = savedTask != null &&
                             isAuthorizedMainTaskCreate(owner, call, context) && manager.isActive(owner)
@@ -9820,6 +10333,7 @@ class ElymBotSessionService internal constructor(
         val enabled: Boolean,
         val availability: PlatformAvailability,
         val runtime: Flow<PlatformRuntimeState>,
+        val verification: Flow<Boolean>,
         val ownerBindings: List<PlatformOwnerBindingEntity>,
         val identity: ToolInstallationIdentity?,
     )
@@ -9884,6 +10398,7 @@ class ElymBotSessionService internal constructor(
         const val SCHEDULED_TASK_CHANNEL_ID = "scheduled-task"
         const val SCHEDULED_TASK_ACTOR_ID = "scheduled-task"
         const val QQ_PLATFORM_ID = "qq"
+        const val WECHAT_PLATFORM_ID = "wechat"
         const val QQ_CANDIDATE_PRIVATE = "PRIVATE"
         const val QQ_CANDIDATE_GROUP = "GROUP"
         const val QQ_CANDIDATE_GROUP_MEMBER = "GROUP_MEMBER"
@@ -10022,6 +10537,16 @@ internal fun QqAutoLoginSettingsUpdateResult.toPlatformUiActionResult(): Platfor
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
     is QqAutoLoginSettingsUpdateResult.Rejected ->
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+}
+
+/** Atomically retire only the due head that still owns this platform queue position. */
+internal suspend fun failInvalidPendingPlatformHead(
+    database: com.elymbot.android.data.ElymBotDatabase, deliveryId: String, targetKey: String, now: Long,
+): Boolean = database.withTransaction {
+    val dao = database.replyDeliveryDao()
+    val head = dao.pendingPlatformSnapshot().firstOrNull { it.delivery.targetKey == targetKey }
+    head?.delivery?.id == deliveryId &&
+        dao.failPendingPlatformIfDue(deliveryId, "${PlatformDeliveryFailure.INVALID_TARGET.name}|false", now) == 1
 }
 
 internal enum class PlatformActionAuthority { DENIED, ALLOWED, CONFIRM }

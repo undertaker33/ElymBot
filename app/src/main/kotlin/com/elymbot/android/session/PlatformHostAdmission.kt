@@ -12,6 +12,12 @@ internal data class PlatformAdmissionSnapshot(
     val confirmedParent: ConfirmedCommunityReply?,
 )
 
+internal fun isWechatPairedRoute(route: MessageRoute, account: String, peer: String?, owner: PlatformOwnerIdentity?): Boolean =
+    peer != null && peer.isNotBlank() && peer != account && owner != null && owner.accountId == account && owner.actorId == peer &&
+        route.installationIdentity == owner.installation &&
+        route.channelId == "wechat" && route.accountId == account && route.scene == PlatformMessageScene.PRIVATE &&
+        route.conversationId == peer && route.actorId == peer
+
 /** Resolves only host-owned policy, live account facts and confirmed delivery receipts. */
 internal class PlatformHostAdmission(
     private val database: ElymBotDatabase,
@@ -34,10 +40,20 @@ internal class PlatformHostAdmission(
         val binding = database.platformRouteDao().getOwnerBinding(identity, account)
         val owner = binding?.let { row ->
             row.verifiedOwnerIdentity(identity, runtime, active(identity), handle.platformId)?.takeIf {
-                message.origin.scene != PlatformMessageScene.PRIVATE || row.conversationId.isEmpty() ||
+                val routeMatches = message.origin.scene != PlatformMessageScene.PRIVATE || row.conversationId.isEmpty() ||
                     row.conversationId == message.origin.conversationId
+                val paired = if (identity.pluginId == "wechat") {
+                    handle.platformId == "wechat" &&
+                        (handle as? PlatformAuthenticatedPeerProvider)?.authenticatedPeerId?.value == row.actorId &&
+                        message.origin.scene == PlatformMessageScene.PRIVATE && message.origin.conversationId == row.actorId
+                } else true
+                routeMatches && paired
             }
         }
+        if (identity.pluginId == "wechat" && (handle.platformId != "wechat" || !isWechatPairedRoute(
+                message.origin, account, (handle as? PlatformAuthenticatedPeerProvider)?.authenticatedPeerId?.value, owner,
+            ))
+        ) return null
         val reference = message.reference
         val parent = reference?.let {
             val row = database.platformRouteDao().confirmedReplySource(

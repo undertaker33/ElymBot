@@ -15,6 +15,13 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import com.elymbot.android.data.*
 import com.elymbot.android.ui.ElymBotTheme
 import com.elymbot.android.ui.ToolPermissionsPage
+import com.elymbot.android.ui.PermissionTarget
+import com.elymbot.android.ui.PlatformAccountUiState
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformCapabilities
+import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.PluginToolAccess
 import com.elymbot.core.contract.PluginToolAvailability
 import com.elymbot.core.contract.ToolScope
@@ -28,6 +35,22 @@ class ToolPermissionsPageTest {
     val compose = createAndroidComposeRule<MainActivity>()
 
     private fun label(id: Int) = compose.activity.getString(id)
+
+    @Test
+    fun installedButOfflinePlatformCannotEditSourcePermissions() {
+        val catalog = MutableStateFlow(AppToolPermissionMatrix.builtInCatalog())
+        val settings = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
+        compose.activityRule.scenario.onActivity { host ->
+            host.setContent {
+                ElymBotTheme(dark = false) {
+                    ToolPermissionsPage(catalog, settings, { _, _ -> error("Unexpected write") }, {},
+                        installed = setOf("qq"), initial = PermissionTarget.Qq, qqActive = true, qqOnline = false)
+                }
+            }
+        }
+        compose.onNodeWithText(label(R.string.tp_unavailable)).assertExists()
+        compose.onAllNodes(isToggleable()).assertCountEquals(0)
+    }
 
     @Test
     fun settingsOpensToolsAndReturns() {
@@ -53,7 +76,7 @@ class ToolPermissionsPageTest {
         val back = label(R.string.elym_back)
         compose.waitUntil(10_000) { compose.onAllNodesWithContentDescription(back).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription(back).assertIsDisplayed()
-        val builtIn = label(R.string.tp_builtin)
+        val builtIn = label(R.string.tp_main)
         compose.waitUntil(10_000) { compose.onAllNodesWithText(builtIn).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         compose.waitUntil(5_000) { compose.onAllNodes(entry).fetchSemanticsNodes().isNotEmpty() }
@@ -72,7 +95,7 @@ class ToolPermissionsPageTest {
                         Box(Modifier.width(300.dp)) {
                             ToolPermissionsPage(catalog, settings, { key, level ->
                                 settings.value = settings.value + (key to level)
-                            }, {})
+                            }, {}, installed = setOf("wechat", "scheduled-tasks"), wechatActive = true, wechatOnline = true)
                         }
                     }
                 }
@@ -80,47 +103,47 @@ class ToolPermissionsPageTest {
         }
         compose.onNodeWithText(label(R.string.tp_empty)).assertExists()
         compose.runOnIdle { catalog.value = listOf(tool) }
-        compose.onNodeWithText(label(R.string.tp_mixed)).assertExists()
-        compose.runOnIdle {
-            settings.value = mapOf(ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN) to
-                ToolPermissionLevel.SESSION_ONLY)
+        fun open(id: Int) {
+            compose.onNodeWithText(label(id)).performScrollTo().performClick()
+            if (id == R.string.tp_main || id == R.string.tp_wechat) {
+                compose.onNodeWithText(label(R.string.tp_read)).performScrollTo().performClick()
+            }
         }
-        compose.onNodeWithText(label(R.string.tp_limited)).assertExists()
-        compose.onNodeWithText(tool.name).performClick()
+        fun back() = compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         fun choice(source: Int, level: Int) = compose.onNodeWithContentDescription(
             activity.getString(R.string.tp_choice, label(source), label(level)),
         )
-        compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
-            .assertCountEquals(6)
-        val mainResults = choice(R.string.tp_main, R.string.tp_session)
-        val ownerResults = choice(R.string.tp_owner, R.string.tp_session)
-        mainResults.assertIsSelected()
-        choice(R.string.tp_owner, R.string.tp_allow).assertIsSelected()
-        ownerResults.assertIsNotSelected().performScrollTo().performClick().assertIsSelected()
+        open(R.string.tp_main)
+        choice(R.string.tp_main, R.string.tp_allow).assertIsSelected()
+        val main = ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN)
+        val legacy = ToolPermissionKey(tool.toolId, ToolPermissionSource.PLATFORM_OWNER)
         compose.runOnIdle {
-            assertEquals(
-                mapOf(
-                    ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN) to ToolPermissionLevel.SESSION_ONLY,
-                    ToolPermissionKey(tool.toolId, ToolPermissionSource.PLATFORM_OWNER) to ToolPermissionLevel.SESSION_ONLY,
-                ),
-                settings.value,
-            )
+            settings.value = mapOf(main to ToolPermissionLevel.SESSION_ONLY, legacy to ToolPermissionLevel.DENY)
         }
-        compose.onNodeWithText(label(R.string.tp_title)).assertDoesNotExist()
-        compose.onAllNodes(isToggleable()).assertCountEquals(3)
-        compose.onNodeWithText(label(R.string.tp_main_results)).performScrollTo().assertIsDisplayed().assertIsOn()
+        choice(R.string.tp_main, R.string.tp_session).assertIsSelected()
+        choice(R.string.tp_main, R.string.tp_session).performScrollTo().performClick()
+        back()
+        open(R.string.tp_wechat)
+        compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+            .assertCountEquals(3)
+        choice(R.string.tp_owner, R.string.tp_deny).assertIsSelected()
+        choice(R.string.tp_owner, R.string.tp_session).performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(ToolPermissionLevel.SESSION_ONLY, settings.value[legacy.copy(platformId = "wechat")])
+            assertEquals(ToolPermissionLevel.DENY, AppToolPermissionMatrix.effective(legacy.copy(platformId = "qq"), settings.value))
+        }
+        back()
+        open(R.string.tp_scheduled)
+        compose.onNodeWithText(label(R.string.tp_main_results)).performScrollTo().assertIsOn()
         compose.runOnIdle {
             settings.value = settings.value + (ToolPermissionKey(tool.toolId, ToolPermissionSource.SCHEDULED) to
                 ToolPermissionLevel.DENY)
         }
         compose.onNodeWithText(label(R.string.tp_main_results)).assertIsOff()
-        compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
-        compose.onNodeWithText(label(R.string.tp_title)).assertIsDisplayed()
-        compose.onNodeWithText(tool.name).performClick()
-        mainResults.assertIsSelected()
-        ownerResults.assertIsSelected()
-        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
-        compose.onNodeWithText(label(R.string.tp_title)).assertIsDisplayed()
+        back()
+        open(R.string.tp_persona)
+        compose.onNodeWithText(label(R.string.tp_results)).assertIsOn()
+        compose.onNodeWithText(label(R.string.tp_allow)).assertDoesNotExist()
     }
 
     @Test
@@ -143,14 +166,12 @@ class ToolPermissionsPageTest {
                 }
             }
         }
-        fun open(account: ToolPermissionAccountScope) {
+        fun row(account: ToolPermissionAccountScope) =
             compose.onNodeWithText(activity.getString(R.string.tp_account_tool, tool.name, account.accountId))
-                .performScrollTo().performClick()
-        }
-        open(second)
-        val main = compose.onNodeWithText(label(R.string.tp_main))
+        compose.onNodeWithText(label(R.string.tp_main)).performClick()
+        val main = row(second).performScrollTo()
         main.assertIsOff().performClick().assertIsOn()
-        compose.onNodeWithText(label(R.string.tp_owner)).assertIsOff()
+        compose.onNodeWithText(label(R.string.tp_owner)).assertDoesNotExist()
         compose.runOnIdle {
             assertEquals(
                 mapOf(ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN, second) to ToolPermissionLevel.ALLOW),
@@ -158,9 +179,8 @@ class ToolPermissionsPageTest {
             )
             catalog.value = listOf(tool)
         }
-        compose.waitUntil(5_000) { compose.onAllNodesWithText(label(R.string.tp_title)).fetchSemanticsNodes().isNotEmpty() }
-        open(first)
-        main.assertIsOff()
+        row(second).assertDoesNotExist()
+        row(first).assertIsOff()
     }
 
     @Test
@@ -184,8 +204,8 @@ class ToolPermissionsPageTest {
             }
         }
         compose.waitForIdle()
-        compose.onNodeWithText(tool.name).performClick()
-        val main = compose.onNodeWithText(label(R.string.tp_main))
+        compose.onNodeWithText(label(R.string.tp_main)).performClick()
+        val main = compose.onNodeWithText(label(R.string.tp_manage))
         main.assertIsNotEnabled().assertIsOff()
         for ((state, labelId) in listOf(
             PluginToolAvailability.UNINSTALLED to R.string.tp_uninstalled,
@@ -197,7 +217,7 @@ class ToolPermissionsPageTest {
             compose.onAllNodesWithText(label(labelId))[0].assertExists()
             main.assertIsNotEnabled().assertIsOff()
         }
-        compose.onAllNodesWithText(label(R.string.tp_unsupported)).assertCountEquals(3)
+        compose.onAllNodesWithText(label(R.string.tp_unsupported)).assertCountEquals(0)
         compose.runOnIdle { catalog.value = listOf(tool.copy(availability = PluginToolAvailability.AVAILABLE)) }
         main.assertIsEnabled().assertIsOn().performClick()
         compose.onNodeWithText(label(R.string.tp_error)).assertExists()
@@ -221,29 +241,88 @@ class ToolPermissionsPageTest {
         )
         val catalog = MutableStateFlow(listOf(item))
         val settings = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
-        var visited = false
+        val account = PlatformAccountUiState(
+            ToolInstallationIdentity("qq", "fixture"), "1000",
+            PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "1000"),
+            PlatformCapabilities(accountTypes = PlatformAccountType.entries.toSet()),
+            null, "owner",
+        )
         compose.activityRule.scenario.onActivity { host ->
             host.setContent {
                 ElymBotTheme(dark = false, reducedMotion = true) {
                     ToolPermissionsPage(
                         catalog, settings, { key, level -> settings.value = mapOf(key to level) }, {},
-                        onOpenQqTools = { visited = true },
+                        account = account, installed = setOf("qq", "wechat"), qqActive = true, wechatActive = true, wechatOnline = true,
                     )
                 }
             }
         }
-        compose.onNodeWithText(label(R.string.tp_platform_off)).performClick()
-        val main = compose.onNodeWithText(label(R.string.tp_main))
+        compose.onNodeWithText(label(R.string.tp_main)).performClick()
+        val main = compose.onNodeWithText(label(R.string.pa_friends))
         main.assertIsOff().performClick().assertIsOn()
         compose.onNodeWithText(label(R.string.tp_platform_off)).assertExists()
-        compose.onNodeWithText(label(R.string.tp_platform_switch)).performClick()
         compose.runOnIdle {
-            assertEquals(true, visited)
             assertEquals(false, catalog.value.single().accountEnabled)
             catalog.value = listOf(item.copy(accountEnabled = true))
         }
-        compose.onNodeWithText(label(R.string.tp_platform_on)).assertExists()
         main.assertIsOn()
-        compose.onNodeWithText(label(R.string.tp_owner)).assertIsOff()
+        fun back() = compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        back()
+        compose.onNodeWithText(label(R.string.tp_wechat)).performClick()
+        compose.onNodeWithText(label(R.string.tp_empty)).assertExists()
+        compose.onNodeWithText(label(R.string.tp_other)).assertDoesNotExist()
+        back()
+        compose.onNodeWithText(label(R.string.pa_qq)).performClick()
+        compose.onNodeWithText(label(R.string.tp_other)).performClick()
+        compose.onNodeWithText(label(R.string.tp_empty)).assertExists()
+        compose.onNodeWithText(label(R.string.tp_owner)).performClick()
+        compose.onNodeWithText(label(R.string.pa_friends)).performScrollTo().assertIsOff().performClick()
+        compose.runOnIdle {
+            assertEquals(ToolPermissionLevel.ALLOW,
+                settings.value[ToolPermissionKey(item.toolId, ToolPermissionSource.PLATFORM_OWNER, scope, "qq")])
+        }
+    }
+
+    @Test
+    fun webSwitchUsesRealPlatformAndRespondsToUninstall() {
+        val item = ToolPermissionCatalogItem(
+            "web_search", "Search", ToolScope.entries.toSet(), PluginToolAvailability.AVAILABLE,
+            PluginToolAccess.PUBLIC_READ,
+        )
+        val catalog = MutableStateFlow(listOf(item))
+        val settings = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
+        val installed = androidx.compose.runtime.mutableStateOf(setOf("qq", "wechat", "web-search"))
+        compose.activityRule.scenario.onActivity { host ->
+            host.setContent {
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    ToolPermissionsPage(
+                        catalog, settings, { key, level -> settings.value = settings.value + (key to level) }, {},
+                        installed = installed.value, qqActive = true, wechatActive = true, wechatOnline = true,
+                    )
+                }
+            }
+        }
+        val toggle = compose.onNode(isToggleable() and hasText(label(R.string.elym_plugin_web_search)))
+        compose.onNodeWithText(label(R.string.tp_wechat)).performScrollTo().performClick()
+        toggle.performScrollTo().assertIsOn().performClick().assertIsOff()
+        compose.runOnIdle {
+            assertEquals(mapOf(ToolPermissionKey(item.toolId, ToolPermissionSource.PLATFORM_OWNER,
+                platformId = "wechat") to ToolPermissionLevel.DENY), settings.value)
+        }
+        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        compose.onNodeWithText(label(R.string.pa_qq)).performClick()
+        compose.onNodeWithText(label(R.string.pa_unbound)).assertExists()
+        compose.onNodeWithText(label(R.string.tp_other)).performClick()
+        toggle.assertIsOn().performClick().assertIsOff()
+        compose.runOnIdle {
+            assertEquals(ToolPermissionLevel.DENY, settings.value[ToolPermissionKey(
+                item.toolId, ToolPermissionSource.PLATFORM_OTHER, platformId = "qq",
+            )])
+            catalog.value = listOf(item.copy(availability = PluginToolAvailability.PRECONDITION_MISSING))
+        }
+        toggle.assertIsNotEnabled()
+        compose.onNodeWithText(label(R.string.pc_missing_key)).assertExists()
+        compose.runOnIdle { installed.value = setOf("qq", "wechat") }
+        toggle.assertDoesNotExist()
     }
 }

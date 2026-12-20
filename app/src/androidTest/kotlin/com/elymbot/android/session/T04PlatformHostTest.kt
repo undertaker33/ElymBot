@@ -21,6 +21,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -32,6 +34,96 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class T04PlatformHostTest {
+    @Test
+    fun wechatPairsFirstPrivateMessageAndRevokesOldPeerOnChange() = runBlocking {
+        val fixture = Fixture.create(pluginId = "wechat")
+        try {
+            val routes = fixture.database.platformRouteDao()
+            val sink = fixture.sink()
+            fun route(peer: String, scene: PlatformMessageScene = PlatformMessageScene.PRIVATE) =
+                MessageRoute("wechat", peer, "account", peer, fixture.identity, scene)
+            val firstRoute = route("peer-one")
+            // No authority exists before the authenticated pairing response.
+            assertTrue(sink.accept(fixture.envelope(firstRoute, "before", "BEFORE_PAIR")) is PlatformInboundResult.Rejected)
+            fixture.handle.peer.value = "peer-one"
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account")
+            // The first ingress must also establish the pairing barrier if the watcher has not run yet.
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(fixture.envelope(firstRoute, "first", "WECHAT_FIRST")))
+            fixture.awaitVerified("account")
+            assertEquals("peer-one", routes.getOwnerBinding(fixture.identity, "account")?.actorId)
+            val first = requireNotNull(routes.scopedInbound(
+                "wechat", fixture.identity.instanceId, platformConversationScopeId(fixture.identity, firstRoute, false), "first",
+            ))
+            assertEquals("main", first.sessionId)
+            fixture.awaitRequest("WECHAT_FIRST")
+            fixture.awaitDelivery("fixture response", "DELIVERED")
+            assertEquals("first", fixture.handle.contexts.first().second)
+            assertEquals(firstRoute, fixture.handle.contexts.first().first.target)
+            val target = requireNotNull(withTimeoutOrNull(15_000) {
+                fixture.service.manualReplyTarget("main", first.id).first { it != null }
+            })
+            assertEquals(MessageReference(firstRoute, "first"), target)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply("main", first.id, target, "WECHAT_MANUAL"))
+            fixture.awaitDelivery("WECHAT_MANUAL", "DELIVERED")
+            assertEquals("first", fixture.handle.contexts.last().second)
+            assertEquals(firstRoute, fixture.handle.contexts.last().first.target)
+
+            for (invalid in listOf(
+                route("stranger"),
+                firstRoute.copy(conversationId = "stranger"),
+                firstRoute.copy(accountId = "other-account"),
+                route("peer-one", PlatformMessageScene.GROUP),
+            )) {
+                assertTrue(sink.accept(fixture.envelope(invalid, "invalid", "WECHAT_DENIED")) is PlatformInboundResult.Rejected)
+            }
+            fixture.handle.peer.value = "peer-two"
+            assertTrue(sink.accept(fixture.envelope(firstRoute, "old", "WECHAT_OLD")) is PlatformInboundResult.Rejected)
+            val secondRoute = route("peer-two")
+            fixture.awaitAccount(fixture.envelope(secondRoute, "second", "WECHAT_SECOND"), sink)
+            val second = requireNotNull(routes.scopedInbound(
+                "wechat", fixture.identity.instanceId, platformConversationScopeId(fixture.identity, secondRoute, false), "second",
+            ))
+            assertEquals("main", second.sessionId)
+            assertEquals("peer-two", routes.getOwnerBinding(fixture.identity, "account")?.actorId)
+            assertFalse(fixture.service.authorizeScopedReply(first))
+            assertTrue(fixture.service.sendManualReply("main", first.id, target, "STALE_PEER") is PlatformUiActionResult.Rejected)
+            fixture.awaitRequest("WECHAT_SECOND")
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("WECHAT_DENIED") })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun wechatRejectsPermissionSnapshotAfterPairedPeerChanges() = runBlocking {
+        val fixture = Fixture.create(checkToolAccess = true, pluginId = "wechat")
+        try {
+            val permissions = requireNotNull(fixture.permissions)
+            fixture.handle.peer.value = "peer-one"
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account")
+            fixture.awaitVerified("account")
+            val original = requireNotNull(withTimeoutOrNull(15_000) {
+                fixture.service.toolPermissionSourceSnapshots.first { it["wechat"]?.ownerActorId == "peer-one" }["wechat"]
+            })
+            val key = ToolPermissionKey("elymbot.current-time", ToolPermissionSource.PLATFORM_OWNER, platformId = "wechat")
+            fixture.service.setPlatformToolPermission(key, ToolPermissionLevel.ALLOW, original)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(key))
+
+            fixture.handle.peer.value = "peer-two"
+            val replacement = requireNotNull(withTimeoutOrNull(15_000) {
+                fixture.service.toolPermissionSourceSnapshots.first { it["wechat"]?.ownerActorId == "peer-two" }["wechat"]
+            })
+            assertEquals(ToolPermissionLevel.DENY, permissions.effective(key))
+            val stale = runCatching { fixture.service.setPlatformToolPermission(key, ToolPermissionLevel.ALLOW, original) }
+            assertTrue(stale.isFailure)
+            assertEquals(ToolPermissionLevel.DENY, permissions.effective(key))
+            fixture.service.setPlatformToolPermission(key, ToolPermissionLevel.ALLOW, replacement)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(key))
+        } finally {
+            fixture.close()
+        }
+    }
+
     @Test
     fun qqHostingSwitchPersistsAndDiscardsPendingWait() = runBlocking {
         val fixture = Fixture.create(pluginId = "qq")
@@ -516,6 +608,7 @@ class T04PlatformHostTest {
             val policies = PlatformAccountPolicyStore(fixture.database)
             val current = requireNotNull(policies.read(fixture.identity, "account"))
             val shared = current.settings.copy(type = PlatformAccountType.SHARED,
+                rules = current.settings.rules.copy(privateUsers = setOf("owner")),
                 hosting = PlatformHostingSettings(PlatformHostingMode.MANUAL))
             assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
                 "main", fixture.identity, "account", current.revision, shared, confirmPublicFull = false,
@@ -526,12 +619,15 @@ class T04PlatformHostTest {
             val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
                 "fixture", fixture.identity.instanceId, platformConversationScopeId(fixture.identity, route, false), "manual-source",
             ))
-            val target = requireNotNull(withTimeout(10_000) {
-                fixture.service.manualReplyTarget("main", source.id).first { it != null }
+            assertNotEquals("main", source.sessionId)
+            val target = requireNotNull(withTimeoutOrNull(15_000) {
+                fixture.service.manualReplyTarget(source.sessionId, source.id).first { it != null }
             })
-            assertTrue(fixture.service.sendManualReply("main", source.id, target.copy(messageId = "wrong"), "INVALID") is PlatformUiActionResult.Rejected)
+            assertEquals(route, target.route)
+            assertTrue(fixture.service.sendManualReply("main", source.id, target, "WRONG_SESSION") is PlatformUiActionResult.Rejected)
+            assertTrue(fixture.service.sendManualReply(source.sessionId, source.id, target.copy(messageId = "wrong"), "INVALID") is PlatformUiActionResult.Rejected)
             fixture.handle.results.add(PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, true))
-            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply("main", source.id, target, "MANUAL_RETRY"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(source.sessionId, source.id, target, "MANUAL_RETRY"))
             val failed = fixture.awaitDelivery("MANUAL_RETRY", "FAILED")
             assertEquals(0, fixture.gateway.requests.size)
             fixture.service.retryDelivery(failed.first, failed.second)
@@ -539,7 +635,7 @@ class T04PlatformHostTest {
             assertEquals(2, fixture.handle.sent.size)
             assertTrue(fixture.handle.sent.all { it.target == route && it.reference == target })
             fixture.handle.results.add(PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
-            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply("main", source.id, target, "MANUAL_UNKNOWN"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(source.sessionId, source.id, target, "MANUAL_UNKNOWN"))
             val unknown = fixture.awaitDelivery("MANUAL_UNKNOWN", "UNKNOWN")
             val retry = runCatching { fixture.service.retryDelivery(unknown.first, unknown.second) }
             assertTrue(retry.exceptionOrNull() is UiServiceException)
@@ -550,7 +646,7 @@ class T04PlatformHostTest {
                 "main", fixture.identity, "account", revision.revision,
                 revision.settings.copy(rules = PlatformAdmissionRules()), confirmPublicFull = false,
             ))
-            assertTrue(fixture.service.sendManualReply("main", source.id, target, "STALE") is PlatformUiActionResult.Rejected)
+            assertTrue(fixture.service.sendManualReply(source.sessionId, source.id, target, "STALE") is PlatformUiActionResult.Rejected)
             assertEquals(3, fixture.handle.sent.size)
         } finally {
             fixture.close()
@@ -564,6 +660,7 @@ class T04PlatformHostTest {
             val policies = PlatformAccountPolicyStore(fixture.database)
             val current = requireNotNull(policies.read(fixture.identity, "account"))
             val shared = current.settings.copy(type = PlatformAccountType.SHARED,
+                rules = current.settings.rules.copy(privateUsers = setOf("owner", "other")),
                 hosting = PlatformHostingSettings(PlatformHostingMode.MANUAL))
             assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
                 "main", fixture.identity, "account", current.revision, shared, false,
@@ -574,8 +671,13 @@ class T04PlatformHostTest {
             val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
                 "fixture", fixture.identity.instanceId, platformConversationScopeId(fixture.identity, owner, false), "source",
             ))
-            val target = requireNotNull(fixture.service.manualReplyTarget("main", source.id).first { it != null })
-            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply("main", source.id, target, "HUMAN_REPLY"))
+            assertNotEquals("main", source.sessionId)
+            val target = requireNotNull(withTimeoutOrNull(15_000) {
+                fixture.service.manualReplyTarget(source.sessionId, source.id).first { it != null }
+            })
+            assertEquals(owner, target.route)
+            assertTrue(fixture.service.sendManualReply("main", source.id, target, "WRONG_SESSION") is PlatformUiActionResult.Rejected)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(source.sessionId, source.id, target, "HUMAN_REPLY"))
             fixture.awaitDelivery("HUMAN_REPLY", "DELIVERED")
             val saved = requireNotNull(policies.read(fixture.identity, "account"))
             assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
@@ -785,6 +887,7 @@ class T04PlatformHostTest {
             assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
                 "main", fixture.identity, "account", current.revision,
                 current.settings.copy(type = PlatformAccountType.SHARED,
+                    rules = current.settings.rules.copy(privateUsers = setOf("owner")),
                     hosting = PlatformHostingSettings(PlatformHostingMode.ALWAYS, humanPauseMillis = 120_000)), false,
             ))
             val route = fixture.route(PlatformMessageScene.PRIVATE, "owner")
@@ -793,10 +896,13 @@ class T04PlatformHostTest {
             fixture.awaitDelivery("fixture response", "DELIVERED", "initial platform response")
             val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound("fixture", fixture.identity.instanceId,
                 platformConversationScopeId(fixture.identity, route, false), "source"))
+            assertNotEquals("main", source.sessionId)
             val target = requireNotNull(withTimeoutOrNull(15_000) {
-                fixture.service.manualReplyTarget("main", source.id).first { it != null }
+                fixture.service.manualReplyTarget(source.sessionId, source.id).first { it != null }
             })
-            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply("main", source.id, target, "RESTART_MANUAL"))
+            assertEquals(route, target.route)
+            assertTrue(fixture.service.sendManualReply("main", source.id, target, "WRONG_SESSION") is PlatformUiActionResult.Rejected)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(source.sessionId, source.id, target, "RESTART_MANUAL"))
             fixture.awaitDelivery("RESTART_MANUAL", "DELIVERED", "manual reply before restart")
             val count = fixture.gateway.requests.size
             fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
@@ -811,7 +917,7 @@ class T04PlatformHostTest {
                 .copy(processing = PlatformInboundProcessing.CONTEXT_ONLY)
             val resolver = fixture.historyResolver(policies)
             val snapshot = resolver.historyScopeSnapshot()
-            assertTrue("Owner private route must be in history scope",
+            assertTrue("Allowed private route must be in history scope",
                 snapshot.scopes.any { it.route == route && it.historyVisibility == PlatformHistoryVisibility.PRIVATE })
             assertEquals(PlatformInboundResult.Accepted, sink.acceptBackfill(backfill, snapshot.policyRevision))
             assertEquals(PlatformInboundResult.Duplicate, sink.acceptBackfill(backfill, snapshot.policyRevision))
@@ -1271,11 +1377,23 @@ class T04PlatformHostTest {
         }
     }
 
-    private class RecordingHandle(override val platformId: String = "fixture") : PlatformPluginHandle {
-        val account = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"))
+    private class RecordingHandle(override val platformId: String = "fixture") :
+        PlatformPluginHandle, PlatformAuthenticatedPeerProvider, PlatformContextReplyHandle {
+        val account = MutableStateFlow(
+            if (platformId == "wechat") PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+            else PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"),
+        )
+        val peer = MutableStateFlow<String?>(null)
+        override val authenticatedPeerId = peer.asStateFlow()
         override val state = account.asStateFlow()
         override val toolSources: List<ToolSource> = emptyList()
-        override val capabilities = PlatformCapabilities(
+        override val capabilities = if (platformId == "wechat") PlatformCapabilities(
+            accountTypes = setOf(PlatformAccountType.BOT),
+            scenes = mapOf(PlatformMessageScene.PRIVATE to PlatformSceneCapability(
+                receive = true, send = true, reply = true,
+                segmentTypes = setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE),
+            )),
+        ) else PlatformCapabilities(
             accountTypes = setOf(PlatformAccountType.BOT, PlatformAccountType.SHARED),
             scenes = PlatformMessageScene.entries.filter { it != PlatformMessageScene.UNSPECIFIED }.associateWith {
                 PlatformSceneCapability(true, true, true, true, true, true, PlatformSegmentType.entries.toSet())
@@ -1283,6 +1401,7 @@ class T04PlatformHostTest {
             identifiesHumanMessages = true,
         )
         val sent = CopyOnWriteArrayList<PlatformOutboundMessage>()
+        val contexts = CopyOnWriteArrayList<Pair<PlatformOutboundMessage, String>>()
         val results = ConcurrentLinkedQueue<PlatformDeliveryResult>()
         @Volatile var sendGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
         override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) = Unit
@@ -1295,6 +1414,10 @@ class T04PlatformHostTest {
             sendGate?.let { (entered, release) -> entered.complete(Unit); release.await() }
             return results.poll() ?: PlatformDeliveryResult.Delivered("remote-${sent.size}")
         }
+        override suspend fun sendWithContext(request: PlatformOutboundMessage, contextMessageId: String): PlatformDeliveryResult {
+            contexts += request to contextMessageId
+            return send(request)
+        }
         override suspend fun copyMedia(reference: MediaResourceReference, destination: OutputStream, maxBytes: Long) =
             PlatformMediaReadResult.NotFound
         override fun close() = Unit
@@ -1302,11 +1425,14 @@ class T04PlatformHostTest {
 
     private class FixtureAccess(private val handle: PlatformPluginHandle) : PlatformInboundRuntimeAccess {
         @Volatile var active = ToolInstallationIdentity(handle.platformId, "installation")
+        private val handleLock = Mutex()
         override fun isActive(identity: ToolInstallationIdentity) = identity == active
         override fun activeIdentity(pluginId: String) = active.takeIf { it.pluginId == pluginId }
         override suspend fun <Result> withActivePlatformHandle(
             identity: ToolInstallationIdentity, action: suspend (PlatformPluginHandle) -> Result,
-        ): Result? = if (isActive(identity)) action(handle) else null
+        ): Result? = if (handle.platformId == "wechat") {
+            handleLock.withLock { if (isActive(identity)) action(handle) else null }
+        } else if (isActive(identity)) action(handle) else null
     }
 
     private class RecordingGateway : ModelGateway {
@@ -1377,7 +1503,7 @@ class T04PlatformHostTest {
         suspend fun awaitVerified(accountId: String) = withTimeout(15_000) {
             service.awaitPlatformAccountVerification(identity, handle.state, accountId)
         }
-        fun sink() = service.HostPlatformInboundSink(identity, handle.platformId, handle.state)
+        fun sink() = service.HostPlatformInboundSink(identity, handle.platformId, handle.state, handle)
         fun historyResolver(policies: PlatformAccountPolicyStore) = PlatformHistoryScopeResolver(
             identity, handle.platformId, database, policies, handle.state, access::isActive,
         )
@@ -1466,10 +1592,12 @@ class T04PlatformHostTest {
                 val settings = platformAccountDefaults(PlatformAccountType.BOT).copy(
                     rules = PlatformAdmissionRules(whitelistEnabled = false, communityUsers = setOf("owner")),
                 )
-                PlatformAccountPolicyStore(database).save(identity, "account", null, settings)
-                database.platformRouteDao().upsertOwnerBinding(PlatformOwnerBindingEntity(
-                    pluginId, "installation", pluginId, "account", "private:owner", "owner", updatedAtEpochMillis = 1,
-                ))
+                if (pluginId != "wechat") {
+                    PlatformAccountPolicyStore(database).save(identity, "account", null, settings)
+                    database.platformRouteDao().upsertOwnerBinding(PlatformOwnerBindingEntity(
+                        pluginId, "installation", pluginId, "account", "private:owner", "owner", updatedAtEpochMillis = 1,
+                    ))
+                }
                 val access = FixtureAccess(handle)
                 val gateway = RecordingGateway()
                 val permissions = if (checkToolAccess) AppToolPermissionStore(object : ToolPermissionStorage {
@@ -1499,7 +1627,9 @@ class T04PlatformHostTest {
                 }
                 val service = createService(scope)
                 service.observePlatformAccount(identity, handle.state)
-                withTimeout(15_000) { service.awaitPlatformAccountVerification(identity, handle.state, "account") }
+                if (pluginId != "wechat") {
+                    withTimeout(15_000) { service.awaitPlatformAccountVerification(identity, handle.state, "account") }
+                }
                 return Fixture(database, service, gateway, handle, repository.toolResultFileStore, permissions, access, scope, root, createService)
             }
         }

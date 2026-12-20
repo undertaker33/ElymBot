@@ -1,0 +1,30 @@
+<resources>
+    <string name="wx_name">微信 ClawBot</string>
+    <string name="wx_open">打开微信平台</string>
+    <string name="wx_scan">扫码连接</string>
+    <string name="wx_qr">微信登录二维码</string>
+    <string name="wx_again">重新扫码</string>
+    <string name="wx_refresh">刷新二维码</string>
+    <string name="wx_pin">验证码</string>
+    <string name="wx_submit">提交验证码</string>
+    <string name="wx_resume">恢复连接</string>
+    <string name="wx_remove">移除本机连接</string>
+    <string name="wx_confirm">移除后需重新扫码连接。</string>
+    <string name="wx_self">微信 · 本人单聊</string>
+    <string name="wx_peer">通信对象</string>
+    <string name="wx_chat">会话归属</string>
+    <string name="wx_main">主会话</string>
+    <string name="wx_follow">跟随主会话</string>
+    <string name="wx_bot">Bot 专属账号</string>
+    <string name="wx_photo">选择图片</string>
+    <string name="wx_replace">替换图片</string>
+    <string name="wx_clear">移除图片</string>
+    <string name="wx_selected">已选图片</string>
+    <string name="wx_connection">账号与连接</string>
+    <string name="wx_offline">未连接</string>
+    <string name="wx_pending">等待登录确认</string>
+    <string name="wx_unavailable">微信服务不可用</string>
+    <string name="wx_failed">微信连接失败</string>
+    <string name="wx_rejected">微信登录失败</string>
+    <string name="wx_send_failed">微信发送失败</string>
+</resources>

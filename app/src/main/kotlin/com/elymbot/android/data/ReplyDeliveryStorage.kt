@@ -685,6 +685,9 @@ interface ReplyDeliveryDao {
     @Query("UPDATE reply_deliveries SET status = 'STALE', failureCode = :failureCode, updatedAtEpochMillis = :now WHERE id = :id AND status = 'PENDING'")
     suspend fun markPendingStale(id: String, failureCode: String, now: Long): Int
 
+    @Query("UPDATE reply_deliveries SET status = 'FAILED', failureCode = :failureCode, updatedAtEpochMillis = :now WHERE id = :id AND targetKind = 'PLATFORM' AND status = 'PENDING' AND availableAtEpochMillis <= :now")
+    suspend fun failPendingPlatformIfDue(id: String, failureCode: String, now: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(item: ReplyDeliveryEntity)
 

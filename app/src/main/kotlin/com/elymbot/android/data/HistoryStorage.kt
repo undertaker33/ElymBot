@@ -307,6 +307,17 @@ interface MessageDao {
 
 @Dao
 interface AttachmentDao {
+    @Query("SELECT * FROM attachments WHERE messageId = :messageId")
+    suspend fun forMessage(messageId: String): List<AttachmentEntity>
+
+    @Query("""
+        SELECT attachments.* FROM attachments
+        INNER JOIN reply_submissions s ON s.messageId = attachments.messageId
+        INNER JOIN reply_deliveries d ON d.messageId = s.messageId
+        WHERE s.toolCallId LIKE 'manual:%' AND d.status IN ('DELIVERED', 'FAILED', 'UNKNOWN', 'CANCELLED', 'STALE')
+    """)
+    suspend fun terminalManualReplyAttachments(): List<AttachmentEntity>
+
     @Query("SELECT privatePath FROM attachments")
     suspend fun referencedPaths(): List<String>
 

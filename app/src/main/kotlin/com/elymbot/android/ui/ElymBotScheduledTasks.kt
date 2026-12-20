@@ -30,7 +30,7 @@ import kotlinx.coroutines.flow.flowOf
 
 private enum class TaskFilter(val label: Int) {
     All(R.string.elym_all), Running(R.string.elym_task_enabled), Paused(R.string.elym_task_paused),
-    Missing(R.string.task_missing), Completed(R.string.elym_task_ended),
+    Completed(R.string.elym_task_ended),
 }
 
 @Composable
@@ -407,7 +407,6 @@ private fun ScheduledTaskDetailContent(
     actions()
     TaskDetails(task.prompt, task.startLocalDateTime.toString().replace('T', ' '), task.timeZoneId, task.repeatRule, task.endCondition)
     TaskBindings(task.monitor, task.target, task.grants, task.agentCompletionCondition)
-    task.dependencyReason?.let { Text(it, color = Danger) }
     task.completedAt?.let { Text(stringResource(R.string.task_completed_at, taskTime(it, task.timeZoneId)), color = Muted) }
     task.completionReason?.let { reason ->
         val label = when (reason) {
@@ -510,7 +509,7 @@ internal fun taskTime(at: Instant, zone: String): String =
 private val ScheduledTask.filter: TaskFilter get() = when (state) {
     ScheduledTaskState.RUNNING -> TaskFilter.Running
     ScheduledTaskState.PAUSED -> TaskFilter.Paused
-    ScheduledTaskState.DEPENDENCY_MISSING -> TaskFilter.Missing
+    ScheduledTaskState.DEPENDENCY_MISSING -> TaskFilter.Paused
     ScheduledTaskState.COMPLETED -> TaskFilter.Completed
 }
 

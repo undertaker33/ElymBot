@@ -1,5 +1,4 @@
 <resources>
-    <string name="task_missing">Missing dependencies</string>
     <string name="task_complete">Mark complete</string>
     <string name="task_restart">Reactivate</string>
     <string name="task_completed_at">Completed at %1$s</string>

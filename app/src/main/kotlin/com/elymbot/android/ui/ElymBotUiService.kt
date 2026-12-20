@@ -53,6 +53,10 @@ interface ElymBotUiService {
     val platformActionConfirmations: StateFlow<List<PlatformActionConfirmation>> get() = MutableStateFlow(emptyList())
     suspend fun confirmPlatformAction(id: String, approved: Boolean): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+    suspend fun queryPluginUsage(sessionId: String, installation: ToolInstallationIdentity): com.elymbot.core.contract.PluginUsageResult =
+        com.elymbot.core.contract.PluginUsageResult.Failure(com.elymbot.core.contract.PluginUsageError.UNAVAILABLE)
+    suspend fun submitPlatformVerificationCode(sessionId: String, pluginId: String, code: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     fun pluginConfiguration(sessionId: String, pluginId: String): Flow<PluginConfigurationUiState?> = flowOf(null)
     suspend fun updatePluginConfiguration(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
@@ -63,6 +67,8 @@ interface ElymBotUiService {
     suspend fun validateScheduledTaskMonitor(sessionId: String, monitor: ScheduledTaskMonitor): Boolean = false
     fun manualReplyTarget(sessionId: String, messageId: String): Flow<MessageReference?> = flowOf(null)
     suspend fun sendManualReply(sessionId: String, messageId: String, expectedTarget: MessageReference, text: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+    suspend fun sendManualImageReply(sessionId: String, messageId: String, expectedTarget: MessageReference, image: android.net.Uri): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
     fun platformAccountSettings(sessionId: String, pluginId: String): Flow<PlatformAccountUiState?> = flowOf(null)
     suspend fun setPlatformAccountHostingPause(
@@ -79,9 +85,15 @@ interface ElymBotUiService {
         sessionId: String, installation: ToolInstallationIdentity, route: MessageRoute,
     ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> get() = flowOf(emptyMap())
+    val toolPermissionSourceSnapshots: Flow<Map<String, com.elymbot.android.data.ToolPermissionSourceSnapshot>> get() = flowOf(emptyMap())
     val toolPermissionCatalog: Flow<List<ToolPermissionCatalogItem>> get() = flowOf(emptyList())
     suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
         throw UnsupportedOperationException("Tool permission storage is unavailable")
+    }
+    suspend fun setPlatformToolPermission(
+        key: ToolPermissionKey, level: ToolPermissionLevel, source: com.elymbot.android.data.ToolPermissionSourceSnapshot,
+    ) {
+        throw UnsupportedOperationException("Platform permission storage is unavailable")
     }
     suspend fun setPlatformToolEnabled(
         sessionId: String, scope: ToolPermissionAccountScope, toolId: String, enabled: Boolean,
@@ -217,6 +229,7 @@ data class PluginConfigurationUiState(
     val fields: List<PluginConfigurationField>,
     val toolIds: List<String> = emptyList(),
     val toolNames: Map<String, String> = emptyMap(),
+    val supportsUsage: Boolean = false,
 )
 data class PlatformConversationHostingState(val pausedUntil: Long?, val firstUnansweredAt: Long?, val settings: com.elymbot.android.session.PlatformHostingSettings)
 
@@ -239,6 +252,7 @@ data class PlatformAccountUiState(
     val ownerActorId: String?,
     val editingAccountId: String? = accountId,
     val hostingPausedUntil: Long? = null,
+    val automaticOwner: Boolean = false,
 ) {
     val supportedAccountTypes: Set<PlatformAccountType> get() = capabilities.accountTypes
 }
@@ -518,6 +532,7 @@ data class PlatformConnectionState(
     val availability: PlatformAvailability,
     val runtime: PlatformRuntimeState? = null,
     val ownerBinding: QqOwnerBinding? = null,
+    val verificationRequired: Boolean = false,
 )
 
 enum class PlatformAvailability { NotInstalled, Disabled, Restoring, Active, Unavailable }
