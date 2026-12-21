@@ -525,3 +525,9 @@ Telegram JVM 14/14 通过。不支持的频道发送、跨账号、跨群和跨�
 - `ElymBot-v0.4.0-alpha.3.apk` 的包名为 `com.elymbot.android.alpha`，证书 SHA-256 为 `fd4ef592c4ddb82bb26411f977180f689313e8138f1795ba18064b301cf1928f`，与已发版一致。APK SHA-256 为 `34d486854cfdd047a2890ffb42811fd290c97f58eb8cc5950025632e504263d9`，Release sidecar 核验通过。
 - APK 包含 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`。目录根与源码一致，DEX 和资源核对未发现插件实现、内嵌插件包或隔离联验接线。该产物为未发布的正式签名候选，设备安装及用户验收结果另行记录。
 - 定向 JVM 测试通过，App 权限存储 12/12、平台账户读取授权 2/2、Core 工具注册 17/17。Release 运行时依赖未发现插件实现项目。测试结果不替代真实设备验收。
+- 版本目录已归档 APK、Telegram、微信、定时任务和联网搜索五件附件。四个插件的发布者签名、清单版本、Host API v2、ABI 与载荷摘要核对通过，归档前后摘要一致。APK sidecar 位于版本目录根部，QQ 沿用原签名版本。归档时尚未生成新索引或执行发布。
+
+### 2026-12-21 Alpha.3 双源发行核验
+
+- 用户发布 [GitHub Release](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.3)。[Gitee Release](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.3) 使用相同 tag、预发布类型和正文。APK 与四个签名插件共五件附件双端匿名完整下载均返回 HTTP 200，长度及 SHA-256 与归档文件一致。双源附件核验通过后同步签名索引。
+- GitHub `release-index` 的 `84f3305` 与 Gitee `main` 的 `9bb809f` 已核对。两端正式 Raw 与指定提交 Raw 共四次匿名读取均为 35669 字节，SHA-256 为 `42fe8e05375d92b0658867b109ef5804b0cd327eac7b34268603e496a414d4eb`，与本地逐字节一致，公开根验签通过。Alpha 为 `0.4.0-alpha.3`、代码 11，插件目录保留原 14 条并新增 4 条，Stable 未变化。

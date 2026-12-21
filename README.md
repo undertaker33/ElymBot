@@ -1,7 +1,7 @@
 # ElymBot
 
 ![Stable](https://img.shields.io/badge/stable-v0.3.0-f59e0b)
-![Alpha](https://img.shields.io/badge/alpha-v0.4.0--alpha.2-0ea5e9)
+![Alpha](https://img.shields.io/badge/alpha-v0.4.0--alpha.3-0ea5e9)
 ![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.4.21-7F52FF?logo=kotlin&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
@@ -14,7 +14,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ## 核心功能
 
-**Stable v0.3.0** 的主要功能如下。**Alpha v0.4.0-alpha.2** 还提供微信 ClawBot 接入、权限中心、联网服务探测与额度查看，详见 [Alpha 插件上手](#alpha-插件上手)。
+**Stable v0.3.0** 的主要功能如下。**Alpha v0.4.0-alpha.3** 还提供 Telegram、微信 ClawBot、权限中心、聊天媒体与资料空间，详见 [Alpha 插件上手](#alpha-插件上手)。
 
 | 方向 | 主要能力 |
 | --- | --- |
@@ -35,11 +35,9 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 | 频道 | 当前版本 | 说明 | 获取方式 |
 | --- | --- | --- | --- |
 | Stable | `v0.3.0`，code 9 | 正式稳定版，适合日常使用（提供正式版与可共存调试版）。QQ 和定时任务插件均为 0.2.0。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) · [Stable v0.3.0 更新日志](updates/stable/v0.3.0/CHANGELOG.md) |
-| Alpha | `v0.4.0-alpha.2`，code 10 | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存。微信、定时任务和联网搜索插件均为 0.4.0-alpha.2，napcatqq（`qq`）沿用 0.3.0-alpha.1。 | [GitHub 发行页](https://github.com/undertaker33/ElymBot/releases) · [Gitee 发行页](https://gitee.com/untarz/elymbot-plugin-download/releases) · [Alpha v0.4.0-alpha.2 更新日志](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) |
+| Alpha | `v0.4.0-alpha.3`，code 11 | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存。Telegram、微信、定时任务和联网搜索插件均为 0.4.0-alpha.3，napcatqq（`qq`）沿用 0.3.0-alpha.1。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.3) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.3) · [Alpha v0.4.0-alpha.3 更新日志](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md) |
 
-> Alpha v0.4.0-alpha.3 的功能与使用说明见[更新日志](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)。
-
-> 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传。Stable 的两个插件和 Alpha 的四个插件均仅支持 ARM64（`arm64-v8a`）设备。请按所装 App 的频道和上表版本选择插件，勿跨频道混装。
+> 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传。Stable 的两个插件和 Alpha 的五个插件均仅支持 ARM64（`arm64-v8a`）设备。请按所装 App 的频道和上表版本选择插件，勿跨频道混装。
 
 > [!WARNING]
 > **从 Stable v0.2.0 等使用旧聊天存储的版本升级前，请另行保存重要内容。** 应用内暂无聊天备份与恢复入口。覆盖升级会清除旧聊天记录、摘要、检查点和历史附件引用，重置未读状态。待处理的旧消息和回复会停止处理，旧回复不会重新投递。模型服务与凭据、人格、平台绑定和插件业务数据会保留。
@@ -62,7 +60,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ### 工具权限与插件
 
-以下为 Stable v0.3.0 的权限与插件设置。Alpha.2 的权限入口见 [Alpha 插件上手](#alpha-插件上手)。
+以下为 Stable v0.3.0 的权限与插件设置。Alpha.3 的权限入口见 [Alpha 插件上手](#alpha-插件上手)。
 
 在「工具权限」中分别设置 App 主会话、专属会话、已绑定的本人 QQ 私聊、其他 QQ 会话和定时任务的权限。只读文件工具可禁用或限定为本会话的工具结果。获授权的 App 主会话和已绑定且获授权的本人 QQ 私聊还可读取主会话私有工作区。其他来源最多只能读取获准的本会话工具结果。这些权限不提供对手机其他文件的访问。
 
@@ -73,6 +71,8 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 - **定时任务**。在获授权的 App 主会话中发送「每天早上八点提醒我带钥匙」。如果没有指定时间，助手会追问。也可在已授权的本人 QQ 私聊中管理任务。安装并启用定时任务插件后，插件运行正常时，主会话菜单会显示「定时任务」，进入后可点「新建任务」。息屏时能否按时唤醒受系统后台设置影响。
 
 ### Alpha 插件上手
+
+- **Telegram**。在「插件 → 发现」刷新列表并安装 Telegram 插件，在「平台 → Telegram」连接 Bot 并指定主人。可设置群组和话题触发规则，按授权接收频道帖子。
 
 - **napcatqq**。安装并启用插件，在「平台」打开 napcatqq，首次选择账号类型后登录，出现二维码时用手机 QQ 扫码。共享账号直接使用当前登录账号。Bot 专属账号在线时，在「我的账号」输入个人 QQ 号码绑定或更换。群聊权限在「消息规则」中设置。
 - **自动回复**。在「托管设置」中开启「自动回复」，再选择始终回复、指定时段或等待后回复。需人工接管时，可手动暂停当前账号的托管 15 分钟、30 分钟、1 小时或自定义时长，也可提前恢复。恢复后只处理符合规则的新消息。

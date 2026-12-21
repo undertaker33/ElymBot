@@ -20,10 +20,10 @@ napcatqq 接入 QQ 存在账号风险。
 
 ## Downloads
 
-- `ElymBot-v0.4.0-alpha.3.apk`
-- `telegram-0.4.0-alpha.3.elymbot-plugin`
-- `wechat-0.4.0-alpha.3.elymbot-plugin`
-- `web-search-0.4.0-alpha.3.elymbot-plugin`
-- `scheduled-tasks-0.4.0-alpha.3.elymbot-plugin`
+- `ElymBot-v0.4.0-alpha.3.apk` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.3/ElymBot-v0.4.0-alpha.3.apk) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.3/ElymBot-v0.4.0-alpha.3.apk)
+- `telegram-0.4.0-alpha.3.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.3/telegram-0.4.0-alpha.3.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.3/telegram-0.4.0-alpha.3.elymbot-plugin)
+- `wechat-0.4.0-alpha.3.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.3/wechat-0.4.0-alpha.3.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.3/wechat-0.4.0-alpha.3.elymbot-plugin)
+- `web-search-0.4.0-alpha.3.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.3/web-search-0.4.0-alpha.3.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.3/web-search-0.4.0-alpha.3.elymbot-plugin)
+- `scheduled-tasks-0.4.0-alpha.3.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.3/scheduled-tasks-0.4.0-alpha.3.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.3/scheduled-tasks-0.4.0-alpha.3.elymbot-plugin)
 
-插件目录同步后，可在「插件 → 发现」刷新列表。
+可在「插件 → 发现」刷新列表。
