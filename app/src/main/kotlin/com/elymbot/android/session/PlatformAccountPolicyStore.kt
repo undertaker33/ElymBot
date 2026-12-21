@@ -94,6 +94,18 @@ private fun encodeSettings(settings: PlatformAccountSettings): JsonObject = buil
     put("groupMentionAll", r.groupMentionAllTriggers)
     put("commandsAdminOnly", r.commandsAdminOnly)
     put("replyWhenPermissionDenied", r.replyWhenPermissionDenied)
+    put("privateMode", r.privateMode?.name?.let(::JsonPrimitive) ?: JsonNull)
+    put("readOnlyChannels", JsonArray(r.readOnlyChannels.map(::JsonPrimitive)))
+    put("groupRules", buildJsonObject {
+        r.groupRules.forEach { (id, group) ->
+            put(id, buildJsonObject {
+                put("enabled", group.enabled)
+                put("members", group.memberIds?.let { JsonArray(it.map(::JsonPrimitive)) } ?: JsonNull)
+                put("topics", group.topicIds?.let { JsonArray(it.map(::JsonPrimitive)) } ?: JsonNull)
+                put("triggers", JsonArray(group.triggers.map { JsonPrimitive(it.name) }))
+            })
+        }
+    })
     put("commandAliases", buildJsonObject { r.commandAliases.forEach { (alias, command) -> put(alias, command) } })
     fun rate(value: PlatformRateLimitSettings?): JsonElement = value?.let {
         buildJsonObject {
@@ -142,6 +154,14 @@ private fun decodeSettings(value: String): PlatformAccountSettings {
             groupMentionAllTriggers = (o["groupMentionAll"] as? JsonPrimitive)?.booleanOrNull ?: false,
             commandsAdminOnly = (o["commandsAdminOnly"] as? JsonPrimitive)?.booleanOrNull ?: true,
             replyWhenPermissionDenied = (o["replyWhenPermissionDenied"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            privateMode = o["privateMode"]?.jsonPrimitive?.contentOrNull?.let { PlatformPrivateMode.valueOf(it) },
+            readOnlyChannels = (o["readOnlyChannels"] as? JsonArray)?.map { it.jsonPrimitive.content }?.toSet().orEmpty(),
+            groupRules = (o["groupRules"] as? JsonObject)?.mapValues { (_, element) ->
+                val group = element.jsonObject
+                fun ids(key: String) = (group[key] as? JsonArray)?.map { it.jsonPrimitive.content }?.toSet()
+                PlatformGroupRules(group.getValue("enabled").jsonPrimitive.boolean, ids("members"), ids("topics"),
+                    ids("triggers").orEmpty().mapTo(mutableSetOf()) { PlatformGroupTrigger.valueOf(it) })
+            }.orEmpty(),
             commandAliases = (o["commandAliases"] as? JsonObject)?.mapNotNull { (alias, command) ->
                 (command as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { alias to it }
             }?.toMap().orEmpty(),

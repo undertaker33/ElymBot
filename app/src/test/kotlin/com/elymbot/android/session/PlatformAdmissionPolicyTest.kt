@@ -116,4 +116,45 @@ class PlatformAdmissionPolicyTest {
         assertEquals(PlatformAdmissionAction.HUMAN, platformAdmission(facts, rules, own, PlatformMessageAuthorship.HUMAN).action)
         assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts.copy(capabilities = facts.capabilities.copy(identifiesHumanMessages = false)), rules, own, PlatformMessageAuthorship.HUMAN).action)
     }
+
+    @Test
+    fun conversationRulesKeepOwnersMembersTopicsAndTriggersSeparate() {
+        val scoped = rules.copy(
+            privateMode = PlatformPrivateMode.OWNER_ONLY,
+            groupRules = mapOf("group" to PlatformGroupRules(
+                memberIds = setOf("friend"), topicIds = setOf("topic-1"),
+                triggers = setOf(PlatformGroupTrigger.REPLY),
+            )),
+            readOnlyChannels = setOf("channel"),
+        )
+        val private = message(route(PlatformMessageScene.PRIVATE), AgentMessageSegment.Text("hello"))
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, scoped, private, PlatformMessageAuthorship.OTHER).action)
+        val owner = private.copy(origin = private.origin.copy(actorId = "owner"))
+        assertTrue(platformAdmission(facts, scoped, owner, PlatformMessageAuthorship.OTHER).useMainSession)
+        val group = message(route(PlatformMessageScene.GROUP).copy(threadId = "topic-1"), AgentMessageSegment.Mention("account"))
+        assertEquals(PlatformAdmissionAction.CONTEXT_ONLY, platformAdmission(facts, scoped, group, PlatformMessageAuthorship.OTHER).action)
+        assertEquals(PlatformAdmissionAction.TRIGGER, platformAdmission(facts, scoped, group, PlatformMessageAuthorship.OTHER,
+            confirmedBotReply = true).action)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, scoped,
+            group.copy(origin = group.origin.copy(threadId = "topic-2")), PlatformMessageAuthorship.OTHER, confirmedBotReply = true).action)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, scoped,
+            group.copy(origin = group.origin.copy(actorId = "stranger")), PlatformMessageAuthorship.OTHER, confirmedBotReply = true).action)
+        val channel = message(route(PlatformMessageScene.CHANNEL).copy(conversationId = "channel", actorId = null), AgentMessageSegment.Text("post"))
+        assertEquals(PlatformAdmissionAction.CONTEXT_ONLY, platformAdmission(facts, scoped, channel, PlatformMessageAuthorship.OTHER).action)
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, scoped,
+            channel.copy(origin = channel.origin.copy(conversationId = "other")), PlatformMessageAuthorship.OTHER).action)
+    }
+
+    @Test
+    fun directedCommandsAndMentionsUseSeparateTriggers() {
+        val scoped = rules.copy(privateMode = PlatformPrivateMode.ALLOWLIST,
+            groupRules = mapOf("group" to PlatformGroupRules(triggers = setOf(PlatformGroupTrigger.COMMAND))))
+        val group = route(PlatformMessageScene.GROUP)
+        val command = message(group, AgentMessageSegment.Text("/help@bot"), AgentMessageSegment.Mention("account"))
+        assertEquals(PlatformAdmissionAction.TRIGGER, platformAdmission(facts, scoped, command, PlatformMessageAuthorship.OTHER).action)
+        assertEquals(PlatformAdmissionAction.CONTEXT_ONLY, platformAdmission(facts, scoped,
+            message(group, AgentMessageSegment.Mention("account")), PlatformMessageAuthorship.OTHER).action)
+        assertEquals(PlatformAdmissionAction.CONTEXT_ONLY, platformAdmission(facts, scoped,
+            message(group, AgentMessageSegment.Text("/help@bot")), PlatformMessageAuthorship.OTHER).action)
+    }
 }

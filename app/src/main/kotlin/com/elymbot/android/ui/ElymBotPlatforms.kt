@@ -87,6 +87,7 @@ internal fun PlatformPage(
     onActivatePersona: (() -> Unit)? = null,
     qqAccount: PlatformAccountUiState? = null,
     onWechat: (() -> Unit)? = null,
+    onBot: (() -> Unit)? = null,
 ) {
     val browse = rememberScrollState()
     val installedConnections = remember(state) {
@@ -162,6 +163,7 @@ internal fun PlatformPage(
                                     onClick = {
                                         when (conn.pluginId) {
                                             QqPluginId -> onQq()
+                                            BotPluginId -> onBot?.invoke()
                                             WechatPluginId -> onWechat?.invoke()
                                             else -> selectedAccount = conn.pluginId
                                         }
@@ -177,7 +179,9 @@ internal fun PlatformPage(
                                     } else {
                                         stringResource(conn.statusLabel)
                                     },
-                                    enabled = conn.pluginId != WechatPluginId ||
+                                    enabled = if (conn.pluginId == BotPluginId) {
+                                        onBot != null && conn.enabled && conn.availability == PlatformAvailability.Active
+                                    } else conn.pluginId != WechatPluginId ||
                                         (onWechat != null && conn.enabled && conn.availability == PlatformAvailability.Active),
                                     selected = conn.availability == PlatformAvailability.Active &&
                                         runtime?.phase == PlatformRuntimePhase.CONNECTED,
@@ -591,6 +595,7 @@ internal fun PlatformBatchFeedbackBanner(
 @Composable
 internal fun platformDisplayName(pluginId: String): String = when (pluginId) {
     QqPluginId -> stringResource(R.string.pa_qq)
+    BotPluginId -> pluginId.replaceFirstChar { it.uppercaseChar() }
     WechatPluginId -> stringResource(R.string.wx_name)
     else -> pluginId
 }

@@ -33,3 +33,14 @@
 - 基于 `98ca236` 加本轮宿主和权限改动，执行 `./gradlew :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug :app:assembleDebugAndroidTest --offline --continue --console=plain`，App JVM 254 项通过，两个 Debug 包生成成功。
 - 魅族 20 Pro，Flyme，Android 16，独立临时用户。安装应用及仪器包后执行 `adb shell am instrument --user <临时用户> -w -e class com.elymbot.android.runtime.pluginpackage.PluginPackageStagerTest <测试包>/androidx.test.runner.AndroidJUnitRunner`。[签名插件测试](../../../../app/src/androidTest/kotlin/com/elymbot/android/runtime/pluginpackage/PluginPackageStagerTest.kt) 11/11 通过，含旧协议拒绝、升级与恢复、停用和卸载重装。测试后已切回原用户并删除临时用户，核对两个 Debug 包均无残留，原有版本记录不变。
 - 测试使用签名 DEX 夹具。当前插件按准备阶段只读的约定实现。宿主加载时仍提供可写数据目录，不能撤销任意违规插件在准备阶段自行产生的写入。真实 QQ 新版重装和在线收发另在首平台验收。
+
+### T04.37 Telegram 构建登记
+
+- 登记 `:plugins:telegram`，插件独立维护出包入口，App 无插件实现依赖。
+- DEX 任务优先使用 JDK 17 Gradle 进程，否则核对 `JAVA_HOME` 的 JDK 17 并仅用其运行 D8。Wrapper 的 `-Dorg.gradle.java.home` 无法覆盖已配置的 daemon JVM 版本，保留原配置。签名、资源及宿主协议检查保持原流程。
+
+### T04.37 普通候选与隔离核验
+
+- 按 Alpha 频道构建 `0.4.0-alpha.2.local.4-debug`，版本代码 10。基础 APK 构建成功，签名校验通过，目录根与仓库资源一致。`debugRuntimeClasspath` 未发现 Telegram 依赖，APK 的 DEX 未发现插件实现包，资源中未发现 Telegram 插件专用界面资源。
+- Telegram 独立脚本生成同版本签名包。核对发布者签名、清单、Host API v2、ABI、入口及 DEX 摘要。未更新发布索引，未发布制品。普通发现页仅支持已验签目录中的发布项，当前未覆盖线上发现与下载。
+- 隔离 QA 仪器通过真实插件管理器验签安装预置包并刷新正式插件页。QA 专属模型与入站过滤仅用于该隔离候选，未进入普通 APK。设备真实服务验证由本轮联验记录单独记录。

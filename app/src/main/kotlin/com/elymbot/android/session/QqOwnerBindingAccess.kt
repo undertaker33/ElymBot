@@ -50,6 +50,13 @@ internal fun PlatformOwnerBindingEntity.verifiedOwnerIdentity(
     return PlatformOwnerIdentity(identity, account, actorId)
 }
 
+/** Read-only projection for the last explicitly stopped account. Never grants live authority. */
+internal fun PlatformOwnerBindingEntity.stoppedOwnerProjection(
+    identity: ToolInstallationIdentity, stoppedAccount: String?, platformId: String,
+): PlatformOwnerIdentity? = if (stoppedAccount != null && ownerBound && pluginId == identity.pluginId &&
+    installationInstanceId == identity.instanceId && channelId == platformId && accountId == stoppedAccount && actorId.isNotBlank()
+) PlatformOwnerIdentity(identity, stoppedAccount, actorId) else null
+
 /** An automatically granted peer cannot outlive the binding that justified that grant. */
 internal fun hasStaleAutomaticOwnerGrant(
     bindings: List<PlatformOwnerBindingEntity>,

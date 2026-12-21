@@ -73,6 +73,8 @@ interface ElymBotUiService {
     suspend fun sendManualReply(sessionId: String, messageId: String, expectedTarget: MessageReference, text: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
     fun platformAccountSettings(sessionId: String, pluginId: String): Flow<PlatformAccountUiState?> = flowOf(null)
+    fun platformObservedDirectory(sessionId: String, pluginId: String): Flow<List<com.elymbot.core.contract.PlatformDirectoryEntry>> = flowOf(emptyList())
+    suspend fun botSettingsPresenter(sessionId: String, installation: ToolInstallationIdentity): com.elymbot.core.contract.BotSettingsPresenter? = null
     suspend fun setPlatformAccountHostingPause(
         sessionId: String, installation: ToolInstallationIdentity, accountId: String, minutes: Long?,
     ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)

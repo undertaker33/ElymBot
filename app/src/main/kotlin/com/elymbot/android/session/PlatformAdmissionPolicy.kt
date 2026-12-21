@@ -56,9 +56,24 @@ data class PlatformAdmissionRules(
     val commandAliases: Map<String, String> = emptyMap(),
     val commandsAdminOnly: Boolean = true,
     val replyWhenPermissionDenied: Boolean = false,
+    /** Optional conversation-specific policy used by platforms with independently configured chats. */
+    val privateMode: PlatformPrivateMode? = null,
+    val groupRules: Map<String, PlatformGroupRules> = emptyMap(),
+    val readOnlyChannels: Set<String> = emptySet(),
 )
 
 data class PlatformGroupMember(val groupId: String, val actorId: String)
+
+enum class PlatformPrivateMode { OWNER_ONLY, ALLOWLIST, ALL, DISABLED }
+enum class PlatformGroupTrigger { MENTION, REPLY, COMMAND, ALL }
+
+/** Null member/topic sets mean all members/topics of this explicitly enabled group. */
+data class PlatformGroupRules(
+    val enabled: Boolean = true,
+    val memberIds: Set<String>? = null,
+    val topicIds: Set<String>? = null,
+    val triggers: Set<PlatformGroupTrigger> = setOf(PlatformGroupTrigger.MENTION, PlatformGroupTrigger.REPLY, PlatformGroupTrigger.COMMAND),
+)
 
 /** Preserve QQ's existing user, private, group and member grants in the host's route vocabulary. */
 internal fun QqPlatformSettings.toPlatformAdmissionRules(): PlatformAdmissionRules = PlatformAdmissionRules(
@@ -125,11 +140,11 @@ internal fun platformAdmission(
     authorship: PlatformMessageAuthorship,
     source: PlatformInboundSource = PlatformInboundSource.REAL_TIME,
     confirmedParent: ConfirmedCommunityReply? = null,
+    confirmedBotReply: Boolean = false,
 ): PlatformAdmissionDecision {
     val reject = PlatformAdmissionDecision(PlatformAdmissionAction.REJECT)
     val route = message.origin
     val account = facts.runtime.accountId?.takeIf(String::isNotBlank) ?: return reject
-    val actor = route.actorId?.takeIf(String::isNotBlank) ?: return reject
     if (!facts.installationActive || facts.installation.instanceId.isBlank() ||
         facts.runtime.phase != PlatformRuntimePhase.CONNECTED ||
         route.installationIdentity != facts.installation || route.channelId != facts.platformId ||
@@ -137,6 +152,13 @@ internal fun platformAdmission(
         facts.accountType !in facts.capabilities.accountTypes ||
         facts.capabilities.scenes[route.scene]?.receive != true
     ) return reject
+
+    // Channel posts may have no individual sender. They are never a trigger or a reply target.
+    if (route.scene == PlatformMessageScene.CHANNEL) {
+        return if (route.conversationId in rules.readOnlyChannels && authorship == PlatformMessageAuthorship.OTHER)
+            PlatformAdmissionDecision(PlatformAdmissionAction.CONTEXT_ONLY, PlatformActorKind.OTHER) else reject
+    }
+    val actor = route.actorId?.takeIf(String::isNotBlank) ?: return reject
 
     val self = actor == account
     val kind = when {
@@ -162,11 +184,20 @@ internal fun platformAdmission(
     val owner = kind == PlatformActorKind.OWNER
     val scene = route.scene
     val allowed = when (scene) {
-        PlatformMessageScene.PRIVATE -> !rules.whitelistEnabled || actor in rules.users ||
-            actor in rules.privateUsers || owner || (admin && rules.administratorPrivateBypass)
-        PlatformMessageScene.GROUP -> !rules.whitelistEnabled || actor in rules.users ||
-            route.conversationId in rules.groups || PlatformGroupMember(route.conversationId, actor) in rules.groupMembers ||
-            (admin && rules.administratorGroupBypass)
+        PlatformMessageScene.PRIVATE -> when (rules.privateMode) {
+            PlatformPrivateMode.OWNER_ONLY -> owner
+            PlatformPrivateMode.ALLOWLIST -> actor in rules.privateUsers || owner
+            PlatformPrivateMode.ALL -> true
+            PlatformPrivateMode.DISABLED -> false
+            null -> !rules.whitelistEnabled || actor in rules.users || actor in rules.privateUsers || owner ||
+                (admin && rules.administratorPrivateBypass)
+        }
+        PlatformMessageScene.GROUP -> if (rules.privateMode != null) {
+            val group = rules.groupRules[route.conversationId]
+            group != null && group.enabled && (group.memberIds == null || actor in group.memberIds) &&
+                (group.topicIds == null || route.threadId in group.topicIds)
+        } else !rules.whitelistEnabled || actor in rules.users || route.conversationId in rules.groups ||
+            PlatformGroupMember(route.conversationId, actor) in rules.groupMembers || (admin && rules.administratorGroupBypass)
         PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION ->
             !route.contentId.isNullOrBlank() && !route.threadId.isNullOrBlank() && actor in rules.communityUsers
         else -> false
@@ -201,7 +232,13 @@ internal fun platformAdmission(
     } == true
     val trigger = when (scene) {
         PlatformMessageScene.PRIVATE -> !rules.privateWakeRequired || wake || command
-        PlatformMessageScene.GROUP -> (rules.groupMentionTriggers && (mentioned || mentionedAll) &&
+        PlatformMessageScene.GROUP -> if (rules.privateMode != null) {
+            val triggers = rules.groupRules[route.conversationId]?.triggers.orEmpty()
+            PlatformGroupTrigger.ALL in triggers ||
+                (PlatformGroupTrigger.COMMAND in triggers && mentioned && text.trimStart().startsWith("/")) ||
+                (PlatformGroupTrigger.MENTION in triggers && mentioned && !text.trimStart().startsWith("/")) ||
+                (PlatformGroupTrigger.REPLY in triggers && confirmedBotReply)
+        } else (rules.groupMentionTriggers && (mentioned || mentionedAll) &&
             (rules.mentionOnlyTriggers || hasOtherContent)) || wake || command
         PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION -> mentioned || directCommunityReply
         else -> false

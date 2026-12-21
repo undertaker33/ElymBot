@@ -86,8 +86,20 @@ internal class PlatformHostAdmission(
                 PlatformMessageAuthorship.SELF_UNCERTAIN
             } else authorship
         } else authorship
+        val confirmedBotReply = if (message.origin.scene == PlatformMessageScene.GROUP && reference != null) {
+            database.platformRouteDao().confirmedEchoDeliveries(
+                identity.pluginId, identity.instanceId, account, handle.platformId,
+                message.origin.conversationId, reference.messageId,
+            ).any { delivery ->
+                val saved = delivery.targetMessageJson?.let { encoded ->
+                    runCatching { AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject) }.getOrNull()
+                } ?: return@any false
+                saved.target?.let { it.copy(actorId = null) == message.origin.copy(actorId = null) } == true &&
+                    reference.route.copy(actorId = null) == message.origin.copy(actorId = null)
+            }
+        } else false
         val facts = PlatformAdmissionFacts(identity, active(identity), runtime, handle.capabilities, policy.settings.type, owner, handle.platformId)
-        val decision = platformAdmission(facts, policy.settings.rules, message, checkedAuthorship, source, parent)
+        val decision = platformAdmission(facts, policy.settings.rules, message, checkedAuthorship, source, parent, confirmedBotReply)
         val latest = policies.read(identity, account) ?: return null
         if (latest.revision != policy.revision || !active(identity) || handle.state.value.accountId != account ||
             handle.state.value.phase != PlatformRuntimePhase.CONNECTED

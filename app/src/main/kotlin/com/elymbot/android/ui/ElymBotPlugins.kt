@@ -612,6 +612,7 @@ internal fun PluginDetailPage(
     sessionId: String? = null,
     onConfigure: () -> Unit = {},
     onOpenWechat: (() -> Unit)? = null,
+    onOpenBot: (() -> Unit)? = null,
 ) {
     val detailKey = "$pluginId:${publisherId.orEmpty()}"
     var activeAction by remember(detailKey) { mutableStateOf<PluginDetailActionKind?>(null) }
@@ -679,6 +680,8 @@ internal fun PluginDetailPage(
     }
     val quickEntry = if (installed?.availability == PluginRuntimeAvailability.Active) {
         when {
+            pluginId == BotPluginId && onOpenBot != null ->
+                Triple(R.string.pa_settings, R.drawable.elym_platform, onOpenBot)
             pluginId == WechatPluginId && onOpenWechat != null ->
                 Triple(R.string.wx_open, R.drawable.elym_platform, onOpenWechat)
             pluginId == QqPluginId && onOpenQq != null ->
@@ -1903,7 +1906,7 @@ private fun formatRequiredHostVersion(versionCode: Long, versionName: String?): 
     }
 
 @Composable
-internal fun pluginName(id: String): String = pluginNameResource(id)?.let { stringResource(it) } ?: id
+internal fun pluginName(id: String): String = pluginNameResource(id)?.let { stringResource(it) } ?: platformDisplayName(id)
 
 internal fun pluginNameResource(id: String): Int? = when (id) {
     "scheduled-tasks" -> R.string.elym_scheduled_tasks

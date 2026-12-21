@@ -2583,6 +2583,19 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        if (pluginId == "telegram") return permissionAuthorityLock.withLock {
+            invalidatePermissionAuthority(pluginId)
+            platformAction(sessionId, pluginId) { handle ->
+                val installation = activePlatformIdentity(pluginId)?.let(::stablePlatformIdentity)
+                    ?: return@platformAction
+                val account = verifiedPlatformAccount(installation, handle.state.value)
+                    ?: stoppedEditAccount(installation, handle.state.value)
+                retireTelegramAccountAuthority(installation, setOfNotNull(account))
+                handle.logout()
+                withContext(Dispatchers.IO) { platformRuntimePreferences.edit().remove(stoppedEditKey(installation)).commit() }
+                savePlatformRunIntent(pluginId, null)
+            }
+        }
         permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
         return platformAction(sessionId, pluginId) { handle ->
             activePlatformIdentity(pluginId)?.let(::stablePlatformIdentity)?.let { stable ->
@@ -3218,6 +3231,11 @@ class ElymBotSessionService internal constructor(
 
     private suspend fun selectedPlatformType(stable: ToolInstallationIdentity, handle: PlatformPluginHandle): PlatformAccountType? {
         val current = platformPolicies.read(stable, "")
+        if (stable.pluginId == "telegram") {
+            if (handle.platformId != "telegram" || PlatformAccountType.BOT !in handle.capabilities.accountTypes) return null
+            if (current?.settings?.type == PlatformAccountType.BOT) return PlatformAccountType.BOT
+            return platformPolicies.save(stable, "", current?.revision, telegramAccountDefaults())?.settings?.type
+        }
         if (stable.pluginId != WECHAT_PLATFORM_ID) return current?.settings?.type
         if (handle.platformId != WECHAT_PLATFORM_ID || PlatformAccountType.BOT !in handle.capabilities.accountTypes) return null
         return if (current?.settings?.type == PlatformAccountType.BOT) PlatformAccountType.BOT else {
@@ -3271,6 +3289,39 @@ class ElymBotSessionService internal constructor(
             it.pluginId == pluginId && it.enabled && it.availability == PluginInstanceAvailability.ACTIVE
         }?.installationIdentity
 
+    override suspend fun botSettingsPresenter(
+        sessionId: String, installation: ToolInstallationIdentity,
+    ): com.elymbot.core.contract.BotSettingsPresenter? {
+        if (!isAuthorizedMainSession(sessionId)) return null
+        val runtime = runtimePlatformIdentity(installation) ?: return null
+        val manager = pluginRuntimeManager ?: return null
+        return manager.withActivePluginHandle(runtime.pluginId, runtime,
+            com.elymbot.core.contract.BotSettingsUiHandle::class.java) { handle ->
+            if (stablePlatformIdentity(runtime) != installation || !manager.isActive(runtime)) null
+            else handle.createSettingsPresenter()
+        }
+    }
+
+    override fun platformObservedDirectory(
+        sessionId: String, pluginId: String,
+    ): Flow<List<com.elymbot.core.contract.PlatformDirectoryEntry>> = platformChangeVersion.flatMapLatest {
+        if (!isAuthorizedMainSession(sessionId)) return@flatMapLatest flowOf(emptyList())
+        val runtime = activePlatformIdentity(pluginId) ?: return@flatMapLatest flowOf(emptyList())
+        val manager = pluginRuntimeManager ?: return@flatMapLatest flowOf(emptyList())
+        val version = manager.withActivePluginHandle(runtime.pluginId, runtime,
+            PlatformPluginHandle::class.java) { (it as? com.elymbot.core.contract.PlatformDirectoryHandle)?.directoryVersion }
+            ?: return@flatMapLatest flowOf(emptyList())
+        version.map {
+            if (!isAuthorizedMainSession(sessionId) || !isInboundPlatformInstanceActive(runtime)) return@map emptyList()
+            manager.withActivePluginHandle(runtime.pluginId, runtime,
+                PlatformPluginHandle::class.java) { handle ->
+                val state = handle.state.value
+                if (state.phase != PlatformRuntimePhase.CONNECTED || state.accountId == null) emptyList()
+                else (handle as? com.elymbot.core.contract.PlatformDirectoryHandle)?.observedDirectory().orEmpty()
+            }.orEmpty()
+        }
+    }
+
     override fun platformAccountSettings(sessionId: String, pluginId: String): Flow<com.elymbot.android.ui.PlatformAccountUiState?> =
         combine(platformChangeVersion, if (pluginId == QQ_PLATFORM_ID) qqObservedCandidatesVersion else flowOf(0L)) { _, _ -> Unit }.map {
             if (!isAuthorizedMainSession(sessionId)) return@map null
@@ -3282,8 +3333,9 @@ class ElymBotSessionService internal constructor(
                 if (state.phase == PlatformRuntimePhase.CONNECTED && account == null) return@withActiveInboundPlatformHandle null
                 val editingAccount = account ?: stoppedEditAccount(stable, state)
                 val policy = platformPolicies.read(stable, editingAccount.orEmpty()) ?: platformPolicies.read(stable, "")
-                val owner = if (account == null) null else repository.database.platformRouteDao()
-                    .getOwnerBinding(stable, account)?.verifiedOwnerIdentity(stable, state, stablePlatformActive(stable), handle.platformId)
+                val binding = repository.database.platformRouteDao().getOwnerBinding(stable, editingAccount)
+                val owner = if (account != null) binding?.verifiedOwnerIdentity(stable, state, stablePlatformActive(stable), handle.platformId)
+                else binding?.stoppedOwnerProjection(stable, editingAccount, handle.platformId)
                 if (stablePlatformIdentity(runtime) != stable || verifiedPlatformAccount(stable, handle.state.value) != account) {
                     return@withActiveInboundPlatformHandle null
                 }
@@ -3409,7 +3461,14 @@ class ElymBotSessionService internal constructor(
         } catch (_: Exception) { unavailable() }
     }
 
-    override suspend fun updatePluginConfiguration(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult {
+    override suspend fun updatePluginConfiguration(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult =
+        permissionAuthorityLock.withLock {
+            platformOperationLocks.computeIfAbsent(installation.pluginId) { Mutex() }.withLock {
+                updatePluginConfigurationLocked(sessionId, installation, key, value)
+            }
+        }
+
+    private suspend fun updatePluginConfigurationLocked(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
         val runtime = runtimePlatformIdentity(installation)
             ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
@@ -3423,7 +3482,23 @@ class ElymBotSessionService internal constructor(
                     manager.updateConfiguredKeys(runtime, configuredFieldNames(fields))
                     return@withActivePluginHandle false
                 }
-                val saved = handle.updateConfiguration(key, value) == com.elymbot.core.contract.PluginConfigurationResult.Saved
+                val verified = handle as? com.elymbot.core.contract.PlatformVerifiedConfigurationHandle
+                val saved = if (verified != null) {
+                    val platform = handle as? PlatformPluginHandle ?: return@withActivePluginHandle false
+                    val oldAccount = verifiedPlatformAccount(installation, platform.state.value)
+                        ?: stoppedEditAccount(installation, platform.state.value)
+                    val replaced = try {
+                        replaceVerifiedPlatformConfiguration(oldAccount,
+                            verify = { verified.verifyConfiguration(key, value) },
+                            retire = { retireTelegramAccountAuthority(installation, it) },
+                            commit = { verified.updateVerifiedConfiguration(key, value, it) },
+                        )
+                    } finally { verified.discardVerifiedConfiguration() }
+                    if (!replaced) return@withActivePluginHandle false
+                    withContext(Dispatchers.IO) { platformRuntimePreferences.edit().remove(stoppedEditKey(installation)).commit() }
+                    savePlatformRunIntent(installation.pluginId, null)
+                    true
+                } else handle.updateConfiguration(key, value) == com.elymbot.core.contract.PluginConfigurationResult.Saved
                 manager.updateConfiguredKeys(runtime, configuredFieldNames(handle.configuration()))
                 saved
             } == true
@@ -3436,6 +3511,26 @@ class ElymBotSessionService internal constructor(
         }
         if (!result) return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
         return PlatformUiActionResult.Completed
+    }
+
+    /** Complete durable retirement before a verified credential can change the account. */
+    private suspend fun retireTelegramAccountAuthority(installation: ToolInstallationIdentity, accounts: Set<String>) {
+        invalidatePermissionAuthority(installation.pluginId)
+        verifiedPlatformAccounts.remove(installation.pluginId)
+        verifiedPlatformOwners.remove(installation.pluginId)
+        val routes = repository.database.platformRouteDao()
+        val bindings = routes.listOwnerBindings(installation.pluginId)
+            .filter { it.installationInstanceId == installation.instanceId }
+        for (binding in bindings) {
+            if (binding.ownerBound) routes.markOwnerUnbound(binding.pluginId, binding.installationInstanceId, binding.accountId,
+                binding.autoGrantedPrivatePermission, System.currentTimeMillis())
+        }
+        for (account in accounts + bindings.map { it.accountId }) {
+            toolPermissionStore?.revokePlatformScope(ToolPermissionAccountScope(installation.pluginId, installation.instanceId, account))
+            platformPolicies.read(installation, account)?.let { current ->
+                checkNotNull(platformPolicies.save(installation, account, current.revision, telegramAccountDefaults()))
+            }
+        }
     }
 
     override fun platformConversationHosting(sessionId: String, messageId: String): Flow<com.elymbot.android.ui.PlatformConversationHostingState?> =
@@ -3510,6 +3605,15 @@ class ElymBotSessionService internal constructor(
                     ?.verifiedOwnerIdentity(installation, handle.state.value, stablePlatformActive(installation), handle.platformId)
             }
             val current = platformPolicies.read(installation, accountId.orEmpty())
+            if (installation.pluginId == "telegram" && settings.hosting.autoReplyEnabled && owner == null) {
+                val stoppedOwner = if (liveAccount == null && editableAccount != null && stablePlatformActive(installation)) {
+                    repository.database.platformRouteDao().getOwnerBinding(installation, editableAccount)
+                        ?.stoppedOwnerProjection(installation, editableAccount, handle.platformId)
+                } else null
+                if (stoppedOwner == null || current?.settings?.hosting?.autoReplyEnabled != true) {
+                    return@withActiveInboundPlatformHandle false
+                }
+            }
             val edited = if (installation.pluginId == QQ_PLATFORM_ID && current != null && current.settings.type != settings.type) {
                 switchPlatformAccountType(handle.capabilities.accountTypes, current.settings, settings.type)
                     ?: return@withActiveInboundPlatformHandle false
@@ -3541,7 +3645,7 @@ class ElymBotSessionService internal constructor(
                     routes.markOwnerUnbound(binding.pluginId, binding.installationInstanceId, binding.accountId,
                         binding.autoGrantedPrivatePermission, System.currentTimeMillis())
                 }
-                if (installation.pluginId == QQ_PLATFORM_ID && accountId != null &&
+                if (accountId != null &&
                     current?.settings?.hosting?.autoReplyEnabled == true && !result.settings.hosting.autoReplyEnabled
                 ) {
                     val routes = repository.database.platformRouteDao()
@@ -3642,6 +3746,12 @@ class ElymBotSessionService internal constructor(
                 }
                 verifiedPlatformOwners.remove(installation.pluginId)
                 if (actorId != null) verifiedPlatformOwners[installation.pluginId] = PlatformOwnerIdentity(installation, accountId, actorId)
+                if (installation.pluginId == "telegram" && actorId == null) {
+                    platformPolicies.read(installation, accountId)?.let { current ->
+                        if (current.settings.hosting.autoReplyEnabled) platformPolicies.save(installation, accountId,
+                            current.revision, current.settings.copy(hosting = current.settings.hosting.copy(autoReplyEnabled = false)))
+                    }
+                }
                 invalidatePermissionAuthority(installation.pluginId)
                 platformPolicies.read(installation, accountId)?.let { snapshot ->
                     val restricted = restrictPublicContextForIdentity(snapshot.settings, verifiedPlatformOwners[installation.pluginId])
@@ -4470,7 +4580,8 @@ class ElymBotSessionService internal constructor(
         val original = envelope.message
         val route = original.origin
         val account = route.accountId?.takeIf(String::isNotBlank) ?: return rejected()
-        val actor = route.actorId?.takeIf(String::isNotBlank) ?: return rejected()
+        val actor = route.actorId?.takeIf(String::isNotBlank)
+            ?: if (route.scene == PlatformMessageScene.CHANNEL) "" else return rejected()
         if (route.installationIdentity != null && route.installationIdentity !in setOf(identity, runtimeIdentity) ||
             verifiedPlatformAccounts[runtimeIdentity.pluginId] != (identity.instanceId to account) ||
             original.messageId.isNullOrBlank() || original.segments.isEmpty() || original.segments.size > MAX_PLATFORM_INBOUND_SEGMENTS ||

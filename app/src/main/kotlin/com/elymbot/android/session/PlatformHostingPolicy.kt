@@ -117,6 +117,11 @@ internal fun platformAccountDefaults(type: PlatformAccountType, qq: Boolean = fa
     ),
 )
 
+internal fun telegramAccountDefaults(): PlatformAccountSettings = platformAccountDefaults(PlatformAccountType.BOT).let {
+    it.copy(rules = it.rules.copy(privateMode = PlatformPrivateMode.OWNER_ONLY),
+        hosting = it.hosting.copy(autoReplyEnabled = false))
+}
+
 /** Preserve account rules and hosting preferences when changing account type. */
 internal fun switchPlatformAccountType(
     supported: Set<PlatformAccountType>,

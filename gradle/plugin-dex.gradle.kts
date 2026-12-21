@@ -35,9 +35,16 @@ tasks.register("packagePluginDex") {
             .distinct()
             .map { platformName -> File(sdkDirectory, "platforms/$platformName/android.jar") }
             .firstOrNull { it.isFile }
-        val javaExecutable = File(File(System.getProperty("java.home"), "bin"), "java.exe")
-        if (Runtime.version().feature() != 17) {
-            throw GradleException("Plugin DEX packaging requires JDK 17")
+        val d8JavaHome = File(if (Runtime.version().feature() == 17) System.getProperty("java.home")
+            else System.getenv("JAVA_HOME") ?: throw GradleException(
+                "Plugin DEX packaging requires a JDK 17 Gradle daemon or JAVA_HOME pointing to JDK 17",
+            ))
+        val javaExecutable = File(File(d8JavaHome, "bin"), "java.exe")
+        val javaRelease = File(d8JavaHome, "release")
+        val javaVersion = if (javaRelease.isFile) javaRelease.readLines().firstOrNull { it.startsWith("JAVA_VERSION=") }
+            ?.substringAfter('=')?.trim('"') else null
+        if (javaVersion?.substringBefore('.') != "17") {
+            throw GradleException("Plugin DEX packaging requires a JDK 17 Gradle daemon or JAVA_HOME pointing to JDK 17")
         }
         val aarFile = File(pluginProject.layout.buildDirectory.get().asFile, "outputs/aar/$pluginId-release.aar")
         if (!d8Jar.isFile) throw GradleException("Android SDK Build Tools $buildToolsVersion is missing its lib/d8.jar")
