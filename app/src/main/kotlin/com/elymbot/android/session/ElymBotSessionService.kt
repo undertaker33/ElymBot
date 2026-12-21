@@ -2974,12 +2974,9 @@ class ElymBotSessionService internal constructor(
                                 if (restricted != old.settings) platformPolicies.save(oldIdentity, binding.accountId, old.revision, restricted)
                             }
                         }
-                        toolPermissionStore?.permissions?.value?.keys?.mapNotNull { it.accountScope }
-                            ?.filter { it.pluginId == identity.pluginId && (it.installationId != installation || it.accountId != observedAccount) }
-                            ?.distinct()?.forEach {
-                                toolPermissionStore?.revokePlatformScope(it)
-                                toolPermissionStore?.revokePlatformOwner(it)
-                            }
+                        toolPermissionStore?.revokeObsoletePlatformScopes(
+                            ToolPermissionAccountScope(identity.pluginId, installation, observedAccount),
+                        )
                         val stable = ToolInstallationIdentity(identity.pluginId, installation)
                         verifiedPlatformOwners.remove(identity.pluginId)
                         routes.getOwnerBinding(stable, observedAccount)?.verifiedOwnerIdentity(stable, state.value, true, identity.pluginId)

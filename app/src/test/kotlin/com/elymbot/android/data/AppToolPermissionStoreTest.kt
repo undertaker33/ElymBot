@@ -9,6 +9,43 @@ import org.junit.Test
 
 class AppToolPermissionStoreTest {
     @Test
+    fun observingCurrentAccountDoesNotRevokeItsOwnerGrantForOldDeniedScopes() = runBlocking {
+        val storage = MemoryStorage()
+        val store = AppToolPermissionStore(storage)
+        val current = ToolPermissionAccountScope("telegram", "current-install", "current-account")
+        val old = current.copy(installationId = "old-install", accountId = "old-account")
+        val other = ToolPermissionAccountScope("wechat", "other-install", "other-account")
+        fun key(tool: String, scope: ToolPermissionAccountScope) =
+            ToolPermissionKey(tool, ToolPermissionSource.PLATFORM_OWNER, scope, platformId = "telegram")
+        val denied = key("telegram_chat", old)
+        val oldGrant = key("telegram_member", old)
+        val currentGrant = key("telegram_chat", current)
+        val currentMember = key("telegram_member", current)
+        val otherGrant = key("wechat_chat", other)
+        val sharedOwnerGrant = ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = "telegram")
+        val access = PluginToolAccess.ACCOUNT_READ
+        store.set(denied, ToolPermissionLevel.DENY, access)
+        for (grant in listOf(oldGrant, currentGrant, currentMember, otherGrant)) {
+            store.set(grant, ToolPermissionLevel.ALLOW, access)
+        }
+        store.set(sharedOwnerGrant, ToolPermissionLevel.ALLOW)
+
+        store.revokeObsoletePlatformScopes(current)
+
+        val restored = AppToolPermissionStore(storage)
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(denied, access))
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(oldGrant, access))
+        assertEquals(ToolPermissionLevel.ALLOW, restored.effective(currentGrant, access))
+        assertEquals(ToolPermissionLevel.ALLOW, restored.effective(currentMember, access))
+        assertEquals(ToolPermissionLevel.ALLOW, restored.effective(otherGrant, access))
+        assertEquals(ToolPermissionLevel.ALLOW, restored.effective(sharedOwnerGrant))
+        restored.revokePlatformOwner(current)
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(currentGrant, access))
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(currentMember, access))
+        assertEquals(ToolPermissionLevel.DENY, restored.effective(sharedOwnerGrant))
+    }
+
+    @Test
     fun platformWritesRequireTheRenderedAuthorityForSensitiveAndPublicTools() {
         for (platform in listOf("qq", "wechat")) {
             val source = ToolPermissionSourceSnapshot(platform, "install", "account", "owner", 4)

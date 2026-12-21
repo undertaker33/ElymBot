@@ -77,6 +77,19 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
     /** A different authenticated account invalidates the old account's source grants. */
     suspend fun revokePlatformScope(scope: ToolPermissionAccountScope) = revoke { it.accountScope == scope }
 
+    /**
+     * Reconcile tools belonging to older accounts or installations. Owner authority is
+     * revoked separately when the host changes a verified owner binding.
+     */
+    suspend fun revokeObsoletePlatformScopes(current: ToolPermissionAccountScope) {
+        permissions.value.keys.mapNotNull { it.accountScope }
+            .filter { it.pluginId == current.pluginId &&
+                (it.installationId != current.installationId || it.accountId != current.accountId) }
+            .distinct().forEach {
+                revokePlatformScope(it)
+            }
+    }
+
     /** Changing the owner invalidates only that owner's source grants. */
     suspend fun revokePlatformOwner(scope: ToolPermissionAccountScope) = revoke {
         it.source == ToolPermissionSource.PLATFORM_OWNER &&
