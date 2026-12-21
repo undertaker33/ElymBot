@@ -37,6 +37,8 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 | Stable | `v0.3.0`，code 9 | 正式稳定版，适合日常使用（提供正式版与可共存调试版）。QQ 和定时任务插件均为 0.2.0。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) · [Stable v0.3.0 更新日志](updates/stable/v0.3.0/CHANGELOG.md) |
 | Alpha | `v0.4.0-alpha.2`，code 10 | 预览版（桌面名称「ElymBot-α」），使用独立包名，可与 Stable 并存。微信、定时任务和联网搜索插件均为 0.4.0-alpha.2，napcatqq（`qq`）沿用 0.3.0-alpha.1。 | [GitHub 发行页](https://github.com/undertaker33/ElymBot/releases) · [Gitee 发行页](https://gitee.com/untarz/elymbot-plugin-download/releases) · [Alpha v0.4.0-alpha.2 更新日志](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) |
 
+> 本地 Alpha v0.4.0-alpha.3 候选的变更见 [候选更新日志](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)。线上公开版本仍为 Alpha.2。
+
 > 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传。Stable 的两个插件和 Alpha 的四个插件均仅支持 ARM64（`arm64-v8a`）设备。请按所装 App 的频道和上表版本选择插件，勿跨频道混装。
 
 > [!WARNING]
