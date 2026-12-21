@@ -41,6 +41,7 @@ internal class TelegramTools(
             fun success(value: JsonObject) = ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, value.toString())
             val bot = account() ?: return failed("not_connected")
             val credential = token() ?: return failed("not_connected")
+            // Registry execution is bound to the same live instance that prepared this handle.
             if (context.installationIdentity != installation) return failed("account_changed")
             if (id == "telegram_send") {
                 val action = context.authorizedPlatformAction ?: return failed("not_authorized")
@@ -55,7 +56,8 @@ internal class TelegramTools(
             }
             val message = context.inputMessage ?: return failed("not_authorized")
             val route = message.origin
-            if (route.channelId != "telegram" || route.accountId != bot || route.installationIdentity != installation ||
+            if (route.channelId != "telegram" || route.accountId != bot ||
+                route.installationIdentity?.pluginId != installation.pluginId ||
                 !context.matchesHostTurnInitiator(route, message.messageId)) return failed("not_authorized")
             val args = try { Json.parseToJsonElement(call.argumentsJson) as? JsonObject } catch (_: Exception) { null }
                 ?: return failed("invalid_arguments")
@@ -88,8 +90,9 @@ internal class TelegramTools(
                             is AgentMessageSegment.File -> segment.resource
                             else -> null
                         } }.firstOrNull { it.resourceId == resourceId } ?: return failed("not_authorized")
+                        if (resource.scope != route) return failed("not_authorized")
                         val bytes = ByteArrayOutputStream()
-                        val copied = copyMedia(resource, bytes, 65536)
+                        val copied = copyMedia(resource.copy(scope = route.copy(installationIdentity = installation)), bytes, 65536)
                         if (copied !is PlatformMediaReadResult.Copied || account() != bot) return failed("file_unavailable")
                         success(buildJsonObject { put("mediaType", copied.contentType); put("base64", Base64.getEncoder().encodeToString(bytes.toByteArray())) })
                     }

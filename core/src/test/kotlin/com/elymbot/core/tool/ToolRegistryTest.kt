@@ -29,6 +29,7 @@ import com.elymbot.core.contract.ToolResultPersistenceStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
 import com.elymbot.core.contract.AgentMessage
+import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.MessageRoute
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
@@ -50,6 +51,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ToolRegistryTest {
+    @Test
+    fun pluginExecutionPreservesStableSourceAndStampsRuntimeIdentity() = runTest {
+        val stable = ToolInstallationIdentity("telegram", "stable-installation")
+        val runtime = ToolInstallationIdentity("telegram", "runtime-instance")
+        val route = MessageRoute("telegram", "owner", "bot", "owner", stable, com.elymbot.core.contract.PlatformMessageScene.PRIVATE)
+        val message = AgentMessage("incoming", origin = route, segments = emptyList())
+        val initiator = AgentTurnInitiator(route, message.messageId)
+        var active = true
+        var executions = 0
+        val source = object : ToolSource {
+            override val definition = registryTestDefinition("plugin-read", setOf(ToolScope.MAIN_SESSION))
+            override suspend fun execute(call: ModelToolCall, context: ToolExecutionContext,
+                                         onProgress: suspend (ToolProgress) -> Unit): ToolExecutionResult {
+                executions++
+                assertEquals(runtime, context.installationIdentity)
+                assertEquals(stable, context.inputMessage?.origin?.installationIdentity)
+                assertTrue(context.matchesHostTurnInitiator(route, "incoming"))
+                return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "ok")
+            }
+        }
+        val policy = object : ToolAccessPolicy {
+            override fun canAdvertise(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext): Boolean {
+                val origin = context.inputMessage?.origin ?: return false
+                return active && owner == ToolRegistrationOwner.Plugin(runtime) && context.installationIdentity == runtime &&
+                    origin.installationIdentity == stable && origin.accountId == "bot" && origin.actorId == "owner" &&
+                    context.turnInitiator?.route == origin
+            }
+            override suspend fun authorize(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext) =
+                if (canAdvertise(definition, owner, context)) ToolAccessDecision.Allowed
+                else ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED)
+        }
+        val registry = ToolRegistry(emptyList(), registrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(runtime))), accessPolicy = policy)
+        fun context(input: AgentMessage = message, turn: AgentTurnInitiator = initiator) = ToolExecutionContext(
+            "main", 4, "attempt", 4, ToolScope.MAIN_SESSION, "execution", input,
+            installationIdentity = ToolInstallationIdentity("telegram", "untrusted"),
+        ).withTurnInitiator(turn)
+        val query = registry.executeObserved(ModelToolCall("query", "ToolQuery", """{"toolName":"plugin-read"}"""),
+            context(), emptySet(), {}, {})
+        assertEquals(ToolResultStatus.SUCCESS, query.materialization.modelResult.status)
+        val call = ModelToolCall("read", "plugin-read", """{"text":"ok"}""")
+        assertEquals(ToolResultStatus.SUCCESS, registry.executeObserved(call, context(), query.queryReceipts, {}, {}).materialization.modelResult.status)
+        for (wrong in listOf(route.copy(installationIdentity = runtime), route.copy(accountId = "other"), route.copy(actorId = "other"))) {
+            val bad = message.copy(origin = wrong)
+            val result = registry.executeObserved(call, context(bad, AgentTurnInitiator(wrong, bad.messageId)), query.queryReceipts, {}, {})
+            assertEquals(ToolResultStatus.REJECTED, result.materialization.modelResult.status)
+        }
+        active = false
+        assertEquals(ToolResultStatus.REJECTED, registry.executeObserved(call, context(), query.queryReceipts, {}, {}).materialization.modelResult.status)
+        assertEquals(1, executions)
+    }
+
     @Test
     fun publicReadFiltersUnmarkedRecordsAndDeniesUnlistedTools() = runTest {
         var requestedScope: String? = null

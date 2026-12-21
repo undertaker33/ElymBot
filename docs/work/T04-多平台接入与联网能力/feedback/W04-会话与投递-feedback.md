@@ -272,3 +272,6 @@ QQ 绑定时即可确定私聊目标。通用平台由已绑定用户的合规�
 - 复用平台会话、原位回复、媒体与权限链路，按账号和话题隔离。首次默认仅主人且自动回复关闭。停止后的绑定仅提供设置页只读投影，在线授权仍核对实际账号。
 - 换身份先验证候选，再持久撤销旧授权并重置对应策略，最后提交同一内存候选。失败或取消清除候选，退出登录撤销授权并清除运行意图。
 - 宿主 Kotlin 编译及 PlatformAdmissionPolicyTest、VerifiedPlatformConfigurationTest 共 8 项通过。隔离 QA 构建的 BotPlatformPageTest 1/1 通过，覆盖群触发选项互斥与组合逻辑。StoppedOwnerProjectionTest 1/1 通过，覆盖停止后的主人绑定投影。
+
+- .5 修复账户读取工具的稳定安装与运行实例映射。宿主对 OWNER、OTHER 的 ACCOUNT_READ 复查当前稳定安装、账号和来源，OWNER 另核绑定私聊。入站媒体在授权复查后由宿主映射至运行实例；投递时由宿主将目标、引用及媒体作用域映射一次。
+- Core ToolRegistryTest 1/1 通过，经实际工具注册与 ToolQuery 验证运行实例注入和稳定来源保留，授权策略使用合成实现。App PlatformAccountReadAuthorizationTest 2/2 通过，单独验证宿主账户读取授权判断对错误身份、账号、发起者及撤权的拒绝。设备结果见 [W13](W13-Telegram接入-feedback.md#t0437-telegram接入与独立打包)。

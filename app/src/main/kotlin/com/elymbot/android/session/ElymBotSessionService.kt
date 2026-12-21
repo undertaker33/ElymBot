@@ -4937,6 +4937,10 @@ class ElymBotSessionService internal constructor(
         if (toolPermissionStore?.platformToolEnabled(accountScope, declaration.toolId) == false) return false
         val source = toolPermissionSource(context) ?: return false
         if (!toolOriginVisible(context, source) || context.publicScopeId != null) return false
+        if (declaration.access == com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ &&
+            source in setOf(ToolPermissionSource.PLATFORM_OWNER, ToolPermissionSource.PLATFORM_OTHER) &&
+            !platformAccountReadSourceMatches(source, context.inputMessage?.origin, stable, account, verifiedPlatformOwners[stable.pluginId])
+        ) return false
         if (declaration.access == com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION) {
             if (!declaration.requiresTarget) return false
             if (source == ToolPermissionSource.SCHEDULED) {
@@ -4978,6 +4982,14 @@ class ElymBotSessionService internal constructor(
         if (!authorizeToolPermissionOrigin(context, source)) return false
         return withActiveInboundPlatformHandle(runtime) { handle ->
             val target = context.inputMessage?.target
+            val sourceRoute = context.inputMessage?.origin
+            val stable = stablePlatformIdentity(runtime) ?: return@withActiveInboundPlatformHandle false
+            if (declaration.access == com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ &&
+                source in setOf(ToolPermissionSource.PLATFORM_OWNER, ToolPermissionSource.PLATFORM_OTHER) &&
+                (sourceRoute?.channelId != handle.platformId || sourceRoute?.accountId != handle.state.value.accountId ||
+                    !platformAccountReadSourceMatches(source, sourceRoute, stable, handle.state.value.accountId.orEmpty(),
+                        verifiedPlatformOwners[stable.pluginId]))
+            ) return@withActiveInboundPlatformHandle false
             handle.state.value.phase == PlatformRuntimePhase.CONNECTED &&
                 (declaration.access == com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION ||
                     !declaration.requiresTarget || target != null && handle.capabilities.scenes[target.scene]?.let { it.send || it.reply } == true) &&
