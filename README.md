@@ -14,7 +14,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ## 核心功能
 
-**Stable v0.3.0** 的主要功能如下。**Alpha v0.4.0-alpha.3** 还提供 Telegram、微信 ClawBot、权限中心、聊天媒体与按会话归档附件的资料目录。插件用法见 [Alpha 插件上手](#alpha-插件上手)，附件目录用法见 [Alpha.3 更新日志](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)。
+**Stable v0.3.0** 的主要功能如下。**Alpha v0.4.0-alpha.3** 还提供 Telegram、微信 ClawBot、权限中心、聊天媒体与按会话归档附件的资料目录。插件用法见 [Alpha 插件上手](#alpha-插件上手)。Alpha.4 的资料空间功能见 [Alpha.4 版本说明](#alpha4-版本说明)。
 
 | 方向 | 主要能力 |
 | --- | --- |
@@ -40,12 +40,19 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 > 应用内更新与插件下载支持 GitHub / Gitee 双源切换与断点续传。Stable 的两个插件和 Alpha 的五个插件均仅支持 ARM64（`arm64-v8a`）设备。请按所装 App 的频道和上表版本选择插件，勿跨频道混装。
 
 > [!WARNING]
-> **从 Stable v0.2.0 等使用旧聊天存储的版本升级前，请另行保存重要内容。** 应用内暂无聊天备份与恢复入口。覆盖升级会清除旧聊天记录、摘要、检查点和历史附件引用，重置未读状态。待处理的旧消息和回复会停止处理，旧回复不会重新投递。模型服务与凭据、人格、平台绑定和插件业务数据会保留。
+> **升级至 Stable v0.3.0 时**，从 Stable v0.2.0 等使用旧聊天存储的版本覆盖升级前，请另行保存重要内容。应用内暂无聊天备份与恢复入口。该次覆盖升级会清除旧聊天记录、摘要、检查点和历史附件引用，重置未读状态。待处理的旧消息和回复会停止处理，旧回复不会重新投递。模型服务与凭据、人格、平台绑定和插件业务数据会保留。
 >
-> **从 Alpha v0.4.0-alpha.1 升级**，请更新联网搜索和定时任务插件以使用新版探测、额度与任务确认功能。napcatqq 沿用原版本。微信需首次扫码连接。更早版本升级至 Alpha.1 的插件卸载重装要求见 [Alpha.1 更新日志](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)。
+> **从 Alpha v0.4.0-alpha.1 升级至 Alpha.2 或 Alpha.3**，请更新联网搜索和定时任务插件以使用新版探测、额度与任务确认功能。napcatqq 沿用原版本。微信需首次扫码连接。更早版本升级至 Alpha.1 的插件卸载重装要求见 [Alpha.1 更新日志](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)。
 
 > [!CAUTION]
 > **napcatqq 接入 QQ 存在账号风险。**
+
+## Alpha.4 版本说明
+
+Alpha `v0.4.0-alpha.4`，code 12，扩展了资料空间，支持统一查看文件与会话资料、按来源授权检索和文件操作。使用方法见[统一资料空间](#统一资料空间)，版本变化见 [Alpha.4 更新日志](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md)。Telegram、微信、定时任务和联网搜索插件沿用 `0.4.0-alpha.3`，napcatqq 沿用 `0.3.0-alpha.1`。
+
+> [!WARNING]
+> 升级须知：本版不支持旧版数据迁移。请先另存重要资料，再卸载旧版，重新下载并安装新版。卸载会清除应用私有数据。无需删除自行选择的资料目录。
 
 ## 快速上手
 
@@ -60,7 +67,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ### 工具权限与插件
 
-以下为 Stable v0.3.0 的权限与插件设置。Alpha.3 的权限入口见 [Alpha 插件上手](#alpha-插件上手)。
+以下为 Stable v0.3.0 的权限与插件设置。Alpha 的权限入口见 [Alpha 插件上手](#alpha-插件上手)。
 
 在「工具权限」中分别设置 App 主会话、专属会话、已绑定的本人 QQ 私聊、其他 QQ 会话和定时任务的权限。只读文件工具可禁用或限定为本会话的工具结果。获授权的 App 主会话和已绑定且获授权的本人 QQ 私聊还可读取主会话私有工作区。其他来源最多只能读取获准的本会话工具结果。这些权限不提供对手机其他文件的访问。
 
@@ -83,7 +90,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ## 统一资料空间
 
-以下为当前源码的用法，适用于首次引入统一资料空间的版本。已发布 Alpha.3 的资料目录按会话归档附件，已在会话目录的文件可经选择原位登记。见 [Alpha.3 更新日志](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)及[下载与安装](#下载与安装)中的现行升级提示。
+本节适用于 Alpha v0.4.0-alpha.4。Alpha.3 的资料目录按会话归档附件，已在会话目录的文件可经选择原位登记。见 [Alpha.3 更新日志](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)和 [Alpha.4 版本说明](#alpha4-版本说明)中的升级提示。
 
 从「设置 → 资料空间」打开资料。通过系统目录选择器授权一个 ElymBot 专用目录后，可按目录、会话或类型查看资料，搜索、排序并打开最近使用的项目。已有和以后放入该目录的普通文件都在授权范围内。建议选择专用目录，避免把其他私人文件一并授权。
 
@@ -140,7 +147,9 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 
 ## 构建与测试
 
-T04 当前源码的媒体输入、引用与资料空间用法见[功能简表的源码增补](docs/product/ElymBot-功能简表.md#t04-当前源码增补)。
+Alpha 频道使用 `-PelymbotReleaseChannel=alpha`，当前默认版本为 `0.4.0-alpha.4`、`versionCode=12`。版本参数见 [App 构建配置](app/build.gradle.kts)。
+
+资料空间用法见[功能简表](docs/product/ElymBot-功能简表.md#资料空间使用)，聊天媒体与引用见[功能简表的相关说明](docs/product/ElymBot-功能简表.md#t04-当前源码增补)。
 
 设备测试先按[隔离与清理规则](AGENTS.md#验证与交付)确认临时 Android 用户和安装目标。若无法确认测试在该用户下运行，请勿直接执行下方设备命令。结束后恢复原用户和原应用版本，清除临时数据。
 
@@ -168,7 +177,7 @@ T04 当前源码的媒体输入、引用与资料空间用法见[功能简表的
 - **总览与状态**：[文档索引](docs/README.md) · [当前上下文与工作包状态](docs/Context-Index.md)
 - **产品与架构**：[功能简表](docs/product/ElymBot-功能简表.md) · [重构前功能盘点（历史资料）](docs/product/ElymBot-重构前功能盘点.md) · [Minimal Core 设计](docs/architecture/ElymBot-Minimal-Core设计.md) · [代码组织](docs/architecture/ElymBot-代码组织.md) · [重构待办清单](docs/重构待办清单.md)
 - **开发与发布规范**：[项目边界与协作流程](AGENTS.md) · [界面约束](docs/rules/界面约束.md) · [发布与签名规则](docs/rules/发布与签名规则.md)
-- **更新日志**：[Stable v0.3.0](updates/stable/v0.3.0/CHANGELOG.md) · [Alpha v0.4.0-alpha.2](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) · [Alpha v0.4.0-alpha.1](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)
+- **更新日志**：[Stable v0.3.0](updates/stable/v0.3.0/CHANGELOG.md) · [Alpha v0.4.0-alpha.4](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) · [Alpha v0.4.0-alpha.3](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md) · [Alpha v0.4.0-alpha.2](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) · [Alpha v0.4.0-alpha.1](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)
 
 ## 许可证
 
