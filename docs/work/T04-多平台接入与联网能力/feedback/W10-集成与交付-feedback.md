@@ -531,3 +531,29 @@ Telegram JVM 14/14 通过。不支持的频道发送、跨账号、跨群和跨�
 
 - 用户发布 [GitHub Release](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.3)。[Gitee Release](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.3) 使用相同 tag、预发布类型和正文。APK 与四个签名插件共五件附件双端匿名完整下载均返回 HTTP 200，长度及 SHA-256 与归档文件一致。双源附件核验通过后同步签名索引。
 - GitHub `release-index` 的 `84f3305` 与 Gitee `main` 的 `9bb809f` 已核对。两端正式 Raw 与指定提交 Raw 共四次匿名读取均为 35669 字节，SHA-256 为 `42fe8e05375d92b0658867b109ef5804b0cd327eac7b34268603e496a414d4eb`，与本地逐字节一致，公开根验签通过。Alpha 为 `0.4.0-alpha.3`、代码 11，插件目录保留原 14 条并新增 4 条，Stable 未变化。
+
+## 2026-12-26 T04.38 与 T04.21 主机侧补验
+
+- Gradle 9.9.1 离线串行验证，未保留 Gradle Daemon。基础定向测试分为以下用例，总计 28 项通过。
+
+| 验证范围 | 结果 |
+| --- | --- |
+| `AppToolPermissionStoreTest` | 12/12 通过 |
+| `PlatformAccountReadAuthorizationTest` | 2/2 通过 |
+| `PlatformActionPolicyChainTest` | 3/3 通过 |
+| `ToolPermissionSourceTest` | 6/6 通过 |
+| `TelegramDeliveryTest` | 2/2 通过 |
+| `TelegramToolsIdentityTest` | 3/3 通过 |
+
+- 另跑 `PlatformAdmissionPolicyTest` 6/6，补充覆盖关闭整群后拒绝原成员与话题，同时保留另一群及本人私聊入口。基础定向测试 28 项、该策略类 6 项和 `TelegramConfigurationTest` 三项（新增一项）共 37/37 通过。真实平台跨来源拒绝的设备证据见 W13。
+- 独立代码复核确认新增用例覆盖候选 B 在合成传输的 `getMe` 中返回 `TelegramFailure(401)` 后被拒绝、失效候选不能提交、原合成账号及凭据保留，以及关闭旧实例并重建存储后 A 再次验证并提交。测试用 `TestApi` 在传输层模拟 401，配置更新和保存经生产 `TelegramPlatformHandle` 与 `TelegramAccountStore` 执行；存储重建使用 JUnit `TemporaryFolder` 和测试用 `TestCipher`。未覆盖真实 HTTP 401 或 Android 密钥库。
+- 普通 Debug App 包名 `com.elymbot.android.alpha.debug`，显示版本 `0.4.0-alpha.3-debug`，版本码 11。`apksigner verify` 通过，APK SHA-256 为 `683f7792b90cbfd14b482a55a611f9266515ea864756f2699cf0a0fb49f83a3b`。该 Debug 宿主用于 W13 设备联验，基线仪器包只做构建验签。编译提示两处已有 Compose 测试 API 弃用警告。
+- 复跑全部 37 项定向用例的命令如下。Android SDK 环境变量仅在当前 PowerShell 会话中设置。
+
+```powershell
+$env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+$env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
+.\gradlew.bat :app:testDebugUnitTest --tests '*AppToolPermissionStoreTest' --tests '*PlatformAccountReadAuthorizationTest' --tests '*PlatformActionPolicyChainTest' --tests '*ToolPermissionSourceTest' --tests '*PlatformAdmissionPolicyTest' :plugins:telegram:testDebugUnitTest --tests '*TelegramToolsIdentityTest' --tests '*TelegramDeliveryTest' --tests '*TelegramConfigurationTest' :app:assembleDebug :app:assembleDebugAndroidTest --offline --no-parallel --no-daemon --console=plain "-Pkotlin.compiler.execution.strategy=in-process" "-PelymbotReleaseChannel=alpha" "-PelymbotAlphaBaseVersionName=0.4.0" "-PelymbotAlphaSequence=3" "-PelymbotAlphaVersionCode=11"
+```
+
+- 正式签名 Telegram 插件的设备安装与验签结果见 [W13](W13-Telegram接入-feedback.md)，前台服务、通知冷暖路由、诊断隔离与恢复见 [W08](W08-后台运行与设备建议-feedback.md)。Checklist 按本轮实际设备证据更新，用户验收仍由 T04.39 单独记录。

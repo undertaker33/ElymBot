@@ -119,12 +119,16 @@ class PlatformAdmissionPolicyTest {
 
     @Test
     fun conversationRulesKeepOwnersMembersTopicsAndTriggersSeparate() {
+        val groupScope = PlatformGroupRules(
+            memberIds = setOf("friend"), topicIds = setOf("topic-1"),
+            triggers = setOf(PlatformGroupTrigger.REPLY),
+        )
         val scoped = rules.copy(
             privateMode = PlatformPrivateMode.OWNER_ONLY,
-            groupRules = mapOf("group" to PlatformGroupRules(
-                memberIds = setOf("friend"), topicIds = setOf("topic-1"),
-                triggers = setOf(PlatformGroupTrigger.REPLY),
-            )),
+            groupRules = mapOf(
+                "group" to groupScope,
+                "other-group" to groupScope,
+            ),
             readOnlyChannels = setOf("channel"),
         )
         val private = message(route(PlatformMessageScene.PRIVATE), AgentMessageSegment.Text("hello"))
@@ -139,6 +143,17 @@ class PlatformAdmissionPolicyTest {
             group.copy(origin = group.origin.copy(threadId = "topic-2")), PlatformMessageAuthorship.OTHER, confirmedBotReply = true).action)
         assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, scoped,
             group.copy(origin = group.origin.copy(actorId = "stranger")), PlatformMessageAuthorship.OTHER, confirmedBotReply = true).action)
+        val disabledRules = scoped.copy(
+            groupRules = scoped.groupRules + ("group" to groupScope.copy(enabled = false)),
+        )
+        assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(
+            facts, disabledRules, group, PlatformMessageAuthorship.OTHER, confirmedBotReply = true,
+        ).action)
+        val otherGroup = group.copy(origin = group.origin.copy(conversationId = "other-group"))
+        assertEquals(PlatformAdmissionAction.TRIGGER, platformAdmission(
+            facts, disabledRules, otherGroup, PlatformMessageAuthorship.OTHER, confirmedBotReply = true,
+        ).action)
+        assertTrue(platformAdmission(facts, disabledRules, owner, PlatformMessageAuthorship.OTHER).useMainSession)
         val channel = message(route(PlatformMessageScene.CHANNEL).copy(conversationId = "channel", actorId = null), AgentMessageSegment.Text("post"))
         assertEquals(PlatformAdmissionAction.CONTEXT_ONLY, platformAdmission(facts, scoped, channel, PlatformMessageAuthorship.OTHER).action)
         assertEquals(PlatformAdmissionAction.REJECT, platformAdmission(facts, scoped,
