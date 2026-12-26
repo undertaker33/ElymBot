@@ -557,3 +557,40 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 ```
 
 - 正式签名 Telegram 插件的设备安装与验签结果见 [W13](W13-Telegram接入-feedback.md)，前台服务、通知冷暖路由、诊断隔离与恢复见 [W08](W08-后台运行与设备建议-feedback.md)。Checklist 按本轮实际设备证据更新，用户验收仍由 T04.39 单独记录。
+
+## T04.68 统一资料空间集成验收与交付
+
+### 交付范围与证据
+
+- [W20](W20-资料目录与会话归档-feedback.md#t0463-统一资料目录与文件操作)记录目录授权、普通文件操作及[会话归档](W20-资料目录与会话归档-feedback.md#t0464-会话资料归档与引用一致性)。其返工后 Gemini Helium 独立审核和差异复核通过，MuMu Android 15 的合成文档与媒体测试 16/16 通过。系统选择器和页面交互的实测见下文。
+- [W21](W21-资料检索与操作授权-feedback.md#t0465-跨会话检索与资料可见范围)记录跨会话范围与附件读取，[逐项授权](W21-资料检索与操作授权-feedback.md#t0466-agent-文件操作与逐项授权)记录修改、移动、删除的确认与撤权。Core 定向测试 7/7、App 合成授权测试 26/26 通过，Gemini Helium 已复核文档流、权限重核和原会话定位接线。真实平台与系统目录结果按各自证据判断。
+- [W22](W22-资料空间界面-feedback.md#实际结果)记录设置入口、目录与会话及类型视图、预览、原消息定位、文件管理、分享导出和确认控件。[集成构建与 JVM 结果](W22-资料空间界面-feedback.md#验证与修正)为 Alpha.3 Debug、版本码 11，宿主与 AndroidTest 同批编译打包验签通过，资料逻辑 6/6、导航转换 5/5 通过。
+- [统一资料空间使用](../../../product/ElymBot-功能简表.md#资料空间使用)、[升级须知](../../../product/ElymBot-功能简表.md#升级须知)、[Minimal Core 设计](../../../architecture/ElymBot-Minimal-Core设计.md#会话与上下文)、[代码组织](../../../architecture/ElymBot-代码组织.md#t04-消息与资料空间)及[主页入口](../../../../README.md#统一资料空间)已同步。升级原文用于首次引入统一资料空间的版本，已发行 Alpha.3 的日志保留原状。
+
+### 集成用例与修正
+
+- [MaterialOperationChatIntegrationTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/MaterialOperationChatIntegrationTest.kt)从 ChatPage 文件操作弹层依次拒绝和确认修改、移动、重命名、删除。用实际会话服务、ReAct、权限策略及文档接口核对结果、路径与字节。
+- [MaterialOperationInvalidationTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/MaterialOperationInvalidationTest.kt)覆盖等待确认时原件变化、工具撤权、切换目录及停止后过期确认，检查原件、目标和确认项。
+- [MaterialHistoryAccessIntegrationTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/MaterialHistoryAccessIntegrationTest.kt)覆盖主会话跨读、不同原消息附件及错配拒绝、专属会话拒绝跨读。[平台宿主测试](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/T04PlatformHostTest.kt)增加本人、其他私聊与群来源的历史及附件访问断言，并在恢复检查点后重查。定时来源使用[实时绑定复核](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/ScheduledTaskOwnerAuthorizationTest.kt)和权限矩阵断言，定时来源经 AppHistoryMaterialReader 尝试跨会话读取的设备补验见下文。
+- [MaterialSpaceSeededPageTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/MaterialSpaceSeededPageTest.kt)以 260 条消息和两条不同原消息附件覆盖视图、JSONL 和原消息定位。首轮定位后改为检查并点击固定头部入口，保留远距附件断言。[MaterialConversationSeed](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/MaterialConversationSeed.kt)提供隔离数据。
+- [MaterialOrdinaryFileIntegrationTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/MaterialOrdinaryFileIntegrationTest.kt)覆盖 Agent 列表、搜索、读取、新建、同名不覆盖、受管目录拒绝、连续修改逐次确认、切树后无写入及 `/reset` 后旧附件不可检索。[会话装配](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/MaterialSessionHarness.kt)使用合成模型和内存数据库，[文档夹具](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/MaterialIntegrationDocuments.kt)提供本地 DocumentsProvider 与模拟持久授权。
+- [FileToolSessionServiceIntegrationTest](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/FileToolSessionServiceIntegrationTest.kt)首轮两项终态断言均得到 FAILED。测试补齐生产仓储使用的可信应用数据目录，避免 Android 数据目录祖先链接导致误判，原 COMPLETED 断言保留。平台宿主新增资料测试已通过仓储取得同一目录参数。修正后两个入口均达到 COMPLETED。
+
+### MuMu 设备联验
+
+- Android 15 使用 Alpha.3 Debug（版本码 11）和同批 AndroidTest，验签后只更新隔离调试包。首轮界面与集成 25/34，失败包括目录设置的测试装配、权限与视图断言、多附件夹具、原会话入口等待，以及文件工具首次请求和重试的终态。首轮真实系统选根与文件操作另见 [W22](W22-资料空间界面-feedback.md#设备与用户验收)。
+- 首轮独立通过项包括 ConversationAnchorNavigationTest 1/1（有界窗口、精确锚点、上下翻页及回到最新）、MaterialDocumentProjectionTest 1/1（文档投影和临时文件清理）、MaterialOperationChatIntegrationTest 1/1（ChatPage 逐项同意与拒绝），以及 MaterialOperationInvalidationTest 2/2（确认前重核原件、权限和目录，停止后拒绝旧确认）。这些场景没有受到后续测试装配修正的影响，保留首轮证据。
+- 第二批受影响用例 24/28。MaterialSpaceUiTest 8/9，包含撤权取消扫描及缩略图、文本片段的缓存代次隔离。MaterialSpaceSeededPageTest 1/1，两条远距附件分别定位到原消息。FileToolSessionServiceIntegrationTest 2/2，首次请求与重试均完成。MaterialHistoryAccessIntegrationTest 和 MaterialOrdinaryFileIntegrationTest 各 2/2，T04PlatformHostTest 的 boundOwnerReadsExactMaterialWhileOtherAndPublicSourcesCannotCross 1/1，补跑的 MaterialDocumentStoreTest 8/8。
+- 第二批剩余一项正式页面缺陷为旧成功提示与新错误同时显示，另三项是目录选择器测试在重组完成前读取启动记录。末批 MaterialSpaceUiTest 的 createDuplicateConflictUncertainAndThreeViewConsistency 及 MediaSpaceSettingsTest 三项通过。MaterialDocumentStoreTest 的 retiredCopiesSurviveDeleteFailuresAndReauthorization、cleanupPreservesExternallyChangedReplacedAndAttachmentDocuments、archiveRetriesFailedCleanupAfterRollbackAndSessionDeletion，以及 archiveRecoversAfterRevocationRollbackAndExternalSameSizeEdit 均通过，末批 8/8。批次之间有重叠，分别保留结果。
+- 定时来源补验沿用同一 Alpha.3 Debug 宿主，仅更换同签名 AndroidTest。MaterialHistoryAccessIntegrationTest 全类 3/3，新增 scheduledTurnReadsOnlyCurrentHistoryWithoutAttachments 使用已授权的合成定时 AgentRequest，经 ReAct、权限存储与来源策略运行 HistoryRead 和 AppHistoryMaterialReader。定时来源不能枚举会话，只读到当前会话的历史正文，不返回附件清单，读取其他会话及读取当前或其他会话的附件均被拒绝。同一批数据的 App 主会话能读取其他会话历史与两边的附件。该用例不涉及签名插件领取、宿主定时调度或真实外发，普通文件工具单独由权限矩阵覆盖。
+- 实际系统选择器和合成文件覆盖授权、持久性、切换及撤权。确认与拒绝走 ChatPage、宿主 Agent、正式权限和文档接口，受控夹具核对文件内容与路径。结束后撤销系统授权，清理合成文件和 AndroidTest，保留干净 Debug 宿主停在「设置 → 资料空间」。
+
+### 最短验收路径与限制
+
+1. 从「设置 → 资料空间」选择独立目录，核对已有及后来放入的普通文件，切换目录、取消选择并确认撤权。检查内部会话资料可查看，失效附件保留消息。切换目录和撤权均核对旧引用的访问范围。
+2. 在目录、会话和类型视图搜索并打开资料，从两条不同消息的附件定位并高亮原消息，切换对话与 JSONL。检查缩略图、预览、分享选择器和导出取消。检查系统分享只读授权，并在系统选择器取消以结束。
+3. 从权限中心核对来源及默认询问，从正式聊天入口依次修改、移动或重命名、删除。分别拒绝、确认和在等待期间撤权，核对原件内容与路径、结果顺序。主会话跨查与专属、公共及定时来源的限制分别核对。真实外发须另行授权，本轮未执行。
+
+系统目录交互使用 Android DocumentsUI 和独立合成资料根。Agent 联验使用合成模型、隔离数据库和测试 DocumentsProvider，未使用真实账号或执行外发。用户验收仍待确认。
+
+T04.68 记录资料空间集成验证及交 [W17](../prompt/W17-独立包级审核-prompt.md) 的证据。定时来源跨会话读取负例已通过，T04.63–68 集成验证已完成。T04.52 独立审核及资料空间用户确认另记，T04.39 仍待用户验收。本轮停在 QQ 官方机器人之前。

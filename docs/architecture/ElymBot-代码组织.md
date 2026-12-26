@@ -50,7 +50,11 @@ App 通过 `PluginUsageProvider` 查询联网插件的服务状态和额度。�
 
 [Core 消息契约](../../core/src/main/kotlin/com/elymbot/core/contract/MessageContracts.kt)定义有序消息段、来源和引用。[App 输入投影](../../app/src/main/kotlin/com/elymbot/android/session/ModelInputProjection.kt)在授权与统一预算内处理媒体，Android 解码、字幕、抽帧和文件提取位于 App 的 `runtime/media/`。Core 提供模型音频转写契约，插件负责各自协议的媒体收发。宿主按来源和目标复核已有媒体。QQ 图、音、视频和文件已离线适配。本轮不接独立 STT，今后接入时须更新微信、QQ 等相关插件。此范围不提供媒体生成或语音合成。
 
-[资料空间](../../app/src/main/kotlin/com/elymbot/android/data/MediaSpaceStore.kt)由 App 持有系统目录授权与文档身份，按会话归档附件。未选目录时沿用原存储，旧数据仍可读取。手动放入会话目录的文件经用户选择后原位登记，其他位置的文件归档到会话目录，原处文件保留。宿主不后台扫描。归档原件移动或删除后保留消息及引用并显示失效。目录、文档身份和内容校验防止同名替换或换目录错取。源码接线与真实平台联验分别核对。
+[资料空间页面](../../app/src/main/kotlin/com/elymbot/android/ui/MaterialSpacePage.kt)通过 [资料状态](../../app/src/main/kotlin/com/elymbot/android/ui/MaterialSpaceState.kt)和[预览](../../app/src/main/kotlin/com/elymbot/android/ui/MaterialSpacePreview.kt)展示目录、会话与类型视图。系统目录选择器的授权由 App 的 [MediaSpaceStore](../../app/src/main/kotlin/com/elymbot/android/data/MediaSpaceStore.kt) 持有。[MaterialDocumentStore](../../app/src/main/kotlin/com/elymbot/android/data/MaterialDocumentStore.kt)按当前根、文档身份和内容指纹访问普通文件及工作区。根目录中的普通文件按需枚举，工作区位于所选根内，旧私有工作区不再作为文件工具根。
+
+[SessionMaterialArchive](../../app/src/main/kotlin/com/elymbot/android/data/SessionMaterialArchive.kt)从内部会话事实提供历史、摘要、检查点、工具结果和附件。[ManagedMaterialCopies](../../app/src/main/kotlin/com/elymbot/android/data/ManagedMaterialCopies.kt)在所选根维护分类副本，外部修改不会回灌。回退和删除更新可核实的副本。切换目录仅遍历新根，旧引用按原授权及身份核对，撤权后停止访问。外部移动、删除或替换附件会使引用失效，消息保留。管理普通文件不能绕过受管分类或会话边界。
+
+[AppMaterialFileAccess](../../app/src/main/kotlin/com/elymbot/android/session/AppMaterialFileAccess.kt)为资料工具解析当前根中的普通文件，按来源复核权限及操作目标。[AppHistoryMaterialReader](../../app/src/main/kotlin/com/elymbot/android/session/AppHistoryMaterialReader.kt)从内部有效历史提供受限跨会话查询与附件读取。Core 定义[资料工具](../../core/src/main/kotlin/com/elymbot/core/tool/MaterialFileToolSource.kt)及 `HistoryRead`；外发与文件操作分别授权。用户操作见[资料空间使用](../product/ElymBot-功能简表.md#资料空间使用)。
 
 ## 参考项目
 

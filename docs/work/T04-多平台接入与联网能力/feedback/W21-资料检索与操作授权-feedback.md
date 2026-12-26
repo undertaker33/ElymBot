@@ -22,19 +22,19 @@
 | --- | --- | --- |
 | `T04.65` | Core 历史读取、附件和图片投影定向 JVM 测试 | 2026-12-26 最终批次 7/7 通过，覆盖跨会话请求、查询游标、元数据限额、图片失效 |
 | `T04.66` | App 合成 ModelGateway、真实工具注册和权限策略、内存资料夹具与确认队列 | 2026-12-26 最终批次 26/26 通过，覆盖逐项批准、拒绝、取消、超时、提交前撤权与对象变化、搜索跳过和图像令牌 |
-| `T04.65`、`T04.67` | Room 和 JSONL 原消息窗口仪器用例 | 仅编译待设备联验 |
+| `T04.65`、`T04.67` | Room 和 JSONL 原消息窗口仪器用例 | 合成数据设备联验通过 |
 
 ## 限制与待验
 
 - 实际 SAF 变更和系统选择器交互由 W20、W22、W10 的对应验收覆盖。未访问真实账号或执行外发。
-- `ConversationAnchorNavigationTest`、`MaterialDocumentProjectionTest` 和 `FileToolSessionServiceIntegrationTest` 已编译，设备运行由 W10 安排。文档投影受 32 MiB、40,000 字符及 PDF 页范围限制。搜索正文限普通 UTF-8 文件，文档按需读取。
-- Gemini Helium 独立复核已通过文档流、权限重核和原会话定位接线。真实 Agent 与 SAF 的组合验收交 W10。
+- `ConversationAnchorNavigationTest`、`MaterialDocumentProjectionTest` 和 `FileToolSessionServiceIntegrationTest` 已通过定向设备联验，文件工具首轮修正及复验见 [W10](W10-集成与交付-feedback.md#mumu-设备联验)。文档投影受 32 MiB、40,000 字符及 PDF 页范围限制。搜索正文限普通 UTF-8 文件，文档按需读取。
+- Gemini Helium 独立复核已通过文档流、权限重核和原会话定位接线。Agent 与隔离文档提供器的设备组合验收见 [W10](W10-集成与交付-feedback.md#mumu-设备联验)。
 
 ## W10 联验
 
 - 从正式 App 主会话和明确绑定的本人平台私聊调用 `HistoryRead`，先列会话，再指定会话查询，最后用原消息和附件 ID 读取。验证专属会话、群和定时任务不获得跨会话权限。
 - 选择独立测试目录，在同一轮依序调用 `MaterialModify`、`MaterialMove`、`MaterialDelete`。分别批准、拒绝和在询问期间撤权，核对路径、内容、回填顺序及文件实际状态。外发按原目标和资源另行授权。
-- 从 `ElymBotApplication` 的 `materialFileRegistrations`、`AppToolAccessPolicy` 和 `AppHistoryMaterialReader` 可核对正式装配。`MaterialAgentAuthorizationTest` 使用实际运行时、策略与确认队列，资料提供者为内存夹具。真实 SAF 与页面交互仍需设备验证。
+- 从 `ElymBotApplication` 的 `materialFileRegistrations`、`AppToolAccessPolicy` 和 `AppHistoryMaterialReader` 可核对正式装配。`MaterialAgentAuthorizationTest` 使用实际运行时、策略与确认队列，资料提供者为内存夹具。设备已核对主会话跨查、附件错配拒绝、文件操作逐次确认及撤权期间不写入。平台宿主使用合成来源核对绑定本人、其他私聊和公开来源，定时来源已有权限矩阵与实时绑定复核，另以已授权的合成定时 AgentRequest 经 ReAct、权限存储、来源策略与 HistoryRead 调用 AppHistoryMaterialReader。MuMu 上 MaterialHistoryAccessIntegrationTest 3/3。定时来源不能列出其他会话，只读当前会话正文，跨会话与两边附件访问均被拒绝；同一数据的主会话跨查及附件读取通过。普通文件工具以权限矩阵验证。未经过签名插件领取、宿主定时调度及真实外发。实际系统目录和文件交互见 [W22](W22-资料空间界面-feedback.md#设备与用户验收)。
 
 ## 复现
 

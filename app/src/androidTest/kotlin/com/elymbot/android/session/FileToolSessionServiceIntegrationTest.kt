@@ -140,7 +140,10 @@ class FileToolSessionServiceIntegrationTest {
             val sessionExists: suspend (String) -> Boolean = { sessionId ->
                 database.conversationDao().get(sessionId) != null
             }
-            val resultStore = ToolResultFileStore(testRoot, sessionExists)
+            val resultStore = ToolResultFileStore(
+                testRoot, sessionExists,
+                trustedDataDirectory = context.applicationContext.applicationInfo.dataDir?.let(::File),
+            )
             val materialAccess = MaterialFileAccess { execution, request ->
                 check(toolPermissionSource(execution) == com.elymbot.android.data.ToolPermissionSource.APP_MAIN)
                 check(toolPermissionSource(execution.copy()) == null)

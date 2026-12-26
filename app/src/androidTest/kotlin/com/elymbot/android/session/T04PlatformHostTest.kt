@@ -1,6 +1,7 @@
 package com.elymbot.android.session
 
 import android.content.Context
+import android.content.ContextWrapper
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -1646,6 +1647,81 @@ class T04PlatformHostTest {
     }
 
     @Test
+    fun boundOwnerReadsExactMaterialWhileOtherAndPublicSourcesCannotCross() = runBlocking {
+        val fixture = Fixture.create(checkToolAccess = true, materialHistory = true)
+        try {
+            val service = fixture.service
+            val repository = fixture.repository
+            val session = service.newSession("persona")
+            val initial = requireNotNull(fixture.database.checkpointDao().getByNumber(session, 1))
+            val bytes = "material-attachment-sentinel".toByteArray()
+            val imported = repository.assets.importPlatformMedia(session, "fixture.txt", 1024, "text/plain") { out ->
+                out.write(bytes)
+                PlatformMediaReadResult.Copied("text/plain", bytes.size.toLong())
+            } as PlatformAssetImportResult.Stored
+            try {
+                assertTrue(repository.historyStore.appendMessage(SessionHistoryMessage(
+                    "material-original", session, 1, 0, "USER", "HISTORY", "material-history-sentinel", 1,
+                    attachments = listOf(SessionHistoryAttachment("material-attachment", imported.asset.relativePath,
+                        "text/plain", bytes.size.toLong())),
+                )))
+            } finally { imported.asset.referenceLease?.close() }
+            val conversation = requireNotNull(fixture.database.conversationDao().get(session))
+            fixture.database.conversationDao().update(conversation.copy(nextTurnSequence = 2))
+            fixture.gateway.materialProbe = Triple(session, "material-original", "material-attachment")
+            assertEquals(PlatformUiActionResult.Completed, service.bindPlatformOwner("main", fixture.identity, "account", "owner"))
+
+            suspend fun probe(route: MessageRoute, marker: String, mention: Boolean = false): Pair<String, String> {
+                val id = "inbound-$marker"
+                fixture.awaitAccount(fixture.envelope(route, id, "MATERIAL_PROBE_$marker", mention), fixture.sink())
+                val call = "material-attachment-$marker"
+                fixture.awaitStage("material probe $marker") {
+                    fixture.gateway.requests.any { request -> request.messages.any { it.role == ModelRole.TOOL && it.toolCallId == call } }
+                }
+                val request = fixture.gateway.requests.first { r -> r.messages.any { it.role == ModelRole.TOOL && it.toolCallId == call } }
+                fun result(callId: String) = request.messages.last { it.role == ModelRole.TOOL && it.toolCallId == callId }
+                    .content.filterIsInstance<ModelContentPart.Text>().joinToString("") { it.value }
+                val result = result("material-history-$marker") to result(call)
+                fixture.awaitStage("material turn $marker completed") {
+                    val row = fixture.database.platformRouteDao().scopedInbound("fixture", fixture.identity.instanceId,
+                        platformConversationScopeId(fixture.identity, route, false), id)
+                    val turn = row?.let { entry -> entry.turnSequence?.let { fixture.database.turnDao().get(entry.sessionId, it) } }
+                    turn != null && turn.status != "RUNNING"
+                }
+                return result
+            }
+            val owner = fixture.route(PlatformMessageScene.PRIVATE, "owner")
+            val allowed = probe(owner, "OWNER")
+            assertTrue(Json.parseToJsonElement(allowed.first).jsonObject.getValue("records").jsonArray
+                .any { it.jsonObject.getValue("text").jsonPrimitive.content == "material-history-sentinel" })
+            assertEquals("material-attachment-sentinel", Json.parseToJsonElement(allowed.second).jsonObject
+                .getValue("text").jsonPrimitive.content)
+            val materialNames = com.elymbot.core.tool.MaterialFileToolKind.entries.map { it.toolName }.toSet()
+            assertTrue(fixture.gateway.materialTools.getValue("OWNER").containsAll(materialNames))
+            val other = probe(fixture.route(PlatformMessageScene.PRIVATE, "other"), "OTHER")
+            val group = owner.copy(scene = PlatformMessageScene.GROUP, conversationId = "group:42", contentId = null, threadId = null)
+            val public = probe(group, "GROUP", true)
+            fun assertDenied(marker: String, denied: Pair<String, String>) {
+                assertTrue("$marker history: ${denied.first}", denied.first.contains("The history is unavailable or unauthorized."))
+                assertTrue("$marker attachment: ${denied.second}", denied.second.contains("The historical attachment is unavailable or unauthorized."))
+                assertTrue("$marker must not discover ordinary material tools",
+                    fixture.gateway.materialTools.getValue(marker).intersect(materialNames).isEmpty())
+            }
+            assertDenied("OTHER", other)
+            assertDenied("GROUP", public)
+            assertEquals(PlatformUiActionResult.Completed, service.bindPlatformOwner("main", fixture.identity, "account", null))
+            val unbound = probe(owner, "UNBOUND")
+            assertDenied("UNBOUND", unbound)
+            assertEquals(PlatformUiActionResult.Completed, service.bindPlatformOwner("main", fixture.identity, "account", "owner"))
+            service.restoreCheckpoint(session, initial.displayNumber, initial.id)
+            val reset = probe(owner, "RESET")
+            assertTrue(Json.parseToJsonElement(reset.first).jsonObject.getValue("records").jsonArray.isEmpty())
+            assertTrue(reset.second.contains("The historical attachment is unavailable or unauthorized."))
+            assertTrue(fixture.gateway.materialTools.getValue("RESET").containsAll(materialNames))
+        } finally { fixture.close() }
+    }
+
+    @Test
     fun manualEchoBeforeAndAfterReceiptProjectsOnlyOnce() = runBlocking {
         val fixture = Fixture.create()
         val entered = CompletableDeferred<Unit>()
@@ -1828,6 +1904,8 @@ class T04PlatformHostTest {
 
     private class RecordingGateway : ModelGateway {
         val requests = CopyOnWriteArrayList<ModelRequest>()
+        @Volatile var materialProbe: Triple<String, String, String>? = null
+        val materialTools = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
         @Volatile var holdMarker: String? = null
         @Volatile var supportsVision = false
         @Volatile var replyWithMedia = false
@@ -1849,6 +1927,24 @@ class T04PlatformHostTest {
                 CapabilityStatus.SUPPORTED, CapabilityStatus.SUPPORTED) else super<ModelGateway>.probeVision(model)
         override suspend fun complete(request: ModelRequest): ModelResponse {
             requests += request
+            materialProbe?.let { (session, message, attachment) ->
+                val last = request.messages.lastOrNull()
+                if (last?.role == ModelRole.TOOL && last.toolCallId?.startsWith("material-attachment-") == true) {
+                    return ModelResponse("", ModelFinishReason.TOOL_CALLS,
+                        listOf(ModelToolCall("reply", "reply", replyArguments)))
+                }
+                val input = request.messages.lastOrNull { it.role == ModelRole.USER }?.content
+                    ?.filterIsInstance<ModelContentPart.Text>()?.joinToString("") { it.value }.orEmpty()
+                val marker = Regex("MATERIAL_PROBE_([A-Z]+)").find(input)?.groupValues?.get(1)
+                if (last?.role != ModelRole.TOOL && marker != null) {
+                    materialTools[marker] = request.tools.mapTo(mutableSetOf()) { it.name }
+                    return ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(
+                        ModelToolCall("material-history-$marker", "HistoryRead", """{"sessionId":"$session","fromTurn":1,"toTurn":1}"""),
+                        ModelToolCall("material-attachment-$marker", "HistoryRead",
+                            """{"sessionId":"$session","messageId":"$message","attachmentId":"$attachment"}"""),
+                    ))
+                }
+            }
             if (replyWithMedia && request.messages.lastOrNull()?.role == ModelRole.USER) {
                 val description = request.tools.firstOrNull { it.name == "reply" }?.description.orEmpty()
                 val options = description.substringAfter("Available media: ", "")
@@ -1909,6 +2005,8 @@ class T04PlatformHostTest {
         private var scope: CoroutineScope,
         private val root: File,
         private val createService: (CoroutineScope) -> ElymBotSessionService,
+        val repository: ElymBotDataRepository,
+        private val cleanup: () -> Unit,
     ) {
         val identity = ToolInstallationIdentity(handle.platformId, "installation")
         suspend fun awaitVerified(accountId: String) = withTimeout(15_000) {
@@ -1980,12 +2078,22 @@ class T04PlatformHostTest {
             scope.cancel()
             scope.coroutineContext[Job]?.join()
             database.close()
+            cleanup()
             root.deleteRecursively()
         }
         companion object {
-            suspend fun create(checkToolAccess: Boolean = false, pluginId: String = "fixture"): Fixture {
-                val context = ApplicationProvider.getApplicationContext<Context>()
-                val root = File(context.cacheDir, "t04-platform-${UUID.randomUUID()}").apply { check(mkdirs()) }
+            suspend fun create(checkToolAccess: Boolean = false, pluginId: String = "fixture", materialHistory: Boolean = false): Fixture {
+                val base = ApplicationProvider.getApplicationContext<Context>()
+                val root = File(base.cacheDir, "t04-platform-${UUID.randomUUID()}").apply { check(mkdirs()) }
+                val prefs = ConcurrentLinkedQueue<String>()
+                val context = if (!materialHistory) base else object : ContextWrapper(base) {
+                    override fun getApplicationContext(): Context = this
+                    override fun getFilesDir(): File = File(root, "files").apply { mkdirs() }
+                    override fun getCacheDir(): File = File(root, "cache").apply { mkdirs() }
+                    override fun getSharedPreferences(name: String, mode: Int) = super.getSharedPreferences(
+                        "$name-${root.name}".also { prefs += it }, mode,
+                    )
+                }
                 val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java).build()
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
                 val identity = ToolInstallationIdentity(pluginId, "installation")
@@ -2006,7 +2114,7 @@ class T04PlatformHostTest {
                 )
                 if (pluginId != "wechat") {
                     PlatformAccountPolicyStore(database).save(identity, "account", null, settings)
-                    database.platformRouteDao().upsertOwnerBinding(PlatformOwnerBindingEntity(
+                    if (!materialHistory) database.platformRouteDao().upsertOwnerBinding(PlatformOwnerBindingEntity(
                         pluginId, "installation", pluginId, "account", "private:owner", "owner", updatedAtEpochMillis = 1,
                     ))
                 }
@@ -2019,12 +2127,27 @@ class T04PlatformHostTest {
                 }) else null
                 val createService: (CoroutineScope) -> ElymBotSessionService = { serviceScope ->
                     lateinit var service: ElymBotSessionService
+                    val reader = if (materialHistory) AppHistoryMaterialReader(
+                        AppAuthorizedHistoryReader(history) { service.readAuthorizedHistoryImage(it) }, history,
+                        repository.materialArchive, database, { service.authorizeMaterialAccess(it, "core.history-read") },
+                        MaterialDocumentProjection(File(root, "projection")),
+                    ) else null
+                    val historyReader: HistoryReader = reader ?: history
+                    val materialRegistrations = if (materialHistory) {
+                        val files = AppMaterialFileAccess(repository.assets.mediaSpace.documents,
+                            { context, id -> service.materialPermission(context, id) },
+                            { context, action, content -> service.requestFileOperationConfirmation(context, action, content) })
+                        com.elymbot.core.tool.MaterialFileToolKind.entries.map {
+                            ToolRegistration(com.elymbot.core.tool.MaterialFileToolSource(it, files))
+                        }
+                    } else emptyList()
                     service = ElymBotSessionService(
                         context, repository, RoomModelServiceConnectionProvider(repository), gateway,
-                        ReActAgentRuntime(gateway, ContextCompiler(history, history, gateway), history,
+                        ReActAgentRuntime(gateway, ContextCompiler(historyReader, history, gateway), historyReader,
                             continuationStore = repository.continuationStore),
                         DefaultSlashCommandParser(), scope = serviceScope, platformInboundRuntimeAccess = access,
                         toolPermissionStore = permissions,
+                        toolRegistrations = { materialRegistrations },
                         toolAccessPolicy = if (checkToolAccess) AppToolAccessPolicy(
                             PluginRuntimeManager(context),
                             permissionStore = permissions,
@@ -2042,7 +2165,8 @@ class T04PlatformHostTest {
                 if (pluginId != "wechat") {
                     withTimeout(15_000) { service.awaitPlatformAccountVerification(identity, handle.state, "account") }
                 }
-                return Fixture(database, service, gateway, handle, repository.toolResultFileStore, permissions, access, scope, root, createService)
+                return Fixture(database, service, gateway, handle, repository.toolResultFileStore, permissions, access, scope, root,
+                    createService, repository, { prefs.distinct().forEach { base.deleteSharedPreferences(it) } })
             }
         }
     }

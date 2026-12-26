@@ -22,6 +22,7 @@
 ## 产品与架构
 
 - [功能简表](product/ElymBot-功能简表.md)按 [Stable v0.3.0 交付范围](product/ElymBot-功能简表.md#t03-交付范围)与[Alpha v0.4.0-alpha.1](product/ElymBot-功能简表.md#alpha-v040-alpha1)分别说明。升级前请查阅 [Stable 旧聊天存储清除范围](../updates/stable/v0.3.0/CHANGELOG.md)。
+- [统一资料空间使用](product/ElymBot-功能简表.md#资料空间使用)说明当前源码的目录授权、会话资料、文件操作和外发，其[升级须知](product/ElymBot-功能简表.md#升级须知)适用于首次引入统一资料空间的版本。已发布 Alpha.3 的附件目录用法见 [Alpha.3 更新日志](../updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)，现行升级提示见[下载与安装](../README.md#下载与安装)。
 - [重构前功能盘点](product/ElymBot-重构前功能盘点.md)第五节记录 D01–D16。
 - [Minimal Core 设计](architecture/ElymBot-Minimal-Core设计.md)说明 Agent、会话、上下文和插件的运行边界。
 - [代码组织](architecture/ElymBot-代码组织.md)说明 App、Core 和插件如何划分源码与构建依赖。
