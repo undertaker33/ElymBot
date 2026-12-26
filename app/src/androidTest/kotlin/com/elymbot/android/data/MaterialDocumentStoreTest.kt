@@ -9,6 +9,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.CancellationSignal
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -18,6 +19,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -469,6 +471,122 @@ class MaterialDocumentStoreTest {
     }
 
     @Test
+    fun retiredCopiesSurviveDeleteFailuresAndReauthorization() = runBlocking {
+        fixture { provider, grants, space, a, _ ->
+            space.selectTree(a, FLAGS)
+            val stage = File(space.privateRoot, "copy.jsonl").apply { writeText("first\n") }
+            fun newCopies() = ManagedMaterialCopies(context, space.resolver, space, space.privateRoot)
+            try {
+                val initial = newCopies()
+                assertTrue(initial.replace(a, MaterialCategory.CHAT, "deleted", 1, stage))
+                val deletedId = provider.files("对话记录-").keys.single()
+                provider.deleteFault = 1 // DocumentsContract returns false.
+                assertFalse(initial.remove(a, MaterialCategory.CHAT, "deleted"))
+                assertTrue(provider.contains(deletedId))
+                grants.revoke(a)
+                space.refresh()
+                assertTrue(newCopies().retryCleanup(a).isNotEmpty())
+                assertTrue(provider.contains(deletedId))
+                grants.take(a, FLAGS)
+                space.refresh()
+                assertTrue(newCopies().retryCleanup(a).isEmpty())
+                assertFalse(provider.contains(deletedId))
+
+                val rollback = newCopies()
+                assertTrue(rollback.replace(a, MaterialCategory.CHAT, "rollback", 2, stage))
+                val oldId = provider.files("对话记录-").keys.single()
+                stage.writeText("restored\n")
+                provider.deleteFault = 2 // The provider throws a security exception.
+                assertFalse(rollback.replace(a, MaterialCategory.CHAT, "rollback", 3, stage))
+                assertTrue(provider.contains(oldId))
+                assertTrue(provider.files("对话记录-").values.any { it == "restored\n" })
+                assertTrue(newCopies().retryCleanup(a).isEmpty())
+                assertFalse(provider.contains(oldId))
+            } finally { stage.delete() }
+        }
+    }
+
+    @Test
+    fun cleanupPreservesExternallyChangedReplacedAndAttachmentDocuments() = runBlocking {
+        fixture { provider, _, space, a, _ ->
+            space.selectTree(a, FLAGS)
+            val stage = File(space.privateRoot, "copy.jsonl").apply { writeText("original\n") }
+            fun newCopies() = ManagedMaterialCopies(context, space.resolver, space, space.privateRoot)
+            try {
+                val copies = newCopies()
+                assertTrue(copies.replace(a, MaterialCategory.SUMMARY, "edited", 1, stage))
+                val edited = provider.files("摘要-").keys.single()
+                provider.deleteFault = 1
+                assertFalse(copies.remove(a, MaterialCategory.SUMMARY, "edited"))
+                provider.rewriteKeepingTime(edited, "modified\n")
+                assertTrue(newCopies().retryCleanup(a).isEmpty())
+                assertEquals("modified\n", provider.text(edited))
+
+                assertTrue(copies.replace(a, MaterialCategory.CHECKPOINT, "replaced", 2, stage))
+                val old = provider.files("检查点-").keys.single()
+                val oldName = provider.name(old)
+                val parent = provider.parent(old)
+                provider.deleteFault = 2
+                assertFalse(copies.remove(a, MaterialCategory.CHECKPOINT, "replaced"))
+                provider.removeExternally(old)
+                val replacement = provider.add(parent, oldName, "application/json", "original\n")
+                assertTrue(newCopies().retryCleanup(a).isEmpty())
+                assertEquals("original\n", provider.text(replacement))
+
+                assertTrue(copies.replaceAttachment(a, "attached", "key", "photo.txt", "text/plain", stage))
+                val originalIds = provider.fileIds()
+                assertTrue(copies.remove(a, MaterialCategory.ATTACHMENT, "attached"))
+                assertEquals(originalIds, provider.fileIds())
+            } finally { stage.delete() }
+        }
+    }
+
+    @Test
+    fun archiveRetriesFailedCleanupAfterRollbackAndSessionDeletion() = runBlocking {
+        fixture { provider, _, space, a, _ ->
+            val dbName = "material-cleanup-" + UUID.randomUUID() + ".db"
+            val db = ElymBotDatabase.open(context, dbName)
+            val base = File(space.privateRoot, "cleanup").apply { mkdirs() }
+            val history = JsonlSessionHistoryStore(File(base, "history"))
+            val assets = PrivateAssetStore(context, space.resolver, File(base, "assets"), space)
+            val results = ToolResultFileStore(File(base, "results"), { db.conversationDao().get(it) != null },
+                trustedDataDirectory = context.applicationContext.applicationInfo.dataDir?.let(::File))
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                seed(db)
+                val archive = SessionMaterialArchive(context, history, assets, results, db)
+                space.selectTree(a, FLAGS)
+                archive.start(scope)
+                history.appendMessage(message("m1", 1, "first"))
+                history.appendMessage(message("m2", 2, "second"))
+                waitUntil { provider.files("对话记录-").values.any { it.contains("\"m2\"") } }
+                val old = provider.files("对话记录-").entries.first { it.value.contains("\"m2\"") }.key
+                provider.deleteFault = 1
+                history.truncateAfter("session", 1)
+                waitUntil { provider.failedDeletes > 0 }
+                waitUntil {
+                    !provider.contains(old) && provider.files("对话记录-").values.any {
+                        it.contains("\"m1\"") && !it.contains("\"m2\"")
+                    }
+                }
+                val current = provider.files("对话记录-").keys.single()
+                provider.deleteFault = 2
+                db.conversationDao().delete(listOf("session"))
+                history.deleteSession("session")
+                waitUntil { provider.failedDeletes >= 2 }
+                waitUntil { !provider.contains(current) }
+            } finally {
+                scope.coroutineContext[Job]?.cancelAndJoin()
+                db.close()
+                context.deleteDatabase(dbName)
+                base.deleteRecursively()
+                val suffix = sha(File(space.privateRoot, "cleanup/assets").absolutePath).take(24)
+                context.getSharedPreferences("asset-names-" + suffix, Context.MODE_PRIVATE).edit().clear().commit()
+            }
+        }
+    }
+
+    @Test
     fun privateAttachmentMovePreservesAllMessageAssociationsAndExternalOriginal() = runBlocking {
         fixture { provider, _, space, a, _ ->
             val dbName = "material-attachment-" + UUID.randomUUID() + ".db"
@@ -590,6 +708,8 @@ class MaterialDocumentStoreTest {
         private var sequence = 0
         var failWrite = false
         var failDelete = false
+        @Volatile var deleteFault = 0
+        @Volatile var failedDeletes = 0
         var failAfterCreate = false
         var failAfterRenameAt = 0
         var onCreated: (() -> Unit)? = null
@@ -609,6 +729,10 @@ class MaterialDocumentStoreTest {
         fun replace(id: String, value: String) { write(id, value) }
         fun touch(id: String, time: Long) { check(docs.getValue(id).file.setLastModified(time)) }
         fun contains(id: String) = id in docs
+        fun name(id: String) = docs.getValue(id).name
+        fun parent(id: String) = docs.getValue(id).parent
+        fun removeExternally(id: String) { docs.remove(id)?.file?.delete() }
+        fun fileIds() = docs.filterValues { it.mime != Document.MIME_TYPE_DIR }.keys.toSet()
         fun relocate(id: String, parent: String) { docs.getValue(id).parent = parent }
         fun setLength(id: String, size: Long) { java.io.RandomAccessFile(docs.getValue(id).file, "rw").use { it.setLength(size) } }
         fun files(prefix: String): Map<String, String> = synchronized(this) {
@@ -682,6 +806,16 @@ class MaterialDocumentStoreTest {
         @Synchronized override fun deleteDocument(documentId: String) {
             if (failDelete) throw IllegalStateException("fixture delete failure")
             docs.remove(documentId)?.file?.delete()
+        }
+        @Synchronized override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+            if (method == "android:deleteDocument" && deleteFault != 0) {
+                val fault = deleteFault
+                deleteFault = 0
+                failedDeletes++
+                if (fault == 1) throw IOException("fixture delete returned false")
+                throw SecurityException("fixture delete denied")
+            }
+            return super.call(method, arg, extras)
         }
     }
 

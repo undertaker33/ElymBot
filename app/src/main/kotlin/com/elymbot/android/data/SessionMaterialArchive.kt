@@ -101,7 +101,7 @@ internal sealed interface SessionArchiveChange {
     data class Append(override val session: String, val category: MaterialCategory, val id: String, val length: Long) : SessionArchiveChange
     data class Attachments(override val session: String, val messageId: String) : SessionArchiveChange
     data class Rebuild(override val session: String, val categories: Set<MaterialCategory>, val retry: Int = 0) : SessionArchiveChange
-    data class Delete(override val session: String) : SessionArchiveChange
+    data class Delete(override val session: String, val retry: Int = 0) : SessionArchiveChange
 }
 
 internal data class SessionArchiveRow(
@@ -245,7 +245,10 @@ internal class SessionMaterialArchive(
                             is SessionArchiveChange.Delete -> ARCHIVE_CATEGORIES
                         }
                     }
-                    val retry = changes.filterIsInstance<SessionArchiveChange.Rebuild>().maxOfOrNull { it.retry } ?: 0
+                    val retry = maxOf(
+                        changes.filterIsInstance<SessionArchiveChange.Rebuild>().maxOfOrNull { it.retry } ?: 0,
+                        changes.filterIsInstance<SessionArchiveChange.Delete>().maxOfOrNull { it.retry } ?: 0,
+                    )
                     val ok = try { processBatch(session, changes) }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { false }
@@ -253,7 +256,9 @@ internal class SessionMaterialArchive(
                     if (!ok && retry < 3 && space.currentTreeForAccess(true) != null) {
                         launch {
                             delay(1_000L shl retry)
-                            queue.trySend(SessionArchiveChange.Rebuild(session, categories, retry + 1))
+                            if (changes.any { it is SessionArchiveChange.Delete }) {
+                                queue.trySend(SessionArchiveChange.Delete(session, retry + 1))
+                            } else queue.trySend(SessionArchiveChange.Rebuild(session, categories, retry + 1))
                         }
                     }
                 }
@@ -272,7 +277,12 @@ internal class SessionMaterialArchive(
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { /* An unavailable provider is retried on the next access change. */ }
         val sessions = sessions()
-        copies.removeMissingSessions(tree) { database.conversationDao().get(it) != null }
+        val missing = copies.removeMissingSessions(tree) { database.conversationDao().get(it) != null }
+        for (session in missing) queue.trySend(SessionArchiveChange.Delete(session))
+        for ((session, category) in copies.retryCleanup(tree)) {
+            if (database.conversationDao().get(session) == null) queue.trySend(SessionArchiveChange.Delete(session))
+            else queue.trySend(SessionArchiveChange.Rebuild(session, setOf(category)))
+        }
         for (session in sessions) queue.trySend(SessionArchiveChange.Rebuild(session.id, ARCHIVE_CATEGORIES))
     }
 
@@ -472,8 +482,11 @@ internal class SessionMaterialArchive(
     private suspend fun processBatch(session: String, changes: List<SessionArchiveChange>): Boolean {
         val tree = space.currentTreeForAccess(write = true) ?: run { lastTree = null; return true }
         if (changes.any { it is SessionArchiveChange.Delete }) {
-            ARCHIVE_CATEGORIES.filter { it != MaterialCategory.ATTACHMENT }.forEach { copies.remove(tree, it, session) }
-            return true
+            var complete = true
+            ARCHIVE_CATEGORIES.filter { it != MaterialCategory.ATTACHMENT }.forEach {
+                complete = copies.remove(tree, it, session) && complete
+            }
+            return complete
         }
         if (database.conversationDao().get(session) == null) return true
         val rebuilds = changes.filterIsInstance<SessionArchiveChange.Rebuild>().flatMapTo(mutableSetOf()) { it.categories }
@@ -503,7 +516,7 @@ internal class SessionMaterialArchive(
         for (category in categories) {
             if (!space.isCurrentTreeAuthorized(tree, write = true)) {
                 lastTree = null
-                return true
+                return false
             }
             if (category == MaterialCategory.ATTACHMENT) {
                 ok = syncAttachments(tree, session, null) && ok
@@ -512,7 +525,7 @@ internal class SessionMaterialArchive(
             val stage = stageFile()
             try {
                 val length = snapshot(session, category, stage, Long.MAX_VALUE)
-                if (stage.length() == 0L) copies.remove(tree, category, session)
+                if (stage.length() == 0L) ok = copies.remove(tree, category, session) && ok
                 else ok = copies.replace(tree, category, session, length, stage) && ok
             } finally { stage.delete() }
         }

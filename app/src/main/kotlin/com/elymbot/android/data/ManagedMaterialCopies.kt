@@ -86,7 +86,8 @@ internal class ManagedMaterialCopies(
                 val old = get(key)
                 val digest = staged.inputStream().use { digest(it, staged.length()) }.first.digest().hex()
                 if (old != null && old.digest == digest && old.size == staged.length() && verifiedDigest(old) != null) {
-                    return@withLock put(key, old.copy(sourceLength = sourceLength, pending = false))
+                    return@withLock put(key, old.copy(sourceLength = sourceLength, pending = false)) &&
+                        drainCleanup(tree, session, category)
                 }
                 var created: Copy? = null
                 var published = false
@@ -131,14 +132,19 @@ internal class ManagedMaterialCopies(
                     if (!documents.registerManagedFile(tree, parents, created.id, category, session)) {
                         throw IOException("Copy identity registration failed")
                     }
-                    if (!put(key, created)) {
-                        if (old != null) put(key, old) else prefs.edit().remove(key).commit()
+                    val edit = prefs.edit().putString(key, created.encode()).remove("temporary/" + token)
+                    if (old != null && old.id != created.id && category != MaterialCategory.ATTACHMENT) {
+                        edit.putString(cleanupKey(old), old.encode())
+                    }
+                    if (!edit.commit()) {
+                        val restore = prefs.edit()
+                        if (old != null) restore.putString(key, old.encode()) else restore.remove(key)
+                        if (old != null) restore.remove(cleanupKey(old))
+                        restore.putString("temporary/" + token, created.encode()).commit()
                         throw IOException("Copy publication failed")
                     }
                     published = true
-                    prefs.edit().remove("temporary/" + token).commit()
-                    if (old != null && old.id != created.id) deleteVerified(old)
-                    true
+                    if (category == MaterialCategory.ATTACHMENT) true else drainCleanup(tree, session, category)
                 } catch (cancelled: CancellationException) {
                     if (!published) withContext(NonCancellable) { created?.let { cleanupPartial(it, staged) } }
                     throw cancelled
@@ -161,44 +167,145 @@ internal class ManagedMaterialCopies(
                 val temp = (value as? String)?.let(::decode) ?: continue
                 if (temp.tree != tree) continue
                 if (temp.id in active) prefs.edit().remove(key).commit()
-                else if (verifiedDigest(temp) != null) {
-                    deleteVerified(temp)
-                    prefs.edit().remove(key).commit()
+                else {
+                    when (deleteVerified(temp)) {
+                        CleanupResult.DELETED, CleanupResult.GONE, CleanupResult.CHANGED -> prefs.edit().remove(key).commit()
+                        CleanupResult.RETRY -> Unit
+                    }
                 }
             }
         }
     }
 
     /** Reauthorization also removes verified JSONL copies of sessions deleted while access was absent. */
-    suspend fun removeMissingSessions(tree: Uri, exists: suspend (String) -> Boolean) = withContext(Dispatchers.IO) {
+    suspend fun removeMissingSessions(tree: Uri, exists: suspend (String) -> Boolean): List<String> = withContext(Dispatchers.IO) {
         lock.withLock {
+            val missing = mutableSetOf<String>()
             for ((key, value) in prefs.all.filterKeys { it.startsWith("copy/") }) {
                 val copy = (value as? String)?.let(::decode) ?: continue
                 if (copy.tree == tree && copy.category != MaterialCategory.ATTACHMENT && !exists(copy.session)) {
-                    deleteVerified(copy)
-                    prefs.edit().remove(key).commit()
+                    missing.add(copy.session)
+                    retire(key, copy)
                 }
             }
+            missing.toList()
         }
     }
 
     /** Deletes only a verified derived copy in the current tree. Changed documents remain untouched. */
-    suspend fun remove(tree: Uri, category: MaterialCategory, session: String) = withContext(Dispatchers.IO) {
+    suspend fun remove(tree: Uri, category: MaterialCategory, session: String): Boolean = withContext(Dispatchers.IO) {
         lock.withLock {
+            if (category == MaterialCategory.ATTACHMENT) return@withLock true
             val key = key(tree, category, session)
-            val old = get(key) ?: return@withLock
-            deleteVerified(old)
-            prefs.edit().remove(key).commit()
+            val old = get(key)
+            if (old != null && !retire(key, old)) return@withLock false
+            drainCleanup(tree, session, category)
         }
     }
 
-    private suspend fun deleteVerified(copy: Copy) {
-        try {
-            if (verifiedDigest(copy) == null || !space.isCurrentTreeAuthorized(copy.tree, write = true)) return
-            if (DocumentsContract.deleteDocument(resolver, uri(copy))) documents.unregisterManagedFile(copy.tree, copy.id)
+    /** Retries only journaled identities in the current tree. No provider-wide scan is performed. */
+    suspend fun retryCleanup(tree: Uri): List<Pair<String, MaterialCategory>> = withContext(Dispatchers.IO) {
+        lock.withLock {
+            drainCleanup(tree)
+            cleanupEntries(tree).map { it.second.session to it.second.category }.distinct()
+        }
+    }
+
+    private fun cleanupKey(copy: Copy): String =
+        "cleanup/" + hash(copy.tree.toString() + "\u0000" + copy.parents.joinToString("\u0000") +
+            "\u0000" + copy.id + "\u0000" + copy.digest)
+
+    /** Moves the active pointer to the durable cleanup journal in one commit. */
+    private fun retire(key: String, copy: Copy): Boolean {
+        if (copy.category == MaterialCategory.ATTACHMENT) return false
+        val ok = prefs.edit().putString(cleanupKey(copy), copy.encode()).remove(key).commit()
+        if (!ok) prefs.edit().putString(key, copy.encode()).remove(cleanupKey(copy)).commit()
+        return ok
+    }
+
+    private fun cleanupEntries(tree: Uri): List<Pair<String, Copy>> =
+        prefs.all.filterKeys { it.startsWith("cleanup/") }.mapNotNull { (key, value) ->
+            (value as? String)?.let(::decode)?.takeIf { it.tree == tree && it.category != MaterialCategory.ATTACHMENT }
+                ?.let { key to it }
+        }
+
+    private suspend fun drainCleanup(tree: Uri, session: String? = null, category: MaterialCategory? = null): Boolean {
+        var complete = true
+        val activeIds = prefs.all.filterKeys { it.startsWith("copy/") }.values.filterIsInstance<String>()
+            .mapNotNull(::decode).filter { it.tree == tree }.mapTo(mutableSetOf()) { it.id }
+        for ((key, old) in cleanupEntries(tree)) {
+            if (session != null && old.session != session || category != null && old.category != category) continue
+            val result = if (old.id in activeIds) CleanupResult.CHANGED else deleteVerified(old)
+            if (result == CleanupResult.RETRY || !prefs.edit().remove(key).commit()) complete = false
+        }
+        return complete
+    }
+
+    private enum class CleanupResult { DELETED, GONE, CHANGED, RETRY }
+    private data class CleanupNode(val name: String, val size: Long?, val modified: Long?)
+
+    /** A failed or incomplete listing is never evidence that a document is gone. */
+    private suspend fun cleanupNode(copy: Copy): Pair<Boolean, CleanupNode?>? {
+        if (!space.isCurrentTreeAuthorized(copy.tree)) return null
+        val parent = documents.inspect(MaterialRef(hash(copy.tree.toString()), copy.parents), 0)
+        if (parent !is MaterialResult.Success || !parent.value.directory) return null
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(copy.tree, copy.parents.last())
+        val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
+        val result = resolver.query(uri, columns, null, null, null)?.use { cursor ->
+            if (cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
+                cursor.extras.getString(DocumentsContract.EXTRA_ERROR) != null) return null
+            var node: CleanupNode? = null
+            while (cursor.moveToNext()) {
+                if (cursor.getString(0) == copy.id) {
+                    node = CleanupNode(cursor.getString(1).orEmpty(), if (cursor.isNull(2)) null else cursor.getLong(2),
+                        if (cursor.isNull(3)) null else cursor.getLong(3))
+                    break
+                }
+            }
+            true to node
+        } ?: return null
+        return result.takeIf { space.isCurrentTreeAuthorized(copy.tree) }
+    }
+
+    private suspend fun deleteVerified(copy: Copy): CleanupResult {
+        return try {
+            if (copy.category == MaterialCategory.ATTACHMENT) return CleanupResult.CHANGED
+            if (!space.isCurrentTreeAuthorized(copy.tree, write = true)) return CleanupResult.RETRY
+            val listed = cleanupNode(copy) ?: return CleanupResult.RETRY
+            val before = listed.second ?: return CleanupResult.GONE
+            if (before.name != copy.name || before.size != null && before.size != copy.size) return CleanupResult.CHANGED
+            val digest = MessageDigest.getInstance("SHA-256")
+            val input = resolver.openInputStream(uri(copy)) ?: return CleanupResult.RETRY
+            val count = input.use {
+                val context = currentCoroutineContext()
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var size = 0L
+                while (true) {
+                    context.ensureActive()
+                    val n = it.read(buffer)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    if (size > copy.size - n) return CleanupResult.CHANGED
+                    digest.update(buffer, 0, n)
+                    size += n
+                }
+                size
+            }
+            val after = cleanupNode(copy) ?: return CleanupResult.RETRY
+            if (after.second == null) return CleanupResult.GONE
+            if (after.second != before) return CleanupResult.RETRY
+            // A short stream can be a provider interruption even when its metadata is unchanged.
+            if (count != copy.size) return CleanupResult.RETRY
+            if (digest.digest().hex() != copy.digest) return CleanupResult.CHANGED
+            if (!space.isCurrentTreeAuthorized(copy.tree, write = true)) return CleanupResult.RETRY
+            if (!DocumentsContract.deleteDocument(resolver, uri(copy))) return CleanupResult.RETRY
+            val verified = cleanupNode(copy) ?: return CleanupResult.RETRY
+            if (verified.second != null) return CleanupResult.RETRY
+            documents.unregisterManagedFile(copy.tree, copy.id)
+            CleanupResult.DELETED
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) { /* Preserve an unverified external document. */ }
+        } catch (_: Exception) { CleanupResult.RETRY }
     }
 
     private suspend fun cleanupPartial(copy: Copy, staged: File) {

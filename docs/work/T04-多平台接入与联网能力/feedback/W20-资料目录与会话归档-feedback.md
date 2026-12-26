@@ -56,4 +56,12 @@
 - 创建临时件或备份原件后失权时，只有确认原件和临时件恢复到原状态才返回 Denied。清理、回滚或身份无法确认时保留 Uncertain，禁止盲目重试。
 - 读取两次执行复核均传递最近一次核验的资料条目。
 - 分页大小下界仅使用实际输出的正文与附件标识。未输出的标准化消息元数据长度不再导致合法页误报 TooLarge。
-- 新增合成夹具用例覆盖创建后失权、备份后失权回滚、清理失败保持不确定、读取最新元数据及精简 JSONL 的字节预算。待集成批次编译和设备执行。
+- 新增合成夹具用例覆盖创建后失权、备份后失权回滚、清理失败保持不确定、读取最新元数据及精简 JSONL 的字节预算。集成批次已在 MuMu 通过创建后取消清理、创建或备份后失权回滚及守卫复核用例。长聊天归档、精确锚点和分页预算通过同一资料仓储定向设备测例。
+
+## 2026-12-26 副本清理恢复返工
+
+- 旧 JSONL 从现行索引移出时，将原树、父链、文档 ID、名称和摘要持久记录为待清理项。新副本发布与旧件登记使用同一次偏好提交。删除失败、授权中断、目录查询不完整或身份无法核实时保留记录。
+- 当前根恢复访问后，只核对待清理的已知文档。完整身份与内容摘要仍匹配时才删除。确认文档消失或外部改写后结束该项清理，外部文件保持原状。附件原件不进入 JSONL 删除队列。
+- 回退和删除的清理失败返回待重试结果，宿主继续按有界次数重试。重启或重新授权时继续处理持久记录。待清理件不会成为现行副本，也不会参与历史读取。
+- MaterialDocumentStoreTest 新增 retiredCopiesSurviveDeleteFailuresAndReauthorization、cleanupPreservesExternallyChangedReplacedAndAttachmentDocuments、archiveRetriesFailedCleanupAfterRollbackAndSessionDeletion。覆盖 provider 删除返回失败或抛异常、重建实例和同根重授权、外部等长改写、同名替换及附件保留。
+- Gemini Helium 增量复审通过。Alpha.3 Debug（版本码 11）在 MuMu Android 15 上三个新增归档清理仪器用例全部通过，另复验 archiveRecoversAfterRevocationRollbackAndExternalSameSizeEdit 通过。覆盖副本删除失败后的重新授权、回滚与会话删除后的清理重试，以及同名替换、外部等长改写与附件原件保留。使用合成 DocumentsProvider 和授权夹具。正式系统目录、切换与撤权见 [W22](W22-资料空间界面-feedback.md#设备与用户验收)。
