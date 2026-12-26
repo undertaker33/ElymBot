@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -199,6 +200,8 @@ internal fun MessageBubble(
     onRetryDelivery: ((String) -> Unit)?,
     readOnlyExternal: Boolean = false,
     popIn: Boolean = false,
+    highlighted: Boolean = false,
+    highlightedRecordId: String? = null,
 ) {
     val reduced = LocalReducedMotion.current
     val density = LocalDensity.current
@@ -288,10 +291,26 @@ internal fun MessageBubble(
         }
         Column(
             Modifier.widthIn(max = 345.dp)
+                .then(if (highlighted) Modifier.testTag("chat_anchor_highlighted_${message.id}") else Modifier)
                 .background(if (onLeft) SurfaceColor else Soft, shape)
-                .then(if (onLeft) Modifier.border(1.dp, Line, shape) else Modifier)
+                .then(
+                    when {
+                        highlighted -> Modifier.border(2.dp, Accent, shape)
+                        onLeft -> Modifier.border(1.dp, Line, shape)
+                        else -> Modifier
+                    },
+                )
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
+            if (highlighted) {
+                Text(
+                    text = stringResource(R.string.ms_original_message_tag),
+                    color = Accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            }
             val displayParts = resolveChatDisplayParts(message)
             val reference = message.reference
             if (reference != null) {
@@ -309,6 +328,9 @@ internal fun MessageBubble(
                     ChatDisplayPartItem(
                         part = part,
                         onLeft = onLeft,
+                        modifier = if (part is ChatDisplayPart.Attachment && highlightedRecordId != null && part.recordId == highlightedRecordId) {
+                            Modifier.testTag("chat_anchor_attachment_$highlightedRecordId").border(2.dp, Accent, RoundedCornerShape(12.dp))
+                        } else Modifier,
                     )
                 }
             } else if (message.status == MessageStatus.Waiting) {

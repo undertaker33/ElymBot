@@ -51,6 +51,7 @@ internal fun SettingsPage(
     backgroundNeedsAttention: Boolean = false,
     onToolPermissions: (() -> Unit)? = null,
     onCacheSettings: (() -> Unit)? = null,
+    onMaterialSpace: () -> Unit = {},
 ) {
     var editing by remember { mutableStateOf(false) }
     var appearanceOpen by remember { mutableStateOf(false) }
@@ -72,13 +73,6 @@ internal fun SettingsPage(
     }
     val mediaSpace by remember(model.service) { model.service.mediaSpace }
         .collectAsStateWithLifecycle(initialValue = MediaSpaceUiState())
-    val mediaSpaceController = rememberMediaSpaceSettingsController(
-        service = model.service,
-        current = current,
-    )
-    LaunchedEffect(mediaSpaceController, mediaSpace) {
-        mediaSpaceController.onStateChanged(mediaSpace)
-    }
     val browseScroll = rememberScrollState()
     PrimaryPage(
         R.string.elym_settings, current, footerClearance,
@@ -128,20 +122,20 @@ internal fun SettingsPage(
                         ),
                     )
                 }
-                val mediaSpaceUnavailable = mediaSpace.configured && !mediaSpace.available && !mediaSpaceController.isBusy
+                val mediaSpaceUnavailable = mediaSpace.configured && !mediaSpace.available
                 add(
                     SettingsEntry(
                         title = stringResource(R.string.media_space_title),
                         icon = R.drawable.elym_box,
-                        valueLabel = mediaSpaceSummaryLabel(mediaSpace, mediaSpaceController.isBusy),
+                        valueLabel = mediaSpaceSummaryLabel(mediaSpace),
                         badgeDot = mediaSpaceUnavailable,
                         badgeDotDescription = if (mediaSpaceUnavailable) {
                             stringResource(R.string.media_space_unavailable_badge)
                         } else {
                             null
                         },
-                        enabled = current && !mediaSpaceController.isBusy,
-                        onClick = { mediaSpaceController.onEntryClick(mediaSpace, current) },
+                        enabled = current,
+                        onClick = onMaterialSpace,
                     ),
                 )
                 if (onBackgroundSettings != null) {
@@ -291,11 +285,6 @@ internal fun SettingsPage(
             }, primary = true, enabled = edited.values.all { it.isNotBlank() })
         }
     }
-    MediaSpaceSettingsOverlays(
-        state = mediaSpace,
-        controller = mediaSpaceController,
-        current = current,
-    )
 }
 
 private val AppearanceMode.label: Int

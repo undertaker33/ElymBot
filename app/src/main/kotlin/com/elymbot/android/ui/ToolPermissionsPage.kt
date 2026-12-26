@@ -66,10 +66,10 @@ private val PermissionTarget.icon get() = when (this) {
 }
 
 private val ToolPermissionCatalogItem.icon get() = when (toolId) {
-    "core.read_file", "core.tool_result_read",
+    "core.tool_result_read",
     "core.material_list", "core.material_read", "core.material_create",
     "core.material_modify", "core.material_move", "core.material_delete" -> R.drawable.elym_box
-    "core.glob", "core.grep", "core.material_search", "web_search", "web_fetch", "web_extract" -> R.drawable.elym_search
+    "core.material_search", "web_search", "web_fetch", "web_extract" -> R.drawable.elym_search
     "core.history-read", "core.ask_user_question" -> R.drawable.elym_chat
     "elymbot.current-time", "elymbot.scheduled-tasks" -> R.drawable.elym_clock
     else -> if (accountScope != null) R.drawable.elym_platform else R.drawable.elym_plugin
@@ -78,9 +78,6 @@ private val ToolPermissionCatalogItem.icon get() = when (toolId) {
 @Composable
 private fun ToolPermissionCatalogItem.displayName(): String {
     val label = when (toolId) {
-        "core.read_file" -> R.string.tp_read
-        "core.glob" -> R.string.tp_glob
-        "core.grep" -> R.string.tp_grep
         "core.history-read" -> R.string.tp_history
         "core.tool_result_read" -> R.string.tp_result
         "core.material_list" -> R.string.ms_tool_list

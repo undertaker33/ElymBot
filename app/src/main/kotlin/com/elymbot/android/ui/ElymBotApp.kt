@@ -67,6 +67,7 @@ import com.elymbot.android.runtime.background.ForegroundServiceObservation
 import com.elymbot.android.runtime.background.PlatformNotificationRouteRequest
 import com.elymbot.android.runtime.background.PlatformNotificationSessionRoute
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,6 +76,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal class ElymBotViewModel(val service: ElymBotUiService) : ViewModel() {
     var issue by mutableStateOf<UiIssue?>(null)
@@ -113,6 +116,7 @@ internal enum class Page(val title: Int, val icon: Int) {
     Settings(R.string.elym_settings, R.drawable.elym_settings),
     ToolPermissions(R.string.tp_title, R.drawable.elym_lock),
     CacheSettings(R.string.cache_title, R.drawable.elym_box),
+    MaterialSpace(R.string.media_space_title, R.drawable.elym_box),
     BackgroundSettings(R.string.elym_bg_settings_title, R.drawable.elym_lock),
     About(R.string.elym_about, R.drawable.elym_settings),
     Faq(R.string.elym_faq, R.drawable.elym_info),
@@ -289,14 +293,16 @@ internal data class Destination(
     val backPages: List<Page> = emptyList(),
     val rulesEntry: Int = 0,
     val tools: Boolean = false,
+    val anchorMessageId: String? = null,
+    val anchorRecordId: String? = null,
 ) {
     val depth: Int
         get() {
             val sessionsDepth = if (mainId == null) 1 else 2
             return when (page) {
-                Page.Chat -> if (sessionId == null) 1 else sessionsDepth + 1
+                Page.Chat -> if (backPages.isNotEmpty()) 1 + backPages.size else if (sessionId == null) 1 else sessionsDepth + 1
                 Page.Sessions -> sessionsDepth
-                Page.ToolPermissions, Page.CacheSettings, Page.About, Page.Faq -> 1
+                Page.ToolPermissions, Page.CacheSettings, Page.MaterialSpace, Page.About, Page.Faq -> 1
                 Page.BackgroundSettings -> 1 + backPages.size
                 Page.Diagnostics -> if (backPages.isEmpty()) 2 else 1 + backPages.size
                 Page.Models, Page.Plugins -> if (backPages.isEmpty()) 0 else 1 + backPages.size
@@ -317,7 +323,8 @@ internal data class Destination(
         (if (pluginPublisherId != null) ":$pluginPublisherId" else "") +
         (if (taskId != null) ":$taskId" else "") +
         (if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")) +
-        (if (page == Page.QqRules) ":$rulesEntry:$tools" else "")
+        (if (page == Page.QqRules) ":$rulesEntry:$tools" else "") +
+        (if (anchorMessageId != null) ":anchor=$anchorMessageId:${anchorRecordId.orEmpty()}" else "")
 
     fun back(): Destination = when (page) {
         Page.Bot, Page.Wechat -> if (backPages.lastOrNull() == Page.PluginDetail) {
@@ -337,7 +344,7 @@ internal data class Destination(
         else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
             Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
             Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
-            Page.ToolPermissions, Page.CacheSettings, Page.About, Page.Faq, Page.BackgroundSettings -> Destination(Page.Settings)
+            Page.ToolPermissions, Page.CacheSettings, Page.MaterialSpace, Page.About, Page.Faq, Page.BackgroundSettings -> Destination(Page.Settings)
             Page.Diagnostics -> Destination(Page.Faq)
             Page.Qq -> Destination(Page.Platform)
             Page.ScheduledTasks -> Destination(Page.Chat, mainId = mainId)
@@ -354,15 +361,20 @@ internal data class Destination(
                     Page.ScheduledTaskDetail -> listOf(destination.taskId.orEmpty())
                     else -> emptyList()
                 }
-                // An empty entry separates publisher metadata from the saved back stack.
-                val publisher = destination.pluginPublisherId?.let { listOf("", it) }.orEmpty()
+                // An empty entry separates publisher or anchor metadata from the saved back stack.
+                val metadata = when {
+                    destination.pluginPublisherId != null -> listOf("", destination.pluginPublisherId)
+                    destination.page == Page.Chat && destination.anchorMessageId != null ->
+                        listOf("", destination.anchorMessageId, destination.anchorRecordId.orEmpty())
+                    else -> emptyList()
+                }
                 listOf(
                     destination.page.name,
                     destination.mainId.orEmpty(),
                     destination.ownerId.orEmpty(),
                     destination.sessionId.orEmpty(),
                     destination.title,
-                ) + itemId + destination.backPages.map(Page::name) + publisher
+                ) + itemId + destination.backPages.map(Page::name) + metadata
             },
             restore = { saved ->
                 val page = saved[0]
@@ -380,6 +392,8 @@ internal data class Destination(
                 val savedTail = saved.drop(if (hasItemId) 6 else 5)
                 val backPages = savedTail.takeWhile { it.isNotEmpty() }
                 val pluginPublisherId = savedTail.getOrNull(backPages.size + 1)?.takeIf { isPluginDetail && it.isNotEmpty() }
+                val anchorMessageId = savedTail.getOrNull(backPages.size + 1)?.takeIf { restoredPage == Page.Chat && it.isNotEmpty() }
+                val anchorRecordId = savedTail.getOrNull(backPages.size + 2)?.takeIf { restoredPage == Page.Chat && it.isNotEmpty() }
                 // Earlier versions opened configuration over the current chat.
                 val target = if (restoredPage == Page.Models && (main.isNotEmpty() || session.isNotEmpty())) Page.Chat else restoredPage
                 Destination(
@@ -393,6 +407,8 @@ internal data class Destination(
                     taskId = taskId,
                     tools = savedTools == true,
                     backPages = backPages.map(Page::valueOf),
+                    anchorMessageId = anchorMessageId,
+                    anchorRecordId = anchorRecordId,
                 )
             },
         )
@@ -567,9 +583,30 @@ internal fun ElymBotApp(
     val backGesture = rememberPageBackGesture(canNavigateBack, reducedMotion) { back() }
 
     val visibleChatId = destination.displayedChatId
-    LifecycleStartEffect(visibleChatId) {
-        model.perform { service.setViewedConversation(visibleChatId) }
-        onStopOrDispose { model.perform { service.setViewedConversation(null) } }
+    val viewedAnchor = destination.anchorMessageId
+    val viewedLock = remember { Mutex() }
+    var anchorAvailable by remember(visibleChatId, viewedAnchor, destination.anchorRecordId) { mutableStateOf<Boolean?>(null) }
+    LifecycleStartEffect(Triple(visibleChatId, viewedAnchor, destination.anchorRecordId)) {
+        val job = mediaRefreshScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                viewedLock.withLock {
+                    if (visibleChatId != null && viewedAnchor != null) {
+                        anchorAvailable = service.setViewedConversationAtMessage(visibleChatId, viewedAnchor)
+                    } else {
+                        service.setViewedConversation(visibleChatId)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (viewedAnchor != null) anchorAvailable = false
+            }
+        }
+        onStopOrDispose {
+            job.cancel()
+            anchorAvailable = null
+            model.perform { viewedLock.withLock { service.setViewedConversation(null) } }
+        }
     }
 
     val pendingNotification by key(pendingNotificationRoute) {
@@ -620,7 +657,14 @@ internal fun ElymBotApp(
     }
     LaunchedEffect(mainId, destination.page, destination.sessionId) {
         if (mainId != null && destination.page == Page.Chat && destination.sessionId == mainId) {
-            destination = Destination(page = Page.Chat, mainId = mainId, transition = destination.transition)
+            destination = Destination(
+                page = Page.Chat,
+                mainId = mainId,
+                transition = destination.transition,
+                backPages = destination.backPages,
+                anchorMessageId = destination.anchorMessageId,
+                anchorRecordId = destination.anchorRecordId,
+            )
         }
     }
 
@@ -749,6 +793,7 @@ internal fun ElymBotApp(
                                     hasAppUpdate = availableUpdate != null,
                                     onToolPermissions = { if (current) navigate(Destination(Page.ToolPermissions)) },
                                     onCacheSettings = { if (current) navigate(Destination(Page.CacheSettings)) },
+                                    onMaterialSpace = { if (current) navigate(Destination(Page.MaterialSpace)) },
                                     onBackgroundSettings = {
                                         if (current) navigate(Destination(Page.BackgroundSettings))
                                     },
@@ -800,6 +845,62 @@ internal fun ElymBotApp(
                                 }
                             }
                             Page.CacheSettings -> CacheSettingsPage(backFromScreen)
+                            Page.MaterialSpace -> stateHolder.SaveableStateProvider(screen.key) {
+                                MaterialSpacePage(
+                                    model = model,
+                                    current = current,
+                                    back = backFromScreen,
+                                    onOpenSessionMessage = { targetSessionId, messageId, recordId ->
+                                        val originKey = screen.key
+                                        val ownerId = try {
+                                            service.resolveSessionOwner(targetSessionId)
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (_: Exception) {
+                                            null
+                                        }?.takeIf { it.isNotBlank() }
+                                        val activeMainId = currentMainId ?: try {
+                                            service.mainSession.firstOrNull()?.id
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                        val isMainSession = activeMainId != null && targetSessionId == activeMainId
+                                        val personaExists = if (isMainSession) {
+                                            currentActivePersona != null
+                                        } else {
+                                            ownerId != null && currentPersonas.any { it.id == ownerId }
+                                        }
+                                        currentCoroutineContext().ensureActive()
+                                        if (destination.key != originKey) return@MaterialSpacePage false
+                                        if (ownerId != null && personaExists) {
+                                            val next = if (isMainSession) {
+                                                Destination(
+                                                    page = Page.Chat,
+                                                    mainId = targetSessionId,
+                                                    backPages = listOf(Page.MaterialSpace),
+                                                    anchorMessageId = messageId,
+                                                    anchorRecordId = recordId,
+                                                )
+                                            } else {
+                                                Destination(
+                                                    page = Page.Chat,
+                                                    ownerId = ownerId,
+                                                    sessionId = targetSessionId,
+                                                    backPages = listOf(Page.MaterialSpace),
+                                                    anchorMessageId = messageId,
+                                                    anchorRecordId = recordId,
+                                                )
+                                            }
+                                            navigate(next)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                )
+                            }
                             Page.About -> AboutPage(
                                 backFromScreen, appUpdate,
                                 onCheckForUpdate = {
@@ -1218,6 +1319,14 @@ internal fun ElymBotApp(
                                         onOpenTasks = if (screen.sessionId == null && id == mainId && tasksAvailable) {
                                             { if (current) navigate(Destination(Page.ScheduledTasks, mainId = id)) }
                                         } else null,
+                                        anchorMessageId = screen.anchorMessageId,
+                                        anchorRecordId = screen.anchorRecordId,
+                                        anchorAvailable = if (current) anchorAvailable else null,
+                                        onClearAnchor = {
+                                            if (current && destination.key == screen.key) {
+                                                destination = destination.copy(anchorMessageId = null, anchorRecordId = null)
+                                            }
+                                        },
                                     )
                                 }
                             }
@@ -1231,7 +1340,7 @@ internal fun ElymBotApp(
             var selectedRoot by remember {
                 mutableStateOf(
                     destination.page.takeIf { destination.depth == 0 } ?: when (destination.page) {
-                        Page.ToolPermissions, Page.CacheSettings, Page.About, Page.Faq, Page.Diagnostics -> Page.Settings
+                        Page.ToolPermissions, Page.CacheSettings, Page.MaterialSpace, Page.About, Page.Faq, Page.Diagnostics -> Page.Settings
                         Page.BackgroundSettings -> when (destination.backPages.firstOrNull()) {
                             Page.AppSetup -> Page.Gallery
                             else -> Page.Settings

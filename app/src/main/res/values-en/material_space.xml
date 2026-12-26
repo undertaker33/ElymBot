@@ -7,6 +7,8 @@
     <string name="ms_recent_opened">Recent</string>
     <string name="ms_search_hint">Search media space</string>
     <string name="ms_search_empty">No matching items</string>
+    <string name="ms_partial_empty">No matches in loaded folders yet</string>
+    <string name="ms_searching">Searching…</string>
     <string name="ms_empty_files">No files</string>
     <string name="ms_empty_sessions">No sessions</string>
     <string name="ms_empty_attachments">No attachments</string>
@@ -68,6 +70,7 @@
     <string name="ms_previous_page">Previous page</string>
     <string name="ms_next_page">Next page</string>
     <string name="ms_load_more">Load more</string>
+    <string name="ms_latest">Go to latest message</string>
     <string name="ms_audio_play">Play</string>
     <string name="ms_audio_pause">Pause</string>
     <string name="ms_audio_unavailable">Audio playback unavailable</string>
@@ -91,6 +94,7 @@
     <string name="ms_confirm_move_title">Move file</string>
     <string name="ms_confirm_move_attachment_message">The original will be verified and message references updated.</string>
     <string name="ms_confirm_move_file_message">Move \"%1$s\" to \"%2$s\".</string>
+    <string name="ms_move_attachment_source">Source conversation %1$s · Original message %2$s</string>
     <string name="ms_toast_created">Created</string>
     <string name="ms_toast_saved">Saved</string>
     <string name="ms_toast_saved_workspace">Saved to workspace</string>

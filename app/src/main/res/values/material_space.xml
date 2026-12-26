@@ -8,6 +8,8 @@
     <string name="ms_recent_opened">最近打开</string>
     <string name="ms_search_hint">搜索资料空间</string>
     <string name="ms_search_empty">没有匹配的资料</string>
+    <string name="ms_partial_empty">已加载范围内暂无匹配</string>
+    <string name="ms_searching">正在查找…</string>
     <string name="ms_empty_files">暂无文件</string>
     <string name="ms_empty_sessions">暂无会话</string>
     <string name="ms_empty_attachments">暂无附件</string>
@@ -68,6 +70,7 @@
     <string name="ms_previous_page">上一页</string>
     <string name="ms_next_page">下一页</string>
     <string name="ms_load_more">继续加载</string>
+    <string name="ms_latest">回到最新消息</string>
     <string name="ms_audio_play">播放</string>
     <string name="ms_audio_pause">暂停</string>
     <string name="ms_audio_unavailable">音频无法播放</string>
@@ -91,6 +94,7 @@
     <string name="ms_confirm_move_title">移动文件</string>
     <string name="ms_confirm_move_attachment_message">移动后将核对原件并更新消息关联。</string>
     <string name="ms_confirm_move_file_message">将「%1$s」移动到「%2$s」。</string>
+    <string name="ms_move_attachment_source">来源会话 %1$s · 原消息 %2$s</string>
     <string name="ms_toast_created">已创建</string>
     <string name="ms_toast_saved">已保存</string>
     <string name="ms_toast_saved_workspace">已保存至工作区</string>

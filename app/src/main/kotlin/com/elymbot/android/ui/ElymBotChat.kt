@@ -32,6 +32,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -52,9 +53,19 @@ import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal enum class ChatAnchorStatus {
+    IDLE,
+    LOCATING,
+    FOUND,
+    NOT_FOUND,
+}
 
 @Composable
 internal fun ChatPage(
@@ -71,6 +82,10 @@ internal fun ChatPage(
     onDelete: () -> Unit,
     onRename: (String) -> Unit,
     onOpenTasks: (() -> Unit)? = null,
+    anchorMessageId: String? = null,
+    anchorRecordId: String? = null,
+    anchorAvailable: Boolean? = null,
+    onClearAnchor: () -> Unit = {},
 ) {
     val service = model.service
     val reduced = LocalReducedMotion.current
@@ -91,6 +106,8 @@ internal fun ChatPage(
     val commandNames by service.commandNames.collectAsStateWithLifecycle(emptyMap())
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    var loadingLatest by remember(id) { mutableStateOf(false) }
+    var latestFailed by remember(id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var chooseSessions by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }
@@ -146,7 +163,29 @@ internal fun ChatPage(
             zoneId = timeZoneId,
         )
     }
-    var follow by remember(id) { mutableStateOf(true) }
+    var follow by remember(id, anchorMessageId) { mutableStateOf(anchorMessageId == null) }
+    var anchorStatus by remember(id, anchorMessageId, anchorRecordId) {
+        mutableStateOf(if (anchorMessageId != null) ChatAnchorStatus.LOCATING else ChatAnchorStatus.IDLE)
+    }
+    var highlightedMessageId by remember(id, anchorMessageId, anchorRecordId) { mutableStateOf<String?>(null) }
+    var anchorWindowReady by remember(id, anchorMessageId, anchorRecordId) { mutableStateOf(false) }
+    LaunchedEffect(current, id, anchorMessageId, anchorRecordId, anchorAvailable) {
+        if (!current || anchorMessageId == null) return@LaunchedEffect
+        when (anchorAvailable) {
+            true -> {
+                anchorStatus = ChatAnchorStatus.LOCATING
+                anchorWindowReady = true
+            }
+            false -> {
+                anchorWindowReady = false
+                anchorStatus = ChatAnchorStatus.NOT_FOUND
+            }
+            null -> {
+                anchorWindowReady = false
+                anchorStatus = ChatAnchorStatus.LOCATING
+            }
+        }
+    }
     var pendingSendScrollBySession by remember { mutableStateOf<Map<String, SentDraft>>(emptyMap()) }
     val pendingSendScroll = pendingSendScrollBySession[id]
     val pending = conversation.pendingDeliveries
@@ -618,12 +657,70 @@ internal fun ChatPage(
             }
         }
         HorizontalDivider(color = Line.copy(alpha = 0.7f))
+        if (conversation.hasNewerMessages) {
+            Action(
+                label = stringResource(if (latestFailed) R.string.elym_retry else R.string.ms_latest),
+                enabled = !loadingLatest && anchorStatus != ChatAnchorStatus.LOCATING,
+                onClick = {
+                    coroutineScope.launch {
+                        loadingLatest = true
+                        latestFailed = false
+                        try {
+                            service.loadLatestMessages(id)
+                            follow = true
+                            onClearAnchor()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            latestFailed = true
+                        } finally {
+                            loadingLatest = false
+                        }
+                    }
+                },
+            )
+        }
+        if (anchorStatus == ChatAnchorStatus.LOCATING || anchorStatus == ChatAnchorStatus.NOT_FOUND) {
+            val notFound = anchorStatus == ChatAnchorStatus.NOT_FOUND
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .testTag(if (notFound) "chat_anchor_not_found_banner" else "chat_anchor_locating_banner"),
+                shape = RoundedCornerShape(14.dp),
+                color = if (notFound) ElymColors.warningBackground else Soft,
+                border = BorderStroke(1.dp, if (notFound) ElymColors.warning.copy(alpha = 0.35f) else Line),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (notFound) R.string.ms_chat_anchor_not_found else R.string.ms_chat_anchor_loading,
+                        ),
+                        color = if (notFound) ElymColors.warning else Accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (notFound) {
+                        RoundAction(
+                            icon = R.drawable.elym_close,
+                            label = stringResource(R.string.elym_close),
+                            onClick = { anchorStatus = ChatAnchorStatus.IDLE },
+                        )
+                    }
+                }
+            }
+        }
         FloatingComposerLayout(Modifier.weight(1f).fillMaxWidth().then(LocalPageBodyMotion.current), timeline = { bottomPadding ->
             if (!loaded) {
                 Box(Modifier.fillMaxSize())
             } else {
                 val list = rememberLazyListState(
-                    initialFirstVisibleItemIndex = itemCount.coerceAtLeast(0),
+                    initialFirstVisibleItemIndex = if (anchorMessageId != null) 0 else itemCount.coerceAtLeast(0),
                 )
                 val currentMessageIds = remember(conversation.messages) { conversation.messages.map(ChatMessage::id) }
                 val scrollState = remember(id) { ChatScrollAnchorState() }
@@ -631,6 +728,9 @@ internal fun ChatPage(
                 var userDragging by remember(id) { mutableStateOf(false) }
                 var anchorRestorePending by remember(id) { mutableStateOf(false) }
                 var loadingOlderMessages by remember(id) { mutableStateOf(false) }
+                var loadingNewerMessages by remember(id) { mutableStateOf(false) }
+                var newerLoadFailed by remember(id) { mutableStateOf(false) }
+                var newerRetry by remember(id) { mutableIntStateOf(0) }
                 var topOverscrollSignal by remember(id) { mutableIntStateOf(0) }
                 val currentState = rememberUpdatedState(current)
                 val hasOlderMessagesState = rememberUpdatedState(conversation.hasOlderMessages)
@@ -669,7 +769,28 @@ internal fun ChatPage(
                 }
                 LaunchedEffect(list) {
                     snapshotFlow { list.isScrollInProgress to !list.canScrollForward }.collect { (scrolling, atEnd) ->
-                        if (scrolling) follow = atEnd
+                        if (scrolling) follow = atEnd && !conversation.hasNewerMessages
+                    }
+                }
+                LaunchedEffect(list, conversation.hasNewerMessages, current, anchorStatus) {
+                    if (!current || !conversation.hasNewerMessages || anchorStatus == ChatAnchorStatus.LOCATING) return@LaunchedEffect
+                    follow = false
+                    var handledRetry = newerRetry
+                    snapshotFlow { (list.isScrollInProgress && !list.canScrollForward) to newerRetry }.collect { (atEnd, retry) ->
+                        val requestedRetry = retry != handledRetry
+                        if ((!atEnd && !requestedRetry) || loadingNewerMessages || loadingOlderMessages) return@collect
+                        handledRetry = retry
+                        loadingNewerMessages = true
+                        newerLoadFailed = false
+                        try {
+                            service.loadNewerMessages(id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            newerLoadFailed = true
+                        } finally {
+                            loadingNewerMessages = false
+                        }
                     }
                 }
                 LaunchedEffect(list, scrollState) {
@@ -704,8 +825,8 @@ internal fun ChatPage(
                         userDragging = false
                     }
                 }
-                LaunchedEffect(current, currentMessageIds, last?.id, last?.text, last?.parts, last?.reference, tailItemCount, revealedSend, bottomPadding) {
-                    if (!current) return@LaunchedEffect
+                LaunchedEffect(current, currentMessageIds, last?.id, last?.text, last?.parts, last?.reference, tailItemCount, revealedSend, bottomPadding, anchorStatus) {
+                    if (!current || anchorStatus == ChatAnchorStatus.LOCATING) return@LaunchedEffect
                     val hasRevealedSend = revealedSend != null && pendingSendScroll == revealedSend
                     try {
                         executeChatScrollAction(
@@ -730,10 +851,33 @@ internal fun ChatPage(
                         anchorRestorePending = scrollState.pendingAnchor != null
                     }
                 }
+                val latestMessageIds = rememberUpdatedState(currentMessageIds)
+                val latestMessages = rememberUpdatedState(conversation.messages)
+                LaunchedEffect(current, loaded, anchorMessageId, anchorStatus, anchorWindowReady) {
+                    val targetId = anchorMessageId ?: return@LaunchedEffect
+                    if (!current || !loaded || !anchorWindowReady || anchorStatus != ChatAnchorStatus.LOCATING) return@LaunchedEffect
+                    val ids = withTimeoutOrNull(5_000L) {
+                        snapshotFlow { latestMessageIds.value }.first { targetId in it }
+                    }
+                    val targetIndex = ids?.indexOf(targetId) ?: -1
+                    val recordExists = anchorRecordId == null || anchorRecordId == targetId ||
+                        latestMessages.value.getOrNull(targetIndex)?.parts?.any {
+                            it is ChatDisplayPart.Attachment && it.recordId == anchorRecordId
+                        } == true
+                    if (targetIndex >= 0 && recordExists) {
+                        follow = false
+                        scrollState.clearPendingAnchor()
+                        highlightedMessageId = targetId
+                        anchorStatus = ChatAnchorStatus.FOUND
+                        list.scrollToItem(targetIndex)
+                    } else {
+                        anchorStatus = ChatAnchorStatus.NOT_FOUND
+                    }
+                }
                 LaunchedEffect(id, list, paginationState) {
                     snapshotFlow {
                         ChatPaginationObservation(
-                            current = currentState.value,
+                            current = currentState.value && anchorStatus != ChatAnchorStatus.LOCATING,
                             hasOlderMessages = hasOlderMessagesState.value,
                             oldestMessageId = oldestMessageIdState.value,
                             firstLaidOutVisibleIndex = list.layoutInfo.visibleItemsInfo.firstOrNull()?.index,
@@ -742,7 +886,7 @@ internal fun ChatPage(
                             isUserDragging = userDragging,
                             hasPendingAnchor = anchorRestorePending,
                             hasPendingSendScroll = hasPendingSendScrollState.value,
-                            isLoading = loadingOlderMessages,
+                            isLoading = loadingOlderMessages || loadingNewerMessages,
                             topOverscrollSignal = topOverscrollSignal,
                         )
                     }.collect { observation ->
@@ -807,12 +951,17 @@ internal fun ChatPage(
                                     } else null,
                                     readOnlyExternal = conversation.readOnly,
                                     popIn = message.id in popInIds,
+                                    highlighted = message.id == highlightedMessageId,
+                                    highlightedRecordId = anchorRecordId.takeIf { message.id == highlightedMessageId },
                                 )
                                 if (current && !message.assistant && (main || conversation.readOnly)) {
                                     ManualReplyEntry(service, id, message.id) { manualReply = it }
                                 }
                             }
                         }
+                    }
+                    if (newerLoadFailed) item(key = "retry-newer") {
+                        Action(label = stringResource(R.string.elym_retry), onClick = { newerRetry++ })
                     }
                     items(receipts, key = { "detached:${it.id}" }) { receipt ->
                         val status = if (receipt.status == ChatDeliveryStatus.Sending) ChatDeliveryStatus.Unknown else receipt.status
@@ -958,7 +1107,12 @@ internal fun ChatPage(
         !menu && !chooseSessions && !rename && !delete && !showCheckpoints && !showMissingMainModel &&
         taskIssue == null && mediaInputFeedback == null
     ) {
-        PlatformActionPrompt(model, id)
+        val pendingFileOps by remember(service) { service.fileOperationConfirmations }.collectAsStateWithLifecycle()
+        if (pendingFileOps.any { it.sessionId == id }) {
+            FileOperationPrompt(model, id)
+        } else {
+            PlatformActionPrompt(model, id)
+        }
     }
 
     if (writable && showMissingMainModel) ElymDialog(

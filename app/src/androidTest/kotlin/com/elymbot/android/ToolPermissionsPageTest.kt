@@ -14,6 +14,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import com.elymbot.android.data.*
 import com.elymbot.android.ui.ElymBotTheme
+import com.elymbot.android.ui.ElymBotUiService
+import com.elymbot.android.ui.ElymBotViewModel
 import com.elymbot.android.ui.ToolPermissionsPage
 import com.elymbot.android.ui.PermissionTarget
 import com.elymbot.android.ui.PlatformAccountUiState
@@ -27,6 +29,7 @@ import com.elymbot.core.contract.PluginToolAvailability
 import com.elymbot.core.contract.ToolScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -83,69 +86,92 @@ class ToolPermissionsPageTest {
     }
 
     @Test
-    fun fileToolLimitsDependOnSourceAndRespondToStoredChanges() {
-        val tool = AppToolPermissionMatrix.builtInCatalog().single { it.toolId == "core.read_file" }
-        val catalog = MutableStateFlow(emptyList<ToolPermissionCatalogItem>())
+    fun materialChoicesSavePerSourceAndFollowExternalUpdatesOnNarrowScreen() {
+        val catalog = MutableStateFlow(AppToolPermissionMatrix.builtInCatalog().filter {
+            it.toolId in setOf("core.material_read", "core.material_modify")
+        })
         val settings = MutableStateFlow(emptyMap<ToolPermissionKey, ToolPermissionLevel>())
-        val activity = compose.activity
+        val wechat = ToolPermissionSourceSnapshot("wechat", "install-w", "account-w", "owner-w", 1)
+        val qq = ToolPermissionSourceSnapshot("qq", "install-q", "account-q", "owner-q", 1)
+        val sources = MutableStateFlow(mapOf("wechat" to wechat, "qq" to qq))
+        val platformWrites = mutableListOf<Triple<ToolPermissionKey, ToolPermissionLevel, ToolPermissionSourceSnapshot>>()
+        val account = PlatformAccountUiState(
+            ToolInstallationIdentity("qq", "install-q"), "account-q",
+            PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account-q"),
+            PlatformCapabilities(accountTypes = PlatformAccountType.entries.toSet()), null, "owner-q",
+        )
         compose.activityRule.scenario.onActivity { host ->
+            val origin = (host.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override val toolPermissionSourceSnapshots = sources
+                override suspend fun setPlatformToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel, source: ToolPermissionSourceSnapshot) {
+                    platformWrites += Triple(key, level, source)
+                    settings.value = settings.value + (key to level)
+                }
+            }
             host.setContent {
-                ElymBotTheme(dark = false) {
+                val model = androidx.compose.runtime.remember { ElymBotViewModel(service) }
+                ElymBotTheme(dark = false, reducedMotion = true) {
                     CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.6f)) {
                         Box(Modifier.width(300.dp)) {
-                            ToolPermissionsPage(catalog, settings, { key, level ->
-                                settings.value = settings.value + (key to level)
-                            }, {}, installed = setOf("wechat", "scheduled-tasks"), wechatActive = true, wechatOnline = true)
+                            ToolPermissionsPage(catalog, settings, { key, level -> settings.value = settings.value + (key to level) }, {},
+                                installed = setOf("wechat", "qq", "scheduled-tasks"), account = account, model = model,
+                                qqActive = true, qqOnline = true, wechatActive = true, wechatOnline = true)
                         }
                     }
                 }
             }
         }
-        compose.onNodeWithText(label(R.string.tp_empty)).assertExists()
-        compose.runOnIdle { catalog.value = listOf(tool) }
-        fun open(id: Int) {
-            compose.onNodeWithText(label(id)).performScrollTo().performClick()
-            if (id == R.string.tp_main || id == R.string.tp_wechat) {
-                compose.onNodeWithText(label(R.string.tp_read)).performScrollTo().performClick()
-            }
-        }
-        fun back() = compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        fun openTool() = compose.onNodeWithText(label(R.string.ms_tool_modify)).performScrollTo().performClick()
         fun choice(source: Int, level: Int) = compose.onNodeWithContentDescription(
-            activity.getString(R.string.tp_choice, label(source), label(level)),
+            compose.activity.getString(R.string.tp_choice, label(source), label(level)),
         )
-        open(R.string.tp_main)
-        choice(R.string.tp_main, R.string.tp_allow).assertIsSelected()
-        val main = ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN)
-        val legacy = ToolPermissionKey(tool.toolId, ToolPermissionSource.PLATFORM_OWNER)
-        compose.runOnIdle {
-            settings.value = mapOf(main to ToolPermissionLevel.SESSION_ONLY, legacy to ToolPermissionLevel.DENY)
-        }
-        choice(R.string.tp_main, R.string.tp_session).assertIsSelected()
-        choice(R.string.tp_main, R.string.tp_session).performScrollTo().performClick()
+        fun back() = compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        compose.onNodeWithText(label(R.string.tp_main)).performScrollTo().performClick()
+        openTool()
+        choice(R.string.tp_main, R.string.ms_perm_ask).assertIsSelected()
+        choice(R.string.tp_main, R.string.ms_perm_allow).performClick()
+        val main = ToolPermissionKey("core.material_modify", ToolPermissionSource.APP_MAIN)
+        compose.runOnIdle { assertEquals(ToolPermissionLevel.ALLOW, settings.value[main]) }
+        compose.runOnIdle { settings.value = mapOf(main to ToolPermissionLevel.DENY) }
+        openTool()
+        choice(R.string.tp_main, R.string.tp_deny).assertIsSelected()
+        choice(R.string.tp_main, R.string.ms_perm_ask).performClick()
         back()
-        open(R.string.tp_wechat)
-        compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
-            .assertCountEquals(3)
+        compose.onNodeWithText(label(R.string.tp_wechat)).performScrollTo().performClick()
+        openTool()
+        choice(R.string.tp_owner, R.string.tp_deny).performClick()
+        val ownerW = ToolPermissionKey("core.material_modify", ToolPermissionSource.PLATFORM_OWNER, platformId = "wechat")
+        compose.runOnIdle {
+            assertEquals(Triple(ownerW, ToolPermissionLevel.DENY, wechat), platformWrites.single())
+            assertEquals(ToolPermissionLevel.ASK, settings.value[main])
+        }
+        openTool()
         choice(R.string.tp_owner, R.string.tp_deny).assertIsSelected()
-        choice(R.string.tp_owner, R.string.tp_session).performScrollTo().performClick()
-        compose.runOnIdle {
-            assertEquals(ToolPermissionLevel.SESSION_ONLY, settings.value[legacy.copy(platformId = "wechat")])
-            assertEquals(ToolPermissionLevel.DENY, AppToolPermissionMatrix.effective(legacy.copy(platformId = "qq"), settings.value))
-        }
+        compose.runOnIdle { sources.value = sources.value + ("wechat" to wechat.copy(revision = 2)) }
+        choice(R.string.tp_owner, R.string.tp_deny).assertDoesNotExist()
         back()
-        open(R.string.tp_scheduled)
-        compose.onNodeWithText(label(R.string.tp_main_results)).performScrollTo().assertIsOn()
+        compose.onNodeWithText(label(R.string.pa_qq)).performScrollTo().performClick()
+        openTool()
+        choice(R.string.tp_owner, R.string.ms_perm_ask).assertIsSelected()
+        choice(R.string.tp_owner, R.string.ms_perm_allow).performClick()
         compose.runOnIdle {
-            settings.value = settings.value + (ToolPermissionKey(tool.toolId, ToolPermissionSource.SCHEDULED) to
-                ToolPermissionLevel.DENY)
+            assertEquals(ToolPermissionKey("core.material_modify", ToolPermissionSource.PLATFORM_OWNER, platformId = "qq"), platformWrites.last().first)
+            assertEquals(wechat, platformWrites.first().third)
+            assertEquals(qq, platformWrites.last().third)
         }
-        compose.onNodeWithText(label(R.string.tp_main_results)).assertIsOff()
+        compose.onNodeWithText(label(R.string.tp_other)).performClick()
+        compose.onNodeWithText(label(R.string.ms_tool_modify)).assertDoesNotExist()
         back()
-        open(R.string.tp_persona)
-        compose.onNodeWithText(label(R.string.tp_results)).assertIsOn()
-        compose.onNodeWithText(label(R.string.tp_allow)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.tp_persona)).performScrollTo().performClick()
+        openTool()
+        choice(R.string.tp_persona, R.string.ms_perm_ask).assertIsSelected()
+        choice(R.string.tp_persona, R.string.tp_deny).performClick()
+        back()
+        compose.onNodeWithText(label(R.string.tp_scheduled)).performScrollTo().performClick()
+        compose.onNodeWithText(label(R.string.ms_tool_modify)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.ms_tool_read)).assertDoesNotExist()
     }
-
     @Test
     fun accountActionStartsOffAndNeverTransfersToAnotherAccount() {
         val first = ToolPermissionAccountScope("example", "install", "first")
