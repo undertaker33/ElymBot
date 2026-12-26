@@ -7,7 +7,7 @@
 - [任务书统一资料空间增补](../T04-多平台接入与联网能力.md#2026-12-21-用户增补--统一资料空间与应用内管理)、[Spec](../T04-多平台接入与联网能力-spec.md#统一资料空间增补)、[Tasks](../T04-多平台接入与联网能力-tasks.md#统一资料空间增补)、[Checklist](../T04-多平台接入与联网能力-checklist.md#t0467-资料空间页面与原消息定位)。
 - [资料空间交互原型](../ElymBot-T04-资料空间.html)提供视觉与动线参考。实际数据和操作接真实服务。
 - [仓库规则](../../../../AGENTS.md)、[界面约束](../../../rules/界面约束.md)、[工作包规则](../../../rules/WorkPackageRules.md)、[协作规则](../../../rules/子代理协作规则.md#模型分工)。
-- [现有目录设置](../../../../app/src/main/kotlin/com/elymbot/android/ui/MediaSpaceSettings.kt)、[设置入口](../../../../app/src/main/kotlin/com/elymbot/android/ui/ElymBotSettings.kt)、[界面服务契约](../../../../app/src/main/kotlin/com/elymbot/android/ui/ElymBotUiService.kt)、[聊天展示](../../../../app/src/main/kotlin/com/elymbot/android/ui/ChatMessages.kt)。
+- [资料空间页面](../../../../app/src/main/kotlin/com/elymbot/android/ui/MaterialSpacePage.kt)、[设置入口](../../../../app/src/main/kotlin/com/elymbot/android/ui/ElymBotSettings.kt)、[界面服务契约](../../../../app/src/main/kotlin/com/elymbot/android/ui/ElymBotUiService.kt)、[聊天展示](../../../../app/src/main/kotlin/com/elymbot/android/ui/ChatMessages.kt)。
 
 ## 页面与动线
 
@@ -22,3 +22,9 @@
 ## 验证与交接
 
 按 Checklist 覆盖设置入口、三视图一致性、搜索排序、最近、预览、对话与 JSONL、同会话多附件定位、失效、分享与导出、取消及失败。使用隔离夹具，设备验证由总控安排。按 [Feedback 模板](../../../templates/Feedback模板.md) 写入 `feedback/W22-资料空间界面-feedback.md`，记录验证方法、结果和限制。不得自行执行 Git 写入、ADB 或真实外发，不勾选 Checklist。
+
+## 2026-12-26 用户试用返工
+
+按[用户反馈](../T04-多平台接入与联网能力.md#2026-12-26-统一资料空间用户试用反馈)修正 T04.67。Markdown 默认渲染，编辑时保留源文。视频使用系统只读打开方式，保留授权检查和无可用应用提示。资料空间各页及打开、返回过渡遵循现有 MotionMode 和系统动画设置，消除空白闪动与明显卡顿。
+
+只处理受影响的页面、资源和对应测试。按[Checklist](../T04-多平台接入与联网能力-checklist.md#t0467-资料空间页面与原消息定位)记录修正、定向验证和限制至原 [W22 Feedback](../feedback/W22-资料空间界面-feedback.md#t0467-资料空间页面与原消息定位)。设备由总控安排，用户结论由 W10 汇总。

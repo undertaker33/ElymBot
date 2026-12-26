@@ -71,7 +71,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOf
@@ -133,6 +135,30 @@ internal enum class NavTransitionKind {
     Forward,
     Container,
     Back,
+}
+
+internal fun materialSlideDirection(kind: NavTransitionKind, reverseTab: Boolean): Int = when (kind) {
+    NavTransitionKind.Back -> -1
+    NavTransitionKind.Tab -> if (reverseTab) -1 else 1
+    NavTransitionKind.Forward, NavTransitionKind.Container -> 1
+}
+
+// Move both opaque pages by exactly one width on the same timeline.
+internal fun AnimatedContentTransitionScope<*>.materialPageTransition(
+    kind: NavTransitionKind,
+    reducedMotion: Boolean,
+    reverseTab: Boolean = false,
+): ContentTransform {
+    if (reducedMotion) return (EnterTransition.None togetherWith ExitTransition.None).using(null)
+    val duration = when (kind) {
+        NavTransitionKind.Back -> ElymBotMotion.PageBackOutMillis
+        NavTransitionKind.Tab -> ElymBotMotion.PageTabMillis
+        NavTransitionKind.Forward, NavTransitionKind.Container -> ElymBotMotion.PageForwardMillis
+    }
+    val sign = materialSlideDirection(kind, reverseTab)
+    val enter = slideInHorizontally(tween(duration, easing = ElymBotMotion.EaseEffects)) { sign * it }
+    val exit = slideOutHorizontally(tween(duration, easing = ElymBotMotion.EaseEffects)) { -sign * it }
+    return (enter togetherWith exit).using(null)
 }
 
 internal fun AnimatedContentTransitionScope<*>.pageTransition(
@@ -527,6 +553,15 @@ internal fun ElymBotApp(
     val currentActivePersona by rememberUpdatedState(active)
     val activeBackgroundPort = backgroundSettingsPort ?: rememberBackgroundSettingsPort()
     val mediaRefreshScope = rememberCoroutineScope()
+    // The two screens overlap during navigation. Only their active lifecycle collectors
+    // keep the grant snapshot alive, and the last unsubscribe drops the replay.
+    val visibleMediaSpace = remember(service) {
+        service.mediaSpace.stateIn(
+            mediaRefreshScope,
+            SharingStarted.WhileSubscribed(replayExpirationMillis = 0),
+            initialValue = null,
+        )
+    }
     LifecycleResumeEffect(service) {
         val refresh = mediaRefreshScope.launch { service.refreshMediaSpace() }
         onPauseOrDispose { refresh.cancel() }
@@ -705,7 +740,11 @@ internal fun ElymBotApp(
                 contentKey = { it.key },
                 label = "Page navigation",
                 transitionSpec = {
-                    pageTransition(targetState.transition, reducedMotion, density)
+                    if (initialState.page == Page.MaterialSpace || targetState.page == Page.MaterialSpace) {
+                        materialPageTransition(targetState.transition, reducedMotion)
+                    } else {
+                        pageTransition(targetState.transition, reducedMotion, density)
+                    }
                 },
             ) { screen ->
                 val current = screen.key == destination.key
@@ -780,6 +819,7 @@ internal fun ElymBotApp(
                                     resolveBackgroundSettingsSummaryStatusRes(backgroundSummarySnapshot),
                                 )
                                 SettingsPage(
+                                    visibleMediaSpace = visibleMediaSpace,
                                     model = model,
                                     names = commands,
                                     current = current,
@@ -847,6 +887,7 @@ internal fun ElymBotApp(
                             Page.CacheSettings -> CacheSettingsPage(backFromScreen)
                             Page.MaterialSpace -> stateHolder.SaveableStateProvider(screen.key) {
                                 MaterialSpacePage(
+                                    visibleMediaSpace = visibleMediaSpace,
                                     model = model,
                                     current = current,
                                     back = backFromScreen,

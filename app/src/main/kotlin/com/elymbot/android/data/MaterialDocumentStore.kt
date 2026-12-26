@@ -3,6 +3,7 @@ package com.elymbot.android.data
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.io.File
@@ -115,6 +116,10 @@ interface MaterialFiles {
     ): MaterialResult<MaterialEntry>
     suspend fun delete(ref: MaterialRef, authorize: suspend (MaterialAction) -> Boolean): MaterialResult<Unit>
     suspend fun share(ref: MaterialRef, maxBytes: Long, authorize: suspend (MaterialAction) -> Boolean): MaterialResult<MaterialShare>
+    /** Opens one selected ordinary video through a short lived, read-only URI. */
+    suspend fun openVideo(
+        entry: MaterialEntry, authorize: suspend (MaterialAction) -> Boolean,
+    ): MaterialResult<MaterialShare> = MaterialResult.Unavailable
     suspend fun recoverPending(): MaterialResult<List<MaterialPendingChange>>
 }
 
@@ -153,11 +158,17 @@ internal class MaterialDocumentStore(
     override suspend fun list(parent: MaterialRef): MaterialResult<List<MaterialEntry>> = attempt {
         val tree = treeFor(parent)
         val nodes = chain(tree, parent.documentIds)
-        val current = makeEntry(tree, parent.documentIds, nodes, fingerprint = false)
+        if (nodes.last().mime != Document.MIME_TYPE_DIR) problem(MaterialResult.Conflict)
+        if (parent.observedName != null && parent.observedName != nodes.last().name) problem(MaterialResult.Conflict)
+        val children = children(tree, parent.documentIds.last())
+        // Use one metadata snapshot for this listing. Individual documents still require
+        // their own ancestry and attachment checks, and the next listing reads it again.
+        val registry = managed(tree)
+        val current = makeEntry(tree, parent.documentIds, nodes, fingerprint = false, registry = registry)
         if (!current.directory) problem(MaterialResult.Conflict)
         if (parent.observedName != null && parent.observedName != current.name) problem(MaterialResult.Conflict)
-        children(tree, parent.documentIds.last()).map { child ->
-            makeEntry(tree, parent.documentIds + child.id, nodes + child, fingerprint = false)
+        children.map { child ->
+            makeEntry(tree, parent.documentIds + child.id, nodes + child, fingerprint = false, registry = registry)
         }
     }
 
@@ -224,6 +235,68 @@ internal class MaterialDocumentStore(
         if (entry.directory) return MaterialResult.Conflict
         return shares.prepare(entry.name, entry.mimeType) { output ->
             read(ref, maxBytes, authorize) { input -> copy(input, output, maxBytes); Unit }
+        }
+    }
+
+    override suspend fun openVideo(
+        entry: MaterialEntry, authorize: suspend (MaterialAction) -> Boolean,
+    ): MaterialResult<MaterialShare> = attempt {
+        val generation = MaterialVideoUris.generation()
+        val selected = entry.copy(ref = entry.ref.copy(documentIds = entry.ref.documentIds.toList()), path = entry.path.toList())
+        val current = videoCurrent(selected)
+        val mime = materialVideoMimeType(current.mimeType, current.name) ?: problem(MaterialResult.Conflict)
+        if (!authorize(MaterialAction(MaterialOperation.READ, current))) problem(MaterialResult.Denied)
+        val guard = currentCoroutineContext()[MaterialExecutionGuard]
+        val (descriptor, stamp) = videoDescriptor(selected, guard)
+        descriptor.close()
+        val share = MaterialVideoUris.issue(
+            app, generation, MaterialVideoUris.Metadata(current.name, mime, current.size),
+            validate = { videoCurrent(selected, guard); Unit },
+            open = { videoDescriptor(selected, guard, stamp).first },
+        ) ?: problem(MaterialResult.Unavailable)
+        share
+    }
+
+    private suspend fun videoCurrent(
+        selected: MaterialEntry, guard: MaterialExecutionGuard? = null,
+    ): MaterialEntry {
+        if (selected.ref.observedName != selected.name || selected.directory || selected.category.managed) {
+            problem(MaterialResult.Denied)
+        }
+        val tree = treeFor(selected.ref)
+        val current = entry(tree, selected.ref.documentIds, fingerprint = false)
+        ordinary(current, directory = false)
+        if (current.name != selected.name || current.path != selected.path || current.mimeType != selected.mimeType ||
+            current.size != selected.size || current.modifiedEpochMillis != selected.modifiedEpochMillis ||
+            current.category != selected.category || current.sessionId != selected.sessionId ||
+            materialVideoMimeType(current.mimeType, current.name) == null) problem(MaterialResult.Conflict)
+        guard?.let { if (!it.check(MaterialAction(MaterialOperation.READ, current))) problem(MaterialResult.Denied) }
+        return current
+    }
+
+    private suspend fun videoDescriptor(
+        selected: MaterialEntry, guard: MaterialExecutionGuard?, expectedStamp: MaterialVideoStamp? = null,
+    ): Pair<ParcelFileDescriptor, MaterialVideoStamp> {
+        videoCurrent(selected, guard)
+        val tree = treeFor(selected.ref)
+        val descriptor = resolver.openFileDescriptor(doc(tree, selected.ref.documentIds.last()), "r")
+            ?: problem(MaterialResult.Unavailable)
+        try {
+            val version = materialVideoVersion(descriptor)
+            if (expectedStamp != null && version != expectedStamp.version) problem(MaterialResult.Conflict)
+            selected.ref.fingerprint?.let { expected ->
+                val limit = selected.ref.fingerprintLimit ?: MATERIAL_FINGERPRINT_LIMIT
+                if (descriptor.statSize > limit) problem(MaterialResult.TooLarge)
+                if (materialVideoContentFingerprint(descriptor, limit) != expected) problem(MaterialResult.Conflict)
+            }
+            val fingerprint = materialVideoFingerprint(descriptor)
+            if (expectedStamp != null && fingerprint != expectedStamp.sample) problem(MaterialResult.Conflict)
+            videoCurrent(selected, guard)
+            if (materialVideoVersion(descriptor) != version) problem(MaterialResult.Conflict)
+            return descriptor to MaterialVideoStamp(version, fingerprint)
+        } catch (failure: Throwable) {
+            descriptor.close()
+            throw failure
         }
     }
 
@@ -739,9 +812,9 @@ internal class MaterialDocumentStore(
     private suspend fun makeEntry(
         tree: Uri, ids: List<String>, nodes: List<Node>, fingerprint: Boolean,
         maxBytes: Long = MATERIAL_FINGERPRINT_LIMIT,
+        registry: List<Pair<String, Managed>> = managed(tree),
     ): MaterialEntry {
         val last = nodes.last()
-        val registry = managed(tree)
         // A provider may expose one ID through multiple parents. Only an exact registered
         // identity can establish a session owner. Conflicting owners remain protected.
         val direct = ids.asReversed().mapNotNull { id -> registry.firstOrNull { it.first == id }?.second }

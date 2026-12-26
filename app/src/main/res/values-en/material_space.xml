@@ -75,6 +75,9 @@
     <string name="ms_audio_pause">Pause</string>
     <string name="ms_audio_unavailable">Audio playback unavailable</string>
     <string name="ms_video_duration">Duration %1$s</string>
+    <string name="ms_video_details">Video details</string>
+    <string name="ms_video_open_with">Open with</string>
+    <string name="ms_video_open_chooser_title">Open video</string>
     <string name="ms_save_as">Save as</string>
     <string name="ms_save_modified_as">Save edited copy</string>
     <string name="ms_export">Export</string>
@@ -113,6 +116,7 @@
     <string name="ms_err_uncertain">Result unconfirmed. Original and journal preserved; refresh to verify.</string>
     <string name="ms_err_failed">Operation failed</string>
     <string name="ms_err_share_unavailable">No app available to share</string>
+    <string name="ms_err_video_open_unavailable">No app available to play this video</string>
     <string name="ms_err_export_unavailable">Could not open system save picker</string>
     <string name="ms_err_export_failed">Export failed</string>
     <string name="ms_role_user">Me</string>

@@ -75,6 +75,9 @@
     <string name="ms_audio_pause">暂停</string>
     <string name="ms_audio_unavailable">音频无法播放</string>
     <string name="ms_video_duration">时长 %1$s</string>
+    <string name="ms_video_details">视频详情</string>
+    <string name="ms_video_open_with">打开方式</string>
+    <string name="ms_video_open_chooser_title">打开视频</string>
     <string name="ms_save_as">另存为</string>
     <string name="ms_save_modified_as">另存修改</string>
     <string name="ms_export">导出</string>
@@ -113,6 +116,7 @@
     <string name="ms_err_uncertain">操作结果尚未确认，已保留原件与记录，请刷新后核对</string>
     <string name="ms_err_failed">操作失败</string>
     <string name="ms_err_share_unavailable">没有可接收分享的应用</string>
+    <string name="ms_err_video_open_unavailable">没有可播放此视频的应用</string>
     <string name="ms_err_export_unavailable">无法打开系统保存位置</string>
     <string name="ms_err_export_failed">导出失败</string>
     <string name="ms_role_user">我</string>

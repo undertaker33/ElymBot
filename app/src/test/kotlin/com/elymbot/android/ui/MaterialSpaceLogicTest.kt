@@ -190,4 +190,195 @@ class MaterialSpaceLogicTest {
             assertEquals(dest, restored)
         }
     }
+
+    @Test
+    fun markdownDetectionCoversExtensionsAndMimeWithoutAffectingTxtOrJsonl() {
+        assertTrue(isMarkdownFile("text/markdown", "readme.md"))
+        assertTrue(isMarkdownFile("text/x-markdown; charset=utf-8", "notes"))
+        assertTrue(isMarkdownFile("application/markdown", "spec"))
+        assertTrue(isMarkdownFile("application/octet-stream", "plan.markdown"))
+        assertTrue(isPreviewableTextFile("application/markdown", "spec"))
+
+        assertFalse(isMarkdownFile("text/plain", "notes.txt"))
+        assertFalse(isMarkdownFile("application/x-ndjson", "chat.jsonl"))
+        assertFalse(isMarkdownFile("application/json", "summary.json"))
+        assertFalse(isMarkdownFile("video/mp4", "clip.mp4"))
+    }
+
+    @Test
+    fun parseMarkdownBlocksAndInlinesCoverFormattingAndStaySafe() {
+        val raw = """
+            # Main Title
+
+            Paragraph with **bold**, *italic*, _under_, snake_case_id, ~~old~~, `val x = 1`, [docs](https://example.invalid/doc), and ![pic](https://example.invalid/a.png).
+
+            - First item
+            - [x] Done task
+            1. Ordered step
+
+            > Quoted **line**
+
+            ```kotlin
+            fun greet() = "hi"
+            ```
+
+            | Name | Status |
+            | --- | --- |
+            | Alpha | **OK** |
+
+            ---
+
+            <script>alert(1)</script>
+        """.trimIndent()
+
+        val blocks = parseMarkdownBlocks(raw)
+        val heading = blocks[0] as MaterialMarkdownBlock.Heading
+        assertEquals(1, heading.level)
+        assertEquals("Main Title", flattenMarkdownInlines(heading.inlines))
+
+        val paragraph = blocks[1] as MaterialMarkdownBlock.Paragraph
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Bold && flattenMarkdownInlines(it.children) == "bold" })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Italic && flattenMarkdownInlines(it.children) == "italic" })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Italic && flattenMarkdownInlines(it.children) == "under" })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Plain && "snake_case_id" in it.text })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Strikethrough && flattenMarkdownInlines(it.children) == "old" })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Code && it.code == "val x = 1" })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Link && flattenMarkdownInlines(it.label) == "docs" })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Image && it.alt == "pic" })
+
+        val bullet = blocks[2] as MaterialMarkdownBlock.BulletListItem
+        assertNull(bullet.checked)
+        assertEquals("First item", flattenMarkdownInlines(bullet.inlines))
+
+        val task = blocks[3] as MaterialMarkdownBlock.BulletListItem
+        assertEquals(true, task.checked)
+        assertEquals("Done task", flattenMarkdownInlines(task.inlines))
+
+        val ordered = blocks[4] as MaterialMarkdownBlock.OrderedListItem
+        assertEquals("1", ordered.number)
+        assertEquals("Ordered step", flattenMarkdownInlines(ordered.inlines))
+
+        val quote = blocks[5] as MaterialMarkdownBlock.BlockQuote
+        assertEquals(1, quote.blocks.size)
+        val quoteParagraph = quote.blocks.single() as MaterialMarkdownBlock.Paragraph
+        assertEquals("Quoted line", flattenMarkdownInlines(quoteParagraph.inlines))
+
+        val codeBlock = blocks[6] as MaterialMarkdownBlock.CodeBlock
+        assertEquals("kotlin", codeBlock.language)
+        assertEquals("""fun greet() = "hi"""", codeBlock.code)
+
+        val table = blocks[7] as MaterialMarkdownBlock.Table
+        assertEquals(listOf("Name", "Status"), table.headers.map(::flattenMarkdownInlines))
+        assertEquals(listOf("Alpha", "OK"), table.rows.single().map(::flattenMarkdownInlines))
+
+        assertEquals(MaterialMarkdownBlock.HorizontalRule, blocks[8])
+
+        val htmlParagraph = blocks[9] as MaterialMarkdownBlock.Paragraph
+        assertEquals(listOf(MaterialMarkdownInline.Plain("<script>alert(1)</script>")), htmlParagraph.inlines)
+    }
+
+    @Test
+    fun markdownKeepsNestedListsAndFormatsLinksWithoutOpeningTheirTargets() {
+        val source = """
+            7. Start
+               - Nested **bold**
+            8. Finish
+
+            <img src="https://example.invalid/pixel"> and [unsafe](javascript:alert(1)) and ![alt](https://example.invalid/image)
+        """.trimIndent()
+
+        val blocks = parseMarkdownBlocks(source)
+        val first = blocks[0] as MaterialMarkdownBlock.OrderedListItem
+        assertEquals("7", first.number)
+        assertEquals("Start", flattenMarkdownInlines(first.inlines))
+        val nested = first.children.single() as MaterialMarkdownBlock.BulletListItem
+        assertEquals(1, nested.depth)
+        assertEquals("Nested bold", flattenMarkdownInlines(nested.inlines))
+        assertTrue(nested.inlines.any { it is MaterialMarkdownInline.Bold })
+        assertEquals("8", (blocks[1] as MaterialMarkdownBlock.OrderedListItem).number)
+
+        val paragraph = blocks[2] as MaterialMarkdownBlock.Paragraph
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Plain && it.text.contains("<img") })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Link && it.target.startsWith("javascript:") })
+        assertTrue(paragraph.inlines.any { it is MaterialMarkdownInline.Image && it.alt == "alt" })
+    }
+
+    @Test
+    fun markdownUnclosedDelimitersRemainReadableAndDoNotLoseSource() {
+        val inputs = listOf(
+            "[".repeat(32_000),
+            "x <!--".repeat(5_000),
+            "![".repeat(16_000),
+        )
+        for (source in inputs) {
+            val block = parseMarkdownBlocks(source).single()
+            val displayed = when (block) {
+                is MaterialMarkdownBlock.Raw -> block.chunks.joinToString("")
+                is MaterialMarkdownBlock.Paragraph -> flattenMarkdownInlines(block.inlines)
+                else -> error("Unexpected block for unclosed delimiters")
+            }
+            assertEquals(source, displayed)
+        }
+    }
+
+    @Test
+    fun markdownResolvesReferenceLinksAndShowsStandaloneDefinitionsLiterally() {
+        val source = "Read [the guide][ref].\n\n[ref]: https://example.invalid/guide"
+        val paragraph = parseMarkdownBlocks(source).single() as MaterialMarkdownBlock.Paragraph
+        val link = paragraph.inlines.filterIsInstance<MaterialMarkdownInline.Link>().single()
+        assertEquals("the guide", flattenMarkdownInlines(link.label))
+        assertEquals("https://example.invalid/guide", link.target)
+
+        val definition = "[ref]: https://example.invalid/guide"
+        assertEquals(definition, (parseMarkdownBlocks(definition).single() as MaterialMarkdownBlock.Raw).source)
+    }
+
+    @Test
+    fun markdownFallsBackToCompleteLiteralSourceForWideLongAndNumerousTables() {
+        val wide = (1..40).joinToString(" | ") { "Column $it" } +
+            "\n" + (1..40).joinToString(" | ") { "---" } + "\n| value |"
+        val long = (1..12).joinToString(" | ") { "Column $it" } +
+            "\n" + (1..12).joinToString(" | ") { "---" } + "\n" + "| value |\n".repeat(80)
+        val manyBlocks = "# Heading\n\n".repeat(200)
+        for (source in listOf(wide, long, manyBlocks)) {
+            val raw = parseMarkdownBlocks(source).single() as MaterialMarkdownBlock.Raw
+            assertEquals(source, raw.source)
+            assertEquals(source, raw.chunks.joinToString(""))
+            assertTrue(raw.chunks.all { it.length <= 2048 })
+        }
+    }
+
+    @Test
+    fun markdownLargeSourceAndEditsKeepEveryCharacterIncludingSurrogatePairs() {
+        val original = "a".repeat(2047) + "\uD83D\uDE00" + "x".repeat(70_000)
+        val raw = parseMarkdownBlocks(original).single() as MaterialMarkdownBlock.Raw
+        assertEquals(original, raw.chunks.joinToString(""))
+        assertFalse(raw.chunks.any { it.last().isHighSurrogate() })
+        assertFalse(raw.chunks.any { it.first().isLowSurrogate() })
+
+        val draft = "# Edited\n\n**Saved**"
+        val edited = parseMarkdownBlocks(draft)
+        assertEquals("Edited", flattenMarkdownInlines((edited[0] as MaterialMarkdownBlock.Heading).inlines))
+        assertEquals("Saved", flattenMarkdownInlines((edited[1] as MaterialMarkdownBlock.Paragraph).inlines))
+        assertEquals(original, raw.source)
+    }
+
+    @Test
+    fun externalVideoMimeAndUriValidationRejectsUnsafeSchemesTreeAndNonVideo() {
+        assertEquals("video/mp4", resolveVideoMimeType("video/mp4", "clip.mp4"))
+        assertEquals("video/webm", resolveVideoMimeType("video/webm; codecs=vp9", "clip"))
+        assertEquals("video/x-matroska", resolveVideoMimeType("application/octet-stream", "movie.mkv"))
+        assertEquals("video/quicktime", resolveVideoMimeType("video/*", "clip.mov"))
+        assertNull(resolveVideoMimeType("video/*", "unknown"))
+        assertNull(resolveVideoMimeType("text/plain", "notes.txt"))
+
+        val auth = "com.elymbot.android.alpha.debug.materials"
+        assertTrue(isAllowedExternalVideoContentUri("content", auth, "/material-shares/id-1/clip.mp4", auth))
+        assertFalse(isAllowedExternalVideoContentUri("file", "", "/sdcard/Movies/clip.mp4", auth))
+        assertFalse(isAllowedExternalVideoContentUri("https", "example.invalid", "/clip.mp4", auth))
+        assertFalse(isAllowedExternalVideoContentUri("content", "com.android.externalstorage.documents", "/tree/primary:ElymBot/document/1", auth))
+        assertFalse(isAllowedExternalVideoContentUri("content", auth, "/tree/primary:ElymBot", auth))
+        assertFalse(isAllowedExternalVideoContentUri("content", auth, "/material-shares/../secret.mp4", auth))
+        assertFalse(isAllowedExternalVideoContentUri("content", "other.provider.materials", "/material-shares/id-1/clip.mp4", auth))
+    }
 }

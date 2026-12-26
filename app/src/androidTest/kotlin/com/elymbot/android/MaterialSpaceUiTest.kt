@@ -25,6 +25,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
@@ -36,7 +37,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
@@ -86,6 +89,7 @@ import com.elymbot.android.ui.PersonaCard
 import com.elymbot.android.ui.PlatformUiActionResult
 import com.elymbot.android.ui.SettingsPage
 import com.elymbot.android.ui.ToolPermissionsPage
+import com.elymbot.android.ui.buildMaterialVideoViewIntent
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -235,11 +239,13 @@ class MaterialSpaceUiTest {
     private class InMemoryMaterialFiles(
         var configured: Boolean = true,
         var rootName: String = "ElymBot",
+        var shareAuthority: String = "com.elymbot.android.alpha.debug.materials",
     ) : MaterialFiles {
         private val rootKey = "fake-root"
         private val rootId = "root-0"
         private val seq = AtomicInteger(10)
         var forceNextModifyResult: MaterialResult<MaterialEntry>? = null
+        val rootLists = AtomicInteger()
         var listGateId: String? = null
         var listGate: CompletableDeferred<Unit>? = null
         val listEntered = CompletableDeferred<Unit>()
@@ -324,6 +330,7 @@ class MaterialSpaceUiTest {
         override suspend fun list(parent: MaterialRef): MaterialResult<List<MaterialEntry>> {
             if (!configured) return MaterialResult.NoDirectory
             val pid = parent.documentIds.lastOrNull() ?: return MaterialResult.Conflict
+            if (pid == rootId) rootLists.incrementAndGet()
             val pNode = nodes[pid] ?: return MaterialResult.Unavailable
             if (!pNode.isDir) return MaterialResult.Conflict
             val children = nodes.values.filter { it.parentId == pid }.map { toEntry(it, withFingerprint = false) }
@@ -483,9 +490,30 @@ class MaterialSpaceUiTest {
             val n = nodes[id] ?: return MaterialResult.Unavailable
             return MaterialResult.Success(
                 MaterialShare(
-                    uri = Uri.parse("content://com.elymbot.android.alpha.debug.materials/material-shares/${n.name}"),
+                    uri = Uri.parse("content://$shareAuthority/material-shares/${n.name}"),
                     displayName = n.name,
                     mimeType = n.mimeType,
+                ),
+            )
+        }
+
+        override suspend fun openVideo(
+            entry: MaterialEntry,
+            authorize: suspend (MaterialAction) -> Boolean,
+        ): MaterialResult<MaterialShare> {
+            if (!configured) return MaterialResult.NoDirectory
+            val id = entry.ref.documentIds.lastOrNull() ?: return MaterialResult.Conflict
+            val node = nodes[id] ?: return MaterialResult.Unavailable
+            val current = toEntry(node, withFingerprint = false)
+            if (entry.name != current.name || entry.mimeType != current.mimeType ||
+                entry.size != current.size || entry.modifiedEpochMillis != current.modifiedEpochMillis
+            ) return MaterialResult.Conflict
+            if (!authorize(MaterialAction(MaterialOperation.READ, current))) return MaterialResult.Denied
+            return MaterialResult.Success(
+                MaterialShare(
+                    Uri.parse("content://$shareAuthority/video/${java.util.UUID.randomUUID()}"),
+                    current.name,
+                    current.mimeType,
                 ),
             )
         }
@@ -494,8 +522,12 @@ class MaterialSpaceUiTest {
             MaterialResult.Success(emptyList())
     }
 
-    private class FakeMaterialArchive : MaterialArchive {
+    private class FakeMaterialArchive(
+        var shareAuthority: String = "com.elymbot.android.alpha.debug.materials",
+    ) : MaterialArchive {
         val mainSession = MaterialSession("main", "主会话", "MAIN", 9000L)
+        val extraAttachments = CopyOnWriteArrayList<MaterialArchiveItem>()
+        val extraAvailabilityOverrides = LinkedHashMap<String, MaterialAvailability>()
         val chatJsonl = listOf(
             """{"sessionId":"main","messageId":"m1","turnSequence":1,"messageIndex":0,"role":"USER","text":"Look at first note","createdAtEpochMillis":1000,"attachments":[{"id":"att-1","mimeType":"text/plain","size":12}]}""",
             """{"sessionId":"main","messageId":"m2","turnSequence":1,"messageIndex":1,"role":"ASSISTANT","text":"First reply","createdAtEpochMillis":2000,"attachments":[]}""",
@@ -546,7 +578,7 @@ class MaterialSpaceUiTest {
                     att1.copy(availability = MaterialAvailability.UNCHECKED),
                     attLost.copy(availability = MaterialAvailability.UNCHECKED),
                     att2.copy(availability = MaterialAvailability.UNCHECKED),
-                )
+                ) + extraAttachments.map { it.copy(availability = MaterialAvailability.UNCHECKED) }
                 else -> emptyList()
             }
         }
@@ -584,7 +616,10 @@ class MaterialSpaceUiTest {
             "att-1" -> MaterialResult.Success(att1)
             "att-lost" -> MaterialResult.Success(attLost)
             "att-2" -> MaterialResult.Success(att2)
-            else -> MaterialResult.Unavailable
+            else -> extraAttachments.firstOrNull { it.key == key }?.let { item ->
+                val availability = extraAvailabilityOverrides[key.recordId] ?: item.availability
+                MaterialResult.Success(item.copy(availability = availability))
+            } ?: MaterialResult.Unavailable
         }
 
         override suspend fun <T> read(
@@ -595,7 +630,14 @@ class MaterialSpaceUiTest {
         ): MaterialResult<T> = when (key.recordId) {
             "att-1" -> MaterialResult.Success("Hello first!".toByteArray(Charsets.UTF_8).inputStream().use { consume(it) })
             "att-2" -> MaterialResult.Success("Hello second!!".toByteArray(Charsets.UTF_8).inputStream().use { consume(it) })
-            else -> MaterialResult.Unavailable
+            else -> extraAttachments.firstOrNull { it.key == key }?.let { item ->
+                val availability = extraAvailabilityOverrides[key.recordId] ?: item.availability
+                if (availability == MaterialAvailability.UNAVAILABLE) {
+                    MaterialResult.Unavailable
+                } else {
+                    MaterialResult.Success(byteArrayOf(0, 0, 0, 24).inputStream().use { consume(it) })
+                }
+            } ?: MaterialResult.Unavailable
         }
 
         override suspend fun <T> readSession(
@@ -613,15 +655,32 @@ class MaterialSpaceUiTest {
             key: MaterialArchiveKey,
             maxBytes: Long,
             authorize: suspend (MaterialArchiveKey) -> Boolean,
-        ): MaterialResult<MaterialShare> = when (key.recordId) {
-            "att-1" -> MaterialResult.Success(
-                MaterialShare(
-                    uri = Uri.parse("content://com.elymbot.android.alpha.debug.materials/material-shares/first-note.txt"),
-                    displayName = "first-note.txt",
-                    mimeType = "text/plain",
-                ),
-            )
-            else -> MaterialResult.Unavailable
+        ): MaterialResult<MaterialShare> {
+            if (!authorize(key)) return MaterialResult.Denied
+            return when (key.recordId) {
+                "att-1" -> MaterialResult.Success(
+                    MaterialShare(
+                        uri = Uri.parse("content://$shareAuthority/material-shares/first-note.txt"),
+                        displayName = "first-note.txt",
+                        mimeType = "text/plain",
+                    ),
+                )
+                else -> extraAttachments.firstOrNull { it.key == key }?.let { item ->
+                    val availability = extraAvailabilityOverrides[key.recordId] ?: item.availability
+                    if (availability == MaterialAvailability.UNAVAILABLE) {
+                        MaterialResult.Unavailable
+                    } else {
+                        val name = item.label ?: item.key.recordId
+                        MaterialResult.Success(
+                            MaterialShare(
+                                uri = Uri.parse("content://$shareAuthority/materials/${java.util.UUID.randomUUID()}/$name"),
+                                displayName = name,
+                                mimeType = item.mimeType,
+                            ),
+                        )
+                    }
+                } ?: MaterialResult.Unavailable
+            }
         }
 
         override suspend fun shareSession(
@@ -895,6 +954,58 @@ class MaterialSpaceUiTest {
         } finally {
             exportTemp.delete()
         }
+    }
+
+    @Test
+    fun delayedRootAndReturningFromSearchPreviewKeepResultsAndScrollWithoutRescanning() {
+        val files = InMemoryMaterialFiles()
+        repeat(36) { index ->
+            val id = "report-$index"
+            files.nodes[id] = InMemoryMaterialFiles.Node(
+                id, "root-0", "$id.txt", "text/plain", MaterialCategory.USER_FILE,
+                bytes = "body $index".toByteArray(), modified = index.toLong(),
+            )
+        }
+        val snapshots = kotlinx.coroutines.flow.MutableSharedFlow<MediaSpaceUiState>(replay = 1)
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val service = object : ElymBotUiService by origin {
+                override val materialFiles: MaterialFiles = files
+                override val materialArchive: MaterialArchive? = null
+                override val mediaSpace = snapshots
+            }
+            activity.setContent {
+                val model = remember { ElymBotViewModel(service) }
+                ElymBotTheme(dark = false, reducedMotion = false) {
+                    MaterialSpacePage(model, current = true, back = {}, onOpenSessionMessage = { _, _, _ -> true })
+                }
+            }
+        }
+        compose.onNodeWithTag("ms_page_root").assertIsDisplayed()
+        compose.onAllNodesWithText(text(R.string.ms_directory_not_selected)).assertCountEquals(0)
+        assertEquals(0, files.rootLists.get())
+        assertTrue(snapshots.tryEmit(MediaSpaceUiState("ElymBot", configured = true, available = true)))
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("ms_create_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, files.rootLists.get())
+        compose.onNodeWithContentDescription(text(R.string.elym_search)).performClick()
+        compose.onNodeWithTag("ms_search_input").performTextInput("report-")
+        compose.onNodeWithTag("ms_search_input").performImeAction()
+        compose.onNodeWithTag("ms_node_list").performScrollToNode(hasText("report-15.txt"))
+        val row = compose.onNodeWithText("report-15.txt")
+        val before = row.fetchSemanticsNode().boundsInRoot.top
+        val scans = files.rootLists.get()
+        assertTrue(scans > 1)
+        row.performClick()
+        compose.onNodeWithContentDescription(text(R.string.elym_back)).performClick()
+        compose.onNodeWithTag("ms_search_input").assertTextContains("report-")
+        assertEquals(before, row.fetchSemanticsNode().boundsInRoot.top, 1f)
+        assertEquals(scans, files.rootLists.get())
+        compose.onNodeWithContentDescription(text(R.string.elym_back)).performClick()
+        compose.onNodeWithContentDescription(text(R.string.elym_search)).performClick()
+        compose.onNodeWithTag("ms_search_input").performTextInput("report-")
+        compose.waitUntil(5_000) { files.rootLists.get() > scans }
     }
 
     @Test
@@ -1221,5 +1332,362 @@ class MaterialSpaceUiTest {
         compose.onNode(hasText(text(R.string.ms_op_confirm_action)) and button).performClick()
         compose.waitUntil(5_000) { decisions.size == 2 }
         assertEquals(listOf("op-1" to false, "op-2" to true), decisions.toList())
+    }
+
+    @Test
+    fun markdownRendersFormattedByDefaultAndPreservesRawSourceAcrossEditCancelSaveAndConflict() {
+        val rawMarkdown = """
+            # Release Plan
+
+            Summary with **bold text** and `codeToken()`.
+
+            - First milestone
+            > Important note
+
+            <script>literal()</script>
+        """.trimIndent()
+        val fakeFiles = InMemoryMaterialFiles(configured = true).apply {
+            nodes["doc-md"] = InMemoryMaterialFiles.Node(
+                id = "doc-md",
+                parentId = "root-0",
+                name = "guide.md",
+                mimeType = "text/markdown",
+                category = MaterialCategory.USER_FILE,
+                bytes = rawMarkdown.toByteArray(Charsets.UTF_8),
+            )
+            nodes["doc-txt"] = InMemoryMaterialFiles.Node(
+                id = "doc-txt",
+                parentId = "root-0",
+                name = "plain.txt",
+                mimeType = "text/plain",
+                category = MaterialCategory.USER_FILE,
+                bytes = "# Raw Plain Line".toByteArray(Charsets.UTF_8),
+            )
+        }
+        val fakeArchive = FakeMaterialArchive()
+        val mediaState = MutableStateFlow(MediaSpaceUiState("ElymBot", configured = true, available = true))
+
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val fakeService = object : ElymBotUiService by origin {
+                override val materialFiles: MaterialFiles = fakeFiles
+                override val materialArchive: MaterialArchive = fakeArchive
+                override val mediaSpace = mediaState
+            }
+            activity.setContent {
+                val model = remember { ElymBotViewModel(fakeService) }
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    MaterialSpacePage(
+                        model = model,
+                        current = true,
+                        back = {},
+                        onOpenSessionMessage = { _, _, _ -> true },
+                    )
+                }
+            }
+        }
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("ms_create_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("ms_home_list").performScrollToNode(hasText("guide.md"))
+
+        // Open Markdown file -> rendered by default with formatted blocks and safe literal HTML
+        compose.onNodeWithText("guide.md").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Release Plan").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("ms_markdown_preview").assertIsDisplayed()
+        compose.onNodeWithText("Release Plan").assertIsDisplayed()
+        compose.onNodeWithText("First milestone").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Important note").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("<script>literal()</script>").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("# Release Plan").assertCountEquals(0)
+
+        // Switching to edit preserves raw Markdown; Cancel keeps original rendered preview intact
+        compose.onNodeWithContentDescription(text(R.string.ms_more_actions)).performClick()
+        compose.onNodeWithText(text(R.string.ms_edit_content)).performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("ms_text_editor_input").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("ms_text_editor_input").assertTextContains("# Release Plan", substring = true)
+        compose.onNodeWithTag("ms_text_editor_input").assertTextContains("**bold text**", substring = true)
+        compose.onNodeWithTag("ms_text_editor_input").performTextClearance()
+        compose.onNodeWithTag("ms_text_editor_input").performTextInput("# Discarded Title")
+        compose.onNode(hasText(text(R.string.elym_cancel)) and button).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Release Plan").assertIsDisplayed()
+        assertEquals(rawMarkdown, fakeFiles.nodes["doc-md"]?.bytes?.decodeToString())
+
+        // Saving updated raw Markdown updates rendered preview consistently
+        val updatedMarkdown = "# Updated Plan\n\n- Shipped item"
+        compose.onNodeWithContentDescription(text(R.string.ms_more_actions)).performClick()
+        compose.onNodeWithText(text(R.string.ms_edit_content)).performClick()
+        compose.onNodeWithTag("ms_text_editor_input").performTextClearance()
+        compose.onNodeWithTag("ms_text_editor_input").performTextInput(updatedMarkdown)
+        compose.onNode(hasText(text(R.string.elym_save)) and button).performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Updated Plan").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Updated Plan").assertIsDisplayed()
+        compose.onNodeWithText("Shipped item").assertIsDisplayed()
+        assertEquals(updatedMarkdown, fakeFiles.nodes["doc-md"]?.bytes?.decodeToString())
+
+        // External conflict preserves both external content and raw Markdown draft
+        compose.onNodeWithContentDescription(text(R.string.ms_more_actions)).performClick()
+        compose.onNodeWithText(text(R.string.ms_edit_content)).performClick()
+        compose.onNodeWithTag("ms_text_editor_input").performTextClearance()
+        compose.onNodeWithTag("ms_text_editor_input").performTextInput("# Conflicting Draft")
+        compose.runOnIdle {
+            fakeFiles.nodes["doc-md"]?.bytes = "# External Edit".toByteArray(Charsets.UTF_8)
+        }
+        compose.onNode(hasText(text(R.string.elym_save)) and button).performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText(text(R.string.ms_err_conflict)).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals("# External Edit", fakeFiles.nodes["doc-md"]?.bytes?.decodeToString())
+        compose.onNode(hasText(text(R.string.elym_close)) and button).performClick()
+        compose.onNodeWithTag("ms_text_editor_input").assertTextContains("# Conflicting Draft")
+        compose.onNode(hasText(text(R.string.elym_cancel)) and button).performClick()
+
+        // Plain TXT must remain unrendered raw text
+        compose.onNodeWithContentDescription(text(R.string.elym_back)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("ms_home_list").performScrollToNode(hasText("plain.txt"))
+        compose.onNodeWithText("plain.txt").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("# Raw Plain Line").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("# Raw Plain Line").assertIsDisplayed()
+        compose.onAllNodesWithTag("ms_markdown_preview").assertCountEquals(0)
+    }
+
+    @Test
+    fun videoExternalOpenUsesReadOnlyActionViewAndHandlesErrorsAndReturnPosition() {
+        val expectedAuthority = "${compose.activity.packageName}.materials"
+        val chooserTitle = text(R.string.ms_video_open_chooser_title)
+
+        // Direct guard checks: reject file://, SAF tree URI, wrong authority, and non-video MIME
+        assertNull(
+            buildMaterialVideoViewIntent(
+                MaterialShare(Uri.parse("file:///sdcard/Movies/demo.mp4"), "demo.mp4", "video/mp4"),
+                chooserTitle,
+                expectedAuthority,
+            ),
+        )
+        assertNull(
+            buildMaterialVideoViewIntent(
+                MaterialShare(
+                    Uri.parse("content://com.android.externalstorage.documents/tree/primary%3AElymBot"),
+                    "demo.mp4",
+                    "video/mp4",
+                ),
+                chooserTitle,
+                expectedAuthority,
+            ),
+        )
+        assertNull(
+            buildMaterialVideoViewIntent(
+                MaterialShare(
+                    Uri.parse("content://other.authority.materials/material-shares/demo.mp4"),
+                    "demo.mp4",
+                    "video/mp4",
+                ),
+                chooserTitle,
+                expectedAuthority,
+            ),
+        )
+        assertNull(
+            buildMaterialVideoViewIntent(
+                MaterialShare(
+                    Uri.parse("content://$expectedAuthority/material-shares/notes.txt"),
+                    "notes.txt",
+                    "text/plain",
+                ),
+                chooserTitle,
+                expectedAuthority,
+            ),
+        )
+
+        val fakeFiles = InMemoryMaterialFiles(configured = true, shareAuthority = expectedAuthority).apply {
+            nodes["vid-1"] = InMemoryMaterialFiles.Node(
+                id = "vid-1",
+                parentId = "root-0",
+                name = "demo.mp4",
+                mimeType = "video/mp4",
+                category = MaterialCategory.USER_FILE,
+                bytes = byteArrayOf(0, 0, 0, 24),
+            )
+        }
+        val attVideo = MaterialArchiveItem(
+            key = MaterialArchiveKey("main", MaterialCategory.ATTACHMENT, "att-vid", "m1"),
+            label = "clip.webm",
+            mimeType = "video/webm",
+            modifiedEpochMillis = 5000L,
+            size = 4096L,
+            availability = MaterialAvailability.AVAILABLE,
+        )
+        val attVideoLost = MaterialArchiveItem(
+            key = MaterialArchiveKey("main", MaterialCategory.ATTACHMENT, "att-vid-lost", "m3"),
+            label = "gone.mp4",
+            mimeType = "video/mp4",
+            modifiedEpochMillis = 6000L,
+            size = 2048L,
+            availability = MaterialAvailability.UNAVAILABLE,
+        )
+        val fakeArchive = FakeMaterialArchive(shareAuthority = expectedAuthority).apply {
+            extraAttachments += attVideo
+            extraAttachments += attVideoLost
+        }
+        val mediaState = MutableStateFlow(MediaSpaceUiState("ElymBot", configured = true, available = true))
+        val launchedViews = CopyOnWriteArrayList<Intent>()
+        val launchedShares = CopyOnWriteArrayList<Intent>()
+        var allowViewLaunch = true
+
+        compose.activityRule.scenario.onActivity { activity ->
+            val origin = (activity.application as ElymBotApplication).uiService
+            val fakeService = object : ElymBotUiService by origin {
+                override val materialFiles: MaterialFiles = fakeFiles
+                override val materialArchive: MaterialArchive = fakeArchive
+                override val mediaSpace = mediaState
+            }
+            activity.setContent {
+                val model = remember { ElymBotViewModel(fakeService) }
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    MaterialSpacePage(
+                        model = model,
+                        current = true,
+                        back = {},
+                        onOpenSessionMessage = { _, _, _ -> true },
+                        onLaunchShare = { intent ->
+                            launchedShares += intent
+                            true
+                        },
+                        onLaunchView = { intent ->
+                            if (!allowViewLaunch) {
+                                false
+                            } else {
+                                launchedViews += intent
+                                true
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("ms_create_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("ms_home_list").performScrollToNode(hasText("demo.mp4"))
+
+        assertTrue(launchedViews.isEmpty())
+        compose.onNodeWithText("demo.mp4").performClick()
+        compose.waitUntil(5_000) { launchedViews.size == 1 }
+        val ordinaryChooser = launchedViews.last()
+        assertEquals(Intent.ACTION_CHOOSER, ordinaryChooser.action)
+        assertTrue((ordinaryChooser.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+        assertEquals(0, ordinaryChooser.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        assertEquals(0, ordinaryChooser.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        @Suppress("DEPRECATION")
+        val ordinaryView = ordinaryChooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+        assertNotNull(ordinaryView)
+        assertEquals(Intent.ACTION_VIEW, ordinaryView?.action)
+        assertEquals("video/mp4", ordinaryView?.type)
+        assertEquals("content", ordinaryView?.data?.scheme)
+        assertEquals(expectedAuthority, ordinaryView?.data?.authority)
+        assertTrue(((ordinaryView?.flags ?: 0) and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+        assertEquals(0, (ordinaryView?.flags ?: 0) and Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        assertNotNull(ordinaryView?.clipData)
+        assertTrue(launchedShares.isEmpty())
+        // Returning from the chooser keeps the list visible. Details are an independent action.
+        val fileMenu = hasContentDescription(text(R.string.ms_more_actions)) and hasAnyAncestor(hasText("demo.mp4"))
+        compose.onNodeWithTag("ms_home_list").performScrollToNode(fileMenu)
+        compose.onNode(fileMenu).assertIsDisplayed()
+        compose.onAllNodesWithTag("ms_video_open_external").assertCountEquals(0)
+        compose.onAllNodesWithTag("ms_toast").assertCountEquals(0)
+        compose.onNode(fileMenu).performClick()
+        compose.onNodeWithText(text(R.string.ms_video_details)).performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("ms_video_open_external").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("ms_footer_share").assertIsDisplayed()
+        compose.onNodeWithTag("ms_footer_save_as").assertIsDisplayed()
+        assertEquals(1, launchedViews.size)
+
+        // No player app available shows clear error without crashing or leaving preview
+        allowViewLaunch = false
+        compose.onNodeWithTag("ms_video_open_external").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText(text(R.string.ms_err_video_open_unavailable)).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasText(text(R.string.elym_close)) and button).performClick()
+        compose.onNodeWithTag("ms_video_open_external").assertIsDisplayed()
+
+        // Revoked root blocks external open and reports directory unavailable
+        allowViewLaunch = true
+        fakeFiles.configured = false
+        compose.onNodeWithTag("ms_video_open_external").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText(text(R.string.ms_err_no_directory)).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, launchedViews.size)
+        compose.onNode(hasText(text(R.string.elym_close)) and button).performClick()
+
+        // Navigate back to Session -> available session video attachment launches ACTION_VIEW + keeps original message links
+        fakeFiles.configured = true
+        compose.onNodeWithTag("ms_home_list").performScrollToIndex(0)
+        compose.onNodeWithText(text(R.string.ms_tab_session)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("ms_session_main").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("ms_session_detail_list").performScrollToNode(hasTestTag("ms_attachment_att-vid"))
+        compose.onNodeWithTag("ms_attachment_att-vid").performClick()
+        compose.waitUntil(5_000) { launchedViews.size == 2 }
+        val archiveChooser = launchedViews.last()
+        @Suppress("DEPRECATION")
+        val archiveView = archiveChooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+        assertEquals(Intent.ACTION_VIEW, archiveView?.action)
+        assertEquals("video/webm", archiveView?.type)
+        assertEquals("content", archiveView?.data?.scheme)
+        assertEquals(expectedAuthority, archiveView?.data?.authority)
+        assertTrue(((archiveView?.flags ?: 0) and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+        assertEquals(0, (archiveView?.flags ?: 0) and Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+
+        compose.onNodeWithTag("ms_attachment_att-vid").assertIsDisplayed()
+        compose.onNode(
+            hasContentDescription(text(R.string.ms_more_actions)) and hasAnyAncestor(hasTestTag("ms_attachment_att-vid")),
+        ).performClick()
+        compose.onNodeWithText(text(R.string.ms_video_details)).performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("ms_video_open_external").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("ms_view_original_message_row").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("ms_open_original_session_row").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("ms_footer_share").assertIsDisplayed()
+        assertEquals(2, launchedViews.size)
+
+        // Attachment becoming unavailable right before open blocks launch and updates UI state
+        fakeArchive.extraAvailabilityOverrides["att-vid"] = MaterialAvailability.UNAVAILABLE
+        compose.onNodeWithTag("ms_video_open_external").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText(text(R.string.ms_err_unavailable)).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(2, launchedViews.size)
+        compose.onNode(hasText(text(R.string.elym_close)) and button).performClick()
+        compose.onNodeWithTag("ms_original_unavailable_card").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("ms_video_open_external").assertCountEquals(0)
+        compose.onAllNodesWithTag("ms_footer_share").assertCountEquals(0)
+        compose.onNodeWithTag("ms_view_original_message_row").performScrollTo().assertIsDisplayed()
+
+        // Unavailable session video attachment hides external open & share while preserving original message link
+        compose.onNodeWithContentDescription(text(R.string.elym_back)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("ms_session_detail_list").performScrollToNode(hasTestTag("ms_attachment_att-vid-lost"))
+        compose.onNodeWithTag("ms_attachment_att-vid-lost").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("ms_original_unavailable_card").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onAllNodesWithTag("ms_video_open_external").assertCountEquals(0)
+        compose.onAllNodesWithTag("ms_footer_share").assertCountEquals(0)
+        compose.onNodeWithTag("ms_view_original_message_row").performScrollTo().assertIsDisplayed()
     }
 }

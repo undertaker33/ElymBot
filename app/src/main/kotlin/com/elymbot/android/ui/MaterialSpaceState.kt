@@ -5,8 +5,10 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.util.LruCache
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.annotation.StringRes
@@ -28,6 +30,7 @@ import com.elymbot.android.data.MaterialAvailability
 import com.elymbot.android.data.MaterialCategory
 import com.elymbot.android.data.MaterialEntry
 import com.elymbot.android.data.MaterialFiles
+import com.elymbot.android.data.MaterialOperation
 import com.elymbot.android.data.MaterialRecent
 import com.elymbot.android.data.MaterialRef
 import com.elymbot.android.data.MaterialResult
@@ -36,6 +39,7 @@ import com.elymbot.android.data.MaterialShare
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.security.MessageDigest
 import java.text.Collator
 import java.util.Locale
 import java.util.UUID
@@ -187,6 +191,63 @@ internal data class MaterialRecentCard(
     val archiveItem: MaterialArchiveItem? = null,
     val session: MaterialSession? = null,
 )
+
+/** Root identity includes the provider tree and its root document, never the display name. */
+internal fun sameMaterialRoot(first: MaterialRef?, second: MaterialRef?): Boolean =
+    first != null && second != null && first.rootKey == second.rootKey && first.documentIds == second.documentIds
+
+internal fun materialAccessLost(result: MaterialResult<*>): Boolean =
+    result == MaterialResult.Unavailable || result == MaterialResult.NoDirectory || result == MaterialResult.Denied
+
+internal fun isCurrentMaterialDirectoryCheck(expected: Long, current: Long?): Boolean = expected == current
+
+/** Providers do not guarantee child ordering. Keep snapshots stable across identical queries. */
+internal fun stableMaterialChildren(children: List<MaterialEntry>): List<MaterialEntry> =
+    children.sortedBy { it.ref.documentIds.lastOrNull().orEmpty() }
+
+/** A directory's cached descendants cannot survive a replacement or a rename. */
+internal fun replacedMaterialDirectories(
+    previous: List<MaterialEntry>,
+    updated: List<MaterialEntry>,
+): List<MaterialRef> {
+    val directories = updated.filter { it.directory }.associateBy { it.ref.documentIds }
+    return previous.filter { old ->
+        old.directory && directories[old.ref.documentIds]?.let {
+            it.ref.rootKey == old.ref.rootKey && it.name == old.name
+        } != true
+    }.map { it.ref }
+}
+
+/** Match a recent by document identity and observed name, without reading its contents. */
+internal fun findRecentMaterialEntry(ref: MaterialRef, children: List<MaterialEntry>): MaterialEntry? =
+    children.firstOrNull {
+        sameMaterialRoot(it.ref, ref) && (ref.observedName == null || it.name == ref.observedName) &&
+            !it.directory && !it.category.managed
+    }?.let { it.copy(ref = ref) }
+
+/** Resolve visible file rows to their already loaded parent directories, in display order. */
+internal fun materialRefreshParentRefs(
+    nodes: List<MaterialNode>,
+    root: MaterialRef?,
+    children: Map<List<String>, List<MaterialEntry>>,
+    limit: Int = MATERIAL_LAZY_INSPECT_BATCH,
+): List<MaterialRef> {
+    if (root == null || limit <= 0) return emptyList()
+    return nodes.asSequence().filterIsInstance<MaterialNode.File>().mapNotNull { node ->
+        val ref = node.entry.ref
+        val ids = ref.documentIds
+        if (ref.rootKey != root.rootKey || ids.size !in 3..64 || ids.first() != root.documentIds.firstOrNull() ||
+            ids.distinct().size != ids.size
+        ) return@mapNotNull null
+        val parentIds = ids.dropLast(1)
+        if (children[parentIds].orEmpty().none { it.ref.documentIds == ids && it.name == node.entry.name }) {
+            return@mapNotNull null
+        }
+        children[parentIds.dropLast(1)].orEmpty().firstOrNull {
+            it.directory && !it.category.managed && it.ref.rootKey == root.rootKey && it.ref.documentIds == parentIds
+        }?.ref
+    }.distinctBy { it.documentIds }.take(limit).toList()
+}
 
 internal data class MaterialChatAttachmentRef(
     val id: String,
@@ -359,13 +420,39 @@ internal fun isAudioFile(mimeType: String, name: String): Boolean =
 
 internal fun isVideoFile(mimeType: String, name: String): Boolean =
     mimeType.startsWith("video/", ignoreCase = true) ||
-        fileExtensionLower(name) in setOf("mp4", "mkv", "webm", "mov", "avi", "3gp")
+        fileExtensionLower(name) in setOf("mp4", "m4v", "mkv", "webm", "mov", "avi", "3gp")
+
+internal fun isMarkdownFile(mimeType: String, name: String): Boolean {
+    val lowerMime = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+    if (lowerMime == "text/markdown" || lowerMime == "text/x-markdown" || lowerMime == "application/markdown") {
+        return true
+    }
+    return fileExtensionLower(name) in setOf("md", "markdown")
+}
+
+internal fun resolveVideoMimeType(mimeType: String, name: String): String? {
+    val normalized = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
+    if (normalized.startsWith("video/") && normalized != "video/*" && normalized.length > "video/".length) {
+        return normalized
+    }
+    return when (fileExtensionLower(name)) {
+        "mp4" -> "video/mp4"
+        "m4v" -> "video/x-m4v"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "mov" -> "video/quicktime"
+        "avi" -> "video/x-msvideo"
+        "3gp" -> "video/3gpp"
+        else -> null
+    }
+}
 
 internal fun isPreviewableTextFile(mimeType: String, name: String): Boolean {
     if (isPdfFile(mimeType, name) || isImageFile(mimeType, name) || isAudioFile(mimeType, name) || isVideoFile(mimeType, name)) {
         return false
     }
-    val lowerMime = mimeType.lowercase(Locale.ROOT)
+    if (isMarkdownFile(mimeType, name)) return true
+    val lowerMime = mimeType.substringBefore(';').trim().lowercase(Locale.ROOT)
     if (lowerMime.startsWith("text/") ||
         lowerMime == "application/json" ||
         lowerMime == "application/x-ndjson" ||
@@ -655,6 +742,72 @@ internal fun buildMaterialShareIntent(share: MaterialShare, chooserTitle: String
     }
 }
 
+internal fun isAllowedExternalVideoContentUri(
+    scheme: String?,
+    authority: String?,
+    path: String?,
+    expectedAuthority: String? = null,
+): Boolean {
+    if (!scheme.equals("content", ignoreCase = true)) return false
+    val cleanAuthority = authority?.trim().orEmpty()
+    if (cleanAuthority.isEmpty()) return false
+    if (expectedAuthority != null && cleanAuthority != expectedAuthority) return false
+    val cleanPath = path.orEmpty()
+    if (cleanPath.isBlank()) return false
+    val segments = cleanPath.split('/').filter { it.isNotEmpty() }
+    if (segments.any { it.equals("tree", ignoreCase = true) || it == ".." }) return false
+    return true
+}
+
+/**
+ * Builds a system ACTION_VIEW chooser intent for an app-verified read-only video content URI.
+ * Rejects file:// URIs, SAF tree URIs, unexpected authorities, and non-video MIME types.
+ */
+internal fun buildMaterialVideoViewIntent(
+    share: MaterialShare,
+    chooserTitle: String,
+    expectedAuthority: String? = null,
+): Intent? {
+    val view = buildMaterialVideoTargetIntent(share, expectedAuthority) ?: return null
+    return Intent.createChooser(view, chooserTitle).apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+}
+
+private fun buildMaterialVideoTargetIntent(share: MaterialShare, expectedAuthority: String?): Intent? {
+    val uri = share.uri
+    if (DocumentsContract.isTreeUri(uri)) return null
+    if (!isAllowedExternalVideoContentUri(uri.scheme, uri.authority, uri.path, expectedAuthority)) return null
+    val resolvedMime = resolveVideoMimeType(share.mimeType, share.displayName) ?: return null
+    return Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, resolvedMime)
+        clipData = ClipData.newRawUri(share.displayName, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+}
+
+internal fun hasMaterialVideoHandler(context: Context, view: Intent): Boolean = try {
+    context.packageManager.queryIntentActivities(view, PackageManager.MATCH_DEFAULT_ONLY).isNotEmpty()
+} catch (_: Exception) {
+    false
+}
+
+private fun isMaterialVideoShareForTarget(share: MaterialShare, target: MaterialActionTarget): Boolean {
+    val segments = share.uri.pathSegments
+    fun isUuid(value: String): Boolean = try {
+        UUID.fromString(value).toString() == value
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+    return when (target) {
+        is MaterialActionTarget.OrdinaryFile ->
+            segments.size == 2 && segments[0] == "video" && isUuid(segments[1])
+        is MaterialActionTarget.ArchiveItem ->
+            segments.size == 3 && segments[0] == "materials" && isUuid(segments[1]) && segments[2] == share.displayName
+        is MaterialActionTarget.SessionJsonl -> false
+    }
+}
+
 @StringRes
 internal fun materialCategoryLabelRes(category: MaterialCategory): Int = when (category) {
     MaterialCategory.CHAT -> R.string.ms_cat_chat
@@ -728,6 +881,8 @@ internal class MaterialSpaceController(
     private val launchExportPicker: (ExportDocumentRequest) -> Unit,
     private val launchShareIntent: (Intent) -> Boolean,
     private val pendingPicker: MaterialPendingPicker = MaterialPendingPicker(),
+    private val launchViewIntent: (Intent) -> Boolean = launchShareIntent,
+    private val canLaunchViewIntent: (Intent) -> Boolean = { hasMaterialVideoHandler(context, it) },
 ) {
     val files: MaterialFiles? get() = service.materialFiles
     val archive: MaterialArchive? get() = service.materialArchive
@@ -737,7 +892,6 @@ internal class MaterialSpaceController(
     var routeStack by mutableStateOf<List<MaterialRoute>>(listOf(MaterialRoute.Home))
         private set
     val currentRoute: MaterialRoute get() = routeStack.lastOrNull() ?: MaterialRoute.Home
-    var searchQuery by mutableStateOf("")
 
     var loading by mutableStateOf(false)
         private set
@@ -760,6 +914,11 @@ internal class MaterialSpaceController(
     val archiveItems = mutableStateMapOf<Pair<String, MaterialCategory>, List<MaterialArchiveItem>>()
     private val archiveBefore = mutableStateMapOf<Pair<String, MaterialCategory>, MaterialArchiveCursor>()
     private val archiveCounts = mutableStateMapOf<String, Map<MaterialCategory, Int>>()
+    private val archiveSignatures = mutableMapOf<Pair<String, MaterialCategory>, String>()
+    var archiveRevision by mutableIntStateOf(0)
+        private set
+    var fileRefreshRevision by mutableIntStateOf(0)
+        private set
     var nodeRevision by mutableIntStateOf(0)
         private set
     val availabilityByKey = mutableStateMapOf<MaterialArchiveKey, MaterialAvailability>()
@@ -798,6 +957,43 @@ internal class MaterialSpaceController(
     var previewGeneration by mutableIntStateOf(0)
         private set
     private var rootGeneration = 0
+    private var directoryRequestSequence = 0L
+    private val directoryRequests = mutableMapOf<List<String>, Long>()
+    private var directoryCheckSequence = 0L
+    private val directoryChecks = mutableMapOf<List<String>, Long>()
+    private val unavailableDirectories = mutableSetOf<List<String>>()
+    private var directoryTopologyGeneration = 0
+    private data class VisibleNodes(
+        val owner: Any,
+        val provider: (() -> List<MaterialNode>)?,
+        val lastParents: List<MaterialRef> = emptyList(),
+    )
+    private val visibleNodes = mutableMapOf<MaterialRoute, VisibleNodes>()
+
+    fun setVisibleMaterialNodesProvider(route: MaterialRoute, owner: Any, provider: () -> List<MaterialNode>) {
+        if (route in routeStack) visibleNodes[route] = VisibleNodes(owner, provider)
+    }
+
+    fun clearVisibleMaterialNodesProvider(route: MaterialRoute, owner: Any) {
+        val current = visibleNodes[route] ?: return
+        if (current.owner !== owner) return
+        if (route !in routeStack) {
+            visibleNodes.remove(route)
+            return
+        }
+        val parents = try {
+            materialRefreshParentRefs(current.provider?.invoke().orEmpty(), rootEntry?.ref, directoryChildren)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            current.lastParents
+        }
+        visibleNodes[route] = VisibleNodes(owner, null, parents)
+    }
+
+    private fun pruneVisibleNodes() {
+        visibleNodes.keys.removeAll { it !in routeStack }
+    }
 
     fun clearPreviewCaches() {
         synchronized(previewCacheLock) {
@@ -809,18 +1005,186 @@ internal class MaterialSpaceController(
         }
     }
 
+    var navigationGeneration by mutableIntStateOf(0)
+        private set
+
     private fun invalidateRoot(error: MaterialResult<*>? = null) {
+        if (rootEntry != null) navigationGeneration++
         rootGeneration++
+        directoryTopologyGeneration++
         clearPreviewCaches()
         rootEntry = null
         rootAccessError = error
         directoryChildren.clear()
         loadingDirectories.clear()
+        directoryRequests.clear()
+        directoryChecks.clear()
+        unavailableDirectories.clear()
         scanQueue = null
         scannedDirectories.clear()
         availabilityByKey.clear()
         recentCards = emptyList()
+        if (routeStack.any { it is MaterialRoute.DocumentFolder || it is MaterialRoute.FilePreview }) {
+            routeStack = listOf(MaterialRoute.Home)
+            pruneVisibleNodes()
+        }
         nodeRevision++
+    }
+
+    private fun replaceDirectorySnapshot(parent: MaterialRef, children: List<MaterialEntry>) {
+        val key = parent.documentIds
+        beginDirectoryCheck(parent)
+        unavailableDirectories.remove(key)
+        val stableChildren = stableMaterialChildren(children)
+        val previous = directoryChildren[key]
+        if (previous == stableChildren) return
+        val discarded = mutableListOf<MaterialEntry>()
+        if (previous != null) {
+            val current = stableChildren.associateBy { it.ref.documentIds }
+            val invalid = previous.filter { old ->
+                val new = current[old.ref.documentIds]
+                new == null || new.ref.rootKey != old.ref.rootKey || new.name != old.name ||
+                    new.directory != old.directory || new.category != old.category
+            }.map { it.ref }
+            val invalidRoute = routeStack.indexOfFirst { route ->
+                val ref = when (route) {
+                    is MaterialRoute.DocumentFolder -> route.entry.ref
+                    is MaterialRoute.FilePreview -> route.entry.ref
+                    else -> null
+                }
+                ref != null && invalid.any {
+                    it.rootKey == ref.rootKey && ref.documentIds.take(it.documentIds.size) == it.documentIds
+                }
+            }
+            if (invalidRoute > 0) {
+                routeStack = routeStack.take(invalidRoute)
+                pruneVisibleNodes()
+            }
+            discarded += previous.filter { current[it.ref.documentIds] != it && !it.directory }
+            for (removed in replacedMaterialDirectories(previous, stableChildren)) {
+                directoryTopologyGeneration++
+                val prefix = removed.documentIds
+                scanQueue = scanQueue?.filterNot { it.documentIds.take(prefix.size) == prefix }
+                scannedDirectories.removeAll { it.take(prefix.size) == prefix }
+                loadingDirectories.keys.filter { it.take(prefix.size) == prefix }.forEach { loadingDirectories.remove(it) }
+                directoryRequests.keys.filter { it.take(prefix.size) == prefix }.forEach { directoryRequests.remove(it) }
+                directoryChecks.keys.filter { it.take(prefix.size) == prefix }.forEach { directoryChecks.remove(it) }
+                unavailableDirectories.removeAll { it.take(prefix.size) == prefix }
+                val subtreeKeys = directoryChildren.keys.filter { it.size >= prefix.size && it.take(prefix.size) == prefix }
+                for (subtree in subtreeKeys) {
+                    discarded += directoryChildren.remove(subtree).orEmpty().filterNot { it.directory }
+                    loadingDirectories.remove(subtree)
+                    scannedDirectories.remove(subtree)
+                }
+            }
+        }
+        discardDocumentPreviews(discarded)
+        directoryChildren[key] = stableChildren
+        nodeRevision++
+    }
+
+    private fun beginDirectoryCheck(ref: MaterialRef): Long = (++directoryCheckSequence).also {
+        directoryChecks[ref.documentIds] = it
+    }
+
+    private fun isCurrentDirectoryCheck(ref: MaterialRef, check: Long): Boolean =
+        isCurrentMaterialDirectoryCheck(check, directoryChecks[ref.documentIds]) && isCurrentDirectory(ref)
+
+    private fun discardDocumentPreviews(discarded: List<MaterialEntry>) {
+        if (discarded.isNotEmpty()) {
+            synchronized(previewCacheLock) {
+                for (entry in discarded) {
+                    for (dimension in listOf(128, 360)) {
+                        val cacheKey = documentThumbnailKey(entry, dimension)
+                        thumbnailCache.remove(cacheKey)
+                        thumbnailFailed.remove(cacheKey)
+                    }
+                    val cacheKey = documentSnippetKey(entry)
+                    snippetCache.remove(cacheKey)
+                    snippetFailed.remove(cacheKey)
+                }
+                // Discard in-flight loads of the removed content while retaining other cached previews.
+                previewGeneration++
+            }
+        }
+    }
+
+    private fun markDirectoryUnavailable(ref: MaterialRef) {
+        if (!isCurrentDirectory(ref)) return
+        val key = ref.documentIds
+        val firstFailure = key !in unavailableDirectories
+        val previousPreviewGeneration = previewGeneration
+        directoryTopologyGeneration++
+        recentLoadGeneration++
+        directoryRequests.remove(key)
+        loadingDirectories.remove(key)
+        val affectedRecents = recentCards.mapNotNull { it.entry }.filter {
+            it.ref.rootKey == ref.rootKey && it.ref.documentIds.take(key.size) == key
+        }
+        if (affectedRecents.isNotEmpty()) {
+            recentCards = recentCards.filterNot { card -> card.entry in affectedRecents }
+            discardDocumentPreviews(affectedRecents)
+        }
+        // An empty snapshot prevents the folder screen from automatically retrying in a loop.
+        replaceDirectorySnapshot(ref, emptyList())
+        unavailableDirectories.add(key)
+        if (firstFailure && previewGeneration == previousPreviewGeneration) {
+            synchronized(previewCacheLock) { previewGeneration++ }
+        }
+        if (firstFailure) showToast(R.string.ms_err_unavailable)
+    }
+
+    private fun isBlockedDocument(ref: MaterialRef): Boolean = unavailableDirectories.any {
+        ref.documentIds.take(it.size) == it
+    }
+
+    private suspend fun handleDirectoryAccessLost(ref: MaterialRef, result: MaterialResult<*>, check: Long) {
+        val generation = rootGeneration
+        val root = rootEntry ?: return
+        val checked = try {
+            files?.root() ?: MaterialResult.NoDirectory
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            MaterialResult.Failed
+        }
+        currentCoroutineContext().ensureActive()
+        if (generation != rootGeneration || !isCurrentDirectoryCheck(ref, check)) return
+        when {
+            materialAccessLost(checked) -> invalidateRoot(checked)
+            checked is MaterialResult.Success && !sameMaterialRoot(root.ref, checked.value.ref) -> {
+                invalidateRoot()
+                loadRootAndWorkspace()
+            }
+            sameMaterialRoot(ref, root.ref) -> invalidateRoot(result)
+            else -> markDirectoryUnavailable(ref)
+        }
+    }
+
+    private fun replaceRootSnapshot(root: MaterialEntry, children: List<MaterialEntry>) {
+        val previous = directoryChildren[root.ref.documentIds]
+        if (previous != null && previous != stableMaterialChildren(children)) {
+            // Results started against the old root listing must not restore removed subtrees.
+            rootGeneration++
+            loadingDirectories.clear()
+            directoryRequests.clear()
+            scanQueue = null
+            scannedDirectories.clear()
+        }
+        rootEntry = root
+        rootAccessError = null
+        replaceDirectorySnapshot(root.ref, children)
+    }
+
+    private fun isCurrentDirectory(ref: MaterialRef): Boolean {
+        val root = rootEntry ?: return false
+        if (ref.rootKey != root.ref.rootKey) return false
+        if (ref.documentIds == root.ref.documentIds) return true
+        val parent = ref.documentIds.dropLast(1)
+        return directoryChildren[parent].orEmpty().any {
+            it.directory && it.ref.documentIds == ref.documentIds &&
+                (ref.observedName == null || it.name == ref.observedName)
+        }
     }
 
     fun documentThumbnailKey(entry: MaterialEntry, maxDimension: Int): String =
@@ -865,7 +1229,7 @@ internal class MaterialSpaceController(
     }
 
     suspend fun loadDocumentThumbnail(entry: MaterialEntry, maxDimension: Int): ImageBitmap? {
-        if (rootEntry?.ref?.rootKey != entry.ref.rootKey) return null
+        if (rootEntry?.ref?.rootKey != entry.ref.rootKey || isBlockedDocument(entry.ref)) return null
         if (entry.directory || entry.category.managed || !isImageFile(entry.mimeType, entry.name)) return null
         if (entry.size != null && entry.size > MATERIAL_THUMBNAIL_MAX_BYTES) return null
         val cacheKey = documentThumbnailKey(entry, maxDimension)
@@ -994,7 +1358,7 @@ internal class MaterialSpaceController(
     }
 
     suspend fun loadRecentDocumentSnippet(entry: MaterialEntry): String? {
-        if (rootEntry?.ref?.rootKey != entry.ref.rootKey) return null
+        if (rootEntry?.ref?.rootKey != entry.ref.rootKey || isBlockedDocument(entry.ref)) return null
         if (entry.directory || entry.category.managed || !isPreviewableTextFile(entry.mimeType, entry.name)) return null
         if (entry.size != null && entry.size > MATERIAL_RECENT_SNIPPET_MAX_FILE_BYTES) return null
         val cacheKey = documentSnippetKey(entry)
@@ -1068,20 +1432,19 @@ internal class MaterialSpaceController(
         if (currentRoute == route) return
         routeStack = routeStack + route
         if (route is MaterialRoute.DocumentFolder) {
-            loadDirectory(route.entry.ref)
+            loadDirectory(route.entry.ref, retryUnavailable = true)
         }
     }
 
     fun replaceTop(route: MaterialRoute) {
         routeStack = routeStack.dropLast(1) + route
+        pruneVisibleNodes()
     }
 
     fun pop(): Boolean {
         if (routeStack.size <= 1) return false
-        if (currentRoute is MaterialRoute.Search) {
-            searchQuery = ""
-        }
         routeStack = routeStack.dropLast(1)
+        pruneVisibleNodes()
         return true
     }
 
@@ -1089,6 +1452,7 @@ internal class MaterialSpaceController(
         tab = next
         if (currentRoute !is MaterialRoute.Home) {
             routeStack = listOf(MaterialRoute.Home)
+            pruneVisibleNodes()
         }
     }
 
@@ -1150,18 +1514,20 @@ internal class MaterialSpaceController(
 
     fun refreshAll() {
         refreshJob?.cancel()
-        invalidateRoot()
         val generation = ++refreshGeneration
         refreshJob = scope.launch {
-            loading = true
+            loading = rootEntry == null
             try {
-                loadArchiveMetadata()
-                currentCoroutineContext().ensureActive()
                 loadRootAndWorkspace()
                 currentCoroutineContext().ensureActive()
-                reloadRecents()
+                refreshVisibleDirectories()
                 currentCoroutineContext().ensureActive()
-                dataRevision++
+                if (currentRoute is MaterialRoute.FilePreview) fileRefreshRevision++
+                loadArchiveMetadata()
+                currentCoroutineContext().ensureActive()
+                reloadRecents(refreshDocuments = true)
+                currentCoroutineContext().ensureActive()
+                archive?.let { arc -> archiveLock.withLock { refreshLoadedArchive(arc) } }
             } finally {
                 if (generation == refreshGeneration) loading = false
             }
@@ -1172,6 +1538,9 @@ internal class MaterialSpaceController(
         val arc = archive ?: run {
             sessions = emptyList()
             archiveItems.clear()
+            archiveBefore.clear()
+            archiveCounts.clear()
+            archiveSignatures.clear()
             return
         }
         val loadedSessions = try {
@@ -1182,11 +1551,113 @@ internal class MaterialSpaceController(
             emptyList()
         }
         currentCoroutineContext().ensureActive()
-        sessions = loadedSessions
-        archiveItems.clear()
-        archiveBefore.clear()
-        archiveCounts.clear()
-        nodeRevision++
+        archiveLock.withLock {
+        if (sessions != loadedSessions) {
+            val currentIds = loadedSessions.mapTo(mutableSetOf()) { it.id }
+            val removedIds = sessions.filterNot { it.id in currentIds }.mapTo(mutableSetOf()) { it.id }
+            sessions = loadedSessions
+            archiveItems.keys.filter { it.first in removedIds }.forEach { archiveItems.remove(it) }
+            archiveBefore.keys.filter { it.first in removedIds }.forEach { archiveBefore.remove(it) }
+            archiveSignatures.keys.removeAll { it.first in removedIds }
+            removedIds.forEach { archiveCounts.remove(it) }
+            availabilityByKey.keys.filter { it.sessionId in removedIds }.forEach { availabilityByKey.remove(it) }
+            archiveRevision++
+            nodeRevision++
+        }
+        }
+    }
+
+    private suspend fun archivePageSignature(previous: String?, lines: List<String>): String = withContext(Dispatchers.Default) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        if (previous != null) digest.update(previous.toByteArray(Charsets.UTF_8))
+        for (line in lines) {
+            digest.update(line.toByteArray(Charsets.UTF_8))
+            digest.update('\n'.code.toByte())
+        }
+        digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+    }
+
+    /** Revalidate only pages already requested, keeping their old contents until a full replacement is ready. */
+    private suspend fun refreshLoadedArchive(arc: MaterialArchive) {
+        val keys = archiveItems.keys.toList()
+        if (keys.isEmpty()) return
+        val currentSessions = sessions.associateBy { it.id }
+        for (sessionId in keys.map { it.first }.distinct()) {
+            currentCoroutineContext().ensureActive()
+            val counts = try {
+                arc.counts(sessionId) as? MaterialResult.Success
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            archiveCounts[sessionId] = counts.value
+        }
+        for (key in keys) {
+            currentCoroutineContext().ensureActive()
+            val session = currentSessions[key.first] ?: continue
+            val previous = archiveItems[key] ?: continue
+            if (key.second == MaterialCategory.CHAT) {
+                val count = archiveCounts[key.first]?.get(MaterialCategory.CHAT) ?: continue
+                val updated = if (count == 0) emptyList() else listOf(
+                    MaterialArchiveItem(MaterialArchiveKey(session.id, key.second, session.id), session.title,
+                        "application/x-ndjson", session.lastActivityAt),
+                )
+                if (updated != previous) {
+                    archiveItems[key] = updated
+                    nodeRevision++
+                }
+                val page = try {
+                    arc.page(key.first, key.second) as? MaterialResult.Success
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (page != null) {
+                    val signature = archivePageSignature(null, page.value.lines.map { it.jsonl })
+                    if (archiveSignatures[key] != signature) {
+                        archiveSignatures[key] = signature
+                        archiveRevision++
+                    }
+                }
+                continue
+            }
+            val refreshed = mutableListOf<MaterialArchiveItem>()
+            var cursor: MaterialArchiveCursor? = null
+            var signature: String? = null
+            var complete = false
+            val seenCursors = mutableSetOf<MaterialArchiveCursor>()
+            do {
+                val page = try {
+                    arc.page(key.first, key.second, cursor) as? MaterialResult.Success
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                } ?: break
+                val next = page.value.before
+                if (next != null && !seenCursors.add(next)) break
+                refreshed += page.value.lines.map { it.item }
+                signature = archivePageSignature(signature, page.value.lines.map { it.jsonl })
+                cursor = next
+                complete = cursor == null || refreshed.size >= previous.size
+            } while (!complete)
+            if (!complete) continue
+            val contentChanged = archiveSignatures[key] != signature
+            if (previous != refreshed || contentChanged) {
+                archiveItems[key] = refreshed
+                if (cursor != null) archiveBefore[key] = cursor else archiveBefore.remove(key)
+                if (signature != null) archiveSignatures[key] = signature
+                if (contentChanged) {
+                    availabilityByKey.keys.filter { it.sessionId == key.first && it.category == key.second }
+                        .forEach { availabilityByKey.remove(it) }
+                    if (key.second == MaterialCategory.ATTACHMENT) clearPreviewCaches()
+                    archiveRevision++
+                }
+                nodeRevision++
+            }
+        }
     }
 
     suspend fun loadArchiveCategories(categories: List<MaterialCategory>, sessionId: String? = null) {
@@ -1235,6 +1706,7 @@ internal class MaterialSpaceController(
                     } else {
                         when (val result = arc.page(session.id, cat, cursor)) {
                             is MaterialResult.Success -> {
+                                archiveSignatures[key] = archivePageSignature(archiveSignatures[key], result.value.lines.map { it.jsonl })
                                 archiveItems[key] = archiveItems[key].orEmpty() + result.value.lines.map { it.item }
                                 result.value.before?.let { archiveBefore[key] = it } ?: archiveBefore.remove(key)
                             }
@@ -1258,63 +1730,201 @@ internal class MaterialSpaceController(
 
     private suspend fun loadRootAndWorkspace() {
         currentCoroutineContext().ensureActive()
-        val generation = rootGeneration
+        var generation = rootGeneration
+        val previousRoot = rootEntry?.ref
+        val rootCheck = previousRoot?.let(::beginDirectoryCheck)
         val mf = files ?: run {
-            invalidateRoot(MaterialResult.NoDirectory)
+            if (rootEntry != null || rootAccessError != MaterialResult.NoDirectory) {
+                invalidateRoot(MaterialResult.NoDirectory)
+            }
             return
         }
-        val rootRes = mf.root()
+        val rootRes = try {
+            mf.root()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            MaterialResult.Failed
+        }
         currentCoroutineContext().ensureActive()
-        if (generation != rootGeneration) return
+        if (generation != rootGeneration || (previousRoot != null && rootCheck != null &&
+                !isCurrentDirectoryCheck(previousRoot, rootCheck))) return
         when (rootRes) {
             is MaterialResult.Success -> {
                 val root = rootRes.value
-                val listRes = mf.list(root.ref)
+                if (!sameMaterialRoot(rootEntry?.ref, root.ref)) {
+                    // A different tree may have the same display name. Remove the old data
+                    // as soon as the new identity is known, before reading its children.
+                    invalidateRoot()
+                    generation = rootGeneration
+                }
+                val check = beginDirectoryCheck(root.ref)
+                val listRes = try {
+                    mf.list(root.ref)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    MaterialResult.Failed
+                }
                 currentCoroutineContext().ensureActive()
-                if (generation != rootGeneration) return
+                if (generation != rootGeneration || !isCurrentMaterialDirectoryCheck(check, directoryChecks[root.ref.documentIds])) return
                 when (listRes) {
                     is MaterialResult.Success -> {
-                        rootEntry = root
-                        rootAccessError = null
-                        directoryChildren.clear()
-                        directoryChildren[root.ref.documentIds] = listRes.value
-                        scanQueue = null
-                        scannedDirectories.clear()
+                        replaceRootSnapshot(root, listRes.value)
                     }
                     else -> {
-                        invalidateRoot(listRes)
+                        if (materialAccessLost(listRes)) invalidateRoot(listRes)
+                        else if (rootEntry == null) rootAccessError = listRes
                     }
                 }
             }
             else -> {
-                invalidateRoot(rootRes)
+                if (materialAccessLost(rootRes)) {
+                    if (rootEntry != null || rootAccessError != rootRes) invalidateRoot(rootRes)
+                } else if (rootEntry == null) rootAccessError = rootRes
             }
         }
     }
 
-    fun loadDirectory(parent: MaterialRef) {
+    private suspend fun refreshVisibleDirectories() {
         val mf = files ?: return
-        if (rootEntry?.ref?.rootKey != parent.rootKey) return
+        val root = rootEntry ?: return
+        val generation = rootGeneration
+        val candidates = linkedMapOf<List<String>, MaterialRef>()
+        fun add(ref: MaterialRef) {
+            if (ref.documentIds != root.ref.documentIds && isCurrentDirectory(ref)) candidates[ref.documentIds] = ref
+        }
+        routeStack.asReversed().forEach { route ->
+            when (route) {
+                is MaterialRoute.DocumentFolder -> add(route.entry.ref)
+                is MaterialRoute.FilePreview -> {
+                    val ids = route.entry.ref.documentIds.dropLast(1)
+                    directoryChildren[ids.dropLast(1)].orEmpty().firstOrNull { it.ref.documentIds == ids }?.let { add(it.ref) }
+                }
+                MaterialRoute.Search, is MaterialRoute.TypeList -> {
+                    val visible = visibleNodes[route] ?: return@forEach
+                    val parents = if (visible.provider == null) visible.lastParents else try {
+                        materialRefreshParentRefs(visible.provider.invoke(), root.ref, directoryChildren)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    parents.forEach(::add)
+                }
+                else -> Unit
+            }
+        }
+        for (ref in candidates.values.take(MATERIAL_LAZY_INSPECT_BATCH)) {
+            currentCoroutineContext().ensureActive()
+            if (generation != rootGeneration) return
+            if (!isCurrentDirectory(ref)) continue
+            val previous = directoryChildren[ref.documentIds]
+            val check = beginDirectoryCheck(ref)
+            val result = try {
+                mf.list(ref)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                MaterialResult.Failed
+            }
+            currentCoroutineContext().ensureActive()
+            if (generation != rootGeneration) return
+            if (!isCurrentDirectoryCheck(ref, check)) continue
+            if (!isCurrentDirectory(ref) || directoryChildren[ref.documentIds] != previous) continue
+            when (result) {
+                is MaterialResult.Success -> replaceDirectorySnapshot(ref, result.value)
+                MaterialResult.Unavailable, MaterialResult.NoDirectory, MaterialResult.Denied, MaterialResult.Conflict -> {
+                    val checkedRoot = try {
+                        mf.root()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        MaterialResult.Failed
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (generation != rootGeneration) return
+                    if (!isCurrentDirectoryCheck(ref, check)) continue
+                    if (checkedRoot !is MaterialResult.Success && !materialAccessLost(checkedRoot)) {
+                        if (materialAccessLost(result)) markDirectoryUnavailable(ref)
+                        continue
+                    }
+                    if (checkedRoot !is MaterialResult.Success || !sameMaterialRoot(root.ref, checkedRoot.value.ref)) {
+                        invalidateRoot(if (checkedRoot is MaterialResult.Success) null else checkedRoot)
+                        if (checkedRoot is MaterialResult.Success) loadRootAndWorkspace()
+                        return
+                    }
+                    if (materialAccessLost(result)) markDirectoryUnavailable(ref)
+                    val parentIds = ref.documentIds.dropLast(1)
+                    val parentRef = if (parentIds == root.ref.documentIds) root.ref else {
+                        directoryChildren[parentIds.dropLast(1)].orEmpty().firstOrNull {
+                            it.directory && it.ref.rootKey == root.ref.rootKey && it.ref.documentIds == parentIds
+                        }?.ref ?: continue
+                    }
+                    val parentPrevious = directoryChildren[parentIds]
+                    val parentCheck = beginDirectoryCheck(parentRef)
+                    val parentResult = try {
+                        mf.list(parentRef)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        MaterialResult.Failed
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (generation != rootGeneration) return
+                    if (!isCurrentDirectoryCheck(parentRef, parentCheck) || directoryChildren[parentIds] != parentPrevious) continue
+                    if (parentResult is MaterialResult.Success) {
+                        if (sameMaterialRoot(parentRef, root.ref)) replaceRootSnapshot(root, parentResult.value)
+                        else replaceDirectorySnapshot(parentRef, parentResult.value)
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun loadDirectory(parent: MaterialRef, retryUnavailable: Boolean = false) {
+        val mf = files ?: return
+        if (!isCurrentDirectory(parent)) return
         val generation = rootGeneration
         val key = parent.documentIds
+        val wasUnavailable = key in unavailableDirectories
+        if (wasUnavailable && !retryUnavailable) return
+        if (loadingDirectories[key] == true) return
+        val request = ++directoryRequestSequence
+        val previous = directoryChildren[key]
+        val check = beginDirectoryCheck(parent)
+        directoryRequests[key] = request
         loadingDirectories[key] = true
         scope.launch {
             try {
-                val res = mf.list(parent)
+                val res = try {
+                    mf.list(parent)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    MaterialResult.Failed
+                }
                 currentCoroutineContext().ensureActive()
-                if (generation != rootGeneration) return@launch
+                if (generation != rootGeneration || directoryRequests[key] != request || !isCurrentDirectoryCheck(parent, check)) return@launch
+                if (directoryChildren[key] != previous) return@launch
                 when (res) {
                     is MaterialResult.Success -> {
-                        directoryChildren[key] = res.value
-                        dataRevision++
+                        if (isCurrentDirectory(parent) && directoryChildren[key] == previous) {
+                            replaceDirectorySnapshot(parent, res.value)
+                        }
                     }
-                    MaterialResult.Unavailable, MaterialResult.NoDirectory -> {
-                        handleFailure(res)
+                    MaterialResult.Unavailable, MaterialResult.NoDirectory, MaterialResult.Denied -> {
+                        handleDirectoryAccessLost(parent, res, check)
+                        if (retryUnavailable && wasUnavailable && key in unavailableDirectories) showToast(R.string.ms_err_unavailable)
                     }
                     else -> showError(materialResultMessageRes(res))
                 }
             } finally {
-                if (generation == rootGeneration) loadingDirectories.remove(key)
+                if (generation == rootGeneration && directoryRequests[key] == request) {
+                    directoryRequests.remove(key)
+                    loadingDirectories.remove(key)
+                }
             }
         }
     }
@@ -1341,6 +1951,22 @@ internal class MaterialSpaceController(
             scanning = true
             try {
                 if (refreshFromRoot) {
+                    val rootCheck = beginDirectoryCheck(root.ref)
+                    val checkedRoot = mf.root()
+                    currentCoroutineContext().ensureActive()
+                    if (generation != rootGeneration || !isCurrentDirectoryCheck(root.ref, rootCheck)) return
+                    if (checkedRoot !is MaterialResult.Success || !sameMaterialRoot(root.ref, checkedRoot.value.ref)) {
+                        // Revalidate the currently authorized tree and drop the old identity immediately.
+                        if (checkedRoot !is MaterialResult.Success) {
+                            if (materialAccessLost(checkedRoot)) invalidateRoot(checkedRoot)
+                        }
+                        else {
+                            invalidateRoot()
+                            loadRootAndWorkspace()
+                        }
+                        return
+                    }
+                    val listCheck = beginDirectoryCheck(root.ref)
                     val rootList = try {
                         mf.list(root.ref)
                     } catch (cancelled: CancellationException) {
@@ -1349,28 +1975,24 @@ internal class MaterialSpaceController(
                         MaterialResult.Failed
                     }
                     currentCoroutineContext().ensureActive()
-                    if (generation != rootGeneration) return
+                    if (generation != rootGeneration || !isCurrentDirectoryCheck(root.ref, listCheck)) return
                     if (rootList !is MaterialResult.Success) {
-                        if (rootList == MaterialResult.Unavailable || rootList == MaterialResult.NoDirectory) {
+                        if (materialAccessLost(rootList)) {
                             invalidateRoot(rootList)
                         }
                         handleFailure(rootList)
                         return
                     }
                     val rootChildren = rootList.value
-                    rootGeneration++
+                    replaceRootSnapshot(checkedRoot.value, rootChildren)
                     generation = rootGeneration
-                    clearPreviewCaches()
-                    loadingDirectories.clear()
-                    directoryChildren.clear()
-                    directoryChildren[root.ref.documentIds] = rootChildren
+                    // An explicit new scan may retry previously inaccessible directories once.
+                    unavailableDirectories.clear()
                     scannedDirectories.clear()
                     scannedDirectories.add(root.ref.documentIds)
                     scanQueue = rootChildren
                         .filter { it.directory && !it.category.managed }
                         .map { it.ref }
-                    nodeRevision++
-                    scope.launch { reloadRecents() }
                 }
                 scanNextBatchLocked(mf, root, generation, limit = MATERIAL_SCAN_INITIAL_BATCH)
             } finally {
@@ -1406,6 +2028,13 @@ internal class MaterialSpaceController(
             currentCoroutineContext().ensureActive()
             val queue = scanQueue.orEmpty()
             val next = queue.firstOrNull() ?: return
+            if (!isCurrentDirectory(next) || next.documentIds in unavailableDirectories) {
+                scanQueue = queue.drop(1)
+                return@repeat
+            }
+            val topology = directoryTopologyGeneration
+            val previous = directoryChildren[next.documentIds]
+            val check = beginDirectoryCheck(next)
             val result = try {
                 mf.list(next)
             } catch (cancelled: CancellationException) {
@@ -1414,14 +2043,21 @@ internal class MaterialSpaceController(
                 MaterialResult.Failed
             }
             currentCoroutineContext().ensureActive()
-            if (generation != rootGeneration) return
+            if (generation != rootGeneration || topology != directoryTopologyGeneration || !isCurrentDirectoryCheck(next, check)) return
+            if (!isCurrentDirectory(next)) return
+            if (directoryChildren[next.documentIds] != previous) return
             if (result !is MaterialResult.Success) {
+                if (materialAccessLost(result)) {
+                    handleDirectoryAccessLost(next, result, check)
+                    if (generation != rootGeneration) return
+                    scanQueue = scanQueue.orEmpty().filterNot { it.documentIds == next.documentIds }
+                    return@repeat
+                }
                 handleFailure(result)
                 return
             }
             val children = result.value
-            directoryChildren[next.documentIds] = children
-            nodeRevision++
+            replaceDirectorySnapshot(next, children)
             scannedDirectories.add(next.documentIds)
             scanQueue = (queue.drop(1) + children.filter { it.directory && !it.category.managed }.map { it.ref })
                 .distinctBy { it.documentIds }.filter { it.documentIds !in scannedDirectories }
@@ -1451,8 +2087,11 @@ internal class MaterialSpaceController(
 
     fun archiveCount(sessionId: String, category: MaterialCategory): Int? = archiveCounts[sessionId]?.get(category)
 
-    private suspend fun reloadRecents() {
+    private var recentLoadGeneration = 0
+
+    private suspend fun reloadRecents(refreshDocuments: Boolean = false) {
         val generation = rootGeneration
+        val recentGeneration = ++recentLoadGeneration
         val arc = archive ?: run {
             recentCards = emptyList()
             return
@@ -1465,18 +2104,33 @@ internal class MaterialSpaceController(
         } catch (_: Exception) {
             emptyList()
         }
+        val listings = mutableMapOf<List<String>, List<MaterialEntry>?>()
         val resolved = buildList {
             for (item in raw) {
                 currentCoroutineContext().ensureActive()
-                if (generation != rootGeneration) return
+                if (generation != rootGeneration || recentGeneration != recentLoadGeneration) return
                 when (item) {
                     is MaterialRecent.Document -> {
-                        if (mf == null || rootEntry?.ref?.rootKey != item.ref.rootKey) continue
-                        val cached = directoryChildren.values.asSequence().flatten()
-                            .firstOrNull { it.ref.rootKey == item.ref.rootKey && it.ref.documentIds == item.ref.documentIds }
-                        val entry = cached ?: (mf.inspect(item.ref, MATERIAL_PREVIEW_MEDIA_MAX_BYTES) as? MaterialResult.Success)?.value
-                        if (generation != rootGeneration) return
-                        if (entry != null && !entry.directory && !entry.category.managed) {
+                        if (mf == null || rootEntry?.ref?.rootKey != item.ref.rootKey || isBlockedDocument(item.ref)) continue
+                        val parentIds = item.ref.documentIds.dropLast(1)
+                        if (parentIds.isEmpty() || parentIds.first() != rootEntry?.ref?.documentIds?.firstOrNull()) continue
+                        if (!listings.containsKey(parentIds)) {
+                            val cached = directoryChildren[parentIds]
+                            val rootIds = rootEntry?.ref?.documentIds
+                            listings[parentIds] = if (cached != null && (!refreshDocuments || parentIds == rootIds)) cached else {
+                                val result = try {
+                                    mf.list(MaterialRef(item.ref.rootKey, parentIds))
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    MaterialResult.Unavailable
+                                }
+                                (result as? MaterialResult.Success)?.value
+                            }
+                        }
+                        if (generation != rootGeneration || recentGeneration != recentLoadGeneration) return
+                        val entry = findRecentMaterialEntry(item.ref, listings[parentIds].orEmpty())
+                        if (entry != null) {
                             add(
                                 MaterialRecentCard(
                                     recent = item,
@@ -1498,7 +2152,7 @@ internal class MaterialSpaceController(
                         } catch (_: Exception) {
                             MaterialResult.Unavailable
                         }
-                        if (generation != rootGeneration) return
+                        if (generation != rootGeneration || recentGeneration != recentLoadGeneration) return
                         if (inspected is MaterialResult.Success) {
                             val arcItem = inspected.value
                             availabilityByKey[arcItem.key] = arcItem.availability
@@ -1532,7 +2186,7 @@ internal class MaterialSpaceController(
                 }
             }
         }
-        if (generation != rootGeneration) return
+        if (generation != rootGeneration || recentGeneration != recentLoadGeneration) return
         recentCards = resolved
     }
 
@@ -2237,6 +2891,130 @@ internal class MaterialSpaceController(
         }
     }
 
+    fun openVideoExternally(target: MaterialActionTarget, chooserTitle: String) {
+        if (busy) return
+        val expectedAuthority = "${context.packageName}.materials"
+        busy = true
+        scope.launch {
+            try {
+                val shareResult: MaterialResult<MaterialShare> = when (target) {
+                    is MaterialActionTarget.OrdinaryFile -> {
+                        if (target.entry.directory || target.entry.category.managed ||
+                            !isVideoFile(target.entry.mimeType, target.entry.name)
+                        ) {
+                            showError(R.string.ms_err_denied)
+                            return@launch
+                        }
+                        val mf = files ?: run { showError(R.string.ms_err_no_directory); return@launch }
+                        mf.openVideo(target.entry) { action ->
+                            action.operation == MaterialOperation.READ &&
+                                sameMaterialRoot(action.source.ref, target.entry.ref) &&
+                                action.source.name == target.entry.name && !action.source.directory &&
+                                !action.source.category.managed && isVideoFile(action.source.mimeType, action.source.name)
+                        }
+                    }
+                    is MaterialActionTarget.ArchiveItem -> {
+                        val item = target.item
+                        val displayName = item.label.orEmpty()
+                        if (item.key.category != MaterialCategory.ATTACHMENT || !isVideoFile(item.mimeType, displayName)) {
+                            showError(R.string.ms_err_denied)
+                            return@launch
+                        }
+                        val arc = archive ?: run { showError(R.string.ms_err_unavailable); return@launch }
+                        val inspected = when (val res = arc.inspect(item.key)) {
+                            is MaterialResult.Success -> res.value
+                            else -> {
+                                availabilityByKey[item.key] = MaterialAvailability.UNAVAILABLE
+                                nodeRevision++
+                                handleFailure(res)
+                                return@launch
+                            }
+                        }
+                        availabilityByKey[item.key] = inspected.availability
+                        if (inspected.availability == MaterialAvailability.UNAVAILABLE) {
+                            nodeRevision++
+                            showError(R.string.ms_err_unavailable)
+                            return@launch
+                        }
+                        if (inspected.key != item.key || !isVideoFile(inspected.mimeType, inspected.label.orEmpty())) {
+                            showError(R.string.ms_err_denied)
+                            return@launch
+                        }
+                        arc.share(item.key, MATERIAL_EXPORT_SHARE_MAX_BYTES) { key -> key == item.key }
+                    }
+                    is MaterialActionTarget.SessionJsonl -> {
+                        showError(R.string.ms_err_denied)
+                        return@launch
+                    }
+                }
+                when (shareResult) {
+                    is MaterialResult.Success -> {
+                        if (!isMaterialVideoShareForTarget(shareResult.value, target)) {
+                            showError(R.string.ms_err_video_open_unavailable)
+                            return@launch
+                        }
+                        val view = buildMaterialVideoTargetIntent(shareResult.value, expectedAuthority)
+                        val hasHandler = view != null && try {
+                            canLaunchViewIntent(view)
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!hasHandler) {
+                            showError(R.string.ms_err_video_open_unavailable)
+                            return@launch
+                        }
+                        val intent = buildMaterialVideoViewIntent(
+                            share = shareResult.value,
+                            chooserTitle = chooserTitle,
+                            expectedAuthority = expectedAuthority,
+                        )
+                        if (intent == null) {
+                            showError(R.string.ms_err_video_open_unavailable)
+                            return@launch
+                        }
+                        val launched = try {
+                            launchViewIntent(intent)
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!launched) {
+                            showError(R.string.ms_err_video_open_unavailable)
+                            return@launch
+                        }
+                        val recent = when (target) {
+                            is MaterialActionTarget.OrdinaryFile -> MaterialRecent.Document(target.entry.ref)
+                            is MaterialActionTarget.ArchiveItem -> MaterialRecent.Archive(target.item.key)
+                            is MaterialActionTarget.SessionJsonl -> return@launch
+                        }
+                        archive?.let { arc ->
+                            try {
+                                arc.markRecent(recent)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                return@let
+                            }
+                            reloadRecents()
+                        }
+                    }
+                    else -> {
+                        if (target is MaterialActionTarget.ArchiveItem && shareResult == MaterialResult.Unavailable) {
+                            availabilityByKey[target.item.key] = MaterialAvailability.UNAVAILABLE
+                            nodeRevision++
+                        }
+                        handleFailure(shareResult)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showError(R.string.ms_err_video_open_unavailable)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     fun shareTarget(target: MaterialActionTarget, chooserTitle: String) {
         if (busy) return
         busy = true
@@ -2288,13 +3066,22 @@ internal class MaterialSpaceController(
 
     private suspend fun reloadDirectorySync(parentRef: MaterialRef) {
         val mf = files ?: return
-        if (rootEntry?.ref?.rootKey != parentRef.rootKey) return
+        if (!isCurrentDirectory(parentRef)) return
         val generation = rootGeneration
+        val topology = directoryTopologyGeneration
+        val previous = directoryChildren[parentRef.documentIds]
+        val check = beginDirectoryCheck(parentRef)
         val listRes = mf.list(parentRef)
-        if (generation != rootGeneration) return
+        if (generation != rootGeneration || topology != directoryTopologyGeneration || !isCurrentDirectory(parentRef) ||
+            directoryChildren[parentRef.documentIds] != previous || !isCurrentDirectoryCheck(parentRef, check)
+        ) return
         when (listRes) {
             is MaterialResult.Success -> {
-                directoryChildren[parentRef.documentIds] = listRes.value
+                if (sameMaterialRoot(parentRef, rootEntry?.ref)) {
+                    replaceRootSnapshot(requireNotNull(rootEntry), listRes.value)
+                } else {
+                    replaceDirectorySnapshot(parentRef, listRes.value)
+                }
             }
             MaterialResult.Unavailable, MaterialResult.NoDirectory -> {
                 handleFailure(listRes)
@@ -2304,16 +3091,29 @@ internal class MaterialSpaceController(
     }
 
     private suspend fun handleFailure(result: MaterialResult<*>) {
-        if (result == MaterialResult.Unavailable || result == MaterialResult.NoDirectory) {
+        if (materialAccessLost(result)) {
             val generation = rootGeneration
-            service.refreshMediaSpace()
+            try {
+                service.refreshMediaSpace()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A refresh failure alone does not establish that access was revoked.
+            }
             if (generation != rootGeneration) return
             if (generation == rootGeneration) {
-                val root = files?.root()
+                val root = try {
+                    files?.root() ?: MaterialResult.NoDirectory
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    MaterialResult.Failed
+                }
                 if (generation != rootGeneration) return
-                if (generation == rootGeneration && (root !is MaterialResult.Success ||
-                        root.value.ref.rootKey != rootEntry?.ref?.rootKey)) {
-                    invalidateRoot(result)
+                if (materialAccessLost(root)) invalidateRoot(root)
+                else if (root is MaterialResult.Success && !sameMaterialRoot(root.value.ref, rootEntry?.ref)) {
+                    invalidateRoot()
+                    loadRootAndWorkspace()
                 }
             }
         }

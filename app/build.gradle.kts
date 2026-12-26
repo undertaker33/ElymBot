@@ -175,6 +175,9 @@ if (localReleaseSigningPropertiesFile.isFile) {
 
 dependencies {
     implementation(project(":core"))
+    implementation(libs.commonmark)
+    implementation(libs.commonmark.gfm.tables)
+    implementation(libs.commonmark.gfm.strikethrough)
     testImplementation(libs.junit)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)

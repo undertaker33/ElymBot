@@ -75,6 +75,7 @@ class MediaSpaceStore internal constructor(
     /** Refresh after returning from system settings or after an access failure. */
     fun refresh() {
         synchronized(settingsLock) {
+            if (currentTreeForAccess() == null) MaterialVideoUris.revokeAll()
             trackedTrees().forEach { tree ->
                 val key = ownedKey(tree)
                 val owned = prefs.getInt(key, 0)
@@ -123,6 +124,7 @@ class MediaSpaceStore internal constructor(
                 throw failure
             }
             mutableState.value = readState()
+            if (previous != treeUri) MaterialVideoUris.revokeAll()
             if (previous != null && previous != treeUri) {
                 if (hasReferences(previous)) releaseOwnedWrite(previous) else releaseOwnedGrant(previous)
             }
@@ -140,6 +142,7 @@ class MediaSpaceStore internal constructor(
             val edit = prefs.edit().remove(TREE).remove(NAME)
             trees.forEach { edit.putBoolean(revokedKey(it), true).putString(trackedKey(it), it.toString()) }
             if (!edit.commit()) throw IOException("Unable to clear directory")
+            MaterialVideoUris.revokeAll()
             trees.forEach(::releaseOwnedGrant)
             mutableState.value = readState()
         }

@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.StateFlow
 import com.elymbot.android.AppLanguageMode
 import com.elymbot.android.R
 import com.elymbot.android.currentAppLanguageMode
@@ -51,6 +52,7 @@ internal fun SettingsPage(
     backgroundNeedsAttention: Boolean = false,
     onToolPermissions: (() -> Unit)? = null,
     onCacheSettings: (() -> Unit)? = null,
+    visibleMediaSpace: StateFlow<MediaSpaceUiState?>? = null,
     onMaterialSpace: () -> Unit = {},
 ) {
     var editing by remember { mutableStateOf(false) }
@@ -71,8 +73,8 @@ internal fun SettingsPage(
     val languageMode = remember(configuration, localeTags, languageRefreshTick) {
         currentAppLanguageMode()
     }
-    val mediaSpace by remember(model.service) { model.service.mediaSpace }
-        .collectAsStateWithLifecycle(initialValue = MediaSpaceUiState())
+    val mediaSpace by (visibleMediaSpace?.collectAsStateWithLifecycle()
+        ?: remember(model.service) { model.service.mediaSpace }.collectAsStateWithLifecycle(initialValue = null))
     val browseScroll = rememberScrollState()
     PrimaryPage(
         R.string.elym_settings, current, footerClearance,
@@ -122,12 +124,12 @@ internal fun SettingsPage(
                         ),
                     )
                 }
-                val mediaSpaceUnavailable = mediaSpace.configured && !mediaSpace.available
+                val mediaSpaceUnavailable = mediaSpace?.let { it.configured && !it.available } == true
                 add(
                     SettingsEntry(
                         title = stringResource(R.string.media_space_title),
                         icon = R.drawable.elym_box,
-                        valueLabel = mediaSpaceSummaryLabel(mediaSpace),
+                        valueLabel = mediaSpace?.let { mediaSpaceSummaryLabel(it) },
                         badgeDot = mediaSpaceUnavailable,
                         badgeDotDescription = if (mediaSpaceUnavailable) {
                             stringResource(R.string.media_space_unavailable_badge)

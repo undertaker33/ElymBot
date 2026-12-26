@@ -5,6 +5,7 @@ import android.content.Intent
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -17,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -40,6 +43,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,7 +52,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,16 +64,20 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,9 +91,9 @@ import com.elymbot.android.data.MaterialEntry
 import com.elymbot.android.data.MaterialResult
 import com.elymbot.android.data.MaterialSession
 import java.util.Locale
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 private sealed interface MaterialSheetState {
@@ -128,13 +139,16 @@ internal fun MaterialSpacePage(
     back: () -> Unit,
     onOpenSessionMessage: suspend (sessionId: String, messageId: String?, recordId: String?) -> Boolean,
     onLaunchShare: ((Intent) -> Boolean)? = null,
+    onLaunchView: ((Intent) -> Boolean)? = null,
+    visibleMediaSpace: StateFlow<MediaSpaceUiState?>? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val service = model.service
-    val mediaSpace by remember(service) { service.mediaSpace }
-        .collectAsStateWithLifecycle(initialValue = MediaSpaceUiState())
+    val observedSpace by (visibleMediaSpace?.collectAsStateWithLifecycle()
+        ?: remember(service) { service.mediaSpace }.collectAsStateWithLifecycle(initialValue = null))
     val latestOnLaunchShare by rememberUpdatedState(onLaunchShare)
+    val latestOnLaunchView by rememberUpdatedState(onLaunchView)
     val exportLaunchHolder = remember { mutableStateOf<((ExportDocumentRequest) -> Unit)?>(null) }
     val pendingPicker = rememberSaveable(saver = MaterialPendingPicker.Saver) { MaterialPendingPicker() }
 
@@ -150,6 +164,22 @@ internal fun MaterialSpacePage(
             },
             launchShareIntent = { intent ->
                 val override = latestOnLaunchShare
+                if (override != null) {
+                    override(intent)
+                } else {
+                    try {
+                        context.startActivity(intent)
+                        true
+                    } catch (_: ActivityNotFoundException) {
+                        false
+                    } catch (_: SecurityException) {
+                        false
+                    }
+                }
+            },
+            canLaunchViewIntent = { intent -> latestOnLaunchView != null || hasMaterialVideoHandler(context, intent) },
+            launchViewIntent = { intent ->
+                val override = latestOnLaunchView
                 if (override != null) {
                     override(intent)
                 } else {
@@ -197,25 +227,21 @@ internal fun MaterialSpacePage(
         onDispose { controller.dispose() }
     }
 
-    LaunchedEffect(controller, mediaSpace.configured, mediaSpace.available, mediaSpace.directoryName) {
-        controller.refreshAll()
-    }
-
-    var resumeCount by remember { mutableStateOf(0) }
+    // ElymBotApp refreshes the grant on resume. Wait for the service's first real snapshot.
+    var resumeCount by remember(controller) { mutableStateOf(0) }
     LifecycleResumeEffect(controller) {
-        if (resumeCount > 0) {
-            scope.launch {
-                service.refreshMediaSpace()
-                controller.refreshAll()
-            }
-        }
         resumeCount++
         onPauseOrDispose {}
+    }
+    val mediaSpace = observedSpace
+    LaunchedEffect(controller, mediaSpace, resumeCount, current) {
+        if (current && mediaSpace != null && resumeCount > 0) controller.refreshAll()
     }
 
     var activeSheet by remember { mutableStateOf<MaterialSheetState?>(null) }
     var operationGeneration by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val shareChooserTitle = stringResource(R.string.ms_share_chooser_title)
+    val videoOpenChooserTitle = stringResource(R.string.ms_video_open_chooser_title)
     val latestOpenSessionMessage by rememberUpdatedState(onOpenSessionMessage)
 
     fun jumpToOriginalSession(sessionId: String, messageId: String?, recordId: String?) {
@@ -346,22 +372,24 @@ internal fun MaterialSpacePage(
 
     BackHandler(enabled = current && (activeSheet != null || controller.routeStack.size > 1), onBack = handleBack)
 
-    val route = controller.currentRoute
     val reduced = LocalReducedMotion.current
-    var searchSubmitTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
 
     Box(Modifier.fillMaxSize().testTag("ms_page_root")) {
-        Column(Modifier.fillMaxSize()) {
+        MaterialNavigation(controller, current) { destination, active ->
+            val route = destination.route
+            var query by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+            var searchSubmitTick by rememberSaveable { mutableStateOf(0) }
             MaterialSpaceHeader(
+                active = active,
                 route = route,
-                searchQuery = controller.searchQuery,
-                onSearchQueryChange = { controller.searchQuery = it },
+                searchQuery = query,
+                onSearchQueryChange = { query = it },
                 onSearchSubmit = { searchSubmitTick++ },
                 onBack = handleBack,
                 onOpenSearch = { controller.push(MaterialRoute.Search) },
                 onClearOrCloseSearch = {
-                    if (controller.searchQuery.isNotEmpty()) {
-                        controller.searchQuery = ""
+                    if (query.text.isNotEmpty()) {
+                        query = TextFieldValue()
                     } else {
                         controller.pop()
                     }
@@ -371,8 +399,12 @@ internal fun MaterialSpacePage(
             )
 
             Box(Modifier.weight(1f).fillMaxWidth().then(LocalPageBodyMotion.current)) {
+                if (delayedMaterialLoading(route == MaterialRoute.Home && mediaSpace == null)) {
+                    Text(stringResource(R.string.ms_loading), color = Muted, modifier = Modifier.align(Alignment.Center))
+                }
                 when (route) {
-                    MaterialRoute.Home -> MaterialHomeContent(
+                    MaterialRoute.Home -> if (mediaSpace != null) MaterialHomeContent(
+                        tab = destination.tab,
                         mediaSpace = mediaSpace,
                         controller = controller,
                         onOpenSpaceMenu = { activeSheet = MaterialSheetState.SpaceMenu },
@@ -384,6 +416,8 @@ internal fun MaterialSpacePage(
                     )
                     MaterialRoute.Search -> MaterialSearchContent(
                         controller = controller,
+                        active = active,
+                        query = query.text,
                         searchSubmitTick = searchSubmitTick,
                         onOpenSortMenu = { activeSheet = MaterialSheetState.SortMenu },
                         onOpenNodeMenu = { node ->
@@ -416,6 +450,7 @@ internal fun MaterialSpacePage(
                         onOpenItemMenu = { target -> activeSheet = MaterialSheetState.ItemMenu(target) },
                     )
                     is MaterialRoute.TypeList -> MaterialTypeListContent(
+                        active = active,
                         filter = route.filter,
                         controller = controller,
                         onOpenSortMenu = { activeSheet = MaterialSheetState.SortMenu },
@@ -436,6 +471,7 @@ internal fun MaterialSpacePage(
                             )
                         },
                         onRequestShare = { target -> controller.shareTarget(target, shareChooserTitle) },
+                        onOpenExternalVideo = { target -> controller.openVideoExternally(target, videoOpenChooserTitle) },
                     )
                     is MaterialRoute.ArchivePreview -> MaterialArchivePreviewScreen(
                         item = route.item,
@@ -455,6 +491,7 @@ internal fun MaterialSpacePage(
                             )
                         },
                         onRequestShare = { target -> controller.shareTarget(target, shareChooserTitle) },
+                        onOpenExternalVideo = { target -> controller.openVideoExternally(target, videoOpenChooserTitle) },
                     )
                     is MaterialRoute.SessionChatPreview -> MaterialSessionChatPreviewScreen(
                         session = route.session,
@@ -462,7 +499,7 @@ internal fun MaterialSpacePage(
                         anchorMessageId = route.anchorMessageId,
                         anchorRecordId = route.anchorRecordId,
                         controller = controller,
-                        onOpenAttachment = { item -> controller.openArchiveItem(item) },
+                        onOpenAttachment = { item -> controller.openListedArchive(item, videoOpenChooserTitle) },
                         onOpenOriginalSession = { sessionId, msgId, recId ->
                             jumpToOriginalSession(sessionId, msgId, recId)
                         },
@@ -510,7 +547,7 @@ internal fun MaterialSpacePage(
     }
 
     // Active Sheet Overlays
-    if (current) {
+    if (current && mediaSpace != null) {
         when (val sheet = activeSheet) {
             MaterialSheetState.SpaceMenu -> {
                 val rootLabel = mediaSpace.directoryName?.takeIf { it.isNotBlank() }
@@ -725,6 +762,32 @@ internal fun MaterialSpacePage(
                         )
                     }
                     if (!unavailable) {
+                        if (target.isVideo()) {
+                            if (controller.currentRoute !is MaterialRoute.FilePreview &&
+                                controller.currentRoute !is MaterialRoute.ArchivePreview
+                            ) {
+                                SheetActionItem(
+                                    label = stringResource(R.string.ms_video_details),
+                                    glyph = MaterialGlyphKind.SUMMARY,
+                                    onClick = {
+                                        activeSheet = null
+                                        when (target) {
+                                            is MaterialActionTarget.OrdinaryFile -> controller.openFile(target.entry)
+                                            is MaterialActionTarget.ArchiveItem -> controller.openArchiveItem(target.item)
+                                            is MaterialActionTarget.SessionJsonl -> Unit
+                                        }
+                                    },
+                                )
+                            }
+                            SheetActionItem(
+                                label = stringResource(R.string.ms_video_open_with),
+                                glyph = MaterialGlyphKind.VIDEO,
+                                onClick = {
+                                    activeSheet = null
+                                    controller.openVideoExternally(target, videoOpenChooserTitle)
+                                },
+                            )
+                        }
                         SheetActionItem(
                             label = stringResource(R.string.ms_save_as),
                             glyph = MaterialGlyphKind.EXPORT,
@@ -949,11 +1012,70 @@ internal fun MaterialSpacePage(
     }
 }
 
+internal fun materialTransitionKind(fromDepth: Int, toDepth: Int): NavTransitionKind = when {
+    toDepth < fromDepth -> NavTransitionKind.Back
+    toDepth > fromDepth -> NavTransitionKind.Forward
+    else -> NavTransitionKind.Tab
+}
+
+private data class MaterialDestination(
+    val route: MaterialRoute,
+    val depth: Int,
+    val tab: MaterialSpaceTab,
+    val state: SaveableStateHolder,
+)
+
+@Composable
+private fun MaterialNavigation(
+    controller: MaterialSpaceController,
+    current: Boolean,
+    content: @Composable ColumnScope.(MaterialDestination, Boolean) -> Unit,
+) {
+    val reduced = LocalReducedMotion.current
+    val paper = pageBackgroundBrush()
+    // Keep list/preview offsets in memory only. Each stack entry owns a holder until popped.
+    key(controller, controller.navigationGeneration) {
+        CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+            val stack = controller.routeStack
+            val holders = stack.mapIndexed { index, route ->
+                key(index, route) { rememberSaveableStateHolder() }
+            }
+            val target = MaterialDestination(stack.last(), stack.lastIndex, controller.tab, holders.last())
+            AnimatedContent(
+                targetState = target,
+                modifier = Modifier.fillMaxSize(),
+                transitionSpec = {
+                    val kind = materialTransitionKind(initialState.depth, targetState.depth)
+                    materialPageTransition(kind, reduced, reverseTab = targetState.tab < initialState.tab)
+                },
+                label = "Material navigation",
+            ) { page ->
+                val active = current && page == target
+                val interaction = if (active) Modifier else Modifier
+                    .clearAndSetSemantics {}
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                page.state.SaveableStateProvider(page.tab.name) {
+                    Column(Modifier.fillMaxSize().background(paper).then(interaction)) {
+                        content(page, active)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun MaterialSpaceHeader(
+    active: Boolean,
     route: MaterialRoute,
-    searchQuery: String,
-    onSearchQueryChange: (String) -> Unit,
+    searchQuery: TextFieldValue,
+    onSearchQueryChange: (TextFieldValue) -> Unit,
     onSearchSubmit: () -> Unit = {},
     onBack: () -> Unit,
     onOpenSearch: () -> Unit,
@@ -964,7 +1086,9 @@ private fun MaterialSpaceHeader(
     if (route is MaterialRoute.Search) {
         val focusRequester = remember { FocusRequester() }
         val keyboard = LocalSoftwareKeyboardController.current
-        LaunchedEffect(Unit) {
+        var restoreFocus by rememberSaveable { mutableStateOf(true) }
+        LaunchedEffect(active) {
+            if (!active || !restoreFocus) return@LaunchedEffect
             focusRequester.requestFocus()
             keyboard?.show()
         }
@@ -990,12 +1114,18 @@ private fun MaterialSpaceHeader(
             ) {
                 BasicTextField(
                     value = searchQuery,
-                    onValueChange = onSearchQueryChange,
+                    onValueChange = {
+                        if (active) {
+                            restoreFocus = true
+                            onSearchQueryChange(it)
+                        }
+                    },
                     singleLine = true,
                     textStyle = TextStyle(color = Ink, fontSize = 15.sp, lineHeight = 20.sp),
                     cursorBrush = SolidColor(Accent),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = {
+                        restoreFocus = false
                         keyboard?.hide()
                         onSearchSubmit()
                     }),
@@ -1006,7 +1136,7 @@ private fun MaterialSpaceHeader(
                         .testTag("ms_search_input"),
                     decorationBox = { field ->
                         Box {
-                            if (searchQuery.isEmpty()) {
+                            if (searchQuery.text.isEmpty()) {
                                 Text(hint, color = Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             field()
@@ -1080,6 +1210,7 @@ private fun MaterialSpaceHeader(
 
 @Composable
 private fun MaterialHomeContent(
+    tab: MaterialSpaceTab,
     mediaSpace: MediaSpaceUiState,
     controller: MaterialSpaceController,
     onOpenSpaceMenu: () -> Unit,
@@ -1089,33 +1220,39 @@ private fun MaterialHomeContent(
     onOpenFileMenu: (MaterialEntry) -> Unit,
     onSelectDirectory: () -> Unit,
 ) {
+    val videoOpenChooserTitle = stringResource(R.string.ms_video_open_chooser_title)
     val context = LocalContext.current
     val rootEntry = controller.rootEntry
-    val rootFolders = controller.ordinaryRootFolders()
-    val rootFiles = controller.ordinaryRootFiles()
+    val children = rootEntry?.let { controller.directoryChildren[it.ref.documentIds] }
+    val rootFolders = remember(children, controller.sortOrder) { controller.ordinaryRootFolders() }
+    val rootFiles = remember(children, controller.sortOrder) { controller.ordinaryRootFiles() }
+    val showLoading = delayedMaterialLoading(
+        mediaSpace.configured && mediaSpace.available && rootEntry == null && controller.rootAccessError == null,
+    )
     val recents = controller.recentCards
     val sessions = controller.sessions
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().testTag("ms_home_list"),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = if (tab == MaterialSpaceTab.DIRECTORY) Arrangement.Top else Arrangement.spacedBy(10.dp),
     ) {
         item(key = "home-tabs") {
             AnimatedSegmentBar(
                 items = MaterialSpaceTab.entries,
-                selected = controller.tab,
+                selected = tab,
                 labelOf = { stringResource(it.labelRes) },
                 onSelect = controller::selectTab,
-                modifier = Modifier.padding(bottom = 4.dp).testTag("ms_home_tabs"),
+                modifier = Modifier.padding(bottom = if (tab == MaterialSpaceTab.DIRECTORY) 14.dp else 4.dp).testTag("ms_home_tabs"),
             )
         }
 
-        when (controller.tab) {
+        when (tab) {
             MaterialSpaceTab.DIRECTORY -> {
                 if (recents.isNotEmpty()) {
                     item(key = "recent-header") {
                         PreviewSectionLabel(stringResource(R.string.ms_recent_opened))
+                        Spacer(Modifier.height(10.dp))
                     }
                     item(key = "recent-grid") {
                         MaterialRecentGrid(
@@ -1123,12 +1260,13 @@ private fun MaterialHomeContent(
                             controller = controller,
                             onOpen = { card ->
                                 when {
-                                    card.entry != null -> controller.openFile(card.entry)
-                                    card.archiveItem != null -> controller.openArchiveItem(card.archiveItem)
+                                    card.entry != null -> controller.openListedFile(card.entry, videoOpenChooserTitle)
+                                    card.archiveItem != null -> controller.openListedArchive(card.archiveItem, videoOpenChooserTitle)
                                     card.session != null -> controller.openSessionChat(card.session)
                                 }
                             },
                         )
+                        Spacer(Modifier.height(10.dp))
                     }
                 }
 
@@ -1170,6 +1308,9 @@ private fun MaterialHomeContent(
                                     label = stringResource(R.string.ms_sort),
                                     onClick = onOpenSortMenu,
                                 )
+                                if (showLoading) {
+                                    Text(stringResource(R.string.ms_loading), color = Muted, fontSize = 13.sp)
+                                }
                                 if (rootEntry != null) {
                                     RoundAction(
                                         icon = R.drawable.elym_plus,
@@ -1244,49 +1385,44 @@ private fun MaterialHomeContent(
                     }
                 }
 
-                item(key = "folders-card") {
-                    Group {
-                        MaterialArchiveCategories.forEachIndexed { idx, cat ->
-                            if (idx > 0) HorizontalDivider(Modifier.padding(start = 66.dp, end = 16.dp), color = Line.copy(alpha = 0.7f))
-                            MaterialEntryRow(
-                                title = stringResource(materialCategoryLabelRes(cat)),
-                                subtitle = null,
-                                badge = { MaterialIconBadge(materialGlyphForCategory(cat), materialCategoryTint(cat)) },
-                                onClick = { controller.push(MaterialRoute.ArchiveCategory(cat)) },
-                                modifier = Modifier.testTag("ms_cat_${cat.name.lowercase(Locale.ROOT)}"),
-                            )
-                        }
-                        rootFolders.forEach { folder ->
-                            HorizontalDivider(Modifier.padding(start = 66.dp, end = 16.dp), color = Line.copy(alpha = 0.7f))
-                            val cachedCount = controller.directoryChildren[folder.ref.documentIds]?.size
-                            val subtitle = cachedCount?.let { pluralStringResource(R.plurals.ms_item_count, it, it) }
-                                ?: formatMaterialTime(folder.modifiedEpochMillis).ifEmpty { null }
-                            val isUserFolder = folder.category == MaterialCategory.USER_FILE
-                            MaterialEntryRow(
-                                title = folder.name,
-                                subtitle = subtitle,
-                                badge = { MaterialIconBadge(MaterialGlyphKind.FOLDER, materialCategoryTint(folder.category)) },
-                                onClick = { controller.openFile(folder) },
-                                onMore = if (isUserFolder) ({ onOpenFolderMenu(folder) }) else null,
-                            )
-                        }
+                val categoryCount = MaterialArchiveCategories.size
+                val folderCount = categoryCount + rootFolders.size
+                itemsIndexed(MaterialArchiveCategories, key = { _, category -> "category:$category" }) { index, cat ->
+                    MaterialGroupedCardItem(index, folderCount, Modifier.padding(top = if (index == 0) 10.dp else 0.dp)) {
+                        MaterialEntryRow(
+                            title = stringResource(materialCategoryLabelRes(cat)),
+                            subtitle = null,
+                            badge = { MaterialIconBadge(materialGlyphForCategory(cat), materialCategoryTint(cat)) },
+                            onClick = { controller.push(MaterialRoute.ArchiveCategory(cat)) },
+                            modifier = Modifier.testTag("ms_cat_${cat.name.lowercase(Locale.ROOT)}"),
+                        )
                     }
                 }
-
-                if (rootFiles.isNotEmpty()) {
-                    item(key = "root-files-card") {
-                        Group {
-                            rootFiles.forEachIndexed { idx, file ->
-                                if (idx > 0) HorizontalDivider(Modifier.padding(start = 66.dp, end = 16.dp), color = Line.copy(alpha = 0.7f))
-                                OrdinaryFileRow(
-                                    entry = file,
-                                    controller = controller,
-                                    context = context,
-                                    onClick = { controller.openFile(file) },
-                                    onMore = { onOpenFileMenu(file) },
-                                )
-                            }
-                        }
+                itemsIndexed(rootFolders, key = { _, folder -> "folder:${folder.ref.documentIds.last()}" }) { index, folder ->
+                    MaterialGroupedCardItem(categoryCount + index, folderCount) {
+                        val cachedCount = controller.directoryChildren[folder.ref.documentIds]?.size
+                        val subtitle = cachedCount?.let { pluralStringResource(R.plurals.ms_item_count, it, it) }
+                            ?: formatMaterialTime(folder.modifiedEpochMillis).ifEmpty { null }
+                        val isUserFolder = folder.category == MaterialCategory.USER_FILE
+                        MaterialEntryRow(
+                            title = folder.name,
+                            subtitle = subtitle,
+                            badge = { MaterialIconBadge(MaterialGlyphKind.FOLDER, materialCategoryTint(folder.category)) },
+                            onClick = { controller.openFile(folder) },
+                            onMore = if (isUserFolder) ({ onOpenFolderMenu(folder) }) else null,
+                        )
+                    }
+                }
+                itemsIndexed(rootFiles, key = { _, file -> "file:${file.ref.documentIds.last()}" }) { index, file ->
+                    val gap = if (index == 0) 10.dp else 0.dp
+                    MaterialGroupedCardItem(index, rootFiles.size, Modifier.padding(top = gap)) {
+                        OrdinaryFileRow(
+                            entry = file,
+                            controller = controller,
+                            context = context,
+                            onClick = { controller.openListedFile(file, videoOpenChooserTitle) },
+                            onMore = { onOpenFileMenu(file) },
+                        )
                     }
                 }
             }
@@ -1389,6 +1525,18 @@ private fun MaterialRecentGrid(
 }
 
 @Composable
+private fun delayedMaterialLoading(waiting: Boolean): Boolean {
+    var visible by remember(waiting) { mutableStateOf(false) }
+    LaunchedEffect(waiting) {
+        if (waiting) {
+            delay(300L)
+            visible = true
+        }
+    }
+    return visible
+}
+
+@Composable
 private fun MaterialDocumentFolderContent(
     folder: MaterialEntry,
     controller: MaterialSpaceController,
@@ -1397,11 +1545,13 @@ private fun MaterialDocumentFolderContent(
     onOpenFolderMenu: (MaterialEntry) -> Unit,
     onOpenFileMenu: (MaterialEntry) -> Unit,
 ) {
+    val videoOpenChooserTitle = stringResource(R.string.ms_video_open_chooser_title)
     val context = LocalContext.current
     val rawChildren = controller.directoryChildren[folder.ref.documentIds]
     val isLoading = controller.loadingDirectories[folder.ref.documentIds] == true
+    val showStatus = delayedMaterialLoading(rawChildren == null)
     LaunchedEffect(folder.ref, rawChildren == null) {
-        if (rawChildren == null && !isLoading) {
+        if (controller.currentRoute == MaterialRoute.DocumentFolder(folder) && rawChildren == null && !isLoading) {
             controller.loadDirectory(folder.ref)
         }
     }
@@ -1424,7 +1574,12 @@ private fun MaterialDocumentFolderContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = pluralStringResource(R.plurals.ms_item_count, sorted.size, sorted.size),
+                    text = when {
+                        rawChildren != null -> pluralStringResource(R.plurals.ms_item_count, sorted.size, sorted.size)
+                        !showStatus -> ""
+                        isLoading -> stringResource(R.string.ms_loading)
+                        else -> stringResource(R.string.ms_err_unavailable)
+                    },
                     color = Muted,
                     fontSize = 13.sp,
                     modifier = Modifier.padding(start = 4.dp),
@@ -1443,11 +1598,7 @@ private fun MaterialDocumentFolderContent(
             }
         }
         when {
-            isLoading && rawChildren == null -> item(key = "loading") {
-                Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                    Text(stringResource(R.string.ms_loading), color = Muted, fontSize = 14.sp)
-                }
-            }
+            rawChildren == null -> Unit
             sorted.isEmpty() -> item(key = "empty") {
                 EmptyMessage(stringResource(R.string.ms_empty_files), R.drawable.elym_box)
             }
@@ -1458,7 +1609,7 @@ private fun MaterialDocumentFolderContent(
                             title = entry.name,
                             subtitle = formatMaterialTime(entry.modifiedEpochMillis).ifEmpty { null },
                             badge = { MaterialIconBadge(MaterialGlyphKind.FOLDER, materialCategoryTint(entry.category)) },
-                            onClick = { controller.openFile(entry) },
+                            onClick = { controller.openListedFile(entry, videoOpenChooserTitle) },
                             onMore = if (!entry.category.managed) ({ onOpenFolderMenu(entry) }) else null,
                         )
                     } else {
@@ -1466,7 +1617,7 @@ private fun MaterialDocumentFolderContent(
                             entry = entry,
                             controller = controller,
                             context = context,
-                            onClick = { controller.openFile(entry) },
+                            onClick = { controller.openListedFile(entry, videoOpenChooserTitle) },
                             onMore = { onOpenFileMenu(entry) },
                         )
                     }
@@ -1485,7 +1636,7 @@ private fun MaterialArchiveCategoryContent(
 ) {
     val scope = rememberCoroutineScope()
     LaunchedEffect(category, controller.sessions, controller.dataRevision) {
-        controller.loadArchiveCategories(listOf(category))
+        if (controller.currentRoute == MaterialRoute.ArchiveCategory(category)) controller.loadArchiveCategories(listOf(category))
     }
     val nodes = remember(controller.nodeRevision, controller.dataRevision, controller.sortOrder, category) {
         controller.nodesForArchiveCategory(category)
@@ -1503,6 +1654,7 @@ private fun MaterialArchiveCategoryContent(
 
 @Composable
 private fun MaterialTypeListContent(
+    active: Boolean,
     filter: MaterialTypeFilter,
     controller: MaterialSpaceController,
     onOpenSortMenu: () -> Unit,
@@ -1522,29 +1674,16 @@ private fun MaterialTypeListContent(
         MaterialTypeFilter.VIDEO,
         MaterialTypeFilter.DOCUMENT,
     )
-    val typeVisitId = remember(filter) { UUID.randomUUID().toString() }
-    var initialScanPending by remember(typeVisitId, scansDirectories, controller.rootEntry?.ref, controller.dataRevision) {
-        mutableStateOf(scansDirectories && controller.rootEntry != null)
-    }
-    LaunchedEffect(typeVisitId, scansDirectories, controller.rootEntry?.ref, controller.dataRevision) {
-        if (!scansDirectories) {
-            initialScanPending = false
-            return@LaunchedEffect
-        }
-        try {
-            controller.prepareAndScanDirectories(refreshFromRoot = true)
-        } finally {
-            initialScanPending = false
-        }
-    }
-    LaunchedEffect(filter, controller.sessions, controller.dataRevision) {
-        controller.loadArchiveCategories(listOf(category))
+    val initialScanPending = materialScanPending(controller, active, scansDirectories, 0)
+    LaunchedEffect(active, filter, controller.sessions, controller.dataRevision) {
+        if (active) controller.loadArchiveCategories(listOf(category))
     }
     val nodes = remember(controller.nodeRevision, controller.dataRevision, controller.sortOrder, filter) {
         controller.nodesForType(filter)
     }
     MaterialNodeListBody(
         nodes = nodes,
+        visibilityRoute = MaterialRoute.TypeList(filter),
         controller = controller,
         emptyRes = R.string.ms_empty_files,
         onOpenSortMenu = onOpenSortMenu,
@@ -1559,38 +1698,52 @@ private fun MaterialTypeListContent(
 }
 
 @Composable
-private fun MaterialSearchContent(
+private fun materialScanPending(
     controller: MaterialSpaceController,
+    active: Boolean,
+    enabled: Boolean,
+    submit: Int,
+): Boolean {
+    val revision = controller.dataRevision
+    var scannedRevision by rememberSaveable { mutableStateOf<Int?>(null) }
+    var scannedSubmit by rememberSaveable { mutableStateOf<Int?>(null) }
+    val pending = enabled && controller.rootEntry != null &&
+        (scannedRevision != revision || scannedSubmit != submit)
+    LaunchedEffect(active, enabled, pending, revision, submit) {
+        if (!active) return@LaunchedEffect
+        if (!enabled) {
+            scannedRevision = null
+        } else if (pending) {
+            controller.prepareAndScanDirectories(refreshFromRoot = true)
+            scannedRevision = revision
+            scannedSubmit = submit
+        }
+    }
+    return pending
+}
+
+@Composable
+private fun MaterialSearchContent(
+    active: Boolean,
+    controller: MaterialSpaceController,
+    query: String,
     searchSubmitTick: Int,
     onOpenSortMenu: () -> Unit,
     onOpenNodeMenu: (MaterialNode) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val searchVisitId = remember { UUID.randomUUID().toString() }
-    val hasQuery = controller.searchQuery.isNotBlank()
-    var initialScanPending by remember(searchVisitId, hasQuery, searchSubmitTick, controller.rootEntry?.ref, controller.dataRevision) {
-        mutableStateOf(hasQuery && controller.rootEntry != null)
-    }
-    LaunchedEffect(searchVisitId, hasQuery, searchSubmitTick, controller.rootEntry?.ref, controller.dataRevision) {
-        if (!hasQuery) {
-            initialScanPending = false
-            return@LaunchedEffect
-        }
-        try {
-            controller.prepareAndScanDirectories(refreshFromRoot = true)
-        } finally {
-            initialScanPending = false
-        }
-    }
-    LaunchedEffect(hasQuery, controller.sessions, controller.dataRevision) {
-        if (hasQuery) controller.loadArchiveCategories(MaterialArchiveCategories)
+    val hasQuery = query.isNotBlank()
+    val initialScanPending = materialScanPending(controller, active, hasQuery, searchSubmitTick)
+    LaunchedEffect(active, hasQuery, controller.sessions, controller.dataRevision) {
+        if (active && hasQuery) controller.loadArchiveCategories(MaterialArchiveCategories)
     }
     val allNodes = remember(controller.nodeRevision, controller.dataRevision, controller.sortOrder) { controller.allUnifiedNodes() }
-    val filtered = remember(allNodes, controller.searchQuery) {
-        filterMaterialNodes(allNodes, controller.searchQuery)
+    val filtered = remember(allNodes, query) {
+        filterMaterialNodes(allNodes, query)
     }
     MaterialNodeListBody(
         nodes = filtered,
+        visibilityRoute = MaterialRoute.Search,
         controller = controller,
         emptyRes = R.string.ms_search_empty,
         onOpenSortMenu = onOpenSortMenu,
@@ -1610,8 +1763,11 @@ private fun MaterialSessionDetailContent(
     controller: MaterialSpaceController,
     onOpenItemMenu: (MaterialActionTarget) -> Unit,
 ) {
+    val videoOpenChooserTitle = stringResource(R.string.ms_video_open_chooser_title)
     LaunchedEffect(session.id, controller.dataRevision) {
-        controller.loadArchiveCategories(MaterialArchiveCategories, session.id)
+        if (controller.currentRoute == MaterialRoute.SessionDetail(session)) {
+            controller.loadArchiveCategories(MaterialArchiveCategories, session.id)
+        }
     }
     val context = LocalContext.current
     val chatItems = controller.archiveItems[session.id to MaterialCategory.CHAT].orEmpty()
@@ -1680,7 +1836,7 @@ private fun MaterialSessionDetailContent(
                             materialCategoryTint(item.key.category),
                         )
                     },
-                    onClick = { controller.openArchiveItem(item) },
+                    onClick = { controller.openListedArchive(item, videoOpenChooserTitle) },
                     onMore = { onOpenItemMenu(MaterialActionTarget.ArchiveItem(item, session)) },
                 )
             }
@@ -1728,7 +1884,7 @@ private fun MaterialSessionDetailContent(
                                 fallbackTint = materialCategoryTint(MaterialCategory.ATTACHMENT, lost = lost, pdf = pdf),
                             )
                         },
-                        onClick = { controller.openArchiveItem(att) },
+                        onClick = { controller.openListedArchive(att, videoOpenChooserTitle) },
                         onMore = { onOpenItemMenu(MaterialActionTarget.ArchiveItem(att, session)) },
                         modifier = Modifier.testTag("ms_attachment_${att.key.recordId}"),
                     )
@@ -1752,13 +1908,34 @@ private fun MaterialNodeListBody(
     emptyRes: Int,
     onOpenSortMenu: () -> Unit,
     onOpenNodeMenu: (MaterialNode) -> Unit,
+    visibilityRoute: MaterialRoute? = null,
     extraLoading: Boolean = false,
     loadMore: Boolean = false,
     onLoadMore: () -> Unit = {},
 ) {
+    val videoOpenChooserTitle = stringResource(R.string.ms_video_open_chooser_title)
     val context = LocalContext.current
     val isLoadingMore = extraLoading || controller.scanning || controller.archiveLoading
+    val listState = rememberLazyListState()
+    if (visibilityRoute != null) {
+        val latestNodes by rememberUpdatedState(nodes)
+        DisposableEffect(controller, visibilityRoute, listState) {
+            val owner = Any()
+            controller.setVisibleMaterialNodesProvider(visibilityRoute, owner) {
+                // One toolbar precedes the data rows. Layout can lag a sort or filter by a frame.
+                val snapshot = latestNodes
+                listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                    val key = item.key
+                    if (key == "list-toolbar" || key == "list-empty" || key == "load-more-directories") return@mapNotNull null
+                    snapshot.getOrNull(item.index - 1)?.takeIf { it.stableKey == key }
+                        ?: snapshot.firstOrNull { it.stableKey == key }
+                }
+            }
+            onDispose { controller.clearVisibleMaterialNodesProvider(visibilityRoute, owner) }
+        }
+    }
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().testTag("ms_node_list"),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.Top,
@@ -1806,7 +1983,7 @@ private fun MaterialNodeListBody(
                             entry = node.entry,
                             controller = controller,
                             context = context,
-                            onClick = { controller.openFile(node.entry) },
+                            onClick = { controller.openListedFile(node.entry, videoOpenChooserTitle) },
                             onMore = { onOpenNodeMenu(node) },
                         )
                         is MaterialNode.SessionTranscript -> {
@@ -1854,7 +2031,7 @@ private fun MaterialNodeListBody(
                                         fallbackTint = materialCategoryTint(node.category, lost = lost, pdf = pdf),
                                     )
                                 },
-                                onClick = { controller.openArchiveItem(node.item) },
+                                onClick = { controller.openListedArchive(node.item, videoOpenChooserTitle) },
                                 onMore = { onOpenNodeMenu(node) },
                             )
                         }
@@ -1983,6 +2160,28 @@ private fun SheetFooterButtons(
             danger = confirmDanger,
             enabled = enabled,
         )
+    }
+}
+
+private fun MaterialActionTarget.isVideo(): Boolean = when (this) {
+    is MaterialActionTarget.OrdinaryFile -> !entry.directory && !entry.category.managed &&
+        isVideoFile(entry.mimeType, entry.name)
+    is MaterialActionTarget.ArchiveItem -> item.key.category == MaterialCategory.ATTACHMENT &&
+        isVideoFile(item.mimeType, item.label.orEmpty())
+    is MaterialActionTarget.SessionJsonl -> false
+}
+
+private fun MaterialSpaceController.openListedFile(entry: MaterialEntry, chooserTitle: String) {
+    val target = MaterialActionTarget.OrdinaryFile(entry)
+    if (target.isVideo()) openVideoExternally(target, chooserTitle) else openFile(entry)
+}
+
+private fun MaterialSpaceController.openListedArchive(item: MaterialArchiveItem, chooserTitle: String) {
+    val target = MaterialActionTarget.ArchiveItem(item, sessions.firstOrNull { it.id == item.key.sessionId })
+    if (target.isVideo() && (availabilityByKey[item.key] ?: item.availability) != MaterialAvailability.UNAVAILABLE) {
+        openVideoExternally(target, chooserTitle)
+    } else {
+        openArchiveItem(item)
     }
 }
 

@@ -104,7 +104,9 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -460,23 +462,21 @@ internal fun MaterialThumbnailBadge(
         mutableStateOf(cacheKey?.let(controller::cachedThumbnail))
     }
 
-    LaunchedEffect(cacheKey, generation) {
-        if (generation != controller.previewGeneration) return@LaunchedEffect
-        if (cacheKey == null) {
-            bitmap = null
-            return@LaunchedEffect
+    if (cacheKey != null && bitmap == null) {
+        LaunchedEffect(cacheKey, generation) {
+            if (generation != controller.previewGeneration) return@LaunchedEffect
+            val cached = controller.cachedThumbnail(cacheKey)
+            if (cached != null) {
+                bitmap = cached
+                return@LaunchedEffect
+            }
+            val result = when {
+                canLoadDocument && entry != null -> controller.loadDocumentThumbnail(entry, 128)
+                canLoadArchive && archiveItem != null -> controller.loadArchiveImageThumbnail(archiveItem, 128)
+                else -> null
+            }
+            if (generation == controller.previewGeneration) bitmap = result
         }
-        val cached = controller.cachedThumbnail(cacheKey)
-        if (cached != null) {
-            bitmap = cached
-            return@LaunchedEffect
-        }
-        val result = when {
-            canLoadDocument && entry != null -> controller.loadDocumentThumbnail(entry, 128)
-            canLoadArchive && archiveItem != null -> controller.loadArchiveImageThumbnail(archiveItem, 128)
-            else -> null
-        }
-        if (generation == controller.previewGeneration) bitmap = result
     }
 
     val loaded = bitmap
@@ -535,23 +535,21 @@ internal fun MaterialRecentPreviewBox(
         mutableStateOf(thumbKey?.let(controller::cachedThumbnail))
     }
 
-    LaunchedEffect(thumbKey, generation) {
-        if (generation != controller.previewGeneration) return@LaunchedEffect
-        if (thumbKey == null) {
-            thumbBitmap = null
-            return@LaunchedEffect
+    if (thumbKey != null && thumbBitmap == null) {
+        LaunchedEffect(thumbKey, generation) {
+            if (generation != controller.previewGeneration) return@LaunchedEffect
+            val cached = controller.cachedThumbnail(thumbKey)
+            if (cached != null) {
+                thumbBitmap = cached
+                return@LaunchedEffect
+            }
+            val result = when {
+                canLoadDocumentThumb && entry != null -> controller.loadDocumentThumbnail(entry, 360)
+                canLoadArchiveThumb && archiveItem != null -> controller.loadArchiveImageThumbnail(archiveItem, 360)
+                else -> null
+            }
+            if (generation == controller.previewGeneration) thumbBitmap = result
         }
-        val cached = controller.cachedThumbnail(thumbKey)
-        if (cached != null) {
-            thumbBitmap = cached
-            return@LaunchedEffect
-        }
-        val result = when {
-            canLoadDocumentThumb && entry != null -> controller.loadDocumentThumbnail(entry, 360)
-            canLoadArchiveThumb && archiveItem != null -> controller.loadArchiveImageThumbnail(archiveItem, 360)
-            else -> null
-        }
-        if (generation == controller.previewGeneration) thumbBitmap = result
     }
 
     val canLoadTextSnippet = !card.unavailable &&
@@ -565,19 +563,17 @@ internal fun MaterialRecentPreviewBox(
         mutableStateOf(snippetKey?.let(controller::cachedSnippet))
     }
 
-    LaunchedEffect(snippetKey, generation) {
-        if (generation != controller.previewGeneration) return@LaunchedEffect
-        if (snippetKey == null || entry == null) {
-            textSnippet = null
-            return@LaunchedEffect
+    if (snippetKey != null && entry != null && textSnippet == null) {
+        LaunchedEffect(snippetKey, generation) {
+            if (generation != controller.previewGeneration) return@LaunchedEffect
+            val cached = controller.cachedSnippet(snippetKey)
+            if (cached != null) {
+                textSnippet = cached
+                return@LaunchedEffect
+            }
+            val result = controller.loadRecentDocumentSnippet(entry)
+            if (generation == controller.previewGeneration) textSnippet = result
         }
-        val cached = controller.cachedSnippet(snippetKey)
-        if (cached != null) {
-            textSnippet = cached
-            return@LaunchedEffect
-        }
-        val result = controller.loadRecentDocumentSnippet(entry)
-        if (generation == controller.previewGeneration) textSnippet = result
     }
 
     val shape = RoundedCornerShape(15.dp)
@@ -798,15 +794,43 @@ internal fun sessionKindLabel(kind: String?): String =
 
 private sealed interface PreviewLoadState {
     data object Loading : PreviewLoadState
-    data class Text(val content: String, val truncated: Boolean, val monospace: Boolean) : PreviewLoadState
+    data class Text(
+        val content: String,
+        val truncated: Boolean,
+        val monospace: Boolean,
+        val markdown: MaterialMarkdownDocument? = null,
+    ) : PreviewLoadState
     data class ImageReady(val bitmap: ImageBitmap) : PreviewLoadState
-    data class PdfFile(val file: File) : PreviewLoadState
+    data class PdfFile(val file: File, val firstPage: PdfPagePreview) : PreviewLoadState
     data class VideoInfo(val thumbnail: ImageBitmap?, val durationMillis: Long?) : PreviewLoadState
     data object AudioReady : PreviewLoadState
     data object MetadataOnly : PreviewLoadState
     data object OriginalUnavailable : PreviewLoadState
     data object TooLarge : PreviewLoadState
     data class Error(val messageRes: Int) : PreviewLoadState
+}
+
+private data class PdfPagePreview(val pageCount: Int, val bitmap: ImageBitmap?, val failed: Boolean)
+
+private suspend fun prepareTextPreview(
+    content: Pair<String, Boolean>,
+    mimeType: String,
+    name: String,
+    palette: MaterialMarkdownPalette,
+): PreviewLoadState.Text = PreviewLoadState.Text(
+    content = content.first,
+    truncated = content.second,
+    monospace = isMonospacePreviewFile(mimeType, name),
+    markdown = if (isMarkdownFile(mimeType, name)) prepareMaterialMarkdown(content.first, palette) else null,
+)
+
+private suspend fun preparePdfPreview(file: File): PreviewLoadState.PdfFile {
+    var prepared = false
+    try {
+        return PreviewLoadState.PdfFile(file, renderPdfPage(file, 0)).also { prepared = true }
+    } finally {
+        if (!prepared) deleteStagedPreviewFile(file)
+    }
 }
 
 internal suspend fun stageInputToTempFile(context: Context, input: InputStream, maxBytes: Long): File =
@@ -822,6 +846,13 @@ internal suspend fun stageInputToTempFile(context: Context, input: InputStream, 
             throw t
         }
     }
+
+// Disposal can happen after the composition's scope is cancelled. Keep this cleanup off the UI thread.
+private val previewCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+private fun deleteStagedPreviewFile(file: File?) {
+    if (file != null) previewCleanupScope.launch { file.delete() }
+}
 
 internal suspend fun decodeSampledBitmapFromFile(file: File, maxDimension: Int = 1600): ImageBitmap? =
     withContext(Dispatchers.IO) {
@@ -847,19 +878,20 @@ internal fun MaterialFilePreviewScreen(
     onNavigateParent: () -> Unit,
     onRequestSaveAs: (MaterialActionTarget, String) -> Unit,
     onRequestShare: (MaterialActionTarget) -> Unit,
+    onOpenExternalVideo: ((MaterialActionTarget) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val generation = controller.previewGeneration
-    var state by remember(entry.ref, controller.dataRevision, generation) { mutableStateOf<PreviewLoadState>(PreviewLoadState.Loading) }
-    var stagedPdfFile by remember(entry.ref, controller.dataRevision, generation) { mutableStateOf<File?>(null) }
+    val markdownPalette = materialMarkdownPalette()
+    var state by remember(entry.ref, generation) { mutableStateOf<PreviewLoadState>(PreviewLoadState.Loading) }
+    var stagedPdfFile by remember(entry.ref, generation) { mutableStateOf<File?>(null) }
+    var videoSourceChecked by remember(entry.ref, generation) { mutableStateOf(false) }
 
-    DisposableEffect(stagedPdfFile) {
-        val file = stagedPdfFile
-        onDispose { file?.delete() }
+    DisposableEffect(entry.ref, generation) {
+        onDispose { deleteStagedPreviewFile(stagedPdfFile) }
     }
 
-    LaunchedEffect(entry.ref, controller.dataRevision, generation) {
-        state = PreviewLoadState.Loading
+    LaunchedEffect(entry.ref, controller.dataRevision, controller.fileRefreshRevision, generation) {
         val mf = controller.files ?: run {
             state = PreviewLoadState.Error(R.string.ms_err_no_directory)
             return@LaunchedEffect
@@ -872,7 +904,9 @@ internal fun MaterialFilePreviewScreen(
         if (isAudio) {
             val checked = mf.inspect(entry.ref, MATERIAL_PREVIEW_MEDIA_MAX_BYTES)
             state = when (checked) {
-                is MaterialResult.Success -> PreviewLoadState.AudioReady
+                is MaterialResult.Success -> if (sameMaterialRoot(entry.ref, checked.value.ref) &&
+                    entry.name == checked.value.name && !checked.value.category.managed
+                ) PreviewLoadState.AudioReady else PreviewLoadState.Error(materialResultMessageRes(MaterialResult.Conflict))
                 MaterialResult.TooLarge -> PreviewLoadState.TooLarge
                 else -> PreviewLoadState.Error(materialResultMessageRes(checked))
             }
@@ -886,29 +920,34 @@ internal fun MaterialFilePreviewScreen(
         val inspected = when (val res = mf.inspect(entry.ref, maxRead)) {
             is MaterialResult.Success -> res.value
             MaterialResult.TooLarge -> {
+                videoSourceChecked = isVideo
                 state = PreviewLoadState.TooLarge
                 return@LaunchedEffect
             }
             else -> {
+                videoSourceChecked = false
                 state = PreviewLoadState.Error(materialResultMessageRes(res))
                 return@LaunchedEffect
             }
         }
+        if (!sameMaterialRoot(entry.ref, inspected.ref) || entry.name != inspected.name || inspected.category.managed) {
+            videoSourceChecked = false
+            state = PreviewLoadState.Error(materialResultMessageRes(MaterialResult.Conflict))
+            return@LaunchedEffect
+        }
+        videoSourceChecked = isVideo
         if (generation != controller.previewGeneration) return@LaunchedEffect
         when {
             isText -> {
                 val res = mf.read(inspected.ref, MATERIAL_PREVIEW_TEXT_MAX_BYTES, { true }) { input ->
                     readBoundedText(input, MATERIAL_PREVIEW_TEXT_MAX_BYTES)
                 }
-                state = when (res) {
-                    is MaterialResult.Success -> PreviewLoadState.Text(
-                        content = res.value.first,
-                        truncated = res.value.second,
-                        monospace = isMonospacePreviewFile(entry.mimeType, entry.name),
-                    )
+                val prepared = when (res) {
+                    is MaterialResult.Success -> prepareTextPreview(res.value, entry.mimeType, entry.name, markdownPalette)
                     MaterialResult.TooLarge -> PreviewLoadState.TooLarge
                     else -> PreviewLoadState.Error(materialResultMessageRes(res))
                 }
+                if (generation == controller.previewGeneration) state = prepared
             }
             isImage -> {
                 val res = mf.read(inspected.ref, MATERIAL_PREVIEW_MEDIA_MAX_BYTES, { true }) { input ->
@@ -931,14 +970,19 @@ internal fun MaterialFilePreviewScreen(
                     stageInputToTempFile(context, input, MATERIAL_PREVIEW_MEDIA_MAX_BYTES)
                 }
                 if (generation != controller.previewGeneration) {
-                    (res as? MaterialResult.Success)?.value?.delete()
+                    deleteStagedPreviewFile((res as? MaterialResult.Success)?.value)
                     return@LaunchedEffect
                 }
                 state = when (res) {
                     is MaterialResult.Success -> {
-                        stagedPdfFile?.delete()
-                        stagedPdfFile = res.value
-                        PreviewLoadState.PdfFile(res.value)
+                        val prepared = preparePdfPreview(res.value)
+                        if (generation != controller.previewGeneration) {
+                            deleteStagedPreviewFile(prepared.file)
+                            return@LaunchedEffect
+                        }
+                        deleteStagedPreviewFile(stagedPdfFile)
+                        stagedPdfFile = prepared.file
+                        prepared
                     }
                     MaterialResult.TooLarge -> PreviewLoadState.TooLarge
                     else -> PreviewLoadState.Error(materialResultMessageRes(res))
@@ -963,6 +1007,10 @@ internal fun MaterialFilePreviewScreen(
     }
 
     val target = MaterialActionTarget.OrdinaryFile(entry)
+    val currentPreviewState = state
+    val canOpenVideoExternally = !entry.directory && !entry.category.managed &&
+        isVideoFile(entry.mimeType, entry.name) && onOpenExternalVideo != null &&
+        (currentPreviewState !is PreviewLoadState.Error || videoSourceChecked || currentPreviewState.messageRes == R.string.ms_err_failed)
     val locationLabel = entry.path.dropLast(1).lastOrNull()
         ?: controller.rootEntry?.name
         ?: stringResource(materialCategoryLabelRes(entry.category))
@@ -992,15 +1040,19 @@ internal fun MaterialFilePreviewScreen(
                         stageInputToTempFile(context, input, MATERIAL_PREVIEW_MEDIA_MAX_BYTES)
                     } as? MaterialResult.Success)?.value
                 },
+                onOpenExternalVideo = if (canOpenVideoExternally) ({ onOpenExternalVideo.invoke(target) }) else null,
+                externalActionBusy = controller.busy,
             )
-            PreviewSectionLabel(stringResource(R.string.ms_file_info))
-            Group {
-                MaterialEntryRow(
-                    title = locationLabel,
-                    subtitle = infoSubtitle.ifEmpty { entry.mimeType },
-                    badge = { MaterialIconBadge(MaterialGlyphKind.FOLDER, materialCategoryTint(entry.category)) },
-                    onClick = onNavigateParent,
-                )
+            if (state != PreviewLoadState.Loading) {
+                PreviewSectionLabel(stringResource(R.string.ms_file_info))
+                Group {
+                    MaterialEntryRow(
+                        title = locationLabel,
+                        subtitle = infoSubtitle.ifEmpty { entry.mimeType },
+                        badge = { MaterialIconBadge(MaterialGlyphKind.FOLDER, materialCategoryTint(entry.category)) },
+                        onClick = onNavigateParent,
+                    )
+                }
             }
         }
         MaterialPreviewFooter(
@@ -1021,23 +1073,22 @@ internal fun MaterialArchivePreviewScreen(
     onNavigateCategory: (MaterialCategory) -> Unit,
     onRequestSaveAs: (MaterialActionTarget, String) -> Unit,
     onRequestShare: (MaterialActionTarget) -> Unit,
+    onOpenExternalVideo: ((MaterialActionTarget) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val generation = controller.previewGeneration
-    var inspectedItem by remember(item.key, controller.dataRevision, generation) { mutableStateOf(item) }
-    var state by remember(item.key, controller.dataRevision, generation) { mutableStateOf<PreviewLoadState>(PreviewLoadState.Loading) }
-    var rawArchiveJson by remember(item.key, controller.dataRevision, generation) { mutableStateOf<String?>(null) }
+    val markdownPalette = materialMarkdownPalette()
+    var inspectedItem by remember(item.key, generation) { mutableStateOf(item) }
+    var state by remember(item.key, generation) { mutableStateOf<PreviewLoadState>(PreviewLoadState.Loading) }
+    var rawArchiveJson by remember(item.key, generation) { mutableStateOf<String?>(null) }
     var structuredMode by remember(item.key) { mutableStateOf(true) }
-    var stagedPdfFile by remember(item.key, controller.dataRevision, generation) { mutableStateOf<File?>(null) }
+    var stagedPdfFile by remember(item.key, generation) { mutableStateOf<File?>(null) }
 
-    DisposableEffect(stagedPdfFile) {
-        val file = stagedPdfFile
-        onDispose { file?.delete() }
+    DisposableEffect(item.key, generation) {
+        onDispose { deleteStagedPreviewFile(stagedPdfFile) }
     }
 
-    LaunchedEffect(item.key, controller.dataRevision, generation) {
-        state = PreviewLoadState.Loading
-        rawArchiveJson = null
+    LaunchedEffect(item.key, controller.dataRevision, controller.archiveRevision, generation) {
         val arc = controller.archive ?: run {
             state = PreviewLoadState.Error(R.string.ms_err_unavailable)
             return@LaunchedEffect
@@ -1086,15 +1137,12 @@ internal fun MaterialArchivePreviewScreen(
                 val res = arc.read(item.key, MATERIAL_PREVIEW_TEXT_MAX_BYTES, { true }) { input ->
                     readBoundedText(input, MATERIAL_PREVIEW_TEXT_MAX_BYTES)
                 }
-                state = when (res) {
-                    is MaterialResult.Success -> PreviewLoadState.Text(
-                        content = res.value.first,
-                        truncated = res.value.second,
-                        monospace = isMonospacePreviewFile(inspected.mimeType, fileName),
-                    )
+                val prepared = when (res) {
+                    is MaterialResult.Success -> prepareTextPreview(res.value, inspected.mimeType, fileName, markdownPalette)
                     MaterialResult.TooLarge -> PreviewLoadState.TooLarge
                     else -> PreviewLoadState.Error(materialResultMessageRes(res))
                 }
+                if (generation == controller.previewGeneration) state = prepared
             }
             isImage -> {
                 val res = arc.read(item.key, MATERIAL_PREVIEW_MEDIA_MAX_BYTES, { true }) { input ->
@@ -1117,14 +1165,19 @@ internal fun MaterialArchivePreviewScreen(
                     stageInputToTempFile(context, input, MATERIAL_PREVIEW_MEDIA_MAX_BYTES)
                 }
                 if (generation != controller.previewGeneration) {
-                    (res as? MaterialResult.Success)?.value?.delete()
+                    deleteStagedPreviewFile((res as? MaterialResult.Success)?.value)
                     return@LaunchedEffect
                 }
                 state = when (res) {
                     is MaterialResult.Success -> {
-                        stagedPdfFile?.delete()
-                        stagedPdfFile = res.value
-                        PreviewLoadState.PdfFile(res.value)
+                        val prepared = preparePdfPreview(res.value)
+                        if (generation != controller.previewGeneration) {
+                            deleteStagedPreviewFile(prepared.file)
+                            return@LaunchedEffect
+                        }
+                        deleteStagedPreviewFile(stagedPdfFile)
+                        stagedPdfFile = prepared.file
+                        prepared
                     }
                     MaterialResult.TooLarge -> PreviewLoadState.TooLarge
                     else -> PreviewLoadState.Error(materialResultMessageRes(res))
@@ -1149,7 +1202,12 @@ internal fun MaterialArchivePreviewScreen(
     }
 
     val isUnavailable = state is PreviewLoadState.OriginalUnavailable ||
-        inspectedItem.availability == MaterialAvailability.UNAVAILABLE
+        inspectedItem.availability == MaterialAvailability.UNAVAILABLE ||
+        controller.availabilityByKey[item.key] == MaterialAvailability.UNAVAILABLE
+    val canOpenVideoExternally = !isUnavailable &&
+        item.key.category == MaterialCategory.ATTACHMENT &&
+        isVideoFile(inspectedItem.mimeType, inspectedItem.label.orEmpty()) &&
+        onOpenExternalVideo != null
     val displayTitle = inspectedItem.label?.takeIf { it.isNotBlank() }
         ?: if (item.key.category == MaterialCategory.CHECKPOINT && item.ordinal != null) {
             stringResource(R.string.ms_checkpoint_number, item.ordinal)
@@ -1199,7 +1257,7 @@ internal fun MaterialArchivePreviewScreen(
                 }
             } else {
                 MaterialPreviewContentCard(
-                    state = state,
+                    state = if (isUnavailable) PreviewLoadState.OriginalUnavailable else state,
                     title = displayTitle,
                     mimeType = inspectedItem.mimeType,
                     sizeBytes = inspectedItem.size,
@@ -1209,46 +1267,50 @@ internal fun MaterialArchivePreviewScreen(
                             stageInputToTempFile(context, input, MATERIAL_PREVIEW_MEDIA_MAX_BYTES)
                         } as? MaterialResult.Success)?.value
                     },
+                    onOpenExternalVideo = if (canOpenVideoExternally) ({ onOpenExternalVideo.invoke(target) }) else null,
+                    externalActionBusy = controller.busy,
                 )
             }
 
-            PreviewSectionLabel(stringResource(R.string.ms_file_info))
-            Group {
-                MaterialEntryRow(
-                    title = stringResource(materialCategoryLabelRes(item.key.category)),
-                    subtitle = infoSubtitle.ifEmpty { inspectedItem.mimeType },
-                    badge = {
-                        MaterialIconBadge(
-                            kind = materialGlyphForCategory(item.key.category),
-                            tint = materialCategoryTint(item.key.category, lost = isUnavailable),
-                        )
-                    },
-                    onClick = { onNavigateCategory(item.key.category) },
-                )
-            }
+            if (state != PreviewLoadState.Loading || isUnavailable) {
+                PreviewSectionLabel(stringResource(R.string.ms_file_info))
+                Group {
+                    MaterialEntryRow(
+                        title = stringResource(materialCategoryLabelRes(item.key.category)),
+                        subtitle = infoSubtitle.ifEmpty { inspectedItem.mimeType },
+                        badge = {
+                            MaterialIconBadge(
+                                kind = materialGlyphForCategory(item.key.category),
+                                tint = materialCategoryTint(item.key.category, lost = isUnavailable),
+                            )
+                        },
+                        onClick = { onNavigateCategory(item.key.category) },
+                    )
+                }
 
-            PreviewSectionLabel(stringResource(R.string.ms_related_message))
-            Group {
-                MaterialEntryRow(
-                    title = sessionName,
-                    subtitle = listOf(stringResource(R.string.ms_view_original_message), timeText)
-                        .filter { it.isNotEmpty() }.joinToString(" · "),
-                    badge = { MaterialIconBadge(MaterialGlyphKind.CHAT, materialCategoryTint(MaterialCategory.CHAT)) },
-                    onClick = {
-                        onViewOriginalMessage(resolvedSession, item.key.messageId, item.key.recordId)
-                    },
-                    modifier = Modifier.testTag("ms_view_original_message_row"),
-                )
-                HorizontalDivider(Modifier.padding(start = 66.dp, end = 16.dp), color = Line.copy(alpha = 0.7f))
-                MaterialEntryRow(
-                    title = stringResource(R.string.ms_open_original_session),
-                    subtitle = sessionKindLabel(resolvedSession.kind),
-                    badge = { MaterialIconBadge(MaterialGlyphKind.SESSION, materialCategoryTint(MaterialCategory.SUMMARY)) },
-                    onClick = {
-                        onOpenOriginalSession(item.key.sessionId, item.key.messageId, item.key.recordId)
-                    },
-                    modifier = Modifier.testTag("ms_open_original_session_row"),
-                )
+                PreviewSectionLabel(stringResource(R.string.ms_related_message))
+                Group {
+                    MaterialEntryRow(
+                        title = sessionName,
+                        subtitle = listOf(stringResource(R.string.ms_view_original_message), timeText)
+                            .filter { it.isNotEmpty() }.joinToString(" · "),
+                        badge = { MaterialIconBadge(MaterialGlyphKind.CHAT, materialCategoryTint(MaterialCategory.CHAT)) },
+                        onClick = {
+                            onViewOriginalMessage(resolvedSession, item.key.messageId, item.key.recordId)
+                        },
+                        modifier = Modifier.testTag("ms_view_original_message_row"),
+                    )
+                    HorizontalDivider(Modifier.padding(start = 66.dp, end = 16.dp), color = Line.copy(alpha = 0.7f))
+                    MaterialEntryRow(
+                        title = stringResource(R.string.ms_open_original_session),
+                        subtitle = sessionKindLabel(resolvedSession.kind),
+                        badge = { MaterialIconBadge(MaterialGlyphKind.SESSION, materialCategoryTint(MaterialCategory.SUMMARY)) },
+                        onClick = {
+                            onOpenOriginalSession(item.key.sessionId, item.key.messageId, item.key.recordId)
+                        },
+                        modifier = Modifier.testTag("ms_open_original_session_row"),
+                    )
+                }
             }
         }
         if (!isUnavailable) {
@@ -1348,27 +1410,41 @@ private fun StructuredArchiveRecordCard(
 }
 
 @Composable
+private fun PreviewLoadingCard() {
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(180)
+        visible = true
+    }
+    if (visible) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(21.dp),
+            color = SurfaceColor,
+            border = BorderStroke(1.dp, Line.copy(alpha = 0.85f)),
+        ) {
+            Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+                Text(stringResource(R.string.ms_loading), color = Muted, fontSize = 14.sp)
+            }
+        }
+    }
+}
+
+@Composable
 private fun MaterialPreviewContentCard(
     state: PreviewLoadState,
     title: String,
     mimeType: String,
     sizeBytes: Long?,
     onStageAudio: suspend () -> File?,
+    onOpenExternalVideo: (() -> Unit)? = null,
+    externalActionBusy: Boolean = false,
 ) {
     val context = LocalContext.current
     val cardShape = RoundedCornerShape(21.dp)
     when (state) {
         PreviewLoadState.Loading -> {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = cardShape,
-                color = SurfaceColor,
-                border = BorderStroke(1.dp, Line.copy(alpha = 0.85f)),
-            ) {
-                Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
-                    Text(stringResource(R.string.ms_loading), color = Muted, fontSize = 14.sp)
-                }
-            }
+            PreviewLoadingCard()
         }
         PreviewLoadState.OriginalUnavailable -> {
             Surface(
@@ -1402,12 +1478,23 @@ private fun MaterialPreviewContentCard(
                 color = SurfaceColor,
                 border = BorderStroke(1.dp, Line.copy(alpha = 0.85f)),
             ) {
-                Text(
-                    text = stringResource(R.string.ms_preview_too_large),
-                    color = Muted,
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(18.dp),
-                )
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = stringResource(R.string.ms_preview_too_large),
+                        color = Muted,
+                        fontSize = 14.sp,
+                    )
+                    if (onOpenExternalVideo != null) {
+                        MaterialFullWidthPillButton(
+                            label = stringResource(R.string.ms_video_open_with),
+                            glyph = MaterialGlyphKind.VIDEO,
+                            primary = true,
+                            enabled = !externalActionBusy,
+                            onClick = onOpenExternalVideo,
+                            modifier = Modifier.testTag("ms_video_open_external"),
+                        )
+                    }
+                }
             }
         }
         is PreviewLoadState.Error -> {
@@ -1417,12 +1504,19 @@ private fun MaterialPreviewContentCard(
                 color = SurfaceColor,
                 border = BorderStroke(1.dp, Line.copy(alpha = 0.85f)),
             ) {
-                Text(
-                    text = stringResource(state.messageRes),
-                    color = Muted,
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(18.dp),
-                )
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(text = stringResource(state.messageRes), color = Muted, fontSize = 14.sp)
+                    if (onOpenExternalVideo != null) {
+                        MaterialFullWidthPillButton(
+                            label = stringResource(R.string.ms_video_open_with),
+                            glyph = MaterialGlyphKind.VIDEO,
+                            primary = true,
+                            enabled = !externalActionBusy,
+                            onClick = onOpenExternalVideo,
+                            modifier = Modifier.testTag("ms_video_open_external"),
+                        )
+                    }
+                }
             }
         }
         is PreviewLoadState.Text -> {
@@ -1437,13 +1531,21 @@ private fun MaterialPreviewContentCard(
                         Badge(stringResource(R.string.ms_preview_truncated))
                     }
                     SelectionContainer {
-                        Text(
-                            text = state.content,
-                            color = Ink,
-                            fontSize = if (state.monospace) 13.sp else 15.sp,
-                            lineHeight = if (state.monospace) 21.sp else 25.sp,
-                            fontFamily = if (state.monospace) FontFamily.Monospace else FontFamily.Default,
-                        )
+                        val markdown = state.markdown
+                        if (markdown != null) {
+                            MaterialMarkdownContent(
+                                document = markdown,
+                                modifier = Modifier.fillMaxWidth().testTag("ms_markdown_preview"),
+                            )
+                        } else {
+                            Text(
+                                text = state.content,
+                                color = Ink,
+                                fontSize = if (state.monospace) 13.sp else 15.sp,
+                                lineHeight = if (state.monospace) 21.sp else 25.sp,
+                                fontFamily = if (state.monospace) FontFamily.Monospace else FontFamily.Default,
+                            )
+                        }
                     }
                 }
             }
@@ -1461,7 +1563,7 @@ private fun MaterialPreviewContentCard(
             )
         }
         is PreviewLoadState.PdfFile -> {
-            PdfDocumentPreviewCard(file = state.file, title = title)
+            PdfDocumentPreviewCard(file = state.file, firstPage = state.firstPage, title = title)
         }
         is PreviewLoadState.VideoInfo -> {
             Surface(
@@ -1470,7 +1572,7 @@ private fun MaterialPreviewContentCard(
                 color = SurfaceColor,
                 border = BorderStroke(1.dp, Line.copy(alpha = 0.85f)),
             ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (state.thumbnail != null) {
                         Image(
                             bitmap = state.thumbnail,
@@ -1495,6 +1597,16 @@ private fun MaterialPreviewContentCard(
                             if (sub.isNotEmpty()) Text(sub, color = Muted, fontSize = 12.sp)
                         }
                     }
+                    if (onOpenExternalVideo != null) {
+                        MaterialFullWidthPillButton(
+                            label = stringResource(R.string.ms_video_open_with),
+                            glyph = MaterialGlyphKind.VIDEO,
+                            primary = true,
+                            enabled = !externalActionBusy,
+                            onClick = onOpenExternalVideo,
+                            modifier = Modifier.testTag("ms_video_open_external"),
+                        )
+                    }
                 }
             }
         }
@@ -1513,17 +1625,32 @@ private fun MaterialPreviewContentCard(
                 color = SurfaceColor,
                 border = BorderStroke(1.dp, Line.copy(alpha = 0.85f)),
             ) {
-                Row(
-                    Modifier.padding(18.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    MaterialIconBadge(MaterialGlyphKind.DOCUMENT, materialCategoryTint(MaterialCategory.USER_FILE))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        val sz = sizeBytes?.let { Formatter.formatFileSize(context, it) }
-                        val sub = listOfNotNull(mimeType.takeIf { it.isNotBlank() }, sz).joinToString(" · ")
-                        if (sub.isNotEmpty()) Text(sub, color = Muted, fontSize = 12.sp)
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val isVideo = isVideoFile(mimeType, title)
+                        MaterialIconBadge(
+                            kind = if (isVideo) MaterialGlyphKind.VIDEO else MaterialGlyphKind.DOCUMENT,
+                            tint = if (isVideo) materialTypeTint(MaterialTypeFilter.VIDEO) else materialCategoryTint(MaterialCategory.USER_FILE),
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val sz = sizeBytes?.let { Formatter.formatFileSize(context, it) }
+                            val sub = listOfNotNull(mimeType.takeIf { it.isNotBlank() }, sz).joinToString(" · ")
+                            if (sub.isNotEmpty()) Text(sub, color = Muted, fontSize = 12.sp)
+                        }
+                    }
+                    if (onOpenExternalVideo != null) {
+                        MaterialFullWidthPillButton(
+                            label = stringResource(R.string.ms_video_open_with),
+                            glyph = MaterialGlyphKind.VIDEO,
+                            primary = true,
+                            enabled = !externalActionBusy,
+                            onClick = onOpenExternalVideo,
+                            modifier = Modifier.testTag("ms_video_open_external"),
+                        )
                     }
                 }
             }
@@ -1531,44 +1658,52 @@ private fun MaterialPreviewContentCard(
     }
 }
 
-@Composable
-private fun PdfDocumentPreviewCard(file: File, title: String) {
-    var pageIndex by remember(file) { mutableIntStateOf(0) }
-    var pageCount by remember(file) { mutableIntStateOf(0) }
-    var pageBitmap by remember(file) { mutableStateOf<ImageBitmap?>(null) }
-    var failed by remember(file) { mutableStateOf(false) }
-
-    LaunchedEffect(file, pageIndex) {
-        val rendered = withContext(Dispatchers.IO) {
-            try {
-                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    PdfRenderer(pfd).use { renderer ->
-                        val count = renderer.pageCount
-                        if (count <= 0) return@withContext Triple(0, null, true)
-                        val safeIndex = pageIndex.coerceIn(0, count - 1)
-                        renderer.openPage(safeIndex).use { page ->
-                            val maxW = 1200
-                            val scale = if (page.width > 0) (maxW.toFloat() / page.width.toFloat()).coerceIn(0.5f, 2f) else 1f
-                            val width = (page.width * scale).toInt().coerceIn(1, maxW)
-                            val height = (page.height * scale).toInt().coerceIn(1, 2000)
-                            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                            AndroidCanvas(bmp).drawColor(AndroidColor.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            val image = bmp.asImageBitmap()
-                            image.prepareToDraw()
-                            Triple(count, image, false)
-                        }
+private suspend fun renderPdfPage(file: File, pageIndex: Int): PdfPagePreview =
+    withContext(Dispatchers.IO) {
+        try {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val count = renderer.pageCount
+                    if (count <= 0) return@withContext PdfPagePreview(0, null, true)
+                    val safeIndex = pageIndex.coerceIn(0, count - 1)
+                    renderer.openPage(safeIndex).use { page ->
+                        val maxW = 1200
+                        val scale = if (page.width > 0) (maxW.toFloat() / page.width.toFloat()).coerceIn(0.5f, 2f) else 1f
+                        val width = (page.width * scale).toInt().coerceIn(1, maxW)
+                        val height = (page.height * scale).toInt().coerceIn(1, 2000)
+                        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                        AndroidCanvas(bmp).drawColor(AndroidColor.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val image = bmp.asImageBitmap()
+                        image.prepareToDraw()
+                        PdfPagePreview(count, image, false)
                     }
                 }
-            } catch (_: Exception) {
-                Triple(0, null, true)
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            PdfPagePreview(0, null, true)
         }
-        pageCount = rendered.first
-        pageBitmap = rendered.second
-        failed = rendered.third
     }
 
+@Composable
+private fun PdfDocumentPreviewCard(file: File, firstPage: PdfPagePreview, title: String) {
+    var requestedPage by remember(file) { mutableIntStateOf(0) }
+    var visiblePage by remember(file) { mutableStateOf(0 to firstPage) }
+
+    LaunchedEffect(file, requestedPage) {
+        val requested = requestedPage
+        if (requested == visiblePage.first) return@LaunchedEffect
+        val rendered = if (requested == 0) firstPage else renderPdfPage(file, requested)
+        if (requested == requestedPage) visiblePage = requested to rendered
+    }
+
+    val pageIndex = visiblePage.first
+    val rendered = visiblePage.second
+    val pageCount = rendered.pageCount
+    val pageBitmap = rendered.bitmap
+    val failed = rendered.failed
     val cardShape = RoundedCornerShape(21.dp)
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1602,8 +1737,8 @@ private fun PdfDocumentPreviewCard(file: File, title: String) {
                     ) {
                         Action(
                             label = stringResource(R.string.ms_pdf_prev_page),
-                            onClick = { if (pageIndex > 0) pageIndex-- },
-                            enabled = pageIndex > 0,
+                            onClick = { if (requestedPage > 0) requestedPage-- },
+                            enabled = requestedPage > 0,
                         )
                         Text(
                             text = stringResource(R.string.ms_pdf_page_indicator, pageIndex + 1, pageCount),
@@ -1613,8 +1748,8 @@ private fun PdfDocumentPreviewCard(file: File, title: String) {
                         )
                         Action(
                             label = stringResource(R.string.ms_pdf_next_page),
-                            onClick = { if (pageIndex + 1 < pageCount) pageIndex++ },
-                            enabled = pageIndex + 1 < pageCount,
+                            onClick = { if (requestedPage + 1 < pageCount) requestedPage++ },
+                            enabled = requestedPage + 1 < pageCount,
                         )
                     }
                 }
@@ -1645,7 +1780,7 @@ private fun AudioPreviewCard(
             runCatching { player?.stop() }
             runCatching { player?.release() }
             player = null
-            stagedFile?.delete()
+            deleteStagedPreviewFile(stagedFile)
             stagedFile = null
         }
     }
@@ -1784,14 +1919,14 @@ internal fun MaterialSessionChatPreviewScreen(
     onRequestShare: (MaterialActionTarget) -> Unit,
 ) {
     var showRaw by remember(session.id, initialRaw) { mutableStateOf(initialRaw) }
-    var loading by remember(session.id, controller.dataRevision, anchorMessageId, anchorRecordId) { mutableStateOf(true) }
-    var rawJsonl by remember(session.id, controller.dataRevision, anchorMessageId, anchorRecordId) { mutableStateOf("") }
+    var loading by remember(session.id, anchorMessageId, anchorRecordId) { mutableStateOf(true) }
+    var rawJsonl by remember(session.id, anchorMessageId, anchorRecordId) { mutableStateOf("") }
     var cursor by remember(session.id, anchorMessageId, anchorRecordId) { mutableStateOf<MaterialArchiveCursor?>(null) }
-    var page by remember(session.id, controller.dataRevision, anchorMessageId, anchorRecordId) { mutableStateOf<MaterialArchivePage?>(null) }
-    var loadError by remember(session.id, controller.dataRevision, anchorMessageId, anchorRecordId) { mutableStateOf<Int?>(null) }
+    var page by remember(session.id, anchorMessageId, anchorRecordId) { mutableStateOf<MaterialArchivePage?>(null) }
+    var loadError by remember(session.id, anchorMessageId, anchorRecordId) { mutableStateOf<Int?>(null) }
 
-    LaunchedEffect(session.id, controller.dataRevision, anchorMessageId, anchorRecordId, cursor) {
-        loading = true
+    LaunchedEffect(session.id, controller.dataRevision, controller.archiveRevision, anchorMessageId, anchorRecordId, cursor) {
+        loading = page == null
         loadError = null
         val arc = controller.archive ?: run {
             loadError = R.string.ms_err_unavailable

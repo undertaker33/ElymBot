@@ -385,6 +385,92 @@ class MaterialDocumentStoreTest {
     }
 
     @Test
+    fun listingRefreshesManagedIdentitiesBetweenQueries() = runBlocking {
+        fixture { provider, _, space, a, _ ->
+            space.selectTree(a, FLAGS)
+            val files = space.documents
+            val root = files.root().value().ref
+            val id = provider.add("a", "ordinary.jsonl", "application/json", "{}\n")
+            val before = files.list(root).value().single { it.ref.documentIds.last() == id }
+            assertEquals(MaterialCategory.USER_FILE, before.category)
+
+            val parents = files.managedDirectory(a, MaterialCategory.CHAT, "session")
+            provider.alias(parents.last(), id)
+            assertTrue(files.registerManagedFile(a, parents, id, MaterialCategory.CHAT, "session"))
+            val after = files.list(root).value().single { it.ref.documentIds.last() == id }
+            assertEquals(MaterialCategory.CHAT, after.category)
+            assertEquals("session", after.sessionId)
+            assertEquals(MaterialResult.Denied, files.delete(files.inspect(after.ref).value().ref, { true }))
+            assertTrue(provider.contains(id))
+        }
+    }
+
+    @Test
+    fun videoOpensOneReadOnlyDocumentAndRechecksItsIdentity() = runBlocking {
+        fixture { provider, permissions, space, a, b ->
+            space.selectTree(a, FLAGS)
+            val files = space.documents
+            val root = files.root().value().ref
+            val largeId = provider.add("a", "large.mp4", "video/mp4", "video")
+            provider.setLength(largeId, MATERIAL_FINGERPRINT_LIMIT + 1)
+            val large = files.list(root).value().single { it.ref.documentIds.last() == largeId }
+            assertEquals(MaterialResult.Denied, files.openVideo(large) { false })
+            val share = files.openVideo(large) { true }.value()
+            assertEquals(context.packageName + ".materials", share.uri.authority)
+            assertEquals("video/mp4", share.mimeType)
+            assertEquals(2, share.uri.pathSegments.size)
+            MaterialVideoUris.open(share.uri).use { assertEquals(MATERIAL_FINGERPRINT_LIMIT + 1, it.statSize) }
+            assertTrue(runCatching { MaterialShareFileProvider().openFile(share.uri, "w") }.exceptionOrNull() is FileNotFoundException)
+
+            val smallId = provider.add("a", "small.mp4", "video/mp4", "abcd")
+            val small = files.list(root).value().single { it.ref.documentIds.last() == smallId }
+            val smallShare = files.openVideo(small) { true }.value()
+            provider.rewriteKeepingTime(smallId, "wxyz")
+            assertTrue(runCatching { MaterialVideoUris.open(smallShare.uri).close() }.exceptionOrNull() is FileNotFoundException)
+
+            val parents = files.managedDirectory(a, MaterialCategory.CHAT, "session")
+            provider.alias(parents.last(), largeId)
+            assertTrue(files.registerManagedFile(a, parents, largeId, MaterialCategory.CHAT, "session"))
+            assertTrue(runCatching { MaterialVideoUris.open(share.uri).close() }.exceptionOrNull() is FileNotFoundException)
+            val managed = files.list(root).value().single { it.ref.documentIds.last() == largeId }
+            assertEquals(MaterialResult.Denied, files.openVideo(managed) { true })
+
+            val fresh = files.list(root).value().single { it.ref.documentIds.last() == smallId }
+            val freshShare = files.openVideo(fresh) { true }.value()
+            space.selectTree(b, FLAGS)
+            space.selectTree(a, FLAGS)
+            assertTrue(runCatching { MaterialVideoUris.open(freshShare.uri).close() }.exceptionOrNull() is FileNotFoundException)
+            val beforeRevocation = files.openVideo(files.list(root).value().single { it.ref.documentIds.last() == smallId }) { true }.value()
+            permissions.revoke(a)
+            assertTrue(runCatching { MaterialVideoUris.open(beforeRevocation.uri).close() }.exceptionOrNull() is FileNotFoundException)
+        }
+    }
+
+    @Test
+    fun videoRejectsMiddleRewriteWithUnchangedProviderMetadataAndSamples() = runBlocking {
+        fixture { provider, _, space, a, _ ->
+            space.selectTree(a, FLAGS)
+            val files = space.documents
+            val id = provider.add("a", "middle.mp4", "video/mp4", "video")
+            provider.setLength(id, 4L * 1024 * 1024)
+            val root = files.root().value().ref
+            val selected = files.list(root).value().single { it.ref.documentIds.last() == id }
+            val sample = provider.openDocument(id, "r", null).use(::materialVideoFingerprint)
+            val share = files.openVideo(selected) { true }.value()
+
+            // Allow second resolution filesystems and Android 26 to observe a new ctime.
+            delay(1100)
+            provider.rewriteMiddleKeepingTime(id)
+            val changed = files.list(root).value().single { it.ref.documentIds.last() == id }
+            assertEquals(selected.ref.documentIds, changed.ref.documentIds)
+            assertEquals(selected.size, changed.size)
+            assertEquals(selected.modifiedEpochMillis, changed.modifiedEpochMillis)
+            assertEquals(sample, provider.openDocument(id, "r", null).use(::materialVideoFingerprint))
+            assertTrue(runCatching { MaterialVideoUris.open(share.uri).close() }.exceptionOrNull() is FileNotFoundException)
+        }
+    }
+
+    @Test
     fun largeDocumentMoveUsesTheExplicitFingerprintBudget() = runBlocking {
         fixture { provider, _, space, a, _ ->
             space.selectTree(a, FLAGS)
@@ -743,6 +829,15 @@ class MaterialDocumentStoreTest {
             val modified = file.lastModified()
             file.writeText(text)
             file.setLastModified(modified)
+        }
+        fun rewriteMiddleKeepingTime(id: String) {
+            val file = docs.getValue(id).file
+            val modified = file.lastModified()
+            java.io.RandomAccessFile(file, "rw").use {
+                it.seek(file.length() / 2)
+                it.write("changed middle".toByteArray())
+            }
+            check(file.setLastModified(modified))
         }
         @Synchronized override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
             val parents = ArrayDeque<String>()

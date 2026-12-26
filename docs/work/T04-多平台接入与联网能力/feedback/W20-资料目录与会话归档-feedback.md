@@ -65,3 +65,9 @@
 - 回退和删除的清理失败返回待重试结果，宿主继续按有界次数重试。重启或重新授权时继续处理持久记录。待清理件不会成为现行副本，也不会参与历史读取。
 - MaterialDocumentStoreTest 新增 retiredCopiesSurviveDeleteFailuresAndReauthorization、cleanupPreservesExternallyChangedReplacedAndAttachmentDocuments、archiveRetriesFailedCleanupAfterRollbackAndSessionDeletion。覆盖 provider 删除返回失败或抛异常、重建实例和同根重授权、外部等长改写、同名替换及附件保留。
 - Gemini Helium 增量复审通过。Alpha.3 Debug（版本码 11）在 MuMu Android 15 上三个新增归档清理仪器用例全部通过，另复验 archiveRecoversAfterRevocationRollbackAndExternalSameSizeEdit 通过。覆盖副本删除失败后的重新授权、回滚与会话删除后的清理重试，以及同名替换、外部等长改写与附件原件保留。使用合成 DocumentsProvider 和授权夹具。正式系统目录、切换与撤权见 [W22](W22-资料空间界面-feedback.md#设备与用户验收)。
+
+## 2026-12-26 视频只读打开与列表优化
+
+普通视频通过现有文件提供器签发单文件短期只读令牌，系统仅获得该 URI 的读取权限。重开时复核当前根授权、文档身份和分类。令牌在切换目录时失效，受管附件仍通过原归档授权与大小限制访问。实际文件描述符核对设备、inode、大小和时间版本，并保留首尾采样及已有完整指纹的验证。时间精度取决于系统和文件系统，采样无法证明全部内容未变，已交付的文件描述符无法由应用追撤。
+
+目录列表在子项查询后共享本次受管元数据快照，逐项保留别名和授权检查。GPT-6.1 Terra High 针对性复审通过，差异格式自查通过。设备复验结果见 [W22](W22-资料空间界面-feedback.md)。
