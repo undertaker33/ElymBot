@@ -1,0 +1,68 @@
+# W14 · QQ 官方机器人接入 Feedback
+
+## T04.40 QQ 官方机器人接口核实
+
+### 实际结果
+
+- 2026-12-26 完成公开资料核实。现行官方指南仍提供 WebSocket 和 Webhook，明确将 WebSocket 用于不依赖公网服务器的个人单机。建议优先验证 Android 出站 WebSocket。个人主体可创建机器人，但公开使用、群权限、事件和主动发送均有限制。真实账号、凭据、收发及设备行为未验证，T04.40 的 A02 保持待验。
+- 按 [T04 原任务书](../T04-多平台接入与联网能力.md) 第 3～6 节与[增补](../T04-多平台接入与联网能力-spec.md)核对：固定 Bot 专属账号，独立于 NapCat；按真实来源绑定主人和授权。公开资料发现数据用途约束，与跨平台主会话及资料空间存在待决定的边界，见下文。
+
+### 创建与连接
+
+1. 打开 [QQ 开放平台](https://q.qq.com/)，本人用手机 QQ 扫码登录。按提示创建机器人，填写昵称、简介和头像。官方[快速创建指引](https://bot.q.qq.com/wiki/agent-qqbot/)说明可直接创建；完整管理按[接入指南](https://bot.q.qq.com/wiki/)完成主体认证。个人主体需按提示实名，可建 5 个机器人，暂不支持公开使用，进群上限 2000；企业、个体户另有资质要求。具体账号是否可创建须本人在控制台确认。
+2. 在机器人开发设置取得 AppID 与 AppSecret，首次生成时保存在本人控制的安全位置。不要发送给聊天、截图或日志；重置会影响使用旧 Secret 的连接。此后由用户在应用的专用凭据入口本地输入。当前插件入口尚未实现。
+3. 在「事件订阅与回调地址」选择 WebSocket；切换立即生效，会改变现有连接的事件接收方式。优先以创建者本人私聊验证；其他测试者按需添加至「内部体验号码」，官方上限 20 个。群聊须有获准的群并将机器人加入，群主单独设置仅收 @ 或接收全量，以及是否允许群主动消息。频道需有对应权限。旧版「沙箱配置」教程不能代替现行控制台；内部体验和正式公开范围须分别确认。
+4. 官方指南的 IP 白名单为可选：未设置时允许所有来源；设置后仅允许所列单个 IPv4，最多 50 个。移动网络和家庭出口会变化，配置了白名单须复核实际公网出口；无固定出口时可能需要用户更新。WebSocket 不要求入站公网地址、域名或 HTTPS 回调。官方 Webhook 文档要求可达的 HTTPS 回调，端口限 80、443、8080、8443，并要求签名校验和地址验证；需要部署可访问的服务与证书。当前文档未证实所有场景统一要求域名备案，具体部署须另核平台和当地要求。
+
+### 协议与行为
+
+| 项目 | 官方说明与实施边界 |
+| --- | --- |
+| 凭据 | [访问凭证](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/access-token.html)：POST `https://api.bot.qq.com/app/getAppAccessToken`，JSON `appId`、`clientSecret`；响应 `access_token`、`expires_in`，默认约 7200 秒，按返回值刷新。失败可为 HTTP 200 且有业务 `code`。请求头 `Authorization: QQBot <access_token>`。旧 Token 鉴权已废弃。 [2026-08-10 变更](https://bot.q.qq.com/wiki/develop/api-v2/changelog.html)统一接口域名为 `api.bot.qq.com`；以现行文档和网关返回地址为准。 |
+| 网关 | [WebSocket](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/websocket.html)：先 GET `/gateway` 或 `/gateway/bot` 获取 WSS 地址，连接后接收 Hello，Identify 传 `QQBot` 凭证、必要 intents 和分片；按服务端周期心跳并检查 ACK。短断线按 session 和已处理序号 Resume，失效按关闭码重新 Identify；遵守网关返回的会话创建频率及分片限制。无权限 intents 会断开，封禁或下架不无限重连。Resume 可补发短时缺口，不保证长期历史。 |
+| 接入方式争议 | 第三方旧资料曾转述 2024 年拟停用 WebSocket；[现行接入指南](https://bot.q.qq.com/wiki/)标注 2026-12-08 更新，仍明确推荐个人单机 WebSocket，2026-12-18 的[事件结构](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/payload.html)仍列其协议。本轮未发现现行官方全面停用公告。不能据此保证具体账号获权或长期可用。 |
+| 扫码绑定 | 官方[第三方 Agent 接入](https://bot.q.qq.com/wiki/agent-qqbot/#第三方-agent-接入)提供 Node.js 18+ 的 `@tencent-connect/qqbot-connector`。扫码后返回单个机器人的 AppID 和 AppSecret，支持取消和过期刷新，默认显示「第三方机器人」。展示平台名称需联系官方。[OpenClaw 示例](https://github.com/tencent-connect/openclaw-qqbot/blob/main/README.zh.md)也提供手工输入。公开 [OpenClaw 锁文件](https://github.com/tencent-connect/openclaw-qqbot/blob/main/package-lock.json)将 connector 1.2.0 标为 `UNLICENSED`，公开获取不能证明可随 APK 再分发。优先采用用户输入本人专用凭据。 |
+| 凭据边界 | 官方凭证页要求避免在应用前端使用凭证，由应用服务端请求。Android 本地受控运行部分直接为本人机器人发 HTTPS/WSS 请求是候选，需验证平台接入接受程度；不代表官方批准移动端保存。凭据由用户输入，建议使用应用私有存储及 Android Keystore 加密，排除备份、日志、模型与消息。进程需要短时解密并刷新令牌；泄露时由用户在平台重置。无须自建服务只是官方 WebSocket 架构允许，端侧后台存活及网络恢复仍待验。 |
+
+### 消息、权限与工具
+
+| 场景 | 官方能力与限制 |
+| --- | --- |
+| 私聊 | [C2C 事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/c2c_message_create.html)使用 `C2C_MESSAGE_CREATE`，发送者取 `author.user_openid`；`POST /v2/users/{user_openid}/messages` 按入站 `id` 原位被动回复。单条有效 60 分钟，最多 4 次。用户添加或删除 Bot、主动推送开关有独立事件。只有可达且允许主动接收的关系才能主动发，不能按 QQ 号任意私聊。 |
+| 群 | [群 @ 事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html)为 `GROUP_AT_MESSAGE_CREATE`，正文已去 Bot 的 @ 前缀；[全量事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html)为 `GROUP_MESSAGE_CREATE`，需群授权。使用 `group_openid`、`author.member_openid`、消息 ID 和实际提及信息。`POST /v2/groups/{group_openid}/messages` 被动回复 60 分钟，通常 5 次；开发者为该群主或管理员时 50 次。以 Bot 的真实权限和群设置为准，不把非 @ 群消息自动当触发。 |
+| 频道 | [频道事件](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/event.html)公域接收 `AT_MESSAGE_CREATE`（@ 或回复 Bot），全量 `MESSAGE_CREATE` 仅私域有权限；事件可能乱序。[发送子频道消息](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/send.html)需目标子频道发言权限，回复窗口 5 分钟，默认主动每子频道每日 20 条、每频道每日最多 2 个子频道，子频道每秒最多 5 条。频道私信通过[单独 DMS 流程](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/dms.html)创建，共同频道为前提；不可当作 QQ C2C。频道事件、权限和回发待实测。 |
+| 触发与引用 | [消息概述](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)区分 `msg_id` 被动回复、`event_id` 事件回复、无两者的主动发送。`msg_seq` 与 `msg_id` 组成回复去重键，多段共用受限序号和次数。原位被动回复与原生引用是两个能力；`message_reference.message_id` 用入站 `message_scene.ext` 中 `msg_idx` 或出站 `ext_info.ref_idx`，引用内容可见 `msg_elements`。缺失时不得猜测或跨会话借用。群消息可私聊回复同一发送者，但须为好友且共用群消息次数；本插件默认回原群，不自动改投私聊。 |
+| 媒体 | [类型矩阵](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/overview.html)列单聊和群图、音、视频、文件收发，频道不支持文件；入站 `attachments` 带 URL、类型、大小等，语音可能有 WAV URL 与识别参考。引用和结构化卡片单独解析。 [富媒体流程](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/rich-media.html)：先上传取 `file_info`，再以 `msg_type=7` 发送；单聊与群上传隔离，`ttl` 到期重传。图片软限 20 MB、视频 30 MB、语音 20 MB，文件和硬限 200 MB；超软限可能降级文件。二进制直传限 5M，较大本地文件走预上传、分片 PUT、完成确认及合并，无须自建公网 CDN。具体格式、大小和原生展示须实测；频道接口单独核实。 |
+| 主动与限频 | [单聊发送](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)及[群发送](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)：个人认证单聊 Bot 10 QPS、关系 20 QPM、每日每用户 1000；群 Bot 60 QPM、关系 20 QPM、每日每群 1000。用户可关闭主动推送；群由群主或管理员打开群主动开关。`is_wakeup` 与 `msg_id`、`event_id` 互斥，用户主动对话后的当天、1～3、3～7、7～30 天各可发一条互动召回。各限额和权限均为上限，不能保证可发送。 |
+| 回执与恢复 | 发送成功响应包含 `id`、时间，可能有 `ext_info.ref_idx`；这不证明客户端已读。按[错误处理](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)检查 HTTP 和业务错误码，记录脱敏 trace；仅对明确可重试错误有限退避。回复过期、无权限、拒收与限额须停止。超时或回执未知先核查，禁止盲目重发；重试沿用相同 `msg_id + msg_seq`。按需订阅审核事件，区分接口受理、审核和实际可见。 |
+
+### 宿主接线与数据边界
+
+- AppID 及平台身份与每次安装实例共同确定作用域。不同 Bot 的用户、群、成员 OpenID 不同，不能用昵称或 QQ 号关联 NapCat；[身份机制](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)仅描述特定应用关联标识，不应跨插件自动绑定。READY 身份、凭据归属和消息发送者分别核对。切换 AppID 必须清理旧运行态和授权；同一 AppID 更换 Secret 须复核身份。主人由用户明确绑定，扫码取得凭据不等于取得扫码者身份。
+- 依据现有[消息契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/MessageContracts.kt)、[平台契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt)和[凭据核验契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/PlatformDirectoryContracts.kt)，使用独立 `BOT` 身份与场景能力，目标含安装、账号、场景和群或频道。群默认 @ 触发，授权全量时仅获准消息可作背景。按事件 ID、消息 ID 及存在时的 `msg_idx` 做有界去重，识别 Bot 自身回传，保留原目标与引用。回执未知不当成功；网络恢复不补触发已暂停或历史消息。
+- 专属只读工具候选：当前用户资料、群资料、机器人群状态；对应[用户信息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_info.get.html)、[群信息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_info.get.html)、[群机器人状态](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html)。群成员列表及单人查询虽有[接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_members.get.html)，官方标注内邀接入，未确认可用前不承诺。只对已观察且获准的目标查询；不提供任意 QQ 号搜索或全量好友导入。主动发送与定时任务须独立授权并在执行前复核当前身份、目标和平台开关，失败不降级投递。
+- 暂未发现现行公开 C2C 或群消息批量历史拉取接口。可用历史限本插件获准接收并由宿主保存的内容；短时 Resume 不等于任意补拉。附件 URL、`auth_token`、`file_info` 等按账号和会话限定，保护临时数据并在失效时明确报告，不将密钥、签名 URL 或原始扩展放入模型或日志。已有媒体先核对归属和授权，再上传到当前目标；上传成功不等于消息送达。
+- 独立签名插件通过 W01 契约提供能力、消息、媒体和回执；权限中心按插件安装身份及账号控制工具，执行前复核。资料空间仅处理允许归档的来源和范围；定时任务只向明确授权且仍可达的目标发送。与 NapCat 同时启用时，账号、目标、事件去重、工具、授权、资源和回执均按安装及 Bot 身份隔离。插件卸载、停止、注销和凭据替换的生命周期分别处理。
+- [运营规范](https://bot.q.qq.com/wiki/business/)第 5.10 项要求按用户请求删除其数据，法律法规允许保留的情况除外。该项还要求终止使用机器人时立即删除从 QQ 和 QQ 机器人接收的所有用户数据。第 11 项另规定未经许可不得向第三方提供用户数据，特定 QQ 机器人收集的数据仅用于该机器人。该项规定终止或被终止服务后 24 小时内彻底删除，并列出事先获得书面明确留存同意的例外。两项的适用关系待核，不能将后一项的期限和例外扩展至前一项。该页标注 2023 年更新，现由官方接入指南链接。个人自用或未认证创建均未找到明确豁免。须区分暂时停止与终止服务，核对主会话跨平台共享、资料归档、模型请求与删除的实际影响。若需改变已确认的共享行为或验收范围，交总控与用户决定。未决定前不默认跨平台复用 QQ 数据。
+- 腾讯[AI 框架安全使用须知](https://rule.tencent.com/rule/202603270003)标注 2026-07-09 生效，描述用户在个人部署环境接入自行选择的 AI 框架，要求使用合法且在中国境内完成算法模型备案的相关模型，具备数据授权并审慎管理外部群友。其对独立实现的 ElymBot 接入及具体模型的适用范围仍需核实。无模型协议验证不涉及模型调用。进入 AI 托管前应核对适用要求，不能从模型名称推断合规。
+- [接入指南](https://bot.q.qq.com/wiki/)区分未认证、个人认证和企业认证。未认证创建者可添加本人担任群主或管理员的群，个人认证暂不支持公开使用。创建入口可见仅证明可进入创建流程，实际创建结果、私聊与体验范围以该账号控制台为准。当前计划仅限个人专用测试机器人，不包含公开发布。
+
+### SDK 与后续验证
+
+- 2026-12-26 查阅腾讯公开仓库。官方 [Node SDK](https://github.com/tencent-connect/qqbot-nodejs)要求 Node.js 20 及以上，许可为 MIT。[Python Agent SDK](https://github.com/tencent-connect/qqbot-agent-sdk)标注 MIT，依赖 Python 的 HTTP、WebSocket 和加密库，扫码示例返回应用凭据及扫码用户标识。该标识的授权语义仍需验证。[botgo](https://github.com/tencent-connect/botgo)为 Apache-2.0，[botpy](https://github.com/tencent-connect/botpy)为 MIT。
+- 官方[开发文档](https://bot.q.qq.com/wiki/develop/api-v2/)公开 HTTPS、WebSocket、认证和消息协议。未在官方文档及腾讯公开仓库中找到 Android 或 Kotlin SDK。可用 Android 的 HTTP 和 WebSocket 实现文档所述协议，无需引入 Node 运行时。此为架构可行性判断，尚无 Android 实测证据。扫码接入另有 SDK 依赖和许可问题，首轮可使用手工输入。
+- 最小无模型验证方案供后续授权使用。由用户在本地专用掩码入口输入凭据，验证令牌和网关身份，由本人向专用机器人发一条合成私聊，获准后原位发送一次固定文本并核对回执与 QQ 客户端可见性。仅记录脱敏状态，停止连接并清理临时数据。凭据使用、真实收发分别需要明确授权。群、频道、媒体、主动发送和模型调用各自记录后续范围。
+- 产品决定仍涉及主人绑定方式、QQ 数据在共享主会话及资料空间的用途、第三方模型处理和终止时删除。公开资料未解决这些边界，交总控根据已确认行为与用户决定处理。
+
+### 验证
+
+| Checklist 项 | 方法或命令 | 环境及版本 | 实际结果与证据等级 | 仓库相对证据 |
+| --- | --- | --- | --- | --- |
+| T04.40 / A02 | 打开官方接入、协议、事件、消息、媒体、变更和运营规则页面 | 2026-12-26，官方文档现行页面 | 静态资料核实；创建、连接、权限和频控均未以真实账号验证 | 本节官方链接 |
+| T04.40 / A02 | 公开 HTTP 读取官方 Agent 指南及第三方扫码说明，交叉查看腾讯官方 SDK 文档 | 2026-12-26，公开页面 HTTP 200 | 证实扫码绑定方案有官方文档；未安装或运行 SDK，未获取真实凭据 | 本节 Agent 指南与官方 OpenClaw 示例 |
+| T04.40 / A02 | 静态核对 Core 平台、消息、凭据契约 | 当前 T04 工作区 | 核对接口边界；无产品实现、自动化、设备、真实服务或用户验收证据 | 本节宿主接线与数据边界 |
+
+### 限制与待验
+
+- 真实验证至少需要用户本人可创建或管理的专用 QQ 官方机器人、AppID/AppSecret，以及本人可私聊的 QQ；群需指定可授权群和群主操作，频道需指定可用频道及权限。其他用户须自行同意，按需列入体验范围。仅在明确授权后逐项核验凭据、连接、本人私聊、指定群或频道的事件与原位回复、媒体引用、获准主动发送和回执；不做压测、批量或未授权外发。凭据由用户在本地专用掩码输入入口交付，暂不通过聊天传递。真实身份和目标编号不写入仓库。
+- 首轮仅核实公开资料，当时未登录 QQ。2026-12-26 补充时，用户已本人登录开放平台，并授权总控代建一只专用测试机器人。此时创建尚未提交。授权范围不含读取凭据、调用业务接口、真实收发、模型调用或设备操作。创建结果与后续授权另行记录。数据用途、模型资格、Android 后台恢复、权限中心和跨插件隔离仍待核实。无法取得主路径真实证据时保留待验。T04.41～43 尚未实施或验收。
