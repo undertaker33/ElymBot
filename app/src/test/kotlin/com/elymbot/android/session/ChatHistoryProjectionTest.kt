@@ -14,6 +14,16 @@ import org.junit.Test
 
 class ChatHistoryProjectionTest {
     @Test
+    fun retainedAttachmentIdsStayDistinctWhenNamesMatchAndOriginalsAreUnavailable() {
+        val resource = MediaResourceReference("resource", "image/png", displayName = "same.png")
+        val parts = chatDisplayParts(listOf(AgentMessageSegment.Image(resource), AgentMessageSegment.Image(resource)),
+            emptyMap(), { null }, false, recordIdAt = { listOf("first-id", "second-id")[it] })
+        val attachments = parts.filterIsInstance<ChatDisplayPart.Attachment>()
+        assertEquals(listOf("first-id", "second-id"), attachments.map { it.recordId })
+        assertTrue(attachments.all { it.uri == null })
+    }
+
+    @Test
     fun inlineQuoteAndVoiceStaySeparateFromBody() {
         val segments = listOf(
             AgentMessageSegment.Text("quoted"), AgentMessageSegment.Text("first"),

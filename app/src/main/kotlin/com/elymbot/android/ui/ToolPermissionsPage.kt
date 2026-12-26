@@ -66,8 +66,10 @@ private val PermissionTarget.icon get() = when (this) {
 }
 
 private val ToolPermissionCatalogItem.icon get() = when (toolId) {
-    "core.read_file", "core.tool_result_read" -> R.drawable.elym_box
-    "core.glob", "core.grep", "web_search", "web_fetch", "web_extract" -> R.drawable.elym_search
+    "core.read_file", "core.tool_result_read",
+    "core.material_list", "core.material_read", "core.material_create",
+    "core.material_modify", "core.material_move", "core.material_delete" -> R.drawable.elym_box
+    "core.glob", "core.grep", "core.material_search", "web_search", "web_fetch", "web_extract" -> R.drawable.elym_search
     "core.history-read", "core.ask_user_question" -> R.drawable.elym_chat
     "elymbot.current-time", "elymbot.scheduled-tasks" -> R.drawable.elym_clock
     else -> if (accountScope != null) R.drawable.elym_platform else R.drawable.elym_plugin
@@ -81,6 +83,13 @@ private fun ToolPermissionCatalogItem.displayName(): String {
         "core.grep" -> R.string.tp_grep
         "core.history-read" -> R.string.tp_history
         "core.tool_result_read" -> R.string.tp_result
+        "core.material_list" -> R.string.ms_tool_list
+        "core.material_search" -> R.string.ms_tool_search
+        "core.material_read" -> R.string.ms_tool_read
+        "core.material_create" -> R.string.ms_tool_create
+        "core.material_modify" -> R.string.ms_tool_modify
+        "core.material_move" -> R.string.ms_tool_move
+        "core.material_delete" -> R.string.ms_tool_delete
         "core.ask_user_question" -> R.string.tp_ask
         "elymbot.current-time" -> R.string.tp_time
         "official_plugin_catalog" -> R.string.tp_catalog
@@ -412,17 +421,23 @@ internal fun ToolPermissionsPage(
                             val options = item.options(permission)
                             val failed = edit(permission) in changes.failed
                             if (options.size == 3) {
+                                val askMode = ToolPermissionLevel.ASK in options
                                 ListRow(item.displayName(), item.icon, {
                                     selectedSource = edit(permission).source
                                     selected = item.selectionId
                                 },
                                     subtitle = stringResource(when {
                                         failed -> R.string.tp_error
-                                        level == ToolPermissionLevel.ALLOW -> R.string.tp_allow
+                                        level == ToolPermissionLevel.ASK -> R.string.ms_perm_ask
+                                        level == ToolPermissionLevel.ALLOW -> if (askMode) R.string.ms_perm_allow else R.string.tp_allow
                                         level == ToolPermissionLevel.SESSION_ONLY -> R.string.tp_session
                                         else -> R.string.tp_deny
                                     }),
-                                    badge = stringResource(if (level == ToolPermissionLevel.DENY) R.string.tp_blocked else R.string.tp_allowed),
+                                    badge = stringResource(when (level) {
+                                        ToolPermissionLevel.DENY -> R.string.tp_blocked
+                                        ToolPermissionLevel.ASK -> R.string.ms_perm_badge_ask
+                                        else -> R.string.tp_allowed
+                                    }),
                                     selected = level != ToolPermissionLevel.DENY)
                             } else {
                                 val grant = options.firstOrNull { it != ToolPermissionLevel.DENY }
@@ -476,10 +491,13 @@ private fun FileScopeSheet(
     change: (ToolPermissionLevel) -> Unit,
 ) {
     Sheet(tool.displayName(), dismiss) {
+        val options = tool.options(key)
+        val askMode = ToolPermissionLevel.ASK in options
         Column(Modifier.fillMaxWidth().selectableGroup()) {
-            tool.options(key).forEach { level ->
+            options.forEach { level ->
                 val label = stringResource(when (level) {
-                    ToolPermissionLevel.ALLOW -> R.string.tp_allow
+                    ToolPermissionLevel.ASK -> R.string.ms_perm_ask
+                    ToolPermissionLevel.ALLOW -> if (askMode) R.string.ms_perm_allow else R.string.tp_allow
                     ToolPermissionLevel.SESSION_ONLY -> R.string.tp_session
                     ToolPermissionLevel.DENY -> R.string.tp_deny
                 })

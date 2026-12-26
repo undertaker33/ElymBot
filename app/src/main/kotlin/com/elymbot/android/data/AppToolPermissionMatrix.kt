@@ -14,6 +14,7 @@ enum class ToolPermissionSource {
 
 enum class ToolPermissionLevel {
     ALLOW,
+    ASK,
     SESSION_ONLY,
     DENY,
 }
@@ -53,20 +54,26 @@ data class ToolPermissionCatalogItem(
 
 /** User settings can only narrow this host-owned baseline. Runtime lifecycle checks still apply. */
 object AppToolPermissionMatrix {
-    private val fileTools = setOf("core.read_file", "core.glob", "core.grep")
     private val commonTools = setOf("core.tool_result_read", "core.history-read", "elymbot.current-time")
     private const val ASK_USER = "core.ask_user_question"
     private const val SCHEDULED_TASKS = "elymbot.scheduled-tasks"
+    private val materialReadTools = setOf("core.material_list", "core.material_search", "core.material_read", "core.material_create")
+    private val materialWriteTools = setOf("core.material_modify", "core.material_move", "core.material_delete")
+    private val materialOwners = setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.APP_PERSONA, ToolPermissionSource.PLATFORM_OWNER)
 
     /** Host tool registrations whose permissions are configurable. Control tools are excluded. */
     fun builtInCatalog(): List<ToolPermissionCatalogItem> {
         val both = ToolScope.entries.toSet()
         return listOf(
-            ToolPermissionCatalogItem("core.read_file", "ReadFile", both),
-            ToolPermissionCatalogItem("core.glob", "Glob", both),
-            ToolPermissionCatalogItem("core.grep", "Grep", both),
             ToolPermissionCatalogItem("core.tool_result_read", "ToolResultRead", both),
             ToolPermissionCatalogItem("core.history-read", "HistoryRead", both),
+            ToolPermissionCatalogItem("core.material_list", "MaterialList", both),
+            ToolPermissionCatalogItem("core.material_search", "MaterialSearch", both),
+            ToolPermissionCatalogItem("core.material_read", "MaterialRead", both),
+            ToolPermissionCatalogItem("core.material_create", "MaterialCreate", both),
+            ToolPermissionCatalogItem("core.material_modify", "MaterialModify", both),
+            ToolPermissionCatalogItem("core.material_move", "MaterialMove", both),
+            ToolPermissionCatalogItem("core.material_delete", "MaterialDelete", both),
             ToolPermissionCatalogItem("core.ask_user_question", "AskUserQuestion", both),
             ToolPermissionCatalogItem("elymbot.current-time", "CurrentTime", both),
             ToolPermissionCatalogItem("official_plugin_catalog", "official_plugin_catalog", setOf(ToolScope.MAIN_SESSION)),
@@ -80,11 +87,10 @@ object AppToolPermissionMatrix {
     }
 
     fun levels(key: ToolPermissionKey, access: PluginToolAccess? = null): List<ToolPermissionLevel> = when {
-        key.toolId in fileTools -> when (key.source) {
-            ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER ->
-                listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.SESSION_ONLY, ToolPermissionLevel.DENY)
-            else -> listOf(ToolPermissionLevel.SESSION_ONLY, ToolPermissionLevel.DENY)
-        }
+        key.toolId in materialReadTools -> if (key.source in materialOwners)
+            listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY) else emptyList()
+        key.toolId in materialWriteTools -> if (key.source in materialOwners)
+            listOf(ToolPermissionLevel.ASK, ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY) else emptyList()
         key.toolId in commonTools || key.toolId == ASK_USER && key.source != ToolPermissionSource.SCHEDULED ->
             listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
         key.toolId == SCHEDULED_TASKS && key.source in setOf(
@@ -103,8 +109,6 @@ object AppToolPermissionMatrix {
         ) -> listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY)
         else -> emptyList()
     }
-
-    fun isFileTool(toolId: String): Boolean = toolId in fileTools
 
     fun effective(
         key: ToolPermissionKey,

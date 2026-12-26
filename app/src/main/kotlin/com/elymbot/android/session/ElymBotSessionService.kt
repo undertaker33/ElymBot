@@ -529,6 +529,16 @@ class ElymBotSessionService internal constructor(
     private val mutableQqObservedCandidatesVersion = MutableStateFlow(0L)
     override val qqObservedCandidatesVersion: StateFlow<Long> = mutableQqObservedCandidatesVersion.asStateFlow()
     private val pendingPlatformActions = ConcurrentHashMap<String, Pair<com.elymbot.android.ui.PlatformActionConfirmation, CompletableDeferred<Boolean>>>()
+    private val fileOperationApprovals = FileOperationApprovalQueue()
+    override val fileOperationConfirmations = fileOperationApprovals.confirmations
+
+    override suspend fun confirmFileOperation(id: String, approved: Boolean): PlatformUiActionResult =
+        if (fileOperationApprovals.complete(id, approved)) PlatformUiActionResult.Completed
+        else PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+
+    internal suspend fun requestFileOperationConfirmation(
+        context: ToolExecutionContext, action: com.elymbot.android.data.MaterialAction, content: String?,
+    ): Boolean = fileOperationApprovals.request(context.sessionId, action, content)
     private val mutablePlatformActionConfirmations = MutableStateFlow<List<com.elymbot.android.ui.PlatformActionConfirmation>>(emptyList())
     override val platformActionConfirmations: StateFlow<List<com.elymbot.android.ui.PlatformActionConfirmation>> =
         mutablePlatformActionConfirmations.asStateFlow()
@@ -972,6 +982,7 @@ class ElymBotSessionService internal constructor(
                     else (displayed + privateContext).sortedBy { it.timestampEpochMillis ?: Long.MIN_VALUE }
                 }.withToolTraces(source.history, source.toolTraces, executionSnapshots[sessionId]),
                 hasOlderMessages = source.history.hasOlderMessages,
+                hasNewerMessages = source.history.hasNewerMessages,
                 generating = active?.running == true || latestTurn?.status == TURN_STATUS_RUNNING,
                 issue = active?.issue ?: latestTurn?.let(::turnIssue),
                 canRetry = latestTurn?.let { turn ->
@@ -1097,6 +1108,64 @@ class ElymBotSessionService internal constructor(
         }
     }
 
+    override suspend fun setViewedConversationAtMessage(sessionId: String, messageId: String): Boolean {
+        if (sessionId.isBlank() || messageId.isBlank()) return false
+        val initialGeneration = synchronized(viewedConversationLock) { viewedConversationGeneration.get() }
+        repository.initialize()
+        if (repository.database.conversationDao().get(sessionId) == null) return false
+        ensureSessionHistoryReady(sessionId)
+        val window = anchoredTranscriptWindow(sessionId, messageId, CHAT_ANCHOR_SIDE, CHAT_ANCHOR_SIDE) ?: return false
+        val message = historyStore.message(sessionId, messageId) ?: return false
+        if (!message.historyVisible || message.category == MESSAGE_CATEGORY_SCHEDULED_TASK && message.role == MESSAGE_ROLE_USER) return false
+        val deliveries = repository.database.replyDeliveryDao().forMessage(messageId)
+        if (deliveries.isNotEmpty() && deliveries.none { delivery ->
+                delivery.status == ReplyDeliveryStatus.DELIVERED.name &&
+                    (delivery.targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name || delivery.historyVisibilityGate)
+            }
+        ) return false
+        if (repository.database.conversationDao().get(sessionId) == null) return false
+        return synchronized(viewedConversationLock) {
+            if (viewedConversationGeneration.get() != initialGeneration) return@synchronized false
+            viewedConversationGeneration.incrementAndGet()
+            viewedSessionId.value = sessionId
+            viewedTranscriptWindow.value = window
+            true
+        }
+    }
+
+    private suspend fun anchoredTranscriptWindow(sessionId: String, messageId: String, before: Int, after: Int): ViewedTranscriptWindow? {
+        val page = historyStore.transcriptAround(sessionId, messageId, before, after) ?: return null
+        return ViewedTranscriptWindow(
+            firstMessageId = page.messages.firstOrNull()?.id,
+            hasOlderMessages = page.hasBefore,
+            anchor = TranscriptAnchor(messageId, before, after, page.messages.lastOrNull()?.id, page.messages.size, page.hasAfter),
+        )
+    }
+
+    override suspend fun loadNewerMessages(sessionId: String) {
+        val generation = viewedConversationGenerationFor(sessionId) ?: return
+        transcriptWindowLock.withLock {
+            val window = viewedTranscriptWindowFor(generation, sessionId) ?: return@withLock
+            val anchor = window.anchor?.takeIf { it.hasNewer } ?: return@withLock
+            val last = anchor.lastMessageId ?: return@withLock
+            val newer = historyStore.transcriptPageAfter(sessionId, last, CHAT_HISTORY_PAGE_SIZE)
+            if (!newer.anchorFound || newer.messages.isEmpty()) return@withLock
+            val next = anchoredTranscriptWindow(sessionId, last, minOf((anchor.messageCount - 1).coerceAtLeast(0), 149),
+                CHAT_HISTORY_PAGE_SIZE) ?: return@withLock
+            updateViewedTranscriptWindow(generation, sessionId, window, next)
+        }
+    }
+
+    override suspend fun loadLatestMessages(sessionId: String) {
+        val generation = viewedConversationGenerationFor(sessionId) ?: return
+        transcriptWindowLock.withLock {
+            val window = viewedTranscriptWindowFor(generation, sessionId) ?: return@withLock
+            val tail = historyStore.tailTranscriptPage(sessionId, CHAT_HISTORY_PAGE_SIZE)
+            updateViewedTranscriptWindow(generation, sessionId, window,
+                ViewedTranscriptWindow(tail.messages.firstOrNull()?.id, tail.hasMore))
+        }
+    }
+
     override suspend fun loadOlderMessages(sessionId: String) {
         val generation = viewedConversationGenerationFor(sessionId) ?: return
         repository.initialize()
@@ -1133,6 +1202,7 @@ class ElymBotSessionService internal constructor(
             )
             if (!isCurrentViewedConversation(generation, sessionId)) return@withLock
             if (!older.anchorFound) {
+                if (window.anchor != null) return@withLock
                 val tail = historyStore.tailTranscriptPage(sessionId, CHAT_HISTORY_PAGE_SIZE)
                 updateViewedTranscriptWindow(
                     generation = generation,
@@ -1155,6 +1225,12 @@ class ElymBotSessionService internal constructor(
                 )
                 return@withLock
             }
+            if (window.anchor != null) {
+                val next = anchoredTranscriptWindow(sessionId, firstOlderId, 0,
+                    minOf(window.anchor.messageCount + CHAT_HISTORY_PAGE_SIZE - 1, 199)) ?: return@withLock
+                updateViewedTranscriptWindow(generation, sessionId, window, next)
+                return@withLock
+            }
             updateViewedTranscriptWindow(
                 generation = generation,
                 sessionId = sessionId,
@@ -1174,7 +1250,21 @@ class ElymBotSessionService internal constructor(
                 .distinctUntilChanged()
                 .flatMapLatest { state ->
                     val window = state?.window
-                    if (window?.firstMessageId == null) {
+                    val anchor = window?.anchor
+                    if (anchor != null) {
+                        historyStore.observeMaterialRevision(sessionId).map {
+                            val page = historyStore.transcriptAround(sessionId, anchor.messageId, anchor.before, anchor.after)
+                            if (page == null) {
+                                ConversationHistoryWindow(emptyList(), false, null, null, null)
+                            } else {
+                                val next = ViewedTranscriptWindow(page.messages.firstOrNull()?.id, page.hasBefore,
+                                    anchor.copy(lastMessageId = page.messages.lastOrNull()?.id, messageCount = page.messages.size, hasNewer = page.hasAfter))
+                                if (state != null && next != window) updateViewedTranscriptWindow(state.generation, sessionId, window, next)
+                                ConversationHistoryWindow(page.messages, page.hasBefore, page.messages.firstOrNull()?.turnSequence,
+                                    page.messages.firstOrNull()?.messageIndex, page.messages.lastOrNull()?.turnSequence, page.hasAfter)
+                            }
+                        }
+                    } else if (window?.firstMessageId == null) {
                         historyStore.observeTailTranscriptPage(sessionId, CHAT_HISTORY_PAGE_SIZE).map { page ->
                             if (state != null && page.messages.isNotEmpty()) {
                                 updateViewedTranscriptWindow(
@@ -1285,11 +1375,7 @@ class ElymBotSessionService internal constructor(
             generation = viewedConversationGeneration.get(),
             window = viewedTranscriptWindow.value,
         )
-        val sameWindow = if (expected == null) {
-            current.window == null
-        } else {
-            current.window?.firstMessageId == expected.firstMessageId
-        }
+        val sameWindow = current.window == expected
         if (current.generation != generation || current.sessionId != sessionId || !sameWindow) {
             return@synchronized false
         }
@@ -5066,17 +5152,6 @@ class ElymBotSessionService internal constructor(
         }
     }
 
-    internal suspend fun authorizePlatformWorkspace(context: ToolExecutionContext): Boolean {
-        val message = context.inputMessage ?: return false
-        val route = message.origin
-        if (!context.matchesHostTurnInitiator(route, message.messageId) ||
-            context.scheduledTaskManagementOrigin !in setOf(ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE,
-                ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE)
-        ) return false
-        return authorizedScopedOwnerRoute(context.sessionId, context.turnSequence) == route ||
-            authorizedScheduledTaskQqRoute(context.sessionId, context.turnSequence) == route
-    }
-
     private suspend fun scheduledGrantAllowed(grant: com.elymbot.core.contract.ScheduledTaskToolGrant): Boolean {
         val manager = pluginRuntimeManager ?: return false
         val runtime = manager.activeIdentity(grant.installationIdentity.pluginId, grant.installationIdentity.instanceId) ?: return false
@@ -5329,19 +5404,56 @@ class ElymBotSessionService internal constructor(
     internal suspend fun authorizeToolPermissionOrigin(context: ToolAccessContext, source: ToolPermissionSource): Boolean {
         val sessionId = context.sessionId ?: return false
         val sequence = context.turnSequence ?: return false
+        val route = context.inputMessage?.origin ?: return false
+        return authorizeToolOriginCoordinates(sessionId, sequence, context.executionId, context.attemptId, route,
+            context.turnInitiator?.messageId, context.isScheduledTurn, source)
+    }
+
+    /** Rechecks an execution's attested source before exposing material or performing a file action. */
+    private suspend fun authorizeMaterialOrigin(context: ToolExecutionContext, allowScheduled: Boolean): ToolPermissionSource? {
+        val source = toolPermissionSource(context) ?: return null
+        val message = context.inputMessage ?: return null
+        if (source == ToolPermissionSource.SCHEDULED && !allowScheduled) return null
+        if (source != ToolPermissionSource.SCHEDULED && !context.matchesHostTurnInitiator(message.origin, message.messageId)) return null
+        return source.takeIf {
+            authorizeToolOriginCoordinates(context.sessionId, context.turnSequence, context.executionId, context.attemptId,
+                message.origin, message.messageId, context.isScheduledTurn, source)
+        }
+    }
+
+    /** The permission center can revoke access while a tool is running or awaiting confirmation. */
+    internal suspend fun authorizeMaterialAccess(context: ToolExecutionContext, toolId: String): ToolPermissionSource? {
+        return materialPermission(context, toolId)?.first
+    }
+
+    internal suspend fun materialPermission(
+        context: ToolExecutionContext, toolId: String,
+    ): Pair<ToolPermissionSource, ToolPermissionLevel>? {
+        if (context.publicAllowedToolIds?.let { toolId !in it } == true) return null
+        val source = authorizeMaterialOrigin(context, allowScheduled = toolId == "core.history-read") ?: return null
+        if (!allowsToolMaterialAccess(context.scope, source, context.publicScopeId, toolId)) return null
+        val platform = context.inputMessage?.origin?.installationIdentity?.pluginId
+            .takeIf { source == ToolPermissionSource.PLATFORM_OWNER || source == ToolPermissionSource.PLATFORM_OTHER }
+        val level = toolPermissionStore?.effective(ToolPermissionKey(toolId, source, platformId = platform)) ?: return null
+        return (source to level).takeIf { level == ToolPermissionLevel.ALLOW || level == ToolPermissionLevel.ASK }
+    }
+
+    private suspend fun authorizeToolOriginCoordinates(
+        sessionId: String, sequence: Long, executionId: String?, attemptId: String?, route: MessageRoute,
+        initiatorMessageId: String?, scheduled: Boolean, source: ToolPermissionSource,
+    ): Boolean {
         val execution = activeExecutions[sessionId] ?: return false
         val key = execution.executionKey()
-        if (key.turnSequence != sequence || key.executionId != context.executionId || key.attemptId != context.attemptId ||
+        if (key.turnSequence != sequence || key.executionId != executionId || key.attemptId != attemptId ||
             repository.database.turnDao().get(sessionId, sequence)?.matches(key) != true
         ) return false
-        val route = context.inputMessage?.origin ?: return false
         if (source == ToolPermissionSource.SCHEDULED) {
             val run = execution.scheduledRun ?: return false
             val stored = repository.database.scheduledTaskRunInboxDao().getForTurn(sessionId, sequence) ?: return false
-            return context.isScheduledTurn && stored.status == SCHEDULED_RUN_STATUS_RUNNING &&
+            return scheduled && stored.status == SCHEDULED_RUN_STATUS_RUNNING &&
                 stored.runId == run.runId && route.channelId == SCHEDULED_TASK_CHANNEL_ID && route.conversationId == run.runId
         }
-        if (execution.scheduledRun != null || context.isScheduledTurn) return false
+        if (execution.scheduledRun != null || scheduled) return false
         if (source == ToolPermissionSource.PLATFORM_OWNER || source == ToolPermissionSource.PLATFORM_OTHER) {
             val inbound = repository.database.platformRouteDao().getTriggeredInboundForTurn(sessionId, sequence) ?: return false
             if (inbound.isScopedPlatformRecord()) {
@@ -5362,8 +5474,8 @@ class ElymBotSessionService internal constructor(
             if (!isAuthorizedAskUserPlatformTurn(execution, key)) return false
             return source != ToolPermissionSource.PLATFORM_OWNER || authorizedScheduledTaskQqRoute(sessionId, sequence) == route
         }
-        return execution.platformInboxId == null && execution.userMessageId == context.turnInitiator?.messageId &&
-            execution.turnInitiator?.route == route && context.turnInitiator?.route == route
+        return execution.platformInboxId == null && execution.userMessageId == initiatorMessageId &&
+            execution.turnInitiator?.route == route
     }
 
     /** Resolves only the original running QQ turn against the current owner and platform state. */
@@ -10596,7 +10708,7 @@ class ElymBotSessionService internal constructor(
                 buildList {
                     if (text.isNotEmpty()) add(ChatDisplayPart.Text(text))
                     attachments.forEach { attachment ->
-                        add(ChatDisplayPart.Attachment(displayAssetUri(attachment.privatePath), mediaKind(attachment.mediaType)))
+                        add(ChatDisplayPart.Attachment(displayAssetUri(attachment.privatePath), mediaKind(attachment.mediaType), recordId = attachment.id))
                     }
                 }
             } else {
@@ -10607,7 +10719,7 @@ class ElymBotSessionService internal constructor(
                 for ((index, attachment) in indexed) uris[index] = displayAssetUri(attachment.privatePath)
                 chatDisplayParts(content.first.segments, content.second, { index ->
                     uris[index]
-                }, inlineQuote, MessageHistoryContent.tooLargeIndices(normalizedMessageJson))
+                }, inlineQuote, MessageHistoryContent.tooLargeIndices(normalizedMessageJson), { index -> indexed[index]?.id })
             }
         }
 
@@ -11183,11 +11295,17 @@ class ElymBotSessionService internal constructor(
         val firstTurnSequence: Long?,
         val firstMessageIndex: Int?,
         val lastTurnSequence: Long?,
+        val hasNewerMessages: Boolean = false,
     )
 
     private data class ViewedTranscriptWindow(
         val firstMessageId: String?,
         val hasOlderMessages: Boolean,
+        val anchor: TranscriptAnchor? = null,
+    )
+
+    private data class TranscriptAnchor(
+        val messageId: String, val before: Int, val after: Int, val lastMessageId: String?, val messageCount: Int, val hasNewer: Boolean,
     )
 
     private data class ViewedTranscriptState(
@@ -11296,6 +11414,7 @@ class ElymBotSessionService internal constructor(
         const val MAX_PLATFORM_UNPROJECTED_MEDIA_BYTES = 16L * 1024 * 1024
         const val MAX_SHARED_GROUP_CONTEXT_MESSAGES = 20
         const val CHAT_HISTORY_PAGE_SIZE = 50
+        const val CHAT_ANCHOR_SIDE = 25
         const val INBOUND_STATUS_QUEUED = "QUEUED"
         const val INBOUND_STATUS_RUNNING = "RUNNING"
         const val INBOUND_STATUS_STORED_CONTEXT = "STORED_CONTEXT"

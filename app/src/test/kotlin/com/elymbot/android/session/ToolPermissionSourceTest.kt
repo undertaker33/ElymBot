@@ -69,7 +69,8 @@ class ToolPermissionSourceTest {
     @Test
     fun publicMaterialCannotReadWorkspaceOrOldResultsEvenWithAnAllowlist() {
         val source = ToolPermissionSource.PLATFORM_OTHER
-        for (tool in listOf("core.read_file", "core.glob", "core.grep", "core.tool_result_read")) {
+        for (tool in listOf("core.material_list", "core.material_search", "core.material_read", "core.material_create",
+            "core.material_modify", "core.material_move", "core.material_delete", "core.tool_result_read")) {
             assertFalse(allowsToolMaterialAccess(ToolScope.MAIN_SESSION, source, "public-thread", tool))
             assertFalse(allowsToolMaterialAccess(ToolScope.MAIN_SESSION, source, null, tool))
             assertFalse(allowsToolMaterialAccess(ToolScope.PERSONA_SESSION, source, "public-thread", tool))

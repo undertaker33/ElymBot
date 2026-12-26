@@ -29,6 +29,8 @@ import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.AskUserSubmissionMetadata
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.HistoryReader
+import com.elymbot.core.contract.AuthorizedHistoryMaterialReader
+import com.elymbot.core.contract.HistoryAttachmentKey
 import com.elymbot.core.contract.HistoryImageReadRequest
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelFinishReason
@@ -58,7 +60,9 @@ import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ModelContentPart.Text
 import com.elymbot.core.tool.HistoryReadToolSource
+import com.elymbot.core.tool.MaterialFileToolSource
 import com.elymbot.core.tool.HISTORY_IMAGE_AVAILABLE
+import com.elymbot.core.tool.HISTORY_ATTACHMENT_IMAGE_AVAILABLE
 import com.elymbot.core.tool.HISTORY_IMAGE_LOCATOR
 import com.elymbot.core.tool.readHistoryImage
 import com.elymbot.core.tool.ReplyToolSource
@@ -1468,6 +1472,8 @@ class ReActAgentRuntime(
     /** Deliver authorized images only after a complete tool batch. Closed batches contain no image bytes. */
     private suspend fun projectHistoryImages(request: AgentRequest, messages: List<ModelMessage>): List<ModelMessage> {
         val locators = linkedMapOf<Int, String>()
+        val attachmentKeys = linkedMapOf<Int, HistoryAttachmentKey>()
+        val materialImages = linkedMapOf<Int, Pair<ModelToolCall, String>>()
         var calls = emptyMap<String, ModelToolCall>()
         messages.forEachIndexed { index, message ->
             when (message.role) {
@@ -1479,12 +1485,31 @@ class ReActAgentRuntime(
                         val locator = (args?.get("imageLocator") as? JsonPrimitive)?.takeIf { it.isString }?.content
                         if (args?.size == 1 && locator != null && HISTORY_IMAGE_LOCATOR.matches(locator)) locators[index] = locator
                     }
+                    if (call?.name == "HistoryRead" && message.content == listOf(Text(HISTORY_ATTACHMENT_IMAGE_AVAILABLE))) {
+                        val args = runCatching { Json.parseToJsonElement(call.argumentsJson) as? JsonObject }.getOrNull()
+                        fun field(name: String) = (args?.get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        val session = field("sessionId") ?: request.sessionId
+                        val messageId = field("messageId")
+                        val attachmentId = field("attachmentId")
+                        val page = (args?.get("attachmentPage") as? JsonPrimitive)?.content?.toIntOrNull()
+                        if (args != null && args.keys.all { it in setOf("sessionId", "messageId", "attachmentId", "attachmentPage") } &&
+                            messageId != null && attachmentId != null
+                        ) attachmentKeys[index] = HistoryAttachmentKey(session, messageId, attachmentId, page)
+                    }
+                    if (call?.name == "MaterialRead") {
+                        val text = (message.content.singleOrNull() as? Text)?.value
+                        val result = text?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+                        val data = result?.get("data") as? JsonObject
+                        val success = (result?.get("status") as? JsonPrimitive)?.content == "SUCCESS"
+                        val locator = (data?.get("imageLocator") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        if (success && locator != null && locator.matches(Regex("[a-f0-9]{64}-[0-9]{1,2}"))) materialImages[index] = call to locator
+                    }
                 }
                 else -> calls = emptyMap()
             }
         }
-        if (locators.isEmpty()) return messages
-        val selected = locators.keys.toList().takeLast(MAX_HISTORY_IMAGES_PER_REQUEST).toSet()
+        if (locators.isEmpty() && attachmentKeys.isEmpty() && materialImages.isEmpty()) return messages
+        val selected = (locators.keys + attachmentKeys.keys + materialImages.keys).sorted().takeLast(MAX_HISTORY_IMAGES_PER_REQUEST).toSet()
         var remainingBytes = MAX_HISTORY_IMAGE_BYTES_PER_REQUEST
         return buildList {
             val attachments = mutableListOf<ModelContentPart>()
@@ -1497,14 +1522,35 @@ class ReActAgentRuntime(
             messages.forEachIndexed { index, message ->
                 if (message.role != ModelRole.TOOL) flushAttachments()
                 add(message)
-                val locator = locators[index]?.takeIf { index in selected } ?: return@forEachIndexed
-                val image = readHistoryImage(
-                    historyReader,
-                    HistoryImageReadRequest(
-                        request.executionKey, request.historyUpperBoundExclusive, locator,
-                        (request.contextAccess as? AgentContextAccess.Public)?.scopeId,
-                    ),
-                )
+                if (index !in selected) return@forEachIndexed
+                val locator = locators[index]
+                val attachment = attachmentKeys[index]
+                val material = materialImages[index]
+                fun executionContext() = ToolExecutionContext(request.sessionId, request.turnSequence, request.attemptId,
+                    request.historyUpperBoundExclusive, request.toolScope, request.executionId, request.inputMessage,
+                    publicScopeId = (request.contextAccess as? AgentContextAccess.Public)?.scopeId,
+                    publicAllowedToolIds = (request.contextAccess as? AgentContextAccess.Public)?.publicToolIds(),
+                ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn)
+                val image = if (locator != null) readHistoryImage(
+                    historyReader, HistoryImageReadRequest(request.executionKey, request.historyUpperBoundExclusive,
+                        locator, (request.contextAccess as? AgentContextAccess.Public)?.scopeId),
+                ) else if (attachment != null) {
+                    val reader = historyReader as? AuthorizedHistoryMaterialReader
+                    try {
+                        reader?.readHistoryAttachment(executionContext(), attachment) as? ModelContentPart.Image
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else if (material != null) {
+                    val source = request.toolRegistrations.singleOrNull {
+                        it.owner == com.elymbot.core.contract.ToolRegistrationOwner.Host && it.source is MaterialFileToolSource && it.source.definition.name == material.first.name
+                    }?.source as? MaterialFileToolSource
+                    try { source?.readImage(executionContext(), material.first.argumentsJson, material.second) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { null }
+                } else null
                 if (image == null || image.bytes.size > remainingBytes) {
                     attachments += Text("Historical image unavailable or outside the attachment limit.")
                 } else {

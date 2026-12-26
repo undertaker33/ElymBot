@@ -18,17 +18,18 @@ internal fun chatDisplayParts(
     assetAt: (Int) -> Uri?,
     inlineQuote: Boolean,
     tooLargeIndices: Set<Int> = emptySet(),
+    recordIdAt: (Int) -> String? = { null },
 ): List<ChatDisplayPart> = segments.mapIndexedNotNull { index, segment ->
     if ((details[index]?.inlineQuote == true) != inlineQuote) return@mapIndexedNotNull null
     when (segment) {
         is AgentMessageSegment.Text -> ChatDisplayPart.Text(segment.value)
-        is AgentMessageSegment.Image -> ChatDisplayPart.Attachment(assetAt(index), ChatMediaKind.IMAGE, segment.resource.displayName, index in tooLargeIndices)
+        is AgentMessageSegment.Image -> ChatDisplayPart.Attachment(assetAt(index), ChatMediaKind.IMAGE, segment.resource.displayName, index in tooLargeIndices, recordIdAt(index))
         is AgentMessageSegment.Audio -> ChatDisplayPart.Attachment(
             assetAt(index), if (details[index]?.voice == true) ChatMediaKind.VOICE else ChatMediaKind.AUDIO,
-            segment.resource.displayName, index in tooLargeIndices,
+            segment.resource.displayName, index in tooLargeIndices, recordIdAt(index),
         )
-        is AgentMessageSegment.Video -> ChatDisplayPart.Attachment(assetAt(index), ChatMediaKind.VIDEO, segment.resource.displayName, index in tooLargeIndices)
-        is AgentMessageSegment.File -> ChatDisplayPart.Attachment(assetAt(index), ChatMediaKind.FILE, segment.resource.displayName, index in tooLargeIndices)
+        is AgentMessageSegment.Video -> ChatDisplayPart.Attachment(assetAt(index), ChatMediaKind.VIDEO, segment.resource.displayName, index in tooLargeIndices, recordIdAt(index))
+        is AgentMessageSegment.File -> ChatDisplayPart.Attachment(assetAt(index), ChatMediaKind.FILE, segment.resource.displayName, index in tooLargeIndices, recordIdAt(index))
         is AgentMessageSegment.Unknown -> ChatDisplayPart.Unsupported(segment.kind)
         else -> ChatDisplayPart.Text(AgentMessageJson.describe(segment))
     }

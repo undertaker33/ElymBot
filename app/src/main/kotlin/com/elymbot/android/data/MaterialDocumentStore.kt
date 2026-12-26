@@ -18,6 +18,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -61,6 +63,16 @@ data class MaterialAction(
     val destination: MaterialEntry? = null,
     val name: String? = null,
 )
+
+/**
+ * Optional non-interactive policy recheck for one execution. The approval callback runs once
+ * outside the write lock. This check may only read current policy and the approved action.
+ */
+class MaterialExecutionGuard(
+    internal val check: suspend (MaterialAction) -> Boolean,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<MaterialExecutionGuard>
+}
 
 sealed interface MaterialResult<out T> {
     data class Success<T>(val value: T) : MaterialResult<T>
@@ -181,7 +193,9 @@ internal class MaterialDocumentStore(
         val source = checked(tree, ref, maxBytes)
         ordinary(source, directory = false)
         if (!authorize(MaterialAction(MaterialOperation.READ, source))) problem(MaterialResult.Denied)
-        ordinary(checked(treeFor(ref), ref, maxBytes), directory = false)
+        val current = checked(treeFor(ref), ref, maxBytes)
+        ordinary(current, directory = false)
+        executionAllowed(MaterialAction(MaterialOperation.READ, current))
         val temp = temporary()
         try {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -189,7 +203,9 @@ internal class MaterialDocumentStore(
                 temp.outputStream().use { output -> copy(input, output, maxBytes, digest) }
             }
             if (count > maxBytes || digest.digest().hex() != ref.fingerprint) problem(MaterialResult.Conflict)
-            ordinary(checked(treeFor(ref), ref, maxBytes), directory = false)
+            val latest = checked(treeFor(ref), ref, maxBytes)
+            ordinary(latest, directory = false)
+            executionAllowed(MaterialAction(MaterialOperation.READ, latest))
             temp.inputStream().use { consume(it) }
         } finally {
             temp.delete()
@@ -235,9 +251,11 @@ internal class MaterialDocumentStore(
         try {
             operations.withLock {
                 val tree = treeFor(parent, write = true)
-                ordinary(checked(treeFor(parent, write = true), parent), directory = true)
+                val current = checked(treeFor(parent, write = true), parent)
+                ordinary(current, directory = true)
                 val before = children(tree, parent.documentIds.last())
                 if (before.any { it.name == name }) problem(MaterialResult.Conflict)
+                executionAllowed(MaterialAction(action, current, name = name))
                 val uri = mutate { DocumentsContract.createDocument(resolver, doc(tree, parent.documentIds.last()), mime, name) }
                 val id = DocumentsContract.getDocumentId(uri)
                 if (before.any { it.id == id }) throw MutationUncertain()
@@ -247,6 +265,7 @@ internal class MaterialDocumentStore(
                     if (created.name != name || created.mimeType != mime || created.category.managed) throw MutationUncertain()
                     if (temp != null) {
                         requireCurrent(tree, write = true)
+                        executionAllowed(MaterialAction(action, current, name = name))
                         resolver.openOutputStream(doc(tree, id), "wt")?.use { out ->
                             temp.inputStream().use { input -> copy(input, out, maxBytes) }
                         } ?: throw IOException("Document output unavailable")
@@ -257,6 +276,10 @@ internal class MaterialDocumentStore(
                 } catch (cancelled: CancellationException) {
                     withContext(NonCancellable) { cleanupCreated(tree, parent.documentIds, id, name, temp) }
                     throw cancelled
+                } catch (failure: Problem) {
+                    val restored = withContext(NonCancellable) { cleanupCreated(tree, parent.documentIds, id, name, temp) }
+                    if (failure.result == MaterialResult.Denied && restored) throw failure
+                    throw MutationUncertain()
                 } catch (_: Exception) {
                     withContext(NonCancellable) { cleanupCreated(tree, parent.documentIds, id, name, temp) }
                     throw MutationUncertain()
@@ -279,8 +302,10 @@ internal class MaterialDocumentStore(
         try {
             operations.withLock {
                 val tree = treeFor(ref, write = true)
-                ordinary(checked(treeFor(ref, write = true), ref), directory = false)
-                replaceSafely(tree, source, temp, maxBytes)
+                val current = checked(treeFor(ref, write = true), ref)
+                ordinary(current, directory = false)
+                executionAllowed(MaterialAction(MaterialOperation.MODIFY, current))
+                replaceSafely(tree, current, temp, maxBytes)
             }
         } finally { temp.delete() }
     }
@@ -303,6 +328,7 @@ internal class MaterialDocumentStore(
             if (children(tree, parent.last()).any { it.name == name && it.id != ref.documentIds.last() }) {
                 problem(MaterialResult.Conflict)
             }
+            executionAllowed(MaterialAction(MaterialOperation.RENAME, current, name = name))
             val uri = mutate { DocumentsContract.renameDocument(resolver, doc(tree, ref.documentIds.last()), name) }
             verifyMoved(tree, parent, source, uri, name)
         }
@@ -327,6 +353,7 @@ internal class MaterialDocumentStore(
             ordinary(currentTarget, directory = true)
             protectDescendants(tree, current)
             if (children(tree, destination.documentIds.last()).any { it.name == source.name }) problem(MaterialResult.Conflict)
+            executionAllowed(MaterialAction(MaterialOperation.MOVE, current, currentTarget))
             val uri = mutate { DocumentsContract.moveDocument(
                 resolver, doc(tree, ref.documentIds.last()), doc(tree, ref.documentIds[ref.documentIds.lastIndex - 1]),
                 doc(tree, destination.documentIds.last()),
@@ -348,6 +375,7 @@ internal class MaterialDocumentStore(
             ordinary(current)
             protectDescendants(tree, current)
             if (source.directory && children(tree, ref.documentIds.last()).isNotEmpty()) problem(MaterialResult.Conflict)
+            executionAllowed(MaterialAction(MaterialOperation.DELETE, current))
             if (!mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(tree, ref.documentIds.last())) }) throw MutationUncertain()
             try {
                 if (children(tree, ref.documentIds[ref.documentIds.lastIndex - 1]).any { it.id == ref.documentIds.last() }) {
@@ -393,6 +421,7 @@ internal class MaterialDocumentStore(
         val temporaryName = "elymbot-" + token + ".tmp"
         val backupName = "elymbot-" + token + ".bak"
         if (before.any { it.name == temporaryName || it.name == backupName }) problem(MaterialResult.Conflict)
+        executionAllowed(MaterialAction(MaterialOperation.MODIFY, source))
         val created = mutate {
             DocumentsContract.createDocument(resolver, doc(tree, parent.last()), source.mimeType, temporaryName)
         }
@@ -403,6 +432,7 @@ internal class MaterialDocumentStore(
             val temp = entry(tree, parent + tempId, fingerprint = false)
             if (temp.name != temporaryName || temp.category.managed) throw MutationUncertain()
             requireCurrent(tree, write = true)
+            executionAllowed(MaterialAction(MaterialOperation.MODIFY, source))
             resolver.openOutputStream(doc(tree, tempId), "wt")?.use { output ->
                 staged.inputStream().use { input -> copy(input, output, maxBytes) }
             } ?: throw IOException("Document output unavailable")
@@ -412,6 +442,7 @@ internal class MaterialDocumentStore(
                 throw MutationUncertain()
             }
             ordinary(checked(treeFor(source.ref, write = true), source.ref), directory = false)
+            executionAllowed(MaterialAction(MaterialOperation.MODIFY, source))
             journal = Journal(
                 token, tree, parent, source.path.dropLast(1), source.ref.documentIds.last(), source.name,
                 requireNotNull(source.ref.fingerprint), source.ref.fingerprintLimit ?: MATERIAL_FINGERPRINT_LIMIT,
@@ -422,6 +453,7 @@ internal class MaterialDocumentStore(
             journal = journal.copy(backupId = DocumentsContract.getDocumentId(backup))
             save(journal)
             if (!matches(journal, journal.backupId, backupName, journal.originalHash, journal.originalLimit)) throw MutationUncertain()
+            executionAllowed(MaterialAction(MaterialOperation.MODIFY, source))
             val replacement = mutate { DocumentsContract.renameDocument(resolver, doc(tree, tempId), source.name) }
             journal = journal.copy(replacementId = DocumentsContract.getDocumentId(replacement))
             save(journal)
@@ -434,46 +466,54 @@ internal class MaterialDocumentStore(
             forget(journal)
             return result
         } catch (failure: Throwable) {
-            withContext(NonCancellable) {
+            val restored = withContext(NonCancellable) {
                 val saved = journal
                 if (saved != null) recover(saved)
                 else cleanupCreated(tree, parent, tempId, temporaryName, staged)
             }
             if (failure is CancellationException) throw failure
+            if (failure is Problem && failure.result == MaterialResult.Denied && restored) throw failure
             throw MutationUncertain()
         }
     }
 
-    private suspend fun recover(j: Journal) {
-        if (!space.isCurrentTreeAuthorized(j.tree, write = true)) return
-        try {
+    /** True only when the original is verified restored and the temporary document is gone. */
+    private suspend fun recover(j: Journal): Boolean {
+        if (!space.isCurrentTreeAuthorized(j.tree, write = true)) return false
+        return try {
             if (matches(j, j.replacementId ?: j.temporaryId, j.originalName, j.replacementHash, j.replacementLimit)) {
                 if (matches(j, j.backupId, j.backupName, j.originalHash, j.originalLimit)) {
-                    if (!mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(j.tree, requireNotNull(j.backupId))) }) return
+                    if (!mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(j.tree, requireNotNull(j.backupId))) }) return false
                 }
                 forget(j)
-                return
+                return false
             }
             if (matches(j, j.originalId, j.originalName, j.originalHash, j.originalLimit)) {
-                if (matches(j, j.temporaryId, j.temporaryName, j.replacementHash, j.replacementLimit)) {
-                    if (!mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(j.tree, j.temporaryId)) }) return
+                if (children(j.tree, j.parents.last()).any { it.id == j.temporaryId }) {
+                    if (!matches(j, j.temporaryId, j.temporaryName, j.replacementHash, j.replacementLimit) ||
+                        !mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(j.tree, j.temporaryId)) }) return false
                 }
+                if (children(j.tree, j.parents.last()).any { it.id == j.temporaryId }) return false
                 forget(j)
-                return
+                return true
             }
             val backupId = j.backupId ?: j.originalId
             if (!matches(j, backupId, j.backupName, j.originalHash, j.originalLimit) ||
-                children(j.tree, j.parents.last()).any { it.name == j.originalName }) return
+                children(j.tree, j.parents.last()).any { it.name == j.originalName }) return false
             val restored = mutate { DocumentsContract.renameDocument(resolver, doc(j.tree, backupId), j.originalName) }
-            if (!matches(j, DocumentsContract.getDocumentId(restored), j.originalName, j.originalHash, j.originalLimit)) return
-            if (matches(j, j.temporaryId, j.temporaryName, j.replacementHash, j.replacementLimit)) {
-                if (!mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(j.tree, j.temporaryId)) }) return
+            if (!matches(j, DocumentsContract.getDocumentId(restored), j.originalName, j.originalHash, j.originalLimit)) return false
+            if (children(j.tree, j.parents.last()).any { it.id == j.temporaryId }) {
+                if (!matches(j, j.temporaryId, j.temporaryName, j.replacementHash, j.replacementLimit) ||
+                    !mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(j.tree, j.temporaryId)) }) return false
             }
+            if (children(j.tree, j.parents.last()).any { it.id == j.temporaryId }) return false
             forget(j)
+            true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             // Keep the journal and every unverified document for a later recovery attempt.
+            false
         }
     }
 
@@ -488,15 +528,15 @@ internal class MaterialDocumentStore(
         } catch (_: Exception) { false }
     }
 
-    private suspend fun cleanupCreated(tree: Uri, parents: List<String>, id: String, name: String, staged: File?) {
-        if (!space.isCurrentTreeAuthorized(tree, write = true)) return
+    private suspend fun cleanupCreated(tree: Uri, parents: List<String>, id: String, name: String, staged: File?): Boolean {
+        if (!space.isCurrentTreeAuthorized(tree, write = true)) return false
         try {
-            val child = children(tree, parents.last()).singleOrNull { it.id == id && it.name == name } ?: return
-            if (entry(tree, parents + id, fingerprint = false).category.managed) return
+            val child = children(tree, parents.last()).singleOrNull { it.id == id && it.name == name } ?: return false
+            if (entry(tree, parents + id, fingerprint = false).category.managed) return false
             if (child.mime == Document.MIME_TYPE_DIR) {
-                if (children(tree, id).isNotEmpty()) return
+                if (children(tree, id).isNotEmpty()) return false
             } else {
-                if (staged == null) return
+                if (staged == null) return false
                 val matchesPrefix = open(tree, id).use { actual ->
                     staged.inputStream().use { expected ->
                         val context = currentCoroutineContext()
@@ -514,11 +554,12 @@ internal class MaterialDocumentStore(
                         same
                     }
                 }
-                if (!matchesPrefix) return
+                if (!matchesPrefix) return false
             }
             requireCurrent(tree, write = true)
-            mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(tree, id)) }
-        } catch (_: Exception) { /* Preserve an unverified document. */ }
+            return mutateBoolean { DocumentsContract.deleteDocument(resolver, doc(tree, id)) } &&
+                children(tree, parents.last()).none { it.id == id }
+        } catch (_: Exception) { return false /* Preserve an unverified document. */ }
     }
 
     private fun save(j: Journal) {
@@ -632,6 +673,11 @@ internal class MaterialDocumentStore(
     private fun ordinary(entry: MaterialEntry, directory: Boolean? = null) {
         if (entry.category.managed) problem(MaterialResult.Denied)
         if (directory != null && entry.directory != directory) problem(MaterialResult.Conflict)
+    }
+
+    private suspend fun executionAllowed(action: MaterialAction) {
+        val guard = currentCoroutineContext()[MaterialExecutionGuard] ?: return
+        if (!guard.check(action)) problem(MaterialResult.Denied)
     }
 
     private fun protectDescendants(tree: Uri, source: MaterialEntry) {

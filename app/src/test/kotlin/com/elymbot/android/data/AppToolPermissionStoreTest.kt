@@ -22,7 +22,7 @@ class AppToolPermissionStoreTest {
         val currentGrant = key("telegram_chat", current)
         val currentMember = key("telegram_member", current)
         val otherGrant = key("wechat_chat", other)
-        val sharedOwnerGrant = ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = "telegram")
+        val sharedOwnerGrant = ToolPermissionKey("core.material_read", ToolPermissionSource.PLATFORM_OWNER, platformId = "telegram")
         val access = PluginToolAccess.ACCOUNT_READ
         store.set(denied, ToolPermissionLevel.DENY, access)
         for (grant in listOf(oldGrant, currentGrant, currentMember, otherGrant)) {
@@ -51,7 +51,7 @@ class AppToolPermissionStoreTest {
             val source = ToolPermissionSourceSnapshot(platform, "install", "account", "owner", 4)
             val scope = ToolPermissionAccountScope("tool-plugin", "tool-install", "tool-account")
             for (key in listOf(
-                ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = platform),
+                ToolPermissionKey("core.material_read", ToolPermissionSource.PLATFORM_OWNER, platformId = platform),
                 ToolPermissionKey("platform.send", ToolPermissionSource.PLATFORM_OWNER, scope, platform),
             )) {
                 assertTrue(isCurrentPlatformPermissionRequest(key, source, source))
@@ -64,7 +64,7 @@ class AppToolPermissionStoreTest {
             }
             val unbound = source.copy(ownerActorId = null)
             assertFalse(isCurrentPlatformPermissionRequest(
-                ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = platform), unbound, unbound,
+                ToolPermissionKey("core.material_read", ToolPermissionSource.PLATFORM_OWNER, platformId = platform), unbound, unbound,
             ))
             assertTrue(isCurrentPlatformPermissionRequest(
                 ToolPermissionKey("elymbot.current-time", ToolPermissionSource.PLATFORM_OTHER, platformId = platform), unbound, unbound,
@@ -76,7 +76,7 @@ class AppToolPermissionStoreTest {
     fun emergencyDenialRemainsDeniedInMemoryWhenStorageFails() = runBlocking {
         val storage = MemoryStorage()
         val store = AppToolPermissionStore(storage)
-        val key = ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = "qq")
+        val key = ToolPermissionKey("core.material_read", ToolPermissionSource.PLATFORM_OWNER, platformId = "qq")
         store.set(key, ToolPermissionLevel.ALLOW)
         storage.fail = true
         assertTrue(runCatching { store.deny(key) }.isFailure)
@@ -86,15 +86,15 @@ class AppToolPermissionStoreTest {
     @Test
     fun platformSourcesRemainIndependentAndLegacyRestrictionsDoNotExpand() = runBlocking {
         val storage = MemoryStorage().apply {
-            values["QQ_OWNER/core.read_file"] = "SESSION_ONLY"
-            values["QQ_OWNER/core.glob"] = "ALLOW"
+            values["QQ_OWNER/core.history-read"] = "DENY"
+            values["QQ_OWNER/core.material_read"] = "ALLOW"
             values["QQ_OTHER/core.history-read"] = "DENY"
         }
         val store = AppToolPermissionStore(storage)
-        val owner = ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER, platformId = "wechat")
-        assertEquals(ToolPermissionLevel.SESSION_ONLY, store.effective(owner))
-        assertEquals(ToolPermissionLevel.SESSION_ONLY, store.effective(owner.copy(platformId = "qq")))
-        val glob = owner.copy(toolId = "core.glob")
+        val owner = ToolPermissionKey("core.history-read", ToolPermissionSource.PLATFORM_OWNER, platformId = "wechat")
+        assertEquals(ToolPermissionLevel.DENY, store.effective(owner))
+        assertEquals(ToolPermissionLevel.DENY, store.effective(owner.copy(platformId = "qq")))
+        val glob = owner.copy(toolId = "core.material_read")
         assertEquals(ToolPermissionLevel.ALLOW, store.effective(glob.copy(platformId = "qq")))
         assertFalse(store.permissions.value.containsKey(glob))
         assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey(
@@ -102,18 +102,21 @@ class AppToolPermissionStoreTest {
         )))
         store.set(owner, ToolPermissionLevel.DENY)
         assertEquals(ToolPermissionLevel.DENY, AppToolPermissionStore(storage).effective(owner))
-        assertEquals(ToolPermissionLevel.SESSION_ONLY, store.effective(owner.copy(platformId = "qq")))
+        assertEquals(ToolPermissionLevel.DENY, store.effective(owner.copy(platformId = "qq")))
         store.revokePlatformOwner(ToolPermissionAccountScope("wechat", "install", "account"))
         assertEquals(ToolPermissionLevel.ALLOW, store.effective(glob.copy(platformId = "qq")))
     }
 
     @Test
     fun filePermissionsCannotExpandTheSourceBoundary() {
-        for (tool in listOf("core.read_file", "core.glob", "core.grep")) {
+        val owners = setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.APP_PERSONA, ToolPermissionSource.PLATFORM_OWNER)
+        val read = listOf("core.material_list", "core.material_search", "core.material_read", "core.material_create")
+        val write = listOf("core.material_modify", "core.material_move", "core.material_delete")
+        for (tool in read + write) {
             for (source in ToolPermissionSource.entries) {
                 val key = ToolPermissionKey(tool, source)
-                val mainAccess = source in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.PLATFORM_OWNER)
-                val expected = if (mainAccess) ToolPermissionLevel.ALLOW else ToolPermissionLevel.SESSION_ONLY
+                val mainAccess = source in owners
+                val expected = if (!mainAccess) ToolPermissionLevel.DENY else if (tool in write) ToolPermissionLevel.ASK else ToolPermissionLevel.ALLOW
                 assertEquals(expected, AppToolPermissionMatrix.effective(key, emptyMap()))
                 assertEquals(mainAccess, ToolPermissionLevel.ALLOW in AppToolPermissionMatrix.levels(key))
                 if (!mainAccess) {
@@ -151,41 +154,41 @@ class AppToolPermissionStoreTest {
     @Test
     fun restrictionsSurviveReloadAndFailedWritesDoNotChangeTheSnapshot() = runBlocking {
         val storage = MemoryStorage()
-        val key = ToolPermissionKey("core.read_file", ToolPermissionSource.APP_MAIN)
+        val key = ToolPermissionKey("core.material_modify", ToolPermissionSource.APP_MAIN)
         val store = AppToolPermissionStore(storage)
-        store.set(key, ToolPermissionLevel.SESSION_ONLY)
-        assertEquals(ToolPermissionLevel.SESSION_ONLY, AppToolPermissionStore(storage).effective(key))
+        store.set(key, ToolPermissionLevel.ALLOW)
+        assertEquals(ToolPermissionLevel.ALLOW, AppToolPermissionStore(storage).effective(key))
         storage.fail = true
         assertTrue(runCatching { store.set(key, ToolPermissionLevel.DENY) }.isFailure)
-        assertEquals(ToolPermissionLevel.SESSION_ONLY, store.effective(key))
+        assertEquals(ToolPermissionLevel.ALLOW, store.effective(key))
         assertFalse(runCatching {
-            store.set(ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OTHER), ToolPermissionLevel.ALLOW)
+            store.set(ToolPermissionKey("core.material_read", ToolPermissionSource.PLATFORM_OTHER), ToolPermissionLevel.ALLOW)
         }.isSuccess)
     }
 
     @Test
     fun invalidStoredValuesFailClosed() {
         val storage = MemoryStorage().apply {
-            values["APP_MAIN/core.read_file"] = "invalid"
-            values["PLATFORM_OTHER/core.glob"] = "ALLOW"
+            values["APP_MAIN/core.material_read"] = "invalid"
+            values["PLATFORM_OTHER/core.material_search"] = "ALLOW"
         }
         val store = AppToolPermissionStore(storage)
-        assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey("core.read_file", ToolPermissionSource.APP_MAIN)))
-        assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey("core.glob", ToolPermissionSource.PLATFORM_OTHER)))
+        assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey("core.material_read", ToolPermissionSource.APP_MAIN)))
+        assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey("core.material_search", ToolPermissionSource.PLATFORM_OTHER)))
     }
 
     @Test
     fun oldAppRestrictionsNeverTransferGrantsOrPluginSettings() {
         val storage = MemoryStorage().apply {
-            values["QQ_OWNER/core.read_file"] = "DENY"
+            values["QQ_OWNER/core.material_read"] = "DENY"
             values["QQ_OTHER/core.history-read"] = "DENY"
-            values["QQ_OWNER/core.glob"] = "ALLOW"
+            values["QQ_OWNER/core.material_search"] = "ALLOW"
             values["QQ_OWNER/platform.private"] = "DENY"
         }
         val store = AppToolPermissionStore(storage)
-        assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey("core.read_file", ToolPermissionSource.PLATFORM_OWNER)))
+        assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey("core.material_read", ToolPermissionSource.PLATFORM_OWNER)))
         assertEquals(ToolPermissionLevel.DENY, store.effective(ToolPermissionKey("core.history-read", ToolPermissionSource.PLATFORM_OTHER)))
-        assertFalse(store.permissions.value.containsKey(ToolPermissionKey("core.glob", ToolPermissionSource.PLATFORM_OWNER)))
+        assertFalse(store.permissions.value.containsKey(ToolPermissionKey("core.material_search", ToolPermissionSource.PLATFORM_OWNER)))
         assertFalse(store.permissions.value.containsKey(ToolPermissionKey("platform.private", ToolPermissionSource.PLATFORM_OWNER)))
     }
 

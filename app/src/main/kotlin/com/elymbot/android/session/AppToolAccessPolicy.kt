@@ -231,7 +231,9 @@ internal fun allowsToolMaterialAccess(
     publicScopeId: String?,
     toolId: String,
 ): Boolean {
-    val privateFiles = toolId in setOf("core.read_file", "core.glob", "core.grep", "core.tool_result_read")
+    val privateFiles = toolId in setOf("core.tool_result_read",
+        "core.material_list", "core.material_search", "core.material_read", "core.material_create",
+        "core.material_modify", "core.material_move", "core.material_delete")
     if (publicScopeId != null && privateFiles) return false
     if (scope == ToolScope.MAIN_SESSION && source == ToolPermissionSource.PLATFORM_OTHER) {
         if (privateFiles) return false

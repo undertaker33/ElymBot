@@ -49,6 +49,18 @@ data class PlatformActionConfirmation(
     val expiresAtEpochMillis: Long,
 )
 
+/** A one-use decision for an exact ordinary material operation. Paths are tree-relative labels. */
+data class FileOperationConfirmation(
+    val id: String,
+    val sessionId: String,
+    val operation: com.elymbot.android.data.MaterialOperation,
+    val sourcePath: String,
+    val destinationPath: String?,
+    val contentPreview: String?,
+    val contentTruncated: Boolean,
+    val expiresAtEpochMillis: Long,
+)
+
 interface ElymBotUiService {
     /** Current-tree file operations. Callers supply their own authorization decision. */
     val materialFiles: com.elymbot.android.data.MaterialFiles? get() = null
@@ -57,6 +69,9 @@ interface ElymBotUiService {
     suspend fun setMediaSpace(treeUri: Uri, grantFlags: Int): Boolean = false
     suspend fun clearMediaSpace() = Unit
     suspend fun refreshMediaSpace() = Unit
+    val fileOperationConfirmations: StateFlow<List<FileOperationConfirmation>> get() = MutableStateFlow(emptyList())
+    suspend fun confirmFileOperation(id: String, approved: Boolean): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
     val platformActionConfirmations: StateFlow<List<PlatformActionConfirmation>> get() = MutableStateFlow(emptyList())
     suspend fun confirmPlatformAction(id: String, approved: Boolean): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
@@ -125,10 +140,14 @@ interface ElymBotUiService {
     suspend fun readToolArtifactPreview(sessionId: String, refId: String): String? = null
 
     suspend fun loadOlderMessages(sessionId: String) = Unit
+    suspend fun loadNewerMessages(sessionId: String) = Unit
+    suspend fun loadLatestMessages(sessionId: String) = Unit
     fun checkpoints(sessionId: String): Flow<List<ChatCheckpoint>>
     suspend fun saveCheckpoint(sessionId: String)
     suspend fun restoreCheckpoint(sessionId: String, displayNumber: Int, expectedCheckpointId: String)
     suspend fun setViewedConversation(sessionId: String?)
+    /** Opens a retained original message in its own conversation. False means the anchor is unavailable. */
+    suspend fun setViewedConversationAtMessage(sessionId: String, messageId: String): Boolean = false
     suspend fun newSession(personaId: String): String
     suspend fun resolveSessionOwner(sessionId: String): String? = null
     suspend fun activatePersona(personaId: String)
@@ -317,6 +336,7 @@ data class Conversation(
     val compacting: Boolean = false,
     val canStopCompaction: Boolean = false,
     val hasOlderMessages: Boolean = false,
+    val hasNewerMessages: Boolean = false,
 )
 
 enum class ExternalConversationKind { PRIVATE, GROUP }
@@ -341,6 +361,8 @@ sealed interface ChatDisplayPart {
         val kind: ChatMediaKind,
         val name: String? = null,
         val tooLarge: Boolean = false,
+        /** Retained attachment identity in this message, including unavailable originals. */
+        val recordId: String? = null,
     ) : ChatDisplayPart
     data class Unsupported(val kind: String) : ChatDisplayPart
 }

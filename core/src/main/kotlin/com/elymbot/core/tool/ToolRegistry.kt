@@ -281,7 +281,10 @@ class ToolRegistry(
             val decision = withTimeout(if (action == null) executionTimeoutMillis else maxOf(executionTimeoutMillis, 125_000L)) {
                 authorize(definition, registration.owner, registeredContext.toAccessContext().withInvocation(action))
             }
-            withTimeout(executionTimeoutMillis) {
+            val confirmationAllowance = if (registration.owner == ToolRegistrationOwner.Host &&
+                (registration.source as? MaterialFileToolSource)?.canRequestConfirmation == true
+            ) 120_000L else 0L
+            withTimeout(executionTimeoutMillis + confirmationAllowance) {
                 when (decision) {
                     ToolAccessDecision.Allowed, is ToolAccessDecision.PlatformActionAllowed -> {
                         val executionContext = if (decision is ToolAccessDecision.PlatformActionAllowed) {

@@ -33,8 +33,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -187,6 +189,135 @@ class MaterialDocumentStoreTest {
             assertEquals(MaterialResult.Conflict, files.share(source.ref, 20) { true })
             space.clearTree()
             assertEquals(MaterialResult.NoDirectory, files.share(source.ref, 20) { true })
+        }
+    }
+
+    @Test
+    fun executionGuardRechecksWithoutRepeatingApprovalOrMutating() = runBlocking {
+        fixture { provider, _, space, a, _ ->
+            space.selectTree(a, FLAGS)
+            val files = space.documents
+            val root = files.root().value().ref
+            val original = files.createFile(root, "original.txt", "text/plain", 20, { true }) {
+                it.write("original".toByteArray())
+            }.value()
+            val folder = files.createDirectory(root, "folder", { true }).value()
+            val target = files.inspect(folder.ref).value().ref
+            var approvals = 0
+            var checks = 0
+            val approve: suspend (MaterialAction) -> Boolean = { approvals++; true }
+            withContext(MaterialExecutionGuard { checks++; false }) {
+                assertEquals(MaterialResult.Denied, files.createDirectory(root, "blocked", approve))
+                assertEquals(MaterialResult.Denied, files.createFile(root, "blocked.txt", "text/plain", 20, approve) { it.write(1) })
+                assertEquals(MaterialResult.Denied, files.modify(original.ref, 20, approve) { it.write(2) })
+                assertEquals(MaterialResult.Denied, files.rename(original.ref, "renamed.txt", approve))
+                assertEquals(MaterialResult.Denied, files.move(original.ref, target, approve))
+                assertEquals(MaterialResult.Denied, files.delete(original.ref, approve))
+                assertEquals(MaterialResult.Denied, files.read(original.ref, 20, approve) { it.read() })
+            }
+            assertEquals(7, approvals)
+            assertTrue(checks >= 7)
+            assertEquals("original", provider.text(original.ref.documentIds.last()))
+            assertFalse(files.list(root).value().any { it.name.startsWith("blocked") })
+            val oldTime = requireNotNull(files.inspect(original.ref).value().modifiedEpochMillis)
+            var observedTime: Long? = null
+            withContext(MaterialExecutionGuard { action -> observedTime = action.source.modifiedEpochMillis; true }) {
+                files.read(original.ref, 20, {
+                    provider.touch(original.ref.documentIds.last(), oldTime + 10_000)
+                    true
+                }) { it.read() }.value()
+            }
+            assertEquals(oldTime + 10_000, observedTime)
+        }
+    }
+
+    @Test
+    fun revocationDuringCreationOrBackupRestoresOnlyVerifiedOriginals() = runBlocking {
+        fixture { provider, _, space, a, _ ->
+            space.selectTree(a, FLAGS)
+            val files = space.documents
+            val root = files.root().value().ref
+            val original = files.createFile(root, "original.txt", "text/plain", 30, { true }) {
+                it.write("original".toByteArray())
+            }.value()
+            var allowed = true
+            provider.onCreated = { allowed = false }
+            val denied = withContext(MaterialExecutionGuard { allowed }) {
+                files.createFile(root, "new.txt", "text/plain", 30, { true }) { it.write("new".toByteArray()) }
+            }
+            provider.onCreated = null
+            assertEquals(MaterialResult.Denied, denied)
+            assertFalse(files.list(root).value().any { it.name == "new.txt" })
+
+            var checks = 0
+            val restored = withContext(MaterialExecutionGuard { ++checks < 5 }) {
+                files.modify(original.ref, 30, { true }) { it.write("new".toByteArray()) }
+            }
+            assertEquals(MaterialResult.Denied, restored)
+            assertEquals("original", provider.text(original.ref.documentIds.last()))
+            assertTrue(files.recoverPending().value().isEmpty())
+            assertFalse(files.list(root).value().any { it.name.endsWith(".tmp") || it.name.endsWith(".bak") })
+
+            allowed = true
+            provider.onCreated = { allowed = false }
+            provider.failDelete = true
+            val uncertain = withContext(MaterialExecutionGuard { allowed }) {
+                files.createFile(root, "uncertain.txt", "text/plain", 30, { true }) { it.write(1) }
+            }
+            provider.failDelete = false
+            provider.onCreated = null
+            assertEquals(MaterialResult.Uncertain, uncertain)
+            assertEquals("original", provider.text(original.ref.documentIds.last()))
+        }
+    }
+
+    @Test
+    fun archivePagesLargeHistoryAndFindsExactVisibleAnchors() = runBlocking {
+        fixture { _, _, space, _, _ ->
+            val dbName = "material-pages-" + UUID.randomUUID() + ".db"
+            val db = ElymBotDatabase.open(context, dbName)
+            val base = File(space.privateRoot, "pages").apply { mkdirs() }
+            val history = JsonlSessionHistoryStore(File(base, "history"))
+            val assets = PrivateAssetStore(context, space.resolver, File(base, "assets"), space)
+            val results = ToolResultFileStore(File(base, "results"), { db.conversationDao().get(it) != null },
+                trustedDataDirectory = context.applicationContext.applicationInfo.dataDir?.let(::File))
+            try {
+                seed(db)
+                val archive = SessionMaterialArchive(context, history, assets, results, db)
+                val body = "x".repeat(500_000)
+                for (i in 1..10) history.appendMessage(message("m$i", i.toLong(), body + i))
+                history.appendMessage(message("hidden", 11, "hidden").copy(historyVisible = false))
+                assertEquals(10, archive.counts("session").value()[MaterialCategory.CHAT])
+                val tail = archive.page("session", MaterialCategory.CHAT, limit = 4, maxBytes = 2_400_000).value()
+                assertEquals(listOf("m9", "m10"), tail.lines.map { it.item.key.messageId })
+                assertTrue(tail.hasBefore)
+                assertFalse(tail.hasAfter)
+                assertTrue(tail.lines.first().jsonl.contains(body))
+                val prior = archive.page("session", MaterialCategory.CHAT, cursor = tail.before, limit = 4, maxBytes = 2_400_000).value()
+                assertEquals(listOf("m7", "m8"), prior.lines.map { it.item.key.messageId })
+                assertTrue(prior.hasAfter)
+                val around = archive.page("session", MaterialCategory.CHAT, anchorMessageId = "m3", limit = 3, maxBytes = 3_600_000).value()
+                assertEquals(listOf("m2", "m3", "m4"), around.lines.map { it.item.key.messageId })
+                assertTrue(around.anchorFound)
+                assertFalse(archive.page("session", MaterialCategory.CHAT, anchorMessageId = "hidden").value().anchorFound)
+                assertEquals(MaterialResult.TooLarge, archive.page("session", MaterialCategory.CHAT, anchorMessageId = "m3", maxBytes = 20))
+                assertEquals(listOf("m2", "m3", "m4"), history.transcriptAround("session", "m3", 1, 1)!!.messages.map { it.id })
+                assertEquals(listOf("m4", "m5"), history.transcriptPageAfter("session", "m3", 2).messages.map { it.id })
+                assertNull(history.transcriptAround("session", "hidden", 1, 1))
+                assertFalse(history.transcriptPageAfter("session", "missing", 2).anchorFound)
+                history.appendMessage(message("compact", 12, "small").copy(normalizedMessageJson = " ".repeat(20_000) + "{}"))
+                assertTrue(archive.page("session", MaterialCategory.CHAT, anchorMessageId = "compact", limit = 1, maxBytes = 512)
+                    .value().lines.single().jsonl.contains("small"))
+                history.truncateAfter("session", 1)
+                assertEquals(MaterialResult.Conflict, archive.page("session", MaterialCategory.CHAT, cursor = tail.before))
+                assertFalse(archive.page("session", MaterialCategory.CHAT, anchorMessageId = "m3").value().anchorFound)
+            } finally {
+                db.close()
+                context.deleteDatabase(dbName)
+                base.deleteRecursively()
+                val suffix = sha(File(space.privateRoot, "pages/assets").absolutePath).take(24)
+                context.getSharedPreferences("asset-names-" + suffix, Context.MODE_PRIVATE).edit().clear().commit()
+            }
         }
     }
 
@@ -458,6 +589,7 @@ class MaterialDocumentStoreTest {
         private val aliases = mutableMapOf<String, MutableList<String>>()
         private var sequence = 0
         var failWrite = false
+        var failDelete = false
         var failAfterCreate = false
         var failAfterRenameAt = 0
         var onCreated: (() -> Unit)? = null
@@ -475,6 +607,7 @@ class MaterialDocumentStoreTest {
         fun text(id: String) = docs.getValue(id).file.readText()
         fun write(id: String, value: String) { docs.getValue(id).file.writeText(value) }
         fun replace(id: String, value: String) { write(id, value) }
+        fun touch(id: String, time: Long) { check(docs.getValue(id).file.setLastModified(time)) }
         fun contains(id: String) = id in docs
         fun relocate(id: String, parent: String) { docs.getValue(id).parent = parent }
         fun setLength(id: String, size: Long) { java.io.RandomAccessFile(docs.getValue(id).file, "rw").use { it.setLength(size) } }
@@ -547,6 +680,7 @@ class MaterialDocumentStoreTest {
             return sourceDocumentId
         }
         @Synchronized override fun deleteDocument(documentId: String) {
+            if (failDelete) throw IllegalStateException("fixture delete failure")
             docs.remove(documentId)?.file?.delete()
         }
     }

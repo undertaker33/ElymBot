@@ -3113,6 +3113,27 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
+    fun historyImageIsNotDeliveredAfterPublicAuthorityNarrows() = runTest {
+        val input = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("public")))
+        var access: AgentContextAccess = AgentContextAccess.Public("thread", "revision-1", input, setOf("public.read"))
+        val reader = object : com.elymbot.core.contract.AuthorizedPublicHistoryImageReader {
+            override suspend fun read(request: HistoryReadRequest) = HistoryReadPage(emptyList(), null, false)
+            override suspend fun readAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image? = null
+            override suspend fun readPublicAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image {
+                access = AgentContextAccess.Public("thread", "revision-2", input, emptySet())
+                return ModelContentPart.Image(byteArrayOf(1, 2, 3), "image/png")
+            }
+        }
+        val gateway = FakeGateway { _, _ -> ModelResponse("", ModelFinishReason.TOOL_CALLS,
+            listOf(ModelToolCall("image", "HistoryRead", """{"imageLocator":"opaque_1"}"""))) }
+        val initial = access
+        val events = runtime(gateway, historyReader = reader).run(request().copy(contextAccess = initial,
+            contextAccessProvider = AgentContextAccessProvider { access })).toList()
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
     fun replyModeKeepsSupportedPrimaryVisionInputOnNonStreamingRequest() = runTest {
         val gateway = FakeGateway { _, _ ->
             modelResponse { emit(ModelResponsePart.Terminal(ModelFinishReason.STOP)) }

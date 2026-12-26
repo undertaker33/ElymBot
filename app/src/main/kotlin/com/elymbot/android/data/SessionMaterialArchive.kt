@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import com.elymbot.core.contract.HistorySummary
 import com.elymbot.core.contract.ToolResultPolicy
+import com.elymbot.core.contract.AgentMessageSegment
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -39,6 +40,19 @@ data class MaterialArchiveItem(
 enum class MaterialAvailability { UNCHECKED, AVAILABLE, UNAVAILABLE }
 data class MaterialSession(val id: String, val title: String?, val kind: String, val lastActivityAt: Long)
 
+enum class MaterialPageDirection { BEFORE, AFTER }
+data class MaterialArchiveCursor(val key: MaterialArchiveKey, val direction: MaterialPageDirection)
+/** A JSONL record without attachment bytes or the full tool-result artifact. */
+data class MaterialArchiveLine(val item: MaterialArchiveItem, val jsonl: String)
+data class MaterialArchivePage(
+    val lines: List<MaterialArchiveLine>,
+    val before: MaterialArchiveCursor?,
+    val after: MaterialArchiveCursor?,
+    val hasBefore: Boolean,
+    val hasAfter: Boolean,
+    val anchorFound: Boolean,
+)
+
 sealed interface MaterialRecent {
     data class Document(val ref: MaterialRef) : MaterialRecent
     data class Archive(val key: MaterialArchiveKey) : MaterialRecent
@@ -48,6 +62,12 @@ sealed interface MaterialRecent {
 interface MaterialArchive {
     suspend fun sessions(): List<MaterialSession>
     suspend fun items(sessionId: String, category: MaterialCategory): List<MaterialArchiveItem>
+    /** Pages are ordered oldest first. Cursors exclude their key and an explicit missing anchor never falls back. */
+    suspend fun page(
+        sessionId: String, category: MaterialCategory, cursor: MaterialArchiveCursor? = null,
+        anchorMessageId: String? = null, limit: Int = 50, maxBytes: Long = 262_144,
+    ): MaterialResult<MaterialArchivePage> = MaterialResult.Unavailable
+    suspend fun counts(sessionId: String): MaterialResult<Map<MaterialCategory, Int>> = MaterialResult.Unavailable
     suspend fun inspect(key: MaterialArchiveKey): MaterialResult<MaterialArchiveItem>
     suspend fun <T> read(
         key: MaterialArchiveKey, maxBytes: Long, authorize: suspend (MaterialArchiveKey) -> Boolean,
@@ -89,6 +109,15 @@ internal data class SessionArchiveRow(
     val json: () -> JSONObject,
     val attachmentPath: String? = null,
     val artifactRef: String? = null,
+    val minimumJsonBytes: Long = 0,
+)
+
+internal data class SessionArchiveWindow(
+    val rows: List<SessionArchiveRow>,
+    val hasBefore: Boolean,
+    val hasAfter: Boolean,
+    val anchorFound: Boolean,
+    val focus: Int,
 )
 
 internal fun archiveMessageRow(message: SessionHistoryMessage): SessionArchiveRow {
@@ -105,7 +134,39 @@ internal fun archiveMessageRow(message: SessionHistoryMessage): SessionArchiveRo
                     put(JSONObject().put("id", a.id).put("mimeType", a.mediaType).put("size", a.byteSize))
                 }
             })
-    })
+            .put("parts", archiveMessageParts(message))
+    }, minimumJsonBytes = message.text.length.toLong() + message.attachments.sumOf { it.id.length.toLong() })
+}
+
+/** Keeps display order and attachment identities without exposing resource routes or private paths. */
+private fun archiveMessageParts(message: SessionHistoryMessage): JSONArray {
+    val decoded = message.normalizedMessageJson?.let {
+        runCatching { MessageHistoryContent.decode(it) }.getOrNull()
+    }
+    val attachments = message.attachments.mapNotNull { attachment ->
+        attachment.id.substringAfterLast(':').toIntOrNull()?.let { it to attachment }
+    }.toMap()
+    fun attachmentPart(type: String, attachment: SessionHistoryAttachment?): JSONObject =
+        JSONObject().put("type", type).put("attachmentId", attachment?.id).put("mimeType", attachment?.mediaType)
+    return JSONArray().apply {
+        if (decoded == null) {
+            if (message.text.isNotEmpty()) put(JSONObject().put("type", "text").put("text", message.text))
+            message.attachments.forEach { put(attachmentPart("file", it)) }
+        } else {
+            decoded.first.segments.forEachIndexed { index, segment ->
+                val details = decoded.second[index]
+                val part = when (segment) {
+                    is AgentMessageSegment.Image -> attachmentPart("image", attachments[index])
+                    is AgentMessageSegment.Audio -> attachmentPart(if (details?.voice == true) "voice" else "audio", attachments[index])
+                    is AgentMessageSegment.Video -> attachmentPart("video", attachments[index])
+                    is AgentMessageSegment.File -> attachmentPart("file", attachments[index])
+                    else -> JSONObject().put("type", "text").put("text", AgentMessageJson.describe(segment))
+                }
+                if (details?.inlineQuote == true) part.put("inlineQuote", true)
+                put(part)
+            }
+        }
+    }
 }
 
 internal fun archiveSummaryRow(summary: HistorySummary): SessionArchiveRow = SessionArchiveRow(
@@ -113,6 +174,7 @@ internal fun archiveSummaryRow(summary: HistorySummary): SessionArchiveRow = Ses
         summary.text.take(120), "application/json", null),
     { JSONObject().put("sessionId", summary.sessionId).put("summaryId", summary.id)
         .put("fromTurnInclusive", summary.fromTurnInclusive).put("toTurnInclusive", summary.toTurnInclusive).put("text", summary.text) },
+    minimumJsonBytes = summary.text.length.toLong(),
 )
 
 internal fun archiveCheckpointRow(point: SessionHistoryCheckpoint): SessionArchiveRow = SessionArchiveRow(
@@ -130,6 +192,7 @@ internal fun archiveToolRow(step: SessionToolTraceStep): SessionArchiveRow = Ses
         .put("toolName", step.toolName).put("state", step.state).put("createdAt", step.createdAt)
         .put("argumentsSummary", step.argumentsSummary).put("resultSummary", step.resultSummary) },
     artifactRef = step.artifactRefId,
+    minimumJsonBytes = (step.argumentsSummary?.length ?: 0).toLong() + (step.resultSummary?.length ?: 0),
 )
 
 internal fun archiveAttachmentRow(message: SessionHistoryMessage, attachment: SessionHistoryAttachment): SessionArchiveRow =
@@ -231,6 +294,69 @@ internal class SessionMaterialArchive(
         else if (category == MaterialCategory.ATTACHMENT) history.archiveItemRows(sessionId, category).map { row ->
             row.item.copy(label = row.attachmentPath?.let(assets::displayName))
         } else history.archiveItems(sessionId, category)
+
+    override suspend fun counts(sessionId: String): MaterialResult<Map<MaterialCategory, Int>> = guarded {
+        if (database.conversationDao().get(sessionId) == null) return@guarded MaterialResult.Unavailable
+        MaterialResult.Success(history.archiveCounts(sessionId))
+    }
+
+    override suspend fun page(
+        sessionId: String, category: MaterialCategory, cursor: MaterialArchiveCursor?,
+        anchorMessageId: String?, limit: Int, maxBytes: Long,
+    ): MaterialResult<MaterialArchivePage> = guarded {
+        if (category !in ARCHIVE_CATEGORIES || limit !in 1..200 || maxBytes !in 1..4_194_304L ||
+            cursor != null && anchorMessageId != null) return@guarded MaterialResult.Conflict
+        if (database.conversationDao().get(sessionId) == null) return@guarded MaterialResult.Unavailable
+        val window = history.archiveWindow(sessionId, category, cursor, anchorMessageId, limit)
+            ?: return@guarded MaterialResult.Conflict
+        if (!window.anchorFound || window.rows.isEmpty()) {
+            return@guarded MaterialResult.Success(MaterialArchivePage(
+                emptyList(), null, null, window.hasBefore, window.hasAfter, window.anchorFound,
+            ))
+        }
+        val rows = window.rows
+        val lines = arrayOfNulls<MaterialArchiveLine>(rows.size)
+        var remaining = maxBytes
+        fun add(index: Int): Boolean {
+            val row = rows[index]
+            if (row.minimumJsonBytes > remaining) return false
+            val json = row.json().toString()
+            val bytes = json.toByteArray(Charsets.UTF_8).size.toLong() + 1
+            if (bytes > remaining) return false
+            val item = if (category == MaterialCategory.ATTACHMENT) {
+                row.item.copy(label = row.attachmentPath?.let(assets::displayName))
+            } else row.item
+            lines[index] = MaterialArchiveLine(item, json)
+            remaining -= bytes
+            return true
+        }
+        val focus = window.focus
+        if (!add(focus)) return@guarded MaterialResult.TooLarge
+        var first = focus
+        var last = focus
+        var leftOpen = first > 0
+        var rightOpen = last < rows.lastIndex
+        while (leftOpen || rightOpen) {
+            currentCoroutineContext().ensureActive()
+            if (leftOpen) {
+                if (add(first - 1)) first-- else leftOpen = false
+                if (first == 0) leftOpen = false
+            }
+            if (rightOpen) {
+                if (add(last + 1)) last++ else rightOpen = false
+                if (last == rows.lastIndex) rightOpen = false
+            }
+        }
+        val selected = (first..last).map { requireNotNull(lines[it]) }
+        val hasBefore = window.hasBefore || first > 0
+        val hasAfter = window.hasAfter || last < rows.lastIndex
+        MaterialResult.Success(MaterialArchivePage(
+            selected,
+            selected.first().item.key.takeIf { hasBefore }?.let { MaterialArchiveCursor(it, MaterialPageDirection.BEFORE) },
+            selected.last().item.key.takeIf { hasAfter }?.let { MaterialArchiveCursor(it, MaterialPageDirection.AFTER) },
+            hasBefore, hasAfter, true,
+        ))
+    }
 
     override suspend fun inspect(key: MaterialArchiveKey): MaterialResult<MaterialArchiveItem> = guarded {
         val row = row(key) ?: return@guarded MaterialResult.Unavailable
