@@ -59,6 +59,7 @@ internal class JsonlSessionHistoryStore(
     private val locks = sessionLocks
     private val stateCache = ConcurrentHashMap<String, SessionState>()
     private val sessionRevisions = ConcurrentHashMap<String, MutableStateFlow<Long>>()
+    @Volatile internal var archiveListener: ((SessionArchiveChange) -> Unit)? = null
 
     init {
         require(root != root.root) { "Session history root must not be a filesystem root." }
@@ -78,6 +79,8 @@ internal class JsonlSessionHistoryStore(
         state.messagesByPosition[message.position] = message
         refreshStateMetadata(path, state)
         signalChanged(message.sessionId)
+        archiveAppend(path, message.sessionId, MaterialCategory.CHAT, message.id)
+        if (message.attachments.isNotEmpty()) archiveNotify(SessionArchiveChange.Attachments(message.sessionId, message.id))
         true
     }
 
@@ -93,6 +96,7 @@ internal class JsonlSessionHistoryStore(
         state.messagesByPosition[message.position] = message
         refreshStateMetadata(path, state)
         signalChanged(message.sessionId)
+        archiveNotify(SessionArchiveChange.Rebuild(message.sessionId, setOf(MaterialCategory.CHAT)))
         true
     }
 
@@ -184,6 +188,7 @@ internal class JsonlSessionHistoryStore(
             state.checkpoints[checkpoint.id] = checkpoint
             refreshStateMetadata(path, state)
             signalChanged(checkpoint.sessionId)
+            archiveAppend(path, checkpoint.sessionId, MaterialCategory.CHECKPOINT, checkpoint.id)
             true
         }
 
@@ -297,6 +302,8 @@ internal class JsonlSessionHistoryStore(
         state.toolTraces[step.id] = step
         refreshStateMetadata(path, state)
         signalChanged(step.sessionId)
+        if (prior == null) archiveAppend(path, step.sessionId, MaterialCategory.TOOL_RESULT, step.id)
+        else archiveNotify(SessionArchiveChange.Rebuild(step.sessionId, setOf(MaterialCategory.TOOL_RESULT)))
     }
 
     suspend fun toolTraces(sessionId: String): List<SessionToolTraceStep> = withSession(sessionId) { path ->
@@ -350,6 +357,7 @@ internal class JsonlSessionHistoryStore(
             replaceEvents(path, retained)
             stateCache.remove(path.toString())
             signalChanged(sessionId)
+            archiveNotify(SessionArchiveChange.Rebuild(sessionId, ARCHIVE_CATEGORIES))
             discarded
         }
 
@@ -362,6 +370,7 @@ internal class JsonlSessionHistoryStore(
         Files.deleteIfExists(path)
         stateCache.remove(path.toString())
         signalChanged(sessionId)
+        archiveNotify(SessionArchiveChange.Delete(sessionId))
         paths
     }
 
@@ -375,6 +384,7 @@ internal class JsonlSessionHistoryStore(
             replaceEvents(path, events.filter { it.message?.id !in messageIds })
             stateCache.remove(path.toString())
             signalChanged(sessionId)
+            archiveNotify(SessionArchiveChange.Rebuild(sessionId, ARCHIVE_CATEGORIES))
             removed
         }
 
@@ -397,6 +407,7 @@ internal class JsonlSessionHistoryStore(
             replaceEvents(path, retained)
             stateCache.remove(path.toString())
             signalChanged(sessionId)
+            archiveNotify(SessionArchiveChange.Rebuild(sessionId, ARCHIVE_CATEGORIES))
             selected to discarded
         }
 
@@ -592,6 +603,8 @@ internal class JsonlSessionHistoryStore(
             state.summaries[summary.id] = summary
             refreshStateMetadata(path, state)
             signalChanged(candidate.sessionId)
+            if (replacementIds.isEmpty()) archiveAppend(path, candidate.sessionId, MaterialCategory.SUMMARY, summary.id)
+            else archiveNotify(SessionArchiveChange.Rebuild(candidate.sessionId, setOf(MaterialCategory.SUMMARY)))
             SummaryCommitResult.Committed(summary)
         }
 
@@ -600,6 +613,59 @@ internal class JsonlSessionHistoryStore(
 
     private fun signalChanged(sessionId: String) {
         revisionFor(sessionId).value += 1L
+    }
+
+    private fun archiveNotify(change: SessionArchiveChange) { archiveListener?.invoke(change) }
+
+    private fun archiveAppend(path: java.nio.file.Path, session: String, category: MaterialCategory, id: String) {
+        if (archiveListener != null) archiveNotify(SessionArchiveChange.Append(session, category, id, Files.size(path)))
+    }
+
+    internal suspend fun archiveItems(session: String, category: MaterialCategory): List<MaterialArchiveItem> =
+        withSession(session) { path -> archiveRows(readState(path, session), category).map { it.item }.toList() }
+
+    internal suspend fun archiveItemRows(session: String, category: MaterialCategory): List<SessionArchiveRow> =
+        withSession(session) { path -> archiveRows(readState(path, session), category).toList() }
+
+    internal suspend fun archiveRow(key: MaterialArchiveKey): SessionArchiveRow? =
+        withSession(key.sessionId) { path ->
+            val state = readState(path, key.sessionId)
+            when (key.category) {
+                MaterialCategory.CHAT -> state.messagesById[key.recordId]?.takeIf {
+                    it.category == CATEGORY_HISTORY && key.messageId == it.id
+                }?.let(::archiveMessageRow)
+                MaterialCategory.SUMMARY -> state.summaries[key.recordId]?.takeIf { key.messageId == null }?.let(::archiveSummaryRow)
+                MaterialCategory.CHECKPOINT -> state.checkpoints[key.recordId]?.takeIf { key.messageId == null }?.let(::archiveCheckpointRow)
+                MaterialCategory.TOOL_RESULT -> state.toolTraces[key.recordId]?.takeIf { key.messageId == null }?.let(::archiveToolRow)
+                MaterialCategory.ATTACHMENT -> key.messageId?.let(state.messagesById::get)?.let { message ->
+                    message.attachments.firstOrNull { it.id == key.recordId }?.let { archiveAttachmentRow(message, it) }
+                }
+                else -> null
+            }
+        }
+
+    /** Writes a consistent local snapshot while holding only this session's history lock. */
+    internal suspend fun archiveSnapshot(
+        session: String, category: MaterialCategory, emit: suspend (SessionArchiveRow) -> Unit,
+    ): Long {
+        // Rows hold immutable facts. Slow provider or tool-result reads must not hold the history lock.
+        val (rows, length) = withSession(session) { path ->
+            val state = readState(path, session)
+            archiveRows(state, category).toList() to if (Files.exists(path)) Files.size(path) else 0L
+        }
+        for (row in rows) emit(row)
+        return length
+    }
+
+    private fun archiveRows(state: SessionState, category: MaterialCategory): Sequence<SessionArchiveRow> = when (category) {
+        MaterialCategory.CHAT -> state.messagesByPosition.values.asSequence()
+            .filter { it.category == CATEGORY_HISTORY }.map(::archiveMessageRow)
+        MaterialCategory.SUMMARY -> state.summaries.values.asSequence().map(::archiveSummaryRow)
+        MaterialCategory.CHECKPOINT -> state.checkpoints.values.asSequence().map(::archiveCheckpointRow)
+        MaterialCategory.TOOL_RESULT -> state.toolTraces.values.asSequence().map(::archiveToolRow)
+        MaterialCategory.ATTACHMENT -> state.messagesByPosition.values.asSequence()
+            .flatMap { message -> message.attachments.asSequence().map { archiveAttachmentRow(message, it) } }
+        else -> emptySequence()
     }
 
     private fun firstSessionId(path: java.nio.file.Path): String? {

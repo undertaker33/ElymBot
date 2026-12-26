@@ -69,6 +69,20 @@ class PrivateAssetStore(
     private val root: File = File(context.applicationContext.filesDir, "media"),
     val mediaSpace: MediaSpaceStore = MediaSpaceStore(context, resolver, root),
 ) {
+    private val names = context.applicationContext.getSharedPreferences(
+        "asset-names-" + MessageDigest.getInstance("SHA-256").digest(root.absolutePath.toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(24),
+        Context.MODE_PRIVATE,
+    )
+
+    internal fun displayName(path: String): String? =
+        externalId(path)?.let(mediaSpace::attachmentName) ?: names.getString(path, null)
+
+    internal fun externalId(path: String): String? =
+        if (MediaSpaceStore.isSpacePath(path)) path else names.getString("link/" + path, null)
+
+    internal fun isExternalPath(path: String): Boolean = externalId(path) != null
+
     private val assetLock = ReentrantLock()
     private val activePaths = mutableMapOf<String, Int>()
     private val discardingPaths = mutableSetOf<String>()
@@ -91,7 +105,15 @@ class PrivateAssetStore(
         mediaType: String?,
         copy: suspend (OutputStream) -> PlatformMediaReadResult,
     ): PlatformAssetImportResult {
-        if (mediaSpace.selectedTree() == null) return importPlatformMedia(maxBytes, copy)
+        if (mediaSpace.selectedTree() == null) {
+            val result = importPlatformMedia(maxBytes, copy)
+            if (result is PlatformAssetImportResult.Stored) {
+                val name = MediaSpaceStore.safeName(displayName)
+                names.edit().putString(result.asset.relativePath, name).commit()
+                return result.copy(asset = result.asset.copy(displayName = name))
+            }
+            return result
+        }
         return when (val result = mediaSpace.archive(sessionId, displayName, maxBytes, mediaType, copy)) {
             is PlatformAssetImportResult.Rejected -> result
             is PlatformAssetImportResult.Stored -> result.copy(
@@ -145,16 +167,19 @@ class PrivateAssetStore(
         if (result is PlatformAssetImportResult.Rejected && result.result == PlatformMediaReadResult.TooLarge) {
             throw AssetTooLargeException()
         }
-        (result as? PlatformAssetImportResult.Stored)?.asset?.copy(displayName = name)
+        val stored = (result as? PlatformAssetImportResult.Stored)?.asset
             ?: throw IOException("Unable to import selected document")
+        if (!MediaSpaceStore.isSpacePath(stored.relativePath)) names.edit().putString(stored.relativePath, name).commit()
+        stored.copy(displayName = name)
     }
 
     /** Reads verified content within the caller's bound. The file is valid only during the block. */
     suspend fun <T> withAssetFile(relativePath: String, maxBytes: Long, block: suspend (File) -> T): T =
         withContext(Dispatchers.IO) {
             require(maxBytes > 0)
-            if (MediaSpaceStore.isSpacePath(relativePath)) {
-                mediaSpace.withVerifiedFile(relativePath, maxBytes, block)
+            val external = externalId(relativePath)
+            if (external != null) {
+                mediaSpace.withVerifiedFile(external, maxBytes, block)
             } else {
                 val file = resolve(relativePath)
                 if (!file.isFile || file.length() > maxBytes) throw IOException("Asset is unavailable or exceeds limit")
@@ -167,8 +192,85 @@ class PrivateAssetStore(
         withAssetFile(relativePath, maxBytes) { file -> file.inputStream().use { block(it) } }
 
     suspend fun isAvailable(relativePath: String): Boolean = withContext(Dispatchers.IO) {
-        if (MediaSpaceStore.isSpacePath(relativePath)) mediaSpace.isAvailable(relativePath)
+        val external = externalId(relativePath)
+        if (external != null) mediaSpace.isAvailable(external)
         else try { resolve(relativePath).isFile } catch (_: IllegalArgumentException) { false }
+    }
+
+    /**
+     * Moves a private attachment into the selected tree. The private original is retained until
+     * the external content and durable link are both verified. All messages keep their original key.
+     */
+    internal suspend fun movePrivateAttachment(
+        path: String, session: String, mime: String, size: Long, destination: MaterialRef,
+        authorize: suspend (MaterialAction) -> Boolean,
+    ): MaterialResult<MaterialEntry> = withContext(Dispatchers.IO) {
+        if (size <= 0 || MediaSpaceStore.isSpacePath(path)) return@withContext MaterialResult.Conflict
+        val reserved = assetLock.withLock {
+            if (externalId(path) != null || path in activePaths || !discardingPaths.add(path)) false
+            else {
+                activePaths[path] = 1
+                cleanupGeneration++
+                true
+            }
+        }
+        if (!reserved) return@withContext MaterialResult.Conflict
+        var created: MaterialEntry? = null
+        var registered: String? = null
+        var linked = false
+        try {
+            val original = resolve(path)
+            if (!original.isFile || original.length() != size) return@withContext MaterialResult.Unavailable
+            val digest = hashFile(original, size)
+            val name = displayName(path) ?: path.substringAfterLast('/')
+            val result = mediaSpace.documents.createFile(destination, name, mime, size, authorize) { output ->
+                original.inputStream().use { input -> copyAsset(input, output, size) }
+            }
+            val entry = (result as? MaterialResult.Success)?.value ?: return@withContext result
+            created = entry
+            if (entry.ref.fingerprint != digest || hashFile(original, size) != digest) return@withContext MaterialResult.Uncertain
+            registered = mediaSpace.registerMovedDocument(entry, session, mime, size) ?: return@withContext MaterialResult.Uncertain
+            assetLock.withLock {
+                linked = names.edit().putString("link/" + path, registered).commit()
+            }
+            if (!linked) return@withContext MaterialResult.Uncertain
+            original.delete()
+            MaterialResult.Success(entry)
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                if (!linked) {
+                    registered?.let(mediaSpace::forgetReference)
+                    created?.let { mediaSpace.documents.delete(it.ref) { true } }
+                }
+                assetLock.withLock {
+                    discardingPaths.remove(path)
+                    activePaths.remove(path)
+                    cleanupGeneration++
+                }
+            }
+        }
+    }
+
+    private suspend fun hashFile(file: File, limit: Long): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { copyAsset(it, null, limit, digest) }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private suspend fun copyAsset(input: InputStream, output: OutputStream?, limit: Long, digest: MessageDigest? = null) {
+        val context = currentCoroutineContext()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var count = 0L
+        while (true) {
+            context.ensureActive()
+            val n = input.read(buffer)
+            if (n < 0) return
+            if (n == 0) continue
+            if (count > limit - n) throw AssetTooLargeException()
+            output?.write(buffer, 0, n)
+            digest?.update(buffer, 0, n)
+            count += n
+        }
     }
 
     /** Roll back an import before it is committed to history. Reused archives are never deleted. */
@@ -293,16 +395,21 @@ class PrivateAssetStore(
     suspend fun delete(relativePath: String?) = withContext(Dispatchers.IO) {
         if (relativePath != null && !MediaSpaceStore.isSpacePath(relativePath)) {
             assetLock.withLock {
-                if (relativePath !in activePaths) resolve(relativePath).delete()
+                if (relativePath !in activePaths) {
+                    names.getString("link/" + relativePath, null)?.let(mediaSpace::forgetReference)
+                    names.edit().remove("link/" + relativePath).remove(relativePath).apply()
+                    resolve(relativePath).delete()
+                }
             }
         }
     }
 
     /** Legacy private URI. Space documents require an asynchronous identity check. */
-    fun uri(relativePath: String?): Uri? = relativePath?.takeUnless { MediaSpaceStore.isSpacePath(it) }?.let { Uri.fromFile(resolve(it)) }
+    fun uri(relativePath: String?): Uri? = relativePath?.takeUnless(::isExternalPath)?.let { Uri.fromFile(resolve(it)) }
 
     suspend fun verifiedUri(relativePath: String): Uri? = withContext(Dispatchers.IO) {
-        if (MediaSpaceStore.isSpacePath(relativePath)) mediaSpace.verifiedUri(relativePath)
+        val external = externalId(relativePath)
+        if (external != null) mediaSpace.verifiedUri(external)
         else if (isAvailable(relativePath)) uri(relativePath) else null
     }
 
@@ -328,6 +435,12 @@ class PrivateAssetStore(
             if (expectedGeneration != null && expectedGeneration != cleanupGeneration) {
                 return@withLock CacheCleanupResult()
             }
+            candidatePaths.orEmpty().filter {
+                it !in referencedPaths && it !in activePaths
+            }.forEach { path ->
+                externalId(path)?.let(mediaSpace::forgetReference)
+                if (!MediaSpaceStore.isSpacePath(path)) names.edit().remove("link/" + path).remove(path).apply()
+            }
             val tree = scanAssetFiles(coroutineContext)
             var removedItems = 0
             var reclaimedBytes = 0L
@@ -348,6 +461,7 @@ class PrivateAssetStore(
                     if (attributes.isRegularFile && !attributes.isSymbolicLink &&
                         Files.deleteIfExists(candidate.path)
                     ) {
+                        names.edit().remove(candidate.relativePath).apply()
                         removedItems += 1
                         reclaimedBytes = saturatingAdd(reclaimedBytes, attributes.size())
                     }

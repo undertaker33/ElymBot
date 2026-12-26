@@ -50,6 +50,9 @@ data class PlatformActionConfirmation(
 )
 
 interface ElymBotUiService {
+    /** Current-tree file operations. Callers supply their own authorization decision. */
+    val materialFiles: com.elymbot.android.data.MaterialFiles? get() = null
+    val materialArchive: com.elymbot.android.data.MaterialArchive? get() = null
     val mediaSpace: Flow<MediaSpaceUiState> get() = flowOf(MediaSpaceUiState())
     suspend fun setMediaSpace(treeUri: Uri, grantFlags: Int): Boolean = false
     suspend fun clearMediaSpace() = Unit

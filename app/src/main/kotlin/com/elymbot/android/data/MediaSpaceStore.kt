@@ -27,6 +27,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.json.JSONArray
 import kotlin.coroutines.EmptyCoroutineContext
 
 data class MediaSpaceState(
@@ -45,8 +46,8 @@ internal interface MediaSpacePermissions {
 /** Owns the selected SAF tree and the identities of archived documents. Never scans for imports. */
 class MediaSpaceStore internal constructor(
     context: Context,
-    private val resolver: ContentResolver,
-    privateRoot: File,
+    internal val resolver: ContentResolver,
+    internal val privateRoot: File,
     private val permissions: MediaSpacePermissions? = null,
 ) {
     private val app = context.applicationContext
@@ -57,8 +58,19 @@ class MediaSpaceStore internal constructor(
     init { stagingDirectory(app) }
     private val mutableState = MutableStateFlow(readState())
     val state: StateFlow<MediaSpaceState> = mutableState.asStateFlow()
+    internal val documents: MaterialDocumentStore by lazy {
+        MaterialDocumentStore(app, resolver, this, privateRoot)
+    }
 
     fun selectedTree(): Uri? = state.value.treeUri
+
+    /** Rechecks the platform grant on every use, including after a selection change. */
+    internal fun currentTreeForAccess(write: Boolean = false): Uri? = selectedTree()?.takeIf {
+        if (write) hasGrant(it) else hasReadGrant(it)
+    }
+
+    internal fun isCurrentTreeAuthorized(tree: Uri, write: Boolean = false): Boolean =
+        currentTreeForAccess(write) == tree
 
     /** Refresh after returning from system settings or after an access failure. */
     fun refresh() {
@@ -144,24 +156,27 @@ class MediaSpaceStore internal constructor(
         imports.withLock {
             val tree = selectedTree() ?: return@withLock rejected()
             var created: Uri? = null
-            var createdParent: String? = null
-            var createdRoot: String? = null
+            var createdParents: List<String>? = null
             var output: LimitedDigestOutput? = null
             val digest = MessageDigest.getInstance("SHA-256")
             var expectedDigest: String? = null
             try {
                 if (!hasGrant(tree)) throw IOException("Directory permission is unavailable")
-                val rootId = DocumentsContract.getTreeDocumentId(tree)
-                val parentId = sessionDirectory(tree, rootId, sessionId)
-                createdParent = parentId
-                createdRoot = rootId
+                val parents = documents.managedDirectory(tree, MaterialCategory.ATTACHMENT, sessionId)
+                val parentId = parents.last()
+                createdParents = parents
                 val name = safeName(displayName)
+                val existingIds = childIds(tree, parentId)
                 val uri = DocumentsContract.createDocument(
                     resolver,
                     DocumentsContract.buildDocumentUriUsingTree(tree, parentId),
                     mediaType?.takeIf { it.matches(Regex("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) } ?: mimeForName(name),
                     name,
                 ) ?: throw IOException("Unable to create document")
+                val documentId = DocumentsContract.getDocumentId(uri)
+                if (documentId in existingIds || !isChild(tree, parentId, documentId)) {
+                    throw IOException("Created document identity is unavailable")
+                }
                 created = uri
                 val raw = resolver.openOutputStream(uri, "wt") ?: throw IOException("Unable to open document")
                 val writer = LimitedDigestOutput(raw, maxBytes, digest)
@@ -175,10 +190,13 @@ class MediaSpaceStore internal constructor(
                 val id = "space/${UUID.randomUUID()}"
                 val hash = digest.digest().hex()
                 expectedDigest = hash
-                val record = Record(tree, rootId, parentId, docId, sessionId, result.contentType, writer.count, hash, false, true)
-                if (!isChild(tree, rootId, parentId) || !isChild(tree, parentId, docId)) throw IOException("Document moved")
+                val actualName = document(tree, docId)?.name ?: throw IOException("Document unavailable")
+                val record = Record(tree, parents, docId, actualName, sessionId, result.contentType, writer.count, hash, false, true)
+                if (!isChain(tree, parents) || !isChild(tree, parentId, docId)) throw IOException("Document moved")
                 synchronized(settingsLock) {
-                    if (selectedTree() != tree || !prefs.edit().putString(id, record.encode()).commit()) {
+                    val edit = prefs.edit().putString(id, record.encode())
+                    updateOwners(edit, tree, docId, excluding = id, add = sessionId)
+                    if (selectedTree() != tree || !edit.commit()) {
                         throw IOException("Unable to save document identity")
                     }
                 }
@@ -198,11 +216,10 @@ class MediaSpaceStore internal constructor(
                 val unfinished = created
                 if (unfinished != null) withContext(NonCancellable + Dispatchers.IO) {
                     try {
-                        val parent = createdParent
-                        val root = createdRoot
+                        val parents = createdParents
                         val hash = expectedDigest ?: digest.digest().hex()
-                        if (parent != null && root != null && selectedTree() == tree && hasGrant(tree) &&
-                            matchesUnpublished(tree, root, parent, unfinished, output?.count ?: 0, hash)) {
+                        if (parents != null && selectedTree() == tree && hasGrant(tree) &&
+                            matchesUnpublished(tree, parents, unfinished, output?.count ?: 0, hash)) {
                             DocumentsContract.deleteDocument(resolver, unfinished)
                         }
                     } catch (_: Exception) { }
@@ -211,9 +228,9 @@ class MediaSpaceStore internal constructor(
         }
     }
 
-    private suspend fun matchesUnpublished(tree: Uri, root: String, parent: String, uri: Uri, size: Long, hash: String): Boolean {
+    private suspend fun matchesUnpublished(tree: Uri, parents: List<String>, uri: Uri, size: Long, hash: String): Boolean {
         val id = DocumentsContract.getDocumentId(uri)
-        if (!isChild(tree, root, parent) || !isChild(tree, parent, id)) return false
+        if (!isChain(tree, parents) || !isChild(tree, parents.last(), id)) return false
         val digest = MessageDigest.getInstance("SHA-256")
         var count = 0L
         val coroutine = currentCoroutineContext()
@@ -229,7 +246,7 @@ class MediaSpaceStore internal constructor(
                 digest.update(buffer, 0, read)
             }
         } ?: return false
-        return count == size && digest.digest().hex() == hash && isChild(tree, root, parent) && isChild(tree, parent, id)
+        return count == size && digest.digest().hex() == hash && isChain(tree, parents) && isChild(tree, parents.last(), id)
     }
 
     /** Reuse only a verified archive belonging to this session and the selected tree. */
@@ -262,11 +279,11 @@ class MediaSpaceStore internal constructor(
             val doc = try { DocumentsContract.getDocumentId(uri) } catch (_: Exception) { return@withLock null }
             val pending = synchronized(settingsLock) { prefs.all }
                 .filterKeys { it.startsWith("space/") }.values.filterIsInstance<String>().mapNotNull(::decode)
-                .any { it.tree == tree && it.documentId == doc && !it.published }
+                .any { it.tree == tree && it.documentId == doc }
             if (pending) return@withLock null
-            val root = DocumentsContract.getTreeDocumentId(tree)
-            val parent = sessionDirectoryId(tree, session) ?: return@withLock null
-            if (!isChild(tree, root, parent) || !isChild(tree, parent, doc)) return@withLock null
+            val parents = documents.existingManagedDirectory(tree, MaterialCategory.ATTACHMENT, session) ?: return@withLock null
+            val parent = parents.last()
+            if (!isChain(tree, parents) || !isChild(tree, parent, doc)) return@withLock null
             val source = DocumentsContract.buildDocumentUriUsingTree(tree, doc)
             val digest = MessageDigest.getInstance("SHA-256")
             val coroutine = currentCoroutineContext()
@@ -284,13 +301,16 @@ class MediaSpaceStore internal constructor(
                     digest.update(buffer, 0, read)
                 }
             }
-            if (size == 0L || !hasReadGrant(tree) || !isChild(tree, root, parent) || !isChild(tree, parent, doc)) {
+            if (size == 0L || !hasReadGrant(tree) || !isChain(tree, parents) || !isChild(tree, parent, doc)) {
                 throw IOException("Selected document moved or is unavailable")
             }
             val id = "space/${UUID.randomUUID()}"
-            val record = Record(tree, root, parent, doc, session, mime, size, digest.digest().hex(), true, false)
+            val name = document(tree, doc)?.name ?: return@withLock null
+            val record = Record(tree, parents, doc, name, session, mime, size, digest.digest().hex(), true, false)
             synchronized(settingsLock) {
-                if (selectedTree() != tree || !prefs.edit().putString(id, record.encode()).commit()) {
+                val edit = prefs.edit().putString(id, record.encode())
+                updateOwners(edit, tree, doc, excluding = id, add = session)
+                if (selectedTree() != tree || !edit.commit()) {
                     throw IOException("Unable to save document identity")
                 }
             }
@@ -330,7 +350,11 @@ class MediaSpaceStore internal constructor(
                 if (selectedTree() != record.tree || !hasGrant(record.tree)) return@synchronized
                 try {
                     val uri = DocumentsContract.buildDocumentUriUsingTree(record.tree, record.documentId)
-                    if (DocumentsContract.deleteDocument(resolver, uri)) prefs.edit().remove(id).commit()
+                    if (DocumentsContract.deleteDocument(resolver, uri)) {
+                        val edit = prefs.edit().remove(id)
+                        updateOwners(edit, record.tree, record.documentId, excluding = id)
+                        edit.commit()
+                    }
                 } catch (_: Exception) { }
             }
         }
@@ -360,12 +384,96 @@ class MediaSpaceStore internal constructor(
         if (verify(record, record.size, null)) DocumentsContract.buildDocumentUriUsingTree(record.tree, record.documentId) else null
     }
 
+    internal fun registeredAttachment(tree: Uri, documentId: String): Set<String> =
+        prefs.getStringSet(attachmentKey(tree, documentId), emptySet()).orEmpty().toSet()
+
+    internal fun attachmentDocuments(tree: Uri): Set<String> = prefs.all.filterKeys { it.startsWith("space/") }
+        .values.filterIsInstance<String>().mapNotNull(::decode).filter { it.tree == tree }.mapTo(mutableSetOf()) { it.documentId }
+
+    internal fun attachmentName(id: String): String? = record(id)?.name
+
+    /** Registers a newly copied private attachment only after its returned identity is verified. */
+    internal suspend fun registerMovedDocument(
+        entry: MaterialEntry, session: String, mime: String, size: Long,
+    ): String? = withContext(Dispatchers.IO) {
+        val tree = currentTreeForAccess(write = true) ?: return@withContext null
+        if (entry.category.managed || entry.directory || entry.ref.rootKey != sha256(tree.toString().toByteArray()) ||
+            entry.ref.fingerprint == null || size <= 0) return@withContext null
+        val checked = (documents.inspect(entry.ref, size) as? MaterialResult.Success)?.value ?: return@withContext null
+        if (checked.category.managed) return@withContext null
+        val id = "space/" + UUID.randomUUID()
+        val doc = checked.ref.documentIds.last()
+        val record = Record(tree, checked.ref.documentIds.dropLast(1), doc, checked.name, session, mime, size,
+            requireNotNull(checked.ref.fingerprint), published = true, createdByApp = false)
+        synchronized(settingsLock) {
+            val edit = prefs.edit().putString(id, record.encode())
+            updateOwners(edit, tree, doc, excluding = id, add = session)
+            if (!isCurrentTreeAuthorized(tree, write = true) || !edit.commit()) null else id
+        }
+    }
+
+    /** Moves the verified original and changes its association only after verifying the returned ID. */
+    internal suspend fun moveAttachment(
+        id: String, destination: MaterialRef, authorize: suspend (MaterialAction) -> Boolean,
+    ): MaterialResult<MaterialEntry> = withContext(Dispatchers.IO) {
+        val original = record(id) ?: return@withContext MaterialResult.Unavailable
+        if (selectedTree() != original.tree || !hasGrant(original.tree) || !verify(original, original.size, null)) {
+            return@withContext MaterialResult.Unavailable
+        }
+        val rootKey = sha256(original.tree.toString().toByteArray())
+        val ref = MaterialRef(rootKey, original.parents + original.documentId, original.digest, original.name, original.size)
+        val source = (documents.inspect(ref, original.size) as? MaterialResult.Success)?.value
+            ?: return@withContext MaterialResult.Unavailable
+        val target = (documents.inspect(destination) as? MaterialResult.Success)?.value
+            ?: return@withContext MaterialResult.Unavailable
+        if (!authorize(MaterialAction(MaterialOperation.MOVE, source, target))) return@withContext MaterialResult.Denied
+        imports.withLock {
+            val current = record(id)
+            if (current != original || selectedTree() != original.tree || !hasGrant(original.tree) ||
+                !verify(original, original.size, null)) return@withLock MaterialResult.Conflict
+            val shared = recordsFor(original.tree, original.documentId)
+            if (shared.any { (_, r) -> r.parents != original.parents || r.name != original.name || r.digest != original.digest }) {
+                return@withLock MaterialResult.Conflict
+            }
+            when (val moved = documents.moveAttachment(source, destination)) {
+                is MaterialResult.Success -> {
+                    val entry = moved.value
+                    val newRecord = original.copy(parents = entry.ref.documentIds.dropLast(1),
+                        documentId = entry.ref.documentIds.last(), name = entry.name)
+                    synchronized(settingsLock) {
+                        val edit = prefs.edit()
+                        shared.forEach { (key, r) -> edit.putString(key, r.copy(parents = newRecord.parents,
+                            documentId = newRecord.documentId, name = newRecord.name).encode()) }
+                        edit.remove(attachmentKey(original.tree, original.documentId))
+                        edit.putStringSet(attachmentKey(original.tree, newRecord.documentId), shared.mapTo(mutableSetOf()) { it.second.session })
+                        if (!edit.commit()) {
+                            return@synchronized MaterialResult.Uncertain
+                        }
+                        MaterialResult.Success(entry)
+                    }
+                }
+                else -> moved
+            }
+        }
+    }
+
+    /** Removes only the stored association. The external original is never deleted here. */
+    internal fun forgetReference(id: String) {
+        synchronized(settingsLock) {
+            val record = record(id) ?: return
+            val edit = prefs.edit().remove(id)
+            updateOwners(edit, record.tree, record.documentId, excluding = id)
+            if (edit.commit() &&
+                selectedTree() != record.tree && !hasReferences(record.tree)) releaseOwnedGrant(record.tree)
+        }
+    }
+
     private suspend fun verify(record: Record, maxBytes: Long, destination: File?): Boolean {
         val coroutine = currentCoroutineContext()
         return try {
             if (record.size <= 0 || record.size > maxBytes || !hasReadGrant(record.tree) ||
-                !isChild(record.tree, record.rootId, record.parentId) ||
-                !isChild(record.tree, record.parentId, record.documentId)
+                !isChain(record.tree, record.parents) || !isChild(record.tree, record.parentId, record.documentId) ||
+                document(record.tree, record.documentId)?.name != record.name
             ) return false
             val uri = DocumentsContract.buildDocumentUriUsingTree(record.tree, record.documentId)
             val digest = MessageDigest.getInstance("SHA-256")
@@ -387,36 +495,11 @@ class MediaSpaceStore internal constructor(
                 } finally { output?.close() }
             } ?: return false
             count == record.size && digest.digest().hex() == record.digest && hasReadGrant(record.tree) &&
-                isChild(record.tree, record.rootId, record.parentId) && isChild(record.tree, record.parentId, record.documentId)
+                isChain(record.tree, record.parents) && isChild(record.tree, record.parentId, record.documentId) &&
+                document(record.tree, record.documentId)?.name == record.name
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) { false }
-    }
-
-    private fun sessionDirectory(tree: Uri, rootId: String, session: String): String {
-        val sessionHash = sha256(session.toByteArray())
-        val key = "directory/${sha256("$tree\u0000$session".toByteArray())}"
-        val stored = prefs.getString(key, null)
-        val old = stored?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val existing = old?.takeIf { it.optString("tree") == tree.toString() }?.optString("id")
-        if (existing != null && isChild(tree, rootId, existing) && document(tree, existing)?.mimeType == Document.MIME_TYPE_DIR) {
-            return existing
-        }
-        val name = if (session == "main") "main" else "会话-${sessionHash.take(12)}"
-        val uri = DocumentsContract.createDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, rootId), Document.MIME_TYPE_DIR, name)
-            ?: throw IOException("Unable to create session directory")
-        val id = DocumentsContract.getDocumentId(uri)
-        if (!isChild(tree, rootId, id)) throw IOException("Session directory is unavailable")
-        val value = JSONObject().put("tree", tree.toString()).put("id", id).toString()
-        if (!prefs.edit().putString(key, value).commit()) throw IOException("Unable to save session directory")
-        return id
-    }
-
-    private fun sessionDirectoryId(tree: Uri, session: String): String? {
-        val key = "directory/${sha256("$tree\u0000$session".toByteArray())}"
-        val value = prefs.getString(key, null) ?: return null
-        val json = try { JSONObject(value) } catch (_: Exception) { return null }
-        return json.optString("id").takeIf { json.optString("tree") == tree.toString() && it.isNotBlank() }
     }
 
     private fun readState(checkProvider: Boolean = false): MediaSpaceState {
@@ -507,21 +590,51 @@ class MediaSpaceStore internal constructor(
         } ?: false
     }
 
+    private fun childIds(tree: Uri, parent: String): Set<String> {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
+        return resolver.query(uri, arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { cursor ->
+            buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+        } ?: throw IOException("Directory unavailable")
+    }
+
+    private fun isChain(tree: Uri, ids: List<String>): Boolean = ids.isNotEmpty() &&
+        ids.first() == DocumentsContract.getTreeDocumentId(tree) &&
+        ids.zipWithNext().all { (parent, child) -> isChild(tree, parent, child) }
+
+    private fun attachmentKey(tree: Uri, id: String): String =
+        "attachment/" + sha256((tree.toString() + "\u0000" + id).toByteArray())
+
+    private fun recordsFor(tree: Uri, id: String): List<Pair<String, Record>> = prefs.all
+        .filterKeys { it.startsWith("space/") }.mapNotNull { (key, value) ->
+            (value as? String)?.let(::decode)?.takeIf { it.tree == tree && it.documentId == id }?.let { key to it }
+        }
+
+    private fun updateOwners(
+        edit: android.content.SharedPreferences.Editor, tree: Uri, doc: String, excluding: String, add: String? = null,
+    ) {
+        val owners = recordsFor(tree, doc).filter { it.first != excluding }.mapTo(mutableSetOf()) { it.second.session }
+        if (add != null) owners.add(add)
+        val key = attachmentKey(tree, doc)
+        if (owners.isEmpty()) edit.remove(key) else edit.putStringSet(key, owners)
+    }
+
     private data class Record(
-        val tree: Uri, val rootId: String, val parentId: String, val documentId: String,
+        val tree: Uri, val parents: List<String>, val documentId: String, val name: String,
         val session: String, val mime: String, val size: Long, val digest: String, val published: Boolean,
         val createdByApp: Boolean,
     ) {
-        fun encode(): String = JSONObject().put("tree", tree.toString()).put("root", rootId)
-            .put("parent", parentId).put("document", documentId).put("session", session)
+        val parentId: String get() = parents.last()
+        fun encode(): String = JSONObject().put("tree", tree.toString()).put("parents", JSONArray(parents))
+            .put("document", documentId).put("name", name).put("session", session)
             .put("mime", mime).put("size", size).put("digest", digest).put("published", published)
             .put("createdByApp", createdByApp).toString()
     }
 
     private fun decode(value: String): Record? = try {
         val json = JSONObject(value)
-        Record(Uri.parse(json.getString("tree")), json.getString("root"), json.getString("parent"),
-            json.getString("document"), json.getString("session"), json.getString("mime"),
+        val array = json.getJSONArray("parents")
+        Record(Uri.parse(json.getString("tree")), (0 until array.length()).map(array::getString),
+            json.getString("document"), json.getString("name"), json.getString("session"), json.getString("mime"),
             json.getLong("size"), json.getString("digest"), json.optBoolean("published", true), json.optBoolean("createdByApp", true))
     } catch (_: Exception) { null }
 

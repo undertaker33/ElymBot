@@ -23,6 +23,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -70,6 +71,7 @@ class MediaSpaceStoreTest {
             assertFalse(assets.isAvailable(result.asset.relativePath))
         } finally {
             prefs.edit().clear().commit()
+            clearMaterialPreferences(root)
             root.deleteRecursively()
         }
     }
@@ -99,6 +101,7 @@ class MediaSpaceStoreTest {
             assets.delete(missing)
         } finally {
             prefs.edit().clear().commit()
+            clearMaterialPreferences(root)
             root.deleteRecursively()
         }
     }
@@ -119,6 +122,7 @@ class MediaSpaceStoreTest {
             assertTrue(root.listFiles().orEmpty().isEmpty())
         } finally {
             prefs.edit().clear().commit()
+            clearMaterialPreferences(root)
             root.deleteRecursively()
         }
     }
@@ -139,8 +143,8 @@ class MediaSpaceStoreTest {
         val resolver = ContentResolver.wrap(provider)
         val id = "space/${UUID.randomUUID()}"
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-        val record = JSONObject().put("tree", tree.toString()).put("root", "root").put("parent", "parent")
-            .put("document", "doc").put("session", "session").put("mime", "application/octet-stream")
+        val record = JSONObject().put("tree", tree.toString()).put("parents", JSONArray(listOf("root", "parent")))
+            .put("document", "doc").put("name", "doc").put("session", "session").put("mime", "application/octet-stream")
             .put("size", bytes.size).put("digest", digest).put("published", false)
         try {
             assertTrue(prefs.edit().putString("tree", tree.toString()).putString(id, record.toString()).commit())
@@ -192,6 +196,7 @@ class MediaSpaceStoreTest {
             assertFalse(prefs.contains(id))
         } finally {
             prefs.edit().clear().commit()
+            clearMaterialPreferences(root)
             root.deleteRecursively()
         }
     }
@@ -276,13 +281,18 @@ class MediaSpaceStoreTest {
                 throw AssertionError("Expected actual stream size to exceed the limit")
             } catch (_: AssetTooLargeException) { }
             space.selectTree(a, flags)
-            val before = provider.documents.size
+            val before = provider.documents.keys.toSet()
             val failed = assets.importPlatformMedia("session", "clip", 10, "audio/ogg") { output ->
                 output.write(byteArrayOf(1, 2))
                 PlatformMediaReadResult.Failed
             }
             assertTrue(failed is PlatformAssetImportResult.Rejected)
-            assertEquals(before + 1, provider.documents.size) // The session directory remains.
+            val createdFolders = provider.documents.filterKeys { it !in before }
+            assertEquals(2, createdFolders.size)
+            assertTrue(createdFolders.values.all { it.mime == Document.MIME_TYPE_DIR })
+            val attachmentFolder = createdFolders.entries.single { it.value.parent == "a" }
+            assertEquals("附件", attachmentFolder.value.name)
+            assertEquals(attachmentFolder.key, createdFolders.values.single { it.parent != "a" }.parent)
             val afterFailure = provider.documents.size
             val tooLarge = assets.importPlatformMedia("session", "large", 1) { output ->
                 output.write(byteArrayOf(1, 2))
@@ -362,11 +372,11 @@ class MediaSpaceStoreTest {
             space.selectTree(b, flags)
             assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, permissions.flags(a))
             assertTrue(assets.isAvailable(imported.relativePath))
-            val folderCount = provider.documents.values.count { it.parent == "a" && it.mime == Document.MIME_TYPE_DIR }
+            val folders = provider.documents.filterValues { it.mime == Document.MIME_TYPE_DIR }.keys.toSet()
             space.selectTree(a, flags)
             val sameSession = assets.import(source, "session", 3)
             assets.discardImport(sameSession)
-            assertEquals(folderCount, provider.documents.values.count { it.parent == "a" && it.mime == Document.MIME_TYPE_DIR })
+            assertEquals(folders, provider.documents.filterValues { it.mime == Document.MIME_TYPE_DIR }.keys.toSet())
             space.selectTree(b, flags)
             space.clearTree()
             assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, permissions.flags(a)) // Preexisting grant belongs to another feature.
@@ -375,6 +385,7 @@ class MediaSpaceStoreTest {
             assertTrue(provider.documents.containsKey(originalId))
         } finally {
             prefs.edit().clear().commit()
+            clearMaterialPreferences(root)
             root.deleteRecursively()
         }
     }
@@ -407,6 +418,7 @@ class MediaSpaceStoreTest {
             assertEquals(0, permissions.flags(invalid))
         } finally {
             prefs.edit().clear().commit()
+            clearMaterialPreferences(root)
             root.deleteRecursively()
         }
     }
@@ -448,6 +460,7 @@ class MediaSpaceStoreTest {
             assertEquals(read, permissions.flags(a))
         } finally {
             prefs.edit().clear().commit()
+            clearMaterialPreferences(root)
             root.deleteRecursively()
         }
     }
@@ -515,4 +528,11 @@ class MediaSpaceStoreTest {
         "media-space-${sha256(root.absolutePath.toByteArray()).take(24)}",
         Context.MODE_PRIVATE,
     )
+
+    private fun clearMaterialPreferences(root: File) {
+        val suffix = sha256(root.absolutePath.toByteArray()).take(24)
+        for (prefix in listOf("material-folders-", "asset-names-")) {
+            context.getSharedPreferences(prefix + suffix, Context.MODE_PRIVATE).edit().clear().commit()
+        }
+    }
 }

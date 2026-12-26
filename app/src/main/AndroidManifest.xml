@@ -26,6 +26,15 @@
                 android:value="true" />
         </service>
         <provider
+            android:name="com.elymbot.android.data.MaterialShareFileProvider"
+            android:authorities="${applicationId}.materials"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/material_share_paths" />
+        </provider>
+        <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.updates"
             android:exported="false"

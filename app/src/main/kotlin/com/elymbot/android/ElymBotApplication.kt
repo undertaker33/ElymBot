@@ -117,6 +117,8 @@ class ElymBotApplication : Application() {
         }
         applicationScope.launch {
             val graph = appGraph
+            graph.repository.initialize()
+            graph.repository.materialArchive.start(applicationScope)
             graph.sessionService.viewedConversation.collect {
                 updateNotificationVisibility(graph)
             }
@@ -330,6 +332,7 @@ class ElymBotApplication : Application() {
         )
 
         AppGraph(
+            repository = repository,
             sessionService = sessionService,
             platformMessageNotificationHost = platformMessageNotificationHost,
             diagnosticService = diagnosticService,
@@ -365,6 +368,7 @@ class ElymBotApplication : Application() {
     }
 
     private data class AppGraph(
+        val repository: com.elymbot.android.data.ElymBotDataRepository,
         val sessionService: ElymBotSessionService,
         val platformMessageNotificationHost: PlatformMessageNotificationHost,
         val diagnosticService: AndroidDiagnosticService,

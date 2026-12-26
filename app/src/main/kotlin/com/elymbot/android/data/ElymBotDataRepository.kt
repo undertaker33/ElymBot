@@ -48,6 +48,9 @@ class ElymBotDataRepository internal constructor(
         sessionSuspended = { continuationStore.summary(it) != null },
         trustedDataDirectory = context.applicationContext.applicationInfo.dataDir?.let(::File),
     )
+    internal val materialArchive: SessionMaterialArchive by lazy {
+        SessionMaterialArchive(appContext, historyStore, assets, toolResultFileStore, database)
+    }
     @Volatile private var initialized = false
 
     suspend fun initialize() {

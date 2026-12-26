@@ -357,6 +357,8 @@ class ElymBotSessionService internal constructor(
     private val contextBudgetProvider: ModelContextBudgetProvider = DefaultModelContextBudgetProvider(),
     private val timeAwarenessPreferences: TimeAwarenessPreferences = TimeAwarenessPreferences(context.applicationContext),
 ) : ElymBotUiService {
+    override val materialFiles: com.elymbot.android.data.MaterialFiles get() = repository.assets.mediaSpace.documents
+    override val materialArchive: com.elymbot.android.data.MaterialArchive get() = repository.materialArchive
     override val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> =
         toolPermissionStore?.permissions ?: flowOf(emptyMap())
 
@@ -779,6 +781,7 @@ class ElymBotSessionService internal constructor(
         }
 
     override suspend fun setMediaSpace(treeUri: Uri, grantFlags: Int): Boolean {
+        repository.initialize()
         val selected = withContext(Dispatchers.IO) { try {
             repository.assets.mediaSpace.selectTree(treeUri, grantFlags)
             true
@@ -787,7 +790,10 @@ class ElymBotSessionService internal constructor(
         } catch (_: Exception) {
             false
         } }
-        if (selected) refreshMediaSpace()
+        if (selected) {
+            repository.materialArchive.reconcileAll()
+            refreshMediaSpace()
+        }
         return selected
     }
 
@@ -802,6 +808,7 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun refreshMediaSpace() {
         withContext(Dispatchers.IO) { repository.assets.mediaSpace.refresh() }
+        repository.materialArchive.onAccessChanged()
         mediaDisplayMutex.withLock {
             mediaDisplayUris.clear()
             mediaDisplayRevision.value += 1
@@ -809,7 +816,7 @@ class ElymBotSessionService internal constructor(
     }
 
     private suspend fun displayAssetUri(path: String): Uri? {
-        if (!com.elymbot.android.data.MediaSpaceStore.isSpacePath(path)) return repository.assets.uri(path)
+        if (!repository.assets.isExternalPath(path)) return repository.assets.uri(path)
         repeat(2) {
             val revision = mediaDisplayRevision.value
             mediaDisplayMutex.withLock {
