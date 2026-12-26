@@ -606,3 +606,10 @@ T04.67 与 T04.68 的返工已完成工程及设备复验，原有未受影响�
 ### 2026-12-26 Alpha.4 打包决定
 
 用户要求先打包 Alpha.4，随后接续下一阶段。资料空间与 Telegram 的用户验收均留待本人确认。本次打包不代替平台验收。
+
+### Alpha.4 签名包核验
+
+- 任务分支为 `T04-多平台接入与联网能力`，基线 `30be349`，工作区仅有原未跟踪的 Gradle 配置。按发布规则执行 `.\gradlew.bat :app:assembleRelease '-PelymbotReleaseChannel=alpha' '-PelymbotAlphaBaseVersionName=0.4.0' '-PelymbotAlphaSequence=4' '-PelymbotAlphaVersionCode=12' --offline --no-daemon --max-workers=1 '-Pkotlin.compiler.execution.strategy=in-process' --console=plain`。
+- `ElymBot-v0.4.0-alpha.4.apk` 实测包名 `com.elymbot.android.alpha`、版本 `0.4.0-alpha.4`、版本码 12、大小 16190513 字节。SHA-256 为 `d5ca25008d598ae82ad244e71ed81291f6dbfbf792d93c242d3762d8724ec1d6`。签名证书与官方 Release 一致，侧车 `ValidateOnly`、渠道和内置公开信任根校验通过。
+- 双源索引均为 `0.4.0-alpha.3`、代码 11。Telegram、微信、定时任务、联网搜索沿用 `0.4.0-alpha.3`，napcatqq 沿用 `0.3.0-alpha.1`。本次仅准备 App 签名包，未上传或更新索引。
+- 本次完成构建与静态核验，正式 APK 未安装，发布与 OTA 未执行。指定模拟器已有其他用户使用的同包旧版，保留其应用数据。资料空间和 Telegram 的用户验收仍待本人确认，后续阶段顺序另行记录。
