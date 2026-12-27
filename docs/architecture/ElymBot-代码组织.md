@@ -1,12 +1,12 @@
 # ElymBot 代码组织
 
-Core 与各插件保持物理隔离。Alpha v0.4.0-alpha.4 的构建基线包含 `:app`、`:core` 和五个独立插件模块。
+Core 与各插件保持物理隔离。Alpha v0.4.0-alpha.5 的构建基线包含 `:app`、`:core` 和六个独立插件模块。
 
 ## 当前模块与运行接线
 
 [Gradle 模块注册](../../settings.gradle.kts)中，App 通过 `implementation(project(":core"))` 依赖 Core。[ElymBotApplication](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。各插件为独立 Android Library，通过宿主契约接入。宿主在安装时校验签名插件包，运行时按安装实例加载。
 
-[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 的插件目录提供 QQ 和定时任务。[Alpha v0.4.0-alpha.4](../../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) 沿用 Alpha.3 的插件目录，包含 napcatqq、定时任务、联网搜索、微信 ClawBot 和 Telegram。napcatqq 的模块与插件 ID 均为 `qq`。QQ 官方机器人不在该版目录内。完整模块名、入口类和打包命令见[插件身份与打包入口](../rules/发布与签名规则.md#插件身份与打包入口)。
+[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 的插件目录提供 QQ 和定时任务。[Alpha v0.4.0-alpha.4](../../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) 沿用 Alpha.3 的插件目录，包含 napcatqq、定时任务、联网搜索、微信 ClawBot 和 Telegram。napcatqq 的插件 ID 与模块目录保持 `qq`。Alpha.5 增加独立 `qq-official` 模块，QQ 官方机器人和 napcatqq 使用不同插件身份。完整模块名、入口类和打包命令见[插件身份与打包入口](../rules/发布与签名规则.md#插件身份与打包入口)。
 
 ## 先按职责定位，再看职责内部的分层
 
@@ -14,11 +14,12 @@ Core 与各插件保持物理隔离。Alpha v0.4.0-alpha.4 的构建基线包含
 app/                       Android 启动、导航、基础界面和依赖装配
 core/                      Agent 执行、上下文装配、文本和视觉模型
 plugins/
-  qq/                      QQ 安装登录、OneBot、收发和设置
+  qq/                      napcatqq 安装登录、OneBot、收发和设置
   scheduled-tasks/         任务配置、调度和运行记录
   web-search/              联网搜索（Web Search）
   wechat/                  微信 ClawBot 扫码、消息与媒体协议
   telegram/                Telegram Bot API、群组话题、只读频道与媒体
+  qq-official/             QQ 官方机器人扫码、私聊与群 @ 消息
 docs/                      产品决定、设计与工程说明
 ```
 
@@ -42,6 +43,8 @@ docs/                      产品决定、设计与工程说明
 [微信模块](../../plugins/wechat/)持有配对数据与协议令牌，负责认证和收发。宿主通过[可选平台契约](../../core/src/main/kotlin/com/elymbot/core/contract/PlatformPeerContracts.kt)读取已认证的配对身份，并按原消息 ID 指定回复上下文。插件核对对应消息并处理协议上下文。真机调试范围见 [W12 记录](../work/T04-多平台接入与联网能力/feedback/W12-微信接入-feedback.md)。
 
 [Telegram 模块](../../plugins/telegram/)负责 Bot Token 验证、账号存储、长轮询和消息转换。[App 平台页](../../app/src/main/kotlin/com/elymbot/android/ui/BotPlatformPage.kt)通过[插件配置接口](../../plugins/telegram/src/main/kotlin/com/elymbot/android/plugins/telegram/ui/TelegramSettingsPresenter.kt)管理主人、私聊、群组、论坛话题与只读频道。回复按原账号、会话和话题投递。接入与独立打包见 [W13 记录](../work/T04-多平台接入与联网能力/feedback/W13-Telegram接入-feedback.md)。
+
+[QQ 官方机器人插件](../../plugins/qq-official/)通过官方扫码登录，处理私聊与群内 @ 机器人事件。绑定主人的私聊接入主会话，其他获准私聊和群聊分别使用各自会话。宿主按来源准入和权限中心的设置执行。当前不接收频道消息或群内全部消息。界面与协议交付记录见 [W14 T04.41](../work/T04-多平台接入与联网能力/feedback/W14-QQ%20官方机器人接入-feedback.md#t0441-qq-官方机器人接入与独立打包)。
 
 App 通过 `PluginUsageProvider` 查询联网插件的服务状态和额度。插件读取密钥并传给服务请求，服务实现不保存密钥。套餐、Key 和按量额度分别报告。Key 未设独立上限时可按套餐估算基础搜索次数，套餐额度未知时不推算。无 Key 网页读取独立运行。
 

@@ -21,8 +21,8 @@
 
 ## 产品与架构
 
-- [下载与安装](../README.md#下载与安装)按频道列出安装包。旧版 Alpha 升级至 [v0.4.0-alpha.4](../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) 前，请先另存重要资料，再卸载旧 Alpha 并安装新版。Stable 用户另见 [v0.3.0 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。
-- [功能简表](product/ElymBot-功能简表.md)分别说明 [Stable v0.3.0](product/ElymBot-功能简表.md#t03-交付范围) 和 [Alpha v0.4.0-alpha.4](product/ElymBot-功能简表.md#alpha-v040-alpha4) 的功能。Alpha 用户可直接查阅[资料空间使用](product/ElymBot-功能简表.md#资料空间使用)、[助手可访问的资料](product/ElymBot-功能简表.md#助手可访问的资料)、[聊天媒体与引用](product/ElymBot-功能简表.md#聊天媒体与引用)和[插件配置](../README.md#alpha-插件上手)。
+- [下载与安装](../README.md#下载与安装)按频道列出安装包。Alpha.4 首次引入资料空间。从 Alpha.3 或更早版本升级时须先另存重要资料、卸载旧 Alpha 后安装 Alpha.5。Alpha.4 用户可直接更新。Stable 用户另见 [v0.3.0 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。
+- [功能简表](product/ElymBot-功能简表.md)分别说明 [Stable v0.3.0](product/ElymBot-功能简表.md#t03-交付范围) 和 [Alpha v0.4.0-alpha.5](product/ElymBot-功能简表.md#alpha-v040-alpha5) 的功能。Alpha 用户可直接查阅[资料空间使用](product/ElymBot-功能简表.md#资料空间使用)、[助手可访问的资料](product/ElymBot-功能简表.md#助手可访问的资料)、[聊天媒体与引用](product/ElymBot-功能简表.md#聊天媒体与引用)和[插件配置](../README.md#alpha-插件上手)。
 - [重构前功能盘点](product/ElymBot-重构前功能盘点.md)第五节记录 D01–D16。
 - [Minimal Core 设计](architecture/ElymBot-Minimal-Core设计.md)说明 Agent、会话、上下文和插件的运行边界。
 - [代码组织](architecture/ElymBot-代码组织.md)说明 App、Core 和插件如何划分源码与构建依赖。

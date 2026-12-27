@@ -705,3 +705,32 @@ adb shell am instrument -w -r -e class com.elymbot.android.qqofficialqa.QqOffici
 
 - 仓库内 W10 init 脚本已由 host41 实际使用，normal 与 `.qa41` App/AndroidTest 编译组装通过，包身份匹配且同 Debug 签名，宿主 JVM 382/382，冷启提示和退出两个隔离 Android 合成回归 2/2 通过，真实 UI 登录和退出的设备证据早于提示改动。
 - device 用新配对完成正式 uninstall cleanup stage 1/1，核对本轮账号认证与权限、模型和分配均已清理，本地退出先将 owner 资料权限置为 `DENY`，随后只卸载两隔离包且不保留数据，其他应用登记未变，日志与网络设置恢复，专用模拟器已关闭。
+
+## 2026-12-27 Alpha.5 本地发行核验
+
+用户决定撤销 T04.42 双 QQ 联验，准备 Alpha.5。不以 T04.41 单平台证据替代双 QQ 联验，不开始下一平台。Checklist 当前为 70 项有效、54 项已勾选、16 项未完成，另 1 项已撤销。T04.43 保持未勾选，其他未完成项不变。
+
+### 源码与构建
+
+- 分支 `T04-多平台接入与联网能力`，源码基线 `a68e41193fb87913cab638ab8a058c4812936f3d`。发行 App 为该基线加 `app/build.gradle.kts` 中 Alpha sequence 5、`versionCode=13` 的默认值改动。其他共享文档改动不属于构建输入。
+- App 执行 `./gradlew.bat :app:assembleRelease "-PelymbotReleaseChannel=alpha"`，成功使用默认版本 `0.4.0-alpha.5` / code 13。插件执行 `./plugins/qq-official/package-plugin.ps1 -Version 0.4.0-alpha.5 -SigningPrivateKeyPath <本机插件发布者私钥路径>`，内部 Gradle 任务 `:plugins:qq-official:packagePluginDex` 成功。首次插件构建因进程环境缺少 SDK 根目录而在 Gradle 配置阶段失败，随后仅为本次进程设置 SDK 环境并重试通过，没有修改 `local.properties`。
+
+### App 和插件制品
+
+| 文件 | 大小 | 身份与签名核验 | SHA-256 |
+| --- | ---: | --- | --- |
+| `ElymBot-v0.4.0-alpha.5.apk` | 16,351,509 bytes | `com.elymbot.android.alpha`，`0.4.0-alpha.5` / code 13。`aapt`、Alpha sidecar 和 `apksigner` 通过。正式 App 证书为 `FD4EF592C4DDB82BB26411F977180F689313E8138F1795BA18064B301CF1928F`。 | `5704433BC2232C79A7D96E7ED292AF7714021A2791C7D73839D2D185C6D0C8C9` |
+| `qq-official-0.4.0-alpha.5.elymbot-plugin` | 2,394,920 bytes | 发布者 `elymbot`，插件 ID `qq-official`，API `elymbot-plugin-api-v2`，ABI `arm64-v8a`。发布者签名通过。 | `FA8EA592B0EB6B78F80447F7BA5F5A8474F7F70FD2C19D092F0965B5C23C2AB2` |
+
+APK 的 `BuildConfig.RELEASE_CHANNEL` 和 sidecar 均为 `alpha`。内置根 DER SHA-256 为 `CE097AC1F107E93D5D2F899376171C70F29A59AB60500924278B0358B1A871A2`，与仓库公开 DER 相同。
+
+### 目录和线上状态
+
+- 使用 Alpha.4 原 `elymbot-plugin-directory.json` 与 `.sig` 作为保留基线，两者根验签通过，目录语义与已签索引一致。新目录保留原 18 条记录，逐条未变，增加 `qq-official` 后共 19 条。新插件版本为 `0.4.0-alpha.5`，`minHostVersionCode=13`，`minHostVersionName=0.4.0-alpha.5`。最终目录签名通过，SHA-256 为 `4249943FC91C073FD6F16405638B817C6BA909427F20B1B40D096CE615FAD866`。
+- 本地候选 `release-index.json` 根验签通过并保留 Stable，SHA-256 为 `3DA52BDEE7CEDA5A618D42EDAA82D1D2374B65957B93E0BAB78820114B61FED9`。GitHub Raw 和 Gitee Raw 线上索引仍字节一致，SHA-256 为 `9D8334F1F421546DA4B5DFADD1EE4BB11DA1FD736C92714EECA31227855E41EE`，内容仍是 Alpha.4 / code 12 且没有 `qq-official`。本次没有写入线上索引。
+- 线上旧 App 和五个插件的双源直链完成 12 次 HTTP HEAD，长度与索引声明一致。没有完整下载这些旧附件，本轮不据此声称其字节摘要重新核验通过。
+- [Alpha.5 更新说明](../../../../updates/alpha/v0.4.0-alpha.5/CHANGELOG.md)仅列本次两个附件名，没有公开下载链接。没有创建 tag、Release、PR 或更新远端发布索引。
+
+### 未覆盖范围
+
+未安装 Alpha.5、未登录 QQ 账号、未进行 QQ 实际收发或 Alpha.5 OTA 验收。T04.42 双 QQ 联验按用户决定撤销，未测试。App 编译有 Kotlin 编译器警告，Gradle 提示未来 Gradle 10 不兼容的弃用用法，构建与 lint 任务成功。

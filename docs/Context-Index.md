@@ -47,9 +47,12 @@ T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会�
 
 **插件**　Alpha.4 复用 Alpha.3 的签名目录。Telegram、微信 ClawBot、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq（`qq`）沿用 `0.3.0-alpha.1`。安装入口见 [Alpha 插件上手](../README.md#alpha-插件上手)。QQ 官方机器人不在此版内。
 
+**Alpha.5 准备**　当前源码默认 `0.4.0-alpha.5` / `versionCode=13`。App 与 `qq-official` 签名插件已本地构建并通过身份、摘要和签名核对。Alpha.5 尚未公开发布，线上索引仍为 Alpha.4 且未包含 QQ 官方机器人。详细结果见 [W10 核验记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-27-alpha5-本地发行核验)。
+
 Stable 旧聊天存储的清除范围见 [Stable 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。旧版包名、覆盖安装条件和不同版本的验证场景见[发布与签名规则](rules/发布与签名规则.md#app-内更新验收配对)。
 
 ### T04 验证记录
 
 - 平台接入见 [napcatqq](work/T04-多平台接入与联网能力/feedback/W11-NapCat%20QQ接入-feedback.md)、[微信](work/T04-多平台接入与联网能力/feedback/W12-微信接入-feedback.md)和 [Telegram](work/T04-多平台接入与联网能力/feedback/W13-Telegram接入-feedback.md)。napcatqq 真实联验暂停，跨端识别与同步未验证。
+- T04 Checklist 当前 70 项有效、54 项已勾选、16 项未完成。另有 1 项 T04.42 双 QQ 联验由用户撤销，原判据保留且未计为通过。T04.43 用户验收和此前其他未完成项保持原状态。QQ 官方机器人已交付单平台能力与证据，见 [W14 反馈](work/T04-多平台接入与联网能力/feedback/W14-QQ%20官方机器人接入-feedback.md)。
 - 资料空间见[目录与会话归档](work/T04-多平台接入与联网能力/feedback/W20-资料目录与会话归档-feedback.md)、[检索与操作授权](work/T04-多平台接入与联网能力/feedback/W21-资料检索与操作授权-feedback.md)和[界面](work/T04-多平台接入与联网能力/feedback/W22-资料空间界面-feedback.md)。Telegram 和资料空间的用户验收按[集中验收决定](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-26-用户决定--接续与集中验收)另行记录。
