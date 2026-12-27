@@ -37,7 +37,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 | 频道 | 版本 | 安装包 | 获取方式 |
 | --- | --- | --- | --- |
 | Stable | `v0.3.0`，code 9 | 日常使用选 `ElymBot-v0.3.0-release.apk`，调试版可另装。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) · [更新日志](updates/stable/v0.3.0/CHANGELOG.md) |
-| Alpha | `v0.4.0-alpha.4`，code 12 | `ElymBot-v0.4.0-alpha.4.apk`，桌面名称为「ElymBot-α」。 | [GitHub 版本列表](https://github.com/undertaker33/ElymBot/releases) · [Gitee 版本列表](https://gitee.com/untarz/elymbot-plugin-download/releases) · [更新日志](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) |
+| Alpha | `v0.4.0-alpha.4`，code 12 | `ElymBot-v0.4.0-alpha.4.apk`，桌面名称为「ElymBot-α」。 | [GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.4) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.4) · [更新日志](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) |
 
 > [!WARNING]
 > **Alpha.4 不支持旧版数据迁移。** 请先另存重要资料，再卸载旧版「ElymBot-α」并安装新版。卸载会清除应用私有数据。无需卸载 Stable 或删除自行选择的资料目录。

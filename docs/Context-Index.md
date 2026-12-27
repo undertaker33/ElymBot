@@ -40,7 +40,7 @@ T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会�
 | 频道 | 版本与范围 |
 | --- | --- |
 | Stable | [v0.3.0](../updates/stable/v0.3.0/CHANGELOG.md)（`versionCode=9`）已双源发布，QQ 与定时任务插件均为 0.2.0，最小宿主 code 9。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) |
-| Alpha | [v0.4.0-alpha.4](../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md)（`versionCode=12`）引入统一资料空间。签名构建基线为 `30be349`，仅交付 `ElymBot-v0.4.0-alpha.4.apk`。构建与签名见 [W10 核验记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#alpha4-签名包核验)。 |
+| Alpha | [v0.4.0-alpha.4](../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md)（`versionCode=12`）引入统一资料空间。本次只更新 APK，签名构建基线为 `30be349`。[GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.4) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.4) · [W10 双源核验记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-27-alpha4-双源发行核验) |
 | 上一版 Alpha | [v0.4.0-alpha.3](../updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)（`versionCode=11`）加入 Telegram、聊天媒体与附件归档。[GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.3) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.3) |
 
 **Alpha.4 升级**　先另存重要资料，再卸载旧 Alpha 并重新安装。卸载会清除应用私有数据，无需删除用户选择的资料目录。外部 JSONL 副本不能恢复完整会话。详见[升级须知](product/ElymBot-功能简表.md#升级须知)。

@@ -21,6 +21,6 @@
 
 ## Downloads
 
-- `ElymBot-v0.4.0-alpha.4.apk`
+- `ElymBot-v0.4.0-alpha.4.apk` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.4/ElymBot-v0.4.0-alpha.4.apk) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.4/ElymBot-v0.4.0-alpha.4.apk)
 
 本次只更新 App。请从「插件 → 发现」按需安装插件。Telegram、微信 ClawBot、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq 沿用 `0.3.0-alpha.1`。napcatqq 接入 QQ 存在账号风险。
