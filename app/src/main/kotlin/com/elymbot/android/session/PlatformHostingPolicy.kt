@@ -9,6 +9,8 @@ import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
 
+internal const val QQ_OFFICIAL_PLUGIN_ID = "qq-official"
+
 /** Account settings belong to the host and are scoped to a verified installation and account. */
 sealed interface PlatformPersonaSelection {
     data object FollowMain : PlatformPersonaSelection
@@ -120,6 +122,27 @@ internal fun platformAccountDefaults(type: PlatformAccountType, qq: Boolean = fa
 internal fun telegramAccountDefaults(): PlatformAccountSettings = platformAccountDefaults(PlatformAccountType.BOT).let {
     it.copy(rules = it.rules.copy(privateMode = PlatformPrivateMode.OWNER_ONLY),
         hosting = it.hosting.copy(autoReplyEnabled = false))
+}
+
+/** QQ Official Bot accounts start closed to private senders until a host owner is selected. */
+internal fun qqOfficialAccountDefaults(): PlatformAccountSettings =
+    platformAccountDefaults(PlatformAccountType.BOT).copy(
+        rules = PlatformAdmissionRules(
+            privateMode = PlatformPrivateMode.OWNER_ONLY,
+            administratorPrivateBypass = false,
+            administratorGroupBypass = false,
+        ),
+    )
+
+/** Account changes must not copy policy between independently identified platform integrations. */
+internal fun platformAccountDefaultsForPlugin(
+    pluginId: String,
+    type: PlatformAccountType,
+): PlatformAccountSettings = when (pluginId) {
+    "qq" -> platformAccountDefaults(type, qq = true)
+    "telegram" -> if (type == PlatformAccountType.BOT) telegramAccountDefaults() else platformAccountDefaults(type)
+    QQ_OFFICIAL_PLUGIN_ID -> if (type == PlatformAccountType.BOT) qqOfficialAccountDefaults() else platformAccountDefaults(type)
+    else -> platformAccountDefaults(type)
 }
 
 /** Preserve account rules and hosting preferences when changing account type. */

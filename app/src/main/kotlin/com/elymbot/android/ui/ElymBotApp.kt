@@ -108,6 +108,8 @@ internal enum class Page(val title: Int, val icon: Int) {
     Platform(R.string.elym_platform, R.drawable.elym_platform),
     Bot(R.string.tp_title, R.drawable.elym_platform),
     BotPermissions(R.string.tp_title, R.drawable.elym_lock),
+    QrBot(R.string.elym_platform, R.drawable.elym_platform),
+    QrBotPermissions(R.string.tp_title, R.drawable.elym_lock),
     Wechat(R.string.tp_wechat, R.drawable.elym_platform),
     WechatPermissions(R.string.tp_title, R.drawable.elym_lock),
     Qq(R.string.elym_plugin_qq, R.drawable.elym_platform),
@@ -333,8 +335,8 @@ internal data class Destination(
                 Page.Diagnostics -> if (backPages.isEmpty()) 2 else 1 + backPages.size
                 Page.Models, Page.Plugins -> if (backPages.isEmpty()) 0 else 1 + backPages.size
                 Page.PluginDetail -> if (backPages.isEmpty()) 1 else 2 + backPages.size
-                Page.BotPermissions, Page.WechatPermissions -> 2 + backPages.size
-                Page.Bot, Page.Wechat, Page.Qq -> 1 + backPages.size
+                Page.BotPermissions, Page.QrBotPermissions, Page.WechatPermissions -> 2 + backPages.size
+                Page.Bot, Page.QrBot, Page.Wechat, Page.Qq -> 1 + backPages.size
                 Page.PluginConfiguration -> back().depth + 1
                 Page.QqRules -> if (backPages.lastOrNull() in listOf(Page.Models, Page.ToolPermissions)) back().depth + 1 else 2 + backPages.size
                 Page.AppSetup -> 1 + backPages.size
@@ -353,7 +355,7 @@ internal data class Destination(
         (if (anchorMessageId != null) ":anchor=$anchorMessageId:${anchorRecordId.orEmpty()}" else "")
 
     fun back(): Destination = when (page) {
-        Page.Bot, Page.Wechat -> if (backPages.lastOrNull() == Page.PluginDetail) {
+        Page.Bot, Page.QrBot, Page.Wechat -> if (backPages.lastOrNull() == Page.PluginDetail) {
             Destination(Page.PluginDetail, pluginId = pluginId, pluginPublisherId = pluginPublisherId, backPages = backPages.dropLast(1))
         } else Destination(Page.Platform)
         Page.PluginConfiguration -> if (backPages.lastOrNull() == Page.PluginDetail) {
@@ -364,6 +366,7 @@ internal data class Destination(
             else -> copy(page = Page.Qq, tools = false)
         }
         Page.BotPermissions -> copy(page = Page.Bot)
+        Page.QrBotPermissions -> copy(page = Page.QrBot)
         Page.WechatPermissions -> copy(page = Page.Wechat)
         Page.PluginDetail -> Destination(Page.Plugins, backPages = backPages)
         Page.ScheduledTaskDetail -> copy(page = Page.ScheduledTasks, taskId = null)
@@ -382,7 +385,7 @@ internal data class Destination(
         val Saver = listSaver<Destination, String>(
             save = { destination ->
                 val itemId = when (destination.page) {
-                    Page.Bot, Page.BotPermissions, Page.Wechat, Page.WechatPermissions, Page.PluginDetail, Page.PluginConfiguration -> listOf(destination.pluginId.orEmpty())
+                    Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions, Page.PluginDetail, Page.PluginConfiguration -> listOf(destination.pluginId.orEmpty())
                     Page.QqRules -> listOf(destination.tools.toString())
                     Page.ScheduledTaskDetail -> listOf(destination.taskId.orEmpty())
                     else -> emptyList()
@@ -409,7 +412,7 @@ internal data class Destination(
                 val session = saved[3]
                 val title = saved[4]
                 val restoredPage = Page.valueOf(page)
-                val isPluginDetail = restoredPage in listOf(Page.PluginDetail, Page.PluginConfiguration, Page.Bot, Page.BotPermissions, Page.Wechat, Page.WechatPermissions)
+                val isPluginDetail = restoredPage in listOf(Page.PluginDetail, Page.PluginConfiguration, Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions)
                 val savedTools = saved.getOrNull(5)?.takeIf { restoredPage == Page.QqRules }?.toBooleanStrictOrNull()
                 val isTaskDetail = restoredPage == Page.ScheduledTaskDetail
                 val hasItemId = isPluginDetail || isTaskDetail || savedTools != null
@@ -508,7 +511,7 @@ internal fun ElymBotApp(
     val appUpdate by service.appUpdate.collectAsStateWithLifecycle(AppUpdateState())
     val pluginManagement by service.pluginManagement.collectAsStateWithLifecycle(initialValue = null)
     val platformInstalledWithoutMain = mainId == null &&
-        pluginManagement?.installed?.any { it.pluginId in setOf(QqPluginId, WechatPluginId, BotPluginId) } == true
+        pluginManagement?.installed?.any { it.pluginId in setOf(QqPluginId, WechatPluginId, BotPluginId, QrBotPluginId) } == true
     val selectedLaunchPlatformIds by service.selectedLaunchPlatformIds.collectAsStateWithLifecycle(emptySet())
     val platformState by key(service, mainId) {
         val updates = remember { mainId?.let(service::platformConnections) ?: flowOf<PlatformConnectionsState?>(null) }
@@ -518,8 +521,19 @@ internal fun ElymBotApp(
         ?.firstOrNull { it.pluginId == QqPluginId && it.availability != PlatformAvailability.NotInstalled }
     val botConnection = platformState?.takeIf { it.authorized }?.connections
         ?.firstOrNull { it.pluginId == BotPluginId && it.availability != PlatformAvailability.NotInstalled }
+    val qrBotConnection = platformState?.takeIf { it.authorized }?.connections
+        ?.firstOrNull { it.pluginId == QrBotPluginId && it.availability != PlatformAvailability.NotInstalled }
     val wechatConnection = platformState?.takeIf { it.authorized }?.connections
         ?.firstOrNull { it.pluginId == WechatPluginId && it.availability != PlatformAvailability.NotInstalled }
+    val qrBotDynamicName = rememberDynamicPluginName(
+        service = service,
+        sessionId = mainId,
+        pluginId = QrBotPluginId,
+        active = qrBotConnection?.enabled == true && qrBotConnection.availability == PlatformAvailability.Active,
+    )
+    val dynamicPlatformNames = remember(qrBotDynamicName) {
+        if (qrBotDynamicName != null) mapOf(QrBotPluginId to qrBotDynamicName) else emptyMap()
+    }
     val qqSettingsSession = mainId?.takeIf { qqConnection?.enabled == true }
     val qqAccountState = key(service, qqSettingsSession) {
         val policy = remember { qqSettingsSession?.let { service.platformAccountSettings(it, QqPluginId) } ?: flowOf(null) }
@@ -726,6 +740,7 @@ internal fun ElymBotApp(
     }
 
     ElymBotTheme(dark = darkTheme, reducedMotion = reducedMotion) {
+        CompositionLocalProvider(LocalDynamicPlatformNames provides dynamicPlatformNames) {
         val pageBackground = pageBackgroundBrush()
         val imeVisible = WindowInsets.isImeVisible
         val density = LocalDensity.current
@@ -849,7 +864,7 @@ internal fun ElymBotApp(
                                 onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
                                 shouldRouteNotificationPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
                             )
-                            Page.ToolPermissions, Page.BotPermissions, Page.WechatPermissions, Page.QqRules -> stateHolder.SaveableStateProvider(screen.key) {
+                            Page.ToolPermissions, Page.BotPermissions, Page.QrBotPermissions, Page.WechatPermissions, Page.QqRules -> stateHolder.SaveableStateProvider(screen.key) {
                                 if (screen.page == Page.QqRules && !screen.tools) {
                                     QqRulesScreen(
                                         model, mainId?.takeIf { it == screen.mainId }, qqConnection?.takeIf { mainId == screen.mainId },
@@ -866,6 +881,7 @@ internal fun ElymBotApp(
                                             Page.QqRules -> PermissionTarget.Qq
                                             Page.WechatPermissions -> PermissionTarget.Wechat
                                             Page.BotPermissions -> PermissionTarget.Bot
+                                            Page.QrBotPermissions -> PermissionTarget.QrBot
                                             else -> null
                                         },
                                         account = qqAccountState.value.takeIf { valid },
@@ -877,6 +893,9 @@ internal fun ElymBotApp(
                                         botOnline = valid && botConnection?.enabled == true &&
                                             botConnection.availability == PlatformAvailability.Active &&
                                             botConnection.runtime?.phase == com.elymbot.core.contract.PlatformRuntimePhase.CONNECTED,
+                                        qrBotOnline = valid && qrBotConnection?.enabled == true &&
+                                            qrBotConnection.availability == PlatformAvailability.Active &&
+                                            qrBotConnection.runtime?.phase == com.elymbot.core.contract.PlatformRuntimePhase.CONNECTED,
                                         wechatOnline = valid && wechatConnection?.runtime?.phase ==
                                             com.elymbot.core.contract.PlatformRuntimePhase.CONNECTED,
                                         wechatActive = valid && wechatConnection?.enabled == true &&
@@ -1249,6 +1268,12 @@ internal fun ElymBotApp(
                                                 backPages = screen.backPages + Page.PluginDetail))
                                         }
                                     },
+                                    onOpenQrBot = mainId?.takeIf { qrBotConnection != null }?.let { sessionId ->
+                                        {
+                                            if (current) navigate(screen.copy(page = Page.QrBot, mainId = sessionId,
+                                                backPages = screen.backPages + Page.PluginDetail))
+                                        }
+                                    },
                                     onOpenWechat = mainId?.takeIf { wechatConnection != null }?.let { sessionId ->
                                         {
                                             if (current) navigate(screen.copy(page = Page.Wechat, mainId = sessionId,
@@ -1270,6 +1295,9 @@ internal fun ElymBotApp(
                                     footerClearance = footerClearance,
                                     onBot = mainId?.takeIf { botConnection != null }?.let { sessionId ->
                                         { if (current) navigate(Destination(Page.Bot, mainId = sessionId)) }
+                                    },
+                                    onQrBot = mainId?.takeIf { qrBotConnection != null }?.let { sessionId ->
+                                        { if (current) navigate(Destination(Page.QrBot, mainId = sessionId, pluginId = QrBotPluginId)) }
                                     },
                                     onWechat = mainId?.takeIf { wechatConnection != null }?.let { sessionId ->
                                         { if (current) navigate(Destination(Page.Wechat, mainId = sessionId)) }
@@ -1307,6 +1335,15 @@ internal fun ElymBotApp(
                                 model, mainId?.takeIf { it == screen.mainId }, botConnection?.takeIf { mainId == screen.mainId },
                                 current, backFromScreen,
                                 onPermissions = { if (current) navigate(screen.copy(page = Page.BotPermissions)) },
+                            )
+                            Page.QrBot -> QrBotPlatformPage(
+                                model = model,
+                                sessionId = mainId?.takeIf { it == screen.mainId },
+                                connection = qrBotConnection?.takeIf { mainId == screen.mainId },
+                                current = current,
+                                back = backFromScreen,
+                                onPermissions = { if (current) navigate(screen.copy(page = Page.QrBotPermissions)) },
+                                pluginId = screen.pluginId ?: QrBotPluginId,
                             )
                             Page.Wechat -> WechatPlatformPage(
                                 model, mainId?.takeIf { it == screen.mainId }, wechatConnection?.takeIf { mainId == screen.mainId },
@@ -1394,7 +1431,7 @@ internal fun ElymBotApp(
                             Page.PluginDetail -> Page.Plugins
                             else -> Page.Settings
                         }
-                        Page.Bot, Page.BotPermissions, Page.Wechat, Page.WechatPermissions, Page.Qq, Page.QqRules -> when (destination.backPages.firstOrNull()) {
+                        Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions, Page.Qq, Page.QqRules -> when (destination.backPages.firstOrNull()) {
                             null -> Page.Platform
                             Page.Models -> Page.Models
                             Page.Plugins, Page.PluginDetail -> Page.Plugins
@@ -1477,5 +1514,6 @@ internal fun ElymBotApp(
                 updateSheetOpen = false
             },
         )
+        }
     }
 }

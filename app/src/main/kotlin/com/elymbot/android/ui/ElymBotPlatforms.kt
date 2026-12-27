@@ -74,6 +74,8 @@ import kotlinx.coroutines.sync.withLock
 
 internal const val QqPluginId = "qq"
 
+internal val LocalDynamicPlatformNames = compositionLocalOf<Map<String, String>> { emptyMap() }
+
 @Composable
 internal fun PlatformPage(
     state: PlatformConnectionsState?,
@@ -88,6 +90,7 @@ internal fun PlatformPage(
     qqAccount: PlatformAccountUiState? = null,
     onWechat: (() -> Unit)? = null,
     onBot: (() -> Unit)? = null,
+    onQrBot: (() -> Unit)? = null,
 ) {
     val browse = rememberScrollState()
     val installedConnections = remember(state) {
@@ -165,6 +168,7 @@ internal fun PlatformPage(
                                             QqPluginId -> onQq()
                                             BotPluginId -> onBot?.invoke()
                                             WechatPluginId -> onWechat?.invoke()
+                                            QrBotPluginId -> onQrBot?.invoke()
                                             else -> selectedAccount = conn.pluginId
                                         }
                                     },
@@ -172,17 +176,20 @@ internal fun PlatformPage(
                                         stringResource(startingRuntime.startupLabelRes(conn.pluginId == QqPluginId))
                                     } else {
                                         conn.displayAccount(qqAccount) ?: if (conn.availability == PlatformAvailability.Active &&
-                                            conn.pluginId != WechatPluginId && (conn.pluginId != QqPluginId || qqAccount?.policy == null)) stringResource(R.string.pa_first) else null
+                                            conn.pluginId != WechatPluginId && conn.pluginId != QrBotPluginId &&
+                                            (conn.pluginId != QqPluginId || qqAccount?.policy == null)) stringResource(R.string.pa_first) else null
                                     },
                                     badge = if (startingRuntime != null && percent != null) {
                                         stringResource(R.string.elym_progress_approx_percent, percent)
                                     } else {
                                         stringResource(conn.statusLabel)
                                     },
-                                    enabled = if (conn.pluginId == BotPluginId) {
-                                        onBot != null && conn.enabled && conn.availability == PlatformAvailability.Active
-                                    } else conn.pluginId != WechatPluginId ||
-                                        (onWechat != null && conn.enabled && conn.availability == PlatformAvailability.Active),
+                                    enabled = when (conn.pluginId) {
+                                        BotPluginId -> onBot != null && conn.enabled && conn.availability == PlatformAvailability.Active
+                                        QrBotPluginId -> onQrBot != null && conn.enabled && conn.availability == PlatformAvailability.Active
+                                        WechatPluginId -> onWechat != null && conn.enabled && conn.availability == PlatformAvailability.Active
+                                        else -> true
+                                    },
                                     selected = conn.availability == PlatformAvailability.Active &&
                                         runtime?.phase == PlatformRuntimePhase.CONNECTED,
                                 )
@@ -597,7 +604,7 @@ internal fun platformDisplayName(pluginId: String): String = when (pluginId) {
     QqPluginId -> stringResource(R.string.pa_qq)
     BotPluginId -> pluginId.replaceFirstChar { it.uppercaseChar() }
     WechatPluginId -> stringResource(R.string.wx_name)
-    else -> pluginId
+    else -> LocalDynamicPlatformNames.current[pluginId]?.takeIf { it.isNotBlank() } ?: pluginId
 }
 
 private fun PlatformConnectionState.displayAccount(qq: PlatformAccountUiState?): String? =

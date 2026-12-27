@@ -625,3 +625,83 @@ T04.67 与 T04.68 的返工已完成工程及设备复验，原有未受影响�
 - [GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.4) 与 [Gitee 预发布](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.4) 的标签、标题、正文及发行类型一致。本次仅上传 APK。两端匿名完整下载均返回 HTTP 200，大小和 SHA-256 与上方签名包核验记录一致。
 - GitHub `release-index` 提交 `7d8a9b4`，Gitee `main` 提交 `17a57e7`。GitHub 缓存刷新后，两个客户端固定地址和两个指定提交地址均匿名返回 HTTP 200。四份索引均为 35669 字节，SHA-256 为 `9d8334f1f421546da4b5dfadd1ee4bb11da1fd736c92714eeca31227855e41ee`，均通过 App 内置公开根验签。
 - 仅 Alpha 应用更新为 `0.4.0-alpha.4`、版本码 12。Alpha 的 18 条插件记录与 Stable 频道保持不变。本次未进行设备安装或 OTA 实测。
+
+## 2026-12-27 T04.41 受控集成当前结果
+
+### 最新候选验收
+
+- 宿主 JVM 382/382、QQ Official 插件 JVM 65/65 通过。最新 `0.4.0-alpha.4.local.1-debug` 签名 QA 插件的独立安装与启用、同版签名替换、完整 lifecycle instrument 分别 1/1 通过。更新保留主人绑定；正式 UI Stop、Start/Reconnect 无需重扫、Stop、本地 `退出登录` 完成。退出后隔离 App 的 QQ 登录、owner 绑定和本地账号资料授权已清除，无待发送消息。
+- 更早候选上的真实私聊与群实测单独保留。私聊资料读取成功、错误参数拒绝、原主人私聊目标 Delivered，手机收一条并回一条。群只在当时设定的单一启用群和一个获准成员下测试，真实原生 @ 一次入站、进入专属会话，`ACCOUNT_READ` 来源拒绝，独立回合和原群 Delivered 各一次，手机挑战与回执各一次，group instrument 1/1。MuMu 网络可用、连续 6 次不可用、连续 6 次恢复后自动在线，无手动重启或扫码，主人和群成员策略保留，网络与调试开关恢复。
+- 更早候选的原图私聊没有同条附言，QQ 改变了显示名。`IMAGE_READY` 原图段关联唯一 JSONL 附件，导入字节与重建样图一致。旧 current-media 阶段只接收来图，没有外发。后续 history-image QA 以无附件、无引用的主人私聊文本请求回传既有图片，instrument 1/1、原目标 Delivered，魅族收到唯一图像。颜色四项匹配 4/4，64 个图案匹配通过；QQ 图片附言表现未确认。此设备结果属于较早 QA 候选，不代表最新签名候选重跑了该场景。
+- 各轮临时合成服务、模型分配和图片缓存均已清理。NapCat QQ 真实测试未获授权，不勾选。
+
+### 从仓库复现 QA 构建
+
+正常 Alpha Debug App 和对应 AndroidTest 使用仓库现有构建配置，版本名覆盖为 `0.4.0-alpha.4.local.1-debug`，版本码 12。
+
+```powershell
+.\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest '-PelymbotReleaseChannel=alpha' '-PelymbotAlphaVersionName=0.4.0-alpha.4.local.1' '-PelymbotAlphaVersionCode=12' --offline
+```
+
+W10 隔离 QA 包单独使用仓库内的 [W10 init 脚本](../../../../app/src/androidTest/gradle/qq-official-qa.init.gradle)。脚本只调整 `:app` Debug application ID 为 `com.elymbot.android.alpha.debug.qa41`，并将 App 和 AndroidTest 构建输出放进仓库忽略的 `build/t04.41-qa41/app-build/`。Alpha 发行版本、正式入口、Release variant 和通用 Gradle 配置不变。测试 APK application ID 为 `com.elymbot.android.alpha.debug.qa41.test`。
+
+```powershell
+.\gradlew.bat -I app/src/androidTest/gradle/qq-official-qa.init.gradle :app:assembleDebug :app:assembleDebugAndroidTest '-PelymbotReleaseChannel=alpha' '-PelymbotAlphaVersionName=0.4.0-alpha.4.local.1' '-PelymbotAlphaVersionCode=12' --offline
+```
+
+签名插件是本地测试输入，须用已批准且与夹具固定公钥对应的发布者私钥构建。不要把私钥或实际密钥路径放进仓库、日志或命令记录。
+
+```powershell
+pwsh -NoProfile -File plugins/qq-official/package-plugin.ps1 -Version 0.4.0-alpha.4.local.1-debug -SigningPrivateKeyPath <local-publisher-private-key> -Offline
+```
+
+产物为 `plugins/qq-official/build/outputs/elymbot-plugins/qq-official-0.4.0-alpha.4.local.1-debug.elymbot-plugin`。将它在受控设备准备过程中改名并放入 `.qa41` App 私有 cache 的 `cache/t04-41-qq-official-qa/qq-official.elymbot-plugin`，并把同一密钥导出的公开 DER 放为 `cache/t04-41-qq-official-qa/publisher.der`。固定公钥校验由夹具执行。签名插件和公开 DER 不进入发行目录、基础 APK 或应用资源。当前仪器不自动写入此 cache，设备准备须先完成这两个输入。
+
+只将 init 构建输出的 `.qa41` App 与同次构建的 `.qa41` AndroidTest 配对安装。APK 分别位于 `build/t04.41-qa41/app-build/outputs/apk/debug/app-debug.apk` 与 `build/t04.41-qa41/app-build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`，对应包名为 `com.elymbot.android.alpha.debug.qa41` 与 `com.elymbot.android.alpha.debug.qa41.test`。不要将普通 Alpha Debug App 或 AndroidTest 与 `.qa41` 另一侧混配。实体设备安装到获准的隔离 Android 测试用户，模拟器沿用当前用户。临时测试 APK 不装到主用户。先确保空白 QA App，再依次运行下列正式入口。`install` 只装载并启用签名插件，不自动扫码或绑定。
+
+```text
+adb shell am instrument -w -r -e class com.elymbot.android.qqofficialqa.QqOfficialQaPluginFixtureTest#installSignedPackageForFormalPlatformUi -e t04QqOfficialQa install com.elymbot.android.alpha.debug.qa41.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+主人随后须在正式 QQ 平台 UI 启动连接、本人扫码并选择主人绑定。仪器不会自动扫码。绑定和在线状态核对通过后，可用 `replace` 阶段复核同版包替换后的当前连接与原绑定。执行人提供本次签名包 SHA-256，不填账号或目标 ID。
+
+```text
+adb shell am instrument -w -r -e class com.elymbot.android.qqofficialqa.QqOfficialQaPluginFixtureTest#replaceSameVersionSignedPackageAndPreserveLogin -e t04QqOfficialQa replace -e t04QqReplaceExpectedVersion 0.4.0-alpha.4.local.1-debug -e t04QqReplacePackageSha256 <local-signed-package-sha256> com.elymbot.android.alpha.debug.qa41.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+### 私聊、群与图片入口
+
+`tools` 要求已在线且主人绑定一致，执行一次获准主人私聊真实 `qq_official_user_info` 查询和拒绝参数检查，再进行本轮指定群原生 @。每轮由执行人提供两个不同的 12–32 位英数字 nonce。出现 `READY_FOR_PRIVATE_EVENT` 后，主人在自己已绑定的 QQ 私聊发送 `T04.41.QA.PRIVATE.<fresh-private-nonce>`；出现 `READY_FOR_GROUP_EVENT` 后，同一轮指定群内由本轮获准成员原生 @ 发送 `T04.41.QA.GROUP.<different-fresh-group-nonce>`。显式 `once-per-source` 会在各自核验通过后允许一条原位回复。
+
+```text
+adb shell am instrument -w -r -e class com.elymbot.android.qqofficialqa.QqOfficialQaPluginFixtureTest#authorizedPrivateAndGroupToolsUseSyntheticModel -e t04QqOfficialQa tools -e t04QqPrivateNonce <fresh-private-nonce> -e t04QqGroupNonce <different-fresh-group-nonce> -e t04QqPassiveReply once-per-source com.elymbot.android.alpha.debug.qa41.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+群 Reply 独立复现使用已在线安装、已绑定主人、恰好一个启用群和一个成员选择的 QA 设置。该单群单成员是本条受控用例的范围条件，不是产品的群数量或成员数量限制。群 ToolQuery 返回 `source_denied`，不生成授权回执，不访问群资料接口。
+
+```text
+adb shell am instrument -w -r -e class com.elymbot.android.qqofficialqa.QqOfficialQaPluginFixtureTest#authorizedPrivateAndGroupToolsUseSyntheticModel -e t04QqOfficialQa group -e t04QqGroupNonce <fresh-12-32-alphanumeric-nonce> -e t04QqPassiveReply once-per-source com.elymbot.android.alpha.debug.qa41.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+history-image 要求同一稳定安装和主人私聊中已有唯一、字节匹配的 QA 原图。提供该样图 nonce 和另一个新鲜指令 nonce。出现 `READY_FOR_PRIVATE_HISTORY_IMAGE_EVENT` 后，主人只发送这条 ASCII 文本，不附图、不引用回复。此处每次运行对手机产生一张真实图片回复的外部副作用，须由执行人安排。无同源输入、映射不唯一或字节摘要不符时不会放行。
+
+```text
+adb shell am instrument -w -r -e class com.elymbot.android.qqofficialqa.QqOfficialQaPluginFixtureTest#authorizedPrivateCurrentMediaReplyUsesSyntheticModel -e t04QqOfficialQa history-image -e t04QqMediaNonce <existing-image-sample-nonce> -e t04QqHistoryCommandNonce <fresh-distinct-command-nonce> com.elymbot.android.alpha.debug.qa41.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+```text
+T04.41.QA.MEDIA.<fresh-distinct-command-nonce>, please send me the previous image
+```
+
+### 生命周期入口与能力范围
+
+lifecycle 放在所有需要登录的群和媒体用例之后。运行后先等 `WAITING_FOR_MANUAL_START`，设备员从正式平台 UI Start 或 Reconnect，再依次按提示 Stop、Reconnect、Stop 和本地 `退出登录`。仪器不执行这些动作、不扫码、不发消息。完整生命周期已由最新包实测通过。最终本地退出会清除隔离 App 登录、owner 绑定和账号资料授权，因此后续用例需重新由本人登录和绑定。
+
+```text
+adb shell am instrument -w -r -e class com.elymbot.android.qqofficialqa.QqOfficialQaPluginFixtureTest#observeQqLifecycleThroughFormalUiOnly -e t04QqOfficialQa lifecycle com.elymbot.android.alpha.debug.qa41.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+私聊资料读取仅在主人自己的获准私聊来源中实测。群 `ACCOUNT_READ` 仍按来源被拒，不查询群状态、群成员或其他 QQ 用户资料。群用例限定单群和单成员仅为测试前置。history-image 使用现有宿主 `IMAGE / HISTORY` token 和图片回传能力，不扩展产品契约。合成模型请求只发往本机回环，不接触真实模型或密钥。独立签名插件只在 `.qa41` 夹具内装载，未进入发行目录，也不表示正式插件发现或本地导入。
+
+- 仓库内 W10 init 脚本已由 host41 实际使用，normal 与 `.qa41` App/AndroidTest 编译组装通过，包身份匹配且同 Debug 签名，宿主 JVM 382/382，冷启提示和退出两个隔离 Android 合成回归 2/2 通过，真实 UI 登录和退出的设备证据早于提示改动。
+- device 用新配对完成正式 uninstall cleanup stage 1/1，核对本轮账号认证与权限、模型和分配均已清理，本地退出先将 owner 资料权限置为 `DENY`，随后只卸载两隔离包且不保留数据，其他应用登记未变，日志与网络设置恢复，专用模拟器已关闭。

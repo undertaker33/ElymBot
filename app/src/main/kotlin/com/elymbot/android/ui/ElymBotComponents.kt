@@ -463,7 +463,7 @@ internal fun Sheet(
 }
 
 @Composable
-private fun SheetMotion(reduced: Boolean, content: @Composable () -> Unit) {
+internal fun SheetMotion(reduced: Boolean, content: @Composable () -> Unit) {
     val scope = rememberCoroutineScope()
     val parentScale = scope.coroutineContext[MotionDurationScale]
     val reduceMotion by rememberUpdatedState(reduced)

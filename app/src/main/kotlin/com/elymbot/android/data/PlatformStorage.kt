@@ -607,7 +607,8 @@ interface PlatformRouteDao {
             "AND t.executionId = c.executionId AND t.attemptId = c.attemptId AND c.rowid <= t.rowid " +
             "AND c.action = 'OWNER_RESUME' AND c.status IN ('ACCEPTED','PROJECTED') " +
             "AND (t.action <> 'OWNER_RESUME' OR t.controlId = c.controlId) " +
-            "AND i.sessionId = c.sessionId AND i.status = 'CONTROLLED' AND i.pluginId = 'qq' " +
+            "AND i.sessionId = c.sessionId AND i.status = 'CONTROLLED' " +
+            "AND i.pluginId IN ('qq','qq-official') AND i.pluginId = c.principalChannelId " +
             "AND i.channelId = c.principalChannelId AND i.conversationId = c.principalConversationId " +
             "AND i.accountId = c.principalAccountId AND i.actorId = c.principalActorId " +
             "AND NOT EXISTS (SELECT 1 FROM session_control_intents a WHERE a.sessionId = c.sessionId " +

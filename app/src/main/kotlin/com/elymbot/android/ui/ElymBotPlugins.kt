@@ -613,6 +613,7 @@ internal fun PluginDetailPage(
     onConfigure: () -> Unit = {},
     onOpenWechat: (() -> Unit)? = null,
     onOpenBot: (() -> Unit)? = null,
+    onOpenQrBot: (() -> Unit)? = null,
 ) {
     val detailKey = "$pluginId:${publisherId.orEmpty()}"
     var activeAction by remember(detailKey) { mutableStateOf<PluginDetailActionKind?>(null) }
@@ -682,6 +683,8 @@ internal fun PluginDetailPage(
         when {
             pluginId == BotPluginId && onOpenBot != null ->
                 Triple(R.string.pa_settings, R.drawable.elym_platform, onOpenBot)
+            pluginId == QrBotPluginId && onOpenQrBot != null ->
+                Triple(R.string.pa_settings, R.drawable.elym_platform, onOpenQrBot)
             pluginId == WechatPluginId && onOpenWechat != null ->
                 Triple(R.string.wx_open, R.drawable.elym_platform, onOpenWechat)
             pluginId == QqPluginId && onOpenQq != null ->

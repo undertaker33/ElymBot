@@ -24,6 +24,7 @@ import com.elymbot.android.data.ReplyDeliveryStatus
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
 import com.elymbot.android.data.ScheduledTaskRunInboxEntity
 import com.elymbot.android.data.TurnEntity
+import com.elymbot.android.data.platformConversationScopeId
 import com.elymbot.android.runtime.background.PlatformMessageNotificationEvent
 import com.elymbot.android.runtime.background.PlatformNotificationEventOrigin
 import com.elymbot.android.runtime.background.PlatformNotificationEventState
@@ -45,15 +46,21 @@ import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.MediaResourceReference
 import com.elymbot.core.contract.PlatformHistoryVisibility
 import com.elymbot.core.contract.PlatformDeliveryResult
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformMessageAuthorship
+import com.elymbot.core.contract.PlatformCapabilities
 import com.elymbot.core.contract.PlatformInboundEnvelope
 import com.elymbot.core.contract.PlatformInboundProcessing
 import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSink
 import com.elymbot.core.contract.PlatformMediaReadResult
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformSceneCapability
+import com.elymbot.core.contract.PlatformSegmentType
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsHandle
@@ -461,6 +468,27 @@ class PlatformMessageNotificationProducerTest {
         val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
         val events = MutableStateFlow<List<PlatformMessageNotificationEvent>>(emptyList())
         val identity = ToolInstallationIdentity("qq", "notification-identity-instance-$token")
+        val accountId = "100001"
+        val ownerId = "200002"
+        val groupId = "300003"
+        val memberId = "400004"
+        val notificationCapabilities = PlatformCapabilities(
+            accountTypes = setOf(PlatformAccountType.BOT),
+            scenes = mapOf(
+                PlatformMessageScene.PRIVATE to PlatformSceneCapability(
+                    receive = true,
+                    send = true,
+                    reply = true,
+                    segmentTypes = setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE, PlatformSegmentType.FILE, PlatformSegmentType.MENTION),
+                ),
+                PlatformMessageScene.GROUP to PlatformSceneCapability(
+                    receive = true,
+                    send = true,
+                    reply = true,
+                    segmentTypes = setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE, PlatformSegmentType.FILE, PlatformSegmentType.MENTION),
+                ),
+            ),
+        )
         val imageBytes = ByteArrayOutputStream().use { output ->
             val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
             try {
@@ -473,6 +501,8 @@ class PlatformMessageNotificationProducerTest {
         val inboundHandle = FakeQqPlatformHandle(
             settings = QqPlatformSettings(whitelistEnabled = false),
             mediaContents = mapOf("private-resource-id" to imageBytes),
+            accountId = accountId,
+            capabilities = notificationCapabilities,
         )
         val repository = ElymBotDataRepository(
             context = context,
@@ -485,6 +515,15 @@ class PlatformMessageNotificationProducerTest {
             database.personaDao().insert(testPersona())
             repository.initialize()
             val mainSession = requireNotNull(database.conversationDao().getMain())
+            val hostPolicies = PlatformAccountPolicyStore(database)
+            requireNotNull(hostPolicies.save(
+                identity,
+                accountId,
+                null,
+                platformAccountDefaults(PlatformAccountType.BOT).copy(
+                    rules = PlatformAdmissionRules(whitelistEnabled = false),
+                ),
+            ))
             database.modelConfigurationDao().upsertService(
                 ModelServiceEntity(
                     id = "notification-identity-model-service",
@@ -503,20 +542,20 @@ class PlatformMessageNotificationProducerTest {
                     pluginId = "qq",
                     installationInstanceId = identity.instanceId,
                     channelId = "qq",
-                    accountId = "bot-account",
-                    conversationId = "private:owner",
-                    actorId = "owner",
+                    accountId = accountId,
+                    conversationId = "private:$ownerId",
+                    actorId = ownerId,
                     updatedAtEpochMillis = System.currentTimeMillis(),
                 ),
             )
             database.qqObservedCandidateDao().insertIfMissing(
-                observedQqCandidate(identity, "PRIVATE", "", "owner", "Owner display name"),
+                observedQqCandidate(identity, "PRIVATE", "", ownerId, "Owner display name", accountId),
             )
             database.qqObservedCandidateDao().insertIfMissing(
-                observedQqCandidate(identity, "GROUP", "", "group-1", "Group display name"),
+                observedQqCandidate(identity, "GROUP", "", groupId, "Group display name", accountId),
             )
             database.qqObservedCandidateDao().insertIfMissing(
-                observedQqCandidate(identity, "GROUP_MEMBER", "group-1", "member-1", "Group member name"),
+                observedQqCandidate(identity, "GROUP_MEMBER", groupId, memberId, "Group member name", accountId),
             )
 
             val service = ElymBotSessionService(
@@ -534,9 +573,24 @@ class PlatformMessageNotificationProducerTest {
                 platformInboundRuntimeAccess = FakePlatformInboundRuntimeAccess(identity, inboundHandle),
                 notificationEventSink = { event -> events.update { it + event } },
             )
+            service.observePlatformAccount(identity, inboundHandle.state)
+            service.awaitPlatformAccountVerification(identity, inboundHandle.state, accountId)
             val sink = service.HostPlatformInboundSink(identity, inboundHandle.platformId, inboundHandle.state)
             val ownerMessageId = "notification-owner-$token"
-            val ownerEnvelope = liveEnvelope(ownerMessageId, listOf(AgentMessageSegment.Text("owner private body")))
+            val ownerRoute = MessageRoute(
+                "qq", "private:$ownerId", accountId, ownerId, identity, PlatformMessageScene.PRIVATE,
+            )
+            val ownerEnvelope = PlatformInboundEnvelope(
+                message = AgentMessage(
+                    messageId = ownerMessageId,
+                    origin = ownerRoute,
+                    target = ownerRoute,
+                    segments = listOf(AgentMessageSegment.Text("owner private body")),
+                ),
+                processing = PlatformInboundProcessing.TRIGGER_AGENT,
+                historyVisibility = PlatformHistoryVisibility.PRIVATE,
+                authorship = PlatformMessageAuthorship.OTHER,
+            )
             assertEquals(PlatformInboundResult.Accepted, sink.accept(ownerEnvelope))
             val ownerEventBatch = withTimeout(5_000L) {
                 events.first { list -> list.any { it.origin == PlatformNotificationEventOrigin.LIVE_INBOUND && it.content?.body == "owner private body" } }
@@ -549,23 +603,30 @@ class PlatformMessageNotificationProducerTest {
             assertEquals("owner private body", ownerEvent.content?.body)
 
             val groupMessageId = "notification-group-$token"
+            val groupOrigin = MessageRoute(
+                "qq", "group:$groupId", accountId, memberId, identity, PlatformMessageScene.GROUP,
+            )
             val groupEnvelope = PlatformInboundEnvelope(
                 message = AgentMessage(
                     messageId = groupMessageId,
-                    origin = MessageRoute("qq", "group:group-1:member:member-1", "bot-account", "member-1"),
-                    target = MessageRoute("qq", "group:group-1", "bot-account", "member-1"),
+                    origin = groupOrigin,
+                    target = groupOrigin.copy(actorId = null),
                     segments = listOf(
                         AgentMessageSegment.Text("group message body ".repeat(40)),
+                        AgentMessageSegment.Mention(accountId),
                         AgentMessageSegment.Image(
-                            MediaResourceReference("private-resource-id", "image/png", "private-original-name.png", 12L),
+                            MediaResourceReference("private-resource-id", "image/png", "private-original-name.png", 12L)
+                                .copy(scope = groupOrigin),
                         ),
                         AgentMessageSegment.File(
-                            MediaResourceReference("private-file-resource", "application/pdf", "private-report.pdf", 24L),
+                            MediaResourceReference("private-file-resource", "application/pdf", "private-report.pdf", 24L)
+                                .copy(scope = groupOrigin),
                         ),
                     ),
                 ),
                 processing = PlatformInboundProcessing.TRIGGER_AGENT,
                 historyVisibility = PlatformHistoryVisibility.GROUP_MEMBER,
+                authorship = PlatformMessageAuthorship.OTHER,
             )
             assertEquals(PlatformInboundResult.Accepted, sink.accept(groupEnvelope))
             val groupEventBatch = withTimeout(5_000L) {
@@ -576,8 +637,8 @@ class PlatformMessageNotificationProducerTest {
                 database.platformRouteDao().getInbound(
                     pluginId = "qq",
                     channelId = "qq",
-                    accountId = "bot-account",
-                    conversationId = "group:group-1:member:member-1",
+                    accountId = accountId,
+                    conversationId = groupOrigin.conversationId,
                     messageId = groupMessageId,
                 ),
             )
@@ -587,10 +648,10 @@ class PlatformMessageNotificationProducerTest {
             assertEquals("Group member name", groupEvent.content?.senderName)
             assertTrue(groupEvent.content?.isGroupConversation == true)
             val groupBinding = requireNotNull(database.platformRouteDao().getForSession(groupEvent.sessionId))
-            assertEquals("group:group-1:member:member-1", groupBinding.conversationId)
-            assertEquals("member-1", groupBinding.actorId)
+            assertEquals(platformConversationScopeId(identity, groupOrigin, false), groupBinding.conversationId)
+            assertEquals(memberId, groupBinding.actorId)
             val persistedSegments = database.platformRouteDao().inboundSegments(persistedGroupInbound.id)
-            assertEquals(listOf("TEXT", "IMAGE", "FILE"), persistedSegments.map { it.kind })
+            assertEquals(listOf("TEXT", "STRUCTURED", "IMAGE", "FILE"), persistedSegments.map { it.kind })
             assertTrue(persistedSegments.single { it.kind == "IMAGE" }.privatePath != null)
             assertEquals("IMAGE_READY", persistedSegments.single { it.kind == "IMAGE" }.projectionStatus)
             val expectedAttachmentLabels = listOf(
@@ -614,10 +675,11 @@ class PlatformMessageNotificationProducerTest {
         scopeId: String,
         candidateId: String,
         displayName: String,
+        accountId: String = "bot-account",
     ) = QqObservedCandidateEntity(
         pluginId = "qq",
         channelId = "qq",
-        accountId = "bot-account",
+        accountId = accountId,
         installationInstanceId = identity.instanceId,
         candidateKind = kind,
         scopeId = scopeId,
@@ -692,10 +754,12 @@ class PlatformMessageNotificationProducerTest {
     internal class FakeQqPlatformHandle(
         settings: QqPlatformSettings,
         private val mediaContents: Map<String, ByteArray> = emptyMap(),
+        private val accountId: String = "bot-account",
+        override val capabilities: PlatformCapabilities = PlatformCapabilities(),
     ) : PlatformPluginHandle, QqPlatformSettingsHandle {
         override val platformId: String = "qq"
         private val mutableState = MutableStateFlow(
-            PlatformRuntimeState(phase = PlatformRuntimePhase.CONNECTED, accountId = "bot-account"),
+            PlatformRuntimeState(phase = PlatformRuntimePhase.CONNECTED, accountId = accountId),
         )
         override val state = mutableState.asStateFlow()
         private val mutableSettings = MutableStateFlow(QqPlatformSettingsSnapshot(revision = 1, settings = settings))

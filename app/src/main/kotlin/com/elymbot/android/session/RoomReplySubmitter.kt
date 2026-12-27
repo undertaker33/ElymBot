@@ -29,6 +29,7 @@ import com.elymbot.core.contract.ReplyRejectionCode
 import com.elymbot.core.contract.ReplySubmission
 import com.elymbot.core.contract.ReplySubmissionContext
 import com.elymbot.core.contract.ReplySubmissionResult
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -387,6 +388,30 @@ internal class RoomReplySubmitter(
             if (owner != null) {
                 val binding = routes.getOwnerBinding(owner.pluginId, owner.installationInstanceId, owner.accountId) ?: return false
                 val target = snapshot.targets.singleOrNull() ?: return false
+                if (owner.routeScopeId?.startsWith("legacy:") == false) {
+                    val ownerMessage = owner.normalizedRouteJson?.let { encoded ->
+                        runCatching { AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject) }.getOrNull()
+                    } ?: return false
+                    val installation = ToolInstallationIdentity(owner.pluginId, owner.installationInstanceId)
+                    val origin = ownerMessage.origin
+                    val inboundTarget = ownerMessage.target ?: return false
+                    val messageId = owner.messageId.takeIf(String::isNotBlank) ?: return false
+                    val expectedReference = if (owner.pluginId == QQ_OFFICIAL_PLUGIN_ID) {
+                        MessageReference(inboundTarget, messageId)
+                    } else {
+                        null
+                    }
+                    return binding.ownerBound && binding.pluginId == owner.pluginId &&
+                        binding.installationInstanceId == owner.installationInstanceId &&
+                        binding.channelId == owner.channelId && binding.accountId == owner.accountId &&
+                        binding.conversationId == owner.conversationId && binding.actorId == owner.actorId &&
+                        origin.scene == PlatformMessageScene.PRIVATE && origin.installationIdentity == installation &&
+                        origin.channelId == owner.channelId && origin.conversationId == owner.conversationId &&
+                        origin.accountId == owner.accountId && origin.actorId == owner.actorId &&
+                        ownerMessage.messageId == messageId && inboundTarget == origin &&
+                        target.kind == ReplyDeliveryTargetKind.PLATFORM && target.installationIdentity == installation &&
+                        target.route == inboundTarget && target.reference == expectedReference
+                }
                 val origin = MessageRoute(owner.channelId, owner.conversationId, owner.accountId, owner.actorId)
                 return binding.ownerBound && binding.installationInstanceId == owner.installationInstanceId &&
                     binding.channelId == owner.channelId && binding.accountId == owner.accountId &&

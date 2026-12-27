@@ -29,7 +29,7 @@ internal fun PluginSettingsEntry(
     enabled: Boolean,
     onConfigure: () -> Unit,
 ) {
-    if (pluginId == WechatPluginId || pluginId == BotPluginId) return
+    if (pluginId == WechatPluginId || pluginId == BotPluginId || pluginId == QrBotPluginId) return
     val service = model.service
     val configuration = pluginConfigurationState(model, sessionId, pluginId)
     val platform by remember(service, sessionId, pluginId) {

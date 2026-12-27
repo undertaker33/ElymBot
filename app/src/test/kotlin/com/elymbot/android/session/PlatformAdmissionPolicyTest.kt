@@ -88,6 +88,25 @@ class PlatformAdmissionPolicyTest {
     }
 
     @Test
+    fun openGroupMemberPolicyStillRequiresMentionToTrigger() {
+        val openGroup = rules.copy(
+            privateMode = PlatformPrivateMode.OWNER_ONLY,
+            groupRules = mapOf("group" to PlatformGroupRules(
+                memberIds = null,
+                triggers = setOf(PlatformGroupTrigger.MENTION),
+            )),
+        )
+        val group = route(PlatformMessageScene.GROUP, "unselected-member")
+
+        assertEquals(PlatformAdmissionAction.TRIGGER, platformAdmission(
+            facts, openGroup, message(group, AgentMessageSegment.Mention("account")), PlatformMessageAuthorship.OTHER,
+        ).action)
+        assertEquals(PlatformAdmissionAction.CONTEXT_ONLY, platformAdmission(
+            facts, openGroup, message(group, AgentMessageSegment.Text("ordinary group text")), PlatformMessageAuthorship.OTHER,
+        ).action)
+    }
+
+    @Test
     fun communityContinuationRequiresSameAuthorContentThreadAndConfirmedParent() {
         val route = route(PlatformMessageScene.COMMENT)
         val first = message(route, AgentMessageSegment.Mention("account"))

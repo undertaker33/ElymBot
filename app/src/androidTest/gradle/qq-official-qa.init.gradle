@@ -1,0 +1,27 @@
+import org.gradle.api.GradleException
+
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        def isolatedAppBuild = new File(
+            project.rootProject.projectDir,
+            'build/t04.41-qa41/app-build'
+        ).canonicalFile
+        project.layout.buildDirectory.set(isolatedAppBuild)
+        project.plugins.withId('com.android.application') {
+            def components = project.extensions.findByName('androidComponents')
+            if (components == null) {
+                throw new GradleException('Android Components extension is unavailable for the W10 QA build.')
+            }
+            components.finalizeDsl { android ->
+                if (android.defaultConfig.applicationId != 'com.elymbot.android.alpha') {
+                    throw new GradleException('W10 QA requires the Alpha application ID.')
+                }
+                def debugType = android.buildTypes.findByName('debug')
+                if (debugType == null || debugType.applicationIdSuffix != '.debug') {
+                    throw new GradleException('W10 QA requires the existing Debug suffix before isolation.')
+                }
+                debugType.applicationIdSuffix = '.debug.qa41'
+            }
+        }
+    }
+}

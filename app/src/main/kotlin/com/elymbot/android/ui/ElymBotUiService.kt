@@ -286,6 +286,8 @@ data class PlatformAccountUiState(
     val editingAccountId: String? = accountId,
     val hostingPausedUntil: Long? = null,
     val automaticOwner: Boolean = false,
+    /** Display hint only. It does not indicate a live session or grant authority. */
+    val hasPreviousLogin: Boolean = false,
 ) {
     val supportedAccountTypes: Set<PlatformAccountType> get() = capabilities.accountTypes
 }

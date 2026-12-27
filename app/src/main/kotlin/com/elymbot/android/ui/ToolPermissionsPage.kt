@@ -51,6 +51,7 @@ internal enum class PermissionTarget(val label: Int, val source: ToolPermissionS
     Persona(R.string.tp_persona, ToolPermissionSource.APP_PERSONA),
     Qq(R.string.pa_qq, ToolPermissionSource.PLATFORM_OWNER, QqPluginId),
     Bot(R.string.pa_settings, ToolPermissionSource.PLATFORM_OWNER, BotPluginId),
+    QrBot(R.string.pa_settings, ToolPermissionSource.PLATFORM_OWNER, QrBotPluginId),
     Wechat(R.string.tp_wechat, ToolPermissionSource.PLATFORM_OWNER, WechatPluginId),
     Scheduled(R.string.tp_scheduled, ToolPermissionSource.SCHEDULED),
 }
@@ -61,7 +62,7 @@ private val ToolPermissionCatalogItem.selectionId
 private val PermissionTarget.icon get() = when (this) {
     PermissionTarget.Main, PermissionTarget.Wechat -> R.drawable.elym_chat
     PermissionTarget.Persona -> R.drawable.elym_person
-    PermissionTarget.Bot, PermissionTarget.Qq -> R.drawable.elym_platform
+    PermissionTarget.Bot, PermissionTarget.QrBot, PermissionTarget.Qq -> R.drawable.elym_platform
     PermissionTarget.Scheduled -> R.drawable.elym_clock
 }
 
@@ -204,6 +205,7 @@ internal fun ToolPermissionsPage(
     wechatActive: Boolean = false,
     wechatOnline: Boolean = false,
     botOnline: Boolean = false,
+    qrBotOnline: Boolean = false,
 ) {
     val catalog by catalogFlow.collectAsStateWithLifecycle(null)
     val settings by settingsFlow.collectAsStateWithLifecycle(null)
@@ -235,13 +237,15 @@ internal fun ToolPermissionsPage(
     val qq = page == PermissionTarget.Qq
     val bound = account?.accountId != null && !account.ownerActorId.isNullOrBlank()
     val bot = page == PermissionTarget.Bot
-    val source = if ((qq || bot) && other) ToolPermissionSource.PLATFORM_OTHER else page?.source
+    val qrBot = page == PermissionTarget.QrBot
+    val source = if ((qq || bot || qrBot) && other) ToolPermissionSource.PLATFORM_OTHER else page?.source
     val platformSource = page?.platform?.let(sources::get)
     val sourceReady = model == null || page?.platform == null || platformSource != null &&
         (source != ToolPermissionSource.PLATFORM_OWNER || platformSource.ownerActorId != null)
     val accessible = when (page) {
         PermissionTarget.Qq -> qqActive && qqOnline && sourceReady && (other || bound)
         PermissionTarget.Bot -> botOnline && sourceReady
+        PermissionTarget.QrBot -> qrBotOnline && sourceReady
         PermissionTarget.Wechat -> wechatActive && wechatOnline && sourceReady
         else -> true
     }
@@ -256,7 +260,7 @@ internal fun ToolPermissionsPage(
     }
     fun toolsFor(target: PermissionTarget, origin: ToolPermissionSource) = items.orEmpty().filter { item ->
         if (item.accountScope?.pluginId == QqPluginId && !qqActive) return@filter false
-        if ((target == PermissionTarget.Wechat || target == PermissionTarget.Bot) && item.toolId in qqToolLabels) return@filter false
+        if ((target == PermissionTarget.Wechat || target == PermissionTarget.Bot || target == PermissionTarget.QrBot) && item.toolId in qqToolLabels) return@filter false
         if (item.toolId in webTools) {
             if ("web-search" !in installed.orEmpty() || item.availability == PluginToolAvailability.UNINSTALLED) {
                 return@filter false
@@ -304,8 +308,14 @@ internal fun ToolPermissionsPage(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             PermissionBackButton(enabled = !saving, onClick = goBack)
-            Text(if (bot) platformDisplayName(BotPluginId) else stringResource(page?.label ?: R.string.tp_title),
-                color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(
+                when {
+                    bot -> platformDisplayName(BotPluginId)
+                    qrBot -> platformDisplayName(QrBotPluginId)
+                    else -> stringResource(page?.label ?: R.string.tp_title)
+                },
+                color = Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+            )
         }
         if (tool != null && saved != null) {
             val permission = permissionKey(tool)
@@ -351,21 +361,29 @@ internal fun ToolPermissionsPage(
                                 val connected = when (entry) {
                                     PermissionTarget.Qq -> qqOnline && qqActive
                                     PermissionTarget.Bot -> botOnline
+                                    PermissionTarget.QrBot -> qrBotOnline
                                     PermissionTarget.Wechat -> wechatOnline && wechatActive
                                     else -> null
                                 }
-                                val hasOwner = if (entry == PermissionTarget.Bot) {
-                                    sources[BotPluginId]?.ownerActorId != null
-                                } else bound
+                                val hasOwner = when (entry) {
+                                    PermissionTarget.Bot -> sources[BotPluginId]?.ownerActorId != null
+                                    PermissionTarget.QrBot -> sources[QrBotPluginId]?.ownerActorId != null
+                                    else -> bound
+                                }
                                 val summary = when (entry) {
-                                    PermissionTarget.Bot, PermissionTarget.Qq -> stringResource(R.string.tp_summary,
+                                    PermissionTarget.Bot, PermissionTarget.QrBot, PermissionTarget.Qq -> stringResource(R.string.tp_summary,
                                         if (hasOwner) count(entry.source, R.string.tp_owner_count) else stringResource(R.string.pa_unbound),
                                         count(ToolPermissionSource.PLATFORM_OTHER, R.string.tp_other_count))
                                     PermissionTarget.Wechat -> count(entry.source, R.string.qr_granted)
                                     PermissionTarget.Scheduled -> count(entry.source, R.string.tp_task_count)
                                     else -> count(entry.source, R.string.qr_granted)
                                 }
-                                ListRow(if (entry == PermissionTarget.Bot) platformDisplayName(BotPluginId) else stringResource(entry.label), entry.icon, {
+                                val entryTitle = when (entry) {
+                                    PermissionTarget.Bot -> platformDisplayName(BotPluginId)
+                                    PermissionTarget.QrBot -> platformDisplayName(QrBotPluginId)
+                                    else -> stringResource(entry.label)
+                                }
+                                ListRow(entryTitle, entry.icon, {
                                     other = false
                                     switches = false
                                     target = entry
@@ -387,7 +405,7 @@ internal fun ToolPermissionsPage(
                         stringResource(if (it) R.string.tp_other else R.string.tp_owner)
                     }) { other = it }
                 }
-                if (bot && botOnline) {
+                if ((bot && botOnline) || (qrBot && qrBotOnline)) {
                     RuleTabs(listOf(false, true), other, {
                         stringResource(if (it) R.string.tp_other else R.string.tp_owner)
                     }) { other = it }

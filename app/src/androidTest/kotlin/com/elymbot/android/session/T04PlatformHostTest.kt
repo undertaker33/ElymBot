@@ -7,10 +7,14 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.elymbot.android.data.*
 import com.elymbot.android.ui.PlatformUiActionResult
+import com.elymbot.android.ui.PlatformUiFailure
+import com.elymbot.android.ui.PluginManagementActionResult
+import com.elymbot.android.ui.PluginManagementFailure
 import com.elymbot.android.ui.ChatDisplayPart
 import com.elymbot.android.ui.ChatMediaKind
 import com.elymbot.android.ui.ChatInputPart
 import com.elymbot.android.runtime.media.MediaProcessingLimits
+import com.elymbot.android.runtime.background.PlatformMessageNotificationEvent
 import com.elymbot.android.ui.UiServiceException
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.agent.ReActAgentRuntime
@@ -581,6 +585,898 @@ class T04PlatformHostTest {
             fixture.awaitVerified("654321")
             assertTrue(fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "123456", 1) is PlatformUiActionResult.Rejected)
             assertNull(policies.accountPause(fixture.identity, "654321").pausedUntil)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialAdmissionUsesObservedOwnerAndNeverSendsUnselectedBodiesToModel() = runBlocking {
+        val pluginId = QQ_OFFICIAL_PLUGIN_ID
+        val fixture = Fixture.create(pluginId = pluginId)
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            fixture.awaitVerified("account")
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision, qqOfficialAccountDefaults(), false,
+            ))
+            val routes = fixture.database.platformRouteDao()
+            val previous = requireNotNull(routes.getOwnerBinding(fixture.identity, "account"))
+            routes.markOwnerUnbound(previous.pluginId, previous.installationInstanceId, previous.accountId,
+                previous.autoGrantedPrivatePermission, System.currentTimeMillis())
+
+            fun route(actor: String) = MessageRoute(
+                pluginId, actor, "account", actor, fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            fun inbound(actor: String, id: String, text: String) = fixture.envelope(route(actor), id, text)
+            val sink = fixture.sink()
+            assertTrue(sink.accept(inbound("owner", "before-owner", "UNBOUND_PRIVATE_BODY")) is PlatformInboundResult.Rejected)
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("UNBOUND_PRIVATE_BODY") })
+
+            fixture.handle.replaceObservedDirectory(listOf(
+                PlatformDirectoryEntry("owner", PlatformDirectoryKind.USER, "Owner"),
+                PlatformDirectoryEntry("other", PlatformDirectoryKind.USER, "Other"),
+                PlatformDirectoryEntry("group", PlatformDirectoryKind.GROUP, "Group title"),
+                PlatformDirectoryEntry("member", PlatformDirectoryKind.USER, "Member title", parentId = "group"),
+                PlatformDirectoryEntry("mentioned-member", PlatformDirectoryKind.USER, "Mentioned Member", parentId = "group"),
+                PlatformDirectoryEntry("owner", PlatformDirectoryKind.USER, "Owner in group", parentId = "group"),
+                PlatformDirectoryEntry("outsider", PlatformDirectoryKind.USER, "Unselected member", parentId = "group"),
+            ))
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", "owner"))
+            fixture.awaitAccount(inbound("owner", "after-owner", "SELECTED_OWNER_BODY"), sink)
+            fixture.awaitRequest("SELECTED_OWNER_BODY")
+            val privateNotification = fixture.awaitNotification(predicate = {
+                it.content?.body?.contains("SELECTED_OWNER_BODY") == true
+            })
+            val privateContent = requireNotNull(privateNotification.content)
+            assertEquals("Owner", privateContent.conversationName)
+            assertEquals("Owner", privateContent.senderName)
+            assertFalse(privateContent.isGroupConversation)
+            assertEquals(1, fixture.notificationEvents.count { it.content?.body?.contains("SELECTED_OWNER_BODY") == true })
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(inbound("owner", "after-owner", "SELECTED_OWNER_BODY")))
+            assertEquals(1, fixture.notificationEvents.count { it.content?.body?.contains("SELECTED_OWNER_BODY") == true })
+            assertTrue(sink.accept(inbound("other", "not-owner", "UNSELECTED_OWNER_BODY")) is PlatformInboundResult.Rejected)
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("UNSELECTED_OWNER_BODY") })
+
+            val policy = requireNotNull(policies.read(fixture.identity, "account"))
+            val allowlist = policy.settings.copy(rules = policy.settings.rules.copy(
+                privateMode = PlatformPrivateMode.ALLOWLIST,
+                privateUsers = setOf("other"),
+                groupRules = mapOf("group" to PlatformGroupRules(
+                    memberIds = setOf("member", "owner"),
+                    triggers = setOf(PlatformGroupTrigger.MENTION),
+                )),
+            ))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", policy.revision, allowlist, false,
+            ))
+            fun groupInbound(
+                groupId: String,
+                actorId: String,
+                messageId: String,
+                body: String,
+                includeOtherMention: Boolean = false,
+                includeBotMention: Boolean = true,
+            ) = PlatformInboundEnvelope(
+                AgentMessage(
+                    messageId,
+                    origin = MessageRoute(pluginId, groupId, "account", actorId, fixture.identity, PlatformMessageScene.GROUP),
+                    segments = buildList {
+                        if (body.isNotBlank()) add(AgentMessageSegment.Text(body))
+                        if (includeBotMention) add(AgentMessageSegment.Mention("account", "Visible Bot"))
+                        if (includeOtherMention) add(AgentMessageSegment.Mention("mentioned-member", "Mentioned Member"))
+                    },
+                ),
+                PlatformInboundProcessing.TRIGGER_AGENT,
+                PlatformHistoryVisibility.GROUP_MEMBER,
+                PlatformMessageAuthorship.OTHER,
+            )
+            val contextOnlyGroupMessage = groupInbound(
+                "group", "member", "authorized-group-without-at", "GROUP_CONTEXT_ONLY_BODY", includeBotMention = false,
+            )
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(contextOnlyGroupMessage))
+            val contextOnlyScope = platformConversationScopeId(fixture.identity, contextOnlyGroupMessage.message.origin, false)
+            val contextOnlyInbox = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                pluginId, fixture.identity.instanceId, contextOnlyScope, "authorized-group-without-at",
+            ))
+            assertEquals(PlatformInboundProcessing.CONTEXT_ONLY.name, contextOnlyInbox.processing)
+            assertEquals("STORED_CONTEXT", contextOnlyInbox.status)
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("GROUP_CONTEXT_ONLY_BODY") })
+            assertTrue(fixture.notificationEvents.none { it.content?.body?.contains("GROUP_CONTEXT_ONLY_BODY") == true })
+            assertTrue(sink.accept(groupInbound("unknown-group", "member", "unknown-group-at", "UNAUTHORIZED_GROUP_BODY")) is
+                PlatformInboundResult.Rejected)
+            assertTrue(sink.accept(groupInbound("group", "outsider", "unselected-member-at", "UNAUTHORIZED_MEMBER_BODY")) is
+                PlatformInboundResult.Rejected)
+            val authorizedGroup = groupInbound(
+                "group", "member", "authorized-group-at", "AUTHORIZED_GROUP_BODY", includeOtherMention = true,
+            )
+            fixture.awaitAccount(authorizedGroup, sink)
+            val authorizedGroupRequest = fixture.awaitRequest("AUTHORIZED_GROUP_BODY")
+            val authorizedGroupModelText = authorizedGroupRequest.messages.last { it.role == ModelRole.USER }
+                .content.filterIsInstance<ModelContentPart.Text>().joinToString("") { it.value }
+            assertTrue(authorizedGroupModelText.contains("@Visible Bot"))
+            assertTrue(authorizedGroupModelText.contains("[Mention mentioned-member (Mentioned Member)]"))
+            assertFalse(authorizedGroupModelText.contains("account"))
+            val groupNotification = fixture.awaitNotification(predicate = {
+                it.content?.body?.contains("AUTHORIZED_GROUP_BODY") == true
+            })
+            val groupContent = requireNotNull(groupNotification.content)
+            assertEquals("Group title", groupContent.conversationName)
+            assertEquals("Member title", groupContent.senderName)
+            assertTrue(groupContent.isGroupConversation)
+            assertEquals(1, fixture.notificationEvents.count { it.content?.body?.contains("AUTHORIZED_GROUP_BODY") == true })
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(authorizedGroup))
+            assertEquals(1, fixture.notificationEvents.count { it.content?.body?.contains("AUTHORIZED_GROUP_BODY") == true })
+            val groupScope = platformConversationScopeId(fixture.identity, authorizedGroup.message.origin, false)
+            val groupInbox = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                pluginId, fixture.identity.instanceId, groupScope, "authorized-group-at",
+            ))
+            assertNotEquals("main", groupInbox.sessionId)
+            val storedGroupMentions = fixture.database.platformRouteDao().inboundSegments(groupInbox.id)
+                .filter { it.kind == "STRUCTURED" }
+                .mapNotNull { row -> row.textValue?.let { AgentMessageJson.decodeSegment(Json.parseToJsonElement(it).jsonObject) } }
+                .filterIsInstance<AgentMessageSegment.Mention>()
+            assertTrue(storedGroupMentions.any { !it.all && it.accountId == "account" })
+
+            fixture.awaitStage("group message turn completed") {
+                fixture.database.turnDao().observeForSession(groupInbox.sessionId).first().any { it.status == "COMPLETED" }
+            }
+            val beforeMentionOnly = fixture.gateway.requests.size
+            fixture.awaitAccount(groupInbound("group", "member", "authorized-mention-only", ""), sink)
+            fixture.awaitStage("mention-only model input") {
+                fixture.gateway.requests.drop(beforeMentionOnly).any { request ->
+                    request.messages.lastOrNull { it.role == ModelRole.USER }?.content
+                        ?.filterIsInstance<ModelContentPart.Text>()?.joinToString("") { it.value }
+                        ?.contains("@Visible Bot") == true
+                }
+            }
+            val mentionOnlyRequest = fixture.gateway.requests.drop(beforeMentionOnly)
+                .last { request -> request.messages.lastOrNull { it.role == ModelRole.USER }?.content
+                    ?.filterIsInstance<ModelContentPart.Text>()?.joinToString("") { it.value }
+                    ?.contains("@Visible Bot") == true }
+            val userMessages = mentionOnlyRequest.messages.filter { it.role == ModelRole.USER }
+            val mentionOnlyText = userMessages.last().content.filterIsInstance<ModelContentPart.Text>()
+                .joinToString("") { it.value }
+            val userHistoryText = userMessages.flatMap { message ->
+                message.content.filterIsInstance<ModelContentPart.Text>().map { it.value }
+            }.joinToString("\n")
+            assertTrue(mentionOnlyText.isNotBlank())
+            assertFalse(userHistoryText.contains("account"))
+            assertTrue(userHistoryText.contains("AUTHORIZED_GROUP_BODY"))
+            assertTrue(userHistoryText.contains("[Mention mentioned-member (Mentioned Member)]"))
+
+            val authorizedOwnerGroup = groupInbound("group", "owner", "authorized-owner-group-at", "AUTHORIZED_OWNER_GROUP_BODY")
+            fixture.awaitAccount(authorizedOwnerGroup, sink)
+            fixture.awaitRequest("AUTHORIZED_OWNER_GROUP_BODY")
+            val ownerGroupScope = platformConversationScopeId(fixture.identity, authorizedOwnerGroup.message.origin, false)
+            val ownerGroupInbox = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                pluginId, fixture.identity.instanceId, ownerGroupScope, "authorized-owner-group-at",
+            ))
+            assertNotEquals("main", ownerGroupInbox.sessionId)
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("UNAUTHORIZED_GROUP_BODY") })
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("UNAUTHORIZED_MEMBER_BODY") })
+            val saved = requireNotNull(policies.read(fixture.identity, "account"))
+            assertTrue(fixture.service.savePlatformAccountSettings("main", fixture.identity, "account", saved.revision,
+                saved.settings.copy(rules = saved.settings.rules.copy(privateUsers = setOf("invented"))), false) is
+                PlatformUiActionResult.Rejected)
+            fixture.handle.replaceObservedDirectory(emptyList())
+            val unchanged = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", unchanged.revision,
+                unchanged.settings.copy(rules = unchanged.settings.rules.copy(privateUsers = emptySet())), false,
+            ))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialGroupMemberPolicySavesObservedScopeAndAllowsNullMemberIds() = runBlocking {
+        val fixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            fixture.awaitVerified("account")
+            fixture.handle.replaceObservedDirectory(listOf(
+                PlatformDirectoryEntry("group", PlatformDirectoryKind.GROUP, "Group"),
+                PlatformDirectoryEntry("other-group", PlatformDirectoryKind.GROUP, "Other group"),
+                PlatformDirectoryEntry("member", PlatformDirectoryKind.USER, "Member", parentId = "group"),
+                PlatformDirectoryEntry("other-member", PlatformDirectoryKind.USER, "Other member", parentId = "other-group"),
+            ))
+            val initial = requireNotNull(policies.read(fixture.identity, "account"))
+            val officialDefaults = qqOfficialAccountDefaults()
+            val allMembers = officialDefaults.copy(rules = officialDefaults.rules.copy(
+                groupRules = mapOf("group" to PlatformGroupRules(
+                    memberIds = null,
+                    triggers = setOf(PlatformGroupTrigger.MENTION),
+                )),
+            ))
+            val firstSave = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", initial.revision, allMembers, false,
+            )
+            assertEquals("save official defaults with an observed all-member group", PlatformUiActionResult.Completed, firstSave)
+
+            val opened = requireNotNull(policies.read(fixture.identity, "account"))
+            val unobservedGroup = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", opened.revision,
+                opened.settings.copy(rules = opened.settings.rules.copy(
+                    groupRules = opened.settings.rules.groupRules + ("unobserved" to PlatformGroupRules(
+                        memberIds = null,
+                        triggers = setOf(PlatformGroupTrigger.MENTION),
+                    )),
+                )), false,
+            )
+            assertEquals("reject an unobserved new group",
+                PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict), unobservedGroup)
+
+            val selectedBase = requireNotNull(policies.read(fixture.identity, "account"))
+            val selected = selectedBase.settings.copy(rules = selectedBase.settings.rules.copy(
+                groupRules = mapOf("group" to PlatformGroupRules(
+                    memberIds = setOf("member"),
+                    triggers = setOf(PlatformGroupTrigger.MENTION),
+                )),
+            ))
+            val selectObservedMember = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", selectedBase.revision, selected, false,
+            )
+            assertEquals("select a member observed in this group", PlatformUiActionResult.Completed, selectObservedMember)
+            val selectedPolicy = requireNotNull(policies.read(fixture.identity, "account"))
+            val crossGroupMember = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", selectedPolicy.revision,
+                selectedPolicy.settings.copy(rules = selectedPolicy.settings.rules.copy(
+                    groupRules = mapOf("group" to PlatformGroupRules(
+                        memberIds = setOf("other-member"),
+                        triggers = setOf(PlatformGroupTrigger.MENTION),
+                    )),
+                )), false,
+            )
+            assertEquals("reject a member observed only in another group",
+                PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict), crossGroupMember)
+
+            val beforeDisable = requireNotNull(policies.read(fixture.identity, "account"))
+            val disableGroup = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", beforeDisable.revision,
+                beforeDisable.settings.copy(rules = beforeDisable.settings.rules.copy(
+                    groupRules = mapOf("group" to beforeDisable.settings.rules.groupRules.getValue("group").copy(enabled = false)),
+                )), false,
+            )
+            assertEquals("disable an existing group while preserving its member selection", PlatformUiActionResult.Completed, disableGroup)
+            fixture.handle.replaceObservedDirectory(emptyList())
+            val disabled = requireNotNull(policies.read(fixture.identity, "account"))
+            val enableWithoutObservedGroup = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", disabled.revision,
+                disabled.settings.copy(rules = disabled.settings.rules.copy(
+                    groupRules = mapOf("group" to disabled.settings.rules.groupRules.getValue("group").copy(enabled = true)),
+                )), false,
+            )
+            assertEquals("reject re-enabling a group absent from the current directory",
+                PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict), enableWithoutObservedGroup)
+
+            fixture.handle.replaceObservedDirectory(listOf(
+                PlatformDirectoryEntry("group", PlatformDirectoryKind.GROUP, "Group"),
+            ))
+            val beforeReEnable = requireNotNull(policies.read(fixture.identity, "account"))
+            val reEnableExistingMember = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", beforeReEnable.revision,
+                beforeReEnable.settings.copy(rules = beforeReEnable.settings.rules.copy(
+                    groupRules = mapOf("group" to beforeReEnable.settings.rules.groupRules.getValue("group").copy(enabled = true)),
+                )), false,
+            )
+            assertEquals("re-enable an observed group while retaining its prior member selection",
+                PlatformUiActionResult.Completed, reEnableExistingMember)
+
+            val beforeNewMember = requireNotNull(policies.read(fixture.identity, "account"))
+            val addUnobservedMember = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", beforeNewMember.revision,
+                beforeNewMember.settings.copy(rules = beforeNewMember.settings.rules.copy(
+                    groupRules = mapOf("group" to beforeNewMember.settings.rules.groupRules.getValue("group").copy(
+                        memberIds = setOf("member", "new-member"),
+                    )),
+                )), false,
+            )
+            assertEquals("reject a newly selected member absent from the current directory",
+                PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict), addUnobservedMember)
+            fixture.handle.replaceObservedDirectory(listOf(
+                PlatformDirectoryEntry("group", PlatformDirectoryKind.GROUP, "Group"),
+                PlatformDirectoryEntry("new-member", PlatformDirectoryKind.USER, "New member", parentId = "group"),
+            ))
+            val beforeObservedMember = requireNotNull(policies.read(fixture.identity, "account"))
+            val addObservedMember = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", beforeObservedMember.revision,
+                beforeObservedMember.settings.copy(rules = beforeObservedMember.settings.rules.copy(
+                    groupRules = mapOf("group" to beforeObservedMember.settings.rules.groupRules.getValue("group").copy(
+                        memberIds = setOf("member", "new-member"),
+                    )),
+                )), false,
+            )
+            assertEquals("add a member after observing it in the target group", PlatformUiActionResult.Completed, addObservedMember)
+
+            fixture.handle.replaceObservedDirectory(emptyList())
+            val beforeClear = requireNotNull(policies.read(fixture.identity, "account"))
+            val clearSelection = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", beforeClear.revision,
+                beforeClear.settings.copy(rules = beforeClear.settings.rules.copy(
+                    groupRules = mapOf("group" to beforeClear.settings.rules.groupRules.getValue("group").copy(memberIds = null)),
+                )), false,
+            )
+            assertEquals("clear member restriction with an unavailable directory", PlatformUiActionResult.Completed, clearSelection)
+            val beforeEmpty = requireNotNull(policies.read(fixture.identity, "account"))
+            val selectEmptyMemberSet = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", beforeEmpty.revision,
+                beforeEmpty.settings.copy(rules = beforeEmpty.settings.rules.copy(
+                    groupRules = mapOf("group" to beforeEmpty.settings.rules.groupRules.getValue("group").copy(memberIds = emptySet())),
+                )), false,
+            )
+            assertEquals("save an empty member allowlist", PlatformUiActionResult.Completed, selectEmptyMemberSet)
+            val beforeClose = requireNotNull(policies.read(fixture.identity, "account"))
+            val closeGroup = fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", beforeClose.revision,
+                beforeClose.settings.copy(rules = beforeClose.settings.rules.copy(
+                    groupRules = mapOf("group" to beforeClose.settings.rules.groupRules.getValue("group").copy(
+                        enabled = false, memberIds = null,
+                    )),
+                )), false,
+            )
+            assertEquals("disable the group and clear its member restriction", PlatformUiActionResult.Completed, closeGroup)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialAuthorizationMapsStableInstallationToOnlyItsCurrentRuntimeIdentity() = runBlocking {
+        val pluginId = QQ_OFFICIAL_PLUGIN_ID
+        val fixture = Fixture.create(pluginId = pluginId)
+        try {
+            val stable = fixture.identity
+            val runtime = ToolInstallationIdentity(pluginId, "current-runtime-instance")
+            fixture.access.stableMapping = stable
+            fixture.access.active = runtime
+            fixture.restart()
+            fixture.awaitVerified("account")
+
+            val route = MessageRoute(pluginId, "private:owner", "account", "owner", stable, PlatformMessageScene.PRIVATE)
+            val envelope = fixture.envelope(route, "stable-runtime-positive", "STABLE_RUNTIME_POSITIVE")
+            val currentSink = fixture.sink()
+            assertEquals(PlatformInboundResult.Accepted, currentSink.accept(envelope))
+            fixture.awaitRequest("STABLE_RUNTIME_POSITIVE")
+            val scopeId = platformConversationScopeId(stable, route, false)
+            val stored = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                pluginId, stable.instanceId, scopeId, "stable-runtime-positive",
+            ))
+            assertEquals(stable.instanceId, stored.installationInstanceId)
+
+            val staleRuntime = ToolInstallationIdentity(pluginId, "old-runtime-instance")
+            val staleSink = fixture.service.HostPlatformInboundSink(
+                staleRuntime, pluginId, fixture.handle.state, fixture.handle,
+            )
+            assertTrue(staleSink.accept(fixture.envelope(route, "old-runtime-negative", "OLD_RUNTIME_REJECTED")) is
+                PlatformInboundResult.Rejected)
+
+            val oldInstallation = ToolInstallationIdentity(pluginId, "old-installation-id")
+            val oldRoute = route.copy(installationIdentity = oldInstallation)
+            assertTrue(currentSink.accept(fixture.envelope(oldRoute, "old-installation-negative", "OLD_INSTALLATION_REJECTED")) is
+                PlatformInboundResult.Rejected)
+            assertTrue(fixture.gateway.requests.none { request ->
+                request.messages.toString().contains("OLD_RUNTIME_REJECTED") ||
+                    request.messages.toString().contains("OLD_INSTALLATION_REJECTED")
+            })
+            assertNull(fixture.database.platformRouteDao().scopedInbound(
+                pluginId, stable.instanceId, scopeId, "old-runtime-negative",
+            ))
+            assertNull(fixture.database.platformRouteDao().scopedInbound(
+                pluginId, oldInstallation.instanceId, platformConversationScopeId(oldInstallation, oldRoute, false),
+                "old-installation-negative",
+            ))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialPrivateAndGroupRepliesUseTheirOwnInboundMessageContexts() = runBlocking {
+        val fixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            fixture.configureQqOfficialReplyRoutes()
+            val privateRoute = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            fixture.gateway.replyArguments = """{"messages":[{"text":"private passive response"}]}"""
+            fixture.awaitAccount(fixture.envelope(privateRoute, "private-raw-message-id", "PRIVATE_CONTEXT_TRIGGER"), fixture.sink())
+            fixture.awaitRequest("PRIVATE_CONTEXT_TRIGGER")
+            fixture.awaitDelivery("private passive response", ReplyDeliveryStatus.DELIVERED.name)
+            val privateContext = fixture.handle.contexts.single()
+            assertEquals("private-raw-message-id", privateContext.second)
+            assertEquals(privateRoute, privateContext.first.target)
+            assertEquals(1, fixture.handle.sent.size)
+
+            val privateInbox = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                QQ_OFFICIAL_PLUGIN_ID,
+                fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, privateRoute, false),
+                "private-raw-message-id",
+            ))
+            val manualReference = withTimeout(15_000) {
+                fixture.service.manualReplyTarget(privateInbox.sessionId, privateInbox.id).first { it != null }
+            }
+            assertNotNull(manualReference)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(
+                privateInbox.sessionId, privateInbox.id, requireNotNull(manualReference), "manual passive response",
+            ))
+            fixture.awaitDelivery("manual passive response", ReplyDeliveryStatus.DELIVERED.name)
+            assertEquals("private-raw-message-id", fixture.handle.contexts.last().second)
+            assertEquals(2, fixture.handle.sent.size)
+
+            val groupRoute = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "300003", "account", "400004", fixture.identity, PlatformMessageScene.GROUP,
+            )
+            val groupEnvelope = PlatformInboundEnvelope(
+                message = AgentMessage(
+                    messageId = "group-raw-message-id",
+                    origin = groupRoute,
+                    target = groupRoute.copy(actorId = null),
+                    segments = listOf(AgentMessageSegment.Text("GROUP_CONTEXT_TRIGGER"), AgentMessageSegment.Mention("account")),
+                ),
+                processing = PlatformInboundProcessing.TRIGGER_AGENT,
+                historyVisibility = PlatformHistoryVisibility.GROUP_MEMBER,
+                authorship = PlatformMessageAuthorship.OTHER,
+            )
+            fixture.gateway.replyArguments = """{"messages":[{"text":"group passive response"}]}"""
+            fixture.awaitAccount(groupEnvelope, fixture.sink())
+            fixture.awaitRequest("GROUP_CONTEXT_TRIGGER")
+            fixture.awaitDelivery("group passive response", ReplyDeliveryStatus.DELIVERED.name)
+            val groupContext = fixture.handle.contexts.single { it.second == "group-raw-message-id" }
+            assertEquals(groupRoute.copy(actorId = null), groupContext.first.target)
+            assertEquals(3, fixture.handle.sent.size)
+            val groupScope = platformConversationScopeId(fixture.identity, groupRoute, false)
+            val groupInbox = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                QQ_OFFICIAL_PLUGIN_ID, fixture.identity.instanceId, groupScope, "group-raw-message-id",
+            ))
+            assertNotEquals("main", groupInbox.sessionId)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialExpiredPassiveContextDoesNotFallBackToActiveSend() = runBlocking {
+        val fixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            fixture.configureQqOfficialReplyRoutes()
+            fixture.handle.unavailableContextMessageIds += "expired-raw-message-id"
+            fixture.gateway.replyArguments = """{"messages":[{"text":"expired passive response"}]}"""
+            val route = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            fixture.awaitAccount(fixture.envelope(route, "expired-raw-message-id", "EXPIRED_CONTEXT_TRIGGER"), fixture.sink())
+            fixture.awaitRequest("EXPIRED_CONTEXT_TRIGGER")
+            fixture.awaitDelivery("expired passive response", ReplyDeliveryStatus.FAILED.name)
+            assertEquals(listOf("expired-raw-message-id"), fixture.handle.contexts.map { it.second })
+            assertTrue(fixture.handle.sent.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialManualReplyUsesTheOriginalContextForPausedContextOnlySource() = runBlocking {
+        val fixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            fixture.configureQqOfficialReplyRoutes()
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "account", 8))
+            val route = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            fixture.awaitAccount(fixture.envelope(route, "paused-manual-raw-id", "PAUSED_MANUAL_SOURCE"), fixture.sink())
+            val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                QQ_OFFICIAL_PLUGIN_ID,
+                fixture.identity.instanceId,
+                platformConversationScopeId(fixture.identity, route, false),
+                "paused-manual-raw-id",
+            ))
+            assertEquals(PlatformInboundProcessing.CONTEXT_ONLY.name, source.processing)
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("PAUSED_MANUAL_SOURCE") })
+            val reference = withTimeout(15_000) {
+                fixture.service.manualReplyTarget(source.sessionId, source.id).first { it != null }
+            }
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(
+                source.sessionId, source.id, requireNotNull(reference), "manual paused passive response",
+            ))
+            fixture.awaitDelivery("manual paused passive response", ReplyDeliveryStatus.DELIVERED.name)
+            assertEquals(listOf("paused-manual-raw-id"), fixture.handle.contexts.map { it.second })
+            assertEquals(1, fixture.handle.sent.size)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialMainSessionOwnerTakeoverRepliesWithResumeMessageContext() = runBlocking {
+        val fixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            fixture.configureQqOfficialReplyRoutes()
+            fixture.gateway.holdMarker = "QQ_OFFICIAL_APP_TURN"
+            fixture.service.send("main", "QQ_OFFICIAL_APP_TURN", null)
+            fixture.awaitRequest("QQ_OFFICIAL_APP_TURN", "App turn before owner takeover")
+            fixture.awaitStage("App turn can pause") { fixture.service.conversation("main").first().canPauseTurn }
+            fixture.service.pauseTurn("main")
+            fixture.awaitStage("App turn is paused") { fixture.service.conversation("main").first().canResumeTurn }
+            val paused = requireNotNull(fixture.database.turnDao().latest("main"))
+            fixture.gateway.release.complete(Unit)
+
+            val route = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            fixture.awaitAccount(fixture.envelope(route, "owner-resume-raw-message-id", "继续"), fixture.sink())
+            val takeover = withTimeout(15_000) {
+                var current: PlatformInboundInboxEntity? = null
+                while (current == null) {
+                    current = fixture.database.platformRouteDao().activeOwnerTakeover(
+                        "main", paused.sequence, paused.executionId, paused.attemptId,
+                    )
+                    if (current == null) delay(20)
+                }
+                current
+            }
+            val takeoverSource = requireNotNull(takeover)
+            assertEquals("owner-resume-raw-message-id", takeoverSource.messageId)
+            val recoveredSource = fixture.database.platformRouteDao().ownerTakeoverForControl(
+                "main", paused.sequence, paused.executionId, paused.attemptId, takeoverSource.id,
+            )
+            assertEquals(takeoverSource.id, recoveredSource?.id)
+            val reply = fixture.awaitDelivery("fixture response", ReplyDeliveryStatus.DELIVERED.name)
+            fixture.awaitStage("owner takeover turn completes") {
+                fixture.database.turnDao().get("main", paused.sequence)?.status == "COMPLETED"
+            }
+            val sent = fixture.handle.contexts.single()
+            assertEquals("owner-resume-raw-message-id", sent.second)
+            assertEquals(route, sent.first.target)
+            assertNull(sent.first.reference)
+            assertEquals(1, fixture.handle.sent.size)
+            val deliveries = fixture.database.replyDeliveryDao().forMessage(reply.first)
+            assertEquals(1, deliveries.count { it.targetKind == ReplyDeliveryTargetKind.PLATFORM.name })
+            assertTrue(deliveries.single { it.targetKind == ReplyDeliveryTargetKind.PLATFORM.name }
+                .status == ReplyDeliveryStatus.DELIVERED.name)
+        } finally {
+            fixture.gateway.release.complete(Unit)
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialMissingContextFailsClosedWithInternalFailure() = runBlocking {
+        val missingFixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            missingFixture.configureQqOfficialReplyRoutes()
+            missingFixture.gateway.holdMarker = "LOST_CONTEXT_TRIGGER"
+            missingFixture.gateway.replyArguments = """{"messages":[{"text":"must not send without context"}]}"""
+            val route = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", missingFixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            missingFixture.awaitAccount(
+                missingFixture.envelope(route, "lost-raw-message-id", "LOST_CONTEXT_TRIGGER"), missingFixture.sink(),
+            )
+            missingFixture.awaitRequest("LOST_CONTEXT_TRIGGER")
+            val source = requireNotNull(missingFixture.database.platformRouteDao().scopedInbound(
+                QQ_OFFICIAL_PLUGIN_ID,
+                missingFixture.identity.instanceId,
+                platformConversationScopeId(missingFixture.identity, route, false),
+                "lost-raw-message-id",
+            ))
+            val turnSequence = requireNotNull(source.turnSequence)
+            missingFixture.database.openHelper.writableDatabase.execSQL(
+                "DELETE FROM platform_inbound_inbox WHERE id = ?", arrayOf(source.id),
+            )
+            missingFixture.gateway.release.complete(Unit)
+            missingFixture.awaitQqOfficialInternalFailure(turnSequence, "accepted source was removed")
+            assertEquals(0, missingFixture.platformDeliveryCount(turnSequence))
+            assertTrue(missingFixture.handle.contexts.isEmpty())
+            assertTrue(missingFixture.handle.sent.isEmpty())
+        } finally {
+            missingFixture.gateway.release.complete(Unit)
+            missingFixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialChangedInstallationContextFailsClosedWithInternalFailure() = runBlocking {
+        val changedFixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            changedFixture.configureQqOfficialReplyRoutes()
+            changedFixture.gateway.holdMarker = "CHANGED_INSTALLATION_TRIGGER"
+            changedFixture.gateway.replyArguments = """{"messages":[{"text":"must not send on another installation"}]}"""
+            val route = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", changedFixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            changedFixture.awaitAccount(
+                changedFixture.envelope(route, "changed-installation-raw-id", "CHANGED_INSTALLATION_TRIGGER"), changedFixture.sink(),
+            )
+            changedFixture.awaitRequest("CHANGED_INSTALLATION_TRIGGER")
+            val turnSequence = requireNotNull(changedFixture.database.turnDao().latest("main")).sequence
+            changedFixture.access.active = ToolInstallationIdentity(QQ_OFFICIAL_PLUGIN_ID, "replacement-installation")
+            changedFixture.gateway.release.complete(Unit)
+            changedFixture.awaitQqOfficialInternalFailure(turnSequence, "active installation changed")
+            assertEquals(0, changedFixture.platformDeliveryCount(turnSequence))
+            assertTrue(changedFixture.handle.contexts.isEmpty())
+            assertTrue(changedFixture.handle.sent.isEmpty())
+        } finally {
+            changedFixture.gateway.release.complete(Unit)
+            changedFixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialAccountPauseIsIsolatedByPluginInstallationAndAccount() = runBlocking {
+        val pluginId = QQ_OFFICIAL_PLUGIN_ID
+        val fixture = Fixture.create(pluginId = pluginId, materialHistory = true)
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            policies.save(fixture.identity, "", null, qqOfficialAccountDefaults())
+            fixture.awaitVerified("account")
+
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "account", 8))
+            val firstUntil = requireNotNull(policies.accountPause(fixture.identity, "account").pausedUntil)
+            assertTrue(firstUntil > System.currentTimeMillis())
+            assertEquals(firstUntil, fixture.service.platformAccountSettings("main", pluginId)
+                .first { it?.accountId == "account" }?.hostingPausedUntil)
+            val pausedRoute = MessageRoute(
+                pluginId, "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            val pausedMessage = fixture.envelope(pausedRoute, "paused-account-message", "OFFICIAL_PAUSED_BODY")
+            assertEquals(PlatformInboundResult.Accepted, fixture.sink().accept(pausedMessage))
+            val pausedScope = platformConversationScopeId(fixture.identity, pausedRoute, false)
+            val pausedInbox = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                pluginId, fixture.identity.instanceId, pausedScope, "paused-account-message",
+            ))
+            assertEquals("CONTEXT_ONLY", pausedInbox.processing)
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("OFFICIAL_PAUSED_BODY") })
+
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.stopPlatform("main", pluginId))
+            val stopped = withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first {
+                    it?.runtime?.phase == PlatformRuntimePhase.STOPPED && it.editingAccountId == "account"
+                }
+            }
+            assertEquals(firstUntil, stopped?.hostingPausedUntil)
+
+            val napcat = ToolInstallationIdentity("qq", fixture.identity.instanceId)
+            val replacement = ToolInstallationIdentity(pluginId, "replacement-installation")
+            assertNull(policies.accountPause(napcat, "account").pausedUntil)
+            assertNull(policies.accountPause(replacement, "account").pausedUntil)
+            assertNull(policies.accountPause(fixture.identity, "other-account").pausedUntil)
+
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "other-account")
+            fixture.awaitVerified("other-account")
+            withTimeout(15_000) {
+                while (policies.read(fixture.identity, "other-account") == null) delay(20)
+            }
+            assertNull(fixture.service.platformAccountSettings("main", pluginId)
+                .first { it?.accountId == "other-account" }?.hostingPausedUntil)
+            assertTrue(fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "account", 1) is
+                PlatformUiActionResult.Rejected)
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "other-account", 2))
+            val otherUntil = requireNotNull(policies.accountPause(fixture.identity, "other-account").pausedUntil)
+            assertTrue(otherUntil > System.currentTimeMillis())
+            assertFalse(otherUntil == firstUntil)
+            assertEquals(firstUntil, policies.accountPause(fixture.identity, "account").pausedUntil)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialExplicitLogoutRetiresOwnerPermissionsAndAccountPause() = runBlocking {
+        val pluginId = QQ_OFFICIAL_PLUGIN_ID
+        val fixture = Fixture.create(pluginId = pluginId, checkToolAccess = true, materialHistory = true)
+        try {
+            val permissions = requireNotNull(fixture.permissions)
+            val scope = ToolPermissionAccountScope(pluginId, fixture.identity.instanceId, "account")
+            val ownerPermission = ToolPermissionKey("qq_official_user_info", ToolPermissionSource.PLATFORM_OWNER, scope)
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            policies.save(fixture.identity, "", null, qqOfficialAccountDefaults())
+            fixture.awaitVerified("account")
+            fixture.handle.replaceObservedDirectory(listOf(
+                PlatformDirectoryEntry("owner", PlatformDirectoryKind.USER, "Owner"),
+            ))
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", "owner"))
+            permissions.set(ownerPermission, ToolPermissionLevel.ALLOW, PluginToolAccess.ACCOUNT_READ)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(ownerPermission, PluginToolAccess.ACCOUNT_READ))
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.setPlatformAccountHostingPause("main", fixture.identity, "account", 5))
+            assertTrue(withTimeout(15_000) {
+                requireNotNull(fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.accountId == "account" && it.hasPreviousLogin
+                }).hasPreviousLogin
+            })
+
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.logoutPlatform("main", pluginId))
+            assertEquals(ToolPermissionLevel.DENY, permissions.effective(ownerPermission, PluginToolAccess.ACCOUNT_READ))
+            assertFalse(requireNotNull(fixture.database.platformRouteDao().getOwnerBinding(fixture.identity, "account")).ownerBound)
+            assertTrue(policies.accountPause(fixture.identity, "account").pausedUntil == null)
+            assertEquals(qqOfficialAccountDefaults(), requireNotNull(policies.read(fixture.identity, "account")).settings)
+
+            withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.runtime.phase == PlatformRuntimePhase.STOPPED &&
+                        it.accountId == null && it.editingAccountId == null && !it.hasPreviousLogin
+                }
+            }
+
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account")
+            fixture.handle.replaceObservedDirectory(emptyList())
+            fixture.awaitVerified("account")
+            val live = withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.accountId == "account" && it.hasPreviousLogin
+                }
+            }
+            assertTrue(live?.hasPreviousLogin == true)
+            assertNull(live?.ownerActorId)
+            assertEquals(PlatformPrivateMode.OWNER_ONLY, live?.policy?.settings?.rules?.privateMode)
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "account", "owner") is
+                PlatformUiActionResult.Rejected)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialPreviousLoginHintIsVerifiedScopedAndDoesNotChangePermissions() = runBlocking {
+        val pluginId = QQ_OFFICIAL_PLUGIN_ID
+        val fixture = Fixture.create(
+            checkToolAccess = true,
+            pluginId = pluginId,
+            materialHistory = true,
+            initialRuntimeState = PlatformRuntimeState(PlatformRuntimePhase.STOPPED),
+        )
+        try {
+            val permissions = requireNotNull(fixture.permissions)
+            val appPermission = ToolPermissionKey("core.history-read", ToolPermissionSource.APP_MAIN)
+            permissions.set(appPermission, ToolPermissionLevel.ALLOW)
+            val beforeLogin = requireNotNull(withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first { it?.runtime?.phase == PlatformRuntimePhase.STOPPED }
+            })
+            assertFalse(beforeLogin.hasPreviousLogin)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(appPermission))
+
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account")
+            fixture.awaitVerified("account")
+            val loggedIn = requireNotNull(withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first { it?.accountId == "account" && it.hasPreviousLogin }
+            })
+            assertTrue(loggedIn.hasPreviousLogin)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(appPermission))
+
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.stopPlatform("main", pluginId))
+            val stopped = requireNotNull(withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.runtime.phase == PlatformRuntimePhase.STOPPED && it.hasPreviousLogin
+                }
+            })
+            assertTrue(stopped.hasPreviousLogin)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(appPermission))
+
+            fixture.restart()
+            val restored = requireNotNull(withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.runtime.phase == PlatformRuntimePhase.STOPPED && it.hasPreviousLogin
+                }
+            })
+            assertTrue(restored.hasPreviousLogin)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(appPermission))
+
+            val replacement = ToolInstallationIdentity(pluginId, "replacement-installation")
+            fixture.access.active = replacement
+            val newInstallation = requireNotNull(withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first { it?.installation == replacement }
+            })
+            assertFalse(newInstallation.hasPreviousLogin)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(appPermission))
+
+            fixture.access.active = fixture.identity
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.logoutPlatform("main", pluginId))
+            val loggedOut = requireNotNull(withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.runtime.phase == PlatformRuntimePhase.STOPPED &&
+                        it.accountId == null && !it.hasPreviousLogin
+                }
+            })
+            assertFalse(loggedOut.hasPreviousLogin)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(appPermission))
+
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account")
+            fixture.awaitVerified("account")
+            assertTrue(withTimeout(15_000) {
+                requireNotNull(fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.accountId == "account" && it.hasPreviousLogin
+                }).hasPreviousLogin
+            })
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+            fixture.awaitStage("login hint state stop") { fixture.handle.state.value.phase == PlatformRuntimePhase.STOPPED }
+            fixture.service.clearPreviousLoginAfterUninstall(
+                pluginId,
+                PluginManagementActionResult.Rejected(PluginManagementFailure.UninstallCleanupPending),
+            )
+            assertTrue(withTimeout(15_000) {
+                requireNotNull(fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.runtime.phase == PlatformRuntimePhase.STOPPED && it.hasPreviousLogin
+                }).hasPreviousLogin
+            })
+            fixture.access.active = replacement
+            fixture.service.clearPreviousLoginAfterUninstall(pluginId, PluginManagementActionResult.Completed)
+            fixture.access.active = fixture.identity
+            val uninstalled = requireNotNull(withTimeout(15_000) {
+                fixture.service.platformAccountSettings("main", pluginId).first {
+                    it != null && it.runtime.phase == PlatformRuntimePhase.STOPPED && !it.hasPreviousLogin
+                }
+            })
+            assertFalse(uninstalled.hasPreviousLogin)
+            assertEquals(ToolPermissionLevel.ALLOW, permissions.effective(appPermission))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun qqOfficialOwnerRebindAndUnbindRequireObservedPrivateSenders() = runBlocking {
+        val pluginId = QQ_OFFICIAL_PLUGIN_ID
+        val fixture = Fixture.create(pluginId = pluginId, checkToolAccess = true)
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            fixture.awaitVerified("account")
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision, qqOfficialAccountDefaults(), false,
+            ))
+            val previous = requireNotNull(fixture.database.platformRouteDao().getOwnerBinding(fixture.identity, "account"))
+            fixture.database.platformRouteDao().markOwnerUnbound(
+                previous.pluginId, previous.installationInstanceId, previous.accountId,
+                previous.autoGrantedPrivatePermission, System.currentTimeMillis(),
+            )
+            fixture.handle.replaceObservedDirectory(listOf(
+                PlatformDirectoryEntry("first", PlatformDirectoryKind.USER, "First sender"),
+                PlatformDirectoryEntry("second", PlatformDirectoryKind.USER, "Second sender"),
+                PlatformDirectoryEntry("group", PlatformDirectoryKind.GROUP, "Group"),
+                PlatformDirectoryEntry("member", PlatformDirectoryKind.USER, "Group member", parentId = "group"),
+            ))
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "account", "group") is
+                PlatformUiActionResult.Rejected)
+            assertTrue(fixture.service.bindPlatformOwner("main", fixture.identity, "account", "member") is
+                PlatformUiActionResult.Rejected)
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", "first"))
+
+            val permissions = requireNotNull(fixture.permissions)
+            val scope = ToolPermissionAccountScope(pluginId, fixture.identity.instanceId, "account")
+            val ownerPermission = ToolPermissionKey("qq_official_user_info", ToolPermissionSource.PLATFORM_OWNER, scope)
+            permissions.set(ownerPermission, ToolPermissionLevel.ALLOW, PluginToolAccess.ACCOUNT_READ)
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", "second"))
+            assertEquals(ToolPermissionLevel.DENY, permissions.effective(ownerPermission, PluginToolAccess.ACCOUNT_READ))
+
+            val currentPolicy = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", currentPolicy.revision, qqOfficialAccountDefaults(), false,
+            ))
+            fun inbound(actorId: String, messageId: String, body: String) = fixture.envelope(
+                MessageRoute(pluginId, actorId, "account", actorId, fixture.identity, PlatformMessageScene.PRIVATE),
+                messageId, body,
+            )
+            assertTrue(fixture.sink().accept(inbound("first", "old-owner", "OLD_OWNER_BODY")) is
+                PlatformInboundResult.Rejected)
+            fixture.awaitAccount(inbound("second", "new-owner", "NEW_OWNER_BODY"), fixture.sink())
+            fixture.awaitRequest("NEW_OWNER_BODY")
+            assertEquals(PlatformUiActionResult.Completed,
+                fixture.service.bindPlatformOwner("main", fixture.identity, "account", null))
+            assertNull(fixture.database.platformRouteDao().getOwnerBinding(fixture.identity, "account"))
+            assertTrue(fixture.sink().accept(inbound("second", "after-unbind", "UNBOUND_OWNER_BODY")) is
+                PlatformInboundResult.Rejected)
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("UNBOUND_OWNER_BODY") })
         } finally {
             fixture.close()
         }
@@ -1813,14 +2709,91 @@ class T04PlatformHostTest {
         }
     }
 
-    private class RecordingHandle(override val platformId: String = "fixture") :
-        PlatformPluginHandle, PlatformAuthenticatedPeerProvider, PlatformContextReplyHandle, PlatformMediaReplyHandle {
-        val account = MutableStateFlow(
-            if (platformId == "wechat") PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
-            else PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"),
+    private fun Fixture.platformDeliveryCount(turnSequence: Long): Int =
+        database.openHelper.readableDatabase.query(
+            "SELECT COUNT(*) FROM reply_deliveries d " +
+                "JOIN reply_submissions s ON s.messageId = d.messageId " +
+                "WHERE s.sessionId = 'main' AND s.turnSequence = ? AND d.targetKind = 'PLATFORM'",
+            arrayOf(turnSequence.toString()),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+
+    private suspend fun Fixture.awaitQqOfficialInternalFailure(turnSequence: Long, sourceEvent: String) {
+        val reached = withTimeoutOrNull(15_000L) {
+            repeat(750) {
+                val turn = database.turnDao().get("main", turnSequence)
+                if (turn?.status == "FAILED" && turn.failureKind == AgentFailureKind.INTERNAL.name && !turn.retryable) {
+                    return@withTimeoutOrNull true
+                }
+                delay(20L)
+            }
+            false
+        }
+        val turn = database.turnDao().get("main", turnSequence)
+        val queueStates = database.openHelper.readableDatabase.query(
+            "SELECT status, processing, historyVisibility, COUNT(*) FROM platform_inbound_inbox " +
+                "WHERE sessionId = 'main' GROUP BY status, processing, historyVisibility ORDER BY status, processing",
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add("${cursor.getString(0)}/${cursor.getString(1)}/${cursor.getString(2)}=${cursor.getInt(3)}")
+                }
+            }.ifEmpty { listOf("EMPTY") }.joinToString(",")
+        }
+        assertTrue(
+            "$sourceEvent terminal diagnostic status=${turn?.status ?: "MISSING"}, " +
+                "failureKind=${turn?.failureKind ?: "NONE"}, retryable=${turn?.retryable}, " +
+                "platformDeliveries=${platformDeliveryCount(turnSequence)}, " +
+                "contextCalls=${handle.contexts.size}, sends=${handle.sent.size}, platformQueue=$queueStates",
+            reached == true,
         )
+    }
+
+    private suspend fun Fixture.configureQqOfficialReplyRoutes() {
+        awaitVerified("account")
+        val groupId = "300003"
+        val memberId = "400004"
+        handle.replaceObservedDirectory(listOf(
+            PlatformDirectoryEntry("owner", PlatformDirectoryKind.USER, "Owner"),
+            PlatformDirectoryEntry(groupId, PlatformDirectoryKind.GROUP, "Group"),
+            PlatformDirectoryEntry(memberId, PlatformDirectoryKind.USER, "Group member", parentId = groupId),
+        ))
+        val policies = PlatformAccountPolicyStore(database)
+        val current = requireNotNull(policies.read(identity, "account"))
+        val defaults = qqOfficialAccountDefaults()
+        val settings = defaults.copy(rules = defaults.rules.copy(
+            groupRules = mapOf(groupId to PlatformGroupRules(
+                memberIds = setOf(memberId),
+                triggers = setOf(PlatformGroupTrigger.MENTION),
+            )),
+        ))
+        assertEquals(PlatformUiActionResult.Completed, service.savePlatformAccountSettings(
+            "main", identity, "account", current.revision, settings, false,
+        ))
+        val routes = database.platformRouteDao()
+        val previous = requireNotNull(routes.getOwnerBinding(identity, "account"))
+        routes.markOwnerUnbound(
+            previous.pluginId, previous.installationInstanceId, previous.accountId,
+            previous.autoGrantedPrivatePermission, System.currentTimeMillis(),
+        )
+        assertEquals(PlatformUiActionResult.Completed, service.bindPlatformOwner("main", identity, "account", "owner"))
+    }
+
+    private class RecordingHandle(
+        override val platformId: String = "fixture",
+        initialState: PlatformRuntimeState? = null,
+    ) :
+        PlatformPluginHandle, PlatformDirectoryHandle, PlatformAuthenticatedPeerProvider, PlatformContextReplyHandle,
+        PlatformMediaReplyHandle {
+        val account = MutableStateFlow(initialState ?: if (platformId == "wechat") {
+            PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+        } else PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account"))
         val peer = MutableStateFlow<String?>(null)
+        private val observedEntries = MutableStateFlow<List<PlatformDirectoryEntry>>(emptyList())
+        private val observedVersion = MutableStateFlow(0L)
         override val authenticatedPeerId = peer.asStateFlow()
+        override val directoryVersion = observedVersion.asStateFlow()
         override val state = account.asStateFlow()
         override val toolSources: List<ToolSource> = emptyList()
         override val capabilities = if (platformId == "wechat") PlatformCapabilities(
@@ -1829,6 +2802,20 @@ class T04PlatformHostTest {
                 receive = true, send = true, reply = true,
                 segmentTypes = setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE),
             )),
+        ) else if (platformId == QQ_OFFICIAL_PLUGIN_ID) PlatformCapabilities(
+            accountTypes = setOf(PlatformAccountType.BOT),
+            scenes = setOf(PlatformMessageScene.PRIVATE, PlatformMessageScene.GROUP).associateWith {
+                PlatformSceneCapability(
+                    receive = true,
+                    send = true,
+                    reply = true,
+                    nestedReply = false,
+                    segmentTypes = setOf(
+                        PlatformSegmentType.TEXT, PlatformSegmentType.MENTION, PlatformSegmentType.IMAGE,
+                        PlatformSegmentType.AUDIO, PlatformSegmentType.VIDEO, PlatformSegmentType.FILE,
+                    ),
+                )
+            },
         ) else PlatformCapabilities(
             accountTypes = setOf(PlatformAccountType.BOT, PlatformAccountType.SHARED),
             scenes = PlatformMessageScene.entries.filter { it != PlatformMessageScene.UNSPECIFIED }.associateWith {
@@ -1838,17 +2825,28 @@ class T04PlatformHostTest {
         )
         val sent = CopyOnWriteArrayList<PlatformOutboundMessage>()
         val contexts = CopyOnWriteArrayList<Pair<PlatformOutboundMessage, String>>()
+        val unavailableContextMessageIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val results = ConcurrentLinkedQueue<PlatformDeliveryResult>()
         val media = java.util.concurrent.ConcurrentHashMap<String, Pair<MessageRoute, ByteArray>>()
         val mediaTypes = java.util.concurrent.ConcurrentHashMap<String, String>()
         val mediaSent = CopyOnWriteArrayList<ByteArray>()
         @Volatile var mediaGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
         @Volatile var sendGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
+        fun replaceObservedDirectory(entries: List<PlatformDirectoryEntry>) {
+            observedEntries.value = entries.toList()
+            observedVersion.value += 1L
+        }
+        override suspend fun observedDirectory(): List<PlatformDirectoryEntry> = observedEntries.value
         override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) = Unit
-        override suspend fun stop() = Unit
+        override suspend fun stop() {
+            account.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED, accountId = account.value.accountId)
+        }
         override suspend fun refreshLogin() = Unit
         override suspend fun reconnect() = Unit
-        override suspend fun logout() = Unit
+        override suspend fun logout() {
+            account.value = PlatformRuntimeState(PlatformRuntimePhase.STOPPED)
+            replaceObservedDirectory(emptyList())
+        }
         override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {
             sent += request
             sendGate?.let { (entered, release) -> entered.complete(Unit); release.await() }
@@ -1856,6 +2854,9 @@ class T04PlatformHostTest {
         }
         override suspend fun sendWithContext(request: PlatformOutboundMessage, contextMessageId: String): PlatformDeliveryResult {
             contexts += request to contextMessageId
+            if (contextMessageId in unavailableContextMessageIds) {
+                return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_REPLY, false)
+            }
             return send(request)
         }
         override suspend fun sendMedia(
@@ -1891,13 +2892,18 @@ class T04PlatformHostTest {
     }
 
     private class FixtureAccess(private val handle: PlatformPluginHandle) : PlatformInboundRuntimeAccess {
+        @Volatile var stableMapping: ToolInstallationIdentity? = null
         @Volatile var active = ToolInstallationIdentity(handle.platformId, "installation")
         private val handleLock = Mutex()
         override fun isActive(identity: ToolInstallationIdentity) = identity == active
         override fun activeIdentity(pluginId: String) = active.takeIf { it.pluginId == pluginId }
+        override fun stableIdentity(identity: ToolInstallationIdentity) =
+            stableMapping?.takeIf { identity == active } ?: identity.takeIf(::isActive)
+        override fun runtimeIdentity(stable: ToolInstallationIdentity) =
+            stableMapping?.takeIf { it == stable }?.let { active } ?: stable.takeIf(::isActive)
         override suspend fun <Result> withActivePlatformHandle(
             identity: ToolInstallationIdentity, action: suspend (PlatformPluginHandle) -> Result,
-        ): Result? = if (handle.platformId == "wechat") {
+        ): Result? = if (handle.platformId == "wechat" || handle.platformId == QQ_OFFICIAL_PLUGIN_ID) {
             handleLock.withLock { if (isActive(identity)) action(handle) else null }
         } else if (isActive(identity)) action(handle) else null
     }
@@ -2006,13 +3012,14 @@ class T04PlatformHostTest {
         private val root: File,
         private val createService: (CoroutineScope) -> ElymBotSessionService,
         val repository: ElymBotDataRepository,
+        val notificationEvents: CopyOnWriteArrayList<PlatformMessageNotificationEvent>,
         private val cleanup: () -> Unit,
     ) {
         val identity = ToolInstallationIdentity(handle.platformId, "installation")
         suspend fun awaitVerified(accountId: String) = withTimeout(15_000) {
-            service.awaitPlatformAccountVerification(identity, handle.state, accountId)
+            service.awaitPlatformAccountVerification(access.active, handle.state, accountId)
         }
-        fun sink() = service.HostPlatformInboundSink(identity, handle.platformId, handle.state, handle)
+        fun sink() = service.HostPlatformInboundSink(access.active, handle.platformId, handle.state, handle)
         fun historyResolver(policies: PlatformAccountPolicyStore) = PlatformHistoryScopeResolver(
             identity, handle.platformId, database, policies, handle.state, access::isActive,
         )
@@ -2021,7 +3028,7 @@ class T04PlatformHostTest {
             scope.coroutineContext[Job]?.join()
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             service = createService(scope)
-            service.observePlatformAccount(identity, handle.state)
+            service.observePlatformAccount(access.active, handle.state)
             handle.state.value.takeIf { it.phase == PlatformRuntimePhase.CONNECTED }?.accountId?.let { awaitVerified(it) }
         }
         fun route(scene: PlatformMessageScene, actor: String) = MessageRoute(
@@ -2063,6 +3070,19 @@ class T04PlatformHostTest {
             awaitStage(stage) { gateway.requests.any { it.messages.toString().contains(marker) } }
             return gateway.requests.first { it.messages.toString().contains(marker) }
         }
+        suspend fun awaitNotification(
+            predicate: (PlatformMessageNotificationEvent) -> Boolean,
+            stage: String = "platform notification",
+        ): PlatformMessageNotificationEvent {
+            var match: PlatformMessageNotificationEvent? = null
+            withTimeout(15_000) {
+                while (match == null) {
+                    match = notificationEvents.firstOrNull(predicate)
+                    if (match == null) delay(20)
+                }
+            }
+            return requireNotNull(match) { "Timed out waiting for $stage" }
+        }
         suspend fun awaitDelivery(text: String, status: String, stage: String = "platform delivery $status"): Pair<String, String> {
             var result: Pair<String, String>? = null
             awaitStage(stage) {
@@ -2082,7 +3102,12 @@ class T04PlatformHostTest {
             root.deleteRecursively()
         }
         companion object {
-            suspend fun create(checkToolAccess: Boolean = false, pluginId: String = "fixture", materialHistory: Boolean = false): Fixture {
+            suspend fun create(
+                checkToolAccess: Boolean = false,
+                pluginId: String = "fixture",
+                materialHistory: Boolean = false,
+                initialRuntimeState: PlatformRuntimeState? = null,
+            ): Fixture {
                 val base = ApplicationProvider.getApplicationContext<Context>()
                 val root = File(base.cacheDir, "t04-platform-${UUID.randomUUID()}").apply { check(mkdirs()) }
                 val prefs = ConcurrentLinkedQueue<String>()
@@ -2097,7 +3122,7 @@ class T04PlatformHostTest {
                 val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java).build()
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
                 val identity = ToolInstallationIdentity(pluginId, "installation")
-                val handle = RecordingHandle(pluginId)
+                val handle = RecordingHandle(pluginId, initialRuntimeState)
                 val history = JsonlSessionHistoryStore(File(root, "history"))
                 val repository = ElymBotDataRepository(context, database,
                     assets = PrivateAssetStore(context, root = File(root, "media")), historyStore = history)
@@ -2120,6 +3145,7 @@ class T04PlatformHostTest {
                 }
                 val access = FixtureAccess(handle)
                 val gateway = RecordingGateway()
+                val notificationEvents = CopyOnWriteArrayList<PlatformMessageNotificationEvent>()
                 val permissions = if (checkToolAccess) AppToolPermissionStore(object : ToolPermissionStorage {
                     private val values = java.util.concurrent.ConcurrentHashMap<String, String>()
                     override fun read(): Map<String, String> = values.toMap()
@@ -2157,16 +3183,17 @@ class T04PlatformHostTest {
                         replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(
                             database, platformAccess = access, authorizeScopedTarget = { service.authorizeScopedReply(it) },
                         ),
+                        notificationEventSink = { notificationEvents += it },
                     )
                     service
                 }
                 val service = createService(scope)
-                service.observePlatformAccount(identity, handle.state)
-                if (pluginId != "wechat") {
-                    withTimeout(15_000) { service.awaitPlatformAccountVerification(identity, handle.state, "account") }
+                service.observePlatformAccount(access.active, handle.state)
+                if (pluginId != "wechat" && handle.state.value.phase == PlatformRuntimePhase.CONNECTED) {
+                    withTimeout(15_000) { service.awaitPlatformAccountVerification(access.active, handle.state, "account") }
                 }
                 return Fixture(database, service, gateway, handle, repository.toolResultFileStore, permissions, access, scope, root,
-                    createService, repository, { prefs.distinct().forEach { base.deleteSharedPreferences(it) } })
+                    createService, repository, notificationEvents, { prefs.distinct().forEach { base.deleteSharedPreferences(it) } })
             }
         }
     }

@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'">
+<title>QQ 官方机器人 · ElymBot 离线原型</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;scrollbar-width:none}
+:root{--a:#7b4733;--s:#f1e0d1;--m:#735d50;--p:#fffbf5;--l:#e5d7c8;--d:#a52b32}
+body{margin:0;display:grid;place-items:center;height:100dvh;background:radial-gradient(ellipse at 45% 25%,#faf6ef,#e3d8cb);color:#35251d;font:14px/1.45 "Microsoft YaHei UI","PingFang SC",sans-serif}
+main{position:relative;isolation:isolate;overflow:hidden;width:min(424px,100vw);height:min(872px,97dvh);background:linear-gradient(#fcf7ef,#f7f0e6);border-radius:36px;box-shadow:0 20px 60px #53352028,0 0 0 5px #392e29;display:flex;flex-direction:column}
+@media(max-width:480px){main{width:100%;height:100dvh;border-radius:0;box-shadow:none}}
+aside,header,.row,.flex,footer{display:flex;align-items:center}aside{height:32px;padding:6px 24px 0;font:bold 13px Arial;justify-content:space-between}aside span{display:flex;gap:4px}footer{height:21px;justify-content:center}footer:after{content:"";width:113px;height:4px;background:#35251d;border-radius:8px}
+header{min-height:65px;font-size:20px;font-weight:700;gap:5px;padding-left:5px}
+article{overflow:auto;flex:1;min-height:0;padding:0 18px 22px}
+section{background:var(--p);border:1px solid #e9ddcf;border-radius:22px;overflow:hidden;margin-bottom:19px}
+h3{font-size:13px;margin:0 3px 7px;color:var(--m)}h2{margin:0;font-size:18px}
+button,input{color:inherit;font:inherit;outline-color:var(--a);min-width:0}
+button{border:none;background:transparent;padding:0;cursor:pointer;font-weight:700;transition:.17s;touch-action:manipulation}
+button:active{transform:scale(.98);background:#7b473317}
+button:disabled{opacity:.5;cursor:default}
+.act,.round{min-height:48px;padding:0 19px;background:var(--s);border-radius:28px;color:var(--a)}
+.round{padding:0;width:48px;display:grid;place-items:center;background:none;color:inherit}
+.act:active{border-radius:15px;transform:scale(.94)}
+.prime,.danger{background:var(--a);color:#fff8f2}.danger{background:var(--d)}
+.row{min-height:63px;width:100%;padding:10px 12px;gap:11px;text-align:left}
+.row+.row{border-top:1px solid #e5d7c882}
+i{width:34px;height:34px;flex:none;background:var(--s);color:var(--a);border-radius:11px;display:grid;place-items:center}
+b{flex:1;min-width:0;overflow-wrap:anywhere}small{display:block;color:var(--m);margin-top:3px;font-weight:400;font-size:12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+svg{flex:none;display:block}
+.flex{justify-content:space-evenly;gap:10px}.pad{padding:15px}
+em{border-radius:20px;padding:5px 11px;font-style:normal;font-size:12px;background:#f5eadc;color:var(--m);font-weight:bold}
+.on{background:#e9efe2;color:#356445}
+.hero{width:53px;height:53px;border-radius:17px;background:linear-gradient(150deg,#a46949,#693825);color:#fff8f2}
+label{display:block}input{width:100%;background:var(--p);border:1px solid var(--l);border-radius:16px;padding:13px;height:48px}
+input:focus{outline:2px solid var(--a)}
+u{background:#dacdc1;padding:4px;border-radius:20px;width:47px;transition:.2s}u:after{display:block;content:"";background:white;width:20px;height:20px;border-radius:100%;transition:.2s}
+[aria-checked=true] u{background:var(--a)}[aria-checked=true] u:after{transform:translateX(19px)}
+mark{background:transparent;display:grid;place-items:center;color:var(--a);border:2px solid #91796b;width:20px;height:20px;border-radius:50%}
+mark.sel{border-color:var(--a);background:var(--a);box-shadow:inset 0 0 0 3px var(--p)}
+#veil{position:absolute;inset:0;background:#261b1455;display:flex;align-items:end;animation:fade .2s}#veil:empty,output:empty{display:none}
+dialog{position:relative;width:100%;margin:0;background:#fcf7ef;border:0;color:inherit;border-radius:28px 28px 0 0;padding:10px 18px 26px;max-height:89%;display:flex;flex-direction:column;animation:rise .26s ease-out}
+dialog:before{content:"";width:36px;height:4px;border-radius:5px;background:#cdbcb0;align-self:center}
+dialog h2{flex:1}dialog .body{overflow:auto;min-height:0}
+output{position:absolute;bottom:31px;left:50%;transform:translateX(-50%);background:#35251d;color:#fff8f2;padding:11px 21px;border-radius:30px;white-space:nowrap;pointer-events:none;animation:fade .18s}
+.enter{animation:slide .21s ease-out}@keyframes slide{from{opacity:.1;transform:translateX(14px)}}@keyframes fade{from{opacity:0}}@keyframes rise{from{transform:translateY(40%);opacity:.2}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+canvas{display:block;margin:20px auto;width:min(206px,95%);image-rendering:pixelated}.center{text-align:center}.stack{display:grid;gap:12px}.stack .act{width:100%}
+@media(max-width:360px){article{padding-inline:12px}.hero{height:42px;width:42px}.pad{padding:12px}.flex{gap:7px}.act{padding-inline:14px}em{padding:5px 8px}.row{gap:8px}}body{height:100vh;height:100dvh}aside,footer{flex-shrink:0}.row span{overflow-wrap:anywhere}button i{pointer-events:none}
+
+main dialog.w14Picker{max-height:75%;min-height:0;padding:10px 14px 20px;gap:8px;overflow:hidden;overscroll-behavior:contain;transition:transform .23s cubic-bezier(.2,.8,.3,1);user-select:none}
+main dialog.w14Picker::before{flex:none}
+.w14Bar,.w14Tabs,.w14Filter{display:flex;align-items:center;gap:4px;flex:none}
+.w14Bar{touch-action:none;padding-left:5px}
+.w14Bar h2{font-size:18px;white-space:nowrap;flex:0 0 auto}
+.w14Bar span{font-size:12px;color:var(--m);margin-left:5px;flex:1;white-space:nowrap}
+.w14Bar .round{width:44px;min-height:44px;color:var(--a)}
+.w14Bar button[aria-expanded=true]{background:var(--s)}
+.w14Filter[hidden]{display:none}
+.w14Filter input{font-size:16px;height:44px;border-radius:22px;padding-inline:16px}
+.w14Tabs{gap:8px;padding:0 2px 3px}
+.w14Tabs button{min-height:44px;padding:0 16px;color:var(--m);border-radius:24px}
+.w14Tabs button[aria-pressed=true]{background:var(--s);color:var(--a)}
+.w14Tabs button.w14Release{color:var(--d);margin-left:auto;padding:0 10px}
+main .w14List{min-height:0;overflow-y:auto;overscroll-behavior:contain;overflow-anchor:none;touch-action:pan-y;background:var(--p);border:1px solid var(--l);border-radius:20px;scrollbar-width:thin;scrollbar-color:var(--l) transparent}
+.w14List .w14Contact{display:flex;align-items:center;width:100%;min-height:61px;padding:9px 13px;gap:12px;text-align:left;justify-content:start}
+.w14Contact+.w14Contact{border-top:1px solid color-mix(in srgb,var(--l) 58%,transparent)}
+.w14Contact small{font-variant-numeric:tabular-nums;font-size:11px;letter-spacing:.4px}
+.w14Contact i{border-radius:50%;height:36px;width:36px;font-size:15px}
+.w14Contact i[data-hue="1"]{color:light-dark(#49604b,#d0e7c7);background:light-dark(#e1eada,#324939)}
+.w14Contact i[data-hue="2"]{color:light-dark(#855235,#edc29a);background:light-dark(#f6e5c6,#523e2c)}
+.w14Contact i[data-hue="3"]{color:light-dark(#4b5b68,#c0d6e0);background:light-dark(#e1e7eb,#33444d)}
+.w14Choice{flex:none;display:grid;place-items:center;width:21px;height:21px;border:1.7px solid var(--m);border-radius:7px;transition:background .15s}
+.w14Choice svg{visibility:hidden}
+.w14Contact[aria-pressed=true] .w14Choice{background:var(--a);border-color:var(--a);color:var(--p)}
+.w14Contact[aria-pressed=true] .w14Choice svg{visibility:visible}
+.w14List[data-single=true] .w14Choice{border-radius:50%}
+.w14List .w14Empty{padding:28px 10px;text-align:center;color:var(--m)}
+.w14Summary{color:var(--m);font-weight:400;font-size:13px}
+.w14List button:focus-visible{outline-offset:-4px}
+main dialog.w14Picker.w14Dragging{transition:none;animation:none}
+main dialog.w14Picker.w14Leaving{transform:translateY(102%);animation:none;pointer-events:none}
+@media(prefers-reduced-motion:reduce){main dialog.w14Picker,.w14Choice{animation:none!important;transition:none!important}}
+</style>
+<main><aside>09:41<span><svg width="56" height="14" viewBox="0 0 56 14" fill="currentColor"><path d="M0 13 13 1V13ZM16 4Q24 -2 32 4L24 13Z"/><rect x="36" y="2" width="18" height="10" rx="2" fill="none" stroke="currentColor"/><path d="M38 4H51V10H38ZM55 5H56V9H55Z"/></svg></span></aside><header></header><article></article><footer></footer><div id="veil"></div><output></output></main>
+<script>
+const $=s=>document.querySelector(s), body=$('article'),veil=$('#veil'), app='QQ 官方机器人'
+const icons={back:'M19 12H5M12 5l-7 7 7 7',right:'M9 6l6 6-6 6',close:'M6 6l12 12M6 18 18 6',person:'M8 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0M4 21a8 7 0 0 1 16 0',chat:'M21 11a9 8 0 0 1-12 7.5L3 21l1.5-5.5A9 8 0 1 1 21 11ZM8 11h8M8 14h5',people:'M5 8a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 20a6 6 0 0 1 12 0M15 5a3 3 0 0 1 0 6M16 14q5 0 6 6',lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3',reply:'M3 10l7-6v4q10 0 11 11-4-6-11-5v4z',bot:'M6 6h12q3 0 3 4v6q0 4-4 4H7q-4 0-4-4v-6q0-4 3-4ZM12 6V3M8 11v2m8-2v2M10 16q2 1 4 0',face:'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M9 10v1m6-1v1m-6 4q3 3 6 0',exit:'M10 3H4v18h6M9 12h12m-5-5 5 5-5 5',tick:'M4 12l5 5L20 6'}
+function svg(k,s=18){return '<svg aria-hidden="true" width="'+s+'" height="'+s+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="'+icons[k]+'"/></svg>'}
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+let events=[]
+function btn(t,fn,c='',attrs=''){return '<button class="'+c+'" data-id="'+(events.push(fn)-1)+'" '+attrs+'>'+t+'</button>'}
+document.onclick=e=>{let b=e.target.closest('button');if(b&&!b.disabled)events[b.dataset.id]();else if(e.target===veil)closeSheet()}
+const act=(t,f,c='',a='')=>btn(t,f,'act '+c,a),group=(t,h)=>(t?'<h3>'+t+'</h3>':'')+'<section>'+h+'</section>',flex=h=>'<div class=flex>'+h+'</div>',label=(t,s)=>'<b>'+esc(t)+(s?'<small>'+esc(s)+'</small>':'')+'</b>',row=(k,t,s,f)=>btn('<i>'+svg(k)+'</i>'+label(t,s)+svg('right'),f,'row'),line=(t,v)=>'<div class=row>'+label(t)+'<span>'+v+'</span></div>',choice=(t,s,b,f)=>btn(label(t,s)+'<mark class="'+(b?'sel':'')+'"></mark>',f,'row','aria-pressed="'+b+'"'),toggle=(t,b,f)=>btn(label(t)+'<u></u>',f,'row','role=switch aria-checked="'+b+'"')
+let page='private',noteTimer,recovery,expiry,until=0,phase='在线',owner='DEMO_C2C_38F2',persona='跟随主会话',priv='白名单',allowed=[],auto=true,mode='始终回复',start='09:00',end='22:00',delay=5,gi=0
+const contacts='晚晴 舟舟 林野 阿柚 南风 小满 桐桐 春日来信 林野 橘子汽水 以宁 青团 山月 宋小川 夏眠 花生壳 季遥 温屿 和风 烟雨里 半糖 栖木 行舟 小禾 听海 江离 白露 顾一 南枝 鹿鸣 风铃 可可 山茶 见山 夏栀 如初'.split(' ')
+const users=contacts.map((n,i)=>[n,'DEMO_C2C_'+(['38F2','A158','6CB3'][i]||((0x4db2+i*7439)%65536).toString(16).padStart(4,'0').toUpperCase())])
+allowed=[0,2,3,6,8,10,14,18,21,23,29,32].map(i=>users[i][1])
+const members=[[['小池','池塘'],['远帆','阿帆'],['知夏','小知'],['月白','月白']],[['初禾','小禾'],['西洲','西西'],['云朵','朵朵']]].map((a,k)=>a.map(([card,n],j)=>[card,'DEMO_'+k+'_M_'+(1843+j*675).toString(16).toUpperCase(),n]))
+const groups=[{name:'山间读书会',id:'DEMO_GROUP_A73',enabled:true,limited:true,list:[members[0][0][1],members[0][2][1]]},{name:'周末散步小组',id:'DEMO_GROUP_B62',enabled:false,limited:false,list:[]}]
+icons.find='M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6'
+const nameOf=id=>users.find(x=>x[1]===id)?.[0]||id||'未绑定'
+function note(t){clearTimeout(noteTimer);$('output').textContent=t;noteTimer=setTimeout(()=>$('output').textContent='',1650)}
+function closeSheet(){
+const dlg=veil.querySelector('.w14Picker')
+function finish(){
+if(dlg&&dlg!==veil.firstElementChild)return
+veil.innerHTML=''
+body.inert=$('header').inert=false
+if(dlg){
+const y=body.scrollTop
+render()
+body.scrollTop=y
+body.querySelector('.w14Entry')?.focus({preventScroll:true})
+}
+}
+if(!dlg||matchMedia('(prefers-reduced-motion: reduce)').matches)return finish()
+if(dlg.classList.contains('w14Leaving'))return
+dlg.classList.add('w14Leaving')
+dlg.inert=true
+setTimeout(finish,230)
+}
+function sheet(t,h){body.inert=$('header').inert=true;veil.innerHTML='<dialog open aria-modal=true aria-label="'+t+'">'+flex('<h2>'+t+'</h2>'+btn(svg('close'),closeSheet,'round','aria-label="关闭"'))+'<div class=body>'+h+'</div></dialog>';veil.querySelector('button').focus({preventScroll:true})}
+function back(){if(veil.children.length)return closeSheet();go(({home:'platform',detail:'groups'})[page]||'home')}
+document.onkeydown=e=>{if(e.key==='Escape')back()}
+function go(p){closeSheet();page=p;body.scrollTop=0;render();body.classList.remove('enter');void body.offsetWidth;body.classList.add('enter')}
+const hero=()=>'<i class=hero>'+svg('bot',34)+'</i>'
+function power(){clearTimeout(recovery);if(phase==='已停止'){phase='正在恢复连接';recovery=setTimeout(()=>{phase='在线';if(!veil.children.length&&['home','platform'].includes(page))render()},1900)}else phase='已停止';render()}
+function account(){sheet('账号管理',group('',line('账号类型','Bot 专属账号')+line('机器人','栗子助手')+line('AppID','DEMO_7208'))+'<div class=stack>'+act('退出登录',()=>sheet('退出栗子助手？',flex(act('取消',account)+act('退出登录',()=>{clearTimeout(recovery);phase='未登录';go('home')},'danger'))),'danger')+'</div>')}
+function home(){if(phase==='未登录')return group('','<div class="pad stack center">'+flex(hero())+'<h2>未登录</h2>'+act('扫码登录',qr,'prime')+'</div>')
+return group('','<div class="pad stack">'+flex(hero()+'<b style="font-size:17px">栗子助手<small>Bot 专属账号</small></b><em class="'+(phase==='在线'?'on':'')+'">'+phase+'</em>')+flex(act(phase==='已停止'?'启动':phase==='在线'?'停止':'取消',power,phase==='已停止'?'prime':'')+act('账号管理',account))+'</div>')+group('身份',row('person','主人',nameOf(owner)+(owner?' · 主会话':''),()=>picker(owner?[owner]:[],users,true)).replace('class="row"','class="row w14Entry"')+row('face','默认人格',persona,()=>go('persona')))+group('消息',row('chat','私聊',priv,()=>go('private'))+row('people','群聊','已启用 '+groups.filter(g=>g.enabled).length+' 个群 · 仅被 @ 时',()=>go('groups'))+row('reply','托管设置',until>Date.now()?'已暂停至 '+date(until):auto?summary():'已关闭',()=>go('host')))+group('',row('lock','权限中心','',()=>go('permissions')))}
+function qr(){
+clearTimeout(expiry)
+sheet('扫码登录','<div class="center stack"><canvas width=33 height=33></canvas><h2>等待扫码</h2>'+act('模拟扫码',()=>{clearTimeout(expiry);sheet('已扫码','<div class="stack center pad"><h2>等待确认</h2>'+act('模拟确认登录',()=>{phase='已停止';go('home');power()},'prime')+'</div>')},'prime')+'</div>')
+const cv=$('canvas'),ctx=cv.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,33,33);ctx.fillStyle='#624632'
+for(let x=3;x<30;x++)for(let y=3;y<30;y++)if(Math.random()<.46)ctx.fillRect(x,y,1,1)
+for(let [x,y] of [[3,3],[23,3],[3,23]])for(let j=0;j<3;j++){ctx.fillStyle=j===1?'white':'#624632';ctx.fillRect(x+j,y+j,7-2*j,7-2*j)}
+ctx.fillStyle='#fcf7ef';ctx.fillRect(0,14,33,6);ctx.fillStyle='#7b4733';ctx.font='bold 4px Arial';ctx.fillText('DEMO',10,18)
+expiry=setTimeout(()=>{if(cv.isConnected)sheet('二维码已过期','<div class="pad stack">'+act('刷新二维码',qr,'prime')+'</div>')},10000)
+}
+function bind(id){
+const msg=!id?'已解绑':id===owner?'已绑定':owner?'已更换主人':'已绑定主人'
+owner=id
+closeSheet()
+note(msg)
+}
+function countOf(list){return '已选 '+list.length+' 人'}
+function summaryRow(list,source){
+return btn('<i>'+svg('people')+'</i>'+label('白名单')+'<span class=w14Summary>'+countOf(list)+'</span>'+svg('right'),()=>picker(list,source),'row w14Entry')
+}
+function matches(c,query,only,list){
+return (!only||list.includes(c[1]))&&[c[0],c[2]||''].some(n=>n.toLowerCase().includes(query.trim().toLowerCase()))
+}
+function flip(list,id){
+const i=list.indexOf(id)
+if(i<0)list.push(id)
+else list.splice(i,1)
+}
+function picker(list,source,single=false,initial=false){
+const title=single?'主人':'白名单',hint=page==='detail'?'筛选已有昵称或群名片':'筛选已有昵称'
+const filterButton=btn(svg('find',21),toggleSearch,'round w14Find','aria-label="筛选已有用户" aria-expanded="false"')
+const closeButton=btn(svg('close',21),closeSheet,'round','aria-label="关闭"')
+const tabs=btn('全部',()=>selectTab(false),'w14All')+btn('已选',()=>selectTab(true),'w14Selected')+(single&&owner?btn('解绑',()=>bind(''),'w14Release'):'')
+body.inert=$('header').inert=true
+veil.innerHTML='<dialog class=w14Picker open aria-modal=true aria-label="'+title+'"><div class=w14Bar><h2>'+title+'</h2><span aria-live=polite></span>'+filterButton+closeButton+'</div><div class=w14Filter hidden><input type=search autocomplete=off aria-label="'+hint+'" placeholder="'+hint+'"></div><div class=w14Tabs>'+tabs+'</div><div class=w14List data-single="'+single+'"></div></dialog>'
+const dlg=veil.querySelector('dialog'),q=s=>dlg.querySelector(s),scroller=q('.w14List'),field=q('input'),filter=q('.w14Filter')
+let only=false
+function toggleSearch(){
+filter.hidden=!filter.hidden
+q('.w14Find').setAttribute('aria-expanded',String(!filter.hidden))
+field.value=''
+draw()
+if(!filter.hidden)field.focus({preventScroll:true})
+}
+function selectTab(next){if(next!==only){only=next;draw()}}
+function draw(keep=false,index=-1){
+const y=keep?scroller.scrollTop:0
+q('.w14Bar span').textContent=countOf(list)
+q('.w14All').setAttribute('aria-pressed',String(!only))
+q('.w14Selected').setAttribute('aria-pressed',String(only))
+const summary=body.querySelector('.w14Summary')
+if(summary)summary.textContent=countOf(list)
+const rows=source.map((c,i)=>{
+if(!matches(c,field.value,only,list))return ''
+const [name,id,nick]=c,meta=nick&&nick!==name?nick+' · '+id:id
+return '<button type=button class=w14Contact aria-pressed="'+list.includes(id)+'" data-person="'+i+'"><i aria-hidden=true data-hue="'+i%4+'">'+esc(name.slice(-1))+'</i>'+label(name,meta)+'<span class=w14Choice aria-hidden=true>'+svg('tick',16)+'</span></button>'
+}).join('')
+scroller.innerHTML=rows||'<div class=w14Empty role=status>'+(field.value.trim()?'未找到匹配用户':only?'暂未选择':page==='detail'?'暂无群成员来信':'暂无私聊来信')+'</div>'
+scroller.scrollTop=y
+if(index>=0){
+const buttons=scroller.querySelectorAll('button')
+;(buttons[Math.min(index,buttons.length-1)]||q('.w14Selected')).focus({preventScroll:true})
+}
+}
+field.oninput=()=>draw()
+scroller.onclick=e=>{
+e.stopPropagation()
+const item=e.target.closest('button[data-person]')
+if(!item)return
+const id=source[Number(item.dataset.person)][1]
+if(single)return bind(id)
+flip(list,id)
+draw(true,Array.from(scroller.children).indexOf(item))
+}
+dlg.onkeydown=e=>{
+if(e.key==='Escape'&&!filter.hidden){e.preventDefault();e.stopPropagation();toggleSearch();q('.w14Find').focus({preventScroll:true})}
+if(e.key!=='Tab')return
+const items=Array.from(dlg.querySelectorAll('button,input')).filter(b=>b.getClientRects().length)
+const first=items[0],last=items[items.length-1]
+if(e.shiftKey&&e.target===first||!e.shiftKey&&e.target===last){e.preventDefault();(e.shiftKey?last:first).focus({preventScroll:true})}
+}
+draw()
+wirePull(dlg,scroller)
+if(!initial)q('.w14Find').focus({preventScroll:true})
+}
+function pullAmount(delta,scroll){return scroll>0||delta<7?0:delta*.86}
+function releasePull(distance,height){return distance>=Math.min(86,height*.23)}
+function wirePull(dlg,list){
+let y=null,offset=0,drag=false,mouse=false
+function begin(e,point){
+if(e.target.closest('input')||list.scrollTop>0)return
+y=point.clientY;offset=0;drag=false
+}
+function move(e,p){
+if(y===null)return
+const delta=p.clientY-y
+if(!drag&&(delta< -5||list.scrollTop>0)){y=null;return}
+offset=pullAmount(delta,list.scrollTop)
+if(!drag&&!offset)return
+drag=true
+if(e.cancelable)e.preventDefault()
+dlg.classList.add('w14Dragging')
+dlg.style.transform='translateY('+offset+'px)'
+}
+function end(cancel=false){
+y=null;mouse=false
+if(!drag)return
+drag=false
+dlg.classList.remove('w14Dragging')
+dlg.style.transform=''
+const block=e=>{e.preventDefault();e.stopImmediatePropagation()}
+dlg.addEventListener('click',block,{once:true,capture:true})
+setTimeout(()=>dlg.removeEventListener('click',block,true),220)
+if(!cancel&&releasePull(offset,dlg.offsetHeight))closeSheet()
+}
+dlg.addEventListener('touchstart',e=>{if(e.touches.length===1)begin(e,e.touches[0]);else end(true)},{passive:true})
+dlg.addEventListener('touchmove',e=>move(e,e.touches[0]),{passive:false})
+dlg.addEventListener('touchend',()=>end())
+dlg.addEventListener('touchcancel',()=>end(true))
+dlg.onpointerdown=e=>{if(e.pointerType!=='touch'&&e.button===0){mouse=true;begin(e,e)}}
+dlg.onpointermove=e=>{if(mouse){move(e,e);if(drag&&!dlg.hasPointerCapture(e.pointerId))dlg.setPointerCapture(e.pointerId)}}
+dlg.onpointerup=()=>{if(mouse)end()}
+dlg.onpointercancel=()=>{if(mouse)end(true)}
+dlg.onpointerleave=()=>{if(mouse&&!drag)end(true)}
+}
+function host(){return group('自动回复方式',toggle('自动回复',auto,()=>{auto=!auto;render()})+(auto?['始终回复','指定时段','等待后回复'].map(m=>choice(m,'',m===mode,()=>{mode=m;render()})).join('')+(mode==='指定时段'?row('reply','回复时段',summary(),timeSheet):mode==='等待后回复'?row('reply','等待时间',delay+' 分钟',()=>minutes(false)):''):''))+group('临时暂停 · 本账号所有会话','<div class="pad stack">'+(until>Date.now()?'<b>已暂停至 '+date(until)+'</b>'+act('立即恢复',()=>{until=0;render();note('托管暂停已解除')}):act('暂停托管',()=>minutes(true)))+'</div>')}
+function date(ts){return new Date(ts).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})}
+function summary(){return mode==='指定时段'?start+' – '+(end<start?'次日 ':'')+end:mode==='始终回复'?mode:'等待 '+delay+' 分钟后回复'}
+function timeSheet(){sheet('回复时段','<div class="pad stack">开始<input aria-label="开始" type=time id=from value="'+start+'">结束<input aria-label="结束" type=time id=to value="'+end+'">'+act('完成',()=>{let a=$('#from').value,b=$('#to').value;if(!a||!b||a===b)return note('请选择有效时段');start=a;end=b;closeSheet();render()},'prime')+'</div>')}
+function minutes(pause){
+let n=pause?30:delay
+function show(){sheet(pause?'暂停本账号所有会话的托管':'等待时间',group('',[5,15,30,60].map(v=>choice(v===60?'1 小时':v+' 分钟','',v===n,()=>{n=v;show()})).join('')+'<div class=row><input aria-label="自定义分钟" placeholder="自定义分钟" id=num type=number min=1 value="'+([5,15,30,60].includes(n)?'':n)+'"></div>')+flex(act('取消',closeSheet)+act(pause?'确认暂停':'完成',()=>{let val=Number(n);if(!Number.isInteger(val)||val<1||val>999999)return note('分钟数无效');if(pause)until=Date.now()+60000*val;else delay=val;closeSheet();render()},'prime')));$('#num').oninput=e=>{n=e.target.value;veil.querySelectorAll('mark').forEach(m=>m.className='')}}
+show()}
+setInterval(()=>{if(until&&Date.now()>=until){until=0;if(!veil.children.length&&['home','host'].includes(page))render()}},1000)
+function render(){
+if(!veil.children.length)events=[]
+let g=groups[gi],title=({home:app,platform:'平台',permissions:'权限中心',owner:'主人',persona:'默认人格',private:'私聊',groups:'群聊',detail:g.name,host:'托管设置'})[page]
+$('header').innerHTML=(page==='platform'?'<span style="width:9px"></span>':btn(svg('back',24),back,'round','aria-label="返回"'))+title
+let html=''
+switch(page){
+case 'home':html=home();break
+case 'platform':html=group('已安装',row('bot',app,phase,()=>go('home')));break
+case 'permissions':html=group('平台 · '+app,line('账号','栗子助手')+line('已授权工具','无'));break
+case 'persona':html=group('新建专属会话',['跟随主会话','青岚','晚星','小栗'].map(n=>choice(n,'',n===persona,()=>{persona=n;go('home');note('已更新默认人格')})).join(''));break
+case 'private':html=group('私聊准入',['仅主人','白名单','所有人','关闭'].map(n=>choice(n,'',priv===n,()=>{priv=n;render()})).join(''))+(priv==='白名单'?group('',summaryRow(allowed,users)):'')+group('会话',line('主人',owner?'主会话':'未绑定')+line('其他人','按用户隔离')+line('回复位置','原私聊'));break
+case 'groups':for(let enabled of [true,false]){let rows=groups.map((g,i)=>g.enabled===enabled?row('people',g.name,g.id,()=>{gi=i;go('detail')}):'').join('');if(rows)html+=group(enabled?'已启用':'已发现',rows)}break
+case 'detail':html=group(g.id,toggle('启用群聊',g.enabled,()=>{g.enabled=!g.enabled;render()}))+(g.enabled?group('群聊回复',line('触发条件','仅 @ 机器人')+line('会话','按发言者隔离')+line('回复位置','原群聊'))+group('群成员准入',toggle('指定群成员白名单',g.limited,()=>{g.limited=!g.limited;render()}))+(g.limited?group('',summaryRow(g.list,members[gi])):''):'');break
+case 'host':html=host()
+}
+body.innerHTML=html
+}
+render()
+picker(allowed,users,false,true)
+</script></html>

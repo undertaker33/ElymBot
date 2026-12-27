@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.PlatformAccountType
 import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PlatformMediaReplyHandle
 import com.elymbot.core.contract.PlatformMonitoringHandle
@@ -15,6 +16,7 @@ import com.elymbot.core.contract.PluginToolAvailability
 import com.elymbot.core.contract.PluginUsageError
 import com.elymbot.core.contract.PluginUsageProvider
 import com.elymbot.core.contract.PluginUsageResult
+import com.elymbot.core.contract.PluginToolAccess
 import com.elymbot.core.contract.ScheduledTasksPluginHandle
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolRegistrationOwner
@@ -49,6 +51,9 @@ class SignedPluginIntegrationTest {
 
     @Test
     fun webSearchAlone() = exercise(listOf("web-search"))
+
+    @Test
+    fun qqOfficialAlone() = exercise(listOf("qq-official"))
 
     @Test
     fun scheduledTasksAlone() = exercise(listOf("scheduled-tasks"))
@@ -172,6 +177,7 @@ class SignedPluginIntegrationTest {
             "wechat" to emptySet(),
             "web-search" to setOf("web_fetch", "web_search", "web_extract"),
             "scheduled-tasks" to setOf("elymbot.scheduled-tasks"),
+            "qq-official" to setOf("qq_official_user_info"),
         )
         val registrations = manager.activeRegistrations()
         val discovery = manager.pluginToolDiscoverySnapshot()
@@ -199,6 +205,41 @@ class SignedPluginIntegrationTest {
                     assertFalse(scene.history || scene.monitor || scene.nestedReply)
                     assertEquals(setOf(PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE, PlatformSegmentType.AUDIO,
                         PlatformSegmentType.VIDEO, PlatformSegmentType.FILE), scene.segmentTypes)
+                }
+                "qq-official" -> {
+                    assertTrue(manager.isPlatformInstallation(identity))
+                    val platform = manager.withActivePluginHandle(id, identity, PlatformPluginHandle::class.java) { handle ->
+                        assertEquals("qq-official", handle.platformId)
+                        assertTrue(handle is PlatformMediaReplyHandle)
+                        assertTrue(handle is com.elymbot.core.contract.PlatformDirectoryHandle)
+                        assertTrue(handle is com.elymbot.core.contract.BotSettingsUiHandle)
+                        assertFalse(handle is com.elymbot.core.contract.PluginConfigurationHandle)
+                        assertFalse(handle is com.elymbot.core.contract.PlatformVerifiedConfigurationHandle)
+                        assertFalse(handle is PlatformMonitoringHandle)
+                        assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+                        assertFalse(handle.capabilities.identifiesHumanMessages)
+                        handle.capabilities
+                    }
+                    assertEquals(setOf(PlatformAccountType.BOT), platform?.accountTypes)
+                    assertEquals(setOf(PlatformMessageScene.PRIVATE, PlatformMessageScene.GROUP), platform?.scenes?.keys)
+                    for (sceneId in setOf(PlatformMessageScene.PRIVATE, PlatformMessageScene.GROUP)) {
+                        val scene = requireNotNull(platform?.scenes?.get(sceneId))
+                        assertTrue(scene.receive && scene.send && scene.reply)
+                        assertFalse(scene.history || scene.monitor || scene.nestedReply)
+                        val expectedSegments = setOf(
+                            PlatformSegmentType.TEXT,
+                            PlatformSegmentType.IMAGE,
+                            PlatformSegmentType.AUDIO,
+                            PlatformSegmentType.VIDEO,
+                            PlatformSegmentType.FILE,
+                        )
+                        assertEquals(expectedSegments, scene.segmentTypes)
+                    }
+                    for (toolId in expected.getValue(id)) {
+                        val declaration = requireNotNull(manager.activeToolDeclaration(identity, toolId))
+                        assertEquals(PluginToolAccess.ACCOUNT_READ, declaration.access)
+                        assertTrue(declaration.requiresAccount && declaration.requiresTarget)
+                    }
                 }
                 "web-search" -> {
                     assertFalse(manager.isPlatformInstallation(identity))

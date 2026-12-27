@@ -1,6 +1,7 @@
 package com.elymbot.android.session
 
 import com.elymbot.android.data.AgentMessageJson
+import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.android.data.PrivateAssetStore
 import com.elymbot.android.data.SessionFrameSource
 import com.elymbot.android.data.SessionHistoryAttachment
@@ -16,7 +17,11 @@ import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.ModelAudioFormat
 import com.elymbot.core.contract.ModelContentPart
+import com.elymbot.core.contract.PlatformInboundProcessing
+import com.elymbot.core.contract.PlatformHistoryVisibility
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PlatformSegmentDetails
+import com.elymbot.core.contract.ToolInstallationIdentity
 import kotlinx.coroutines.CancellationException
 
 internal data class InputProjectionSource(
@@ -24,7 +29,63 @@ internal data class InputProjectionSource(
     val details: Map<Int, PlatformSegmentDetails>,
     val attachments: Map<Int, SessionHistoryAttachment>,
     val tooLargeIndices: Set<Int> = emptySet(),
+    val platformInbox: PlatformInboundInboxEntity? = null,
 )
+
+/** Replaces the QQ Official self-mention only in a host-verified model projection. */
+internal fun projectQqOfficialSelfMentionForModel(
+    inbox: PlatformInboundInboxEntity?,
+    message: AgentMessage,
+): AgentMessage {
+    val row = inbox ?: return message
+    val origin = message.origin
+    val installation = ToolInstallationIdentity(QQ_OFFICIAL_PLUGIN_ID, row.installationInstanceId)
+    if (row.pluginId != QQ_OFFICIAL_PLUGIN_ID || row.channelId != QQ_OFFICIAL_PLUGIN_ID ||
+        row.installationInstanceId.isBlank() || row.accountId.isBlank() || row.sessionId.isBlank() ||
+        row.messageId.isBlank() || message.messageId != row.messageId ||
+        row.historyVisibility !in setOf(
+            PlatformHistoryVisibility.GROUP_MEMBER.name,
+            PlatformHistoryVisibility.GROUP_PUBLIC.name,
+        ) ||
+        origin.installationIdentity != installation || origin.channelId != row.channelId ||
+        origin.accountId != row.accountId || origin.conversationId != row.conversationId ||
+        origin.actorId != row.actorId || origin.scene != PlatformMessageScene.GROUP
+    ) return message
+
+    val targetMatches = when (row.processing) {
+        PlatformInboundProcessing.TRIGGER_AGENT.name -> {
+            val target = message.target
+            target != null &&
+                row.targetChannelId == target.channelId && target.channelId == origin.channelId &&
+                row.targetConversationId == target.conversationId && target.conversationId == origin.conversationId &&
+                row.targetAccountId == target.accountId && target.accountId == origin.accountId &&
+                row.targetActorId == null && target.actorId == null &&
+                target.installationIdentity == installation && target.scene == PlatformMessageScene.GROUP &&
+                target.copy(actorId = null) == origin.copy(actorId = null)
+        }
+
+        PlatformInboundProcessing.CONTEXT_ONLY.name -> message.target == null &&
+            row.targetChannelId == null && row.targetConversationId == null &&
+            row.targetAccountId == null && row.targetActorId == null
+
+        else -> false
+    }
+    if (!targetMatches) return message
+
+    var changed = false
+    val segments = message.segments.map { segment ->
+        if (segment is AgentMessageSegment.Mention && !segment.all && segment.accountId == row.accountId) {
+            changed = true
+            AgentMessageSegment.Text(
+                segment.displayName?.trim()?.takeIf { it.isNotEmpty() && row.accountId !in it }?.let { "@$it" }
+                    ?: "[The bot was mentioned]",
+            )
+        } else {
+            segment
+        }
+    }
+    return if (changed) message.copy(segments = segments) else message
+}
 
 /** Excludes inline quotations, attachments, and their extracted contents. */
 internal fun currentUserProse(source: InputProjectionSource, includeVoiceTranscript: Boolean = false): String =
@@ -78,7 +139,8 @@ internal class ModelInputProjection(
         if (referenced) parts += ModelContentPart.Text("[Referenced message]\n")
         val range = MediaTimeRangeParser.parseResult(rangeText)
         var inline = false
-        for ((index, segment) in source.message.segments.withIndex()) {
+        val message = projectQqOfficialSelfMentionForModel(source.platformInbox, source.message)
+        for ((index, segment) in message.segments.withIndex()) {
             if (!includeInlineQuote && source.details[index]?.inlineQuote == true) continue
             if (!stillAuthorized()) throw IllegalStateException("Input authorization changed")
             val details = source.details[index]

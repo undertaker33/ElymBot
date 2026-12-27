@@ -8,6 +8,7 @@ import com.elymbot.core.contract.AuthorizedHistoryImageReader
 import com.elymbot.core.contract.AuthorizedPublicHistoryImageReader
 import com.elymbot.core.contract.HistoryImageReadRequest
 import com.elymbot.core.contract.HistoryReader
+import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelGateway
@@ -66,13 +67,22 @@ internal fun matchFrozenHistoryContext(
 /** Projects each attachment in place. Failed descriptions retain the host-issued locator. */
 internal suspend fun projectHistorySegments(
     segments: List<PlatformInboundSegmentEntity>,
+    modelInbox: PlatformInboundInboxEntity? = null,
+    modelMessage: AgentMessage? = null,
     describe: suspend (PlatformInboundSegmentEntity) -> String?,
 ): String = buildString {
     for (segment in segments.sortedBy { it.segmentIndex }) {
         when (segment.kind) {
             "TEXT" -> append(segment.textValue.orEmpty())
             "STRUCTURED" -> segment.textValue?.let {
-                append(AgentMessageJson.describe(AgentMessageJson.decodeSegment(Json.parseToJsonElement(it).jsonObject)))
+                val decoded = AgentMessageJson.decodeSegment(Json.parseToJsonElement(it).jsonObject)
+                val projected = if (modelMessage == null) decoded else {
+                    projectQqOfficialSelfMentionForModel(
+                        modelInbox,
+                        modelMessage.copy(segments = listOf(decoded)),
+                    ).segments.single()
+                }
+                append(AgentMessageJson.describe(projected))
             }
             "IMAGE" -> {
                 if (segment.privatePath == null || segment.mediaType?.startsWith("image/", ignoreCase = true) != true) {

@@ -131,11 +131,22 @@ internal class AppReplyTargetSnapshotProvider(
         } ?: throw ReplyTargetAuthorizationException()
         val target = message.target ?: throw ReplyTargetAuthorizationException()
         val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
-        val reference = if (target.scene in setOf(com.elymbot.core.contract.PlatformMessageScene.COMMENT,
-                com.elymbot.core.contract.PlatformMessageScene.DISCUSSION)) {
-            val id = message.messageId ?: throw ReplyTargetAuthorizationException()
-            MessageReference(target, id, message.reference?.rootMessageId ?: id, id)
-        } else null
+        val reference = when {
+            identity.pluginId == QQ_OFFICIAL_PLUGIN_ID && target.scene in setOf(
+                com.elymbot.core.contract.PlatformMessageScene.PRIVATE,
+                com.elymbot.core.contract.PlatformMessageScene.GROUP,
+            ) -> {
+                val id = inbound.messageId.takeIf(String::isNotBlank) ?: throw ReplyTargetAuthorizationException()
+                if (message.messageId != id) throw ReplyTargetAuthorizationException()
+                MessageReference(target, id)
+            }
+            target.scene in setOf(com.elymbot.core.contract.PlatformMessageScene.COMMENT,
+                com.elymbot.core.contract.PlatformMessageScene.DISCUSSION) -> {
+                val id = message.messageId ?: throw ReplyTargetAuthorizationException()
+                MessageReference(target, id, message.reference?.rootMessageId ?: id, id)
+            }
+            else -> null
+        }
         val key = target.deliveryTargetKey(identity)
         return ReplyTargetSnapshot(listOf(ReplyDeliveryTarget(key, ReplyDeliveryTargetKind.PLATFORM, target, identity, reference)), key)
     }
