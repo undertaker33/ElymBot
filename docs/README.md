@@ -17,12 +17,12 @@
 | [能力欠账](OutstandingDebtList.md) | 工作包因后置依赖而明确暂缓的事项 |
 | [重构待办清单](重构待办清单.md) | F001–F059 的新版状态及新旧行为差异 |
 | [工作记录](records/工作记录.md) | 项目文件改动记录与工作包起止时间 |
-| [当前发布](Context-Index.md#当前发布) | Stable 与 Alpha 的版本、更新日志及升级限制 |
+| [当前发布](Context-Index.md#当前发布) | Stable 与 Alpha 的发布记录、安装包、插件版本与升级限制 |
 
 ## 产品与架构
 
-- [功能简表](product/ElymBot-功能简表.md)按 [Stable v0.3.0 交付范围](product/ElymBot-功能简表.md#t03-交付范围)与[Alpha v0.4.0-alpha.1](product/ElymBot-功能简表.md#alpha-v040-alpha1)分别说明。升级前请查阅 [Stable 旧聊天存储清除范围](../updates/stable/v0.3.0/CHANGELOG.md)。
-- [统一资料空间使用](product/ElymBot-功能简表.md#资料空间使用)说明当前源码的目录授权、会话资料、文件操作和外发，其[升级须知](product/ElymBot-功能简表.md#升级须知)适用于首次引入统一资料空间的版本。已发布 Alpha.3 的附件目录用法见 [Alpha.3 更新日志](../updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)，现行升级提示见[下载与安装](../README.md#下载与安装)。
+- [下载与安装](../README.md#下载与安装)按频道列出安装包。旧版 Alpha 升级至 [v0.4.0-alpha.4](../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) 前，请先另存重要资料，再卸载旧 Alpha 并安装新版。Stable 用户另见 [v0.3.0 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。
+- [功能简表](product/ElymBot-功能简表.md)分别说明 [Stable v0.3.0](product/ElymBot-功能简表.md#t03-交付范围) 和 [Alpha v0.4.0-alpha.4](product/ElymBot-功能简表.md#alpha-v040-alpha4) 的功能。Alpha 用户可直接查阅[资料空间使用](product/ElymBot-功能简表.md#资料空间使用)、[助手可访问的资料](product/ElymBot-功能简表.md#助手可访问的资料)、[聊天媒体与引用](product/ElymBot-功能简表.md#聊天媒体与引用)和[插件配置](../README.md#alpha-插件上手)。
 - [重构前功能盘点](product/ElymBot-重构前功能盘点.md)第五节记录 D01–D16。
 - [Minimal Core 设计](architecture/ElymBot-Minimal-Core设计.md)说明 Agent、会话、上下文和插件的运行边界。
 - [代码组织](architecture/ElymBot-代码组织.md)说明 App、Core 和插件如何划分源码与构建依赖。

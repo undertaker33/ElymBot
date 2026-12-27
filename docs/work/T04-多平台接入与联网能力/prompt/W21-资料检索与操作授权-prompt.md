@@ -6,7 +6,7 @@
 
 - [任务书统一资料空间增补](../T04-多平台接入与联网能力.md#2026-12-21-用户增补--统一资料空间与应用内管理)、[Spec](../T04-多平台接入与联网能力-spec.md#统一资料空间增补)、[Tasks](../T04-多平台接入与联网能力-tasks.md#统一资料空间增补)、[Checklist](../T04-多平台接入与联网能力-checklist.md#统一资料空间增补)。
 - [仓库规则](../../../../AGENTS.md)、[工作包规则](../../../rules/WorkPackageRules.md)、[协作规则](../../../rules/子代理协作规则.md#模型分工)。
-- [目录解析](../../../../app/src/main/kotlin/com/elymbot/android/data/AppReadOnlyTextFileRootResolver.kt)、[历史契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/HistoryContracts.kt)、[历史工具](../../../../core/src/main/kotlin/com/elymbot/core/tool/HistoryReadToolSource.kt)、[文本访问](../../../../core/src/main/kotlin/com/elymbot/core/tool/ReadOnlyTextFileAccess.kt)、[工具授权](../../../../app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt)、[权限目录](../../../../app/src/main/kotlin/com/elymbot/android/data/AppToolPermissionMatrix.kt)。
+- [目录解析](https://github.com/undertaker33/ElymBot/blob/61b1c234612df65eedea964f888b1b8679df68a3/app/src/main/kotlin/com/elymbot/android/data/AppReadOnlyTextFileRootResolver.kt)、[历史契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/HistoryContracts.kt)、[历史工具](../../../../core/src/main/kotlin/com/elymbot/core/tool/HistoryReadToolSource.kt)、[文本访问](../../../../core/src/main/kotlin/com/elymbot/core/tool/ReadOnlyTextFileAccess.kt)、[工具授权](../../../../app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt)、[权限目录](../../../../app/src/main/kotlin/com/elymbot/android/data/AppToolPermissionMatrix.kt)。
 
 ## 顺序与范围
 

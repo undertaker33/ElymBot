@@ -10,8 +10,8 @@
 | 资料空间与会话资料 | [资料页面](../app/src/main/kotlin/com/elymbot/android/ui/MaterialSpacePage.kt) · [目录访问](../app/src/main/kotlin/com/elymbot/android/data/MaterialDocumentStore.kt) · [会话资料归档](../app/src/main/kotlin/com/elymbot/android/data/SessionMaterialArchive.kt) · [外部副本](../app/src/main/kotlin/com/elymbot/android/data/ManagedMaterialCopies.kt) · [使用说明](product/ElymBot-功能简表.md#资料空间使用) |
 | 资料工具与历史授权 | [资料工具](../core/src/main/kotlin/com/elymbot/core/tool/MaterialFileToolSource.kt) · [文件访问](../app/src/main/kotlin/com/elymbot/android/session/AppMaterialFileAccess.kt) · [历史范围](../app/src/main/kotlin/com/elymbot/android/session/AppHistoryMaterialReader.kt) |
 | 工具调用与权限 | [ReAct 循环](../core/src/main/kotlin/com/elymbot/core/agent/ReActAgentRuntime.kt) · [工具注册表](../core/src/main/kotlin/com/elymbot/core/tool/ToolRegistry.kt) · [宿主准入](../app/src/main/kotlin/com/elymbot/android/session/AppToolAccessPolicy.kt) |
-| 平台与插件 | [平台契约](../core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt) · [配对与引用契约](../core/src/main/kotlin/com/elymbot/core/contract/PlatformPeerContracts.kt) · [平台宿主](../app/src/main/kotlin/com/elymbot/android/session/AppPlatformRuntimeHost.kt) · [插件运行时](../app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginRuntimeManager.kt) · [napcatqq](../plugins/qq/) · [定时任务](../plugins/scheduled-tasks/) · [联网搜索](../plugins/web-search/) · [微信](../plugins/wechat/) |
-| 权限与平台配置 | [权限中心](../app/src/main/kotlin/com/elymbot/android/ui/ToolPermissionsPage.kt) · [权限矩阵](../app/src/main/kotlin/com/elymbot/android/data/AppToolPermissionMatrix.kt) · [微信平台页](../app/src/main/kotlin/com/elymbot/android/ui/WechatPlatformPage.kt) · [联网额度交互](../app/src/main/kotlin/com/elymbot/android/ui/PluginUsageActions.kt) |
+| 平台与插件 | [平台契约](../core/src/main/kotlin/com/elymbot/core/contract/PlatformPluginContracts.kt) · [配对与引用契约](../core/src/main/kotlin/com/elymbot/core/contract/PlatformPeerContracts.kt) · [平台宿主](../app/src/main/kotlin/com/elymbot/android/session/AppPlatformRuntimeHost.kt) · [插件运行时](../app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginRuntimeManager.kt) · [napcatqq](../plugins/qq/) · [定时任务](../plugins/scheduled-tasks/) · [联网搜索](../plugins/web-search/) · [微信](../plugins/wechat/) · [Telegram](../plugins/telegram/) |
+| 权限与平台配置 | [权限中心](../app/src/main/kotlin/com/elymbot/android/ui/ToolPermissionsPage.kt) · [权限矩阵](../app/src/main/kotlin/com/elymbot/android/data/AppToolPermissionMatrix.kt) · [微信平台页](../app/src/main/kotlin/com/elymbot/android/ui/WechatPlatformPage.kt) · [Telegram 配置](../plugins/telegram/src/main/kotlin/com/elymbot/android/plugins/telegram/ui/TelegramSettingsPresenter.kt) · [联网额度交互](../app/src/main/kotlin/com/elymbot/android/ui/PluginUsageActions.kt) |
 | QQ 历史授权与截断 | [宿主范围解析](../app/src/main/kotlin/com/elymbot/android/session/QqHistoryScopeResolver.kt) · [OneBot 历史窗口](../plugins/qq/src/main/kotlin/com/elymbot/android/plugins/qq/QqOneBotHistory.kt) |
 | 后台与诊断 | [前台运行](../app/src/main/kotlin/com/elymbot/android/runtime/background/PlatformForegroundRuntime.kt) · [诊断服务](../app/src/main/kotlin/com/elymbot/android/diagnostics/AndroidDiagnosticService.kt) |
 | App、Core 和插件的实际构建边界 | [模块注册](../settings.gradle.kts) · [App 依赖](../app/build.gradle.kts) · [Core 配置](../core/build.gradle.kts) |
@@ -27,7 +27,7 @@
 | T01 | [Core 和基础 App 重构](work/archive/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `archived` | 2026-11-22 实体设备验收通过。[Checklist](work/archive/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) · [交付回顾与补验边界](work/archive/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭) |
 | T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `archived` | 2026-12-05 结项，PR #2、#3 先后合入。[验收汇总](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#2026-12-05--发布后-checklist-证据对照) · [Stable 发行](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#2026-12-05--stable-双源发布) |
 | T03 | [会话运行可靠性与诊断](work/archive/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `archived` | 2026-12-17 [实施进度与证据](#t03-实施进度) |
-| T04 | [多平台接入与联网能力](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md) | `not_implemented` | 实施与验收进行中。napcatqq 真实联验因 QQ 安全中心风险设备下线提醒暂停，跨端识别与同步未验证。[Tasks](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-tasks.md) · [Checklist](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-checklist.md) · [W11](work/T04-多平台接入与联网能力/feedback/W11-NapCat%20QQ接入-feedback.md) |
+| T04 | [多平台接入与联网能力](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md) | `not_implemented` | 实施与验收进行中。[Tasks](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-tasks.md) · [Checklist](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-checklist.md) · [集成与交付](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md) |
 
 ### T03 实施进度
 
@@ -37,16 +37,19 @@ T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会�
 
 ## 当前发布
 
-| 版本线 | 当前版本与状态 |
+| 频道 | 版本与范围 |
 | --- | --- |
 | Stable | [v0.3.0](../updates/stable/v0.3.0/CHANGELOG.md)（`versionCode=9`）已双源发布，QQ 与定时任务插件均为 0.2.0，最小宿主 code 9。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) |
-| Alpha | [v0.4.0-alpha.1](../updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)（`versionCode=9`）提供 napcatqq、定时任务和联网三个独立插件。基础 APK 不预装插件。APK 和三个插件的双源附件名称、大小与 SHA-256 已核对。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.1) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.1) |
-| 历史 Alpha | [v0.3.0-alpha.3](../updates/alpha/v0.3.0-alpha.3/CHANGELOG.md)（`versionCode=8`），2026-12-16 已在 [GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-alpha.3) 与 [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-alpha.3) 发布。QQ 为 0.2.0-alpha.2，定时任务为 0.2.0-alpha.1。该版双源签名索引已核验，两端内容一致。 |
+| Alpha | [v0.4.0-alpha.4](../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md)（`versionCode=12`）引入统一资料空间。签名构建基线为 `30be349`，仅交付 `ElymBot-v0.4.0-alpha.4.apk`。构建与签名见 [W10 核验记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#alpha4-签名包核验)。 |
+| 上一版 Alpha | [v0.4.0-alpha.3](../updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)（`versionCode=11`）加入 Telegram、聊天媒体与附件归档。[GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.3) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.3) |
 
-从旧聊天存储版本覆盖升级会清除历史、摘要、检查点及历史附件引用，升级前请另存重要内容。保留项见 [Stable 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。
+**Alpha.4 升级**　先另存重要资料，再卸载旧 Alpha 并重新安装。卸载会清除应用私有数据，无需删除用户选择的资料目录。外部 JSONL 副本不能恢复完整会话。详见[升级须知](product/ElymBot-功能简表.md#升级须知)。
 
-早期 `v0.2.0-alpha.1` 试制包沿用旧包名。安装与升级配对见[发布与签名规则](rules/发布与签名规则.md#app-内更新验收配对)。
+**插件**　Alpha.4 复用 Alpha.3 的签名目录。Telegram、微信 ClawBot、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq（`qq`）沿用 `0.3.0-alpha.1`。安装入口见 [Alpha 插件上手](../README.md#alpha-插件上手)。QQ 官方机器人不在此版内。
 
-本版 Alpha 的功能和限制见[功能简表](product/ElymBot-功能简表.md#alpha-v040-alpha1)。升级前请记录任务和插件设置，卸载旧版 QQ 与定时任务插件后再安装新版，旧插件数据与绑定不迁移。安装与跨版本限制见 [T04 工作包](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md)。napcatqq 真实联验因 QQ 安全中心风险设备下线提醒暂停，原因尚未确认，跨端识别和同步未验证。
+Stable 旧聊天存储的清除范围见 [Stable 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。旧版包名、覆盖安装条件和不同版本的验证场景见[发布与签名规则](rules/发布与签名规则.md#app-内更新验收配对)。
 
-当前源码的 T04 增补包含权限中心、三款原插件更新和微信插件，尚未作为上述版本发行。微信真机调试的范围与限制见 [W12 记录](work/T04-多平台接入与联网能力/feedback/W12-微信接入-feedback.md)。条件监控无可用来源。T04 验收状态以工作包记录为准。
+### T04 验证记录
+
+- 平台接入见 [napcatqq](work/T04-多平台接入与联网能力/feedback/W11-NapCat%20QQ接入-feedback.md)、[微信](work/T04-多平台接入与联网能力/feedback/W12-微信接入-feedback.md)和 [Telegram](work/T04-多平台接入与联网能力/feedback/W13-Telegram接入-feedback.md)。napcatqq 真实联验暂停，跨端识别与同步未验证。
+- 资料空间见[目录与会话归档](work/T04-多平台接入与联网能力/feedback/W20-资料目录与会话归档-feedback.md)、[检索与操作授权](work/T04-多平台接入与联网能力/feedback/W21-资料检索与操作授权-feedback.md)和[界面](work/T04-多平台接入与联网能力/feedback/W22-资料空间界面-feedback.md)。Telegram 和资料空间的用户验收按[集中验收决定](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-26-用户决定--接续与集中验收)另行记录。
