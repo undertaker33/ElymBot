@@ -448,15 +448,20 @@ internal class JsonlSessionHistoryStore(
             removed
         }
 
-    suspend fun restoreCheckpoint(sessionId: String, checkpointId: String): Pair<SessionHistoryCheckpoint, List<SessionHistoryMessage>> =
+    suspend fun restoreCheckpoint(
+        sessionId: String,
+        checkpointId: String,
+        excludedMessageIds: Set<String> = emptySet(),
+    ): Pair<SessionHistoryCheckpoint, List<SessionHistoryMessage>> =
         withSession(sessionId) { path ->
             val state = readState(path, sessionId)
             val selected = state.checkpoints[checkpointId]
                 ?: throw IllegalArgumentException("Checkpoint is not retained in session history.")
             val discarded = state.messagesByPosition.values
-                .filter { it.turnSequence > selected.boundaryTurnSequence }
+                .filter { it.turnSequence > selected.boundaryTurnSequence || it.id in excludedMessageIds }
             val events = readEvents(path, sessionId)
             val retained = events.filter { event ->
+                if (event.message?.id?.let(excludedMessageIds::contains) == true) return@filter false
                 if (event.type == EVENT_CHECKPOINT) {
                     val checkpoint = event.checkpoint ?: return@filter false
                     checkpoint.creationOrder <= selected.creationOrder

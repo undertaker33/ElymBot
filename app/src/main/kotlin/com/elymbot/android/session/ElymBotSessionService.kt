@@ -961,15 +961,23 @@ class ElymBotSessionService internal constructor(
             val pendingDeliveries = mutableListOf<ChatPendingDelivery>()
             for (item in delivery.deliveries) {
                 if (item.delivery.messageId in displayedIds ||
+                    (item.delivery.targetKey.startsWith("manual:") &&
+                        (!item.delivery.historyVisibilityGate || item.delivery.status == ReplyDeliveryStatus.CANCELLED.name)) ||
                     item.delivery.status == ReplyDeliveryStatus.DELIVERED.name ||
                     (item.delivery.targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name &&
                         item.delivery.status == ReplyDeliveryStatus.CANCELLED.name)
                 ) {
                     continue
                 }
-                if (isDeliveryWithinConversationWindow(item, source.history)) {
-                    pendingDeliveries += item.delivery.toChatPendingDelivery()
+                val manualOutstanding = item.delivery.targetKind == ReplyDeliveryTargetKind.PLATFORM.name &&
+                    item.delivery.targetKey.startsWith("manual:") &&
+                    item.delivery.status in setOf(ReplyDeliveryStatus.FAILED.name, ReplyDeliveryStatus.UNKNOWN.name)
+                val inWindow = if (manualOutstanding) {
+                    isOutstandingManualDeliveryInWindow(item, sessionId, source.history)
+                } else {
+                    isDeliveryWithinConversationWindow(item, source.history)
                 }
+                if (inWindow) pendingDeliveries += item.delivery.toChatPendingDelivery(sessionId)
             }
             Conversation(
                 messages = if (externalKind == ExternalConversationKind.GROUP) {
@@ -1255,13 +1263,14 @@ class ElymBotSessionService internal constructor(
                         historyStore.observeMaterialRevision(sessionId).map {
                             val page = historyStore.transcriptAround(sessionId, anchor.messageId, anchor.before, anchor.after)
                             if (page == null) {
-                                ConversationHistoryWindow(emptyList(), false, null, null, null)
+                                ConversationHistoryWindow(emptyList(), false, null, null, null, isAnchored = true)
                             } else {
                                 val next = ViewedTranscriptWindow(page.messages.firstOrNull()?.id, page.hasBefore,
                                     anchor.copy(lastMessageId = page.messages.lastOrNull()?.id, messageCount = page.messages.size, hasNewer = page.hasAfter))
                                 if (state != null && next != window) updateViewedTranscriptWindow(state.generation, sessionId, window, next)
                                 ConversationHistoryWindow(page.messages, page.hasBefore, page.messages.firstOrNull()?.turnSequence,
-                                    page.messages.firstOrNull()?.messageIndex, page.messages.lastOrNull()?.turnSequence, page.hasAfter)
+                                    page.messages.firstOrNull()?.messageIndex, page.messages.lastOrNull()?.turnSequence, page.hasAfter,
+                                    isAnchored = true)
                             }
                         }
                     } else if (window?.firstMessageId == null) {
@@ -2085,10 +2094,24 @@ class ElymBotSessionService internal constructor(
         ) fail(UiIssue.InvalidInput)
         val sessionId = repository.database.replySubmissionDao().sessionForMessage(messageId)
             ?: fail(UiIssue.InvalidInput)
+        var targetMessageJson = current.targetMessageJson
         if (current.targetKey.startsWith("manual:")) {
             val source = manualSource(sessionId, current.targetKey.removePrefix("manual:")) ?: fail(UiIssue.InvalidInput)
-            if (current.failureCode?.endsWith("|true") != true || current.savedTargetMessage()?.reference != manualReference(source)) {
+            val saved = current.savedTargetMessage() ?: fail(UiIssue.InvalidInput)
+            val reference = manualReference(source) ?: fail(UiIssue.InvalidInput)
+            if (current.failureCode?.endsWith("|true") != true || saved.reference != reference || saved.target != reference.route) {
                 fail(UiIssue.InvalidInput)
+            }
+            // Older manual text deliveries saved the reference with an empty segment list.
+            // Repair only on an explicit, confirmed retry of the original text message.
+            if (saved.segments.isEmpty()) {
+                val message = repository.database.messageDao().get(messageId)
+                    ?.takeIf { it.sessionId == sessionId && it.role == MESSAGE_ROLE_ASSISTANT &&
+                        it.category == MESSAGE_CATEGORY_OUTBOX && it.text.isNotBlank() }
+                    ?: fail(UiIssue.InvalidInput)
+                targetMessageJson = AgentMessageJson.encode(
+                    saved.copy(segments = listOf(AgentMessageSegment.Text(message.text))),
+                ).toString()
             }
         } else requireWritableConversation(sessionId)
         val changed = sessionLock(sessionId).withLock {
@@ -2096,11 +2119,22 @@ class ElymBotSessionService internal constructor(
             deliveries.retryConfirmedFailure(
                 messageId = messageId,
                 deliveryId = deliveryId,
+                expectedFailureCode = current.failureCode,
+                expectedTargetMessageJson = current.targetMessageJson,
+                targetMessageJson = targetMessageJson,
                 now = System.currentTimeMillis(),
             )
         }
         if (changed != 1) fail(UiIssue.InvalidInput)
         drainPlatformOutbox()
+    }
+
+    override suspend fun dismissFailedDelivery(sessionId: String, messageId: String, deliveryId: String) {
+        repository.initialize()
+        val changed = sessionLock(sessionId).withLock {
+            repository.database.replyDeliveryDao().dismissFailedManual(sessionId, messageId, deliveryId, System.currentTimeMillis())
+        }
+        if (changed != 1) fail(UiIssue.InvalidInput)
     }
 
     override suspend fun skipAppGuide() {
@@ -3964,7 +3998,7 @@ class ElymBotSessionService internal constructor(
         val inbound = direct ?: message?.takeIf { it.sessionId == sessionId }?.let {
             routes.getTriggeredInboundForTurn(sessionId, it.turnSequence)
         } ?: return null
-        if (inbound.pluginId == WECHAT_PLATFORM_ID) return null
+        if (inbound.status == INBOUND_STATUS_STALE || inbound.pluginId == WECHAT_PLATFORM_ID) return null
         if (!inbound.isScopedPlatformRecord()) return null
         val identity = ToolInstallationIdentity(inbound.pluginId, inbound.installationInstanceId)
         val runtime = runtimePlatformIdentity(identity) ?: return null
@@ -4025,8 +4059,13 @@ class ElymBotSessionService internal constructor(
         val stored = repository.database.withTransaction {
             val conversations = repository.database.conversationDao()
             val conversation = conversations.get(sessionId) ?: return@withTransaction false
+            val liveInbound = repository.database.platformRouteDao().inboundById(inbound.id)
+                ?: return@withTransaction false
+            if (liveInbound.sessionId != sessionId || liveInbound.status == INBOUND_STATUS_STALE) {
+                return@withTransaction false
+            }
             val turns = repository.database.turnDao()
-            val turn = inbound.turnSequence?.let { turns.get(sessionId, it) } ?: run {
+            val turn = liveInbound.turnSequence?.let { turns.get(sessionId, it) } ?: run {
                 val sequence = conversation.nextTurnSequence
                 val persona = repository.database.personaDao().get(conversation.personaId) ?: return@withTransaction false
                 val created = TurnEntity(sessionId, sequence, UUID.randomUUID().toString(), UUID.randomUUID().toString(),
@@ -4035,6 +4074,14 @@ class ElymBotSessionService internal constructor(
                 conversations.update(conversation.copy(nextTurnSequence = sequence + 1, lastActivityAt = now))
                 created
             }
+            val acceptedAt = maxOf(now, (repository.database.checkpointDao().currentCreatedAt(sessionId) ?: 0L) + 1)
+            // Each new manual submission shares the turn's execution identity. Allocate
+            // its slot from all prior submissions, including failed and cancelled ones.
+            val lastOrdinal = repository.database.replySubmissionDao().highestMessageOrdinalForCall(
+                sessionId, turn.executionId, turn.attemptId, turn.sequence, Int.MAX_VALUE, Int.MAX_VALUE,
+            )
+            if (lastOrdinal == Int.MAX_VALUE) return@withTransaction false
+            val messageOrdinal = (lastOrdinal ?: -1) + 1
             val id = UUID.randomUUID().toString()
             repository.database.messageDao().insert(MessageEntity(id, sessionId, turn.sequence,
                 repository.database.messageDao().nextIndex(sessionId, turn.sequence), MESSAGE_ROLE_ASSISTANT, text,
@@ -4043,10 +4090,10 @@ class ElymBotSessionService internal constructor(
             val targetKey = "manual:${inbound.id}"
             repository.database.replySubmissionDao().insert(com.elymbot.android.data.ReplySubmissionEntity(
                 id, sessionId, turn.sequence, turn.executionId, turn.attemptId, Int.MAX_VALUE, Int.MAX_VALUE,
-                0, "manual:${inbound.id}", 0, targetKey, now,
+                messageOrdinal, "manual:${inbound.id}", 0, targetKey, acceptedAt,
             ))
             val encoded = AgentMessageJson.encode(AgentMessage(origin = target, target = target, reference = reference,
-                segments = emptyList())).toString()
+                segments = listOf(AgentMessageSegment.Text(text)))).toString()
             repository.database.replyDeliveryDao().insertAll(listOf(ReplyDeliveryEntity(
                 UUID.randomUUID().toString(), id, targetKey, ReplyDeliveryTargetKind.PLATFORM.name,
                 target.channelId, target.conversationId, target.accountId, target.actorId, identity.pluginId, identity.instanceId,
@@ -5951,7 +5998,11 @@ class ElymBotSessionService internal constructor(
                     referenceMessageId = envelope.message.reference?.messageId,
                     turnSequence = null,
                     receivedAtEpochMillis = envelope.message.createdAtEpochMillis?.takeIf { it > 0 } ?: now,
-                    updatedAtEpochMillis = now,
+                    // Order stored context against the local checkpoint even when both
+                    // are accepted in the same clock millisecond.
+                    updatedAtEpochMillis = if (isContextOnly) {
+                        maxOf(now, (repository.database.checkpointDao().currentCreatedAt(sessionId) ?: 0L) + 1)
+                    } else now,
                     normalizedRouteJson = com.elymbot.android.data.MessageHistoryContent.encode(
                         envelope.message.copy(segments = emptyList()), referenceInboxId = referenceInboxId,
                     ),
@@ -6593,7 +6644,7 @@ class ElymBotSessionService internal constructor(
             id = "platform-context:${row.id}",
             text = if (message == null) row.text else parts.filterIsInstance<ChatDisplayPart.Text>().joinToString("") { it.text },
             assistant = false,
-            author = row.actorId,
+            author = null,
             parts = parts,
             reference = shownReference,
             timestampEpochMillis = row.receivedAtEpochMillis,
@@ -9501,13 +9552,18 @@ class ElymBotSessionService internal constructor(
                         result.reason.name,
                     )
                 }
-                suspend fun resolveDelivery() = repository.database.replyDeliveryDao().resolveAttempt(
-                    item.delivery.id,
-                    status.name,
-                    remoteId,
-                    failureCode,
-                    resolvedAt,
-                )
+                suspend fun resolveDelivery() = repository.database.withTransaction {
+                    val changed = repository.database.replyDeliveryDao().resolveAttempt(
+                        item.delivery.id, status.name, remoteId, failureCode, resolvedAt,
+                    )
+                    // A checkpoint may have detached the attempt while the platform was responding.
+                    if (status != ReplyDeliveryStatus.UNKNOWN) {
+                        repository.database.retiredReplyDao().resolveReceipt(
+                            item.sessionId, item.delivery.messageId, item.delivery.targetKey, status.name, remoteId,
+                        )
+                    }
+                    changed
+                }
                 if (status == ReplyDeliveryStatus.DELIVERED && item.delivery.historyVisibilityGate) {
                     var projected = false
                     while (!projected) {
@@ -9910,7 +9966,8 @@ class ElymBotSessionService internal constructor(
             if (manualId != null) {
                 if (item.text.isBlank() || item.delivery.savedTargetMessage()?.segments?.any { it.mediaResourceOrNull() != null } == true) return false
                 val source = repository.database.platformRouteDao().inboundById(manualId) ?: return false
-                if (source.sessionId != item.sessionId || source.pluginId != stable.pluginId || source.installationInstanceId != stable.instanceId ||
+                if (source.sessionId != item.sessionId || source.status == INBOUND_STATUS_STALE ||
+                    source.pluginId != stable.pluginId || source.installationInstanceId != stable.instanceId ||
                     !manualSourceAllowed(source, platform, stable)) return false
                 val reference = manualReference(source) ?: return false
                 return reference.route == target && item.delivery.savedTargetMessage()?.reference == reference
@@ -10310,7 +10367,16 @@ class ElymBotSessionService internal constructor(
             displayNumber = (checkpoints.maxOfOrNull { it.displayNumber } ?: 0) + 1,
             boundaryTurnSequence = latest.sequence,
             creationOrder = (checkpoints.maxOfOrNull { it.creationOrder } ?: 0L) + 1,
-            createdAtEpochMillis = System.currentTimeMillis(),
+            // Preserve local insertion order when a checkpoint and an inbound or manual
+            // reply share a clock millisecond.
+            createdAtEpochMillis = maxOf(
+                System.currentTimeMillis(),
+                maxOf(
+                    repository.database.platformRouteDao().latestStoredContextTime(sessionId) ?: 0L,
+                    repository.database.replySubmissionDao().latestManualAcceptedAt(sessionId) ?: 0L,
+                    repository.database.checkpointDao().currentCreatedAt(sessionId) ?: 0L,
+                ) + 1,
+            ),
         )
         repository.database.checkpointDao().insert(
             CheckpointEntity(
@@ -10350,6 +10416,18 @@ class ElymBotSessionService internal constructor(
         if (expectedCheckpointId != null && selected.id != expectedCheckpointId) fail(UiIssue.InvalidInput)
         repository.database.checkpointDao().deleteAfter(sessionId, selected.creationOrder)
         val retiredAt = System.currentTimeMillis()
+        // Context-only inbound rows have no turn. Their updated timestamp is the host's
+        // insertion time while stored, independent of the platform's message timestamp.
+        repository.database.platformRouteDao().retireContextAfterCheckpoint(
+            sessionId, selected.boundaryTurnSequence, selected.createdAtEpochMillis,
+            selected.id == emptyCheckpointId(sessionId), retiredAt,
+        )
+        repository.database.platformRouteDao().retireTriggeredAfterCheckpoint(sessionId, selected.boundaryTurnSequence, retiredAt)
+        // Manual replies can share an older turn. Remove their history gate after the
+        // checkpoint while preserving the result of any external attempt.
+        repository.database.replyDeliveryDao().retireManualAfterCheckpoint(
+            sessionId, selected.createdAtEpochMillis, retiredAt,
+        )
         val removedTurns = repository.database.turnDao().after(sessionId, selected.boundaryTurnSequence)
         repository.database.retiredReplyDao().retireExecutions(
             removedTurns.map { turn ->
@@ -10363,7 +10441,7 @@ class ElymBotSessionService internal constructor(
             },
         )
         val detachedReceipts = repository.database.replySubmissionDao()
-            .externalEffectsAfter(sessionId, selected.boundaryTurnSequence)
+            .externalEffectsAfter(sessionId, selected.boundaryTurnSequence, selected.createdAtEpochMillis)
             .mapNotNull { delivery ->
                 val channelId = delivery.channelId ?: return@mapNotNull null
                 val conversationId = delivery.conversationId ?: return@mapNotNull null
@@ -10539,6 +10617,7 @@ class ElymBotSessionService internal constructor(
         status = status.toChatDeliveryStatus(),
         manual = targetKey.startsWith("manual:"),
         retryable = status == ReplyDeliveryStatus.FAILED.name && failureCode?.endsWith("|true") == true,
+        scene = savedTargetMessage()?.target?.scene ?: PlatformMessageScene.UNSPECIFIED,
     )
 
     private fun RetiredReplyReceiptEntity.toChatDetachedDeliveryReceipt() = ChatDetachedDeliveryReceipt(
@@ -10554,18 +10633,55 @@ class ElymBotSessionService internal constructor(
         remoteMessageId = remoteMessageId,
     )
 
-    private fun ReplyDeliveryEntity.toChatPendingDelivery() = ChatPendingDelivery(
-        id = id,
-        messageId = messageId,
-        targetKey = targetKey,
-        kind = targetKind,
-        channelId = channelId,
-        conversationId = conversationId,
-        accountId = accountId,
-        status = status.toChatDeliveryStatus(),
-        availableAtEpochMillis = availableAtEpochMillis,
-        releasesChatMessage = targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name || historyVisibilityGate,
-    )
+    private suspend fun ReplyDeliveryEntity.toChatPendingDelivery(sessionId: String): ChatPendingDelivery {
+        val manual = targetKey.startsWith("manual:")
+        val preview = if (manual && status == ReplyDeliveryStatus.FAILED.name) {
+            repository.database.messageDao().get(messageId)?.takeIf { it.sessionId == sessionId }
+                ?.text?.replace(Regex("""[\s\p{Cc}\p{Cf}\p{Z}]+"""), " ")?.trim()?.takeIf(String::isNotEmpty)
+                ?.let { value ->
+                    val count = value.codePointCount(0, value.length)
+                    if (count > 80) value.substring(0, value.offsetByCodePoints(0, 80)) else value
+                }
+        } else null
+        return ChatPendingDelivery(
+            id = id,
+            messageId = messageId,
+            targetKey = targetKey,
+            kind = targetKind,
+            channelId = channelId,
+            conversationId = conversationId,
+            accountId = accountId,
+            status = status.toChatDeliveryStatus(),
+            availableAtEpochMillis = availableAtEpochMillis,
+            releasesChatMessage = targetKind == ReplyDeliveryTargetKind.APP_TRANSCRIPT.name || historyVisibilityGate,
+            scene = savedTargetMessage()?.target?.scene ?: PlatformMessageScene.UNSPECIFIED,
+            manual = manual,
+            retryable = status == ReplyDeliveryStatus.FAILED.name && failureCode?.endsWith("|true") == true,
+            manualPreview = preview,
+        )
+    }
+
+    private suspend fun isOutstandingManualDeliveryInWindow(
+        item: ReplyDeliveryWithSubmission,
+        sessionId: String,
+        window: ConversationHistoryWindow,
+    ): Boolean {
+        if (item.sessionId != sessionId || !item.delivery.historyVisibilityGate ||
+            repository.database.retiredReplyDao().isRetired(sessionId, item.executionId, item.attemptId)
+        ) return false
+        val message = repository.database.messageDao().get(item.delivery.messageId) ?: return false
+        if (message.sessionId != sessionId || message.turnSequence != item.turnSequence) return false
+
+        // Failed and unknown manual sends are absent from the transcript. Keep them
+        // available at the live tail even when later delivered messages move its first page.
+        if (!window.isAnchored) return true
+
+        // An anchored history window must not expose actions from outside that window.
+        val first = window.messages.firstOrNull()?.position ?: return false
+        val last = window.messages.lastOrNull()?.position ?: return false
+        val position = com.elymbot.android.data.SessionHistoryPosition(message.turnSequence, message.messageIndex)
+        return position in first..last
+    }
 
     private suspend fun isDeliveryWithinConversationWindow(
         item: ReplyDeliveryWithSubmission,
@@ -11031,7 +11147,8 @@ class ElymBotSessionService internal constructor(
             return ChatMessageReference(reference.messageId, original.author, parts.filterIsInstance<ChatDisplayPart.Text>()
                 .joinToString("") { it.text }.takeIf(String::isNotBlank), parts)
         }
-        val row = referenceInboxId?.let { repository.database.platformRouteDao().inboundById(it) } ?: return unavailable
+        val row = referenceInboxId?.let { repository.database.platformRouteDao().inboundById(it) }
+            ?.takeUnless { it.status == INBOUND_STATUS_STALE } ?: return unavailable
         val segments = repository.database.platformRouteDao().inboundSegments(row.id)
         val origin = row.normalizedMessage(segments)?.origin ?: return unavailable
         if (row.sessionId != sessionId || row.messageId != reference.messageId || row.pluginId != identity.pluginId ||
@@ -11039,7 +11156,7 @@ class ElymBotSessionService internal constructor(
             row.visibilityScopeId != visibilityScopeId || !matchesReferenceRoute(route, origin)) return unavailable
         val stored = historyStore.message(sessionId, stableHistoryMessageId("platform-inbound:${row.id}"))
         val parts = stored?.displayParts(false) ?: platformDisplayParts(row, segments, false)
-        return ChatMessageReference(reference.messageId, row.actorId, parts.filterIsInstance<ChatDisplayPart.Text>()
+        return ChatMessageReference(reference.messageId, null, parts.filterIsInstance<ChatDisplayPart.Text>()
             .joinToString("") { it.text }.takeIf(String::isNotBlank), parts)
     }
 
@@ -11070,11 +11187,15 @@ class ElymBotSessionService internal constructor(
             ChatMessageReference(content?.first?.reference?.messageId ?: "inline:$id", reference?.author,
                 inline.filterIsInstance<ChatDisplayPart.Text>().joinToString("") { it.text }.takeIf(String::isNotBlank), inline)
         } else reference
+        val platformSource = if (role == MESSAGE_ROLE_USER && author != null) {
+            repository.database.platformRouteDao().getTriggeredInboundForTurn(sessionId, turnSequence)
+                ?.takeIf { stableHistoryMessageId("platform-inbound:" + it.id) == id }
+        } else null
         return ChatMessage(
             id = id,
             text = if (content == null) text else parts.filterIsInstance<ChatDisplayPart.Text>().joinToString("") { it.text },
             assistant = role == MESSAGE_ROLE_ASSISTANT,
-            author = author,
+            author = author?.takeUnless { it == platformSource?.actorId },
             image = if (content == null) withContext(Dispatchers.IO) {
                 attachments.firstOrNull()?.let { displayAssetUri(it.privatePath) }
             } else null,
@@ -11584,6 +11705,7 @@ class ElymBotSessionService internal constructor(
         val firstMessageIndex: Int?,
         val lastTurnSequence: Long?,
         val hasNewerMessages: Boolean = false,
+        val isAnchored: Boolean = false,
     )
 
     private data class ViewedTranscriptWindow(

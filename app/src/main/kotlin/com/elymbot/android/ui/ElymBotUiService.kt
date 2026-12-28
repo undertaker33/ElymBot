@@ -20,6 +20,7 @@ import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.PlatformCapabilities
 import com.elymbot.core.contract.PlatformAccountType
 import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.ScheduledTaskMonitor
 import com.elymbot.core.contract.PluginConfigurationField
@@ -171,6 +172,8 @@ interface ElymBotUiService {
     suspend fun steerTurn(sessionId: String, text: String)
     suspend fun retry(sessionId: String)
     suspend fun retryDelivery(messageId: String, deliveryId: String)
+    /** Removes one confirmed failed manual delivery from this conversation's pending actions. */
+    suspend fun dismissFailedDelivery(sessionId: String, messageId: String, deliveryId: String)
     suspend fun skipAppGuide()
     suspend fun setTimeAwarenessEnabled(enabled: Boolean) = Unit
     suspend fun scheduledTasksSnapshot(
@@ -419,6 +422,7 @@ data class ChatDeliveryTarget(
     val status: ChatDeliveryStatus,
     val manual: Boolean = false,
     val retryable: Boolean = false,
+    val scene: PlatformMessageScene = PlatformMessageScene.UNSPECIFIED,
 )
 
 data class ChatDetachedDeliveryReceipt(
@@ -445,6 +449,10 @@ data class ChatPendingDelivery(
     val status: ChatDeliveryStatus,
     val availableAtEpochMillis: Long,
     val releasesChatMessage: Boolean = false,
+    val scene: PlatformMessageScene = PlatformMessageScene.UNSPECIFIED,
+    val manual: Boolean = false,
+    val retryable: Boolean = false,
+    val manualPreview: String? = null,
 )
 
 enum class ChatDeliveryStatus { Pending, Sending, Delivered, Failed, Unknown, Cancelled, Stale }

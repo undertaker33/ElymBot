@@ -346,7 +346,7 @@ interface PlatformRouteDao {
         SELECT id AS inboxId, messageId, receivedAtEpochMillis
         FROM platform_inbound_inbox
         WHERE sessionId = :sessionId AND turnSequence = :turnSequence
-            AND processing = 'TRIGGER_AGENT'
+            AND processing = 'TRIGGER_AGENT' AND status != 'STALE'
         ORDER BY CASE WHEN status = 'RUNNING' THEN 1 ELSE 0 END DESC,
             updatedAtEpochMillis DESC, receivedAtEpochMillis DESC, id DESC
         """,
@@ -571,6 +571,31 @@ interface PlatformRouteDao {
     @Query("DELETE FROM platform_inbound_inbox WHERE id = :id AND processing = 'CONTEXT_ONLY' AND status = 'STORED_CONTEXT'")
     suspend fun deleteStoredContext(id: String): Int
 
+    @Query("""
+        SELECT MAX(updatedAtEpochMillis) FROM platform_inbound_inbox
+        WHERE sessionId = :sessionId AND processing = 'CONTEXT_ONLY' AND status = 'STORED_CONTEXT'
+    """)
+    suspend fun latestStoredContextTime(sessionId: String): Long?
+
+    @Query("""
+        UPDATE platform_inbound_inbox SET status = 'STALE', updatedAtEpochMillis = :now
+        WHERE sessionId = :sessionId AND processing = 'TRIGGER_AGENT'
+            AND turnSequence > :boundary AND status != 'STALE'
+    """)
+    suspend fun retireTriggeredAfterCheckpoint(sessionId: String, boundary: Long, now: Long): Int
+
+    /** Retire context received after the checkpoint while keeping its inbound deduplication key. */
+    @Query("""
+        UPDATE platform_inbound_inbox SET status = 'STALE', updatedAtEpochMillis = :now
+        WHERE sessionId = :sessionId AND processing = 'CONTEXT_ONLY' AND status = 'STORED_CONTEXT'
+            AND (turnSequence > :boundary OR (turnSequence IS NULL AND
+                (updatedAtEpochMillis > :checkpointCreatedAt OR
+                    (:includeEqual AND updatedAtEpochMillis = :checkpointCreatedAt))))
+    """)
+    suspend fun retireContextAfterCheckpoint(
+        sessionId: String, boundary: Long, checkpointCreatedAt: Long, includeEqual: Boolean, now: Long,
+    ): Int
+
     @Query("SELECT * FROM platform_inbound_inbox WHERE id = :id LIMIT 1")
     suspend fun inboundById(id: String): PlatformInboundInboxEntity?
 
@@ -653,7 +678,7 @@ interface PlatformRouteDao {
 
     @Query(
         "SELECT * FROM platform_inbound_inbox WHERE sessionId = :sessionId " +
-            "AND turnSequence = :turnSequence AND processing = 'TRIGGER_AGENT' LIMIT 1",
+            "AND turnSequence = :turnSequence AND processing = 'TRIGGER_AGENT' AND status != 'STALE' LIMIT 1",
     )
     suspend fun getTriggeredInboundForTurn(sessionId: String, turnSequence: Long): PlatformInboundInboxEntity?
 

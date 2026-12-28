@@ -403,8 +403,12 @@ class RoomReplySubmitterTest {
             val mirror = firstMessageDeliveries.single { it.targetKey == "mirror" }
             resolve(database, gate.id, ReplyDeliveryStatus.FAILED)
             resolve(database, mirror.id, ReplyDeliveryStatus.DELIVERED)
-            assertEquals(1, database.replyDeliveryDao().retryConfirmedFailure(accepted.messageIds.first(), gate.id, 50L))
-            assertEquals(0, database.replyDeliveryDao().retryConfirmedFailure(accepted.messageIds.first(), mirror.id, 50L))
+            assertEquals(1, database.replyDeliveryDao().retryConfirmedFailure(
+                accepted.messageIds.first(), gate.id, "TEST_FAILURE", gate.targetMessageJson, gate.targetMessageJson, 50L,
+            ))
+            assertEquals(0, database.replyDeliveryDao().retryConfirmedFailure(
+                accepted.messageIds.first(), mirror.id, null, mirror.targetMessageJson, mirror.targetMessageJson, 50L,
+            ))
             assertTrue(database.replySubmissionDao().hasIneligibleHistoryMessages(turn.sessionId, 1, 1))
 
             resolve(database, gate.id, ReplyDeliveryStatus.DELIVERED)

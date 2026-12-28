@@ -3,41 +3,46 @@ package com.elymbot.android.ui
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.elymbot.android.R
 import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.PlatformMessageScene
 import kotlinx.coroutines.CancellationException
 
-internal data class ManualReplySelection(val messageId: String, val target: MessageReference)
+internal data class ManualReplySelection(
+    val messageId: String,
+    val target: MessageReference,
+    val preview: String = "",
+)
 
 @Composable
 internal fun ManualReplyEntry(
-    service: ElymBotUiService,
-    sessionId: String,
+    reference: MessageReference,
     messageId: String,
     open: (ManualReplySelection) -> Unit,
 ) {
-    val target by remember(service, sessionId, messageId) {
-        service.manualReplyTarget(sessionId, messageId)
-    }.collectAsStateWithLifecycle(null)
-    target?.let { reference ->
-        if (reference.route.installationIdentity?.pluginId == WechatPluginId) return@let
-        Text(reference.destination(), color = Muted)
-        val action = if (reference.route.installationIdentity?.pluginId == QqPluginId) {
-            R.string.qq_reply_hosting
-        } else R.string.mr_reply
-        Action(stringResource(action), { open(ManualReplySelection(messageId, reference)) })
-    }
+    if (reference.route.installationIdentity?.pluginId == WechatPluginId) return
+    Text(reference.destination(), color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val action = if (reference.route.installationIdentity?.pluginId == QqPluginId) {
+        R.string.qq_reply_hosting
+    } else R.string.mr_reply
+    Action(stringResource(action), { open(ManualReplySelection(messageId, reference)) })
 }
 
 @Composable
-private fun MessageReference.destination(): String {
-    val location = listOfNotNull(
-        route.channelId, route.accountId, route.conversationId, route.actorId,
-        route.contentId, route.threadId, rootMessageId, parentMessageId, messageId,
-    ).joinToString(" · ")
-    return stringResource(sceneLabel(route.scene), location)
+private fun MessageReference.destination(): String =
+    replyDestination(route.installationIdentity?.pluginId ?: route.channelId, route.scene)
+
+@Composable
+internal fun replyDestination(pluginId: String, scene: PlatformMessageScene): String {
+    val platform = when (pluginId) {
+        QqPluginId, BotPluginId, WechatPluginId -> platformDisplayName(pluginId)
+        else -> LocalDynamicPlatformNames.current[pluginId]?.trim()?.takeIf { it.isNotEmpty() && it != pluginId }
+            ?: stringResource(R.string.mr_external_platform)
+    }
+    if (scene == PlatformMessageScene.UNSPECIFIED) return platform
+    return stringResource(R.string.mr_destination, platform, stringResource(sceneLabel(scene), "").trim())
 }
 
 internal fun sceneLabel(scene: PlatformMessageScene) = when (scene) {
@@ -70,6 +75,9 @@ internal fun ManualReplySheet(
     val canEdit = !busy && valid && !unknown
     Sheet(stringResource(R.string.mr_reply), dismiss, canDismiss = !busy, maxContentHeightFraction = 0.85f) {
         Text(selection.target.destination(), color = Ink)
+        if (selection.preview.isNotBlank()) {
+            Text(selection.preview, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
         val hosting by remember(service, sessionId, selection) {
             service.platformConversationHosting(sessionId, selection.messageId)
         }.collectAsStateWithLifecycle(null)

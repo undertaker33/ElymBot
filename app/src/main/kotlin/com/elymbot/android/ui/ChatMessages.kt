@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
+import com.elymbot.core.contract.PlatformMessageScene
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
@@ -379,15 +380,8 @@ private fun deliveryStatusLabelRes(status: ChatDeliveryStatus): Int? = when (sta
 }
 
 @Composable
-private fun deliveryTargetPlatformLabel(channelId: String?, accountId: String?, conversationId: String?): String {
-    val platform = when {
-        channelId == null -> stringResource(R.string.elym_reply_target_app)
-        channelId.equals("qq", ignoreCase = true) -> stringResource(R.string.elym_channel_qq)
-        channelId.equals(WechatPluginId, ignoreCase = true) -> stringResource(R.string.wx_name)
-        else -> platformDisplayName(channelId)
-    }
-    return if (channelId == null) platform else listOfNotNull(platform, accountId, conversationId).joinToString(" · ")
-}
+private fun deliveryTargetPlatformLabel(channelId: String?, scene: PlatformMessageScene): String =
+    if (channelId == null) stringResource(R.string.elym_reply_target_app) else replyDestination(channelId, scene)
 
 private fun deliveryPrimaryStatus(targets: List<ChatDeliveryTarget>): ChatDeliveryStatus = when {
     targets.any { it.status == ChatDeliveryStatus.Failed } -> ChatDeliveryStatus.Failed
@@ -439,7 +433,7 @@ private fun MessageDeliveryStatusIndicator(
     val primaryTarget = visibleTargets.firstOrNull { it.status == primaryStatus } ?: visibleTargets.first()
     val summaryLabel = stringResource(
         R.string.elym_reply_target_status,
-        deliveryTargetPlatformLabel(primaryTarget.channelId, primaryTarget.accountId, primaryTarget.conversationId),
+        deliveryTargetPlatformLabel(primaryTarget.channelId, primaryTarget.scene),
         primaryStatusLabel,
     )
 
@@ -462,7 +456,7 @@ private fun MessageDeliveryStatusIndicator(
             maxWidth = 220.dp,
         ) {
             visibleTargets.forEach { target ->
-                val platformLabel = deliveryTargetPlatformLabel(target.channelId, target.accountId, target.conversationId)
+                val platformLabel = deliveryTargetPlatformLabel(target.channelId, target.scene)
                 val statusLabel = deliveryStatusLabelRes(target.status)?.let { stringResource(it) }.orEmpty()
                 Row(
                     modifier = Modifier
@@ -507,21 +501,21 @@ private fun MessageDeliveryStatusIndicator(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ReplyDeliveryStatusLine(
     channelId: String?,
-    conversationId: String?,
     status: ChatDeliveryStatus,
     modifier: Modifier = Modifier,
+    scene: PlatformMessageScene = PlatformMessageScene.UNSPECIFIED,
     onRetry: (() -> Unit)? = null,
-    accountId: String? = null,
+    onRemove: (() -> Unit)? = null,
 ) {
     val statusLabel = deliveryStatusLabelRes(status) ?: return
-    val target = deliveryTargetPlatformLabel(channelId, accountId, conversationId)
-    Row(modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    val target = deliveryTargetPlatformLabel(channelId, scene)
+    FlowRow(modifier.padding(horizontal = 4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         Text(
             stringResource(R.string.elym_reply_target_status, target, stringResource(statusLabel)),
-            Modifier.weight(1f, fill = false),
             color = if (status == ChatDeliveryStatus.Failed) Danger else Muted,
             fontSize = 12.sp,
         )
@@ -530,6 +524,12 @@ internal fun ReplyDeliveryStatusLine(
                 onClick = onRetry,
                 modifier = Modifier.semanticsLabel(stringResource(R.string.elym_reply_retry_target, target)),
             ) { Text(stringResource(R.string.elym_retry)) }
+        }
+        if (onRemove != null && status == ChatDeliveryStatus.Failed) {
+            TextButton(
+                onClick = onRemove,
+                modifier = Modifier.semanticsLabel(stringResource(R.string.mr_remove_target, target)),
+            ) { Text(stringResource(R.string.mr_remove)) }
         }
     }
 }

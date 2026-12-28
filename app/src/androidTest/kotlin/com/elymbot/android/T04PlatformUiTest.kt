@@ -425,7 +425,9 @@ class T04PlatformUiTest {
             }
             ManualReplySheet(model, agent, ManualReplySelection("inbound", target)) {}
         }
-        compose.onNodeWithText("thread", substring = true).assertExists()
+        compose.onNodeWithText(compose.activity.getString(R.string.mr_destination, text(R.string.mr_external_platform),
+            compose.activity.getString(R.string.mr_comment, "").trim())).assertExists()
+        compose.onAllNodesWithText("thread", substring = true).assertCountEquals(0)
         compose.onNodeWithContentDescription(text(R.string.mr_text)).performScrollTo().performTextInput("draft")
         click(R.string.mr_send)
         compose.onNodeWithText(text(PlatformUiFailure.InvalidBinding.label)).assertExists()

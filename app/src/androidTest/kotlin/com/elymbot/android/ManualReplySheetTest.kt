@@ -34,7 +34,7 @@ class ManualReplySheetTest {
             val model = ElymBotViewModel(service)
             activity.setContent {
                 ElymBotTheme(dark = false) {
-                    ManualReplyEntry(service, "main", "message") {}
+                    ManualReplyEntry(target, "message") {}
                     ManualReplySheet(model, "main", ManualReplySelection("message", target)) {}
                 }
             }

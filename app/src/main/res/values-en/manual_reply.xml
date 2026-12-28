@@ -1,4 +1,8 @@
 <resources>
+    <string name="mr_remove">Remove</string>
+    <string name="mr_remove_target">Remove failed delivery to %1$s</string>
+    <string name="mr_external_platform">External platform</string>
+    <string name="mr_destination">%1$s · %2$s</string>
     <string name="mr_reply">Reply manually</string>
     <string name="mr_text">Reply</string>
     <string name="mr_send">Send manual reply</string>

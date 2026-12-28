@@ -1,4 +1,8 @@
 <resources>
+    <string name="mr_remove">移除</string>
+    <string name="mr_remove_target">移除发往%1$s的失败记录</string>
+    <string name="mr_external_platform">外部平台</string>
+    <string name="mr_destination">%1$s · %2$s</string>
     <string name="mr_reply">人工代回复</string>
     <string name="mr_text">回复内容</string>
     <string name="mr_send">发送代回复</string>

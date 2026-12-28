@@ -211,7 +211,10 @@ class ElymBotDataRepository internal constructor(
         withContext(NonCancellable) {
             val current = database.conversationDao().get(sessionId)
                 ?.takeIf { it.historyRestoreCheckpointId == checkpointId } ?: return@withContext emptySet()
-            val (checkpoint, removed) = historyStore.restoreCheckpoint(sessionId, checkpointId)
+            val (checkpoint, removed) = withHistoryProjectionLock(sessionId) {
+                val excluded = database.replyDeliveryDao().retiredManualMessageIds(sessionId).toSet()
+                historyStore.restoreCheckpoint(sessionId, checkpointId, excluded)
+            }
             val retainedReferences = historyStore.messages(sessionId).asSequence()
                 .flatMap { TOOL_RESULT_REFERENCE.findAll(it.text) }
                 .map { it.value }

@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -944,8 +945,14 @@ internal fun ChatPage(
                                     LocalChatReceipt(message.text)
                                 }
                             } else {
+                                val target = if (current && !message.assistant && (main || conversation.readOnly)) {
+                                    remember(service, id, message.id) {
+                                        service.manualReplyTarget(id, message.id)
+                                    }.collectAsStateWithLifecycle(null).value
+                                } else null
                                 MessageBubble(
-                                    message, persona.name,
+                                    message,
+                                    persona.name,
                                     onRetryDelivery = if (writable || current && message.deliveryTargets.all { it.manual && it.retryable }) {
                                         { deliveryId -> retryDelivery(message.id, deliveryId) }
                                     } else null,
@@ -954,8 +961,13 @@ internal fun ChatPage(
                                     highlighted = message.id == highlightedMessageId,
                                     highlightedRecordId = anchorRecordId.takeIf { message.id == highlightedMessageId },
                                 )
-                                if (current && !message.assistant && (main || conversation.readOnly)) {
-                                    ManualReplyEntry(service, id, message.id) { manualReply = it }
+                                if (target != null) {
+                                    ManualReplyEntry(target, message.id) { selection ->
+                                        val excerpt = resolveChatDisplayParts(message)
+                                            .filterIsInstance<ChatDisplayPart.Text>()
+                                            .firstOrNull { it.text.isNotBlank() }?.text?.take(240)
+                                        manualReply = selection.copy(preview = sanitizeInlineExcerpt(excerpt).orEmpty())
+                                    }
                                 }
                             }
                         }
@@ -965,15 +977,30 @@ internal fun ChatPage(
                     }
                     items(receipts, key = { "detached:${it.id}" }) { receipt ->
                         val status = if (receipt.status == ChatDeliveryStatus.Sending) ChatDeliveryStatus.Unknown else receipt.status
-                        ReplyDeliveryStatusLine(receipt.channelId, receipt.conversationId, status, accountId = receipt.accountId)
+                        ReplyDeliveryStatusLine(receipt.pluginId, status)
                     }
                     items(unreleasedReceipts, key = { "unreleased:${it.id}" }) { delivery ->
-                        ReplyDeliveryStatusLine(
-                            delivery.channelId, delivery.conversationId, delivery.status, accountId = delivery.accountId,
-                            onRetry = if (writable && delivery.status == ChatDeliveryStatus.Failed) {
-                                { retryDelivery(delivery.messageId, delivery.id) }
-                            } else null,
-                        )
+                        val failed = current && delivery.status == ChatDeliveryStatus.Failed
+                        val canRetry = if (delivery.manual) delivery.retryable else writable
+                        Column(Modifier.semantics { isTraversalGroup = true }) {
+                            if (delivery.manual && delivery.status == ChatDeliveryStatus.Failed) {
+                                delivery.manualPreview?.takeIf { it.isNotBlank() }?.let { preview ->
+                                    Text(
+                                        preview, modifier = Modifier.padding(horizontal = 4.dp),
+                                        color = Ink, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            ReplyDeliveryStatusLine(
+                                delivery.channelId, delivery.status, scene = delivery.scene,
+                                onRetry = if (failed && canRetry) {
+                                    { model.perform { service.retryDelivery(delivery.messageId, delivery.id) } }
+                                } else null,
+                                onRemove = if (failed && delivery.manual) {
+                                    { model.perform { service.dismissFailedDelivery(id, delivery.messageId, delivery.id) } }
+                                } else null,
+                            )
+                        }
                     }
                     if (pendingTask != null) item(key = "scheduled-task-confirmation") {
                         Row(

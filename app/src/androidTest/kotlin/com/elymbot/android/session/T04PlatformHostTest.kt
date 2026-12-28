@@ -13,6 +13,8 @@ import com.elymbot.android.ui.PluginManagementFailure
 import com.elymbot.android.ui.ChatDisplayPart
 import com.elymbot.android.ui.ChatMediaKind
 import com.elymbot.android.ui.ChatInputPart
+import com.elymbot.android.ui.ChatDeliveryStatus
+import com.elymbot.android.ui.Conversation
 import com.elymbot.android.runtime.media.MediaProcessingLimits
 import com.elymbot.android.runtime.background.PlatformMessageNotificationEvent
 import com.elymbot.android.ui.UiServiceException
@@ -1086,7 +1088,436 @@ class T04PlatformHostTest {
             ))
             fixture.awaitDelivery("manual paused passive response", ReplyDeliveryStatus.DELIVERED.name)
             assertEquals(listOf("paused-manual-raw-id"), fixture.handle.contexts.map { it.second })
+            val outbound = fixture.handle.contexts.single().first
+            assertEquals(route, outbound.target)
+            assertEquals(route, requireNotNull(reference).route)
+            assertEquals("paused-manual-raw-id", reference.messageId)
+            assertEquals("paused-manual-raw-id", reference.rootMessageId)
+            assertEquals("paused-manual-raw-id", reference.parentMessageId)
+            // QQ Official uses the separately supplied passive context without a native quote.
+            assertNull(outbound.reference)
+            assertEquals(listOf(AgentMessageSegment.Text("manual paused passive response")), outbound.segments)
             assertEquals(1, fixture.handle.sent.size)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun telegramStoredPrivateContextFollowsResetAndCheckpointWithoutCrossingSessions() = runBlocking {
+        val fixture = Fixture.create(pluginId = "telegram")
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            val settings = telegramAccountDefaults().let {
+                // A second explicitly allowed actor supplies a separate conversation for isolation checks.
+                it.copy(rules = it.rules.copy(privateMode = PlatformPrivateMode.ALLOWLIST, privateUsers = setOf("other")))
+            }
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision, settings, false,
+            ))
+            assertFalse(settings.hosting.autoReplyEnabled)
+            val owner = MessageRoute("telegram", "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE)
+            val other = MessageRoute("telegram", "private:other", "account", "other", fixture.identity, PlatformMessageScene.PRIVATE)
+            val sink = fixture.sink()
+            suspend fun receive(route: MessageRoute, id: String): PlatformInboundInboxEntity {
+                fixture.awaitAccount(fixture.envelope(route, id, id), sink)
+                val row = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                    "telegram", fixture.identity.instanceId, platformConversationScopeId(fixture.identity, route, false), id,
+                ))
+                assertEquals(PlatformInboundProcessing.CONTEXT_ONLY.name, row.processing)
+                assertEquals("STORED_CONTEXT", row.status)
+                return row
+            }
+            suspend fun visible(sessionId: String, present: Set<String>, absent: Set<String>) {
+                withTimeout(15_000) {
+                    fixture.service.conversation(sessionId).first { conversation ->
+                        val ids = conversation.messages.map { it.id }
+                        present.all { id -> ids.count { it == "platform-context:$id" } == 1 } &&
+                            absent.none { "platform-context:$it" in ids }
+                    }
+                }
+            }
+
+            val initial = fixture.service.checkpoints("main").first().single()
+            val initialContext = receive(owner, "telegram-initial-context")
+            assertEquals("main", initialContext.sessionId)
+            val otherContext = receive(other, "telegram-other-context")
+            assertNotEquals("main", otherContext.sessionId)
+            visible("main", setOf(initialContext.id), emptySet())
+            visible(otherContext.sessionId, setOf(otherContext.id), emptySet())
+            val otherBubble = fixture.service.conversation(otherContext.sessionId).first()
+                .messages.single { it.id == "platform-context:${otherContext.id}" }
+            assertNull(otherBubble.author)
+            assertTrue(fixture.gateway.requests.isEmpty())
+
+            fixture.service.send("main", "/reset", null)
+            visible("main", emptySet(), setOf(initialContext.id))
+            visible(otherContext.sessionId, setOf(otherContext.id), emptySet())
+            assertEquals(initial.id, fixture.service.checkpoints("main").first().single().id)
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(fixture.envelope(owner, "telegram-initial-context", "telegram-initial-context")))
+
+            fixture.service.send("main", "checkpoint seed", null)
+            fixture.awaitStage("checkpoint seed completed") {
+                fixture.database.turnDao().latest("main")?.status == "COMPLETED"
+            }
+            val before = receive(owner, "telegram-before-checkpoint")
+            visible("main", setOf(before.id), setOf(initialContext.id))
+            fixture.service.saveCheckpoint("main")
+            val checkpoint = fixture.service.checkpoints("main").first().maxBy { it.displayNumber }
+            val after = receive(owner, "telegram-after-checkpoint")
+            visible("main", setOf(before.id, after.id), setOf(initialContext.id))
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(
+                fixture.envelope(owner, "telegram-after-checkpoint", "telegram-after-checkpoint"),
+            ))
+            fixture.service.restoreCheckpoint("main", checkpoint.displayNumber, checkpoint.id)
+            visible("main", setOf(before.id), setOf(initialContext.id, after.id))
+            visible(otherContext.sessionId, setOf(otherContext.id), emptySet())
+
+            fixture.restart()
+            visible("main", setOf(before.id), setOf(initialContext.id, after.id))
+            visible(otherContext.sessionId, setOf(otherContext.id), emptySet())
+            assertEquals(PlatformInboundResult.Duplicate, fixture.sink().accept(
+                fixture.envelope(owner, "telegram-after-checkpoint", "telegram-after-checkpoint"),
+            ))
+            val next = receive(owner, "telegram-after-restore")
+            visible("main", setOf(before.id, next.id), setOf(initialContext.id, after.id))
+            visible(otherContext.sessionId, setOf(otherContext.id), emptySet())
+            assertTrue(fixture.gateway.requests.none { it.messages.toString().contains("telegram-") })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun failedManualRepliesCanBeRemovedWithoutSendingOrAffectingOtherTargets() = runBlocking {
+        val fixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            fixture.configureQqOfficialReplyRoutes()
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.setPlatformAccountHostingPause(
+                "main", fixture.identity, "account", 8,
+            ))
+            val privateRoute = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            val groupRoute = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "300003", "account", "400004", fixture.identity, PlatformMessageScene.GROUP,
+            )
+            val sink = fixture.sink()
+            suspend fun source(route: MessageRoute, id: String): Pair<PlatformInboundInboxEntity, MessageReference> {
+                fixture.awaitAccount(fixture.envelope(route, id, id, mention = route.scene == PlatformMessageScene.GROUP), sink)
+                val row = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                    QQ_OFFICIAL_PLUGIN_ID, fixture.identity.instanceId, platformConversationScopeId(fixture.identity, route, false), id,
+                ))
+                var emissions = 0
+                val reference = withTimeoutOrNull(15_000) {
+                    fixture.service.manualReplyTarget(row.sessionId, row.id).first { emissions++; it != null }
+                } ?: throw AssertionError("manual target $id: expected available, actual emissions=$emissions, available=false")
+                return row to reference
+            }
+            suspend fun delivery(stage: String, text: String, expected: String): Pair<String, String> {
+                try {
+                    return fixture.awaitDelivery(text, expected, stage)
+                } catch (failure: AssertionError) {
+                    val statuses = fixture.database.openHelper.readableDatabase.query(
+                        "SELECT d.status, COUNT(*) FROM reply_deliveries d JOIN messages m ON m.id = d.messageId " +
+                            "WHERE m.text = ? AND d.targetKind = 'PLATFORM' GROUP BY d.status",
+                        arrayOf(text),
+                    ).use { cursor ->
+                        buildMap { while (cursor.moveToNext()) put(cursor.getString(0), cursor.getInt(1)) }
+                    }
+                    throw AssertionError("$stage: expected=$expected, actual status counts=$statuses", failure)
+                }
+            }
+            val (privateSource, privateTarget) = source(privateRoute, "manual-private-source")
+            val (groupSource, groupTarget) = source(groupRoute, "manual-group-source")
+            assertNotEquals(privateSource.sessionId, groupSource.sessionId)
+            suspend fun failed(
+                source: PlatformInboundInboxEntity, target: MessageReference, text: String,
+            ): Pair<String, String> {
+                fixture.handle.results.add(PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, true))
+                assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(source.sessionId, source.id, target, text))
+                return delivery("failure $text", text, "FAILED")
+            }
+            val fresh = failed(privateSource, privateTarget, "FRESH_FAILED")
+            assertEquals(listOf(AgentMessageSegment.Text("FRESH_FAILED")), fixture.handle.contexts.single().first.segments)
+            val sent = fixture.handle.contexts.single()
+            assertEquals(privateRoute, sent.first.target)
+            assertEquals(privateTarget.messageId, sent.second)
+            assertNull(sent.first.reference)
+            val legacy = failed(privateSource, privateTarget, "LEGACY_FAILED")
+            val other = failed(groupSource, groupTarget, "OTHER_FAILED")
+            val retryable = failed(privateSource, privateTarget, "RETRY_FAILED")
+            fixture.service.retryDelivery(retryable.first, retryable.second)
+            assertEquals(retryable, delivery("confirmed retry", "RETRY_FAILED", "DELIVERED"))
+            val retried = fixture.handle.contexts.last()
+            assertEquals(privateRoute, retried.first.target)
+            assertEquals(privateTarget.messageId, retried.second)
+            assertNull(retried.first.reference)
+            assertEquals(listOf(AgentMessageSegment.Text("RETRY_FAILED")), retried.first.segments)
+            fixture.handle.results.add(PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(
+                privateSource.sessionId, privateSource.id, privateTarget, "UNKNOWN_RESULT",
+            ))
+            val unknown = delivery("unknown result", "UNKNOWN_RESULT", "UNKNOWN")
+            suspend fun pending(
+                stage: String, sessionId: String, expected: Map<String, Pair<String, ChatDeliveryStatus?>>,
+            ): Conversation {
+                var actual = "no emission"
+                return withTimeoutOrNull(15_000) {
+                    fixture.service.conversation(sessionId).first { conversation ->
+                        val byId = conversation.pendingDeliveries.associate { it.id to it.status }
+                        actual = "total=${byId.size}, statuses=${byId.values.groupingBy { it }.eachCount()}, " +
+                            expected.entries.joinToString { (name, value) -> "$name=${byId[value.first] ?: "absent"}" }
+                        expected.values.all { (id, status) -> byId[id] == status }
+                    }
+                } ?: throw AssertionError("$stage: expected=${expected.mapValues { it.value.second ?: "absent" }}, actual $actual")
+            }
+            val beforeRemoval = pending("before removal", privateSource.sessionId, mapOf(
+                "fresh" to (fresh.second to ChatDeliveryStatus.Failed),
+                "legacy" to (legacy.second to ChatDeliveryStatus.Failed),
+                "unknown" to (unknown.second to ChatDeliveryStatus.Unknown),
+            ))
+            assertEquals("FRESH_FAILED", beforeRemoval.pendingDeliveries.single { it.id == fresh.second }.manualPreview)
+            assertEquals("LEGACY_FAILED", beforeRemoval.pendingDeliveries.single { it.id == legacy.second }.manualPreview)
+
+            // Later history advances the live tail beyond these failed manual messages.
+            fixture.awaitStage("retry projected to history") {
+                fixture.repository.historyStore.messages(privateSource.sessionId).any { it.text == "RETRY_FAILED" }
+            }
+            val lastTurn = fixture.repository.historyStore.highestTurnSequence(privateSource.sessionId) ?: 0L
+            val now = System.currentTimeMillis()
+            repeat(60) { index ->
+                fixture.repository.historyStore.appendMessage(SessionHistoryMessage(
+                    "anchor-fixture-$index", privateSource.sessionId, lastTurn + index + 1, 0,
+                    "USER", "HISTORY", "anchor fixture $index", now + index,
+                ))
+            }
+            val anchorId = "anchor-fixture-59"
+            assertTrue(fixture.service.setViewedConversationAtMessage(privateSource.sessionId, anchorId))
+            val anchored = withTimeoutOrNull(15_000) {
+                fixture.service.conversation(privateSource.sessionId).first { conversation ->
+                    conversation.messages.any { it.id == anchorId }
+                }
+            } ?: throw AssertionError("latest anchor: expected anchor in history, actual unavailable")
+            assertFalse(anchored.hasNewerMessages)
+            assertTrue(anchored.hasOlderMessages)
+            assertTrue(anchored.pendingDeliveries.none { it.id in setOf(fresh.second, legacy.second, unknown.second) })
+            fixture.repository.historyStore.removeMessages(privateSource.sessionId, setOf(anchorId))
+            val invalidAnchor = withTimeoutOrNull(15_000) {
+                fixture.service.conversation(privateSource.sessionId).first { conversation ->
+                    conversation.messages.none { it.id.startsWith("anchor-fixture-") }
+                }
+            } ?: throw AssertionError("removed anchor: expected empty anchored history, actual still available")
+            assertTrue(invalidAnchor.pendingDeliveries.none { it.id in setOf(fresh.second, legacy.second, unknown.second) })
+            fixture.service.loadLatestMessages(privateSource.sessionId)
+            pending("live tail after invalid anchor", privateSource.sessionId, mapOf(
+                "fresh" to (fresh.second to ChatDeliveryStatus.Failed),
+                "legacy" to (legacy.second to ChatDeliveryStatus.Failed),
+                "unknown" to (unknown.second to ChatDeliveryStatus.Unknown),
+            ))
+            val removedAnchors = fixture.repository.historyStore.removeMessages(
+                privateSource.sessionId, (0 until 59).mapTo(mutableSetOf()) { "anchor-fixture-$it" },
+            )
+            assertEquals(59, removedAnchors.size)
+
+            // Reproduce a record written before text segments were stored with the target.
+            val legacyTarget = AgentMessageJson.encode(AgentMessage(
+                origin = privateTarget.route, target = privateTarget.route, reference = privateTarget, segments = emptyList(),
+            )).toString()
+            fixture.database.openHelper.writableDatabase.execSQL(
+                "UPDATE reply_deliveries SET targetMessageJson = ? WHERE id = ?", arrayOf(legacyTarget, legacy.second),
+            )
+            val sendsBeforeRemoval = fixture.handle.sent.size
+            val wrongSession = runCatching {
+                fixture.service.dismissFailedDelivery(groupSource.sessionId, fresh.first, fresh.second)
+            }
+            assertTrue(wrongSession.exceptionOrNull() is UiServiceException)
+            val unknownRemoval = runCatching {
+                fixture.service.dismissFailedDelivery(privateSource.sessionId, unknown.first, unknown.second)
+            }
+            assertTrue(unknownRemoval.exceptionOrNull() is UiServiceException)
+            fixture.service.dismissFailedDelivery(privateSource.sessionId, fresh.first, fresh.second)
+            pending("after fresh removal", privateSource.sessionId, mapOf(
+                "fresh" to (fresh.second to null), "legacy" to (legacy.second to ChatDeliveryStatus.Failed),
+                "unknown" to (unknown.second to ChatDeliveryStatus.Unknown),
+            ))
+            fixture.service.dismissFailedDelivery(privateSource.sessionId, legacy.first, legacy.second)
+            val privateUi = pending("after legacy removal", privateSource.sessionId, mapOf(
+                "fresh" to (fresh.second to null), "legacy" to (legacy.second to null),
+                "unknown" to (unknown.second to ChatDeliveryStatus.Unknown),
+            ))
+            assertEquals(listOf(unknown.second), privateUi.pendingDeliveries.map { it.id })
+            pending("other session remains", groupSource.sessionId, mapOf("other" to (other.second to ChatDeliveryStatus.Failed)))
+            assertTrue(runCatching { fixture.service.retryDelivery(fresh.first, fresh.second) }.exceptionOrNull() is UiServiceException)
+            assertEquals(sendsBeforeRemoval, fixture.handle.sent.size)
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(
+                privateSource.sessionId, privateSource.id, privateTarget, "AFTER_REMOVAL",
+            ))
+            delivery("new reply after removal", "AFTER_REMOVAL", "DELIVERED")
+            fixture.awaitStage("new reply projected once before restart") {
+                fixture.repository.historyStore.messages(privateSource.sessionId).count { it.text == "AFTER_REMOVAL" } == 1
+            }
+            assertEquals(sendsBeforeRemoval + 1, fixture.handle.sent.size)
+            fixture.restart()
+            pending("after service restart", privateSource.sessionId, mapOf(
+                "fresh" to (fresh.second to null), "legacy" to (legacy.second to null),
+                "unknown" to (unknown.second to ChatDeliveryStatus.Unknown),
+            ))
+            assertEquals(1, fixture.repository.historyStore.messages(privateSource.sessionId).count { it.text == "AFTER_REMOVAL" })
+            assertEquals(sendsBeforeRemoval + 1, fixture.handle.sent.size)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun resetRetiresLaterManualReplyToAnEarlierPlatformTurnWithoutResending() = runBlocking {
+        val fixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            fixture.configureQqOfficialReplyRoutes()
+            val route = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            fixture.gateway.replyArguments = """{"messages":[{"text":"automatic before checkpoint"}]}"""
+            fixture.awaitAccount(fixture.envelope(route, "old-source", "source before checkpoint"), fixture.sink())
+            fixture.awaitDelivery("automatic before checkpoint", "DELIVERED")
+            fixture.awaitStage("original turn completed") { fixture.database.turnDao().latest("main")?.status == "COMPLETED" }
+            val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                QQ_OFFICIAL_PLUGIN_ID, fixture.identity.instanceId, platformConversationScopeId(fixture.identity, route, false), "old-source",
+            ))
+            assertEquals("main", source.sessionId)
+            fixture.service.saveCheckpoint("main")
+            val checkpoint = fixture.service.checkpoints("main").first().maxBy { it.displayNumber }
+            val target = requireNotNull(withTimeout(15_000) {
+                fixture.service.manualReplyTarget("main", source.id).first { it != null }
+            })
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(
+                "main", source.id, target, "manual after checkpoint",
+            ))
+            val manual = fixture.awaitDelivery("manual after checkpoint", "DELIVERED")
+            fixture.awaitStage("manual reply projected to history") {
+                fixture.repository.historyStore.messages("main").any { it.text == "manual after checkpoint" }
+            }
+            fixture.handle.results.add(PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(
+                "main", source.id, target, "uncertain after checkpoint",
+            ))
+            val unknown = fixture.awaitDelivery("uncertain after checkpoint", "UNKNOWN")
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            fixture.handle.sendGate = entered to release
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.sendManualReply(
+                "main", source.id, target, "in flight after checkpoint",
+            ))
+            withTimeout(15_000) { entered.await() }
+            val inFlight = fixture.awaitDelivery("in flight after checkpoint", "SENDING")
+            assertEquals(4, fixture.handle.sent.size)
+            assertEquals(route, target.route)
+            assertEquals("old-source", target.messageId)
+            for (text in listOf("manual after checkpoint", "uncertain after checkpoint", "in flight after checkpoint")) {
+                val sent = fixture.handle.contexts.single { it.first.segments == listOf(AgentMessageSegment.Text(text)) }
+                assertEquals(route, sent.first.target)
+                assertEquals("old-source", sent.second)
+                assertNull(sent.first.reference)
+            }
+
+            fixture.service.restoreCheckpoint("main", checkpoint.displayNumber, checkpoint.id)
+            suspend fun assertHistory() {
+                val messages = fixture.repository.historyStore.messages("main")
+                assertTrue(messages.any { it.text == "source before checkpoint" })
+                assertFalse(messages.any { it.text == "manual after checkpoint" })
+            }
+            assertHistory()
+            assertEquals("DELIVERED", fixture.database.replyDeliveryDao().get(manual.second)?.status)
+            assertEquals("UNKNOWN", fixture.database.replyDeliveryDao().get(unknown.second)?.status)
+            withTimeout(15_000) {
+                fixture.service.conversation("main").first { conversation ->
+                    conversation.messages.any { it.text == "source before checkpoint" } &&
+                        conversation.messages.none { it.text in setOf("manual after checkpoint", "uncertain after checkpoint", "in flight after checkpoint") } &&
+                        conversation.detachedDeliveryReceipts.any {
+                            it.messageId == unknown.first && it.status == com.elymbot.android.ui.ChatDeliveryStatus.Unknown
+                        } && conversation.detachedDeliveryReceipts.any {
+                            it.messageId == inFlight.first && it.status == com.elymbot.android.ui.ChatDeliveryStatus.Unknown
+                        }
+                }
+            }
+            assertTrue(runCatching { fixture.service.retryDelivery(unknown.first, unknown.second) }.exceptionOrNull() is UiServiceException)
+            assertTrue(runCatching {
+                fixture.service.dismissFailedDelivery("main", unknown.first, unknown.second)
+            }.exceptionOrNull() is UiServiceException)
+            fixture.handle.sendGate = null
+            release.complete(Unit)
+            fixture.awaitStage("late delivery receipt") {
+                fixture.database.replyDeliveryDao().get(inFlight.second)?.status == "DELIVERED"
+            }
+            fixture.restart()
+            assertHistory()
+            assertEquals("DELIVERED", fixture.database.replyDeliveryDao().get(manual.second)?.status)
+            assertEquals("UNKNOWN", fixture.database.replyDeliveryDao().get(unknown.second)?.status)
+            withTimeout(15_000) {
+                fixture.service.conversation("main").first { conversation ->
+                    conversation.detachedDeliveryReceipts.any {
+                        it.messageId == unknown.first && it.status == com.elymbot.android.ui.ChatDeliveryStatus.Unknown
+                    } && conversation.messages.none {
+                        it.text in setOf("manual after checkpoint", "uncertain after checkpoint", "in flight after checkpoint")
+                    }
+                }
+            }
+            assertEquals(4, fixture.handle.sent.size)
+            assertEquals(4, fixture.handle.contexts.size)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun manualSubmissionDoesNotChooseTheFirstAgentReplyTarget() = runBlocking {
+        val fixture = Fixture.create(pluginId = QQ_OFFICIAL_PLUGIN_ID)
+        try {
+            fixture.configureQqOfficialReplyRoutes()
+            val route = MessageRoute(
+                QQ_OFFICIAL_PLUGIN_ID, "private:owner", "account", "owner", fixture.identity, PlatformMessageScene.PRIVATE,
+            )
+            fixture.gateway.holdMarker = "SNAPSHOT_HOLD"
+            fixture.awaitAccount(fixture.envelope(route, "snapshot-source", "SNAPSHOT_HOLD"), fixture.sink())
+            fixture.awaitRequest("SNAPSHOT_HOLD")
+            val source = requireNotNull(fixture.database.platformRouteDao().scopedInbound(
+                QQ_OFFICIAL_PLUGIN_ID, fixture.identity.instanceId, platformConversationScopeId(fixture.identity, route, false), "snapshot-source",
+            ))
+            val turn = requireNotNull(fixture.database.turnDao().get(source.sessionId, requireNotNull(source.turnSequence)))
+            val context = ReplySubmissionContext(turn.sessionId, turn.executionId, turn.attemptId, turn.sequence, 0, 0, "agent-reply")
+            val otherRoute = route.copy(conversationId = "private:other", actorId = "other")
+            val manualId = "manual-snapshot-fixture"
+            fixture.database.messageDao().insert(MessageEntity(
+                manualId, turn.sessionId, turn.sequence, fixture.database.messageDao().nextIndex(turn.sessionId, turn.sequence),
+                "ASSISTANT", "manual fixture", "OUTBOX", null, null,
+            ))
+            fixture.database.replySubmissionDao().insert(ReplySubmissionEntity(
+                manualId, turn.sessionId, turn.sequence, turn.executionId, turn.attemptId,
+                Int.MAX_VALUE, Int.MAX_VALUE, 0, "manual:other-source", 0, "manual:other-source", 1,
+            ))
+            fixture.database.replyDeliveryDao().insert(ReplyDeliveryEntity(
+                "manual-delivery-fixture", manualId, "manual:other-source", "PLATFORM",
+                otherRoute.channelId, otherRoute.conversationId, otherRoute.accountId, otherRoute.actorId,
+                fixture.identity.pluginId, fixture.identity.instanceId, "FAILED", true, 1, null, null, 1,
+                AgentMessageJson.encode(AgentMessage(origin = otherRoute, target = otherRoute, segments = emptyList())).toString(),
+            ))
+            var authorized = true
+            val provider = AppReplyTargetSnapshotProvider(
+                fixture.database, platformAccess = fixture.access, authorizeScopedTarget = { authorized },
+            )
+            val first = provider.snapshot(context)
+            assertEquals(route, first.targets.single().route)
+            assertEquals(MessageReference(route, "snapshot-source"), first.targets.single().reference)
+            assertNotEquals("manual:other-source", first.historyVisibilityTargetKey)
+            val submitted = RoomReplySubmitter(fixture.database, provider).submit(
+                ReplySubmission(context, listOf(ReplyMessage("agent fixture", 0))),
+            )
+            assertTrue(submitted is ReplySubmissionResult.Accepted)
+            authorized = false
+            val reused = provider.snapshot(context.copy(toolStepOrdinal = 1, toolCallId = "next-reply"))
+            assertEquals(first, reused)
         } finally {
             fixture.close()
         }
