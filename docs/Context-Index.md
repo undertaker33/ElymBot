@@ -40,14 +40,14 @@ T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会�
 | 频道 | 版本与范围 |
 | --- | --- |
 | Stable | [v0.3.0](../updates/stable/v0.3.0/CHANGELOG.md)（`versionCode=9`）已双源发布，QQ 与定时任务插件均为 0.2.0，最小宿主 code 9。 [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) |
-| Alpha | [v0.4.0-alpha.4](../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md)（`versionCode=12`）引入统一资料空间。本次只更新 APK，签名构建基线为 `30be349`。[GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.4) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.4) · [W10 双源核验记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-27-alpha4-双源发行核验) |
-| 上一版 Alpha | [v0.4.0-alpha.3](../updates/alpha/v0.4.0-alpha.3/CHANGELOG.md)（`versionCode=11`）加入 Telegram、聊天媒体与附件归档。[GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.3) · [Gitee 发行](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.3) |
+| Alpha | [v0.4.0-alpha.5](../updates/alpha/v0.4.0-alpha.5/CHANGELOG.md)（`versionCode=13`）发布 QQ 官方机器人插件 `0.4.0-alpha.5`，最低宿主版本码 13。Alpha 插件目录保留原 18 条并新增 1 条，Stable 未变。[GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.5) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.5) · [W10 发布与索引记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-28-alpha5-双源发布与索引同步) |
+| 上一版 Alpha | [v0.4.0-alpha.4](../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md)（`versionCode=12`）引入统一资料空间。[GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.4) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.4) |
 
-**Alpha.4 升级**　先另存重要资料，再卸载旧 Alpha 并重新安装。卸载会清除应用私有数据，无需删除用户选择的资料目录。外部 JSONL 副本不能恢复完整会话。详见[升级须知](product/ElymBot-功能简表.md#升级须知)。
+**Alpha.3 及更早版本升级**　先另存重要资料，再卸载旧 Alpha 并重新安装。卸载会清除应用私有数据，无需删除用户选择的资料目录。外部 JSONL 副本不能恢复完整会话。详见[升级须知](product/ElymBot-功能简表.md#升级须知)。
 
-**插件**　Alpha.4 复用 Alpha.3 的签名目录。Telegram、微信 ClawBot、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq（`qq`）沿用 `0.3.0-alpha.1`。安装入口见 [Alpha 插件上手](../README.md#alpha-插件上手)。QQ 官方机器人不在此版内。
+**插件**　QQ 官方机器人 `qq-official` 插件版本为 `0.4.0-alpha.5`，最低宿主版本码为 13，可从「插件 → 发现」单独安装。Telegram、微信 ClawBot、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq（`qq`）沿用 `0.3.0-alpha.1`。安装入口见 [Alpha 插件上手](../README.md#alpha-插件上手)。
 
-**Alpha.5 准备**　当前源码默认 `0.4.0-alpha.5` / `versionCode=13`。App 与 `qq-official` 签名插件已本地构建并通过身份、摘要和签名核对。Alpha.5 尚未公开发布，线上索引仍为 Alpha.4 且未包含 QQ 官方机器人。详细结果见 [W10 核验记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-27-alpha5-本地发行核验)。
+**Alpha.5 索引状态**　GitHub `release-index`（`e82a639`）与 Gitee `main`（`35fbe81`）已推送，两端 Git blob 一致，正式签署结果与候选相同。固定 Raw 与对应提交 Raw 的四次匿名 HTTP 核验均通过，且通过 App 内置公开根验签。详细结果见 [W10 发布与索引记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-28-alpha5-双源发布与索引同步)。
 
 Stable 旧聊天存储的清除范围见 [Stable 升级提醒](../updates/stable/v0.3.0/CHANGELOG.md)。旧版包名、覆盖安装条件和不同版本的验证场景见[发布与签名规则](rules/发布与签名规则.md#app-内更新验收配对)。
 

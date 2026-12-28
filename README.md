@@ -37,8 +37,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 | 频道 | 版本 | 安装包 | 获取方式 |
 | --- | --- | --- | --- |
 | Stable | `v0.3.0`，code 9 | 日常使用选 `ElymBot-v0.3.0-release.apk`，调试版可另装。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) · [更新日志](updates/stable/v0.3.0/CHANGELOG.md) |
-| Alpha 已发布 | `v0.4.0-alpha.4`，code 12 | `ElymBot-v0.4.0-alpha.4.apk`，桌面名称为「ElymBot-α」。 | [GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.4) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.4) · [更新日志](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) |
-| Alpha 待发布 | `v0.4.0-alpha.5`，code 13 | `ElymBot-v0.4.0-alpha.5.apk`，桌面名称为「ElymBot-α」。 | [更新日志](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md) |
+| Alpha 已发布 | `v0.4.0-alpha.5`，code 13 | `ElymBot-v0.4.0-alpha.5.apk`，桌面名称为「ElymBot-α」。 | [GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.5) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.5) · [更新日志](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md) |
 
 > [!WARNING]
 > **Alpha.4 首次引入统一资料空间。** 从 Alpha.3 或更早版本升级时，请先另存重要资料，再卸载旧版「ElymBot-α」并重新安装。卸载会清除应用私有数据，自行选择的资料目录无需删除。已经安装 Alpha.4 的用户可直接更新到 Alpha.5。无需卸载 Stable。
@@ -47,7 +46,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 **从 Stable v0.2.0 等旧存储版本升级到 Stable v0.3.0** 时，覆盖安装会清除旧聊天、摘要、检查点和历史附件引用。请先另存重要内容，保留范围见 [Stable 升级提醒](updates/stable/v0.3.0/CHANGELOG.md)。
 
-**插件版本**　两个频道的插件均要求 ARM64（`arm64-v8a`）。Stable 的 QQ 和定时任务插件均为 `0.2.0`。QQ 官方机器人插件版本为 Alpha.5 的 `0.4.0-alpha.5`，文件名为 `qq-official-0.4.0-alpha.5.elymbot-plugin`。待 Alpha.5 插件目录上线后，可从「插件 → 发现」单独安装。Telegram、微信、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq 沿用 `0.3.0-alpha.1`。请从对应频道的插件列表安装，勿跨频道混装。下载支持 GitHub 和 Gitee 双源切换与断点续传。
+**插件版本**　两个频道的插件均要求 ARM64（`arm64-v8a`）。Stable 的 QQ 和定时任务插件均为 `0.2.0`。QQ 官方机器人插件版本为 Alpha.5 的 `0.4.0-alpha.5`，文件名为 `qq-official-0.4.0-alpha.5.elymbot-plugin`，可从「插件 → 发现」单独安装，下载链接见本版[更新日志](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md)。Telegram、微信、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq 沿用 `0.3.0-alpha.1`。其他插件请从对应频道的插件列表安装，勿跨频道混装。下载支持 GitHub 和 Gitee 双源切换与断点续传。
 
 > [!CAUTION]
 > **napcatqq 接入存在账号风险。**

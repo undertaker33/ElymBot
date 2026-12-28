@@ -12,8 +12,8 @@
 
 ## Downloads
 
-- `ElymBot-v0.4.0-alpha.5.apk`
-- `qq-official-0.4.0-alpha.5.elymbot-plugin`
+- `ElymBot-v0.4.0-alpha.5.apk` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.5/ElymBot-v0.4.0-alpha.5.apk) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.5/ElymBot-v0.4.0-alpha.5.apk)
+- `qq-official-0.4.0-alpha.5.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-alpha.5/qq-official-0.4.0-alpha.5.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-alpha.5/qq-official-0.4.0-alpha.5.elymbot-plugin)
 
 **从 Alpha.4 升级。** 可直接安装 Alpha.5，无需卸载。
 

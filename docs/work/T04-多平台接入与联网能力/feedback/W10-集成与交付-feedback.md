@@ -734,3 +734,11 @@ APK 的 `BuildConfig.RELEASE_CHANNEL` 和 sidecar 均为 `alpha`。内置根 DER
 ### 未覆盖范围
 
 未安装 Alpha.5、未登录 QQ 账号、未进行 QQ 实际收发或 Alpha.5 OTA 验收。T04.42 双 QQ 联验按用户决定撤销，未测试。App 编译有 Kotlin 编译器警告，Gradle 提示未来 Gradle 10 不兼容的弃用用法，构建与 lint 任务成功。
+
+### 2026-12-28 Alpha.5 双源发布与索引同步
+
+- [GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.5) 与 [Gitee 预发布](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.5) 的标签、标题、正文及发行类型一致。`ElymBot-v0.4.0-alpha.5.apk` 和 `qq-official-0.4.0-alpha.5.elymbot-plugin` 两个附件在两端均匿名完整下载核对通过，大小及 SHA-256 与上方本地制品记录一致。
+- [Alpha.5 更新说明](../../../../updates/alpha/v0.4.0-alpha.5/CHANGELOG.md)已补充两端标准附件直链。
+- GitHub `release-index` 提交 `e82a6390033fb1956c15500f1664836e9bdc2907` 与 Gitee `main` 提交 `35fbe81298ceb0302a7c88e0c65a3a9074450952` 已推送，两端 Git blob 一致。两端正式签署结果与候选相同。索引将 Alpha 更新为 `0.4.0-alpha.5`、版本码 13，插件目录保留原 18 条并新增 `qq-official`，Stable 未变。
+- GitHub 固定 Raw 与对应提交 Raw、Gitee 固定 Raw 与对应提交 Raw 四个地址均匿名返回 HTTP 200，未添加破坏缓存的查询参数。每份均为 37,197 bytes，SHA-256 均为 `3da52bdee7ceda5a618d42edaa82d1d2374b65957b93e0bab78820114b61fed9`，四份均通过应用内置公开根 DER 验签。
+- 本次索引核验不包含设备安装或 OTA 验收，详见上方未覆盖范围。
