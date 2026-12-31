@@ -69,6 +69,7 @@ import com.elymbot.core.contract.ToolProgress
 import com.elymbot.core.contract.ToolRegistration
 import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolResultStatus
+import com.elymbot.core.contract.ToolResultImageSource
 import com.elymbot.core.contract.ToolRetryDisposition
 import com.elymbot.core.contract.ToolResultPage
 import com.elymbot.core.contract.ToolResultReference
@@ -91,9 +92,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -3093,6 +3096,235 @@ class ReActAgentRuntimeTest {
         assertTrue(reader.requests.size >= 2)
         assertTrue(reader.requests.all { it.executionKey == request().executionKey && it.historyUpperBoundExclusive == 10L })
         assertFalse(messages.filter { it.role == ModelRole.TOOL }.any { message -> message.content.any { it is ModelContentPart.Image } })
+    }
+
+    @Test
+    fun pluginImagesAreProjectedOnlyForTheAuthorizedInvocation() = runTest {
+        for (disposition in listOf(ImageDisposition.ALLOW, ImageDisposition.REVOKE, ImageDisposition.POLICY_FAILURE)) {
+            val identity = ToolInstallationIdentity("reader", "install")
+            var active = true
+            var reads = 0
+            var authorizationsAfterRead = 0
+            val source = object : ToolResultImageSource {
+                override val definition = ToolDefinition("reader.post", "ReadPost", "Read a post",
+                    """{"type":"object","properties":{},"additionalProperties":false}""", setOf(ToolScope.PERSONA_SESSION))
+                override fun isReadOnly(call: ModelToolCall) = true
+                override suspend fun execute(call: ModelToolCall, context: ToolExecutionContext, onProgress: suspend (ToolProgress) -> Unit): ToolExecutionResult {
+                    assertEquals(identity, context.installationIdentity)
+                    if (disposition == ImageDisposition.REVOKE) active = false
+                    return ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "post body")
+                }
+                override suspend fun readToolImages(call: ModelToolCall, context: ToolExecutionContext): List<ModelContentPart.Image> {
+                    reads++
+                    assertEquals("read", call.callId)
+                    assertEquals("execution-1", context.executionId)
+                    assertEquals(identity, context.installationIdentity)
+                    return (1..6).map { ModelContentPart.Image(byteArrayOf(it.toByte()), "image/png") }
+                }
+            }
+            val policy = object : ToolAccessPolicy {
+                override fun canAdvertise(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext) =
+                    owner == ToolRegistrationOwner.Host || active && owner == ToolRegistrationOwner.Plugin(identity)
+
+                override suspend fun authorize(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext): ToolAccessDecision {
+                    if (owner == ToolRegistrationOwner.Plugin(identity) && reads > 0 &&
+                        ++authorizationsAfterRead == 2 && disposition == ImageDisposition.POLICY_FAILURE
+                    ) error("Image authorization unavailable")
+                    return if (canAdvertise(definition, owner, context)) ToolAccessDecision.Allowed
+                    else ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_INACTIVE)
+                }
+            }
+            val gateway = FakeGateway { call, _ ->
+                when (call) {
+                    1 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("query", "ToolQuery", """{"toolName":"ReadPost"}""")))
+                    2 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("read", "ReadPost", "{}")))
+                    3 -> replyResponse()
+                    else -> ModelResponse("", ModelFinishReason.STOP)
+                }
+            }
+            val events = runtime(gateway).run(request(
+                replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("image-reply")) },
+            ).copy(
+                toolRegistrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(identity))), toolAccessPolicy = policy,
+            )).toList()
+            assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+            val messages = gateway.requests[2].messages
+            assertTrue(messages.any { it.role == ModelRole.TOOL && it.content == listOf(ModelContentPart.Text("post body")) })
+            val images = messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Image>()
+            assertEquals(if (disposition == ImageDisposition.ALLOW) 4 else 0, images.size)
+            assertEquals(if (disposition == ImageDisposition.REVOKE) 0 else 1, reads)
+            assertFalse(messages.filter { it.role == ModelRole.TOOL }.any { m -> m.content.any { it is ModelContentPart.Image } })
+            if (disposition == ImageDisposition.ALLOW) {
+                val index = messages.indexOfFirst { m -> m.content.any { it is ModelContentPart.Image } }
+                assertEquals(ModelRole.USER, messages[index].role)
+                assertEquals(ModelRole.TOOL, messages[index - 1].role)
+            }
+        }
+    }
+
+    private enum class ImageDisposition { ALLOW, REVOKE, POLICY_FAILURE }
+
+    @Test
+    fun existingMaterialImageProjectionStillUsesTheHostReader() = runTest {
+        val locator = "a".repeat(64) + "-0"
+        var imageReads = 0
+        val reader = object : com.elymbot.core.contract.MaterialFileImageReader {
+            override suspend fun execute(context: ToolExecutionContext, request: com.elymbot.core.contract.MaterialFileRequest) =
+                com.elymbot.core.contract.MaterialFileResult(com.elymbot.core.contract.MaterialFileStatus.SUCCESS,
+                    kotlinx.serialization.json.buildJsonObject { put("imageLocator", kotlinx.serialization.json.JsonPrimitive(locator)) })
+            override suspend fun readMaterialImage(context: ToolExecutionContext, request: com.elymbot.core.contract.MaterialFileRequest.Read, locator: String): ModelContentPart.Image {
+                imageReads++
+                assertEquals(listOf("photo.png"), request.path)
+                return ModelContentPart.Image(byteArrayOf(9), "image/png")
+            }
+        }
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("material", "MaterialRead", """{"path":"photo.png"}""")))
+                2 -> {
+                    assertEquals(1, imageReads)
+                    replyResponse()
+                }
+                else -> ModelResponse("", ModelFinishReason.STOP)
+            }
+        }
+        val source = com.elymbot.core.tool.MaterialFileToolSource(com.elymbot.core.tool.MaterialFileToolKind.READ, reader)
+        val events = runtime(gateway).run(request(
+            replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("material-reply")) },
+        ).copy(toolRegistrations = listOf(ToolRegistration(source)))).toList()
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(9.toByte(), gateway.requests[1].messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Image>().single().bytes.single())
+    }
+
+    @Test
+    fun laterFinalAuthorizationRevokesEarlierImagesAndDescriptionsBeforeModelDelivery() = runTest {
+        for (fallback in listOf(false, true)) {
+            var firstActive = true
+            var secondRead = false
+            var firstRechecked = false
+            var revokedDuringFinalAuthorization = false
+            fun source(name: String, marker: Byte, second: Boolean) = object : ToolResultImageSource {
+                override val definition = ToolDefinition("reader.$name", name, "Read a post",
+                    """{"type":"object","properties":{},"additionalProperties":false}""", setOf(ToolScope.PERSONA_SESSION))
+                override fun isReadOnly(call: ModelToolCall) = true
+                override suspend fun execute(call: ModelToolCall, context: ToolExecutionContext, onProgress: suspend (ToolProgress) -> Unit) =
+                    ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "$name body")
+                override suspend fun readToolImages(call: ModelToolCall, context: ToolExecutionContext): List<ModelContentPart.Image> {
+                    if (second) secondRead = true
+                    return if (!second) listOf(ModelContentPart.Image(byteArrayOf(marker), "image/png")) else listOf(
+                        ModelContentPart.Image(byteArrayOf(marker), "image/png"),
+                        ModelContentPart.Image(byteArrayOf(3), "image/png;bad"),
+                        ModelContentPart.Image(ByteArray(12 * 1024 * 1024 + 1), "image/png"),
+                    )
+                }
+            }
+            val a = source("ReadA", 1, false)
+            val b = source("ReadB", 2, true)
+            val installA = ToolInstallationIdentity("a", "install-a")
+            val installB = ToolInstallationIdentity("b", "install-b")
+            val policy = object : ToolAccessPolicy {
+                override fun canAdvertise(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext) =
+                    owner == ToolRegistrationOwner.Host || owner == ToolRegistrationOwner.Plugin(installB) ||
+                        (owner == ToolRegistrationOwner.Plugin(installA) && firstActive)
+
+                override suspend fun authorize(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext): ToolAccessDecision {
+                    if (owner == ToolRegistrationOwner.Plugin(installA) && secondRead) firstRechecked = true
+                    if (owner == ToolRegistrationOwner.Plugin(installB) && firstRechecked && firstActive) {
+                        yield()
+                        firstActive = false
+                        revokedDuringFinalAuthorization = true
+                    }
+                    return if (canAdvertise(definition, owner, context)) ToolAccessDecision.Allowed
+                    else ToolAccessDecision.Rejected(ToolAccessDenial.INSTALLATION_REPLACED)
+                }
+            }
+            var primaryCalls = 0
+            val gateway = FakeGateway { _, modelRequest ->
+                if (modelRequest.model.modelId == "vision") {
+                    val marker = modelRequest.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Image>().last().bytes.single()
+                    ModelResponse("description-$marker", ModelFinishReason.STOP)
+                } else when (++primaryCalls) {
+                    1 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("query", "ToolQuery", "{}")))
+                    2 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(
+                        ModelToolCall("a", "ReadA", "{}"), ModelToolCall("b", "ReadB", "{}")))
+                    3 -> replyResponse()
+                    else -> ModelResponse("", ModelFinishReason.STOP)
+                }
+            }
+            val input = request(
+                replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("image-reply")) },
+            ).copy(
+                primaryModel = selection("primary", if (fallback) CapabilityStatus.UNSUPPORTED else CapabilityStatus.SUPPORTED),
+                visionModel = selection("vision", CapabilityStatus.SUPPORTED),
+                toolRegistrations = listOf(ToolRegistration(a, ToolRegistrationOwner.Plugin(installA)),
+                    ToolRegistration(b, ToolRegistrationOwner.Plugin(installB))), toolAccessPolicy = policy,
+            )
+            val events = runtime(gateway).run(input).toList()
+            assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+            assertTrue(revokedDuringFinalAuthorization)
+            val finalPrimary = gateway.requests.filter { it.model.modelId == "primary" }[2].messages.flatMap { it.content }
+            if (fallback) {
+                assertEquals(listOf(1.toByte(), 2.toByte()), gateway.requests.filter { it.model.modelId == "vision" }
+                    .flatMap { it.messages }.flatMap { it.content }.filterIsInstance<ModelContentPart.Image>().map { it.bytes.single() })
+                val text = finalPrimary.filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
+                assertFalse(text.contains("description-1"))
+                assertTrue(text.contains("description-2"))
+                assertTrue(finalPrimary.none { it is ModelContentPart.Image })
+            } else {
+                assertEquals(listOf(2.toByte()), finalPrimary.filterIsInstance<ModelContentPart.Image>().map { it.bytes.single() })
+            }
+        }
+    }
+
+    @Test
+    fun sessionRevokedDuringFinalImageAuthorizationPreventsModelDelivery() = runTest {
+        for (fallback in listOf(false, true)) {
+            var access: AgentContextAccess = AgentContextAccess.Full
+            val identity = ToolInstallationIdentity("reader", "install")
+            var imageRead = false
+            var authorizationsAfterRead = 0
+            val source = object : ToolResultImageSource {
+                override val definition = ToolDefinition("reader.post", "ReadPost", "Read a post",
+                    """{"type":"object","properties":{},"additionalProperties":false}""", setOf(ToolScope.PERSONA_SESSION))
+                override fun isReadOnly(call: ModelToolCall) = true
+                override suspend fun execute(call: ModelToolCall, context: ToolExecutionContext, onProgress: suspend (ToolProgress) -> Unit) =
+                    ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "post body")
+
+                override suspend fun readToolImages(call: ModelToolCall, context: ToolExecutionContext): List<ModelContentPart.Image> {
+                    imageRead = true
+                    return listOf(ModelContentPart.Image(byteArrayOf(1), "image/png"))
+                }
+            }
+            val input = request()
+            val policy = object : ToolAccessPolicy {
+                override fun canAdvertise(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext) = true
+
+                override suspend fun authorize(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext): ToolAccessDecision {
+                    if (owner == ToolRegistrationOwner.Plugin(identity) && imageRead && ++authorizationsAfterRead == 2) {
+                        yield()
+                        access = AgentContextAccess.Public("public", "changed", input.currentInput, emptySet())
+                    }
+                    return ToolAccessDecision.Allowed
+                }
+            }
+            val gateway = FakeGateway { call, _ ->
+                when (call) {
+                    1 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("query", "ToolQuery", """{"toolName":"ReadPost"}""")))
+                    2 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("read", "ReadPost", "{}")))
+                    else -> error("Revoked session reached the model")
+                }
+            }
+            val events = runtime(gateway).run(input.copy(
+                primaryModel = selection("primary", if (fallback) CapabilityStatus.UNSUPPORTED else CapabilityStatus.SUPPORTED),
+                visionModel = selection("vision", CapabilityStatus.SUPPORTED),
+                contextAccessProvider = AgentContextAccessProvider { access },
+                toolRegistrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(identity))),
+                toolAccessPolicy = policy,
+            )).toList()
+            assertEquals(2, authorizationsAfterRead)
+            assertEquals(listOf("primary", "primary"), gateway.requests.map { it.model.modelId })
+            assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+        }
     }
 
     @Test

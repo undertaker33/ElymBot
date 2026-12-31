@@ -207,6 +207,30 @@ interface ToolAccessPolicy {
     ): ToolAccessDecision
 }
 
+/** Optional host policy for binding transient tool images to a live account. */
+interface ToolImageAccessPolicy {
+    /**
+     * Return the current binding without suspending, or null when attachment delivery is denied.
+     * Account-dependent tools must return null if no authorized account scope is available.
+     * These values are compared only inside the host and never included in model or tool data.
+     */
+    fun currentToolImageBinding(
+        definition: ToolDefinition,
+        owner: ToolRegistrationOwner.Plugin,
+        context: ToolAccessContext,
+    ): ToolImageAccessBinding?
+}
+
+sealed interface ToolImageAccessBinding {
+    data object Installation : ToolImageAccessBinding
+
+    /**
+     * [authorityRevision] is the host's live permission revision. Advance it on revocation or
+     * account changes so a later return to the same account cannot reuse previously issued images.
+     */
+    data class Account(val accountId: String, val authorityRevision: Long = 0L) : ToolImageAccessBinding
+}
+
 /** Compatibility policy for existing host-owned tools; plugin registrations fail closed. */
 object BuiltInOnlyToolAccessPolicy : ToolAccessPolicy {
     override fun canAdvertise(
@@ -415,4 +439,21 @@ interface ToolSource {
 /** Marks calls whose successful execution has no externally visible side effect. */
 interface ReadOnlyToolSource : ToolSource {
     fun isReadOnly(call: ModelToolCall): Boolean
+}
+
+/**
+ * Optional plugin tool capability for images produced by a successful read-only invocation.
+ * The host calls this only after rechecking the exact registration, installation, invocation
+ * and current authorization. Implementations must bind bounded, transient images to the supplied
+ * execution coordinates and call, and return no images when that binding has expired. No path,
+ * URL or locator supplied by the model is authority to read an image. Return at most four
+ * images, each no larger than 12 MiB. Bind storage to installation, session, attempt and call.
+ * Bound storage by count and bytes, expire it proactively, and clear it on close. Reading is
+ * optional and expired entries must fail closed. Images are never part of the tool result text.
+ */
+interface ToolResultImageSource : ReadOnlyToolSource {
+    suspend fun readToolImages(
+        call: ModelToolCall,
+        context: ToolExecutionContext,
+    ): List<ModelContentPart.Image>
 }

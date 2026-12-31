@@ -9,6 +9,8 @@ import com.elymbot.core.contract.ToolAccessDenial
 import com.elymbot.core.contract.ToolAccessPolicy
 import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ToolDefinition
+import com.elymbot.core.contract.ToolImageAccessBinding
+import com.elymbot.core.contract.ToolImageAccessPolicy
 import com.elymbot.core.contract.PluginToolAvailability
 import com.elymbot.core.contract.PluginToolDiscovery
 import com.elymbot.core.contract.ToolExecutionContext
@@ -29,6 +31,8 @@ import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolResultStoreErrorCode
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ToolSource
+import com.elymbot.core.contract.ToolResultImageSource
+import com.elymbot.core.contract.ModelContentPart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -206,6 +210,13 @@ class ToolRegistry(
         if (call.name == ToolQueryToolSource.TOOL_NAME && pluginToolsRequireQuery) {
             return executeToolQuery(call, context, onExecutionState)
         }
+        val registration = registrationsByName[call.name]
+        val imageSource = registration?.source as? ToolResultImageSource
+        val imageOwner = registration?.owner as? ToolRegistrationOwner.Plugin
+        val imageContext = imageOwner?.let { context.withInstallation(it.installation) }
+        val imageBinding = if (imageSource != null && imageOwner != null && imageContext != null) {
+            currentToolImageBinding(call, imageSource, imageOwner, imageContext, queryReceipts)
+        } else null
         var askUserSubmission: AskUserSubmissionMetadata? = null
         val materialization = executeMaterializedInternal(
             call = call,
@@ -215,10 +226,89 @@ class ToolRegistry(
             onProgress = onProgress,
             onTrustedAskUserSubmission = { askUserSubmission = it },
         )
+        val imageReceipt = if (imageBinding != null && imageSource != null && imageOwner != null && imageContext != null &&
+            materialization.modelResult.status == ToolResultStatus.SUCCESS && materialization.modelResult.callId == call.callId
+        ) {
+            ToolImageReadReceipt(call, materialization.modelResult.content, imageContext, imageOwner, imageSource, imageBinding)
+                .takeIf { hasCurrentToolImageAccess(it, queryReceipts) }
+        } else null
         return ToolRegistryExecution(
             materialization = materialization,
             askUserSubmission = askUserSubmission,
+            imageReceipt = imageReceipt,
         )
+    }
+
+    /** Revalidate the exact successful invocation before asking the registered source for images. */
+    internal suspend fun readToolImages(
+        receipt: ToolImageReadReceipt,
+        queryReceipts: Set<ToolQueryReceipt>,
+    ): List<ModelContentPart.Image> {
+        return try {
+            withTimeout(executionTimeoutMillis) {
+                if (!hasCurrentToolImageAccess(receipt, queryReceipts) || !authorizeImage(receipt) ||
+                    !hasCurrentToolImageAccess(receipt, queryReceipts)
+                ) emptyList() else {
+                    val images = receipt.source.readToolImages(receipt.call, receipt.context)
+                    if (authorizeImage(receipt) && hasCurrentToolImageAccess(receipt, queryReceipts)) images
+                    else emptyList()
+                }
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            if (currentCoroutineContext()[Job]?.isActive == false) throw timeout
+            emptyList()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Complete the suspendable policy check before the final synchronous image checks. */
+    internal suspend fun authorizeToolImage(receipt: ToolImageReadReceipt): Boolean =
+        try {
+            withTimeout(executionTimeoutMillis) { authorizeImage(receipt) }
+        } catch (timeout: TimeoutCancellationException) {
+            if (currentCoroutineContext()[Job]?.isActive == false) throw timeout
+            false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+
+    private suspend fun authorizeImage(receipt: ToolImageReadReceipt): Boolean =
+        authorize(receipt.source.definition, receipt.owner, receipt.context.toAccessContext().withInvocation(null)) ==
+            ToolAccessDecision.Allowed
+
+    /** Compare the receipt to the current source, installation, invocation and host account grant. */
+    internal fun hasCurrentToolImageAccess(receipt: ToolImageReadReceipt, queryReceipts: Set<ToolQueryReceipt>): Boolean =
+        currentToolImageBinding(receipt.call, receipt.source, receipt.owner, receipt.context, queryReceipts) == receipt.binding
+
+    private fun currentToolImageBinding(
+        call: ModelToolCall,
+        source: ToolResultImageSource,
+        owner: ToolRegistrationOwner.Plugin,
+        context: ToolExecutionContext,
+        queryReceipts: Set<ToolQueryReceipt>,
+    ): ToolImageAccessBinding? {
+        val registration = registrationsByName[call.name] ?: return null
+        if (registration.owner != owner || registration.source !== source ||
+            context.installationIdentity != owner.installation
+        ) return null
+        return try {
+            val accessContext = context.toAccessContext()
+            if (!source.isReadOnly(call) || !hasMatchingQueryReceipt(registration, accessContext, queryReceipts) ||
+                !canAdvertise(registration, accessContext)
+            ) return null
+            val bindingPolicy = accessPolicy as? ToolImageAccessPolicy
+            if (bindingPolicy == null) ToolImageAccessBinding.Installation
+            else bindingPolicy.currentToolImageBinding(source.definition, owner, accessContext)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun executeMaterializedInternal(
@@ -1176,6 +1266,17 @@ internal data class ToolRegistryExecution(
     val materialization: ToolResultMaterialization,
     val queryReceipts: Set<ToolQueryReceipt> = emptySet(),
     val askUserSubmission: AskUserSubmissionMetadata? = null,
+    val imageReceipt: ToolImageReadReceipt? = null,
+)
+
+/** Created only after the registry has executed this exact registered plugin invocation. */
+internal data class ToolImageReadReceipt(
+    val call: ModelToolCall,
+    val resultContent: String,
+    val context: ToolExecutionContext,
+    val owner: ToolRegistrationOwner.Plugin,
+    val source: ToolResultImageSource,
+    val binding: ToolImageAccessBinding,
 )
 
 private data class ToolQueryItem(
