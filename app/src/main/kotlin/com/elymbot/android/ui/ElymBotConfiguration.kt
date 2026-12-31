@@ -124,8 +124,15 @@ internal fun ConfigurationPage(
                 Modifier.fillMaxWidth().verticalScroll(toolScroll).padding(horizontal = 18.dp)
                     .padding(top = clearance.calculateTopPadding(), bottom = clearance.calculateBottomPadding() + 12.dp),
             ) {
+                val communities = LocalCommunityAccounts.current
                 val configs = installed.mapNotNull { plugin ->
                     if (!plugin.enabled || plugin.cleanupPending || plugin.availability != PluginRuntimeAvailability.Active) return@mapNotNull null
+                    communities[plugin.pluginId]?.let { account ->
+                        val status = stringResource(account.status)
+                        return@mapNotNull if (query.matchesPageSearch(account.name, status, plugin.pluginId)) {
+                            Triple(plugin, account.name, status)
+                        } else null
+                    }
                     val config = key(plugin.pluginId) { pluginConfigurationState(model, sessionId, plugin.pluginId) }
                         ?: return@mapNotNull null
                     val title = config.configurationTitle()

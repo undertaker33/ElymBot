@@ -30,13 +30,19 @@ internal fun PluginSettingsEntry(
     onConfigure: () -> Unit,
 ) {
     if (pluginId == WechatPluginId || pluginId == BotPluginId || pluginId == QrBotPluginId) return
+    if (pluginId in LocalCommunityAccounts.current) {
+        ListRow(stringResource(R.string.pa_settings), R.drawable.elym_platform, onConfigure, enabled = enabled)
+        return
+    }
     val service = model.service
     val configuration = pluginConfigurationState(model, sessionId, pluginId)
     val platform by remember(service, sessionId, pluginId) {
         service.platformAccountSettings(sessionId, pluginId)
     }.collectAsStateWithLifecycle(null)
     val live = platform
-    if (live != null && pluginId != QqPluginId && live.supportedAccountTypes.isNotEmpty()) {
+    if (live != null && live.installation in LocalGenericAccounts.current &&
+        pluginId != QqPluginId && live.supportedAccountTypes.isNotEmpty()
+    ) {
         var open by remember(live.installation) { mutableStateOf(false) }
         ListRow(stringResource(R.string.pa_settings), R.drawable.elym_platform, { open = true }, enabled = enabled)
         if (open) {

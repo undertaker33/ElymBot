@@ -132,4 +132,12 @@
         <item quantity="other">%1$d 个平台</item>
     </plurals>
     <string name="pa_owner_operation_failed">主人绑定操作失败</string>
+    <string name="pa_manage">账号管理</string>
+    <string name="pa_web_login">网页登录</string>
+    <string name="pa_read_limited">读取受限</string>
+    <string name="pa_signed_in">已登录</string>
+    <string name="pa_confirm_logout">退出账号 %1$s？</string>
+    <string name="pa_login_failed">登录失败</string>
+    <string name="pa_login_limited">登录请求过于频繁</string>
+    <string name="pa_login_busy">正在登录</string>
 </resources>

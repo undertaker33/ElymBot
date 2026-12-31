@@ -134,4 +134,12 @@
         <item quantity="other">%1$d platforms</item>
     </plurals>
     <string name="pa_owner_operation_failed">Owner binding operation failed</string>
+    <string name="pa_manage">Manage account</string>
+    <string name="pa_web_login">Sign in on the web</string>
+    <string name="pa_read_limited">Reading restricted</string>
+    <string name="pa_signed_in">Signed in</string>
+    <string name="pa_confirm_logout">Sign out of account %1$s?</string>
+    <string name="pa_login_failed">Sign-in failed</string>
+    <string name="pa_login_limited">Too many sign-in attempts</string>
+    <string name="pa_login_busy">Signing in</string>
 </resources>

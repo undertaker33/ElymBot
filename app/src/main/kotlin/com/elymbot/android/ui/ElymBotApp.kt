@@ -106,6 +106,7 @@ internal enum class Page(val title: Int, val icon: Int) {
     Gallery(R.string.elym_persona, R.drawable.elym_person),
     Models(R.string.elym_config, R.drawable.elym_sliders),
     Platform(R.string.elym_platform, R.drawable.elym_platform),
+    Community(R.string.pa_settings, R.drawable.elym_platform),
     Bot(R.string.tp_title, R.drawable.elym_platform),
     BotPermissions(R.string.tp_title, R.drawable.elym_lock),
     QrBot(R.string.elym_platform, R.drawable.elym_platform),
@@ -337,7 +338,7 @@ internal data class Destination(
                 Page.PluginDetail -> if (backPages.isEmpty()) 1 else 2 + backPages.size
                 Page.BotPermissions, Page.QrBotPermissions, Page.WechatPermissions -> 2 + backPages.size
                 Page.Bot, Page.QrBot, Page.Wechat, Page.Qq -> 1 + backPages.size
-                Page.PluginConfiguration -> back().depth + 1
+                Page.Community, Page.PluginConfiguration -> back().depth + 1
                 Page.QqRules -> if (backPages.lastOrNull() in listOf(Page.Models, Page.ToolPermissions)) back().depth + 1 else 2 + backPages.size
                 Page.AppSetup -> 1 + backPages.size
                 Page.ScheduledTasks -> 2 + backPages.size
@@ -358,6 +359,7 @@ internal data class Destination(
         Page.Bot, Page.QrBot, Page.Wechat -> if (backPages.lastOrNull() == Page.PluginDetail) {
             Destination(Page.PluginDetail, pluginId = pluginId, pluginPublisherId = pluginPublisherId, backPages = backPages.dropLast(1))
         } else Destination(Page.Platform)
+        Page.Community -> if (backPages.isEmpty()) Destination(Page.Platform) else copy(page = Page.PluginConfiguration).back()
         Page.PluginConfiguration -> if (backPages.lastOrNull() == Page.PluginDetail) {
             Destination(Page.PluginDetail, pluginId = pluginId, pluginPublisherId = pluginPublisherId, backPages = backPages.dropLast(1))
         } else Destination(Page.Models, backPages = backPages.dropLast(1))
@@ -385,7 +387,7 @@ internal data class Destination(
         val Saver = listSaver<Destination, String>(
             save = { destination ->
                 val itemId = when (destination.page) {
-                    Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions, Page.PluginDetail, Page.PluginConfiguration -> listOf(destination.pluginId.orEmpty())
+                    Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions, Page.PluginDetail, Page.Community, Page.PluginConfiguration -> listOf(destination.pluginId.orEmpty())
                     Page.QqRules -> listOf(destination.tools.toString())
                     Page.ScheduledTaskDetail -> listOf(destination.taskId.orEmpty())
                     else -> emptyList()
@@ -412,7 +414,7 @@ internal data class Destination(
                 val session = saved[3]
                 val title = saved[4]
                 val restoredPage = Page.valueOf(page)
-                val isPluginDetail = restoredPage in listOf(Page.PluginDetail, Page.PluginConfiguration, Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions)
+                val isPluginDetail = restoredPage in listOf(Page.PluginDetail, Page.Community, Page.PluginConfiguration, Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions)
                 val savedTools = saved.getOrNull(5)?.takeIf { restoredPage == Page.QqRules }?.toBooleanStrictOrNull()
                 val isTaskDetail = restoredPage == Page.ScheduledTaskDetail
                 val hasItemId = isPluginDetail || isTaskDetail || savedTools != null
@@ -531,8 +533,11 @@ internal fun ElymBotApp(
         pluginId = QrBotPluginId,
         active = qrBotConnection?.enabled == true && qrBotConnection.availability == PlatformAvailability.Active,
     )
-    val dynamicPlatformNames = remember(qrBotDynamicName) {
-        if (qrBotDynamicName != null) mapOf(QrBotPluginId to qrBotDynamicName) else emptyMap()
+    val pages = accountPages(service, mainId, platformState)
+    val communities = pages.communities
+    val dynamicPlatformNames = buildMap {
+        if (qrBotDynamicName != null) put(QrBotPluginId, qrBotDynamicName)
+        communities.forEach { (id, account) -> put(id, account.name) }
     }
     val qqSettingsSession = mainId?.takeIf { qqConnection?.enabled == true }
     val qqAccountState = key(service, qqSettingsSession) {
@@ -740,7 +745,11 @@ internal fun ElymBotApp(
     }
 
     ElymBotTheme(dark = darkTheme, reducedMotion = reducedMotion) {
-        CompositionLocalProvider(LocalDynamicPlatformNames provides dynamicPlatformNames) {
+        CompositionLocalProvider(
+            LocalDynamicPlatformNames provides dynamicPlatformNames,
+            LocalCommunityAccounts provides communities,
+            LocalGenericAccounts provides pages.generic,
+        ) {
         val pageBackground = pageBackgroundBrush()
         val imeVisible = WindowInsets.isImeVisible
         val density = LocalDensity.current
@@ -806,7 +815,8 @@ internal fun ElymBotApp(
                                     onConfigure = { installed ->
                                         if (current && mainId != null) navigate(
                                             Destination(
-                                                Page.PluginConfiguration, mainId = mainId, pluginId = installed.pluginId,
+                                                if (installed.pluginId in communities) Page.Community else Page.PluginConfiguration,
+                                                mainId = mainId, pluginId = installed.pluginId,
                                                 pluginPublisherId = installed.publisherId, backPages = screen.backPages + Page.Models,
                                             ),
                                         )
@@ -1236,6 +1246,15 @@ internal fun ElymBotApp(
                                     },
                                 )
                             }
+                            Page.Community -> CommunityPlatformPage(
+                                service, screen.mainId, screen.pluginId?.let(communities::get)?.takeIf {
+                                    mainId == screen.mainId && (screen.pluginPublisherId == null ||
+                                        pluginManagement?.installed?.any { plugin ->
+                                            plugin.pluginId == screen.pluginId && plugin.publisherId == screen.pluginPublisherId &&
+                                                plugin.enabled && !plugin.cleanupPending && plugin.availability == PluginRuntimeAvailability.Active
+                                        } == true)
+                                }, current, backFromScreen,
+                            )
                             Page.PluginConfiguration -> screen.pluginId?.let { id ->
                                 val installed = pluginManagement?.installed?.singleOrNull {
                                     it.pluginId == id && it.publisherId == screen.pluginPublisherId &&
@@ -1257,7 +1276,7 @@ internal fun ElymBotApp(
                                     onConfigure = {
                                         if (current && mainId != null) navigate(
                                             screen.copy(
-                                                page = Page.PluginConfiguration, mainId = mainId,
+                                                page = if (id in communities) Page.Community else Page.PluginConfiguration, mainId = mainId,
                                                 backPages = screen.backPages + Page.PluginDetail,
                                             ),
                                         )
@@ -1295,6 +1314,11 @@ internal fun ElymBotApp(
                                     footerClearance = footerClearance,
                                     onBot = mainId?.takeIf { botConnection != null }?.let { sessionId ->
                                         { if (current) navigate(Destination(Page.Bot, mainId = sessionId)) }
+                                    },
+                                    onCommunity = { id ->
+                                        if (current && mainId != null && id in communities) {
+                                            navigate(Destination(Page.Community, mainId = mainId, pluginId = id))
+                                        }
                                     },
                                     onQrBot = mainId?.takeIf { qrBotConnection != null }?.let { sessionId ->
                                         { if (current) navigate(Destination(Page.QrBot, mainId = sessionId, pluginId = QrBotPluginId)) }
@@ -1426,7 +1450,8 @@ internal fun ElymBotApp(
                         Page.Models -> if (destination.backPages.isEmpty()) Page.Models else Page.Settings
                         Page.Plugins -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
                         Page.PluginDetail -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
-                        Page.PluginConfiguration -> when (destination.backPages.firstOrNull()) {
+                        Page.Community, Page.PluginConfiguration -> when (destination.backPages.firstOrNull()) {
+                            null -> if (destination.page == Page.Community) Page.Platform else Page.Settings
                             Page.Models -> Page.Models
                             Page.PluginDetail -> Page.Plugins
                             else -> Page.Settings

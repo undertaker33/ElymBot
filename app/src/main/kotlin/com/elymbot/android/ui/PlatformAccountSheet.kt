@@ -40,8 +40,15 @@ internal fun PlatformAccountSheet(model: ElymBotViewModel, sessionId: String, pl
     }.collectAsStateWithLifecycle(null)
     Dialog(dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().background(Paper)) {
-            QqPlatformPage(model, sessionId, PlatformConnectionState(pluginId, true, PlatformAvailability.Active, live?.runtime),
-                true, dismiss, null, accountState = live)
+            val state = live
+            if (state == null || state.installation !in LocalGenericAccounts.current) {
+                EmptyMessage(stringResource(R.string.pa_unavailable), R.drawable.elym_platform) {
+                    Action(stringResource(R.string.elym_back), dismiss)
+                }
+            } else {
+                QqPlatformPage(model, sessionId, PlatformConnectionState(pluginId, true, PlatformAvailability.Active, state.runtime),
+                    true, dismiss, null, accountState = state)
+            }
         }
     }
 }

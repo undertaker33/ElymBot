@@ -91,8 +91,10 @@ internal fun PlatformPage(
     onWechat: (() -> Unit)? = null,
     onBot: (() -> Unit)? = null,
     onQrBot: (() -> Unit)? = null,
+    onCommunity: ((String) -> Unit)? = null,
 ) {
     val browse = rememberScrollState()
+    val communities = LocalCommunityAccounts.current
     val installedConnections = remember(state) {
         state?.takeIf { it.authorized }?.connections
             ?.filter { it.availability != PlatformAvailability.NotInstalled }
@@ -104,7 +106,14 @@ internal fun PlatformPage(
     KeepScreenOnForStartup(current = current, startupActive = hasStartupProgress)
     var selectedAccount by remember(sessionId, current) { mutableStateOf<String?>(null) }
     val selected = installedConnections.firstOrNull { it.pluginId == selectedAccount }
-    if (current && model != null && sessionId != null && selected != null) {
+    LaunchedEffect(selectedAccount, selectedAccount?.let(communities::containsKey)) {
+        val id = selectedAccount
+        if (current && id != null && id in communities) {
+            selectedAccount = null
+            onCommunity?.invoke(id)
+        }
+    }
+    if (current && model != null && sessionId != null && selected != null && selected.pluginId !in communities) {
         PlatformAccountSheet(model, sessionId, selected.pluginId) { selectedAccount = null }
     }
     var performanceOpen by remember(sessionId, current) { mutableStateOf(false) }
@@ -148,7 +157,7 @@ internal fun PlatformPage(
                     else -> {
                         val visible = installedConnections.filter { conn ->
                             val label = platformDisplayName(conn.pluginId)
-                            query.matchesPageSearch(label, conn.displayAccount(qqAccount).orEmpty())
+                            query.matchesPageSearch(label, conn.displayAccount(qqAccount, communities).orEmpty())
                         }
                         if (visible.isEmpty()) {
                             EmptyMessage(stringResource(R.string.elym_no_search_results), R.drawable.elym_search)
@@ -169,22 +178,25 @@ internal fun PlatformPage(
                                             BotPluginId -> onBot?.invoke()
                                             WechatPluginId -> onWechat?.invoke()
                                             QrBotPluginId -> onQrBot?.invoke()
+                                            in communities -> onCommunity?.invoke(conn.pluginId)
                                             else -> selectedAccount = conn.pluginId
                                         }
                                     },
                                     subtitle = if (startingRuntime != null) {
                                         stringResource(startingRuntime.startupLabelRes(conn.pluginId == QqPluginId))
                                     } else {
-                                        conn.displayAccount(qqAccount) ?: if (conn.availability == PlatformAvailability.Active &&
+                                        conn.displayAccount(qqAccount, communities) ?: if (
+                                            conn.pluginId !in communities && conn.availability == PlatformAvailability.Active &&
                                             conn.pluginId != WechatPluginId && conn.pluginId != QrBotPluginId &&
                                             (conn.pluginId != QqPluginId || qqAccount?.policy == null)) stringResource(R.string.pa_first) else null
                                     },
                                     badge = if (startingRuntime != null && percent != null) {
                                         stringResource(R.string.elym_progress_approx_percent, percent)
                                     } else {
-                                        stringResource(conn.statusLabel)
+                                        stringResource(communities[conn.pluginId]?.status ?: conn.statusLabel)
                                     },
                                     enabled = when (conn.pluginId) {
+                                        in communities -> onCommunity != null
                                         BotPluginId -> onBot != null && conn.enabled && conn.availability == PlatformAvailability.Active
                                         QrBotPluginId -> onQrBot != null && conn.enabled && conn.availability == PlatformAvailability.Active
                                         WechatPluginId -> onWechat != null && conn.enabled && conn.availability == PlatformAvailability.Active
@@ -607,8 +619,10 @@ internal fun platformDisplayName(pluginId: String): String = when (pluginId) {
     else -> LocalDynamicPlatformNames.current[pluginId]?.takeIf { it.isNotBlank() } ?: pluginId
 }
 
-private fun PlatformConnectionState.displayAccount(qq: PlatformAccountUiState?): String? =
-    if (pluginId == WechatPluginId) null else runtime?.accountId ?: qq?.editingAccountId?.takeIf {
+internal fun PlatformConnectionState.displayAccount(
+    qq: PlatformAccountUiState?,
+    communities: Map<String, CommunityAccount>,
+): String? = communities[pluginId]?.accountId ?: if (pluginId == WechatPluginId) null else runtime?.accountId ?: qq?.editingAccountId?.takeIf {
         pluginId == QqPluginId && availability == PlatformAvailability.Active && runtime?.phase == PlatformRuntimePhase.STOPPED
     }
 
