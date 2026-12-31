@@ -14,6 +14,9 @@ interface BotSettingsPresenter {
     fun text(label: BotLabel, language: String): String
 }
 
+/** Opts into the community account settings page with the platform's official foreground sign-in. */
+interface CommunitySettingsPresenter : BotSettingsPresenter
+
 enum class BotEditor { OWNER, PERSONA, AUTO_REPLY, PRIVATE, GROUPS, CHANNELS }
 
 enum class BotLabel {

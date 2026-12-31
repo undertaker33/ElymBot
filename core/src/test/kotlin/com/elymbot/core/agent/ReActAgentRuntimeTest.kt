@@ -3165,6 +3165,69 @@ class ReActAgentRuntimeTest {
     private enum class ImageDisposition { ALLOW, REVOKE, POLICY_FAILURE }
 
     @Test
+    fun imageFreeToolCallsKeepEarlierAttachmentsAndProduceNoImageWarning() = runTest {
+        val identity = ToolInstallationIdentity("reader", "install")
+        val calls = (1..6).map { ModelToolCall("read-$it", "ReadPost", """{"post":$it}""") }
+        val valid = calls[0].callId
+        val malformed = calls[1].callId
+        val inspected = mutableListOf<String>()
+        val read = mutableListOf<String>()
+        val source = object : ToolResultImageSource {
+            override val definition = ToolDefinition("reader.post", "ReadPost", "Read a post",
+                """{"type":"object","properties":{"post":{"type":"integer"}},"required":["post"],"additionalProperties":false}""",
+                setOf(ToolScope.PERSONA_SESSION))
+
+            override fun isReadOnly(call: ModelToolCall) = true
+
+            override suspend fun execute(call: ModelToolCall, context: ToolExecutionContext, onProgress: suspend (ToolProgress) -> Unit) =
+                ToolExecutionResult(call.callId, ToolResultStatus.SUCCESS, "post body")
+
+            override fun hasToolImages(call: ModelToolCall, context: ToolExecutionContext): Boolean {
+                assertEquals(identity, context.installationIdentity)
+                inspected += call.callId
+                return call.callId == valid || call.callId == malformed
+            }
+
+            override suspend fun readToolImages(call: ModelToolCall, context: ToolExecutionContext): List<ModelContentPart.Image> {
+                read += call.callId
+                return when (call.callId) {
+                    valid -> listOf(ModelContentPart.Image(byteArrayOf(1), "image/png"))
+                    malformed -> listOf(ModelContentPart.Image(byteArrayOf(2), "unknown/bad"))
+                    else -> emptyList()
+                }
+            }
+        }
+        val policy = object : ToolAccessPolicy {
+            override fun canAdvertise(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext) = true
+            override suspend fun authorize(definition: ToolDefinition, owner: ToolRegistrationOwner, context: ToolAccessContext) =
+                ToolAccessDecision.Allowed
+        }
+        val gateway = FakeGateway { call, _ ->
+            when (call) {
+                1 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("query", "ToolQuery", """{"toolName":"ReadPost"}""")))
+                2 -> ModelResponse("", ModelFinishReason.TOOL_CALLS, calls)
+                3 -> replyResponse()
+                else -> ModelResponse("", ModelFinishReason.STOP)
+            }
+        }
+        val events = runtime(gateway).run(request(
+            replySubmitter = ReplySubmitter { ReplySubmissionResult.Accepted(listOf("image-reply")) },
+        ).copy(
+            toolRegistrations = listOf(ToolRegistration(source, ToolRegistrationOwner.Plugin(identity))),
+            toolAccessPolicy = policy,
+        )).toList()
+
+        assertEquals(AgentTerminalStatus.COMPLETED, (events.last() as AgentEvent.Finished).status)
+        assertEquals(calls.map { it.callId }, inspected)
+        assertEquals(listOf(valid, malformed), read)
+        val messages = gateway.requests[2].messages
+        val attachments = messages.filter { it.role == ModelRole.USER }.flatMap { it.content }
+        assertEquals(1.toByte(), attachments.filterIsInstance<ModelContentPart.Image>().single().bytes.single())
+        assertEquals(1, attachments.count { it is ModelContentPart.Text && it.value.startsWith("Image unavailable") })
+        assertEquals(6, messages.count { it.role == ModelRole.TOOL && it.content == listOf(ModelContentPart.Text("post body")) })
+    }
+
+    @Test
     fun existingMaterialImageProjectionStillUsesTheHostReader() = runTest {
         val locator = "a".repeat(64) + "-0"
         var imageReads = 0

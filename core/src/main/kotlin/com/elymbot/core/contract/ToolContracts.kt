@@ -452,6 +452,12 @@ interface ReadOnlyToolSource : ToolSource {
  * optional and expired entries must fail closed. Images are never part of the tool result text.
  */
 interface ToolResultImageSource : ReadOnlyToolSource {
+    /**
+     * Called once after an authorized successful invocation. Return false when this call produced
+     * no attachments. Implementations should check transient metadata without reading image bytes.
+     */
+    fun hasToolImages(call: ModelToolCall, context: ToolExecutionContext): Boolean = true
+
     suspend fun readToolImages(
         call: ModelToolCall,
         context: ToolExecutionContext,

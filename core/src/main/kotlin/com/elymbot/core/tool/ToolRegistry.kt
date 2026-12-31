@@ -230,13 +230,21 @@ class ToolRegistry(
             materialization.modelResult.status == ToolResultStatus.SUCCESS && materialization.modelResult.callId == call.callId
         ) {
             ToolImageReadReceipt(call, materialization.modelResult.content, imageContext, imageOwner, imageSource, imageBinding)
-                .takeIf { hasCurrentToolImageAccess(it, queryReceipts) }
+                .takeIf { hasCurrentToolImageAccess(it, queryReceipts) && hasToolImages(it) }
         } else null
         return ToolRegistryExecution(
             materialization = materialization,
             askUserSubmission = askUserSubmission,
             imageReceipt = imageReceipt,
         )
+    }
+
+    private fun hasToolImages(receipt: ToolImageReadReceipt): Boolean = try {
+        receipt.source.hasToolImages(receipt.call, receipt.context)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
     }
 
     /** Revalidate the exact successful invocation before asking the registered source for images. */
