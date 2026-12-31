@@ -7,7 +7,10 @@ import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.PlatformHistoryScopeProvider
 import com.elymbot.core.contract.PlatformHistoryScopeSnapshot
 import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
-import com.elymbot.core.contract.PlatformRuntimeHost
+import com.elymbot.core.contract.PlatformWebSessionProvider
+import com.elymbot.core.contract.PlatformWebSession
+import com.elymbot.core.contract.PlatformWebResult
+import com.elymbot.core.contract.PlatformWebRestriction
 import com.elymbot.core.contract.ToolInstallationIdentity
 import java.io.File
 import java.io.IOException
@@ -29,8 +32,20 @@ internal class AppPlatformRuntimeHost(
     private val guestLauncher: ProotGuestLauncher,
     private val historyScopeProvider: PlatformHistoryScopeProvider? = null,
     networkRecoveryContext: Context? = null,
-) : PlatformRuntimeHost, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider {
+    webSessions: AppPlatformWebSessions? = null,
+) : PlatformWebSessionProvider, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider {
     private val networkRecoveryEvents = networkRecoveryContext?.let { AppPlatformNetworkRecoveryEvents(it) }
+    private val webBinding = webSessions?.bind(installation)
+
+    override suspend fun openWebSession(
+        origin: String,
+        operations: Map<String, String>,
+        anonymous: Boolean,
+    ): PlatformWebSession = webBinding?.open(origin, operations, anonymous)
+        ?: ClosedWebSession(PlatformWebRestriction.UNAVAILABLE)
+
+    override suspend fun clearWebSessionData(): PlatformWebResult =
+        webBinding?.clear() ?: PlatformWebResult.Restricted(PlatformWebRestriction.UNAVAILABLE)
 
     override suspend fun historyScopeSnapshot(): PlatformHistoryScopeSnapshot =
         historyScopeProvider?.historyScopeSnapshot() ?: CLOSED_HISTORY_SCOPE_SNAPSHOT

@@ -229,6 +229,7 @@ interface ElymBotUiService {
         PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
     suspend fun stopPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
+    /** User-initiated login or verification. Web-based platforms require this foreground action. */
     suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
     suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =

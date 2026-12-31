@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- WebView profile directories live in the app root. Keep the usual app data domains. -->
+    <include domain="file" path="." />
+    <include domain="database" path="." />
+    <include domain="sharedpref" path="." />
+    <include domain="external" path="." />
+    <include domain="device_file" path="." />
+    <include domain="device_database" path="." />
+    <include domain="device_sharedpref" path="." />
+</full-backup-content>

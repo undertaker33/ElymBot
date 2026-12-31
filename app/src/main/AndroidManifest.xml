@@ -17,6 +17,8 @@
         android:name=".ElymBotApplication"
         android:icon="@mipmap/icon"
         android:label="${appLabel}"
+        android:fullBackupContent="@xml/platform_web_backup_rules"
+        android:dataExtractionRules="@xml/platform_web_extraction_rules"
         android:localeConfig="@xml/elymbot_locales"
         android:networkSecurityConfig="@xml/elymbot_network_security_config"
         android:theme="@style/Theme.ElymBot">
@@ -68,6 +70,22 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".session.PlatformWebLoginActivity"
+            android:exported="false"
+            android:process=":platform_web_auth"
+            android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.platformWebLogin"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout"
+            android:theme="@style/Theme.ElymBot" />
+        <service
+            android:name=".session.AuthenticatedPlatformWebService"
+            android:exported="false"
+            android:process=":platform_web_auth" />
+        <service
+            android:name=".session.AnonymousPlatformWebService"
+            android:exported="false"
+            android:process=":platform_web_public" />
         <service
             android:name=".runtime.background.PlatformForegroundService"
             android:exported="false"

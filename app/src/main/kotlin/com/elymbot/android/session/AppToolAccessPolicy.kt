@@ -21,6 +21,8 @@ import com.elymbot.core.contract.ToolAccessDenial
 import com.elymbot.core.contract.ToolAccessPolicy
 import com.elymbot.core.contract.ToolDefinition
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.ToolImageAccessBinding
+import com.elymbot.core.contract.ToolImageAccessPolicy
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolScope
@@ -34,8 +36,9 @@ internal class AppToolAccessPolicy(
     private val platformToolVisible: (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
     private val platformToolAccess: suspend (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
     private val authorizePlatformAction: suspend (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
+    private val platformAuthorityRevision: (String) -> Long = { 0L },
     private val timeAwarenessEnabled: () -> Boolean = { true },
-) : ToolAccessPolicy {
+) : ToolAccessPolicy, ToolImageAccessPolicy {
     override fun supportsPluginToolDiscovery(): Boolean = true
 
     /** Upper bound for a public reply. The live source and target are checked again on use. */
@@ -85,6 +88,41 @@ internal class AppToolAccessPolicy(
         owner: ToolRegistrationOwner,
         context: ToolAccessContext,
     ): Boolean = advertisable(definition, owner, context, checkPreconditions = true)
+
+    /** Bind only currently permitted read results, using the live host account when required. */
+    override fun currentToolImageBinding(
+        definition: ToolDefinition,
+        owner: ToolRegistrationOwner.Plugin,
+        context: ToolAccessContext,
+    ): ToolImageAccessBinding? {
+        val identity = owner.installation
+        if (lifecycleDenial(identity) != null) return null
+        val declaration = pluginRuntimeManager.activeToolDeclaration(identity, definition.id) ?: return null
+        if (declaration.access !in setOf(PluginToolAccess.PUBLIC_READ, PluginToolAccess.ACCOUNT_READ)) return null
+        val accountRequired = declaration.access == PluginToolAccess.ACCOUNT_READ || declaration.requiresAccount ||
+            (pluginRuntimeManager.isPlatformInstallation(identity) && declaration.requiresTarget)
+        val authorityRevision = if (accountRequired) platformAuthorityRevision(identity.pluginId) else 0L
+        val account = if (accountRequired) {
+            pluginRuntimeManager.activePlatformPermissionScope(identity)?.takeIf { it.pluginId == identity.pluginId }
+                ?: return null
+        } else null
+        if (!canAdvertise(definition, owner, context)) return null
+        if (account != null) {
+            val source = toolPermissionSource(context) ?: return null
+            val store = permissionStore ?: return null
+            val key = ToolPermissionKey(definition.id, source, account, permissionPlatformId(context, source))
+            if (!store.platformToolEnabled(account, definition.id) ||
+                store.effective(key, declaration.access) != ToolPermissionLevel.ALLOW ||
+                pluginRuntimeManager.activePlatformPermissionScope(identity) != account
+            ) return null
+        }
+        if (lifecycleDenial(identity) != null ||
+            pluginRuntimeManager.activeToolDeclaration(identity, definition.id) != declaration
+        ) return null
+        if (account != null && platformAuthorityRevision(identity.pluginId) != authorityRevision) return null
+        return account?.let { ToolImageAccessBinding.Account(it.accountId, authorityRevision) }
+            ?: ToolImageAccessBinding.Installation
+    }
 
     private fun advertisable(
         definition: ToolDefinition,

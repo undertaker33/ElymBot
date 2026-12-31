@@ -46,6 +46,42 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class T04PlatformHostTest {
     @Test
+    fun authorityRevisionAdvancesAcrossAccountReturnAndLoginLifecycle() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val plugin = fixture.identity.pluginId
+            val service = fixture.service
+            PlatformAccountPolicyStore(fixture.database).save(
+                fixture.identity, "", null, platformAccountDefaults(PlatformAccountType.SHARED),
+            )
+            fixture.awaitVerified("account")
+            val first = service.platformAuthorityRevision(plugin)
+
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "other")
+            fixture.awaitVerified("other")
+            val second = service.platformAuthorityRevision(plugin)
+            assertTrue(second > first)
+
+            fixture.handle.account.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = "account")
+            fixture.awaitVerified("account")
+            val returned = service.platformAuthorityRevision(plugin)
+            assertTrue(returned > second)
+            assertEquals(0L, service.platformAuthorityRevision("unrelated"))
+
+            assertEquals(PlatformUiActionResult.Completed, service.refreshPlatformLogin("main", plugin))
+            val refreshed = service.platformAuthorityRevision(plugin)
+            assertTrue(refreshed > returned)
+            assertEquals(PlatformUiActionResult.Completed, service.stopPlatform("main", plugin))
+            val stopped = service.platformAuthorityRevision(plugin)
+            assertTrue(stopped > refreshed)
+            assertEquals(PlatformUiActionResult.Completed, service.logoutPlatform("main", plugin))
+            assertTrue(service.platformAuthorityRevision(plugin) > stopped)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun unavailableVoiceKeepsUntimedPlatformTranscriptButCannotAnswerAnExcerpt() = runBlocking {
         val fixture = Fixture.create()
         try {

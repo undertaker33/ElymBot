@@ -48,6 +48,9 @@ import com.elymbot.android.session.AppHistoryMaterialReader
 import com.elymbot.android.session.AppMaterialFileAccess
 import com.elymbot.android.session.MaterialDocumentProjection
 import com.elymbot.android.session.AppReplyTargetSnapshotProvider
+import com.elymbot.android.session.AppPlatformWebSessions
+import com.elymbot.android.session.PlatformWebProcess
+import com.elymbot.android.session.PlatformWebForeground
 import com.elymbot.android.ui.ElymBotUiService
 import com.elymbot.core.agent.ReActAgentRuntime
 import com.elymbot.core.command.DefaultSlashCommandParser
@@ -72,6 +75,8 @@ class ElymBotApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // The private WebView workers must not start the application graph.
+        if (PlatformWebProcess.initialize(this)) return
         ProcessCrashDiagnosticHandler.install(RuntimeDiagnosticLogStores.forCacheDirectory(cacheDir))
         val controller = PlatformForegroundRuntimeController(
             context = applicationContext,
@@ -86,7 +91,9 @@ class ElymBotApplication : Application() {
                     updateNotificationVisibility()
                 }
             }
-            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) {
+                PlatformWebForeground.onPaused()
+            }
             override fun onActivityStopped(activity: Activity) {
                 if (notificationActivityVisibility.onActivityStopped(activity)) {
                     updateNotificationVisibility()
@@ -100,6 +107,7 @@ class ElymBotApplication : Application() {
             }
 
             override fun onActivityResumed(activity: Activity) {
+                PlatformWebForeground.onResumed()
                 controller.retryLatest()
             }
         })
@@ -149,6 +157,9 @@ class ElymBotApplication : Application() {
 
     private val pluginRuntimeManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         PluginRuntimeManager(applicationContext)
+    }
+    private val platformWebSessions by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AppPlatformWebSessions(applicationContext, pluginRuntimeManager)
     }
     private val pluginDistributionConfigurationLoad by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         OfficialPluginDistributionConfiguration.load(applicationContext)
@@ -243,6 +254,7 @@ class ElymBotApplication : Application() {
             scheduledTaskHost = scheduledTaskHost,
             appHostManagement = appHostManagementUiService,
             pluginRuntimeManager = pluginRuntimeManager,
+            platformWebSessions = platformWebSessions,
             toolPermissionStore = toolPermissionStore,
             replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(
                 database = repository.database,
@@ -264,6 +276,7 @@ class ElymBotApplication : Application() {
                 platformToolAccess = { context, declaration -> sessionService.platformToolAccess(context, declaration) },
                 authorizePlatformAction = { context, declaration -> sessionService.authorizePlatformAction(context, declaration) },
                 timeAwarenessEnabled = { timeAwarenessPreferences.enabled.value },
+                platformAuthorityRevision = { pluginId -> sessionService.platformAuthorityRevision(pluginId) },
             ),
             toolResultFileStore = toolResultFileStore,
             notificationEventSink = { event -> platformMessageNotificationHost.submit(event) },

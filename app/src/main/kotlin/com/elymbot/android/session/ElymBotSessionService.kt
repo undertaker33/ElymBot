@@ -344,6 +344,7 @@ class ElymBotSessionService internal constructor(
     private val scheduledTaskHost: ScheduledTaskHost? = null,
     private val appHostManagement: AppHostManagementUiService? = null,
     private val pluginRuntimeManager: PluginRuntimeManager? = null,
+    private val platformWebSessions: AppPlatformWebSessions? = null,
     private val toolPermissionStore: AppToolPermissionStore? = null,
     private val platformInboundRuntimeAccess: PlatformInboundRuntimeAccess? = null,
     private val toolRegistrations: () -> List<ToolRegistration> = { emptyList() },
@@ -561,6 +562,9 @@ class ElymBotSessionService internal constructor(
     private val permissionAuthorityLock = Mutex()
     private val permissionAuthorityRevisions = ConcurrentHashMap<String, Long>()
 
+    /** Current host authority revision for the actual platform plugin ID. */
+    internal fun platformAuthorityRevision(pluginId: String): Long = permissionAuthorityRevisions[pluginId] ?: 0L
+
     private fun invalidatePermissionAuthority(platform: String) {
         permissionAuthorityRevisions.merge(platform, 1L) { old, increment -> old + increment }
     }
@@ -569,6 +573,7 @@ class ElymBotSessionService internal constructor(
     private val transcriptWindowLock = Mutex()
     private val platformRouteLocks = ConcurrentHashMap<String, Mutex>()
     private val platformOperationLocks = ConcurrentHashMap<String, Mutex>()
+    private val pluginManagementLocks = ConcurrentHashMap<String, Mutex>()
     private val platformAccountObservers = ConcurrentHashMap<String, Job>()
     private val verifiedPlatformAccounts = ConcurrentHashMap<String, Pair<String, String>>()
     private val verifiedPlatformOwners = ConcurrentHashMap<String, PlatformOwnerIdentity>()
@@ -2291,18 +2296,39 @@ class ElymBotSessionService internal constructor(
     }
 
     override suspend fun installPlugin(reference: PluginReleaseReference): PluginManagementActionResult =
-        appHostManagement?.installPlugin(reference)?.also { result ->
-            if (reference.pluginId == QQ_PLATFORM_ID && result.changedPluginRuntime()) {
-                clearQqObservedCandidates()
-                requestInvalidContextMediaCleanup()
+        pluginManagementLocks.computeIfAbsent(reference.pluginId) { Mutex() }.withLock {
+            val management = appHostManagement
+                ?: return@withLock PluginManagementActionResult.Rejected(PluginManagementFailure.TrustNotConfigured)
+            val previous = pluginRuntimeManager?.let { manager ->
+                manager.statusSnapshot().singleOrNull { it.pluginId == reference.pluginId }
+                    ?.installationIdentity?.takeIf(manager::isActive)
             }
-            if (reference.pluginId == SCHEDULED_TASKS_PLUGIN_ID && result.changedPluginRuntime()) {
-                refreshScheduledTasksAfterPluginRuntimeChange(SCHEDULED_TASKS_PLUGIN_ID)
+            if (previous != null) {
+                permissionAuthorityLock.withLock { invalidatePermissionAuthority(reference.pluginId) }
             }
-        } ?: PluginManagementActionResult.Rejected(PluginManagementFailure.TrustNotConfigured)
+            val result = if (platformWebSessions != null) {
+                platformWebSessions.updateInstallation(reference.pluginId, previous) { management.installPlugin(reference) }
+                    ?: return@withLock PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
+            } else management.installPlugin(reference)
+            result.also {
+                if (result.changedPluginRuntime() && previous == null) {
+                    permissionAuthorityLock.withLock { invalidatePermissionAuthority(reference.pluginId) }
+                }
+                if (reference.pluginId == QQ_PLATFORM_ID && result.changedPluginRuntime()) {
+                    clearQqObservedCandidates()
+                    requestInvalidContextMediaCleanup()
+                }
+                if (reference.pluginId == SCHEDULED_TASKS_PLUGIN_ID && result.changedPluginRuntime()) {
+                    refreshScheduledTasksAfterPluginRuntimeChange(SCHEDULED_TASKS_PLUGIN_ID)
+                }
+            }
+        }
 
     override suspend fun enablePlugin(pluginId: String): PluginManagementActionResult =
         appHostManagement?.enablePlugin(pluginId)?.also { result ->
+            if (result.changedPluginRuntime()) {
+                permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
+            }
             if (pluginId == QQ_PLATFORM_ID && result.changedPluginRuntime()) clearQqObservedCandidates()
             if (pluginId == QQ_PLATFORM_ID && result.changedPluginRuntime()) requestInvalidContextMediaCleanup()
             if (pluginId == SCHEDULED_TASKS_PLUGIN_ID && result.changedPluginRuntime()) {
@@ -2310,29 +2336,58 @@ class ElymBotSessionService internal constructor(
             }
         } ?: PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
 
-    override suspend fun disablePlugin(pluginId: String): PluginManagementActionResult =
-        appHostManagement?.disablePlugin(pluginId)?.also { result ->
+    override suspend fun disablePlugin(pluginId: String): PluginManagementActionResult {
+        // Release a foreground login before the runtime manager waits for the plugin handle.
+        permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
+        platformWebSessions?.revoke(pluginId)
+        return appHostManagement?.disablePlugin(pluginId)?.also { result ->
             if (pluginId == QQ_PLATFORM_ID && result.changedPluginRuntime()) clearQqObservedCandidates()
             if (pluginId == SCHEDULED_TASKS_PLUGIN_ID && result.changedPluginRuntime()) {
                 refreshScheduledTasksAfterPluginRuntimeChange(pluginId)
             }
         } ?: PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
+    }
 
     override suspend fun uninstallPlugin(
         pluginId: String,
         deleteData: Boolean,
-    ): PluginManagementActionResult = appHostManagement?.uninstallPlugin(pluginId, deleteData)?.also { result ->
-        if (pluginId == QQ_OFFICIAL_PLATFORM_ID) {
-            permissionAuthorityLock.withLock { clearPreviousLoginAfterUninstall(pluginId, result) }
+    ): PluginManagementActionResult {
+        val management = appHostManagement
+            ?: return PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
+        val manager = pluginRuntimeManager
+            ?: return PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
+        if (!manager.isRestorationComplete) return PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
+        val expected = manager.installedInstallationId(pluginId)
+        return pluginManagementLocks.computeIfAbsent(pluginId) { Mutex() }.withLock {
+            if (manager.installedInstallationId(pluginId) != expected) {
+                return@withLock PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
+            }
+            permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
+            platformWebSessions?.revoke(pluginId)
+            var outcome: PluginManagementActionResult? = null
+            val cleared = if (expected != null && platformWebSessions != null) {
+                platformWebSessions.clearInstallation(pluginId, expected) {
+                    outcome = management.uninstallPlugin(pluginId, deleteData)
+                }
+            } else {
+                outcome = management.uninstallPlugin(pluginId, deleteData)
+                true
+            }
+            if (!cleared) return@withLock PluginManagementActionResult.Rejected(PluginManagementFailure.UninstallCleanupPending)
+            val result = outcome ?: return@withLock PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
+            if (pluginId == QQ_OFFICIAL_PLATFORM_ID) {
+                permissionAuthorityLock.withLock { clearPreviousLoginAfterUninstall(pluginId, result) }
+            }
+            if (pluginId == QQ_PLATFORM_ID) {
+                if (result.changedPluginRuntime()) clearQqObservedCandidates()
+                requestInvalidContextMediaCleanup()
+            }
+            if (pluginId == SCHEDULED_TASKS_PLUGIN_ID && result.changedPluginRuntime()) {
+                refreshScheduledTasksAfterPluginRuntimeChange(pluginId)
+            }
+            result
         }
-        if (pluginId == QQ_PLATFORM_ID) {
-            if (result.changedPluginRuntime()) clearQqObservedCandidates()
-            requestInvalidContextMediaCleanup()
-        }
-        if (pluginId == SCHEDULED_TASKS_PLUGIN_ID && result.changedPluginRuntime()) {
-            refreshScheduledTasksAfterPluginRuntimeChange(pluginId)
-        }
-    } ?: PluginManagementActionResult.Rejected(PluginManagementFailure.RuntimeUnavailable)
+    }
 
     private suspend fun clearQqObservedCandidates() {
         repository.database.qqObservedCandidateDao().deleteForPlugin(QQ_PLATFORM_ID)
@@ -2654,8 +2709,10 @@ class ElymBotSessionService internal constructor(
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
         awaitScheduledServiceReady()
         permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
+        platformWebSessions?.revoke(pluginId)
         return try {
             val stopped = platformOperationLocks.computeIfAbsent(pluginId) { Mutex() }.withLock {
+                platformWebSessions?.revoke(pluginId)
                 withContext(NonCancellable) {
                     val saved = savePlatformRunIntent(pluginId, null)
                     val handled = withActivePlatformHandle(pluginId) { handle ->
@@ -2695,15 +2752,30 @@ class ElymBotSessionService internal constructor(
 
     override suspend fun refreshPlatformLogin(sessionId: String, pluginId: String): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        val installation = activePlatformIdentity(pluginId)
+            ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
         permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
-        return platformAction(sessionId, pluginId, requireSelectedType = true, fallback = PlatformUiFailure.LoginFailed) { handle -> handle.refreshLogin() }
+        return platformAction(sessionId, pluginId, requireSelectedType = true, fallback = PlatformUiFailure.LoginFailed) { handle ->
+            platformWebSessions?.reauthorize(installation)
+            val permit = PlatformWebLoginPermit(installation)
+            try {
+                withContext(permit) { handle.refreshLogin() }
+            } finally {
+                permit.revoke()
+            }
+        }
     }
 
     override suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult {
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
+        val installation = activePlatformIdentity(pluginId)
+            ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
         permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
         awaitScheduledServiceReady()
-        val result = platformAction(sessionId, pluginId, markRunning = true, requireSelectedType = true) { handle -> handle.reconnect() }
+        val result = platformAction(sessionId, pluginId, markRunning = true, requireSelectedType = true) { handle ->
+            platformWebSessions?.reauthorize(installation)
+            handle.reconnect()
+        }
         if (result == PlatformUiActionResult.Completed) {
             signalPlatformChanged()
             drainPlatformOutbox()
@@ -2715,6 +2787,7 @@ class ElymBotSessionService internal constructor(
         if (!isAuthorizedMainSession(sessionId)) return PlatformUiActionResult.Rejected(PlatformUiFailure.UnauthorizedSession)
         if (pluginId == "telegram" || pluginId == QQ_OFFICIAL_PLATFORM_ID) return permissionAuthorityLock.withLock {
             invalidatePermissionAuthority(pluginId)
+            platformWebSessions?.revoke(pluginId)
             val runtime = activePlatformIdentity(pluginId)
                 ?: return@withLock PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
             val installation = stablePlatformIdentity(runtime)
@@ -2750,11 +2823,26 @@ class ElymBotSessionService internal constructor(
             } else result
         }
         permissionAuthorityLock.withLock { invalidatePermissionAuthority(pluginId) }
+        platformWebSessions?.revoke(pluginId)
         return platformAction(sessionId, pluginId) { handle ->
+            platformWebSessions?.revoke(pluginId)
             activePlatformIdentity(pluginId)?.let(::stablePlatformIdentity)?.let { stable ->
                 withContext(Dispatchers.IO) { platformRuntimePreferences.edit().remove(stoppedEditKey(stable)).commit() }
             }
-            handle.logout()
+            val installation = activePlatformIdentity(pluginId)
+            if (installation == null) throw IllegalStateException("Platform installation is unavailable")
+            val stable = stablePlatformIdentity(installation)
+            val permit = PlatformWebClearPermit(installation)
+            try {
+                withContext(permit) { handle.logout() }
+            } finally {
+                permit.revoke()
+            }
+            if (platformWebSessions != null &&
+                (stable == null || !platformWebSessions.clearInstallation(pluginId, stable.instanceId))
+            ) {
+                throw IllegalStateException("Platform web data could not be cleared")
+            }
         }
     }
 
@@ -3028,6 +3116,7 @@ class ElymBotSessionService internal constructor(
                                     prootGuestLauncher,
                                     historyScopeProvider = historyScopes,
                                     networkRecoveryContext = appContext,
+                                    webSessions = platformWebSessions,
                                 ),
                                 inboundSink = HostPlatformInboundSink(identity, handle.platformId, handle.state, handle),
                             )
