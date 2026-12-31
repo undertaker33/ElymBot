@@ -2,9 +2,14 @@ package com.elymbot.android.runtime.pluginpackage
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.BotEditor
+import com.elymbot.core.contract.BotLabel
+import com.elymbot.core.contract.BotSettingsUiHandle
+import com.elymbot.core.contract.CommunitySettingsPresenter
 import com.elymbot.core.contract.PlatformAccountType
 import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PlatformMediaReplyHandle
@@ -17,6 +22,7 @@ import com.elymbot.core.contract.PluginUsageError
 import com.elymbot.core.contract.PluginUsageProvider
 import com.elymbot.core.contract.PluginUsageResult
 import com.elymbot.core.contract.PluginToolAccess
+import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ScheduledTasksPluginHandle
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolRegistrationOwner
@@ -56,6 +62,9 @@ class SignedPluginIntegrationTest {
     fun qqOfficialAlone() = exercise(listOf("qq-official"))
 
     @Test
+    fun heyboxAlone() = exercise(listOf("heybox"))
+
+    @Test
     fun scheduledTasksAlone() = exercise(listOf("scheduled-tasks"))
 
     @Test
@@ -87,7 +96,7 @@ class SignedPluginIntegrationTest {
                 pluginId = pluginId,
                 version = version,
                 hostApi = OfficialPluginDistributionConfiguration.CURRENT_HOST_API,
-                supportedAbis = setOf("arm64-v8a"),
+                supportedAbis = Build.SUPPORTED_ABIS.toSet(),
                 trustedPublisherKey = key,
             )
         }
@@ -114,12 +123,20 @@ class SignedPluginIntegrationTest {
                         assertTrue(initial.isActive(it.installationIdentity))
                     }
                 }
+                val installationIds = pluginIds.associateWith { id ->
+                    requireNotNull(initial.installedInstallationId(id))
+                }
+                for (id in pluginIds) {
+                    assertEquals(installationIds.getValue(id), initial.activeInstallationId(installed.getValue(id).installationIdentity))
+                }
                 verifyContributions(initial, pluginIds)
                 for (id in pluginIds) {
                     val identity = installed.getValue(id).installationIdentity
                     val disabled = initial.disable(id)
                     assertFalse(disabled.enabled)
                     assertFalse(initial.isActive(identity))
+                    assertNull(initial.activeInstallationId(identity))
+                    assertEquals(installationIds.getValue(id), initial.installedInstallationId(id))
                     assertEquals(PluginToolAccessState.DISABLED, initial.toolAccessState(identity))
                     assertTrue(initial.activeRegistrations().none {
                         it.owner == ToolRegistrationOwner.Plugin(identity)
@@ -131,10 +148,12 @@ class SignedPluginIntegrationTest {
                 val disabled = resumed.restore { reference -> packages[reference.pluginId]?.second }
                 assertEquals(pluginIds.toSet(), disabled.map { it.pluginId }.toSet())
                 assertTrue(disabled.all { !it.enabled })
+                pluginIds.forEach { assertEquals(installationIds.getValue(it), resumed.installedInstallationId(it)) }
                 val enabled = pluginIds.associateWith { id ->
                     resumed.enable(id, packages.getValue(id).second).also {
                         assertEquals(PluginInstanceAvailability.ACTIVE, it.availability)
                         assertNotEquals(installed.getValue(id).installationIdentity, it.installationIdentity)
+                        assertEquals(installationIds.getValue(id), resumed.activeInstallationId(it.installationIdentity))
                     }
                 }
                 verifyContributions(resumed, pluginIds)
@@ -146,6 +165,7 @@ class SignedPluginIntegrationTest {
                 restoredStatuses.forEach {
                     assertEquals(PluginInstanceAvailability.ACTIVE, it.availability)
                     assertEquals(enabled.getValue(it.pluginId).installationIdentity, it.installationIdentity)
+                    assertEquals(installationIds.getValue(it.pluginId), restored.activeInstallationId(it.installationIdentity))
                 }
                 verifyContributions(restored, pluginIds)
                 for (id in pluginIds) {
@@ -153,6 +173,7 @@ class SignedPluginIntegrationTest {
                     assertTrue(restored.uninstall(id, deleteData = true))
                     assertFalse(restored.isActive(identity))
                     assertEquals(PluginToolAccessState.UNINSTALLED, restored.toolAccessState(identity))
+                    assertNull(restored.installedInstallationId(id))
                 }
                 assertTrue(restored.statusSnapshot().isEmpty())
                 assertTrue(restored.activeRegistrations().isEmpty())
@@ -178,6 +199,7 @@ class SignedPluginIntegrationTest {
             "web-search" to setOf("web_fetch", "web_search", "web_extract"),
             "scheduled-tasks" to setOf("elymbot.scheduled-tasks"),
             "qq-official" to setOf("qq_official_user_info"),
+            "heybox" to setOf("heybox_sections", "heybox_search", "heybox_list", "heybox_read"),
         )
         val registrations = manager.activeRegistrations()
         val discovery = manager.pluginToolDiscoverySnapshot()
@@ -240,6 +262,46 @@ class SignedPluginIntegrationTest {
                         assertEquals(PluginToolAccess.ACCOUNT_READ, declaration.access)
                         assertTrue(declaration.requiresAccount && declaration.requiresTarget)
                     }
+                }
+                "heybox" -> {
+                    assertTrue(manager.isPlatformInstallation(identity))
+                    for (tool in owned) {
+                        val toolId = tool.source.definition.id
+                        val declaration = requireNotNull(manager.activeToolDeclaration(identity, toolId))
+                        assertEquals(PluginToolAccess.ACCOUNT_READ, declaration.access)
+                        assertTrue(declaration.requiresAccount)
+                        assertFalse(declaration.requiresTarget)
+                        assertTrue(tool.source is ReadOnlyToolSource)
+                        val result = tool.source.execute(
+                            ModelToolCall("fixture-$toolId", toolId, "{}"),
+                            ToolExecutionContext(
+                                "fixture-session", 1, "fixture-attempt", 1, ToolScope.MAIN_SESSION,
+                                executionId = "fixture-execution", installationIdentity = identity,
+                            ),
+                        ) { }
+                        assertEquals(ToolResultStatus.FAILED, result.status)
+                        assertEquals("login_required", JSONObject(result.content).getString("status"))
+                    }
+                    val checked = manager.withActivePluginHandle(id, identity, PlatformPluginHandle::class.java) { handle ->
+                        assertEquals("heybox", handle.platformId)
+                        assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+                        assertEquals(setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT), handle.capabilities.accountTypes)
+                        assertTrue(handle.capabilities.scenes.isEmpty())
+                        assertFalse(handle is PlatformMonitoringHandle)
+                        assertFalse(handle is PlatformMediaReplyHandle)
+                        val presenter = (handle as BotSettingsUiHandle).createSettingsPresenter()
+                        assertTrue(presenter is CommunitySettingsPresenter)
+                        assertTrue(presenter.credentialKey.isEmpty())
+                        assertEquals(listOf(BotEditor.OWNER), presenter.editors)
+                        assertTrue(presenter.acceptsUserId("123456"))
+                        assertFalse(presenter.acceptsUserId("not an id"))
+                        assertFalse(presenter.supportsTopics("fixture", emptyList()))
+                        assertEquals("小黑盒", presenter.text(BotLabel.NAME, "zh"))
+                        assertEquals("HeyBox", presenter.text(BotLabel.NAME, "en"))
+                        assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+                        true
+                    }
+                    assertEquals(true, checked)
                 }
                 "web-search" -> {
                     assertFalse(manager.isPlatformInstallation(identity))

@@ -78,3 +78,4 @@
 
 - 在 [settings.gradle.kts](../../../../settings.gradle.kts) 登记独立模块 `:plugins:heybox`，沿用现有 DEX 打包约定。模块登记和首批解析代码已独审。App 的 debug 运行依赖检查未匹配该模块，release 依赖报告也未列出该插件项目。
 - `.\gradlew.bat --offline --no-daemon :plugins:heybox:testDebugUnitTest :plugins:heybox:packagePluginDex` 对应任务通过。插件 JVM 测试 15 项全部通过。独立归档包含有效 DEX 文件头，`heybox/read.js` 与模块源码摘要一致。此处只验证读取模块的构建及资源归档，完整独立签名、安装和平台入口另验。
+- [插件管理器](../../../../app/src/main/kotlin/com/elymbot/android/runtime/pluginpackage/PluginRuntimeManager.kt)允许宿主在恢复完成后核对已安装插件的稳定身份，禁用时仍可定位应清理的网页目录，不授予执行权。`PluginInstalledInstallationIdTest` 通过恢复前、禁用、卸载和重开检查。新增 [独立安装仪器用例](../../../../app/src/androidTest/kotlin/com/elymbot/android/runtime/pluginpackage/SignedPluginIntegrationTest.kt) 使用设备实际支持的 ABI，核对测试签名、四个只读工具、双语页面名称、未登录拒绝和插件生命周期。独审后移除发送探测，`:app:compileDebugAndroidTestKotlin` 复编通过，设备执行另记。

@@ -515,6 +515,12 @@ internal class PluginRuntimeManager(context: Context) : ToolRuntimeAccess {
         }
     }
 
+    /** Returns the stable installed ID even while disabled, without granting runtime authority. */
+    fun installedInstallationId(pluginId: String): String? = synchronized(stateLock) {
+        if (!isRestorationComplete) return@synchronized null
+        installed[pluginId]?.installationId
+    }
+
     /** Stable only for this installation; a replacement or reinstall receives a new ID. */
     fun activeInstallationId(identity: ToolInstallationIdentity): String? = synchronized(stateLock) {
         val runtime = active[identity.pluginId]
