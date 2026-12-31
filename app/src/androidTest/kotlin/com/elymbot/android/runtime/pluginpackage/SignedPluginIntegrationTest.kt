@@ -272,14 +272,21 @@ class SignedPluginIntegrationTest {
                         assertTrue(declaration.requiresAccount)
                         assertFalse(declaration.requiresTarget)
                         assertTrue(tool.source is ReadOnlyToolSource)
+                        val arguments = when (toolId) {
+                            "heybox_sections" -> "{}"
+                            "heybox_search" -> """{"theme":"games"}"""
+                            "heybox_list" -> """{"author":"owner"}"""
+                            "heybox_read" -> """{"urls":["https://www.xiaoheihe.cn/app/bbs/link/Post1"]}"""
+                            else -> error("Unexpected heybox tool $toolId")
+                        }
                         val result = tool.source.execute(
-                            ModelToolCall("fixture-$toolId", toolId, "{}"),
+                            ModelToolCall("fixture-$toolId", toolId, arguments),
                             ToolExecutionContext(
                                 "fixture-session", 1, "fixture-attempt", 1, ToolScope.MAIN_SESSION,
                                 executionId = "fixture-execution", installationIdentity = identity,
                             ),
                         ) { }
-                        assertEquals(ToolResultStatus.FAILED, result.status)
+                        assertEquals(ToolResultStatus.REJECTED, result.status)
                         assertEquals("login_required", JSONObject(result.content).getString("status"))
                     }
                     val checked = manager.withActivePluginHandle(id, identity, PlatformPluginHandle::class.java) { handle ->

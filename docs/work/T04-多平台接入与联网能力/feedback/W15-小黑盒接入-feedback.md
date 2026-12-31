@@ -397,3 +397,18 @@
 - 原账号读取规则不能给 App 专属会话授予公开读帖权限。本次将四个工具声明为 `PUBLIC_READ` 且 `requiresAccount=true`。在已有权限中心按来源、安装和账号分别授权，主会话与专属会话均默认关闭。旧的无账号允许项不能授予当前账号权限。保存时核对用户当时看到的账号及权限修订，读取和传图前再次核对。不改变普通公开工具、私有账号读取或平台写入的授权上限。
 - 楼层共享讨论、其他平台用户和未获授权的定时执行不能继承 App 授权。定时读取需匹配当前运行记录、安装、账号、工具和原主会话授权。这里只验证拒绝和复核逻辑，尚未交付委托创建、主人私聊或平台收发。专属会话的即时读取不提供委托创建权限。
 - W02、W04、W05、W09、W15 对应改动经独审。修正测试包名拼写后，`:app:testDebugUnitTest` 定向 8 类 38 项、`:plugins:heybox:testDebugUnitTest` 28 项均通过，无跳过。`:app:compileDebugAndroidTestKotlin` 和 `:plugins:heybox:packagePluginDex` 通过，核对 DEX 入口、资源和宿主类隔离。新增权限界面与更新后签名声明的设备复测另记。
+
+### 2027-01-01 社区账号页与按来源授权复验
+
+基于 `5a6d01c` 和[独立仪器入口](../../../../app/src/androidTest/kotlin/com/elymbot/android/heyboxqa/HeyboxQaPluginFixtureTest.kt)，在用户指定的 Android 15 模拟器中核对 `0.4.0-alpha.5.local.45b-debug`，应用版本代码 13。独立签名、验签、三项资源、插件装卸及宿主隔离继续按上批方法验证。使用隔离调试应用和本地测试公钥，不改变正式市场信任配置。
+
+| 实际用例 | 结果和边界 |
+| --- | --- |
+| `SignedPluginIntegrationTest#heyboxAlone` | 通过。四个已装载工具均为需要账号的公开读取，未登录时逐项返回 `REJECTED` 和 `login_required`。 |
+| `ToolPermissionsPageTest#accountPublicReadUsesDisplayedSnapshotAndSeparateAppSources` | 通过。真实权限页组件和合成目录、账号快照及保存回调，核对初始关闭、主会话和专属会话分别保存、旧账号失效和新账号默认关闭。 |
+| `HeyboxQaPluginFixtureTest#offlinePlatformUi` | 通过。实际签名装载后从 App 平台列表进入账号页，选择共享账号，登录按钮可用，无主人、接管或退出入口。已连接状态由测试构造，单独核对账号管理、退出确认及取消返回。未点击真实登录或退出。 |
+| `HeyboxQaPluginFixtureTest#unauthenticatedStartup` | 通过。空白应用通过正式平台服务启动并进入等待用户处理状态，未出现账号身份。该状态可能表示未登录、需要验证或身份无法识别，不能据此断定官网内容已经可读。 |
+
+首轮后两项通过。签名装载用例仍按旧的普通失败状态判断，改为按有效参数精确核对未登录拒绝。权限页用例两次在首次点击前未找到 Compose 层级，同一制品仅预授测试应用声明的通知权限后通过，未直接观察到此前有弹窗遮挡。改用已有测试规则，在 Android 13 及以上启动测试 Activity 前授予该权限，生产逻辑未改。只更换仪器包，从未预授状态复验前两项，均通过。四项均实际执行，未跳过。
+
+已卸载本轮测试包，核对数据目录、夹具、临时授权和进程无残留，关闭本轮启动的模拟器，保留其他实例。未在本轮实际登录、执行账号下的读帖或调用模型，未新增真实外发。
