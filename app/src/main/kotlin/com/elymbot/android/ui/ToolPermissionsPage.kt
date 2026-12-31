@@ -35,6 +35,9 @@ import com.elymbot.android.data.ToolPermissionCatalogItem
 import com.elymbot.android.data.ToolPermissionKey
 import com.elymbot.android.data.ToolPermissionLevel
 import com.elymbot.android.data.ToolPermissionSource
+import com.elymbot.android.data.ToolPermissionSourceSnapshot
+import com.elymbot.android.data.isCurrentAccountPermissionRequest
+import com.elymbot.android.data.requiresAccountPermission
 import com.elymbot.core.contract.PluginToolAccess
 import com.elymbot.core.contract.PluginToolAvailability
 import kotlinx.coroutines.CancellationException
@@ -44,7 +47,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 
 private fun ToolPermissionCatalogItem.options(key: ToolPermissionKey) =
-    if (Matrix.scope(key.source) in scopes) Matrix.levels(key, access) else emptyList()
+    if (Matrix.scope(key.source) in scopes) Matrix.levels(key, access, requiresAccount) else emptyList()
 
 internal enum class PermissionTarget(val label: Int, val source: ToolPermissionSource, val platform: String? = null) {
     Main(R.string.tp_main, ToolPermissionSource.APP_MAIN),
@@ -57,7 +60,7 @@ internal enum class PermissionTarget(val label: Int, val source: ToolPermissionS
 }
 
 private val ToolPermissionCatalogItem.selectionId
-    get() = arrayListOf(toolId, accountScope?.pluginId, accountScope?.installationId, accountScope?.accountId, access?.name)
+    get() = arrayListOf(toolId, accountScope?.pluginId, accountScope?.installationId, accountScope?.accountId, access?.name, requiresAccount.toString())
 
 private val PermissionTarget.icon get() = when (this) {
     PermissionTarget.Main, PermissionTarget.Wechat -> R.drawable.elym_chat
@@ -183,9 +186,24 @@ private class PermissionChanges<K, V>(
     val change: (K, V) -> Unit,
 )
 
+internal fun ToolPermissionCatalogItem.permissionKey(
+    origin: ToolPermissionSource,
+    platform: String? = null,
+): ToolPermissionKey = ToolPermissionKey(
+    toolId, origin, accountScope.takeIf { requiresAccountPermission(access, requiresAccount) }, platform,
+)
+
+internal fun ToolPermissionKey.currentAccountSnapshot(
+    sources: Map<String, ToolPermissionSourceSnapshot>,
+): ToolPermissionSourceSnapshot? {
+    val snapshot = sources[accountScope?.pluginId ?: return null] ?: return null
+    return snapshot.takeIf { isCurrentAccountPermissionRequest(this, it, snapshot) }
+}
+
 private data class PermissionEdit(
     val key: ToolPermissionKey,
-    val source: com.elymbot.android.data.ToolPermissionSourceSnapshot?,
+    val source: ToolPermissionSourceSnapshot?,
+    val accountRead: Boolean = false,
 )
 
 @Composable
@@ -215,15 +233,27 @@ internal fun ToolPermissionsPage(
     var other by rememberSaveable { mutableStateOf(false) }
     var switches by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf<ArrayList<String?>?>(null) }
-    var selectedSource by remember { mutableStateOf<com.elymbot.android.data.ToolPermissionSourceSnapshot?>(null) }
+    var selectedSource by remember { mutableStateOf<ToolPermissionSourceSnapshot?>(null) }
     val savingState = remember { mutableStateOf(false) }
     val saving by savingState
     val sourceFlow = remember(model) { model?.service?.toolPermissionSourceSnapshots ?: kotlinx.coroutines.flow.flowOf(emptyMap()) }
     val sources by sourceFlow.collectAsStateWithLifecycle(emptyMap())
-    fun edit(key: ToolPermissionKey) = PermissionEdit(key, key.platformId?.let(sources::get))
+    val accountReads = remember(items) {
+        items.orEmpty().filter { it.access == PluginToolAccess.PUBLIC_READ && it.requiresAccount }
+            .mapTo(mutableSetOf()) { it.toolId to it.accountScope }
+    }
+    fun edit(key: ToolPermissionKey): PermissionEdit {
+        val accountRead = key.platformId == null && (key.toolId to key.accountScope) in accountReads
+        val snapshot = if (accountRead) key.currentAccountSnapshot(sources) else key.platformId?.let(sources::get)
+        return PermissionEdit(key, snapshot, accountRead)
+    }
+    fun PermissionEdit.ready() = !accountRead || (model != null && source != null)
     val editSaved = saved?.mapKeys { (key, _) -> edit(key) }
     val changes = rememberPermissionChanges(editSaved, savingState) { request: PermissionEdit, level: ToolPermissionLevel ->
-        if (request.key.platformId != null && model != null) {
+        if (request.accountRead) {
+            check(request == edit(request.key))
+            requireNotNull(model).service.setPlatformToolPermission(request.key, level, requireNotNull(request.source))
+        } else if (request.key.platformId != null && model != null) {
             model.service.setPlatformToolPermission(request.key, level, requireNotNull(request.source))
         } else save(request.key, level)
     }
@@ -250,14 +280,6 @@ internal fun ToolPermissionsPage(
         else -> true
     }
     val accountTools = account?.let { items?.accountTools(it) }.orEmpty()
-    fun permissionKey(
-        item: ToolPermissionCatalogItem,
-        origin: ToolPermissionSource = requireNotNull(source),
-        platform: String? = page?.platform,
-    ): ToolPermissionKey {
-        val sensitive = item.access == PluginToolAccess.ACCOUNT_READ || item.access == PluginToolAccess.PLATFORM_ACTION
-        return ToolPermissionKey(item.toolId, origin, item.accountScope.takeIf { sensitive }, platform)
-    }
     fun toolsFor(target: PermissionTarget, origin: ToolPermissionSource) = items.orEmpty().filter { item ->
         if (item.accountScope?.pluginId == QqPluginId && !qqActive) return@filter false
         if ((target == PermissionTarget.Wechat || target == PermissionTarget.Bot || target == PermissionTarget.QrBot) && item.toolId in qqToolLabels) return@filter false
@@ -269,7 +291,7 @@ internal fun ToolPermissionsPage(
         }
         (item.accountScope == null || target.platform == null || item.accountScope.pluginId == target.platform) &&
             (item.accountScope?.pluginId != QqPluginId || item in accountTools) &&
-            item.options(permissionKey(item, origin, target.platform)).isNotEmpty()
+            item.options(item.permissionKey(origin, target.platform)).isNotEmpty()
     }
     val visible = if (page == null || source == null || !accessible) emptyList() else toolsFor(page, source)
     val tool = visible.firstOrNull { it.selectionId == selected }
@@ -318,9 +340,9 @@ internal fun ToolPermissionsPage(
             )
         }
         if (tool != null && saved != null) {
-            val permission = permissionKey(tool)
+            val permission = tool.permissionKey(requireNotNull(source), page?.platform)
             val request = PermissionEdit(permission, selectedSource)
-            FileScopeSheet(tool, permission, changes.pending[request] ?: Matrix.effective(permission, saved, tool.access),
+            FileScopeSheet(tool, permission, changes.pending[request] ?: Matrix.effective(permission, saved, tool.access, tool.requiresAccount),
                 dismiss = { selected = null },
                 change = {
                     if (current) changes.change(request, it)
@@ -352,8 +374,9 @@ internal fun ToolPermissionsPage(
                                 fun count(origin: ToolPermissionSource, format: Int): String {
                                     val tools = toolsFor(entry, origin)
                                     val allowed = tools.count { item ->
-                                        item.available && item.accountEnabled && Matrix.effective(
-                                            permissionKey(item, origin, entry.platform), saved, item.access,
+                                        val key = item.permissionKey(origin, entry.platform)
+                                        item.available && item.accountEnabled && edit(key).ready() && Matrix.effective(
+                                            key, saved, item.access, item.requiresAccount,
                                         ) != ToolPermissionLevel.DENY
                                     }
                                     return stringResource(format, allowed, tools.size)
@@ -431,14 +454,17 @@ internal fun ToolPermissionsPage(
                     Section(stringResource(title)) {
                         tools.forEachIndexed { index, item ->
                             if (index > 0) HorizontalDivider(color = Line)
-                            val permission = permissionKey(item)
-                            val level = changes.pending[edit(permission)] ?: Matrix.effective(permission, saved, item.access)
+                            val permission = item.permissionKey(requireNotNull(source), page?.platform)
+                            val request = edit(permission)
+                            val ready = request.ready()
+                            val level = if (!ready) ToolPermissionLevel.DENY else changes.pending[request]
+                                ?: Matrix.effective(permission, saved, item.access, item.requiresAccount)
                             val options = item.options(permission)
-                            val failed = edit(permission) in changes.failed
+                            val failed = request in changes.failed
                             if (options.size == 3) {
                                 val askMode = ToolPermissionLevel.ASK in options
                                 ListRow(item.displayName(), item.icon, {
-                                    selectedSource = edit(permission).source
+                                    selectedSource = request.source
                                     selected = item.selectionId
                                 },
                                     subtitle = stringResource(when {
@@ -457,14 +483,15 @@ internal fun ToolPermissionsPage(
                             } else {
                                 val grant = options.firstOrNull { it != ToolPermissionLevel.DENY }
                                 ToolSwitchRow(item, item.displayName(), item.available && level == grant,
-                                    current && item.available && grant != null, failed,
+                                    current && ready && item.available && grant != null, failed,
                                     subtitle = when {
+                                        !ready -> R.string.tp_unavailable
                                         !item.accountEnabled -> R.string.tp_platform_off
                                         grant != ToolPermissionLevel.SESSION_ONLY -> null
                                         source == ToolPermissionSource.SCHEDULED -> R.string.tp_main_results
                                         else -> R.string.tp_results
                                     }) { on ->
-                                    if (grant != null) changes.change(edit(permission), if (on) grant else ToolPermissionLevel.DENY)
+                                    if (ready && grant != null) changes.change(request, if (on) grant else ToolPermissionLevel.DENY)
                                 }
                             }
                         }

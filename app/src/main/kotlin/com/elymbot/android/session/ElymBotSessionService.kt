@@ -9,6 +9,12 @@ import com.elymbot.android.data.ToolPermissionKey
 import com.elymbot.android.data.ToolPermissionAccountScope
 import com.elymbot.android.data.ToolPermissionLevel
 import com.elymbot.android.data.ToolPermissionSource
+import com.elymbot.android.data.isCurrentAccountPermissionRequest
+import com.elymbot.android.data.requiresAccountPermission
+import com.elymbot.core.contract.PluginToolAccess
+import com.elymbot.core.contract.PluginToolDeclaration
+import com.elymbot.core.contract.ScheduledTaskGrantOrigin
+import com.elymbot.core.contract.ScheduledTaskToolGrant
 import com.elymbot.core.contract.ToolAccessContext
 import android.content.Context
 import android.net.Uri
@@ -369,17 +375,19 @@ class ElymBotSessionService internal constructor(
         AppToolPermissionMatrix.builtInCatalog() + pluginRuntimeManager?.pluginToolDiscoverySnapshot().orEmpty().map { snapshot ->
             val identity = snapshot.installationIdentity
             val declaration = identity?.let { pluginRuntimeManager?.activeToolDeclaration(it, snapshot.definition.id) }
-            val sensitive = declaration?.access in setOf(com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ,
-                com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION)
+            val sensitive = requiresAccountPermission(declaration?.access, declaration?.requiresAccount == true)
             val availability = if (snapshot.availability == com.elymbot.core.contract.PluginToolAvailability.AVAILABLE &&
                 identity != null && pluginRuntimeManager?.isToolConfigured(identity, snapshot.definition.id) == false
             ) com.elymbot.core.contract.PluginToolAvailability.PRECONDITION_MISSING else snapshot.availability
             val account = identity?.takeIf { sensitive || pluginRuntimeManager?.isPlatformInstallation(it) == true }
                 ?.let { pluginRuntimeManager?.activePlatformPermissionScope(it) }
+                ?.takeIf { declaration?.isAccountScopedPublicRead() != true ||
+                    verifiedPlatformAccounts[it.pluginId] == (it.installationId to it.accountId) }
             ToolPermissionCatalogItem(
                 snapshot.definition.id, snapshot.definition.name, snapshot.definition.scopes, availability,
                 declaration?.access, account,
                 accountEnabled = account?.let { toolPermissionStore?.platformToolEnabled(it, snapshot.definition.id) } ?: true,
+                requiresAccount = declaration?.requiresAccount == true,
             )
         }
     }
@@ -421,10 +429,20 @@ class ElymBotSessionService internal constructor(
     override suspend fun setPlatformToolPermission(
         key: ToolPermissionKey, level: ToolPermissionLevel, source: com.elymbot.android.data.ToolPermissionSourceSnapshot,
     ) = permissionAuthorityLock.withLock {
-        require(com.elymbot.android.data.isCurrentPlatformPermissionRequest(key, source, permissionSourceSnapshotLocked(source.platformId))) {
+        val current = permissionSourceSnapshotLocked(source.platformId)
+        val declaration = key.accountScope?.let { scope ->
+            pluginRuntimeManager?.activeIdentity(scope.pluginId, scope.installationId)?.let { runtime ->
+                pluginRuntimeManager?.activeToolDeclaration(runtime, key.toolId)
+            }
+        }
+        val appAccount = key.source in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.APP_PERSONA)
+        val valid = if (appAccount && declaration?.isAccountScopedPublicRead() == true) {
+            isCurrentAccountPermissionRequest(key, source, current)
+        } else com.elymbot.android.data.isCurrentPlatformPermissionRequest(key, source, current)
+        require(valid) {
             "Platform permission source changed"
         }
-        writeToolPermission(key, level)
+        writeToolPermission(key, level, accountSnapshot = true)
         if (permissionSourceSnapshotLocked(source.platformId) != source) {
             toolPermissionStore?.deny(key)
             error("Platform permission source changed")
@@ -432,16 +450,20 @@ class ElymBotSessionService internal constructor(
         Unit
     }
 
-    private suspend fun writeToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
+    private suspend fun writeToolPermission(
+        key: ToolPermissionKey,
+        level: ToolPermissionLevel,
+        accountSnapshot: Boolean = false,
+    ) {
         val store = toolPermissionStore ?: throw UnsupportedOperationException("Tool permission storage is unavailable")
         val snapshot = pluginRuntimeManager?.pluginToolDiscoverySnapshot()?.singleOrNull { it.definition.id == key.toolId }
         val declaration = snapshot?.installationIdentity?.let { pluginRuntimeManager?.activeToolDeclaration(it, key.toolId) }
-        val sensitive = declaration?.access in setOf(com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ,
-            com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION)
+        val sensitive = requiresAccountPermission(declaration?.access, declaration?.requiresAccount == true)
+        require(declaration?.isAccountScopedPublicRead() != true || accountSnapshot)
         require(!sensitive || key.accountScope != null)
         val scope = key.accountScope
         if (scope == null) {
-            store.set(key, level, declaration?.access)
+            store.set(key, level, declaration?.access, declaration?.requiresAccount == true)
             return
         }
         val manager = pluginRuntimeManager ?: throw IllegalArgumentException("Platform installation is unavailable")
@@ -464,10 +486,19 @@ class ElymBotSessionService internal constructor(
                     repository.database.platformRouteDao().getOwnerBinding(ownerAtRequest.installation, ownerAtRequest.accountId) == bindingAtRequest)
             }
             val current = manager.activeToolDeclaration(runtime, key.toolId)
-            require(current != null && current.access in setOf(
-                com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ, com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION,
-            ))
-            store.set(key, level, current.access)
+            require(current != null && requiresAccountPermission(current.access, current.requiresAccount))
+            if (current.isAccountScopedPublicRead()) {
+                require(accountSnapshot && key.source in setOf(
+                    ToolPermissionSource.APP_MAIN, ToolPermissionSource.APP_PERSONA, ToolPermissionSource.PLATFORM_OWNER,
+                ))
+            }
+            store.set(key, level, current.access, current.requiresAccount)
+            if (manager.activePlatformPermissionScope(runtime) != scope ||
+                verifiedPlatformAccounts[scope.pluginId] != (scope.installationId to scope.accountId)
+            ) {
+                store.deny(key)
+                error("Platform permission scope changed")
+            }
             true
         } == true
         require(saved) { "Platform permission scope changed" }
@@ -5296,10 +5327,26 @@ class ElymBotSessionService internal constructor(
         if (toolPermissionStore?.platformToolEnabled(accountScope, declaration.toolId) == false) return false
         val source = toolPermissionSource(context) ?: return false
         if (!toolOriginVisible(context, source) || context.publicScopeId != null) return false
-        if (declaration.access == com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ &&
-            source in setOf(ToolPermissionSource.PLATFORM_OWNER, ToolPermissionSource.PLATFORM_OTHER) &&
-            !platformAccountReadSourceMatches(source, context.inputMessage?.origin, stable, account, verifiedPlatformOwners[stable.pluginId])
+        val accountRead = declaration.access == PluginToolAccess.ACCOUNT_READ || declaration.isAccountScopedPublicRead()
+        if (accountRead && !scopedAccountReadSourceAllowed(
+                source, context.inputMessage?.origin, stable, account, verifiedPlatformOwners[stable.pluginId],
+            )
         ) return false
+        if (declaration.isAccountScopedPublicRead()) {
+            if (source == ToolPermissionSource.SCHEDULED) {
+                val run = context.sessionId?.let { activeExecutions[it]?.scheduledRun } ?: return false
+                scopedPublicScheduledGrant(run.grants, declaration.toolId, stable, account) ?: return false
+                if (toolPermissionStore?.effective(
+                        ToolPermissionKey(declaration.toolId, ToolPermissionSource.APP_MAIN, accountScope),
+                        declaration.access, declaration.requiresAccount,
+                    ) != ToolPermissionLevel.ALLOW
+                ) return false
+            } else {
+                if (source !in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.APP_PERSONA, ToolPermissionSource.PLATFORM_OWNER)) return false
+                val key = ToolPermissionKey(declaration.toolId, source, accountScope, permissionPlatformId(context, source))
+                if (toolPermissionStore?.effective(key, declaration.access, declaration.requiresAccount) != ToolPermissionLevel.ALLOW) return false
+            }
+        }
         if (declaration.access == com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION) {
             if (!declaration.requiresTarget) return false
             if (source == ToolPermissionSource.SCHEDULED) {
@@ -5339,11 +5386,28 @@ class ElymBotSessionService internal constructor(
         val runtime = platformToolIdentity(declaration) ?: return false
         val source = toolPermissionSource(context) ?: return false
         if (!authorizeToolPermissionOrigin(context, source)) return false
+        if (declaration.isAccountScopedPublicRead()) {
+            if (context.installationIdentity != runtime) return false
+            if (source == ToolPermissionSource.SCHEDULED) {
+                val session = context.sessionId ?: return false
+                val sequence = context.turnSequence ?: return false
+                val run = activeExecutions[session]?.scheduledRun ?: return false
+                val stored = repository.database.scheduledTaskRunInboxDao().getForTurn(session, sequence) ?: return false
+                if (stored.status != SCHEDULED_RUN_STATUS_RUNNING || stored.runId != run.runId) return false
+                val persisted = ScheduledTaskRunCodec.decodeRequest(stored) ?: return false
+                val stable = stablePlatformIdentity(runtime) ?: return false
+                val account = pluginRuntimeManager?.activePlatformPermissionScope(runtime)?.accountId ?: return false
+                val grant = scopedPublicScheduledGrant(persisted.grants, declaration.toolId, stable, account) ?: return false
+                if (scopedPublicScheduledGrant(run.grants, declaration.toolId, stable, account) != grant ||
+                    !scheduledGrantAllowed(grant)
+                ) return false
+            }
+        }
         return withActiveInboundPlatformHandle(runtime) { handle ->
             val target = context.inputMessage?.target
             val sourceRoute = context.inputMessage?.origin
             val stable = stablePlatformIdentity(runtime) ?: return@withActiveInboundPlatformHandle false
-            if (declaration.access == com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ &&
+            if ((declaration.access == PluginToolAccess.ACCOUNT_READ || declaration.isAccountScopedPublicRead()) &&
                 source in setOf(ToolPermissionSource.PLATFORM_OWNER, ToolPermissionSource.PLATFORM_OTHER) &&
                 (sourceRoute?.channelId != handle.platformId || sourceRoute?.accountId != handle.state.value.accountId ||
                     !platformAccountReadSourceMatches(source, sourceRoute, stable, handle.state.value.accountId.orEmpty(),
@@ -5430,6 +5494,9 @@ class ElymBotSessionService internal constructor(
         ) return false
         val declaration = manager.activeToolDeclaration(runtime, grant.toolId) ?: return false
         if (toolPermissionStore?.platformToolEnabled(accountScope, grant.toolId) == false) return false
+        if (declaration.isAccountScopedPublicRead() &&
+            (grant.authorizationOrigin != ScheduledTaskGrantOrigin.APP_MAIN || grant.authorizationRoute != null)
+        ) return false
         val source = when (grant.authorizationOrigin) {
             com.elymbot.core.contract.ScheduledTaskGrantOrigin.APP_MAIN -> {
                 if (grant.authorizationRoute != null) return false
@@ -5449,11 +5516,10 @@ class ElymBotSessionService internal constructor(
             }
             null -> return false
         }
-        val sensitive = declaration.access in setOf(com.elymbot.core.contract.PluginToolAccess.ACCOUNT_READ,
-            com.elymbot.core.contract.PluginToolAccess.PLATFORM_ACTION)
+        val sensitive = requiresAccountPermission(declaration.access, declaration.requiresAccount)
         val key = ToolPermissionKey(grant.toolId, source, accountScope.takeIf { sensitive },
             grant.authorizationRoute?.installationIdentity?.pluginId)
-        return toolPermissionStore?.effective(key, declaration.access) == ToolPermissionLevel.ALLOW
+        return toolPermissionStore?.effective(key, declaration.access, declaration.requiresAccount) == ToolPermissionLevel.ALLOW
     }
 
     internal suspend fun authorizeScheduledTask(
@@ -11952,6 +12018,33 @@ class ElymBotSessionService internal constructor(
 }
 
 private fun Set<String>.encodePluginIdSet(): String = sorted().joinToString("\u001f")
+
+private fun PluginToolDeclaration.isAccountScopedPublicRead(): Boolean =
+    access == PluginToolAccess.PUBLIC_READ && requiresAccount
+
+/** Platform turns may read account data only in the verified owner's private conversation. */
+internal fun scopedAccountReadSourceAllowed(
+    source: ToolPermissionSource,
+    route: MessageRoute?,
+    installation: ToolInstallationIdentity,
+    account: String,
+    owner: PlatformOwnerIdentity?,
+): Boolean = when (source) {
+    ToolPermissionSource.APP_MAIN, ToolPermissionSource.APP_PERSONA, ToolPermissionSource.SCHEDULED -> true
+    ToolPermissionSource.PLATFORM_OWNER -> platformAccountReadSourceMatches(source, route, installation, account, owner)
+    ToolPermissionSource.PLATFORM_OTHER -> false
+}
+
+/** A scheduled read must have one explicit App grant for this exact tool and account. */
+internal fun scopedPublicScheduledGrant(
+    grants: List<ScheduledTaskToolGrant>,
+    toolId: String,
+    installation: ToolInstallationIdentity,
+    account: String,
+): ScheduledTaskToolGrant? = grants.singleOrNull { it.toolId == toolId }?.takeIf {
+    account.isNotBlank() && it.installationIdentity == installation && it.accountId == account &&
+        it.authorizationOrigin == ScheduledTaskGrantOrigin.APP_MAIN && it.authorizationRoute == null
+}
 
 internal suspend fun detectPlatformImageMimeType(file: java.io.File): String? = withContext(Dispatchers.IO) {
     if (!file.isFile) return@withContext null

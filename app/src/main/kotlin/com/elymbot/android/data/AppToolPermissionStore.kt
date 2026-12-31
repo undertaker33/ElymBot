@@ -47,11 +47,14 @@ internal class AppToolPermissionStore(private val storage: ToolPermissionStorage
         }
     }
 
-    fun effective(key: ToolPermissionKey, access: PluginToolAccess? = null): ToolPermissionLevel =
-        AppToolPermissionMatrix.effective(key, permissions.value, access)
+    fun effective(
+        key: ToolPermissionKey, access: PluginToolAccess? = null, requiresAccount: Boolean = false,
+    ): ToolPermissionLevel = AppToolPermissionMatrix.effective(key, permissions.value, access, requiresAccount)
 
-    suspend fun set(key: ToolPermissionKey, level: ToolPermissionLevel, access: PluginToolAccess? = null) {
-        require(level in AppToolPermissionMatrix.levels(key, access)) { "Unsupported tool permission" }
+    suspend fun set(
+        key: ToolPermissionKey, level: ToolPermissionLevel, access: PluginToolAccess? = null, requiresAccount: Boolean = false,
+    ) {
+        require(level in AppToolPermissionMatrix.levels(key, access, requiresAccount)) { "Unsupported tool permission" }
         writeMutex.withLock {
             withContext(NonCancellable) {
                 val committed = withContext(Dispatchers.IO) {

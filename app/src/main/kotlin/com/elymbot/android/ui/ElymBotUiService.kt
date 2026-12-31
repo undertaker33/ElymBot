@@ -113,6 +113,7 @@ interface ElymBotUiService {
     suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
         throw UnsupportedOperationException("Tool permission storage is unavailable")
     }
+    /** Saves account-bound permissions against the displayed target account snapshot. */
     suspend fun setPlatformToolPermission(
         key: ToolPermissionKey, level: ToolPermissionLevel, source: com.elymbot.android.data.ToolPermissionSourceSnapshot,
     ) {

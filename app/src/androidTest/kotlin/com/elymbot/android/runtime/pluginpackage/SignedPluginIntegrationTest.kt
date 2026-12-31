@@ -268,7 +268,7 @@ class SignedPluginIntegrationTest {
                     for (tool in owned) {
                         val toolId = tool.source.definition.id
                         val declaration = requireNotNull(manager.activeToolDeclaration(identity, toolId))
-                        assertEquals(PluginToolAccess.ACCOUNT_READ, declaration.access)
+                        assertEquals(PluginToolAccess.PUBLIC_READ, declaration.access)
                         assertTrue(declaration.requiresAccount)
                         assertFalse(declaration.requiresTarget)
                         assertTrue(tool.source is ReadOnlyToolSource)

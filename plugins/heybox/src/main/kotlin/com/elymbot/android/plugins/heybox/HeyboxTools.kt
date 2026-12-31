@@ -37,7 +37,7 @@ internal class HeyboxTools(
     fun attach(owner: HeyboxPlatformHandle) { handle = owner }
 
     val declarations = listOf(SECTIONS, SEARCH, LIST, READ).map {
-        PluginToolDeclaration(it, PluginToolAccess.ACCOUNT_READ, requiresAccount = true)
+        PluginToolDeclaration(it, PluginToolAccess.PUBLIC_READ, requiresAccount = true)
     }
     val sources: List<ToolSource> = declarations.map { if (it.toolId == READ) ImageSource() else Source(it.toolId) }
 
@@ -66,7 +66,8 @@ internal class HeyboxTools(
             fun result(status: ToolResultStatus, content: JsonObject) = ToolExecutionResult(call.callId, status, content.toString())
             fun error(code: HeyboxReadError) = result(
                 if (code in setOf(HeyboxReadError.INVALID, HeyboxReadError.PRIVATE, HeyboxReadError.TARGET_MISMATCH,
-                        HeyboxReadError.AUTHOR_MISMATCH, HeyboxReadError.SCAN_LIMIT)
+                        HeyboxReadError.AUTHOR_MISMATCH, HeyboxReadError.SCAN_LIMIT,
+                        HeyboxReadError.LOGIN_REQUIRED, HeyboxReadError.IDENTITY_UNVERIFIED)
                 ) ToolResultStatus.REJECTED else ToolResultStatus.FAILED,
                 buildJsonObject { put("status", code.name.lowercase(Locale.ROOT)) },
             )
@@ -198,6 +199,7 @@ internal class HeyboxTools(
                                     put("imageUnavailable", imageUnavailable)
                                     put("imageRateLimited", imageLimited)
                                     put("imageStatus", when {
+                                        skipped == targets.size -> "not_read_again"
                                         imageLimited -> "rate_limited"
                                         imageUrls.isEmpty() -> "no_visible_image"
                                         projected.isEmpty() -> "unavailable"

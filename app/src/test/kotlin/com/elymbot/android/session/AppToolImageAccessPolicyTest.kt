@@ -13,6 +13,7 @@ import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.AgentMessageSegment
 import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PluginToolAccess
 import com.elymbot.core.contract.PluginToolAvailability
 import com.elymbot.core.contract.PluginToolDeclaration
@@ -34,7 +35,7 @@ import org.junit.Test
 class AppToolImageAccessPolicyTest {
     private val identity = ToolInstallationIdentity("fixture", "runtime")
     private val firstAccount = ToolPermissionAccountScope("fixture", "installation", "first")
-    private val definition = ToolDefinition("fixture.read", "read", "Read", "{}", setOf(ToolScope.MAIN_SESSION))
+    private val definition = ToolDefinition("fixture.read", "read", "Read", "{}", ToolScope.entries.toSet())
     private val owner = ToolRegistrationOwner.Plugin(identity)
 
     private class Storage : ToolPermissionStorage {
@@ -80,38 +81,60 @@ class AppToolImageAccessPolicyTest {
         val permissions = AppToolPermissionStore(Storage())
         var originVisible = true
         var platformVisible = true
+        var scheduledAuthorized = false
         var authorityRevision = 0L
         var onPlatformVisible: () -> Unit = {}
         val policy = AppToolAccessPolicy(
             runtime, permissions,
             originVisible = { _, _ -> originVisible },
-            platformToolVisible = { _, _ -> onPlatformVisible(); platformVisible },
+            platformToolVisible = { context, _ ->
+                onPlatformVisible()
+                if (context.isScheduledTurn) scheduledAuthorized else platformVisible
+            },
             platformAuthorityRevision = { pluginId ->
                 assertEquals(identity.pluginId, pluginId)
                 authorityRevision
             },
         )
 
-        suspend fun grant(account: ToolPermissionAccountScope, level: ToolPermissionLevel = ToolPermissionLevel.ALLOW) {
-            permissions.set(ToolPermissionKey(definition.id, ToolPermissionSource.APP_MAIN, account),
-                level, runtime.declaration.access)
+        suspend fun grant(
+            account: ToolPermissionAccountScope,
+            level: ToolPermissionLevel = ToolPermissionLevel.ALLOW,
+            source: ToolPermissionSource = ToolPermissionSource.APP_MAIN,
+            platformId: String? = null,
+        ) {
+            permissions.set(ToolPermissionKey(definition.id, source, account, platformId),
+                level, runtime.declaration.access, runtime.declaration.requiresAccount)
         }
 
-        fun binding() = policy.currentToolImageBinding(definition, owner, appContext())
+        fun binding(context: ToolAccessContext = appContext()) = policy.currentToolImageBinding(definition, owner, context)
     }
 
-    private fun appContext(): ToolAccessContext {
-        val route = MessageRoute("app", "main", actorId = "local-user")
+    private fun requestContext(
+        route: MessageRoute,
+        scope: ToolScope,
+        sessionId: String,
+        origin: ScheduledTaskManagementOrigin? = null,
+        scheduled: Boolean = false,
+        publicScopeId: String? = null,
+    ): ToolAccessContext {
         val input = AgentMessage("input", origin = route, segments = listOf(AgentMessageSegment.Text("read")))
-        val context = ToolAccessContext(ToolScope.MAIN_SESSION, sessionId = "main", inputMessage = input)
+        val context = ToolAccessContext(scope, sessionId = sessionId, inputMessage = input, publicScopeId = publicScopeId)
         val initiator = AgentTurnInitiator(route, "input")
-            .withHostScheduledTaskManagementOrigin(ScheduledTaskManagementOrigin.APP_MAIN)
+            .withHostScheduledTaskManagementOrigin(origin)
         // Core stamps this host-only value when creating a real request.
         val stamp = ToolAccessContext::class.java.declaredMethods.single {
             it.name.startsWith("withTurnInitiator") && !java.lang.reflect.Modifier.isStatic(it.modifiers) &&
                 it.parameterTypes.contentEquals(arrayOf(AgentTurnInitiator::class.java, java.lang.Boolean.TYPE))
         }
-        return stamp.invoke(context, initiator, false) as ToolAccessContext
+        return stamp.invoke(context, initiator, scheduled) as ToolAccessContext
+    }
+
+    private fun appContext(persona: Boolean = false): ToolAccessContext = if (persona) {
+        requestContext(MessageRoute("app", "persona", actorId = "local-user"), ToolScope.PERSONA_SESSION, "persona")
+    } else {
+        requestContext(MessageRoute("app", "main", actorId = "local-user"), ToolScope.MAIN_SESSION, "main",
+            ScheduledTaskManagementOrigin.APP_MAIN)
     }
 
     @Test
@@ -224,11 +247,12 @@ class AppToolImageAccessPolicyTest {
     fun accountRequirementsBindEvenWhenTheReadDeclarationIsPublic() = runBlocking {
         val fixture = Fixture()
         fixture.runtime.declaration = PluginToolDeclaration(definition.id, PluginToolAccess.PUBLIC_READ, requiresAccount = true)
+        assertNull(fixture.binding())
+        fixture.grant(firstAccount)
         assertEquals(ToolImageAccessBinding.Account("first"), fixture.binding())
         fixture.grant(firstAccount, ToolPermissionLevel.DENY)
         assertNull(fixture.binding())
-        // The image-only policy leaves ordinary advertisement unchanged.
-        assertTrue(fixture.policy.canAdvertise(definition, owner, appContext()))
+        assertEquals(false, fixture.policy.canAdvertise(definition, owner, appContext()))
         fixture.runtime.account = null
         assertNull(fixture.binding())
 
@@ -237,6 +261,42 @@ class AppToolImageAccessPolicyTest {
         fixture.runtime.account = firstAccount
         fixture.grant(firstAccount)
         assertEquals(ToolImageAccessBinding.Account("first"), fixture.binding())
+    }
+
+    @Test
+    fun accountPublicReadsRequireSeparateSourceGrantsAndScheduledRecheck() = runBlocking {
+        val fixture = Fixture()
+        fixture.runtime.declaration = PluginToolDeclaration(definition.id, PluginToolAccess.PUBLIC_READ, requiresAccount = true)
+        val persona = appContext(persona = true)
+        val scheduled = requestContext(MessageRoute("scheduled-task", "run", actorId = "scheduler"),
+            ToolScope.MAIN_SESSION, "main", scheduled = true)
+        val other = requestContext(MessageRoute("fixture", "group", "first", "other", identity,
+            PlatformMessageScene.GROUP), ToolScope.PERSONA_SESSION, "persona")
+        val ownerRoute = MessageRoute("fixture", "private:owner", "first", "owner", identity,
+            PlatformMessageScene.PRIVATE)
+        val platformOwner = requestContext(ownerRoute, ToolScope.MAIN_SESSION, "main",
+            ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE)
+
+        fixture.grant(firstAccount)
+        assertEquals(ToolImageAccessBinding.Account("first"), fixture.binding())
+        assertNull(fixture.binding(persona))
+        assertNull(fixture.binding(other))
+        assertNull(fixture.binding(platformOwner))
+        assertNull(fixture.binding(scheduled))
+        fixture.grant(firstAccount, source = ToolPermissionSource.APP_PERSONA)
+        fixture.grant(firstAccount, source = ToolPermissionSource.PLATFORM_OWNER, platformId = "fixture")
+        assertEquals(ToolImageAccessBinding.Account("first"), fixture.binding(persona))
+        assertEquals(ToolImageAccessBinding.Account("first"), fixture.binding(platformOwner))
+        assertNull(fixture.binding(other))
+        // The host callback represents the exact persisted grant and its current APP_MAIN permission.
+        fixture.scheduledAuthorized = true
+        assertEquals(ToolImageAccessBinding.Account("first"), fixture.binding(scheduled))
+        fixture.scheduledAuthorized = false
+        assertNull(fixture.binding(scheduled))
+        fixture.permissions.setPlatformToolEnabled(firstAccount, definition.id, false)
+        assertNull(fixture.binding())
+        assertNull(fixture.binding(persona))
+        assertNull(fixture.binding(platformOwner))
     }
 
     @Test

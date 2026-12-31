@@ -42,6 +42,21 @@ internal fun isCurrentPlatformPermissionRequest(
     key.platformId == requested.platformId && requested == current &&
     (key.source != ToolPermissionSource.PLATFORM_OWNER || requested.ownerActorId != null)
 
+/** App-origin account grants must still refer to the displayed, current target account. */
+internal fun isCurrentAccountPermissionRequest(
+    key: ToolPermissionKey, requested: ToolPermissionSourceSnapshot, current: ToolPermissionSourceSnapshot?,
+): Boolean {
+    val scope = key.accountScope ?: return false
+    return key.source in setOf(ToolPermissionSource.APP_MAIN, ToolPermissionSource.APP_PERSONA) &&
+        key.platformId == null && requested == current && scope.pluginId == requested.platformId &&
+        scope.installationId == requested.installationId && scope.accountId == requested.accountId
+}
+
+/** Whether this declaration uses the installation and account permission key. */
+fun requiresAccountPermission(access: PluginToolAccess?, requiresAccount: Boolean): Boolean =
+    access == PluginToolAccess.ACCOUNT_READ || access == PluginToolAccess.PLATFORM_ACTION ||
+        access == PluginToolAccess.PUBLIC_READ && requiresAccount
+
 data class ToolPermissionCatalogItem(
     val toolId: String,
     val name: String,
@@ -50,6 +65,7 @@ data class ToolPermissionCatalogItem(
     val access: PluginToolAccess? = null,
     val accountScope: ToolPermissionAccountScope? = null,
     val accountEnabled: Boolean = true,
+    val requiresAccount: Boolean = false,
 )
 
 /** User settings can only narrow this host-owned baseline. Runtime lifecycle checks still apply. */
@@ -86,7 +102,18 @@ object AppToolPermissionMatrix {
         ToolPermissionSource.SCHEDULED -> ToolScope.MAIN_SESSION
     }
 
-    fun levels(key: ToolPermissionKey, access: PluginToolAccess? = null): List<ToolPermissionLevel> = when {
+    fun levels(
+        key: ToolPermissionKey, access: PluginToolAccess? = null, requiresAccount: Boolean = false,
+    ): List<ToolPermissionLevel> = when {
+        access == PluginToolAccess.PUBLIC_READ && requiresAccount -> {
+            val scope = key.accountScope
+            val allowedSource = when (key.source) {
+                ToolPermissionSource.APP_MAIN, ToolPermissionSource.APP_PERSONA -> key.platformId == null
+                ToolPermissionSource.PLATFORM_OWNER -> scope != null && key.platformId == scope.pluginId
+                ToolPermissionSource.PLATFORM_OTHER, ToolPermissionSource.SCHEDULED -> false
+            }
+            if (scope != null && allowedSource) listOf(ToolPermissionLevel.DENY, ToolPermissionLevel.ALLOW) else emptyList()
+        }
         key.toolId in materialReadTools -> if (key.source in materialOwners)
             listOf(ToolPermissionLevel.ALLOW, ToolPermissionLevel.DENY) else emptyList()
         key.toolId in materialWriteTools -> if (key.source in materialOwners)
@@ -114,8 +141,14 @@ object AppToolPermissionMatrix {
         key: ToolPermissionKey,
         settings: Map<ToolPermissionKey, ToolPermissionLevel>,
         access: PluginToolAccess? = null,
+        requiresAccount: Boolean = false,
     ): ToolPermissionLevel {
-        val allowed = levels(key, access)
+        val allowed = levels(key, access, requiresAccount)
+        if (access == PluginToolAccess.PUBLIC_READ && requiresAccount) {
+            // Account-free settings never grant access to a particular account.
+            val selected = settings[key] ?: ToolPermissionLevel.DENY
+            return selected.takeIf { it in allowed } ?: ToolPermissionLevel.DENY
+        }
         val legacy = if (key.platformId != null) settings[key.copy(platformId = null)] else null
         val selected = settings[key] ?: legacy?.takeIf {
             it == ToolPermissionLevel.DENY || it == ToolPermissionLevel.SESSION_ONLY || key.platformId == "qq"

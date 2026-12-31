@@ -4,6 +4,7 @@ import com.elymbot.android.data.AppToolPermissionStore
 import com.elymbot.android.data.ToolPermissionKey
 import com.elymbot.android.data.ToolPermissionLevel
 import com.elymbot.android.data.ToolPermissionSource
+import com.elymbot.android.data.requiresAccountPermission
 import com.elymbot.android.runtime.pluginpackage.ToolRuntimeAccess
 import com.elymbot.android.runtime.pluginpackage.PluginToolAccessState
 import com.elymbot.core.contract.AgentTurnInitiator
@@ -111,8 +112,12 @@ internal class AppToolAccessPolicy(
             val source = toolPermissionSource(context) ?: return null
             val store = permissionStore ?: return null
             val key = ToolPermissionKey(definition.id, source, account, permissionPlatformId(context, source))
+            val permissionAllowed = if (source == ToolPermissionSource.SCHEDULED &&
+                declaration.access == PluginToolAccess.PUBLIC_READ && declaration.requiresAccount
+            ) platformToolVisible(context, declaration)
+            else store.effective(key, declaration.access, declaration.requiresAccount) == ToolPermissionLevel.ALLOW
             if (!store.platformToolEnabled(account, definition.id) ||
-                store.effective(key, declaration.access) != ToolPermissionLevel.ALLOW ||
+                !permissionAllowed ||
                 pluginRuntimeManager.activePlatformPermissionScope(identity) != account
             ) return null
         }
@@ -229,15 +234,20 @@ internal class AppToolAccessPolicy(
         }
         // Scheduled platform actions are constrained by the persisted task grant and its live
         // original-source permission, checked by the host's platform visibility callback.
-        if (source == ToolPermissionSource.SCHEDULED && declaration?.access == PluginToolAccess.PLATFORM_ACTION) {
+        if (source == ToolPermissionSource.SCHEDULED && declaration != null &&
+            (declaration.access == PluginToolAccess.PLATFORM_ACTION ||
+                declaration.access == PluginToolAccess.PUBLIC_READ && declaration.requiresAccount)
+        ) {
             return identity != null && pluginRuntimeManager.isPlatformInstallation(identity) &&
                 platformToolVisible(context, declaration)
         }
         val store = permissionStore ?: return declaration == null
-        val sensitive = declaration?.access == PluginToolAccess.ACCOUNT_READ ||
-            declaration?.access == PluginToolAccess.PLATFORM_ACTION
+        val sensitive = requiresAccountPermission(declaration?.access, declaration?.requiresAccount == true)
         val accountScope = if (sensitive) identity?.let(pluginRuntimeManager::activePlatformPermissionScope) ?: return false else null
-        return store.effective(ToolPermissionKey(toolId, source, accountScope, permissionPlatformId(context, source)), declaration?.access) != ToolPermissionLevel.DENY
+        return store.effective(
+            ToolPermissionKey(toolId, source, accountScope, permissionPlatformId(context, source)),
+            declaration?.access, declaration?.requiresAccount == true,
+        ) != ToolPermissionLevel.DENY
     }
 
     private fun lifecycleDenial(identity: ToolInstallationIdentity): ToolAccessDenial? =

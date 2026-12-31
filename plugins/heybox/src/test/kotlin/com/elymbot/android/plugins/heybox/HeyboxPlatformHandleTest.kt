@@ -2,14 +2,21 @@ package com.elymbot.android.plugins.heybox
 
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelToolCall
+import com.elymbot.core.contract.AgentMessageSegment
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformDeliveryFailure
+import com.elymbot.core.contract.PlatformDeliveryResult
 import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSink
 import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformWebResult
 import com.elymbot.core.contract.PlatformWebSession
 import com.elymbot.core.contract.PlatformWebSessionProvider
 import com.elymbot.core.contract.ToolExecutionContext
+import com.elymbot.core.contract.PluginToolAccess
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolResultImageSource
 import com.elymbot.core.contract.ToolResultStatus
@@ -255,12 +262,13 @@ class HeyboxPlatformHandleTest {
 
     @Test fun repeatedListingsAndPartialFailuresNeverRetryTheSamePost() = runBlocking {
         val host = Host().apply { secondPost = true; failSecond = true }
-        val handle = HeyboxPlatformHandle(installation, Images())
+        val images = Images()
+        val handle = HeyboxPlatformHandle(installation, images)
         try {
             handle.start(host, sink)
             execute(handle, HeyboxTools.SEARCH, """{"theme":"games"}""")
             val second = post + "B"
-            val args = """{"urls":["$post","$second"]}"""
+            val args = """{"urls":["$post","$second"],"images":true}"""
             val first = execute(handle, HeyboxTools.READ, args).second
             assertEquals(ToolResultStatus.SUCCESS, first.status)
             assertTrue(first.content.contains("\"read\":1"))
@@ -272,7 +280,50 @@ class HeyboxPlatformHandleTest {
             assertTrue(repeated.content.contains("already_attempted"))
             assertTrue(repeated.content.contains("\"read\":0"))
             assertTrue(repeated.content.contains("\"totalRead\":1"))
+            assertTrue(repeated.content.contains("\"imageStatus\":\"not_read_again\""))
+            assertFalse(repeated.content.contains("no_visible_image"))
+            assertEquals(1, images.requests)
             assertEquals(listOf(post, second), host.detailCalls)
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun publicReadDeclarationsRequireLoginAndUnsupportedWritesNeverOpenTheSite() = runBlocking {
+        val host = Host().apply { account = null }
+        val images = Images()
+        val handle = HeyboxPlatformHandle(installation, images)
+        try {
+            assertEquals(setOf(HeyboxTools.SECTIONS, HeyboxTools.SEARCH, HeyboxTools.LIST, HeyboxTools.READ),
+                handle.toolDeclarations.map { it.toolId }.toSet())
+            assertEquals(4, handle.toolDeclarations.size)
+            assertTrue(handle.toolDeclarations.all { it.access == PluginToolAccess.PUBLIC_READ && it.requiresAccount })
+            assertTrue(handle.toolSources.all {
+                it.definition.scopes == setOf(ToolScope.MAIN_SESSION, ToolScope.PERSONA_SESSION)
+            })
+            handle.start(host, sink)
+            assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
+            val sessionsBefore = host.signedSessions + host.guestSessions
+            val calls = listOf(
+                HeyboxTools.SECTIONS to "{}",
+                HeyboxTools.SEARCH to """{"theme":"games"}""",
+                HeyboxTools.LIST to """{"author":"owner"}""",
+                HeyboxTools.READ to """{"urls":["$post"]}""",
+            )
+            for ((name, args) in calls) {
+                val result = execute(handle, name, args).second
+                assertEquals(ToolResultStatus.REJECTED, result.status)
+                assertTrue(result.content.contains("login_required"))
+            }
+            val delivery = handle.send(PlatformOutboundMessage(
+                MessageRoute("heybox", "post", scene = PlatformMessageScene.COMMENT),
+                listOf(AgentMessageSegment.Text("test")),
+            ))
+            assertEquals(PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_SCENE, false), delivery)
+            assertEquals(sessionsBefore, host.signedSessions + host.guestSessions)
+            assertEquals(0, host.loginCount)
+            assertEquals(0, images.requests)
+            assertTrue(host.detailCalls.isEmpty())
         } finally {
             handle.close()
         }

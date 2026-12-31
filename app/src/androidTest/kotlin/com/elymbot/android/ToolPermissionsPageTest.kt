@@ -173,6 +173,57 @@ class ToolPermissionsPageTest {
         compose.onNodeWithText(label(R.string.ms_tool_read)).assertDoesNotExist()
     }
     @Test
+    fun accountPublicReadUsesDisplayedSnapshotAndSeparateAppSources() {
+        val scope = ToolPermissionAccountScope("example", "installation", "first")
+        val first = ToolPermissionSourceSnapshot(scope.pluginId, scope.installationId, scope.accountId, null, 1)
+        val tool = ToolPermissionCatalogItem(
+            "example.read", "Read", setOf(ToolScope.MAIN_SESSION, ToolScope.PERSONA_SESSION),
+            PluginToolAvailability.AVAILABLE, PluginToolAccess.PUBLIC_READ, scope, requiresAccount = true,
+        )
+        val catalog = MutableStateFlow(listOf(tool))
+        val sources = MutableStateFlow(emptyMap<String, ToolPermissionSourceSnapshot>())
+        val settings = MutableStateFlow(
+            mapOf(ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN) to ToolPermissionLevel.ALLOW),
+        )
+        val writes = mutableListOf<Pair<ToolPermissionKey, ToolPermissionSourceSnapshot>>()
+        compose.activityRule.scenario.onActivity { host ->
+            val service = object : ElymBotUiService by (host.application as ElymBotApplication).uiService {
+                override val toolPermissionSourceSnapshots = sources
+                override suspend fun setPlatformToolPermission(
+                    key: ToolPermissionKey, level: ToolPermissionLevel, source: ToolPermissionSourceSnapshot,
+                ) {
+                    writes += key to source
+                    settings.value = settings.value + (key to level)
+                }
+            }
+            host.setContent {
+                val model = androidx.compose.runtime.remember { ElymBotViewModel(service) }
+                ElymBotTheme(dark = false, reducedMotion = true) {
+                    ToolPermissionsPage(catalog, settings, { _, _ -> error("Unexpected unscoped write") }, {}, model = model)
+                }
+            }
+        }
+        fun row(id: String) = compose.onNodeWithText(compose.activity.getString(R.string.tp_account_tool, tool.name, id))
+        compose.onNodeWithText(label(R.string.tp_main)).performClick()
+        row("first").performScrollTo().assertIsNotEnabled().assertIsOff()
+        compose.runOnIdle { sources.value = mapOf(scope.pluginId to first) }
+        row("first").assertIsEnabled().assertIsOff().performClick().assertIsOn()
+        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        compose.onNodeWithText(label(R.string.tp_persona)).performClick()
+        row("first").performScrollTo().assertIsOff().performClick().assertIsOn()
+        compose.runOnIdle {
+            assertEquals(listOf(
+                ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_MAIN, scope) to first,
+                ToolPermissionKey(tool.toolId, ToolPermissionSource.APP_PERSONA, scope) to first,
+            ), writes)
+            sources.value = mapOf(scope.pluginId to first.copy(accountId = "next", revision = 2))
+        }
+        row("first").assertIsNotEnabled().assertIsOff()
+        compose.runOnIdle { catalog.value = listOf(tool.copy(accountScope = scope.copy(accountId = "next"))) }
+        row("next").assertIsEnabled().assertIsOff()
+    }
+
+    @Test
     fun accountActionStartsOffAndNeverTransfersToAnotherAccount() {
         val first = ToolPermissionAccountScope("example", "install", "first")
         val second = first.copy(accountId = "second")

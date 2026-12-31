@@ -391,3 +391,9 @@
 - 基于 `6b38487` 在隔离调试包中核对本地组合。App 与插件均为 `0.4.0-alpha.5.local.45-debug`，App 版本代码 13。独立执行 `plugins/heybox/package-plugin.ps1`，调用 `:plugins:heybox:packagePluginDex`，使用一次性测试签名。插件 ID 为 `heybox`，发布者字段为 `elymbot`，Host API 为 `elymbot-plugin-api-v2`，ABI 为 `arm64-v8a`。本地公钥验签、入口类、单 DEX、页面脚本及双语资源检查通过，宿主包和仪器包均未预装插件实现、脚本或签名包。
 - 在用户指定的 Android 15 模拟器中，`SignedPluginIntegrationTest#heyboxAlone` 和 `T04PlatformHostTest#authorityRevisionAdvancesAcrossAccountReturnAndLoginLifecycle` 各实跑 1 项通过，无跳过。前者通过独立管理器安装和装载，核对工具、页面元数据、未登录拒绝、禁用、恢复和卸载。后者使用合成平台状态核对切换账号、登录刷新、停止和退出后的权限修订。用户指定实例前，默认实例也曾执行这两项，已清理。指定实例上的两份测试包、夹具、数据目录和进程均已清除，保留其原有运行状态。
 - 结果仅对应本次测试签名、当时的账号读取声明与离线仪器入口。未改生产信任配置、应用更新目录或插件市场。未在模拟器登录官网或执行真实站点操作。正式 App 页面、公开读取授权变更、真人登录、模型和持续运行另验。
+
+### App 主会话与专属会话的公开读取
+
+- 原账号读取规则不能给 App 专属会话授予公开读帖权限。本次将四个工具声明为 `PUBLIC_READ` 且 `requiresAccount=true`。在已有权限中心按来源、安装和账号分别授权，主会话与专属会话均默认关闭。旧的无账号允许项不能授予当前账号权限。保存时核对用户当时看到的账号及权限修订，读取和传图前再次核对。不改变普通公开工具、私有账号读取或平台写入的授权上限。
+- 楼层共享讨论、其他平台用户和未获授权的定时执行不能继承 App 授权。定时读取需匹配当前运行记录、安装、账号、工具和原主会话授权。这里只验证拒绝和复核逻辑，尚未交付委托创建、主人私聊或平台收发。专属会话的即时读取不提供委托创建权限。
+- W02、W04、W05、W09、W15 对应改动经独审。修正测试包名拼写后，`:app:testDebugUnitTest` 定向 8 类 38 项、`:plugins:heybox:testDebugUnitTest` 28 项均通过，无跳过。`:app:compileDebugAndroidTestKotlin` 和 `:plugins:heybox:packagePluginDex` 通过，核对 DEX 入口、资源和宿主类隔离。新增权限界面与更新后签名声明的设备复测另记。
