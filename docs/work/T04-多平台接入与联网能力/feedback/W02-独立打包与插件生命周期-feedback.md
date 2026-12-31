@@ -73,3 +73,8 @@
 - 登录提示由宿主私有 `platform_runtime` preference 保存一个仅按 `qq-official` 与稳定安装 ID 键控的布尔值。真实 CONNECTED 状态通过当前账号/安装授权核验后才写入；手动 stop 保留；成功本地 logout 在 STOPPED、无账号及同安装检查通过后清除；仅成功卸载结果清理该插件的历史位。没有新增 Room 表、账号字段或凭据。`PlatformAccountUiState.hasPreviousLogin` 为只读提示，默认 false，不参与认证、权限或自动启动。自动化新增 `T04PlatformHostTest#qqOfficialPreviousLoginHintIsVerifiedScopedAndDoesNotChangePermissions`，覆盖未登录 false、同安装 service 重建/手动停止保留、新安装不继承、失败卸载保留、成功卸载清除及独立权限不变。`qqOfficialExplicitLogoutRetiresOwnerPermissionsAndAccountPause` 增加退出前后提示断言。新测试已随 normal/qa41 AndroidTest 编译和组装。此前隔离本地测试登录已正式退出，原测试候选重启前没有此成功登录位；没有为旧测试残留做迁移或从历史绑定推断。
 - 最新已签插件对应的一次设备生命周期验证由设备代理完成：正式冷启动时页面仍显示“扫码登录”，点击后使用已有认证直接 CONNECTED，没有重新扫码；手动停止后显示“启动”，再次连接、停止和本地退出均通过。随后新宿主提示在 QA 配对构建上的合成冷启动回归由设备代理执行 2/2，通过，测试插件与隔离 App/Test 已卸载清理。真实账号未因文案变化重新扫码或操作，真实账号的新增提示行为未验证。两项来源上下文失效测试实测 `FAILED / INTERNAL / retryable=false`，投递、上下文调用与发送均为 0。未在本轮操作设备或执行 ADB。
 - 本职责未操作设备或重启 App。未发布制品、未改索引、未创建 PR。
+
+## T04.45 小黑盒模块登记与读取脚本
+
+- 在 [settings.gradle.kts](../../../../settings.gradle.kts) 登记独立模块 `:plugins:heybox`，沿用现有 DEX 打包约定。模块登记和首批解析代码已独审。App 的 debug 运行依赖检查未匹配该模块，release 依赖报告也未列出该插件项目。
+- `.\gradlew.bat --offline --no-daemon :plugins:heybox:testDebugUnitTest :plugins:heybox:packagePluginDex` 对应任务通过。插件 JVM 测试 15 项全部通过。独立归档包含有效 DEX 文件头，`heybox/read.js` 与模块源码摘要一致。此处只验证读取模块的构建及资源归档，完整独立签名、安装和平台入口另验。
