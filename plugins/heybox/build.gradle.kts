@@ -19,6 +19,9 @@ dependencies {
     compileOnly(project(":core"))
     compileOnly(libs.kotlinx.coroutines.core)
     compileOnly(libs.kotlinx.serialization.json)
+    implementation(libs.okhttp)
+    testImplementation(project(":core"))
+    testImplementation(libs.kotlinx.coroutines.core)
     testImplementation(libs.kotlinx.serialization.json)
     testImplementation(libs.junit)
 }

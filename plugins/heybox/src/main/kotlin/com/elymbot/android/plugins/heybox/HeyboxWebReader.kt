@@ -1,0 +1,154 @@
+package com.elymbot.android.plugins.heybox
+
+import com.elymbot.core.contract.PlatformWebRestriction
+import com.elymbot.core.contract.PlatformWebResult
+import com.elymbot.core.contract.PlatformWebSession
+import com.elymbot.core.contract.PlatformWebSessionProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+
+/** Site-specific navigation and fixed page operations. No page supplies executable code. */
+internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
+    suspend fun <T> session(anonymous: Boolean = false, block: suspend Page.() -> T): T {
+        val session = host.openWebSession(HeyboxSite.ORIGIN, mapOf(HeyboxDom.OPERATION_ID to HeyboxDom.operationScript), anonymous)
+        try {
+            return Page(session).block()
+        } finally {
+            withContext(NonCancellable) { session.close() }
+        }
+    }
+
+    class Page(private val session: PlatformWebSession) {
+        private var currentUrl: String? = null
+        private fun check(result: PlatformWebResult): String? = when (result) {
+            PlatformWebResult.Ready -> null
+            is PlatformWebResult.Data -> result.json
+            is PlatformWebResult.Restricted -> throw HeyboxReadFailure(when (result.reason) {
+                PlatformWebRestriction.AUTHENTICATION_REQUIRED -> HeyboxReadError.LOGIN_REQUIRED
+                PlatformWebRestriction.VERIFICATION_REQUIRED -> HeyboxReadError.CHALLENGE
+                PlatformWebRestriction.RATE_LIMITED -> HeyboxReadError.RATE_LIMITED
+                PlatformWebRestriction.DENIED -> HeyboxReadError.PRIVATE
+                PlatformWebRestriction.UNAVAILABLE -> HeyboxReadError.WEBVIEW_UNAVAILABLE
+                PlatformWebRestriction.FAILED -> HeyboxReadError.UNAVAILABLE
+            })
+        }
+
+        suspend fun navigate(url: String) {
+            if (currentUrl == url) return
+            if (withTimeoutOrNull(45_000) { check(session.navigate(url)); true } != true) {
+                throw HeyboxReadFailure(HeyboxReadError.UNAVAILABLE)
+            }
+            currentUrl = url
+        }
+
+        private suspend fun evaluate(arguments: String): JsonObject {
+            val raw = withTimeoutOrNull(30_000) { check(session.evaluate(HeyboxDom.OPERATION_ID, arguments)) }
+                ?: throw HeyboxReadFailure(HeyboxReadError.UNAVAILABLE)
+            return HeyboxDom.result(raw)
+        }
+
+        /** Retry only a still-loading page, never a challenge, denial, or rate limit. */
+        private suspend fun await(arguments: String, navigation: Boolean = false): JsonObject {
+            repeat(40) { attempt ->
+                try {
+                    return evaluate(arguments)
+                } catch (failure: HeyboxReadFailure) {
+                    if (failure.code != HeyboxReadError.LOADING &&
+                        !(navigation && failure.code == HeyboxReadError.NAVIGATION)) throw failure
+                }
+                if (attempt < 39) delay(300)
+            }
+            throw HeyboxReadFailure(HeyboxReadError.LOADING)
+        }
+
+        suspend fun account(): String {
+            navigate(HeyboxSite.HOME)
+            try {
+                return HeyboxDom.account(await(HeyboxDom.accountArguments()))
+            } catch (failure: HeyboxReadFailure) {
+                if (failure.code != HeyboxReadError.IDENTITY_UNVERIFIED) throw failure
+            }
+            val opened = evaluate(HeyboxDom.openAccountMenuArguments())
+            if (opened["kind"]?.toString() == "\"account\"") return HeyboxDom.account(opened)
+            if (opened["kind"]?.toString() != "\"menu_opened\"") throw HeyboxReadFailure(HeyboxReadError.IDENTITY_UNVERIFIED)
+            repeat(8) { attempt ->
+                try {
+                    return HeyboxDom.account(evaluate(HeyboxDom.accountArguments()))
+                } catch (failure: HeyboxReadFailure) {
+                    if (failure.code != HeyboxReadError.IDENTITY_UNVERIFIED || attempt == 7) throw failure
+                }
+                delay(250)
+            }
+            throw HeyboxReadFailure(HeyboxReadError.IDENTITY_UNVERIFIED)
+        }
+
+        /** Must be called directly in the foreground refreshLogin coroutine. */
+        suspend fun showLogin() {
+            val result = session.showLogin(HeyboxSite.HOME)
+            check(result)
+        }
+
+        suspend fun sections(): HeyboxSections {
+            navigate(HeyboxSite.HOME)
+            return HeyboxDom.sections(await(HeyboxDom.sectionsArguments()))
+        }
+
+        private suspend fun openSection(name: String): HeyboxReadSource.Section {
+            val visible = sections()
+            if (name !in visible.visibleNames) throw HeyboxReadFailure(HeyboxReadError.INVALID)
+            HeyboxDom.navigation(evaluate(HeyboxDom.openSectionArguments(name)))
+            val url = HeyboxDom.sectionLocation(await(HeyboxDom.sectionLocationArguments()))
+            currentUrl = url
+            return HeyboxReadSource.Section(name, url)
+        }
+
+        suspend fun listing(source: HeyboxReadSource, anonymous: Boolean): HeyboxListing {
+            val bound = when (source) {
+                is HeyboxReadSource.Search -> {
+                    if (anonymous) {
+                        // The public session opens the same official search route as the signed-in search.
+                        navigate(HeyboxSite.searchPage(HeyboxDom.searchQuery(source)))
+                    } else {
+                        navigate(HeyboxSite.HOME)
+                        HeyboxDom.navigation(evaluate(HeyboxDom.openSearchArguments(source)))
+                        currentUrl = null
+                    }
+                    source
+                }
+                is HeyboxReadSource.Section -> {
+                    val url = HeyboxSite.topic(source.url) ?: throw HeyboxReadFailure(HeyboxReadError.INVALID)
+                    if (anonymous) {
+                        // The URL was obtained from the authenticated session's exact button click.
+                        navigate(url)
+                        source.copy(url = url)
+                    } else {
+                        val opened = openSection(source.name)
+                        if (url != opened.url) throw HeyboxReadFailure(HeyboxReadError.NAVIGATION)
+                        opened
+                    }
+                }
+                is HeyboxReadSource.Author -> {
+                    val url = HeyboxSite.profile(source.profileUrl) ?: throw HeyboxReadFailure(HeyboxReadError.INVALID)
+                    navigate(url)
+                    HeyboxReadSource.Author(url)
+                }
+            }
+            return HeyboxDom.listing(bound, await(HeyboxDom.listingArguments(bound, anonymous), navigation = true))
+        }
+
+        /** Bind the topic URL only to this exact visible button click. */
+        suspend fun sectionListing(name: String, anonymous: Boolean): HeyboxListing {
+            val source = openSection(name)
+            return HeyboxDom.listing(source, await(HeyboxDom.listingArguments(source, anonymous), navigation = true))
+        }
+
+        suspend fun detail(target: HeyboxReadTarget, comments: Boolean, images: Boolean): HeyboxPost {
+            navigate(target.candidate.url)
+            return HeyboxDom.post(target, await(HeyboxDom.detailArguments(target, comments, images)))
+        }
+    }
+}

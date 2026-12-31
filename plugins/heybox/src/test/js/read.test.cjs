@@ -56,6 +56,7 @@ class Element {
   getClientRects() { return this.hidden ? [] : [{}]; }
   getBoundingClientRect() { return {left: 0, top: 0, right: 100, bottom: 100}; }
   getAttribute(key) { return this.attrs[key] ?? null; }
+  click() { this.clicked = (this.clicked || 0) + 1; this.onClick?.(); }
   matches(selectors) {
     return selectors.split(",").some(selector => {
       const parts = selector.trim().match(/(?:[^\s\[]|\[[^\]]*\])+/g) || [];
@@ -116,6 +117,47 @@ test("only visible unique section buttons are returned", () => {
   assert.deepEqual(run(origin + "/app/bbs/home", root, {op: "sections"}).sections, ["A"]);
 });
 
+test("account requires a uniquely linked avatar menu and own profile", () => {
+  const avatar = el("button", {type: "button", "aria-controls": "accountMenu"}, cls("span", "avatar", "Avatar"));
+  const logout = el("button", {}, "退出登录");
+  const menu = el("div", {role: "menu", id: "accountMenu"}, el("a", {href: profileUrl("own")}, "我的主页"), logout);
+  const nav = cls("div", "nav-links", avatar);
+  const root = el("main", {}, el("nav", {}, nav), menu);
+  menu.hidden = true;
+  avatar.onClick = () => { menu.hidden = false; };
+  assert.equal(run(origin + "/app/bbs/home", root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+  assert.equal(run(origin + "/app/bbs/home", root, {op: "openAccountMenu"}).kind, "menu_opened");
+  assert.equal(run(origin + "/app/bbs/home", root, {op: "account"}).profileUrl, profileUrl("own"));
+  assert.equal(avatar.clicked, 1);
+  assert.equal(logout.clicked, undefined);
+  const other = el("a", {href: profileUrl("other")}, "Other");
+  other.parentElement = menu;
+  menu.childNodes.push(other);
+  assert.equal(run(origin + "/app/bbs/home", root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+});
+
+test("unrelated nav avatars and independent logout menus never establish identity", () => {
+  const unrelated = el("a", {class: "avatar", href: profileUrl("other")}, "Other");
+  const menu = el("div", {role: "menu", id: "unrelatedMenu"},
+    el("a", {href: profileUrl("own")}, "我的主页"), el("button", {}, "退出登录"));
+  const root = el("main", {}, el("nav", {}, cls("div", "nav-links", unrelated)), menu);
+  assert.equal(run(origin + "/app/bbs/home", root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+  assert.equal(run(origin + "/app/bbs/home", root, {op: "openAccountMenu"}).error, "IDENTITY_UNVERIFIED");
+  assert.equal(unrelated.clicked, undefined);
+  const trigger = el("button", {"aria-controls": "differentMenu"}, cls("span", "avatar", "Avatar"));
+  const second = el("main", {}, el("nav", {}, cls("div", "nav-links", trigger)), menu);
+  assert.equal(run(origin + "/app/bbs/home", second, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+  assert.equal(run(origin + "/app/bbs/home", second, {op: "openAccountMenu"}).error, "IDENTITY_UNVERIFIED");
+  assert.equal(trigger.clicked, undefined);
+});
+
+test("section location is accepted only on a topic page", () => {
+  const root = el("main", {});
+  const url = origin + "/app/topic/link/Topic1";
+  assert.equal(run(url, root, {op: "sectionLocation"}).url, url);
+  assert.equal(run(origin + "/app/bbs/home", root, {op: "sectionLocation"}).error, "LOADING");
+});
+
 test("search binds query, excludes level badges and preserves restricted scope", () => {
   const root = el("main", {}, card("A", "public",
     el("a", {rel: "tag"}, "Strategy"), el("a", {rel: "tag", class: "hb-level-tag"}, "Level 10")),
@@ -173,7 +215,8 @@ test("detail binds author and keeps roots, children and actual post images separ
       el("img", {class: "avatar", src: "https://imgheybox1.max-c.com/bbs/avatar.png"})));
   const root = el("main", {}, cls("div", "hb-bbs-link__container",
     cls("div", "link-section-user", el("a", {href: profileUrl("user")}, "Author")), component, comments));
-  const result = run(postUrl("A"), root, {op: "detail", url: postUrl("A"), authorUrl: profileUrl("user")});
+  const result = run(postUrl("A"), root, {op: "detail", url: postUrl("A"), authorUrl: profileUrl("user"),
+    comments: true, images: true});
   assert.equal(result.body, "Body");
   assert.deepEqual(result.comments.map(c => [c.id, c.rootId, c.parentId]), [["r1", "r1", null], ["c1", "r1", "r1"]]);
   assert.deepEqual(result.images, ["https://imgheybox1.max-c.com/bbs/post.png"]);
@@ -204,6 +247,6 @@ test("hidden, editor, account and nested foreign child content cannot enter a co
     cls("div", "image-text__content", "Body"));
   const root = el("main", {}, cls("div", "hb-bbs-link__container",
     cls("div", "link-section-user", el("a", {href: profileUrl("user")}, "Author")), component, comments));
-  const result = run(postUrl("A"), root, {op: "detail", url: postUrl("A")});
+  const result = run(postUrl("A"), root, {op: "detail", url: postUrl("A"), comments: true});
   assert.deepEqual(result.comments.map(c => [c.id, c.text]), [["r1", "Root"], ["c1", "Child"]]);
 });

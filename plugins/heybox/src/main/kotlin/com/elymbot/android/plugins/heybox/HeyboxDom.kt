@@ -10,7 +10,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 internal enum class HeyboxReadError {
-    NAVIGATION, CHALLENGE, LOGIN_REQUIRED, RATE_LIMITED, PRIVATE, INVALID, STRUCTURE, LOADING, SCAN_LIMIT, AUTHOR_MISMATCH,
+    NAVIGATION, CHALLENGE, LOGIN_REQUIRED, RATE_LIMITED, PRIVATE, INVALID, STRUCTURE, LOADING, SCAN_LIMIT,
+    IDENTITY_UNVERIFIED, WEBVIEW_UNAVAILABLE, UNAVAILABLE, AUTHOR_MISMATCH,
     TARGET_MISMATCH,
 }
 
@@ -30,6 +31,9 @@ internal object HeyboxDom {
     private val commentId = Regex("[A-Za-z0-9_-]{1,80}")
 
     fun sectionsArguments(): String = command("sections")
+    fun accountArguments(): String = command("account")
+    fun openAccountMenuArguments(): String = command("openAccountMenu")
+    fun sectionLocationArguments(): String = command("sectionLocation")
 
     fun openSearchArguments(source: HeyboxReadSource.Search): String =
         command("openSearch", "query" to searchQuery(source))
@@ -52,14 +56,29 @@ internal object HeyboxDom {
         }
     }
 
-    fun detailArguments(target: HeyboxReadTarget): String {
+    fun detailArguments(target: HeyboxReadTarget, comments: Boolean = false, images: Boolean = false): String {
         val url = HeyboxSite.post(target.candidate.url) ?: fail(HeyboxReadError.INVALID)
         val author = target.expectedAuthor?.let { HeyboxSite.profile(it) ?: fail(HeyboxReadError.INVALID) }
-        return if (author == null) command("detail", "url" to url)
-        else command("detail", "url" to url, "authorUrl" to author)
+        return buildJsonObject {
+            put("op", "detail")
+            put("url", url)
+            if (author != null) put("authorUrl", author)
+            put("comments", comments)
+            put("images", images)
+        }.toString()
     }
 
-    private fun searchQuery(source: HeyboxReadSource.Search): String {
+    fun account(result: JsonObject): String {
+        if (result.string("kind") != "account") fail(HeyboxReadError.IDENTITY_UNVERIFIED)
+        return HeyboxSite.profile(result.string("profileUrl")) ?: fail(HeyboxReadError.IDENTITY_UNVERIFIED)
+    }
+
+    fun sectionLocation(result: JsonObject): String {
+        if (result.string("kind") != "sectionLocation") fail(HeyboxReadError.STRUCTURE)
+        return HeyboxSite.topic(result.string("url")) ?: fail(HeyboxReadError.STRUCTURE)
+    }
+
+    fun searchQuery(source: HeyboxReadSource.Search): String {
         val theme = source.theme.trim()
         val tag = source.tag?.trim().orEmpty()
         if (theme.length > 100 || tag.length > 50 || (theme.isEmpty() && tag.isEmpty())) {

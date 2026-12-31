@@ -69,7 +69,9 @@ internal object HeyboxReadSelection {
                 unverified++
                 continue
             }
-            if (candidate.visibility != HeyboxVisibility.PUBLIC && guestCandidate == null) {
+            if ((anonymous != null && guestCandidate == null) ||
+                (candidate.visibility != HeyboxVisibility.PUBLIC && guestCandidate == null)
+            ) {
                 unverified++
                 continue
             }

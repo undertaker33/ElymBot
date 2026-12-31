@@ -84,6 +84,52 @@
 
   const sections = () => [...document.querySelectorAll("button.bbs-home__topic-item")]
     .filter(b => shown(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true" && safeText(b.innerText));
+  if (request.op === "account" || request.op === "openAccountMenu") {
+    if (path() !== home) return fail("NAVIGATION");
+    const nav = [...document.querySelectorAll("nav .nav-links")].filter(shown);
+    if (nav.length !== 1) return fail("IDENTITY_UNVERIFIED");
+    const menus = [...document.querySelectorAll(".el-dropdown-menu,[role=menu]")].filter(shown);
+    const triggers = [...nav[0].querySelectorAll("button,a")]
+      .filter(n => shown(n) && (n.matches("[class*=avatar]") || !!n.querySelector("[class*=avatar]")) &&
+        !n.closest("form") && !n.disabled && n.getAttribute("type") !== "submit");
+    if (triggers.length !== 1) return fail("IDENTITY_UNVERIFIED");
+    const trigger = triggers[0];
+    const controlId = trigger.getAttribute("aria-controls") || trigger.getAttribute("aria-owns");
+    const component = trigger.closest(".el-dropdown,[class*=account-menu],[class*=user-menu],[class*=avatar-menu]");
+    const controlled = controlId && /^[A-Za-z][A-Za-z0-9_-]{0,80}$/.test(controlId) ?
+      [...document.querySelectorAll("#" + controlId)] : [];
+    const linked = menus.filter(menu => {
+      if (controlled.length === 1 && controlled[0] === menu) return true;
+      return !!component && nav[0].contains(component) && component.contains(menu) &&
+        [...component.querySelectorAll("button,a")].filter(n => triggers.includes(n)).length === 1;
+    });
+    if (linked.length > 1) return fail("IDENTITY_UNVERIFIED");
+    if (linked.length === 1) {
+      const menu = linked[0];
+      const logout = [...menu.querySelectorAll("button,a,[role=menuitem]")]
+        .filter(n => shown(n) && safeText(n.innerText) === "退出登录");
+      const ownLink = trigger.matches("a[href*='/app/user/profile/']") ? link(trigger.href, profilePath) : null;
+      const profiles = [...menu.querySelectorAll("a[href*='/app/user/profile/']")].filter(shown);
+      const identities = [...new Set([ownLink, ...profiles.map(a => link(a.href, profilePath))].filter(Boolean))];
+      const explicitOwn = profiles.every(a => /^(我的主页|个人主页|我的空间|个人中心)$/.test(safeText(a.innerText)) ||
+        a.matches("[class*=avatar]") || !!a.querySelector("[class*=avatar]"));
+      if (logout.length === 1 && identities.length === 1 && explicitOwn && (ownLink || profiles.length === 1))
+        return {kind: "account", profileUrl: identities[0]};
+    }
+    if (request.op === "account") return fail("IDENTITY_UNVERIFIED");
+    // Never click a link or an already open menu. Only an explicitly associated avatar menu may open.
+    const canOpen = (controlled.length === 1 && controlled[0].matches(".el-dropdown-menu,[role=menu]")) ||
+      (!!component && nav[0].contains(component));
+    if (!trigger.matches("button") || linked.length || !canOpen ||
+        safeText(trigger.innerText) === "退出登录") return fail("IDENTITY_UNVERIFIED");
+    trigger.click();
+    return {kind: "menu_opened"};
+  }
+  if (request.op === "sectionLocation") {
+    const url = link(location.href, topicPath);
+    if (!url || sections().length) return fail("LOADING");
+    return {kind: "sectionLocation", url};
+  }
   if (request.op === "sections") {
     if (path() !== home) return fail("NAVIGATION");
     const all = [...new Set(sections().map(b => safeText(b.innerText)))];
@@ -268,7 +314,7 @@
   const expand = [...bodyNode.querySelectorAll("button,a,[role=button]")].filter(shown)
     .some(n => /^(展开全文|查看全文|查看更多|展开阅读)$/.test(safeText(n.innerText)));
   const bodyPartial = expand || Number(getComputedStyle(bodyNode).webkitLineClamp) > 0 || fullBody.length > 12000;
-  const list = root.querySelector(".link-comment__list");
+  const list = request.comments === true ? root.querySelector(".link-comment__list") : null;
   const commentsLoaded = !!list && shown(list) && list.getAttribute("aria-busy") !== "true" &&
     ![...list.querySelectorAll("[aria-busy=true],.el-skeleton")].some(shown);
   const comments = [], ids = new Set();
@@ -316,7 +362,7 @@
   const gallery = component ? [...component.querySelectorAll(".image-text__header-image .header-image__item-image")]
     .filter(e => e.closest(".hb-bbs-image-text") === component)
     .map(e => e.matches("img") ? e : e.querySelector("img")).filter(Boolean) : [];
-  const images = [...new Set([...bodyNode.querySelectorAll("img"), ...gallery])].slice(0, 16)
+  const images = (request.images === true ? [...new Set([...bodyNode.querySelectorAll("img"), ...gallery])] : []).slice(0, 16)
     .filter(i => shown(i) && inView(i) && i.complete && i.naturalWidth >= 64 && i.naturalHeight >= 64 &&
       i.naturalWidth * i.naturalHeight <= 20000000 &&
       !i.closest(bodyOmit + ",[class*=cover],[class*=advert],[class*=banner],[class*=icon]"))

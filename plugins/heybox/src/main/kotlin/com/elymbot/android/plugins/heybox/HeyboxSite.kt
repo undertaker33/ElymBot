@@ -19,6 +19,9 @@ internal object HeyboxSite {
     fun profileForId(id: String): String? =
         id.takeIf(profileId::matches)?.let { "$ORIGIN/app/user/profile/$it" }
 
+    fun searchPage(query: String): String =
+        "$ORIGIN/app/search/list?q=" + java.net.URLEncoder.encode(query, "UTF-8")
+
     private fun canonical(raw: String?, path: Regex): String? {
         if (raw == null || raw.length > 2048 || raw.any { it.code < 32 || it.code == 127 || it == '\\' }) return null
         val uri = runCatching { URI(raw) }.getOrNull() ?: return null

@@ -40,12 +40,13 @@ class HeyboxReadSelectionTest {
         val wrongGuest = HeyboxAnonymousListing.fromGuestPage(
             HeyboxListing(HeyboxReadSource.Author("$origin/app/user/profile/other"), listOf(unknown), false),
         )
-        val withoutProof = HeyboxReadSelection.select(listing, wrongGuest)
+        val withoutProof = HeyboxReadSelection.select(listing)
         assertEquals(listOf(public.url), withoutProof.targets.map { it.candidate.url })
         assertEquals(1, withoutProof.unverified)
         assertEquals(1, withoutProof.restricted)
         assertEquals(1, withoutProof.duplicates)
-        val guest = HeyboxAnonymousListing.fromGuestPage(HeyboxListing(source, listOf(unknown, restricted), false))
+        assertTrue(HeyboxReadSelection.select(listing, wrongGuest).targets.isEmpty())
+        val guest = HeyboxAnonymousListing.fromGuestPage(HeyboxListing(source, listOf(public, unknown, restricted), false))
         val selected = HeyboxReadSelection.select(listing, guest)
         assertEquals(listOf(public.url, unknown.url), selected.targets.map { it.candidate.url })
         assertTrue(selected.targets.all { it.expectedAuthor == author })
