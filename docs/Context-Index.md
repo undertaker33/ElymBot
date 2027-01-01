@@ -27,13 +27,19 @@
 | T01 | [Core 和基础 App 重构](work/archive/T01-Core和基础app重构/T01-Core和基础app重构-spec.md) | `archived` | 2026-11-22 实体设备验收通过。[Checklist](work/archive/T01-Core和基础app重构/T01-Core和基础app重构-checklist.md) · [交付回顾与补验边界](work/archive/T01-Core和基础app重构/feedback/W01-总控与集成-feedback.md#2026-11-22-用户验收与包级关闭) |
 | T02 | [ToolSystem 与节奏感 Reply、插件与平台接入、FAQ](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ-spec.md) | `archived` | 2026-12-05 结项，PR #2、#3 先后合入。[验收汇总](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#2026-12-05--发布后-checklist-证据对照) · [Stable 发行](work/archive/T02-ToolSystem与节奏感reply+插件与平台接入+FAQ/feedback/W07-集成与验收-feedback.md#2026-12-05--stable-双源发布) |
 | T03 | [会话运行可靠性与诊断](work/archive/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-spec.md) | `archived` | 2026-12-17 [实施进度与证据](#t03-实施进度) |
-| T04 | [多平台接入与联网能力](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md) | `not_implemented` | 实施与验收进行中。[Tasks](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-tasks.md) · [Checklist](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-checklist.md) · [集成与交付](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md) |
+| T04 | [多平台接入与联网能力](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-spec.md) | `not_implemented` | 2027-01-01 [Stable 0.4.0 阶段交付](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#stable-040-阶段交付) · [Tasks](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-tasks.md) · [Checklist](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力-checklist.md) · [T05 衔接](work/T04-多平台接入与联网能力/T04-多平台接入与联网能力.md#stable-范围与-t05-衔接) |
 
 ### T03 实施进度
 
 T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会话运行可靠性与诊断-checklist.md) 已完成 36/36 并归档。Stable `0.3.0` 的同轮控制、上下文压缩、工具权限、QQ 恢复、定时管理、通知与诊断见[功能简表](product/ElymBot-功能简表.md#t03-交付范围)。首次配置两步引导见 [W07](work/archive/T03-会话运行可靠性与诊断/feedback/W07-Stable-文档与候选验收-feedback.md#首次配置两步引导)。正式发行信息见下方发布表。
 
 [W07 集成与分批验收记录](work/archive/T03-会话运行可靠性与诊断/feedback/W07-集成与验收-feedback.md) · [Alpha.3 候选验收](work/archive/T03-会话运行可靠性与诊断/feedback/W07-A3-候选验收-feedback.md) · [Alpha.3 同轮控制界面复验](work/archive/T03-会话运行可靠性与诊断/feedback/W06-A3-同轮控制-feedback.md)
+
+## Stable 0.4.0 候选
+
+[候选更新日志](../updates/stable/v0.4.0/CHANGELOG.md) · 版本码 14。Release 与 Debug 各自独立安装，共用 Stable 插件目录。六个插件随本次候选提供，版本均为 `0.4.0`。候选尚未发布，线上版本见下表。
+
+本版首次在 Stable 引入统一资料空间。请先另存重要资料，再卸载旧 Stable 并安装新版。应用私有数据将被清除，外部资料目录不能恢复完整会话。重新安装所需插件并配置登录、账号绑定及权限。
 
 ## 当前发布
 
@@ -45,7 +51,7 @@ T03 [原始 Checklist](work/archive/T03-会话运行可靠性与诊断/T03-会�
 
 **Alpha.3 及更早版本升级**　先另存重要资料，再卸载旧 Alpha 并重新安装。卸载会清除应用私有数据，无需删除用户选择的资料目录。外部 JSONL 副本不能恢复完整会话。详见[升级须知](product/ElymBot-功能简表.md#升级须知)。
 
-**插件**　QQ 官方机器人 `qq-official` 插件版本为 `0.4.0-alpha.5`，最低宿主版本码为 13，可从「插件 → 发现」单独安装。Telegram、微信 ClawBot、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq（`qq`）沿用 `0.3.0-alpha.1`。安装入口见 [Alpha 插件上手](../README.md#alpha-插件上手)。
+**Alpha 插件**　QQ 官方机器人 `qq-official` 插件版本为 `0.4.0-alpha.5`，最低宿主版本码为 13，可从「插件 → 发现」单独安装。Telegram、微信 ClawBot、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq（`qq`）沿用 `0.3.0-alpha.1`。安装入口见[平台与插件上手](../README.md#平台与插件上手)。
 
 **Alpha.5 索引状态**　GitHub `release-index`（`e82a639`）与 Gitee `main`（`35fbe81`）已推送，两端 Git blob 一致，正式签署结果与候选相同。固定 Raw 与对应提交 Raw 的四次匿名 HTTP 核验均通过，且通过 App 内置公开根验签。详细结果见 [W10 发布与索引记录](work/T04-多平台接入与联网能力/feedback/W10-集成与交付-feedback.md#2026-12-28-alpha5-双源发布与索引同步)。
 
