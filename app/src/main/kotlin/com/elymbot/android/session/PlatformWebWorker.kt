@@ -68,6 +68,7 @@ internal class PlatformWebWorker(private val context: Context, private val mode:
     private var origin: String? = null
     private var scripts = emptyMap<String, String>()
     private var web: WebView? = null
+    private var readWindow: PlatformWebReadWindow? = null
     private var webContext: MutableContextWrapper? = null
     private var pendingOpen: Messenger? = null
     private var pendingNavigation: Messenger? = null
@@ -280,8 +281,7 @@ internal class PlatformWebWorker(private val context: Context, private val mode:
                     return true
                 }
             }
-            // Hidden reads have a bounded viewport without opening a window. The login activity
-            // attaches this same view only after the user explicitly requests it.
+            // The initial blank page needs no display. Only navigation starts a read window.
             val metrics = context.resources.displayMetrics
             val width = metrics.widthPixels.coerceIn(320, 4096)
             val height = metrics.heightPixels.coerceIn(480, 4096)
@@ -308,6 +308,22 @@ internal class PlatformWebWorker(private val context: Context, private val mode:
         val view = createWeb() ?: run { send(reply, PlatformWebProtocol.UNAVAILABLE); return }
         navigated = false
         pendingNavigation = reply
+        if (readWindow == null) {
+            val target = PlatformWebReadWindow(context, view)
+            readWindow = target
+            try {
+                target.show {
+                    if (readWindow === target) {
+                        finishNavigation(PlatformWebProtocol.UNAVAILABLE)
+                        destroyWeb()
+                    }
+                }
+            } catch (_: RuntimeException) {
+                finishNavigation(PlatformWebProtocol.UNAVAILABLE)
+                destroyWeb()
+                return
+            }
+        }
         view.loadUrl(url)
     }
 
@@ -348,6 +364,7 @@ internal class PlatformWebWorker(private val context: Context, private val mode:
             send(reply, PlatformWebProtocol.DENIED)
             return
         }
+        closeReadWindow()
         val view = createWeb() ?: run { send(reply, PlatformWebProtocol.UNAVAILABLE); return }
         val token = UUID.randomUUID().toString()
         loginToken = token
@@ -402,7 +419,14 @@ internal class PlatformWebWorker(private val context: Context, private val mode:
         send(reply, result)
     }
 
+    private fun closeReadWindow() {
+        val target = readWindow ?: return
+        readWindow = null
+        target.close()
+    }
+
     private fun destroyWeb() {
+        closeReadWindow()
         val view = web ?: return
         web = null
         (view.parent as? android.view.ViewGroup)?.removeView(view)
