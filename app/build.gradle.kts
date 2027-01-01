@@ -64,11 +64,11 @@ val elymbotAlphaBaseVersionName = providers.gradleProperty("elymbotAlphaBaseVers
 if (!stableVersionNamePattern.matches(elymbotAlphaBaseVersionName)) {
     throw GradleException("elymbotAlphaBaseVersionName must be a pure x.y.z version.")
 }
-val elymbotAlphaSequence = providers.gradleProperty("elymbotAlphaSequence").orElse("5").get().trim().let { value ->
+val elymbotAlphaSequence = providers.gradleProperty("elymbotAlphaSequence").orElse("6").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotAlphaSequence must be a positive integer.")
 }
-val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orElse("13").get().trim().let { value ->
+val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orElse("14").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotAlphaVersionCode must be a positive integer.")
 }

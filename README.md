@@ -14,7 +14,9 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ## 核心功能
 
-**Alpha v0.4.0-alpha.5** 新增 QQ 官方机器人插件。绑定主人的私聊接入主会话，其他获准私聊和群聊分别使用各自会话，群聊固定按 @ 机器人消息触发。还可在[资料空间](#统一资料空间)管理普通文件、聊天记录和附件。Alpha.4 首次引入资料空间，旧 Alpha 用户升级前请先看[升级说明](#下载与安装)。
+**Alpha.6 候选版** 新增小黑盒插件和任务中心。可在会话中请助手按主题、分区或用户主页查找帖子，也可以安排日常浏览和定时找帖。用法见[小黑盒与任务中心](#小黑盒与任务中心)。
+
+**已发布的 Alpha.5** 支持 QQ 官方机器人。绑定主人的私聊接入主会话，其他获准私聊和群聊分别使用各自会话，群聊固定按 @ 机器人消息触发。还可在[资料空间](#统一资料空间)管理普通文件、聊天记录和附件。旧 Alpha 用户升级前请先看[升级说明](#下载与安装)。
 
 **Stable v0.3.0** 的主要功能如下。
 
@@ -38,15 +40,20 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 | --- | --- | --- | --- |
 | Stable | `v0.3.0`，code 9 | 日常使用选 `ElymBot-v0.3.0-release.apk`，调试版可另装。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) · [更新日志](updates/stable/v0.3.0/CHANGELOG.md) |
 | Alpha 已发布 | `v0.4.0-alpha.5`，code 13 | `ElymBot-v0.4.0-alpha.5.apk`，桌面名称为「ElymBot-α」。 | [GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.5) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.5) · [更新日志](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md) |
+| Alpha 候选版 | `v0.4.0-alpha.6`，code 14 | `ElymBot-v0.4.0-alpha.6.apk` | 尚未公开发布 · [更新日志](updates/alpha/v0.4.0-alpha.6/CHANGELOG.md) |
 
 > [!WARNING]
-> **Alpha.4 首次引入统一资料空间。** 从 Alpha.3 或更早版本升级时，请先另存重要资料，再卸载旧版「ElymBot-α」并重新安装。卸载会清除应用私有数据，自行选择的资料目录无需删除。已经安装 Alpha.4 的用户可直接更新到 Alpha.5。无需卸载 Stable。
+> **Alpha.4 首次引入统一资料空间。** 从 Alpha.3 或更早版本升级时，请先另存重要资料，再卸载旧版「ElymBot-α」并重新安装。卸载会清除应用私有数据，自行选择的资料目录无需删除。从 Alpha.4 起可直接覆盖升级。无需卸载 Stable。
 >
 > 重装后请重新配置模型、选择资料目录，并从「插件 → 发现」安装所需插件。保留目录中的文件无法自动恢复原会话。
 
 **从 Stable v0.2.0 等旧存储版本升级到 Stable v0.3.0** 时，覆盖安装会清除旧聊天、摘要、检查点和历史附件引用。请先另存重要内容，保留范围见 [Stable 升级提醒](updates/stable/v0.3.0/CHANGELOG.md)。
 
-**插件版本**　两个频道的插件均要求 ARM64（`arm64-v8a`）。Stable 的 QQ 和定时任务插件均为 `0.2.0`。QQ 官方机器人插件版本为 Alpha.5 的 `0.4.0-alpha.5`，文件名为 `qq-official-0.4.0-alpha.5.elymbot-plugin`，可从「插件 → 发现」单独安装，下载链接见本版[更新日志](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md)。Telegram、微信、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq 沿用 `0.3.0-alpha.1`。其他插件请从对应频道的插件列表安装，勿跨频道混装。下载支持 GitHub 和 Gitee 双源切换与断点续传。
+**插件版本**　两个频道的插件均要求 ARM64（`arm64-v8a`）。请从对应频道的「插件 → 发现」安装，勿跨频道混装。下载支持 GitHub 和 Gitee 双源切换与断点续传。
+
+- Stable 的 QQ 和定时任务插件均为 `0.2.0`。
+- 已发布的 Alpha.5 提供 QQ 官方机器人 `0.4.0-alpha.5`。Telegram、微信、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq 沿用 `0.3.0-alpha.1`。
+- Alpha.6 候选版新增小黑盒，更新定时任务，两款插件均为 `0.4.0-alpha.6`，要求 Alpha.6 或更高版本的 App。其余五款插件沿用 Alpha.5 的版本。
 
 > [!CAUTION]
 > **napcatqq 接入存在账号风险。**
@@ -85,6 +92,17 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 - **联网搜索（Web Search）**。在「插件」页搜索「联网搜索」或 `web-search` 并安装。设备端网页读取无需 Key；搜索和正文提取需要 Tavily Key。配置页可探测服务并分别查看套餐和 Key 额度，基础搜索剩余次数为估算。三个工具可分别授权。
 - **定时任务**。从平台页直达任务列表，按运行中、已暂停、已完成筛选。打开任务可查看运行记录，已完成的任务可点「重新启用」。缺少依赖时阻止执行，恢复前复核目标与授权。没有监控来源时不显示新建条件监控入口。
 
+### 小黑盒与任务中心
+
+以下为 Alpha.6 候选版用法。小黑盒需要 Android 9（API 28）及以上版本和可用的系统 WebView。日常浏览和找帖委托还需要 `0.4.0-alpha.6` 版定时任务插件。小黑盒和新版定时任务插件尚未上架公开市场。
+
+1. **登录。** 安装小黑盒插件，启用主会话人格，在「平台 → 小黑盒」打开官网，由本人完成登录和验证。首次使用默认共享账号，自动回复关闭。使用 Bot 专属账号时，可在账号设置里填写主人的用户 ID。
+2. **读帖。** 在权限中心为需要的会话授权，然后在主会话或专属会话中提出请求，例如「帮我找最近的游戏截图帖，读一篇并总结评论」。也可提供主题、近似标签、分区或用户主页链接。助手按账号实际可见的范围读取正文和评论，使用视觉模型时还可查看能取得的配图。即时阅读只在当前会话回答，不创建任务。
+3. **安排阅读。** 安装或更新定时任务插件，从主会话右上角菜单或「设置 → 任务中心」新建任务。小黑盒配置页保留「日常浏览」和「委托管理」。每次阅读帖数与执行时间、总次数分开设置。手动创建不会向聊天记录追加消息。通过对话创建委托只能使用具备任务管理权限的主会话。
+4. **查看结果。** 从任务详情查看实际阅读数、匹配数和运行记录。退出或切换账号后，依赖原账号的任务会暂停，恢复原账号和权限后可手动继续。原有定时任务列表、详情和编辑入口继续可用。
+
+**消息配置。** 可为小黑盒选择人格，配置自动回复开关、时段、白名单或开放回复。开放回复需要设置次数上限。阅读授权不包含公开评论权限。无法确认应回复的父评论时，不发送该条回复。小黑盒暂不提供公开 @ 用户或主动发帖功能。
+
 ## 统一资料空间
 
 Alpha.4 从「设置 → 资料空间」进入，无需安装插件。
@@ -114,7 +132,8 @@ ElymBot/
 │   ├── web-search/              # 联网搜索（Web Search）插件模块
 │   ├── wechat/                  # 微信 ClawBot 插件模块
 │   ├── telegram/                # Telegram Bot API 插件模块
-│   └── qq-official/             # QQ 官方机器人插件模块
+│   ├── qq-official/             # QQ 官方机器人插件模块
+│   └── heybox/                  # 小黑盒插件模块
 ├── scripts/                     # 签名索引与发布辅助脚本
 ├── updates/                     # Stable 与 Alpha 各版本更新日志
 ├── docs/                        # 产品决策、架构设计、规则与开发记录
@@ -149,7 +168,7 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 
 ## 构建与测试
 
-Alpha 频道使用 `-PelymbotReleaseChannel=alpha`，当前默认版本为 `0.4.0-alpha.5`、`versionCode=13`。版本参数见 [App 构建配置](app/build.gradle.kts)。
+Alpha 频道使用 `-PelymbotReleaseChannel=alpha`，当前默认版本为 `0.4.0-alpha.6`、`versionCode=14`。版本参数见 [App 构建配置](app/build.gradle.kts)。
 
 资料空间用法见[功能简表](docs/product/ElymBot-功能简表.md#资料空间使用)，聊天媒体与引用见[功能简表的相关说明](docs/product/ElymBot-功能简表.md#聊天媒体与引用)。
 
@@ -171,7 +190,7 @@ Alpha 频道使用 `-PelymbotReleaseChannel=alpha`，当前默认版本为 `0.4.
 ./gradlew :app:connectedDebugAndroidTest
 
 # 单独构建当前源码中的可选插件模块 AAR
-./gradlew :plugins:qq:assembleDebug :plugins:scheduled-tasks:assembleDebug :plugins:web-search:assembleDebug :plugins:wechat:assembleDebug :plugins:telegram:assembleDebug :plugins:qq-official:assembleDebug
+./gradlew :plugins:qq:assembleDebug :plugins:scheduled-tasks:assembleDebug :plugins:web-search:assembleDebug :plugins:wechat:assembleDebug :plugins:telegram:assembleDebug :plugins:qq-official:assembleDebug :plugins:heybox:assembleDebug
 ```
 
 ## 文档与版本记录
@@ -179,7 +198,7 @@ Alpha 频道使用 `-PelymbotReleaseChannel=alpha`，当前默认版本为 `0.4.
 - **总览与状态**：[文档索引](docs/README.md) · [当前上下文与工作包状态](docs/Context-Index.md)
 - **产品与架构**：[功能简表](docs/product/ElymBot-功能简表.md) · [重构前功能盘点（历史资料）](docs/product/ElymBot-重构前功能盘点.md) · [Minimal Core 设计](docs/architecture/ElymBot-Minimal-Core设计.md) · [代码组织](docs/architecture/ElymBot-代码组织.md) · [重构待办清单](docs/重构待办清单.md)
 - **开发与发布规范**：[项目边界与协作流程](AGENTS.md) · [界面约束](docs/rules/界面约束.md) · [发布与签名规则](docs/rules/发布与签名规则.md)
-- **更新日志**：[Stable v0.3.0](updates/stable/v0.3.0/CHANGELOG.md) · [Alpha v0.4.0-alpha.5](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md) · [Alpha v0.4.0-alpha.4](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) · [Alpha v0.4.0-alpha.3](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md) · [Alpha v0.4.0-alpha.2](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) · [Alpha v0.4.0-alpha.1](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)
+- **更新日志**：[Stable v0.3.0](updates/stable/v0.3.0/CHANGELOG.md) · [Alpha v0.4.0-alpha.6 候选版](updates/alpha/v0.4.0-alpha.6/CHANGELOG.md) · [Alpha v0.4.0-alpha.5](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md) · [Alpha v0.4.0-alpha.4](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) · [Alpha v0.4.0-alpha.3](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md) · [Alpha v0.4.0-alpha.2](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) · [Alpha v0.4.0-alpha.1](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)
 
 ## 许可证
 
