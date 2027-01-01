@@ -66,9 +66,18 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
         }
 
         private suspend fun accountSnapshot(opening: Boolean = false): String {
+            var menuRequestPending = opening
             var loginSamples = 0
             repeat(12) { attempt ->
                 try {
+                    if (menuRequestPending) {
+                        // A LOADING reply has not clicked. After a successful request only poll.
+                        val opened = evaluate(HeyboxDom.openAccountMenuArguments())
+                        if (opened["kind"]?.toString() != "\"menu_opened\"") {
+                            throw HeyboxReadFailure(HeyboxReadError.IDENTITY_UNVERIFIED)
+                        }
+                        menuRequestPending = false
+                    }
                     return HeyboxDom.account(evaluate(HeyboxDom.accountArguments()))
                 } catch (failure: HeyboxReadFailure) {
                     when (failure.code) {
@@ -96,8 +105,6 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
             } catch (failure: HeyboxReadFailure) {
                 if (failure.code != HeyboxReadError.MENU_CLOSED) throw failure
             }
-            val opened = evaluate(HeyboxDom.openAccountMenuArguments())
-            if (opened["kind"]?.toString() != "\"menu_opened\"") throw HeyboxReadFailure(HeyboxReadError.IDENTITY_UNVERIFIED)
             return accountSnapshot(opening = true)
         }
 

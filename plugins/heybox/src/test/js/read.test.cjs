@@ -121,8 +121,12 @@ const home = origin + "/app/bbs/home";
 function accountFixture(id = "ID: own_1") {
   const trigger = el("button", {class: "nav-user-trigger", type: "button", "aria-haspopup": "menu", "aria-expanded": "false"},
     cls("span", "nav-user-avatar", "Avatar"));
-  const homeButton = el("button", {class: "nav-user-popover-item", role: "menuitem", type: "button"}, "我的主页");
-  const logout = el("button", {class: "nav-user-popover-item", role: "menuitem", type: "button"}, "退出登录");
+  const homeButton = el("button", {class: "nav-user-popover-item", role: "menuitem", type: "button"},
+    cls("span", "nav-user-popover-item-icon", "icon"),
+    cls("span", "nav-user-popover-item-text", " 我的主页 "));
+  const logout = el("button", {class: "nav-user-popover-item", role: "menuitem", type: "button"},
+    cls("span", "nav-user-popover-item-icon", "icon"),
+    cls("span", "nav-user-popover-item-text", "退出登录"));
   const idNode = cls("span", "nav-user-popover-id", id);
   const menu = el("div", {class: "nav-user-popover", role: "menu", "aria-label": "用户菜单"}, idNode, homeButton, logout);
   menu.hidden = true;
@@ -168,7 +172,10 @@ test("missing initialization, explicit login, ambiguity and placeholders are dis
   assert.equal(run(home, loggedOut, {op: "account"}).error, "LOGIN_REQUIRED");
   assert.equal(run(home, loggedOut, {op: "openAccountMenu"}).error, "LOGIN_REQUIRED");
   assert.equal(login.clicked, undefined);
-  for (const id of ["ID: --", "ID: ", "ID: a/b", "other", "ID: <bad>"]) {
+  const placeholder = accountFixture("ID: --");
+  run(home, placeholder.root, {op: "openAccountMenu"});
+  assert.equal(run(home, placeholder.root, {op: "account"}).error, "LOADING");
+  for (const id of ["ID: ", "ID: a/b", "other", "ID: <bad>"]) {
     const f = accountFixture(id);
     run(home, f.root, {op: "openAccountMenu"});
     assert.equal(run(home, f.root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
@@ -195,6 +202,20 @@ test("missing initialization, explicit login, ambiguity and placeholders are dis
   assert.equal(run(home, detached.root, {op: "account"}).error, "LOADING");
   assert.equal(detached.homeButton.clicked, undefined);
   assert.equal(detached.logout.clicked, undefined);
+});
+
+test("a closing transition delays reopening and only real menu text establishes identity", () => {
+  const f = accountFixture();
+  f.menu.hidden = false;
+  assert.equal(run(home, f.root, {op: "openAccountMenu"}).error, "LOADING");
+  assert.equal(f.trigger.clicked, undefined);
+  f.menu.hidden = true;
+  assert.equal(run(home, f.root, {op: "openAccountMenu"}).kind, "menu_opened");
+  const extraLabel = cls("span", "nav-user-popover-item-text", "我的主页");
+  extraLabel.parentElement = f.homeButton;
+  f.homeButton.childNodes.push(extraLabel);
+  assert.equal(run(home, f.root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+  assert.equal(f.trigger.clicked, 1);
 });
 
 test("section location is accepted only on a topic page", () => {

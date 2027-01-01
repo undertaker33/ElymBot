@@ -113,7 +113,9 @@
     if (expanded !== "true" && expanded !== "false") return fail("LOADING");
     const menus = [...user.querySelectorAll(".nav-user-popover[role=menu][aria-label=用户菜单]")]
       .filter(n => shown(n) && n.closest(".nav-user") === user);
-    if (menus.length > 1 || (expanded === "false" && menus.length)) return fail("IDENTITY_UNVERIFIED");
+    if (menus.length > 1) return fail("IDENTITY_UNVERIFIED");
+    // The closing transition can keep the menu visible briefly after aria-expanded changes.
+    if (expanded === "false" && menus.length) return fail("LOADING");
     if (request.op === "openAccountMenu") {
       // Only this non-submitting avatar trigger may be clicked.
       if (expanded === "false") trigger.click();
@@ -124,17 +126,28 @@
     const menu = menus[0];
     const items = [...menu.querySelectorAll("button.nav-user-popover-item[role=menuitem]")]
       .filter(n => shown(n) && n.closest(".nav-user-popover") === menu);
-    const homeItems = items.filter(n => safeText(n.innerText) === "我的主页");
-    const logoutItems = items.filter(n => safeText(n.innerText) === "退出登录");
+    const homeItems = [];
+    const logoutItems = [];
+    for (const item of items) {
+      const labels = [...item.querySelectorAll(".nav-user-popover-item-text")]
+        .filter(n => shown(n) && n.closest("button.nav-user-popover-item") === item);
+      if (labels.length > 1) return fail("IDENTITY_UNVERIFIED");
+      const label = safeText(labels[0]?.innerText);
+      if (label === "我的主页") homeItems.push(item);
+      if (label === "退出登录") logoutItems.push(item);
+    }
     const ids = [...menu.querySelectorAll(".nav-user-popover-id")]
       .filter(n => shown(n) && n.closest(".nav-user-popover") === menu);
-    if (homeItems.length > 1 || logoutItems.length > 1 || ids.length > 1) return fail("IDENTITY_UNVERIFIED");
-    if (!homeItems.length || !logoutItems.length || !ids.length) return fail("LOADING");
+    if (homeItems.length > 1 || logoutItems.length > 1) return fail("IDENTITY_UNVERIFIED");
+    if (ids.length > 1) return fail("IDENTITY_UNVERIFIED");
+    if (!homeItems.length || !logoutItems.length) return fail("LOADING");
+    if (!ids.length) return fail("LOADING");
     if ([...homeItems, ...logoutItems].some(n => n.disabled || n.getAttribute("aria-disabled") === "true"))
       return fail("IDENTITY_UNVERIFIED");
     // The displayed ID is the value used by this menu's own profile route.
     const match = /^ID:\s*([A-Za-z0-9_-]{1,80})$/.exec(safeText(ids[0].innerText));
-    if (!match || match[1] === "--" || !/[A-Za-z0-9]/.test(match[1])) return fail("IDENTITY_UNVERIFIED");
+    if (match?.[1] === "--") return fail("LOADING");
+    if (!match || !/[A-Za-z0-9]/.test(match[1])) return fail("IDENTITY_UNVERIFIED");
     return {kind: "account", profileUrl: origin + "/app/user/profile/" + match[1]};
   }
   if (request.op === "sectionLocation") {

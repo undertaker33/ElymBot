@@ -229,8 +229,12 @@ internal class HeyboxPlatformHandle(
             failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.AUTHENTICATION, retryable = false))
         else PlatformRuntimeState(PlatformRuntimePhase.FAILED,
             failure = PlatformRuntimeFailure(
-                if (code == HeyboxReadError.WEBVIEW_UNAVAILABLE) PlatformRuntimeFailureReason.STARTUP
-                else PlatformRuntimeFailureReason.CONNECTION,
+                when (code) {
+                    HeyboxReadError.WEBVIEW_UNAVAILABLE -> PlatformRuntimeFailureReason.STARTUP
+                    HeyboxReadError.LOADING, HeyboxReadError.STRUCTURE, HeyboxReadError.NAVIGATION ->
+                        PlatformRuntimeFailureReason.PROTOCOL
+                    else -> PlatformRuntimeFailureReason.CONNECTION
+                },
                 retryable = code != HeyboxReadError.RATE_LIMITED && code != HeyboxReadError.WEBVIEW_UNAVAILABLE,
             ))
     }

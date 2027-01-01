@@ -9,6 +9,7 @@ import com.elymbot.core.contract.PlatformDeliveryResult
 import com.elymbot.core.contract.PlatformGuestProcess
 import com.elymbot.core.contract.PlatformInboundResult
 import com.elymbot.core.contract.PlatformInboundSink
+import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PlatformOutboundMessage
@@ -65,8 +66,10 @@ class HeyboxPlatformHandleTest {
         var secondPost = false
         var failSecond = false
         val accountResults = ArrayDeque<String>()
+        val menuResults = ArrayDeque<String>()
         var accountProbes = 0
         var menuOpens = 0
+        var menuRequests = 0
         var restriction: com.elymbot.core.contract.PlatformWebRestriction? = null
         val detailCalls = mutableListOf<String>()
         var activeSigned = 0
@@ -112,8 +115,13 @@ class HeyboxPlatformHandleTest {
                             else buildJsonObject { put("kind", "account"); put("profileUrl", account!!) }
                         }
                         "openAccountMenu" -> {
-                            menuOpens++
-                            buildJsonObject { put("kind", "menu_opened") }
+                            menuRequests++
+                            val pending = menuResults.removeFirstOrNull()
+                            if (pending != null) buildJsonObject { put("error", pending) }
+                            else {
+                                menuOpens++
+                                buildJsonObject { put("kind", "menu_opened") }
+                            }
                         }
                         "sections" -> buildJsonObject {
                             put("kind", "sections"); put("truncated", false)
@@ -368,16 +376,37 @@ class HeyboxPlatformHandleTest {
     @Test fun accountInitializationIsBoundedAndNeverReopensTheMenu() = runBlocking {
         val host = Host().apply {
             accountResults.addAll(listOf("LOADING", "LOGIN_REQUIRED", "LOADING", "MENU_CLOSED", "MENU_CLOSED", "LOADING"))
+            menuResults.add("LOADING")
         }
         val handle = HeyboxPlatformHandle(installation, Images())
         try {
             handle.start(host, sink)
             assertEquals(PlatformRuntimePhase.CONNECTED, handle.state.value.phase)
             assertEquals(7, host.accountProbes)
+            assertEquals(2, host.menuRequests)
             assertEquals(1, host.menuOpens)
             assertEquals(0, host.loginCount)
         } finally {
             handle.close()
+        }
+    }
+
+    @Test fun aRestrictedPageStopsTheMenuRequestWithoutRetrying() = runBlocking {
+        for (restriction in listOf("CHALLENGE", "RATE_LIMITED")) {
+            val host = Host().apply {
+                accountResults.add("MENU_CLOSED")
+                menuResults.add(restriction)
+            }
+            val handle = HeyboxPlatformHandle(installation, Images())
+            try {
+                handle.start(host, sink)
+                assertTrue(handle.state.value.phase != PlatformRuntimePhase.CONNECTED)
+                assertEquals(1, host.menuRequests)
+                assertEquals(0, host.menuOpens)
+                assertEquals(1, host.accountProbes)
+            } finally {
+                handle.close()
+            }
         }
     }
 
@@ -409,6 +438,7 @@ class HeyboxPlatformHandleTest {
         try {
             handle.start(host, sink)
             assertEquals(PlatformRuntimePhase.FAILED, handle.state.value.phase)
+            assertEquals(PlatformRuntimeFailureReason.PROTOCOL, handle.state.value.failure?.reason)
             assertEquals(12, host.accountProbes)
             assertEquals(0, host.menuOpens)
             assertEquals(0, host.loginCount)
