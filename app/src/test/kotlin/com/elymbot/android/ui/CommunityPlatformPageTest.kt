@@ -2,6 +2,9 @@ package com.elymbot.android.ui
 
 import androidx.compose.runtime.saveable.SaverScope
 import com.elymbot.android.R
+import com.elymbot.android.session.PlatformAccountPolicySnapshot
+import com.elymbot.android.session.PlatformAccountSettings
+import com.elymbot.android.session.selectPlatformStartupSettings
 import com.elymbot.android.session.PlatformHostingMode
 import com.elymbot.android.session.PlatformPublicContext
 import com.elymbot.core.contract.BotEditor
@@ -17,6 +20,10 @@ import com.elymbot.core.contract.PlatformCapabilities
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.ToolInstallationIdentity
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -33,6 +40,75 @@ class CommunityPlatformPageTest {
         ownerActorId = null,
         editingAccountId = "previous",
     )
+
+    @Test
+    fun firstLoginPreselectsSharedAndBatchStartPreservesStoredBot() {
+        val fresh = stopped.copy(editingAccountId = null)
+        assertEquals(PlatformAccountType.SHARED, CommunityAccount("Platform", fresh).initialType)
+        val waiting = fresh.copy(runtime = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN))
+        assertEquals(PlatformAccountType.SHARED, CommunityAccount("Platform", waiting).initialType)
+        assertEquals(R.string.pa_waiting, CommunityAccount("Platform", waiting).status)
+        val configured = waiting.copy(policy = PlatformAccountPolicySnapshot(1, communityDefaults(PlatformAccountType.BOT)))
+        assertEquals(PlatformAccountType.BOT, CommunityAccount("Platform", configured).initialType)
+        val botOnly = fresh.copy(capabilities = PlatformCapabilities(accountTypes = setOf(PlatformAccountType.BOT)))
+        assertEquals(PlatformAccountType.BOT, CommunityAccount("Platform", botOnly).initialType)
+    }
+
+    @Test
+    fun pendingBotSaveBlocksReturnUntilCommitOrFailure() = runBlocking {
+        val guard = CommunityTypeSave()
+        val fresh = CommunityAccount("Platform", stopped.copy(editingAccountId = null))
+        val conflict = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
+        for (result in listOf(conflict, PlatformUiActionResult.Completed)) {
+            val release = CompletableDeferred<Unit>()
+            val pending = async(start = CoroutineStart.UNDISPATCHED) {
+                guard.run {
+                    fresh.saveLoginType(PlatformAccountType.BOT) {
+                        release.await()
+                        result
+                    }
+                }
+            }
+            assertTrue(guard.saving)
+            release.complete(Unit)
+            assertEquals(result, pending.await())
+            assertFalse(guard.saving)
+        }
+        val failure = runCatching { guard.run { error("storage") } }
+        assertTrue(failure.isFailure)
+        assertFalse(guard.saving)
+    }
+
+    @Test
+    fun explicitBotChoiceSurvivesLeavingBeforeBatchStart() = runBlocking {
+        val fresh = CommunityAccount("Platform", stopped.copy(editingAccountId = null))
+        var stored: PlatformAccountSettings? = null
+        val result = fresh.saveLoginType(PlatformAccountType.BOT) {
+            stored = it
+            PlatformUiActionResult.Completed
+        }
+        assertEquals(PlatformUiActionResult.Completed, result)
+        val startup = selectPlatformStartupSettings(fresh.live.supportedAccountTypes, stored) {
+            communityDefaults(PlatformAccountType.SHARED)
+        }
+        assertEquals(PlatformAccountType.BOT, startup?.type)
+    }
+
+    @Test
+    fun failedTypeSavePreservesSelectionAndExistingRules() = runBlocking {
+        val defaults = communityDefaults(PlatformAccountType.SHARED)
+        val previous = defaults.copy(hosting = defaults.hosting.copy(autoReplyEnabled = true))
+        val account = CommunityAccount("Platform", stopped.copy(
+            editingAccountId = null, policy = PlatformAccountPolicySnapshot(3, previous),
+        ))
+        val conflict = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
+        val result = account.saveLoginType(PlatformAccountType.BOT) {
+            assertEquals(previous.copy(type = PlatformAccountType.BOT), it)
+            conflict
+        }
+        assertEquals(conflict, result)
+        assertEquals(PlatformAccountType.SHARED, account.initialType)
+    }
 
     @Test
     fun webLoginRequiresForegroundAndMatchingInstallationInLoginPhase() {

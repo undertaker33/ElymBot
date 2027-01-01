@@ -82,6 +82,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 internal class ElymBotViewModel(val service: ElymBotUiService) : ViewModel() {
+    val communityTypeSave = CommunityTypeSave()
     var issue by mutableStateOf<UiIssue?>(null)
         private set
 
@@ -632,7 +633,11 @@ internal fun ElymBotApp(
         val kind = resolveNavTransitionKind(destination, next, returning = returning, container = container)
         destination = next.copy(transition = kind)
     }
-    val back = { navigate(destination.back(), returning = true) }
+    val back = {
+        if (destination.page != Page.Community || !model.communityTypeSave.saving) {
+            navigate(destination.back(), returning = true)
+        }
+    }
     val canNavigateBack = destination.page != Page.Gallery || destination.backPages.isNotEmpty()
     val backGesture = rememberPageBackGesture(canNavigateBack, reducedMotion) { back() }
 

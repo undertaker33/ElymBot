@@ -19,11 +19,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.elymbot.android.R
 import com.elymbot.android.session.PlatformAccountSettings
-import com.elymbot.android.session.PlatformHostingMode
-import com.elymbot.android.session.PlatformHostingSettings
-import com.elymbot.android.session.platformAccountDefaults
+import com.elymbot.android.session.communityPlatformAccountDefaults
+import com.elymbot.android.session.initialCommunityPlatformAccountType
+import com.elymbot.android.session.switchPlatformAccountType
 import com.elymbot.core.contract.BotSettingsPresenter
 import com.elymbot.core.contract.CommunitySettingsPresenter
 import com.elymbot.core.contract.PlatformLoginException.Reason
@@ -33,6 +35,7 @@ import com.elymbot.core.contract.PlatformAccountType
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.ToolInstallationIdentity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -41,6 +44,8 @@ internal val LocalCommunityAccounts = compositionLocalOf<Map<String, CommunityAc
 
 internal data class CommunityAccount(val name: String, val live: PlatformAccountUiState) {
     val accountId get() = live.accountId ?: live.editingAccountId
+    val initialType get() = (live.policy?.settings?.type ?: initialCommunityPlatformAccountType(live.supportedAccountTypes))
+        ?.takeIf { it in live.supportedAccountTypes }
     val status get() = when (live.runtime.phase) {
         PlatformRuntimePhase.STOPPED -> if (accountId == null) R.string.pa_signed_out else R.string.elym_stopped
         PlatformRuntimePhase.FAILED -> when (live.runtime.failure?.reason) {
@@ -127,9 +132,33 @@ internal fun accountPages(
 }
 
 internal fun communityDefaults(type: PlatformAccountType): PlatformAccountSettings =
-    platformAccountDefaults(type).copy(
-        hosting = PlatformHostingSettings(mode = PlatformHostingMode.ALWAYS, autoReplyEnabled = false),
-    )
+    communityPlatformAccountDefaults(type)
+
+internal class CommunityTypeSave {
+    var saving by mutableStateOf(false)
+        private set
+
+    suspend fun run(save: suspend () -> PlatformUiActionResult): PlatformUiActionResult {
+        check(!saving)
+        saving = true
+        return try {
+            save()
+        } finally {
+            saving = false
+        }
+    }
+}
+
+internal suspend fun CommunityAccount.saveLoginType(
+    choice: PlatformAccountType,
+    save: suspend (PlatformAccountSettings) -> PlatformUiActionResult,
+): PlatformUiActionResult {
+    val settings = live.policy?.settings
+    val next = if (settings == null) communityDefaults(choice)
+        else switchPlatformAccountType(live.supportedAccountTypes, settings, choice)
+            ?: return PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsConflict)
+    return save(next)
+}
 
 internal fun PlatformAccountUiState?.canOpenWebLogin(
     installation: ToolInstallationIdentity,
@@ -149,12 +178,14 @@ internal fun CommunityPlatformPage(
     current: Boolean,
     back: () -> Unit,
 ) {
+    val model: ElymBotViewModel = viewModel { ElymBotViewModel(service) }
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 65.dp).padding(start = 5.dp, end = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), back, enabled = current)
+            RoundAction(R.drawable.elym_back, stringResource(R.string.elym_back), back,
+                enabled = current && !model.communityTypeSave.saving)
             Text(
                 account?.name ?: stringResource(R.string.pa_settings), Modifier.weight(1f).semantics { heading() },
                 color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Bold,
@@ -163,7 +194,7 @@ internal fun CommunityPlatformPage(
         if (session == null || account == null) {
             EmptyMessage(stringResource(R.string.pa_unavailable), R.drawable.elym_platform)
         } else key(service, session, account.live.installation, current) {
-            CommunityAccountControls(service, session, account, current)
+            CommunityAccountControls(service, session, account, current, model)
         }
     }
 }
@@ -175,6 +206,7 @@ private fun CommunityAccountControls(
     session: String,
     account: CommunityAccount,
     current: Boolean,
+    model: ElymBotViewModel,
 ) {
     val live = account.live
     val installation = live.installation
@@ -188,16 +220,19 @@ private fun CommunityAccountControls(
     var failure by remember { mutableStateOf<Int?>(null) }
     var management by remember(identity) { mutableStateOf(false) }
     var confirming by remember(identity) { mutableStateOf(false) }
-    var type by remember(identity, settings?.type) { mutableStateOf(settings?.type) }
-    val enabled = current && !busy && !live.runtime.isShowingStartupProgress() && phase != PlatformRuntimePhase.STOPPING
+    val type = account.initialType
+    val enabled = current && !busy && !model.communityTypeSave.saving &&
+        !live.runtime.isShowingStartupProgress() && phase != PlatformRuntimePhase.STOPPING
 
-    fun act(request: suspend () -> PlatformUiActionResult) {
+    fun act(saveType: Boolean = false, request: suspend () -> PlatformUiActionResult) {
         if (!enabled || busy || !view.isShown) return
         busy = true
         failure = null
-        scope.launch {
+        val operationScope = if (saveType) model.viewModelScope else scope
+        val start = if (saveType) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
+        operationScope.launch(start = start) {
             try {
-                val result = request()
+                val result = if (saveType) model.communityTypeSave.run(request) else request()
                 if (result is PlatformUiActionResult.Rejected) {
                     failure = result.communityError()
                 }
@@ -218,7 +253,7 @@ private fun CommunityAccountControls(
     fun login() {
         val choice = type ?: return
         act {
-            if (settings == null || choice != settings.type) {
+            if (settings == null) {
                 val result = save(communityDefaults(choice))
                 if (result != PlatformUiActionResult.Completed) return@act result
             }
@@ -278,14 +313,16 @@ private fun CommunityAccountControls(
             Section(stringResource(R.string.pa_type)) {
                 live.supportedAccountTypes.sortedBy { it == PlatformAccountType.BOT }.forEach { option ->
                     AccountChoice(stringResource(option.label), type == option, option.icon) {
-                        if (enabled) type = option
+                        if (enabled && settings?.type != option) {
+                            act(saveType = true) { account.saveLoginType(option, ::save) }
+                        }
                     }
                 }
             }
         } else {
             AccountEditor(
                 page = AccountPage.Type, live = live, personas = emptyList(), plugin = id, busy = !enabled,
-                save = { next, _ -> act { save(next) } }, pause = null, bind = {},
+                save = { next, _ -> act(saveType = true) { save(next) } }, pause = null, bind = {},
             )
         }
     }

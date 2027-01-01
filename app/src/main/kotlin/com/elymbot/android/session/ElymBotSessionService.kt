@@ -1,6 +1,8 @@
 package com.elymbot.android.session
 
 import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.BotSettingsUiHandle
+import com.elymbot.core.contract.CommunitySettingsPresenter
 import com.elymbot.core.contract.PlatformLoginException
 import com.elymbot.android.data.AppToolPermissionStore
 import com.elymbot.android.data.AppToolPermissionMatrix
@@ -325,6 +327,38 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+
+/** New community accounts start without automatic replies or public context. */
+internal fun communityPlatformAccountDefaults(type: PlatformAccountType): PlatformAccountSettings =
+    platformAccountDefaults(type).copy(
+        hosting = PlatformHostingSettings(mode = PlatformHostingMode.ALWAYS, autoReplyEnabled = false),
+    )
+
+/** Select only a type actually supported by the community platform. */
+internal fun initialCommunityPlatformAccountType(supported: Set<PlatformAccountType>): PlatformAccountType? = when {
+    PlatformAccountType.SHARED in supported -> PlatformAccountType.SHARED
+    PlatformAccountType.BOT in supported -> PlatformAccountType.BOT
+    else -> null
+}
+
+/** A stored choice is never replaced by a startup default, even if it is no longer supported. */
+internal fun selectPlatformStartupSettings(
+    supported: Set<PlatformAccountType>,
+    saved: PlatformAccountSettings?,
+    defaults: () -> PlatformAccountSettings?,
+): PlatformAccountSettings? {
+    val settings = saved ?: defaults()
+    return settings?.takeIf { it.type in supported }
+}
+
+private fun PlatformPluginHandle.isCommunityPlatform(): Boolean =
+    (this as? BotSettingsUiHandle)?.createSettingsPresenter() is CommunitySettingsPresenter
+
+internal fun platformAccountDefaultsForRuntime(
+    pluginId: String,
+    type: PlatformAccountType,
+    community: Boolean,
+): PlatformAccountSettings = if (community) communityPlatformAccountDefaults(type) else platformAccountDefaultsForPlugin(pluginId, type)
 
 class ElymBotSessionService internal constructor(
     context: Context,
@@ -2832,7 +2866,7 @@ class ElymBotSessionService internal constructor(
                 val currentAccount = verifiedPlatformAccount(installation, handle.state.value)
                     ?: stoppedEditAccount(installation, handle.state.value)
                 if (currentInstallation != installation || currentAccount != account) return@platformAction
-                retirePlatformAccountAuthority(installation, setOfNotNull(currentAccount))
+                retirePlatformAccountAuthority(installation, setOfNotNull(currentAccount), handle.isCommunityPlatform())
                 handle.logout()
                 val loggedOutState = handle.state.value
                 val installationAfterLogout = activePlatformIdentity(pluginId)?.let(::stablePlatformIdentity)
@@ -3222,6 +3256,7 @@ class ElymBotSessionService internal constructor(
                 }
                 return@launch
             }
+            val community = withActiveInboundPlatformHandle(identity) { it.isCommunityPlatform() } ?: return@launch
             state.map { it.phase to it.accountId }.distinctUntilChanged().collect { (phase, observedAccount) ->
                 if (!isInboundPlatformInstanceActive(identity)) return@collect
                 permissionAuthorityLock.withLock {
@@ -3263,7 +3298,7 @@ class ElymBotSessionService internal constructor(
                                 val firstAccount = repository.database.platformRouteDao()
                                     .hasAccountPolicy(stable.pluginId, stable.instanceId) == 0
                                 val initial = if (firstAccount) startup.settings.copy(publicContext = PlatformPublicContext.Restricted)
-                                    else platformAccountDefaultsForPlugin(stable.pluginId, startup.settings.type)
+                                    else platformAccountDefaultsForRuntime(stable.pluginId, startup.settings.type, community)
                                 platformPolicies.save(stable, observedAccount, null, initial)
                             }
                         }
@@ -3523,11 +3558,19 @@ class ElymBotSessionService internal constructor(
             if (current?.settings?.type == PlatformAccountType.BOT) return PlatformAccountType.BOT
             return platformPolicies.save(stable, "", current?.revision, telegramAccountDefaults())?.settings?.type
         }
-        if (stable.pluginId != WECHAT_PLATFORM_ID) return current?.settings?.type
-        if (handle.platformId != WECHAT_PLATFORM_ID || PlatformAccountType.BOT !in handle.capabilities.accountTypes) return null
-        return if (current?.settings?.type == PlatformAccountType.BOT) PlatformAccountType.BOT else {
-            platformPolicies.save(stable, "", current?.revision, platformAccountDefaults(PlatformAccountType.BOT))?.settings?.type
+        if (stable.pluginId == WECHAT_PLATFORM_ID) {
+            if (handle.platformId != WECHAT_PLATFORM_ID || PlatformAccountType.BOT !in handle.capabilities.accountTypes) return null
+            if (current?.settings?.type == PlatformAccountType.BOT) return PlatformAccountType.BOT
+            return platformPolicies.save(stable, "", current?.revision, platformAccountDefaults(PlatformAccountType.BOT))?.settings?.type
         }
+        val supported = handle.capabilities.accountTypes
+        val initial = selectPlatformStartupSettings(supported, current?.settings) {
+            if (handle.isCommunityPlatform()) {
+                initialCommunityPlatformAccountType(supported)?.let(::communityPlatformAccountDefaults)
+            } else null
+        } ?: return null
+        if (current != null) return initial.type
+        return platformPolicies.save(stable, "", null, initial)?.settings?.type
     }
 
     private fun supportsPlatformAccountPause(pluginId: String): Boolean =
@@ -3798,7 +3841,7 @@ class ElymBotSessionService internal constructor(
                     val replaced = try {
                         replaceVerifiedPlatformConfiguration(oldAccount,
                             verify = { verified.verifyConfiguration(key, value) },
-                            retire = { retirePlatformAccountAuthority(installation, it) },
+                            retire = { retirePlatformAccountAuthority(installation, it, platform.isCommunityPlatform()) },
                             commit = { verified.updateVerifiedConfiguration(key, value, it) },
                         )
                     } finally { verified.discardVerifiedConfiguration() }
@@ -3822,7 +3865,11 @@ class ElymBotSessionService internal constructor(
     }
 
     /** Complete durable retirement before a verified credential can change the account. */
-    private suspend fun retirePlatformAccountAuthority(installation: ToolInstallationIdentity, accounts: Set<String>) {
+    private suspend fun retirePlatformAccountAuthority(
+        installation: ToolInstallationIdentity,
+        accounts: Set<String>,
+        community: Boolean,
+    ) {
         invalidatePermissionAuthority(installation.pluginId)
         verifiedPlatformAccounts.remove(installation.pluginId)
         verifiedPlatformOwners.remove(installation.pluginId)
@@ -3838,7 +3885,7 @@ class ElymBotSessionService internal constructor(
             platformPolicies.read(installation, account)?.let { current ->
                 checkNotNull(platformPolicies.save(
                     installation, account, current.revision,
-                    platformAccountDefaultsForPlugin(installation.pluginId, current.settings.type),
+                    platformAccountDefaultsForRuntime(installation.pluginId, current.settings.type, community),
                 ))
             }
             if (supportsPlatformAccountPause(installation.pluginId)) {
@@ -3988,7 +4035,7 @@ class ElymBotSessionService internal constructor(
                 if (accountId != null) {
                     val startup = platformPolicies.read(installation, "")
                     val next = startup?.settings?.copy(type = result.settings.type)
-                        ?: platformAccountDefaultsForPlugin(installation.pluginId, result.settings.type)
+                        ?: platformAccountDefaultsForRuntime(installation.pluginId, result.settings.type, handle.isCommunityPlatform())
                     if (startup?.settings != next) {
                         platformPolicies.save(installation, "", startup?.revision, next) ?: return@withTransaction false
                     }
