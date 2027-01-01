@@ -13,6 +13,20 @@ import org.junit.Test
 
 class PlatformUiLogicTest {
     @Test
+    fun batchStartReportsMissingAccountTypeOnlyForCommunityAndQq() {
+        fun label(id: String, action: PlatformBatchAction = PlatformBatchAction.Start) =
+            PlatformBatchActionOutcome.Failed(id, PlatformUiFailure.InvalidBinding)
+                .batchFailureLabel(action, setOf("community"))
+
+        assertEquals(R.string.qq_type_required, label("community"))
+        assertEquals(R.string.qq_type_required, label(QqPluginId))
+        assertEquals(R.string.wx_rejected, label(WechatPluginId))
+        assertEquals(R.string.elym_qq_invalid_binding, label("other"))
+        assertEquals(R.string.elym_qq_invalid_binding, label(QqPluginId, PlatformBatchAction.Stop))
+        assertEquals(R.string.elym_qq_invalid_binding, PlatformUiFailure.InvalidBinding.label)
+    }
+
+    @Test
     fun webPluginHasALocalizedNameWithoutRenamingToolsOrUnknownPlugins() {
         assertEquals(R.string.elym_plugin_web_search, pluginNameResource("web-search"))
         assertEquals(null, pluginNameResource("web_search"))

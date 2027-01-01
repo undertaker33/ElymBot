@@ -524,6 +524,17 @@ private fun PlatformSplitLaunchFab(
     }
 }
 
+internal fun PlatformBatchActionOutcome.Failed.batchFailureLabel(
+    action: PlatformBatchAction,
+    communityIds: Set<String>,
+): Int = when {
+    pluginId == null -> R.string.elym_unavailable
+    pluginId == WechatPluginId -> reason.wechatLabel
+    action == PlatformBatchAction.Start && reason == PlatformUiFailure.InvalidBinding &&
+        (pluginId == QqPluginId || pluginId in communityIds) -> R.string.qq_type_required
+    else -> reason.label
+}
+
 @Composable
 internal fun PlatformBatchFeedbackBanner(
     result: PlatformBatchActionResult?,
@@ -546,17 +557,7 @@ internal fun PlatformBatchFeedbackBanner(
                     add(stringResource(res, name) to false)
                 }
                 is PlatformBatchActionOutcome.Failed -> {
-                    val reason = stringResource(
-                        if (outcome.pluginId == QqPluginId && result.action == PlatformBatchAction.Start &&
-                            outcome.reason == PlatformUiFailure.InvalidBinding
-                        ) {
-                            R.string.qq_type_required
-                        } else when (outcome.pluginId) {
-                            null -> R.string.elym_unavailable
-                            WechatPluginId -> outcome.reason.wechatLabel
-                            else -> outcome.reason.label
-                        },
-                    )
+                    val reason = stringResource(outcome.batchFailureLabel(result.action, LocalCommunityAccounts.current.keys))
                     val text = if (outcome.pluginId != null) {
                         stringResource(R.string.elym_platform_batch_failed, platformDisplayName(outcome.pluginId), reason)
                     } else {
