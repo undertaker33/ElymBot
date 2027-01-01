@@ -14,6 +14,21 @@ import org.junit.Test
 
 class PluginUpdateAvailabilityTest {
     @Test
+    fun activePlatformFactSurvivesUpdateProjection() {
+        val ordinary = plugin(version = "1.0.0").copy(pluginId = "ordinary-plugin")
+        val platform = plugin(version = "1.0.0").copy(isActivePlatform = true)
+        val result = findAvailablePluginUpdates(
+            listOf(platform, ordinary),
+            listOf(release(version = "1.1.0")),
+            trustConfigurationReady = true,
+        )
+
+        assertTrue(result[0].isActivePlatform)
+        assertFalse(result[1].isActivePlatform)
+        assertEquals(reference(version = "1.1.0"), result[0].availableUpdate)
+    }
+
+    @Test
     fun onlySameTrustedCompatibleIdentityWithNewerVersionIsAvailable() {
         val installed = listOf(plugin(version = "1.9"))
         val releases = listOf(

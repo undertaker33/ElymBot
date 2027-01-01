@@ -539,6 +539,7 @@ data class InstalledPluginSummary(
     val availability: PluginRuntimeAvailability,
     val cleanupPending: Boolean,
     val availableUpdate: PluginReleaseReference? = null,
+    val isActivePlatform: Boolean = false,
 )
 
 data class PluginManagementState(

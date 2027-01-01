@@ -13,6 +13,24 @@ import org.junit.Test
 
 class PlatformUiLogicTest {
     @Test
+    fun personaActivationRequiresAnInstalledPlatformAndNoMainSession() {
+        val tool = InstalledPluginSummary(
+            "example", "publisher", "1", enabled = true,
+            availability = PluginRuntimeAvailability.Active, cleanupPending = false,
+        )
+        val platform = tool.copy(isActivePlatform = true)
+        assertTrue(needsPlatformPersona(null, listOf(platform)))
+        assertFalse(needsPlatformPersona("main", listOf(platform)))
+        assertFalse(needsPlatformPersona(null, listOf(tool)))
+        assertFalse(needsPlatformPersona(null, emptyList()))
+        for (id in listOf(QqPluginId, WechatPluginId, BotPluginId, QrBotPluginId)) {
+            val legacy = tool.copy(pluginId = id, enabled = false, availability = PluginRuntimeAvailability.Disabled)
+            assertTrue(needsPlatformPersona(null, listOf(legacy)))
+            assertFalse(needsPlatformPersona("main", listOf(legacy)))
+        }
+    }
+
+    @Test
     fun batchStartReportsMissingAccountTypeOnlyForCommunityAndQq() {
         fun label(id: String, action: PlatformBatchAction = PlatformBatchAction.Start) =
             PlatformBatchActionOutcome.Failed(id, PlatformUiFailure.InvalidBinding)

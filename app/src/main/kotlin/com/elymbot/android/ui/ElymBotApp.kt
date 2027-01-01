@@ -81,6 +81,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+internal fun needsPlatformPersona(mainId: String?, installed: List<InstalledPluginSummary>): Boolean =
+    mainId == null && installed.any {
+        it.isActivePlatform || it.pluginId in setOf(QqPluginId, WechatPluginId, BotPluginId, QrBotPluginId)
+    }
+
 internal class ElymBotViewModel(val service: ElymBotUiService) : ViewModel() {
     val communityTypeSave = CommunityTypeSave()
     var issue by mutableStateOf<UiIssue?>(null)
@@ -513,8 +518,7 @@ internal fun ElymBotApp(
     val tasksAvailable by tasksAvailability.collectAsStateWithLifecycle(false)
     val appUpdate by service.appUpdate.collectAsStateWithLifecycle(AppUpdateState())
     val pluginManagement by service.pluginManagement.collectAsStateWithLifecycle(initialValue = null)
-    val platformInstalledWithoutMain = mainId == null &&
-        pluginManagement?.installed?.any { it.pluginId in setOf(QqPluginId, WechatPluginId, BotPluginId, QrBotPluginId) } == true
+    val platformInstalledWithoutMain = needsPlatformPersona(mainId, pluginManagement?.installed.orEmpty())
     val selectedLaunchPlatformIds by service.selectedLaunchPlatformIds.collectAsStateWithLifecycle(emptySet())
     val platformState by key(service, mainId) {
         val updates = remember { mainId?.let(service::platformConnections) ?: flowOf<PlatformConnectionsState?>(null) }

@@ -299,6 +299,8 @@ internal class AppHostManagementUiService(
                 enabled = status.enabled,
                 availability = status.availability.toUiAvailability(),
                 cleanupPending = status.cleanupPending,
+                isActivePlatform = status.availability == PluginInstanceAvailability.ACTIVE &&
+                    runtimeManager.isPlatformInstallation(status.installationIdentity),
             )
         }
         val snapshot = synchronized(stateLock) { directorySnapshot }
