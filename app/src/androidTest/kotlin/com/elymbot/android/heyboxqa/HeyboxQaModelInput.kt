@@ -17,7 +17,11 @@ import org.json.JSONObject
 internal class HeyboxQaModelInput private constructor(private val baseUrl: String, private val token: String) {
     override fun toString() = "HeyboxQaModelInput(redacted)"
 
-    suspend fun <T> withModel(ui: ElymBotUiService, block: suspend () -> T): T {
+    suspend fun <T> withModel(
+        ui: ElymBotUiService,
+        onCleanupFailure: () -> Unit = { error("QA model cleanup failed") },
+        block: suspend () -> T,
+    ): T {
         val previous = ui.models.first()
         check(previous.services.isEmpty() && previous.text == null && previous.vision == null) {
             "The isolated QA app must have no model configuration"
@@ -37,7 +41,11 @@ internal class HeyboxQaModelInput private constructor(private val baseUrl: Strin
         } finally {
             withContext(NonCancellable) {
                 // Deleting this service also removes only its own assignments.
-                ui.deleteModelService(id)
+                try {
+                    ui.deleteModelService(id)
+                } catch (_: Throwable) {
+                    onCleanupFailure()
+                }
             }
         }
     }

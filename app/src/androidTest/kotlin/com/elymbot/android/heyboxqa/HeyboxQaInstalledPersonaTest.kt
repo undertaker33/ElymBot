@@ -77,19 +77,25 @@ class HeyboxQaInstalledPersonaTest {
                         try {
                             HeyboxQaModelInput.discard(context)
                         } catch (_: Throwable) {
-                            fail(Phase.CLEANUP)
+                            progress.cleanup.add(CleanupPhase.INPUT)
                         }
                     }
                 }
+                if (progress.cleanup.isNotEmpty()) fail(Phase.CLEANUP)
                 log(Phase.READ_COMPLETE)
             }
         } catch (failure: QaFailure) {
-            log(failure.phase)
-            throw AssertionError("HEYBOX_QA_${failure.phase.name}")
+            reportFailure(failure.phase, progress)
         } catch (_: Throwable) {
-            log(progress.phase)
-            throw AssertionError("HEYBOX_QA_${progress.phase.name}")
+            reportFailure(progress.phase, progress)
         }
+    }
+
+    private fun reportFailure(phase: Phase, progress: Progress): Nothing {
+        log(phase)
+        progress.cleanup.forEach { Log.i(TAG, "CLEANUP_${it.name}") }
+        val cleanup = progress.cleanup.joinToString("_") { it.name }
+        throw AssertionError("HEYBOX_QA_${phase.name}" + if (cleanup.isEmpty()) "" else "_CLEANUP_$cleanup")
     }
 
     private data class Ready(
@@ -225,13 +231,14 @@ class HeyboxQaInstalledPersonaTest {
     ) {
         progress.phase = Phase.PERMISSIONS
         val rollback = HeyboxQaPermissionRollback.create(context, ui)
+        val repository = (context.applicationContext as? ElymBotApplication)?.heyboxQaRepository() ?: fail(Phase.APPLICATION)
         progress.phase = Phase.MODEL_INPUT
         val input = HeyboxQaModelInput.consume(context)
         var failure: QaFailure? = null
         var sessionId: String? = null
         progress.phase = Phase.MODEL_SETUP
         try {
-            input.withModel(ui) {
+            input.withModel(ui, onCleanupFailure = { progress.cleanup.add(CleanupPhase.MODEL) }) {
                 try {
                     progress.phase = Phase.PERMISSIONS
                     val scope = ToolPermissionAccountScope(PLUGIN, ready.account.installationId, ready.account.accountId)
@@ -252,7 +259,8 @@ class HeyboxQaInstalledPersonaTest {
                     ) fail(Phase.PERMISSIONS)
 
                     progress.phase = Phase.SESSION_CREATE
-                    val existing = ui.sessions(ready.personaId).first().map { it.id }.toSet() + ready.mainId
+                    // The UI summary omits unnamed drafts. Read all dedicated IDs directly.
+                    val existing = repository.database.conversationDao().getAllDedicated().map { it.id }.toSet() + ready.mainId
                     withContext(NonCancellable) {
                         try {
                             val candidate = ui.newSession(ready.personaId)
@@ -263,8 +271,9 @@ class HeyboxQaInstalledPersonaTest {
                         }
                     }
                     val created = sessionId ?: fail(Phase.SESSION_CREATE)
-                    if (created == ready.mainId || ui.resolveSessionOwner(created) != ready.personaId ||
-                        ui.sessions(ready.personaId).first().none { it.id == created }
+                    val record = repository.localQaRecord(created, ready.personaId) ?: fail(Phase.SESSION_CREATE)
+                    if (record.title != null || record.nextTurnSequence != 1L ||
+                        ui.resolveSessionOwner(created) != ready.personaId
                     ) fail(Phase.SESSION_CREATE)
                     val empty = ui.conversation(created).first()
                     if (empty.messages.isNotEmpty() || empty.readOnly || empty.platformChannelId != null ||
@@ -291,37 +300,22 @@ class HeyboxQaInstalledPersonaTest {
                         try {
                             rollback.restore()
                         } catch (_: Throwable) {
-                            failure = QaFailure(Phase.CLEANUP)
+                            progress.cleanup.add(CleanupPhase.PERMISSIONS)
                         }
                         sessionId?.let { created ->
                             try {
                                 withTimeout(CLEANUP_TIMEOUT) {
-                                    if (ui.resolveSessionOwner(created) != ready.personaId ||
-                                        ui.sessions(ready.personaId).first().none { it.id == created }
-                                    ) fail(Phase.CLEANUP)
-                                    ui.stop(created)
-                                    ui.conversation(created).first { !it.generating && !it.compacting }
-                                    try {
-                                        ui.deleteSessions(ready.personaId, setOf(created))
-                                    } catch (_: Throwable) {
-                                        if (ui.sessions(ready.personaId).first().any { it.id == created }) fail(Phase.CLEANUP)
-                                    }
-                                    if (ui.sessions(ready.personaId).first().any { it.id == created }) fail(Phase.CLEANUP)
-                                    JsonlSessionHistoryStore(File(context.filesDir, "session-history")).deleteSession(created)
-                                    ToolResultFileStore(context.filesDir, sessionExists = { false },
-                                        trustedDataDirectory = context.applicationInfo.dataDir?.let(::File))
-                                        .withDeletedSessions { Unit to listOf(created) }
+                                    cleanupSession(context, ui, repository, ready, created, progress)
                                 }
                             } catch (_: Throwable) {
-                                failure = QaFailure(Phase.CLEANUP)
+                                progress.cleanup.add(CleanupPhase.SESSION_DELETE)
                             }
                         }
                     }
                 }
             }
         } catch (caught: Throwable) {
-            if (progress.phase == Phase.CLEANUP) failure = QaFailure(Phase.CLEANUP)
-            else if (failure == null) failure = caught as? QaFailure ?: QaFailure(progress.phase)
+            if (failure == null) failure = caught as? QaFailure ?: QaFailure(progress.phase)
         }
         progress.phase = Phase.VERIFY_RESTORED
         try {
@@ -340,9 +334,54 @@ class HeyboxQaInstalledPersonaTest {
                 }
             }
         } catch (_: Throwable) {
-            if (failure?.phase != Phase.CLEANUP) failure = QaFailure(Phase.VERIFY_RESTORED)
+            progress.cleanup.add(CleanupPhase.VERIFY_RESTORED)
         }
         failure?.let { throw it }
+        if (progress.cleanup.isNotEmpty()) fail(Phase.CLEANUP)
+    }
+
+    private suspend fun cleanupSession(
+        context: Context,
+        ui: ElymBotUiService,
+        repository: com.elymbot.android.data.ElymBotDataRepository,
+        ready: Ready,
+        created: String,
+        progress: Progress,
+    ) {
+        try {
+            if (repository.localQaRecord(created, ready.personaId) == null ||
+                ui.resolveSessionOwner(created) != ready.personaId
+            ) error("QA ownership changed")
+        } catch (_: Throwable) {
+            progress.cleanup.add(CleanupPhase.SESSION_OWNERSHIP)
+            return
+        }
+        try {
+            ui.stop(created)
+            ui.conversation(created).first { !it.generating && !it.compacting }
+        } catch (_: Throwable) {
+            progress.cleanup.add(CleanupPhase.SESSION_STOP)
+            return
+        }
+        try {
+            ui.deleteSessions(ready.personaId, setOf(created))
+        } catch (_: Throwable) {
+            progress.cleanup.add(CleanupPhase.SESSION_DELETE)
+        }
+        try {
+            if (repository.database.conversationDao().get(created) != null) error("QA session remains")
+        } catch (_: Throwable) {
+            progress.cleanup.add(CleanupPhase.SESSION_VERIFY)
+            return
+        }
+        try {
+            JsonlSessionHistoryStore(File(context.filesDir, "session-history")).deleteSession(created)
+            ToolResultFileStore(context.filesDir, sessionExists = { false },
+                trustedDataDirectory = context.applicationInfo.dataDir?.let(::File))
+                .withDeletedSessions { Unit to listOf(created) }
+        } catch (_: Throwable) {
+            progress.cleanup.add(CleanupPhase.SESSION_FILES)
+        }
     }
 
     private fun applicationContext(): Context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -359,7 +398,12 @@ class HeyboxQaInstalledPersonaTest {
         TURN, TRACE, CLEANUP, VERIFY_RESTORED, READY, READ_COMPLETE,
     }
 
-    private class Progress(var phase: Phase = Phase.ARGUMENTS)
+    private enum class CleanupPhase {
+        INPUT, MODEL, PERMISSIONS, SESSION_OWNERSHIP, SESSION_STOP, SESSION_DELETE, SESSION_VERIFY, SESSION_FILES,
+        VERIFY_RESTORED,
+    }
+
+    private class Progress(var phase: Phase = Phase.ARGUMENTS, val cleanup: MutableSet<CleanupPhase> = linkedSetOf())
     private class QaFailure(val phase: Phase) : RuntimeException()
     private fun fail(phase: Phase): Nothing = throw QaFailure(phase)
     private fun log(phase: Phase) { Log.i(TAG, phase.name) }
