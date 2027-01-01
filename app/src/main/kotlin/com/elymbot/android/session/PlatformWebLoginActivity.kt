@@ -1,19 +1,20 @@
 package com.elymbot.android.session
 
-import android.app.Activity
 import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.webkit.WebView
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import com.elymbot.android.R
-import android.webkit.WebView
 
 /** Shows only the host-owned official page while the user completes login or verification. */
-class PlatformWebLoginActivity : Activity() {
+class PlatformWebLoginActivity : ComponentActivity() {
     private var token: String? = null
     private var web: WebView? = null
     private lateinit var done: Button
@@ -27,6 +28,7 @@ class PlatformWebLoginActivity : Activity() {
             return
         }
         web = view
+        onBackPressedDispatcher.addCallback(this) { complete(false) }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.setOnApplyWindowInsetsListener { target, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
@@ -75,9 +77,6 @@ class PlatformWebLoginActivity : Activity() {
         web?.onPause()
         super.onStop()
     }
-
-    @Deprecated("Platform back navigation")
-    override fun onBackPressed() = complete(false)
 
     private fun complete(completed: Boolean) {
         PlatformWebWorkerState.worker?.finishLogin(token, completed)

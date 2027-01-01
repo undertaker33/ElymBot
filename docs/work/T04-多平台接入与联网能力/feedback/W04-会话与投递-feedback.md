@@ -297,3 +297,5 @@ QQ 绑定时即可确定私聊目标。通用平台由已绑定用户的合规�
 - 自动回复校验总开关、时段、白名单或同楼共用的开放回复上限。主动开楼不扣次数，自动答复从第一次计数。未知投递结果保留占用，不能当作失败后自动重发。
 - 将运行实例认领与网页操作分开。最终提交前遇到授权锁占用时先释放网页，再有界等待和复核，明确提交后不重试。[并发检查](../../../../app/src/test/kotlin/com/elymbot/android/session/CommunityDispatchBarrierTest.kt)与[宿主入站用例](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/T04PlatformHostTest.kt)分别覆盖权限变化与同一条发言的竞争。
 - 复审核对了获取锁的顺序、等待后重新授权、楼内上下文晋升和父评论定位。`:app:testDebugUnitTest` 本轮 447 项通过，无跳过，包括两项 `CommunityDispatchBarrierTest` 和楼层可见性回归。
+- Android 15 模拟器复验私有窗口绘制及释放，另运行 `T04PlatformHostTest` 的上下文晋升、同楼延续及人工回复不触发三项合成用例，全部通过。未连接真实对话账号。
+- 全量 Android Lint 在网页登录页发现 `GestureBackNavigation`。改用 AndroidX 生命周期感知的返回分发，返回键和完成的系统返回手势与「取消」均进入原取消路径，保留本人点击完成的登录校验、专用进程和安全窗口。独立静态复核通过。

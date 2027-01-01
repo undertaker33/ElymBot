@@ -105,7 +105,7 @@ class T03SettingsRoutesUiTest {
     val compose = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun taskCenterReturnsToFilteredSettings() {
+    fun taskCenterOpensFromSearchAndReturnsToSettings() {
         val base = createSyntheticUiService(MutableStateFlow(AppGuideState(AppGuideStatus.Ready, ProbeStatus.Supported)))
         setAppContent(
             service = object : ElymBotUiService by base {
@@ -121,13 +121,17 @@ class T03SettingsRoutesUiTest {
         compose.onNodeWithContentDescription(search).performClick()
         compose.onNode(hasContentDescription(search) and hasSetTextAction()).performTextInput(title)
         val row = hasText(title) and hasClickAction() and !hasSetTextAction()
+        val about = hasText(label(R.string.elym_about)) and hasClickAction() and !hasSetTextAction()
+        compose.onNode(about).assertDoesNotExist()
         compose.onNode(row).performClick()
         waitForHeading(R.string.tc_center)
         compose.onNodeWithText(label(R.string.elym_plugins_discover)).assertExists()
         compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
         waitForHeading(R.string.elym_settings)
-        compose.onNode(row).assertIsDisplayed()
-        compose.onNode(hasSetTextAction() and hasText(title)).assertExists()
+        // PrimaryPage closes search when the page stops being current.
+        compose.onNode(hasContentDescription(search) and hasSetTextAction()).assertDoesNotExist()
+        compose.onNode(about).assertExists()
+        compose.onNode(row).performScrollTo().assertIsDisplayed()
     }
 
     @Test
