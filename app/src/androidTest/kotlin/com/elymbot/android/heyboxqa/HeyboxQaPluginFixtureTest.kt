@@ -42,10 +42,8 @@ import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.android.session.PlatformAccountPolicySnapshot
 import com.elymbot.android.ui.CommunityAccount
 import com.elymbot.android.ui.CommunityPlatformPage
-import com.elymbot.android.ui.ChatToolTraceState
 import com.elymbot.android.ui.ElymBotTheme
 import com.elymbot.android.ui.ElymBotUiService
-import com.elymbot.android.ui.MessageStatus
 import com.elymbot.android.ui.PersonaCard
 import com.elymbot.android.ui.PlatformAccountUiState
 import com.elymbot.android.ui.PlatformUiActionResult
@@ -196,7 +194,7 @@ class HeyboxQaPluginFixtureTest {
             val rollback = requireNotNull(fixture.permissionRollback)
             withManualLogin(fixture) { snapshot ->
                 val scope = ToolPermissionAccountScope(PLUGIN_ID, snapshot.installationId, snapshot.accountId)
-                val keys = READ_TOOLS.map { ToolPermissionKey(it, ToolPermissionSource.APP_MAIN, scope) }
+                val keys = HeyboxQaReadMode.SEARCH.tools.map { ToolPermissionKey(it, ToolPermissionSource.APP_MAIN, scope) }
                 try {
                     // Only the two account-bound reads may be used by this fresh app's main session.
                     AppToolPermissionMatrix.builtInCatalog().filter {
@@ -224,7 +222,7 @@ class HeyboxQaPluginFixtureTest {
                             // This is the only submitted message. The proxy enforces the same fixed input and tool allowlist.
                             withTimeout(READ_TIMEOUT_MS) {
                                 signal(StageSignal.READ_TURN_STARTED)
-                                ui.send(fixture.mainId, READ_PROMPT, null)
+                                ui.send(fixture.mainId, HeyboxQaReadMode.SEARCH.prompt, null)
                                 awaitReadTrace(ui, fixture.mainId)
                             }
                         } finally {
@@ -374,36 +372,8 @@ class HeyboxQaPluginFixtureTest {
         Log.i(TAG, stage.name)
     }
 
-    private suspend fun awaitReadTrace(ui: ElymBotUiService, mainId: String) {
-        ui.conversation(mainId).first { conversation ->
-            val messages = conversation.messages
-            val users = messages.filter { !it.assistant && !it.localReceipt && it.toolTrace == null }
-            check(users.size <= 1 && users.all { it.text == READ_PROMPT }) { "Unexpected QA user input" }
-            check(conversation.issue == null && messages.none {
-                it.status == MessageStatus.Stopped || it.status == MessageStatus.Interrupted
-            }) { "The QA read turn failed or stopped" }
-            check(conversation.platformChannelId == null && conversation.detachedDeliveryReceipts.isEmpty() &&
-                messages.all { message -> message.deliveryTargets.all { it.kind == "APP_TRANSCRIPT" } } &&
-                conversation.pendingDeliveries.all { it.kind == "APP_TRANSCRIPT" }
-            ) { "The QA reply must remain in the App transcript" }
-            val traces = messages.mapNotNull { it.toolTrace }
-            check(traces.size <= 1 && traces.none { it.state == ChatToolTraceState.Failed }) {
-                "The QA tool trace failed or contains multiple executions"
-            }
-            val trace = traces.singleOrNull()
-            val answered = messages.any { it.assistant && it.toolTrace == null && it.text.isNotBlank() }
-            if (trace == null || conversation.generating || trace.state != ChatToolTraceState.Succeeded || !answered) false
-            else {
-                val steps = trace.steps
-                val names = steps.map { it.toolName }
-                check(steps.all { it.state == ChatToolTraceState.Succeeded } && names.firstOrNull() == "ToolQuery" &&
-                    names.lastOrNull() == "reply" &&
-                    names.filterNot { it == "ToolQuery" } == listOf("heybox_search", "heybox_read", "reply")
-                ) { "The QA turn did not follow the permitted query, search and read sequence" }
-                users.size == 1
-            }
-        }
-    }
+    private suspend fun awaitReadTrace(ui: ElymBotUiService, mainId: String) =
+        awaitHeyboxQaReadTrace(ui, mainId, HeyboxQaReadMode.SEARCH)
 
     private data class Fixture(
         val context: Context, val ui: ElymBotUiService, val mainId: String,
@@ -585,8 +555,6 @@ class HeyboxQaPluginFixtureTest {
         const val MANUAL_LOGIN_TIMEOUT_MS = 10 * 60 * 1000L
         const val READ_TIMEOUT_MS = 5 * 60 * 1000L
         const val CLEANUP_TIMEOUT_MS = 60_000L
-        const val READ_PROMPT = "请用小黑盒搜索星露谷物语，从本轮候选中选一篇有图片的公开帖子，阅读正文、图片和评论，用中文概述并附原帖链接。只读，不要评论、回复他人、发帖或创建任务。"
-        val READ_TOOLS = listOf("heybox_search", "heybox_read")
         val SHA256 = Regex("[A-F0-9]{64}")
     }
 }

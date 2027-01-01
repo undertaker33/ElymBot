@@ -20,24 +20,32 @@ internal class HeyboxQaPermissionRollback private constructor(
     private val permissions: MutableStateFlow<Map<ToolPermissionKey, ToolPermissionLevel>>,
     private val encode: (ToolPermissionKey) -> String,
 ) {
-    private val owned = linkedSetOf<ToolPermissionKey>()
+    private val owned = linkedMapOf<ToolPermissionKey, ToolPermissionLevel?>()
 
     /** Call before each host write, including writes that might fail after persisting. */
-    fun own(key: ToolPermissionKey) {
-        owned += key
+    fun own(key: ToolPermissionKey, level: ToolPermissionLevel? = null) {
+        check(key !in owned) { "Duplicate QA permission" }
+        owned[key] = level
     }
 
     suspend fun restore() = withContext(NonCancellable + Dispatchers.IO) {
         mutex.withLock {
             if (owned.isEmpty()) return@withLock
-            try {
-                val edit = preferences.edit()
-                owned.forEach { edit.remove(encode(it)) }
-                check(edit.commit()) { "QA permission persistence cleanup failed" }
-            } finally {
-                // Preserve all keys outside this run, including concurrent changes.
-                permissions.value = permissions.value - owned
+            val current = permissions.value
+            val removable = owned.filter { (key, expected) ->
+                val stored = preferences.getString(encode(key), null)
+                expected == null || ((stored == null || stored == expected.name) &&
+                    (current[key] == null || current[key] == expected))
+            }.keys
+            val edit = preferences.edit()
+            removable.forEach { edit.remove(encode(it)) }
+            if (!edit.commit()) {
+                permissions.value = current + removable.associateWith { ToolPermissionLevel.DENY }
+                error("QA permission persistence cleanup failed")
             }
+            permissions.value = current - removable
+            check(removable.size == owned.size) { "QA permission changed during cleanup" }
+            owned.clear()
         }
     }
 

@@ -10,6 +10,7 @@ import java.util.UUID
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 /** A one-use, app-private input for the isolated QA proxy. Never contains an upstream credential. */
@@ -22,18 +23,21 @@ internal class HeyboxQaModelInput private constructor(private val baseUrl: Strin
             "The isolated QA app must have no model configuration"
         }
         val id = "t04-45-qa-${UUID.randomUUID()}"
+        val choice = ModelChoice(id, MODEL)
         try {
             ui.saveModelService(ModelServiceDraft(id = id, provider = "QA proxy", name = "T04.45 QA",
                 baseUrl = baseUrl, apiKey = token, modelId = MODEL))
-            ui.setModel(ModelRole.Text, ModelChoice(id, MODEL))
+            val staged = withTimeout(15_000) { ui.models.first { model -> model.services.any { it.id == id } } }
+            check(staged.text == null && staged.vision == null && staged.services.all { it.id == id }) {
+                "The QA model configuration changed"
+            }
+            ui.setModel(ModelRole.Text, choice)
+            withTimeout(15_000) { ui.models.first { it.text == choice } }
             return block()
         } finally {
             withContext(NonCancellable) {
-                try {
-                    ui.setModel(ModelRole.Text, null)
-                } finally {
-                    ui.deleteModelService(id)
-                }
+                // Deleting this service also removes only its own assignments.
+                ui.deleteModelService(id)
             }
         }
     }
@@ -43,6 +47,15 @@ internal class HeyboxQaModelInput private constructor(private val baseUrl: Strin
         private const val MAX_BYTES = 1024
         private val URL = Regex("http://127[.]0[.]0[.]1:([1-9][0-9]{3,4})/v1")
         private val TOKEN = Regex("qa_[A-Za-z0-9_-]{43,100}")
+
+        /** Removes the reserved input if a selected QA read fails before consuming it. */
+        fun discard(context: Context) {
+            val parent = File(context.filesDir.canonicalFile, "t04-45-heybox-qa")
+            val file = File(parent, "model-proxy.json")
+            check(parent.canonicalFile == parent && file.canonicalFile == file) { "Invalid QA input path" }
+            if (file.exists()) check(file.isFile && file.delete()) { "QA input cleanup failed" }
+            parent.delete()
+        }
 
         fun consume(context: Context): HeyboxQaModelInput {
             val parent = File(context.filesDir.canonicalFile, "t04-45-heybox-qa")
