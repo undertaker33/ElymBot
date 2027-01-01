@@ -742,3 +742,31 @@ APK 的 `BuildConfig.RELEASE_CHANNEL` 和 sidecar 均为 `alpha`。内置根 DER
 - GitHub `release-index` 提交 `e82a6390033fb1956c15500f1664836e9bdc2907` 与 Gitee `main` 提交 `35fbe81298ceb0302a7c88e0c65a3a9074450952` 已推送，两端 Git blob 一致。两端正式签署结果与候选相同。索引将 Alpha 更新为 `0.4.0-alpha.5`、版本码 13，插件目录保留原 18 条并新增 `qq-official`，Stable 未变。
 - GitHub 固定 Raw 与对应提交 Raw、Gitee 固定 Raw 与对应提交 Raw 四个地址均匿名返回 HTTP 200，未添加破坏缓存的查询参数。每份均为 37,197 bytes，SHA-256 均为 `3da52bdee7ceda5a618d42edaa82d1d2374b65957b93e0bab78820114b61fed9`，四份均通过应用内置公开根 DER 验签。
 - 本次索引核验不包含设备安装或 OTA 验收，详见上方未覆盖范围。
+
+## 2027-01-01 Alpha.6 本地候选核验
+
+### 基线与范围
+
+- 分支 `T04-多平台接入与联网能力`。契约 `59f3dc6`、小黑盒与任务中心集成 `65c5cd6`、版本和说明 `f955da6`。正式 APK 基线 `84285f8`，最后一次改动为网页登录页返回手势、设置页仪器预期与验证记录。插件沿用 `f955da6` 构建并通过设备验签的原制品，之后插件、Core 和打包输入未变。保留本地未跟踪的 Gradle 环境配置，未纳入提交。
+- 运行 `./gradlew.bat --offline --no-daemon "-Pkotlin.compiler.execution.strategy=in-process" "-PelymbotReleaseChannel=alpha" :app:assembleRelease :app:lintVitalRelease`。两个插件使用各自的 [小黑盒](../../../../plugins/heybox/package-plugin.ps1) 和[定时任务](../../../../plugins/scheduled-tasks/package-plugin.ps1)脚本，版本 `0.4.0-alpha.6`，独立打包签名。未在基础 APK 中植入插件或测试信任配置。
+- [更新日志](../../../../updates/alpha/v0.4.0-alpha.6/CHANGELOG.md)列出本次三个附件。用户授权限于本地制品。本次未创建标签、Release 或 PR，未写入线上索引。
+
+### 已核验制品
+
+| 文件 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `ElymBot-v0.4.0-alpha.6.apk` | 16,666,941 | `39F66EB6B91CE66B8194FF76E0F1FC191E66CA4D066BB652F7CEF83BA3E19D51` |
+| `heybox-0.4.0-alpha.6.elymbot-plugin` | 1,816,951 | `24140516FB94480EB9AC9435BDF2909365DD61BAD3C21DC0A6FD74F684D062EE` |
+| `scheduled-tasks-0.4.0-alpha.6.elymbot-plugin` | 314,936 | `A833FD72586DBCD944A16D827EEE3C4CE1E70883EBFA1E9E540771BA8CB8F3C4` |
+
+- APK 实测 `com.elymbot.android.alpha`、`0.4.0-alpha.6`、版本码 14，频道 `alpha`。正式证书 SHA-256 为 `FD4EF592C4DDB82BB26411F977180F689313E8138F1795BA18064B301CF1928F`。内置公开根 DER SHA-256 为 `CE097AC1F107E93D5D2F899376171C70F29A59AB60500924278B0358B1A871A2`，与仓库一致。APK 签名和 sidecar 独立校验通过。
+- 两款插件的发布者均为 `elymbot`，API 为 `elymbot-plugin-api-v2`，ABI 为 `arm64-v8a`。核对入口、DEX、资源和发布者签名，篡改样本被拒绝。
+
+### 目录和验证边界
+
+- 双源在线索引验签一致，仍为 Alpha.5、版本码 13，定时任务仍为 `0.4.0-alpha.3`，尚无小黑盒。候选保留原 19 条，新增小黑盒与定时任务两条 `0.4.0-alpha.6`，均要求宿主版本码 14。目录 SHA-256 为 `33FF40611955A80EA73F894515D24673D58B370846E76D42F4DEDF6BFB505530`，本地签名索引 SHA-256 为 `D134F0F3B92D5274DA46E3FB41D3AF206D9763424FD5067F13F0AD6912FA54D8`，Stable 保持不变。
+- JVM 验证按模块最近一轮去重。Core 296、App 449、小黑盒 55、定时任务 43，合计 843 项通过。小黑盒 Node 脚本 24 项通过。模拟器 Alpha Debug 的 9 项界面和宿主合成检查、2 项本地正式签名插件联验通过，包含修正设置页测试预期后的单项复验。详见 [W09](W09-通用界面与交互-feedback.md#2027-01-01-t0445-任务中心及社区配置)及 [W15](W15-小黑盒接入-feedback.md#2027-01-01-t0446-alpha6-离线联验)。
+- 最终构建和 `:app:lintVitalRelease` 通过。补跑 `:app:lintRelease` 仍有 21 个错误、220 个警告和 2 个提示。本轮新增的网页登录手势错误已清除。其余错误涉及通知权限检查、旧系统 API、缓存页资源读取与英语翻译。相关行已在 Alpha.5 的 `0ade6a6` 中存在，未复跑旧版全量 Lint，未调整屏蔽规则。
+- 本轮无新增真实外发。公开 @ 和主动发帖暂未提供，无法确认父评论时不按直接回复触发。真实服务的持续轮询、定时唤醒、重新登录与手势、自动回复、正式市场安装、双源下载和 OTA 未作本版验收。此前魅族真实模型读图属前一轮设备证据。
+- 最终 Release 在 Android 15 空白模拟器用户安装启动。设备文件摘要与交付 APK 一致，系统包管理器显示 `com.elymbot.android.alpha`、版本码 14。实际进入设置，确认任务中心与关于入口并存，「关于」页显示 `0.4.0-alpha.6`。结束后卸载本次测试包，确认应用、仪器、临时数据及本次启动的模拟器进程已清理。未更改魅族上的已有环境。
+- 独立包审已核对集成、版本说明、三个附件、签名目录及本地索引，一致性通过。审查结论限于本地 Alpha 候选交付，不包含公开发布、正式升级或用户验收。
