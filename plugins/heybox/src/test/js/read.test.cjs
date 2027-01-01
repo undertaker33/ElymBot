@@ -112,6 +112,144 @@ function card(id, visibility, ...extra) {
       cls("span", "bbs-content__title", "Title " + id), ...extra));
 }
 
+test("notification navigation binds one visible official button and a locator", () => {
+  const first = cls("button", "comment-message-item", "one");
+  const second = cls("button", "comment-message-item", "two");
+  const root = el("main", {}, cls("section", "message-home__detail-list", first, second));
+  const url = origin + "/message/home/at";
+  assert.deepEqual(run(url, root, {op:"notifications", tab:"at"}).keys, ["one", "two"]);
+  assert.equal(run(url, root, {op:"openNotification", tab:"at", key:"two"}).kind, "navigation");
+  assert.equal(second.clicked, 1);
+  assert.equal(run(url, root, {op:"openNotification", tab:"at", key:"missing"}).error, "TARGET_MISMATCH");
+  assert.equal(run(url, root, {op:"notifications", tab:"comment"}).error, "NAVIGATION");
+  const located = run(postUrl("123") + "?root_comment_id=45&comment_id=67", root, {op:"notificationLocation"});
+  assert.deepEqual(located, {kind:"notificationLocation", url:postUrl("123"), root:"45", comment:"67"});
+  assert.equal(run(postUrl("123") + "?root_comment_id=45&comment_id=bad", root,
+    {op:"notificationLocation"}).error, "TARGET_MISMATCH");
+});
+
+test("notification scanning covers more than eight visible rows and ignores changing times", () => {
+  const rows = Array.from({length:12}, (_, i) => cls("button", "comment-message-item",
+    cls("span", "comment-message-item__username", "user " + i),
+    cls("span", "comment-message-item__text", "message " + i),
+    cls("span", "comment-message-item__time", "just now")));
+  const root = el("main", {}, cls("section", "message-home__detail-list", ...rows));
+  const url = origin + "/message/home/comment";
+  const keys = run(url, root, {op:"notifications", tab:"comment"}).keys;
+  assert.equal(keys.length, 12);
+  rows[10].childNodes[2].childNodes[0].textContent = "later";
+  assert.deepEqual(run(url, root, {op:"notifications", tab:"comment"}).keys, keys);
+  assert.equal(run(url, root, {op:"scrollNotifications", tab:"comment"}).kind, "notificationScroll");
+  assert.equal(rows[11].scrolled, 1);
+  assert.equal(run(url, root, {op:"openNotification", tab:"comment", key:keys[10]}).kind, "navigation");
+  assert.equal(rows[10].clicked, 1);
+});
+
+test("community actions reject an unrelated origin and malformed targets", () => {
+  const community = fs.readFileSync(path.join(__dirname, "../../main/resources/heybox/community.js"), "utf8");
+  const runAction = vm.runInNewContext(community, {location:new URL("https://example.org/app/bbs/link/123"), URL});
+  assert.equal(runAction({op:"submit", url:postUrl("123"), text:"test"}).error, "TARGET_MISMATCH");
+});
+
+test("synthetic new-comment editor dispatches once and confirms only the account's new row", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../../main/resources/heybox/community.js"), "utf8");
+  const editor = cls("div", "hb-editor");
+  editor.isContentEditable = true;
+  editor.textContent = "";
+  const input = cls("div", "link-reply__input link-reply__editor", editor);
+  const send = cls("button", "", "发送");
+  const main = cls("div", "link-reply__main-box", input, send);
+  const root = el("main", {}, cls("div", "link-comment__reply", main));
+  const document = root;
+  editor.focus = () => { document.activeElement = editor; };
+  document.execCommand = (op, _, text) => {
+    if (op !== "insertText") return false;
+    editor.textContent = text;
+    return true;
+  };
+  const window = {};
+  const action = vm.runInNewContext(source, {window, document, URL, location:new URL(postUrl("123"))});
+  const args = {url:postUrl("123"), account:"42", text:"fixture"};
+  assert.equal(action({...args, op:"prepare"}).stage, "prepared");
+  assert.equal(action({...args, op:"submit"}).stage, "dispatched");
+  assert.equal(send.clicked, 1);
+  assert.equal(action({...args, op:"submit"}).error, "TARGET_MISMATCH");
+  assert.equal(send.clicked, 1);
+  assert.equal(action({...args, op:"audit"}).stage, "unconfirmed");
+  const row = el("div", {class:"link-comment__comment-item", "data-comment-id":"7"},
+    el("a", {href:profileUrl("42")}, "Name"), cls("div", "comment-item__content", "fixture"));
+  row.parentElement = root;
+  root.childNodes.push(row);
+  assert.equal(action({...args, op:"audit"}).id, "7");
+});
+
+test("synthetic reply binds the exact root and requires a direct-parent receipt", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../../main/resources/heybox/community.js"), "utf8");
+  const body = cls("div", "comment-item__content", "original");
+  const target = el("div", {class:"link-comment__comment-item", "data-comment-id":"7"},
+    el("a", {href:profileUrl("13")}, "Author"), body);
+  const editor = cls("div", "hb-editor");
+  editor.isContentEditable = true; editor.textContent = "";
+  const input = cls("div", "link-reply__input link-reply__editor", editor);
+  const send = cls("button", "", "发送");
+  const main = cls("div", "link-reply__main-box", input, send);
+  const doc = el("main", {}, target, cls("div", "link-comment__reply", main));
+  const quote = el("div", {"data-comment-id":"7"}, "original");
+  body.onClick = () => { quote.parentElement = main; main.childNodes.push(quote); };
+  editor.focus = () => { doc.activeElement = editor; };
+  doc.execCommand = (_, __, text) => { editor.textContent = text; return true; };
+  const action = vm.runInNewContext(source, {window:{}, document:doc, URL, location:new URL(postUrl("123"))});
+  const args = {url:postUrl("123"), account:"42", root:"7", comment:"7", author:"13",
+    body:"original", text:"answer"};
+  assert.equal(action({...args, op:"openReply", author:"99"}).error, "TARGET_MISMATCH");
+  assert.equal(body.clicked, undefined);
+  assert.equal(action({...args, op:"openReply"}).stage, "opened");
+  assert.equal(action({...args, op:"bindReply"}).stage, "bound");
+  assert.equal(action({...args, op:"prepare"}).stage, "prepared");
+  assert.equal(action({...args, op:"submit"}).stage, "dispatched");
+  const reply = el("div", {class:"comment-children-item", "data-comment-id":"8"},
+    el("a", {href:profileUrl("42")}, "Me"), cls("p", "children-item__comment-content", "answer"));
+  reply.parentElement = target; target.childNodes.push(reply);
+  assert.equal(action({...args, op:"audit"}).stage, "unconfirmed");
+  reply.attrs["data-parent-id"] = "7";
+  assert.equal(action({...args, op:"audit"}).id, "8");
+  assert.equal(send.clicked, 1);
+});
+
+test("only a visible profile link rendered as a mention in the comment is an observed mention", () => {
+  const hidden = el("a", {href:profileUrl("hidden")}, "@Hidden");
+  hidden.hidden = true;
+  const comment = el("div", {class:"link-comment__comment-item", "data-comment-id":"7"},
+    el("a", {href:profileUrl("13")}, "Author"),
+    cls("div", "comment-item__content", "Hello ", el("a", {href:profileUrl("42")}, "@Me"),
+      " @Plain ", el("a", {href:profileUrl("99")}, "Other"), hidden));
+  const root = el("main", {}, cls("div", "hb-bbs-link__container",
+    cls("div", "link-section-user", el("a", {href:profileUrl("12")}, "Post author")),
+    cls("div", "hb-bbs-image-text", cls("h1", "section-title__content", "Title"),
+      cls("div", "image-text__content", "Body")), cls("div", "link-comment__list", comment)));
+  const detail = run(postUrl("123"), root, {op:"detail", url:postUrl("123"), comments:true});
+  assert.deepEqual(detail.comments[0].mentionedAccounts, ["42"]);
+  assert.equal(detail.comments[0].authorUrl, profileUrl("13"));
+  assert.ok(detail.comments[0].text.includes("@Me"));
+});
+
+test("focused history retains ordered same-root predecessors and the target only", () => {
+  const children = ["11", "12", "13", "14", "15"].map(id =>
+    el("div", {class:"comment-children-item", "data-comment-id":id, "data-parent-id":"10"},
+      el("a", {href:profileUrl("user" + id)}, "User " + id),
+      cls("p", "children-item__comment-content", "Text " + id)));
+  const comment = el("div", {class:"link-comment__comment-item", "data-comment-id":"10"},
+    el("a", {href:profileUrl("root")}, "Root"), cls("div", "comment-item__content", "Root text"), ...children);
+  const root = el("main", {}, cls("div", "hb-bbs-link__container",
+    cls("div", "link-section-user", el("a", {href:profileUrl("12")}, "Post author")),
+    cls("div", "hb-bbs-image-text", cls("h1", "section-title__content", "Title"),
+      cls("div", "image-text__content", "Body")), cls("div", "link-comment__list", comment)));
+  const detail = run(postUrl("123"), root, {op:"detail", url:postUrl("123"), comments:true,
+    rootId:"10", commentId:"14", history:true});
+  assert.deepEqual(detail.comments.map(c => c.id), ["10", "11", "12", "13", "14"]);
+  assert.equal(detail.comments[4].parentId, "10");
+});
+
 test("only visible unique section buttons are returned", () => {
   const root = el("main", {}, cls("button", "bbs-home__topic-item", "A"),
     cls("button", "bbs-home__topic-item", "A"), el("button", {class: "bbs-home__topic-item", disabled: true}, "B"));

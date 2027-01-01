@@ -9,7 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $readScript = Join-Path $PSScriptRoot 'src/main/resources/heybox/read.js'
-$expectedHash = '4A5C0D0E207A419024C00B367C55794C0F3B21086D754B4F47CBF81090CC5BF4'
+$expectedHash = 'A28FC69D0C6F4838A848CD8F8CA85CED135AA5A09111D91CFF8F4CB1E0F54207'
 if (-not (Test-Path -LiteralPath $readScript -PathType Leaf)) {
     throw 'The reviewed Heybox page script is missing or has changed.'
 }
@@ -26,9 +26,24 @@ try {
 if ($actualHash -cne $expectedHash) { throw 'The reviewed Heybox page script is missing or has changed.' }
 $resources = @(
     'heybox/read.js',
+    'heybox/community.js',
     'heybox/ui/values/strings.properties',
     'heybox/ui/values-en/strings.properties'
 )
+$communityScript = Join-Path $PSScriptRoot 'src/main/resources/heybox/community.js'
+if (-not (Test-Path -LiteralPath $communityScript -PathType Leaf)) {
+    throw 'The reviewed Heybox community script is missing or has changed.'
+}
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $communityText = [System.IO.File]::ReadAllText($communityScript, $utf8).Replace($crlf, $lf)
+    $communityHash = [System.Convert]::ToHexString($sha256.ComputeHash($utf8.GetBytes($communityText)))
+} finally {
+    $sha256.Dispose()
+}
+if ($communityHash -cne 'E8D2E77775C673DFD23E2C4571C95A69DBC6FA8E8ECA36EDB1E9B3C0759FE387') {
+    throw 'The reviewed Heybox community script is missing or has changed.'
+}
 foreach ($resource in $resources) {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "src/main/resources/$resource") -PathType Leaf)) {
         throw "Missing Heybox resource: $resource"

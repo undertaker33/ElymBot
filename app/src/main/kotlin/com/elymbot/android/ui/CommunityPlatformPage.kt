@@ -54,7 +54,11 @@ internal data class CommunityAccount(val name: String, val live: PlatformAccount
             PlatformRuntimeFailureReason.CONNECTION -> R.string.pa_failed
             else -> R.string.elym_failed
         }
-        PlatformRuntimePhase.CONNECTED -> if (live.accountId != null) R.string.pa_signed_in else R.string.pa_waiting
+        PlatformRuntimePhase.CONNECTED -> when {
+            live.accountId == null -> R.string.pa_waiting
+            live.runtime.failure?.reason == PlatformRuntimeFailureReason.PROTOCOL -> R.string.community_sync_pending
+            else -> R.string.pa_signed_in
+        }
         else -> live.runtime.phase.platformLabel
     }
 }
@@ -67,7 +71,8 @@ internal fun PlatformUiActionResult.Rejected.communityError(): Int = when (login
     null -> when (reason) {
         PlatformUiFailure.RuntimeFailure -> R.string.elym_failed
         PlatformUiFailure.LoginFailed -> R.string.pa_login_failed
-        PlatformUiFailure.SettingsConflict -> R.string.elym_qq_settings_conflict
+        PlatformUiFailure.SettingsConflict -> R.string.community_settings_changed
+        PlatformUiFailure.InvalidBinding -> R.string.community_account_changed
         else -> R.string.pa_unavailable
     }
 }
@@ -176,6 +181,7 @@ internal fun CommunityPlatformPage(
     session: String?,
     account: CommunityAccount?,
     current: Boolean,
+    openTaskCenter: (Boolean) -> Unit = {},
     back: () -> Unit,
 ) {
     val model: ElymBotViewModel = viewModel { ElymBotViewModel(service) }
@@ -194,7 +200,7 @@ internal fun CommunityPlatformPage(
         if (session == null || account == null) {
             EmptyMessage(stringResource(R.string.pa_unavailable), R.drawable.elym_platform)
         } else key(service, session, account.live.installation, current) {
-            CommunityAccountControls(service, session, account, current, model)
+            CommunityAccountControls(service, session, account, current, model, openTaskCenter)
         }
     }
 }
@@ -207,6 +213,7 @@ private fun CommunityAccountControls(
     account: CommunityAccount,
     current: Boolean,
     model: ElymBotViewModel,
+    openTaskCenter: (Boolean) -> Unit,
 ) {
     val live = account.live
     val installation = live.installation
@@ -309,6 +316,13 @@ private fun CommunityAccountControls(
                 }
             }
         }
+        Group {
+            ListRow(stringResource(R.string.community_daily), R.drawable.elym_clock,
+                { openTaskCenter(true) }, enabled = current && !busy)
+            HorizontalDivider(color = Line)
+            ListRow(stringResource(R.string.community_tasks), R.drawable.elym_sliders,
+                { openTaskCenter(false) }, enabled = current && !busy)
+        }
         if (identity == null || settings == null) {
             Section(stringResource(R.string.pa_type)) {
                 live.supportedAccountTypes.sortedBy { it == PlatformAccountType.BOT }.forEach { option ->
@@ -324,6 +338,11 @@ private fun CommunityAccountControls(
                 page = AccountPage.Type, live = live, personas = emptyList(), plugin = id, busy = !enabled,
                 save = { next, _ -> act(saveType = true) { save(next) } }, pause = null, bind = {},
             )
+            key(identity, live.accountId, settings.type, live.ownerActorId) {
+                CommunitySettings(service, session, live, settings, enabled) { operation ->
+                    act { operation() }
+                }
+            }
         }
     }
 

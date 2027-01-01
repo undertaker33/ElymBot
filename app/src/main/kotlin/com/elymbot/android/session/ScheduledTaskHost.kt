@@ -267,6 +267,107 @@ internal class ScheduledTaskHost(
             )
     }
 
+    suspend fun pendingReadingPlan(sessionId: String, confirmationId: String): com.elymbot.core.contract.ScheduledTaskReadingPlan? {
+        val active = activeIdentityOrNull() ?: return null
+        mainUiAccess(active, sessionId) ?: return null
+        return withReadingHandle(active) { it.pendingReadingPlan(confirmationId) }
+    }
+
+    suspend fun discardReadingConfirmation(confirmationId: String) {
+        val active = activeIdentityOrNull() ?: return
+        withReadingHandle(active) { it.discardReadingConfirmation(confirmationId) }
+    }
+
+    suspend fun reconcileReadingDependencies(
+        valid: suspend (com.elymbot.core.contract.ScheduledTaskReadingPlan) -> Boolean,
+    ) {
+        val active = activeIdentityOrNull() ?: return
+        val access = mainUiAccess(active, MAIN_SESSION_ID) ?: return
+        val plans = withReadingHandle(active) { it.readingPlans(active) } ?: return
+        val snapshot = (withActiveHandle(active) { it.snapshot(access) } as? ScheduledTaskSnapshotResult.Visible)?.snapshot ?: return
+        var changed = false
+        for (task in snapshot.tasks) {
+            val plan = plans[task.id] ?: continue
+            if (task.state != com.elymbot.core.contract.ScheduledTaskState.RUNNING || valid(plan)) continue
+            withTaskMutation {
+                withActiveHandle(active) {
+                    it.setDependencyAvailability(active, task.id, task.revision, false, "AUTHORIZATION_UNAVAILABLE", now())
+                }
+            }
+            changed = true
+        }
+        val pending = withReadingHandle(active) { it.pendingReadingPlans() }.orEmpty()
+        for ((id, plan) in pending) if (!valid(plan)) discardReadingConfirmation(id)
+        if (changed) refreshSchedule()
+    }
+
+    suspend fun readingPlans(sessionId: String): Map<String, com.elymbot.core.contract.ScheduledTaskReadingPlan> {
+        val active = activeIdentityOrNull() ?: return emptyMap()
+        mainUiAccess(active, sessionId) ?: return emptyMap()
+        return withReadingHandle(active) { it.readingPlans(active) }.orEmpty()
+    }
+
+    suspend fun requestMainReadingAction(
+        sessionId: String, requestId: String, action: ScheduledTaskAction,
+        plan: com.elymbot.core.contract.ScheduledTaskReadingPlan,
+    ): ScheduledTaskActionResult {
+        val active = activeIdentityOrNull() ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INACTIVE_INSTALLATION)
+        val access = mainUiAccess(active, sessionId) ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        fun stamp(g: ScheduledTaskToolGrant) = g.copy(authorizationOrigin = ScheduledTaskGrantOrigin.APP_MAIN, authorizationRoute = null)
+        val trusted = plan.copy(readGrant = stamp(plan.readGrant), delivery =
+            (plan.delivery as? com.elymbot.core.contract.ScheduledReadingDelivery.PublicMention)?.let {
+                it.copy(writeGrant = stamp(it.writeGrant))
+            } ?: plan.delivery)
+        val grants = listOfNotNull(trusted.readGrant,
+            (trusted.delivery as? com.elymbot.core.contract.ScheduledReadingDelivery.PublicMention)?.writeGrant)
+        if (requestId.isBlank() || !authorized(null, null, grants)) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        val result = withTaskMutation { withReadingHandle(active) { it.requestReadingAction(access, requestId, action, trusted) } }
+            ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INACTIVE_INSTALLATION)
+        refreshSchedule()
+        return result
+    }
+
+    suspend fun readingRun(request: ScheduledTaskRunRequest): com.elymbot.core.contract.ScheduledReadingRunState? =
+        withReadingHandle(request.installationIdentity) { it.readingRun(request.installationIdentity, request.taskId, request.runId) }
+
+    suspend fun readingRunCounts(sessionId: String): Map<String, com.elymbot.core.contract.ScheduledReadingRunCounts> {
+        val active = activeIdentityOrNull() ?: return emptyMap()
+        mainUiAccess(active, sessionId) ?: return emptyMap()
+        return withReadingHandle(active) { it.readingRunCounts(active) }.orEmpty()
+    }
+
+    suspend fun recordReadingPosts(
+        request: ScheduledTaskRunRequest, ids: Set<String>, matches: Set<String>?,
+        counts: com.elymbot.core.contract.ScheduledReadingRunCounts,
+    ): Boolean = withReadingHandle(request.installationIdentity) {
+        it.recordReadingPosts(request.installationIdentity, request.taskId, request.runId, ids, matches, counts)
+    } == true
+
+    suspend fun claimReadingNotifications(
+        request: ScheduledTaskRunRequest, ids: Set<String>,
+    ): com.elymbot.core.contract.ScheduledReadingNotificationClaim =
+        withReadingHandle(request.installationIdentity) {
+            it.claimReadingNotifications(request.installationIdentity, request.taskId, request.runId, ids)
+        } ?: com.elymbot.core.contract.ScheduledReadingNotificationClaim.Unavailable
+
+    suspend fun releaseReadingNotifications(request: ScheduledTaskRunRequest, ids: Set<String>) {
+        withReadingHandle(request.installationIdentity) {
+            it.releaseReadingNotifications(request.installationIdentity, request.taskId, request.runId, ids)
+        }
+    }
+
+    suspend fun rejectReadingRun(request: ScheduledTaskRunRequest) {
+        blockUnauthorizedRun(request, settle = false)
+    }
+
+    private suspend fun <T> withReadingHandle(
+        identity: ToolInstallationIdentity,
+        action: suspend (com.elymbot.core.contract.ScheduledTasksReadingHandle) -> T,
+    ): T? = pluginRuntimeManager.withActivePluginHandle(
+        pluginId = identity.pluginId, installationIdentity = identity,
+        handleType = com.elymbot.core.contract.ScheduledTasksReadingHandle::class.java, action = action,
+    )
+
     suspend fun requestMainAction(
         sessionId: String,
         requestId: String,
@@ -356,7 +457,10 @@ internal class ScheduledTaskHost(
         return result
     }
 
-    suspend fun claimRun(request: ScheduledTaskRunRequest): ScheduledRunClaimResult {
+    suspend fun claimRun(
+        request: ScheduledTaskRunRequest,
+        readingDependencyValid: (suspend (com.elymbot.core.contract.ScheduledTaskReadingPlan) -> Boolean)? = null,
+    ): ScheduledRunClaimResult {
         when (pluginRuntimeManager.instanceAvailability(request.installationIdentity)) {
             PluginInstanceAvailability.RESTORING,
             PluginInstanceAvailability.UNAVAILABLE -> return ScheduledRunClaimResult.Deferred
@@ -364,7 +468,7 @@ internal class ScheduledTaskHost(
             PluginInstanceAvailability.ACTIVE -> Unit
         }
         if (!authorized(request.target, request.monitor, request.grants)) {
-            blockUnauthorizedRun(request)
+            rejectUnauthorizedClaim(request, readingDependencyValid)
             return ScheduledRunClaimResult.Stale
         }
         val result = pluginRuntimeManager.withActivePluginHandle(
@@ -436,11 +540,14 @@ internal class ScheduledTaskHost(
             )
     }
 
-    suspend fun resumeClaimedRun(request: ScheduledTaskRunRequest): ScheduledRunClaimResult {
+    suspend fun resumeClaimedRun(
+        request: ScheduledTaskRunRequest,
+        readingDependencyValid: (suspend (com.elymbot.core.contract.ScheduledTaskReadingPlan) -> Boolean)? = null,
+    ): ScheduledRunClaimResult {
         return when (pluginRuntimeManager.instanceAvailability(request.installationIdentity)) {
             PluginInstanceAvailability.ACTIVE -> {
                 if (!authorized(request.target, request.monitor, request.grants)) {
-                    blockUnauthorizedRun(request)
+                    rejectUnauthorizedClaim(request, readingDependencyValid)
                     return ScheduledRunClaimResult.Stale
                 }
                 val valid = withActiveHandle(request.installationIdentity) {
@@ -451,6 +558,22 @@ internal class ScheduledTaskHost(
             PluginInstanceAvailability.RESTORING,
             PluginInstanceAvailability.UNAVAILABLE -> ScheduledRunClaimResult.Deferred
             PluginInstanceAvailability.INVALIDATED -> ScheduledRunClaimResult.Stale
+        }
+    }
+
+    private suspend fun rejectUnauthorizedClaim(
+        request: ScheduledTaskRunRequest,
+        readingDependencyValid: (suspend (com.elymbot.core.contract.ScheduledTaskReadingPlan) -> Boolean)?,
+    ) {
+        val plan = if (readingDependencyValid == null) null else withReadingHandle(request.installationIdentity) {
+            it.readingPlans(request.installationIdentity)[request.taskId]
+        }
+        if (plan == null || readingDependencyValid?.invoke(plan) != true) {
+            blockUnauthorizedRun(request)
+        } else {
+            // A reading occurrence can be unavailable during reconnection or rate limiting.
+            // Settle the occurrence while leaving the saved schedule enabled.
+            settleRunReceipt(request, ScheduledTaskRunStatus.CANCELLED, ScheduledTaskRunFailureKind.HOST_REJECTED)
         }
     }
 

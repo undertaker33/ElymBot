@@ -38,6 +38,7 @@ import com.elymbot.core.contract.ScheduledTaskSnapshotResult
 import com.elymbot.core.contract.ScheduledTaskUiState
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ScheduledTasksPluginHandle
+import com.elymbot.core.contract.*
 import com.elymbot.core.contract.ScheduledTasksUiHandle
 import com.elymbot.core.contract.ScheduledTaskPendingActionProvider
 import com.elymbot.core.contract.ToolDefinition
@@ -97,12 +98,13 @@ internal class ScheduledTasksPluginHandleImpl(
     private val installationIdentity: ToolInstallationIdentity,
     private val clock: Clock = Clock.systemUTC(),
     private val systemZoneIdProvider: () -> ZoneId = ZoneId::systemDefault,
-) : ScheduledTasksPluginHandle, ScheduledTasksUiHandle, ScheduledTaskPendingActionProvider {
+) : ScheduledTasksPluginHandle, ScheduledTasksUiHandle, ScheduledTasksReadingHandle, ScheduledTaskPendingActionProvider {
     private val service = ScheduledTasksService(repository, installationIdentity, clock)
     private val scheduler = ScheduledTaskScheduler(repository, installationIdentity)
     private data class PendingConfirmation(
         val result: ScheduledTaskActionResult.ConfirmationRequired,
         val origin: ScheduledTaskAccessContext,
+        val readingPlan: ScheduledTaskReadingPlan? = null,
     )
     private val confirmations = java.util.concurrent.ConcurrentHashMap<String, PendingConfirmation>()
     private val confirmationRevision = MutableStateFlow(0L)
@@ -155,12 +157,196 @@ internal class ScheduledTasksPluginHandleImpl(
         }
     }
 
+    override suspend fun pendingReadingPlan(confirmationId: String): ScheduledTaskReadingPlan? =
+        confirmations[confirmationId]?.takeIf { it.result.expiresAt > clock.instant() }?.readingPlan
+
+    override suspend fun pendingReadingPlans(): Map<String, ScheduledTaskReadingPlan> =
+        confirmations.entries.mapNotNull { (id, pending) ->
+            pending.readingPlan?.takeIf { pending.result.expiresAt > clock.instant() }?.let { id to it }
+        }.toMap()
+
+    override suspend fun discardReadingConfirmation(confirmationId: String) {
+        val pending = confirmations[confirmationId] ?: return
+        if (pending.readingPlan != null && confirmations.remove(confirmationId, pending)) confirmationRevision.value += 1L
+    }
+
+    override suspend fun readingPlans(activeIdentity: ToolInstallationIdentity): Map<String, ScheduledTaskReadingPlan> =
+        withContext(Dispatchers.IO) {
+            if (service.isClosed() || activeIdentity != installationIdentity) emptyMap()
+            else repository.snapshot().tasks.values.mapNotNull { task -> task.readingPlan?.let { task.id to it } }.toMap()
+        }
+
+    override suspend fun requestReadingAction(
+        access: ScheduledTaskAccessContext,
+        requestId: String,
+        action: ScheduledTaskAction,
+        plan: ScheduledTaskReadingPlan,
+    ): ScheduledTaskActionResult {
+        accessRejection(access, requireUi = false)?.let { return ScheduledTaskActionResult.Rejected(it) }
+        if (action !is ScheduledTaskAction.Create && action !is ScheduledTaskAction.Update &&
+            !(action is ScheduledTaskAction.Resume && action.draft != null) || !validReadingPlan(plan)) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
+        val stamped = stampAction(action, access) ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        fun grant(g: ScheduledTaskToolGrant) = g.copy(
+            authorizationOrigin = when (access.origin) {
+                ScheduledTaskAccessOrigin.APP_UI_MAIN, ScheduledTaskAccessOrigin.APP_AGENT_MAIN -> ScheduledTaskGrantOrigin.APP_MAIN
+                else -> ScheduledTaskGrantOrigin.BOUND_OWNER_PLATFORM_PRIVATE
+            },
+            authorizationRoute = access.authorizationRoute,
+        )
+        val trusted = plan.copy(readGrant = grant(plan.readGrant), delivery =
+            (plan.delivery as? ScheduledReadingDelivery.PublicMention)?.let { it.copy(writeGrant = grant(it.writeGrant)) } ?: plan.delivery)
+        fun draft(d: ApiTaskDraft) = d.copy(grants = listOfNotNull(trusted.readGrant,
+            (trusted.delivery as? ScheduledReadingDelivery.PublicMention)?.writeGrant), target = null, monitor = null)
+        val operation = when (stamped) {
+            is ScheduledTaskAction.Create -> stamped.copy(draft = draft(stamped.draft))
+            is ScheduledTaskAction.Update -> stamped.copy(draft = draft(stamped.draft))
+            is ScheduledTaskAction.Resume -> stamped.copy(draft = stamped.draft?.let(::draft))
+            else -> return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
+        }
+        if (access.origin == ScheduledTaskAccessOrigin.APP_AGENT_MAIN) {
+            if (trusted.kind != ScheduledReadingKind.DELEGATION) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+            val execution = access.executionId ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+            val now = clock.instant()
+            confirmations.entries.removeIf { it.value.result.expiresAt <= now }
+            if (confirmations.size >= 100) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.STORE_UNAVAILABLE)
+            val kind = when (operation) {
+                is ScheduledTaskAction.Create -> ScheduledTaskActionKind.CREATE
+                is ScheduledTaskAction.Update -> ScheduledTaskActionKind.UPDATE
+                else -> ScheduledTaskActionKind.RESUME
+            }
+            val title = when (operation) {
+                is ScheduledTaskAction.Create -> operation.draft.title
+                is ScheduledTaskAction.Update -> operation.draft.title
+                is ScheduledTaskAction.Resume -> operation.draft?.title.orEmpty()
+                else -> ""
+            }
+            val confirmation = ScheduledTaskActionResult.ConfirmationRequired(UUID.randomUUID().toString(), requestId,
+                execution, operation, ScheduledTaskConfirmationSummary(kind, title), now.plusSeconds(300))
+            confirmations[confirmation.confirmationId] = PendingConfirmation(confirmation, access, trusted)
+            confirmationRevision.value += 1L
+            return confirmation
+        }
+        if (access.origin != ScheduledTaskAccessOrigin.APP_UI_MAIN) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        return try {
+            withContext(Dispatchers.IO) { service.apply(requestId, operation, TaskCreationSource.APP, clock.instant(), trusted) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.STORE_UNAVAILABLE) }
+    }
+
+    private fun validReadingPlan(plan: ScheduledTaskReadingPlan): Boolean {
+        val read = plan.readGrant
+        val sourceValid = when (val source = plan.source) {
+            is ScheduledReadingSource.Search -> (source.theme.isNotBlank() || !source.tag.isNullOrBlank()) &&
+                source.theme.length <= 100 && (source.tag?.length ?: 0) <= 50
+            is ScheduledReadingSource.Section -> source.name.isNotBlank() && source.name.length <= 200
+            is ScheduledReadingSource.Author -> source.profileUrl.isNotBlank() && source.profileUrl.length <= 1000
+        }
+        val mention = plan.delivery as? ScheduledReadingDelivery.PublicMention
+        if (plan.kind == ScheduledReadingKind.DELEGATION && plan.delivery == ScheduledReadingDelivery.None ||
+            plan.kind == ScheduledReadingKind.DAILY_BROWSING && plan.delivery != ScheduledReadingDelivery.None) return false
+        return sourceValid && plan.postsPerRun in 1..8 && !read.accountId.isNullOrBlank() && read.toolId.isNotBlank() &&
+            (mention == null || (plan.kind == ScheduledReadingKind.DELEGATION && mention.accountId.isNotBlank() &&
+                mention.writeGrant.installationIdentity == read.installationIdentity && mention.writeGrant.accountId == read.accountId &&
+                mention.writeGrant.toolId.isNotBlank() && mention.writeGrant.toolId != read.toolId))
+    }
+
+    override suspend fun readingRunCounts(activeIdentity: ToolInstallationIdentity): Map<String, ScheduledReadingRunCounts> =
+        withContext(Dispatchers.IO) {
+            if (service.isClosed() || activeIdentity != installationIdentity) emptyMap()
+            else repository.snapshot().runs.values.mapNotNull { run -> run.readingCounts?.let { run.runId to it } }.toMap()
+        }
+
+    override suspend fun readingRun(activeIdentity: ToolInstallationIdentity, taskId: String, runId: String): ScheduledReadingRunState? =
+        withContext(Dispatchers.IO) {
+            if (service.isClosed() || activeIdentity != installationIdentity) return@withContext null
+            val state = repository.snapshot()
+            val task = state.tasks[taskId] ?: return@withContext null
+            val run = state.runs[runId] ?: return@withContext null
+            val plan = task.readingPlan ?: return@withContext null
+            if (run.taskId != taskId || run.scheduleRevision != task.revision || run.status != TaskRunStatus.RUNNING) return@withContext null
+            ScheduledReadingRunState(plan, emptySet())
+        }
+
+    override suspend fun recordReadingPosts(
+        activeIdentity: ToolInstallationIdentity, taskId: String, runId: String, postIds: Set<String>,
+        matchedPostIds: Set<String>?, counts: ScheduledReadingRunCounts,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val validCount = if (counts.status == ScheduledReadingRunStatus.READ_FAILED) {
+            postIds.isEmpty() && matchedPostIds == null && counts.summary == null && counts.readCount in 0..8
+        } else counts.readCount == postIds.size
+        if (service.isClosed() || activeIdentity != installationIdentity || matchedPostIds?.all { it in postIds } == false ||
+            postIds.any { it.isBlank() || it.length > 1024 } || !validCount ||
+            counts.matchCount != matchedPostIds?.size || (counts.summary?.length ?: 0) > 4000
+        ) return@withContext false
+        repository.transact { state ->
+            val task = state.tasks[taskId]
+            val run = state.runs[runId]
+            if (task?.readingPlan == null || run?.taskId != taskId || run.scheduleRevision != task.revision ||
+                run.status != TaskRunStatus.RUNNING || run.readingCounts != null ||
+                counts.readCount > task.readingPlan.postsPerRun || !readingRunCurrent(task, run)
+            ) state to false else state.copy(
+                runs = state.runs + (runId to run.copy(readingCounts = counts, readingMatchedIds = matchedPostIds.orEmpty())),
+            ) to true
+        }
+    }
+
+    private fun readingRunCurrent(task: TaskRecord, run: TaskRunRecord): Boolean =
+        run.scheduleRevision == task.revision && run.status == TaskRunStatus.RUNNING &&
+            (task.state == ScheduledTaskState.RUNNING ||
+                run.origin == TaskRunOrigin.MANUAL && task.state == ScheduledTaskState.PAUSED)
+
+    override suspend fun claimReadingNotifications(
+        activeIdentity: ToolInstallationIdentity, taskId: String, runId: String, postIds: Set<String>,
+    ): ScheduledReadingNotificationClaim = withContext(Dispatchers.IO) {
+        if (service.isClosed() || activeIdentity != installationIdentity || postIds.size > 8) {
+            return@withContext ScheduledReadingNotificationClaim.Unavailable
+        }
+        try {
+            repository.transact { state ->
+                val task = state.tasks[taskId]
+                val run = state.runs[runId]
+                if (task?.readingPlan == null || run?.taskId != taskId || !readingRunCurrent(task, run) ||
+                    task.readingPlan.delivery == ScheduledReadingDelivery.None || !run.readingMatchedIds.containsAll(postIds)
+                ) return@transact state to ScheduledReadingNotificationClaim.Unavailable
+                val claimed = postIds - task.notifiedPostIds - run.claimedNotificationIds
+                if (task.notifiedPostIds.size + claimed.size > 100000) {
+                    return@transact state to ScheduledReadingNotificationClaim.StorageFailed
+                }
+                state.copy(tasks = state.tasks + (taskId to task.copy(notifiedPostIds = task.notifiedPostIds + claimed)),
+                    runs = state.runs + (runId to run.copy(claimedNotificationIds = run.claimedNotificationIds + claimed))) to
+                    ScheduledReadingNotificationClaim.Claimed(claimed)
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { ScheduledReadingNotificationClaim.StorageFailed }
+    }
+
+    override suspend fun releaseReadingNotifications(
+        activeIdentity: ToolInstallationIdentity, taskId: String, runId: String, postIds: Set<String>,
+    ) = withContext(Dispatchers.IO) {
+        if (service.isClosed() || activeIdentity != installationIdentity) return@withContext
+        repository.transact { state ->
+            val task = state.tasks[taskId]
+            val run = state.runs[runId]
+            if (task == null || run?.taskId != taskId || !run.claimedNotificationIds.containsAll(postIds)) state to Unit
+            else state.copy(tasks = state.tasks + (taskId to task.copy(notifiedPostIds = task.notifiedPostIds - postIds)),
+                runs = state.runs + (runId to run.copy(claimedNotificationIds = run.claimedNotificationIds - postIds))) to Unit
+        }
+    }
+
     override suspend fun requestAction(
         access: ScheduledTaskAccessContext,
         requestId: String,
         action: ScheduledTaskAction,
     ): ScheduledTaskActionResult {
         accessRejection(access, requireUi = false)?.let { return ScheduledTaskActionResult.Rejected(it) }
+        val editedReadingId = when (action) {
+            is ScheduledTaskAction.Update -> action.taskId
+            is ScheduledTaskAction.Resume -> action.taskId.takeIf { action.draft != null }
+            else -> null
+        }
+        if (editedReadingId != null && withContext(Dispatchers.IO) {
+                repository.snapshot().tasks[editedReadingId]?.readingPlan != null
+            }) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
         val stampedAction = stampAction(action, access)
             ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
         if (access.origin != ScheduledTaskAccessOrigin.APP_UI_MAIN) {
@@ -275,7 +461,7 @@ internal class ScheduledTasksPluginHandleImpl(
         if (!approved) return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.CONFIRMATION_DECLINED)
         return try {
             withContext(Dispatchers.IO) {
-                service.apply(pending.result.requestId, pending.result.requestedAction, TaskCreationSource.AGENT, clock.instant())
+                service.apply(pending.result.requestId, pending.result.requestedAction, TaskCreationSource.AGENT, clock.instant(), pending.readingPlan)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -545,18 +731,29 @@ private class ScheduledTasksService(
         action: ScheduledTaskAction,
         creationSource: TaskCreationSource,
         now: Instant,
+        readingPlan: ScheduledTaskReadingPlan? = null,
     ): ScheduledTaskActionResult {
         if (requestId.isBlank() || requestId.length > MAX_REQUEST_ID_LENGTH) {
             return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
         }
-        val fingerprint = action.fingerprint()
+        val fingerprint = action.fingerprint() + (readingPlan?.let { ":reading:" + it.toString() } ?: "")
         return repository.transact { state ->
             state.mutationReceipts[requestId]?.let { receipt ->
                 val prior = resultFromReceipt(state, receipt, fingerprint)
                 return@transact state to prior
             }
 
-            when (action) {
+            val editedId = when (action) {
+                is ScheduledTaskAction.Update -> action.taskId
+                is ScheduledTaskAction.Resume -> action.taskId
+                else -> null
+            }
+            if (readingPlan?.kind == ScheduledReadingKind.DAILY_BROWSING && state.tasks.values.any {
+                    it.id != editedId && it.readingPlan?.kind == ScheduledReadingKind.DAILY_BROWSING &&
+                        it.readingPlan.readGrant.installationIdentity == readingPlan.readGrant.installationIdentity &&
+                        it.readingPlan.readGrant.accountId == readingPlan.readGrant.accountId
+                }) return@transact state to ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.INVALID_INPUT)
+            val outcome = when (action) {
                 is ScheduledTaskAction.Create -> create(state, requestId, fingerprint, action.draft, creationSource, now)
                 is ScheduledTaskAction.Update -> update(state, requestId, fingerprint, action, now)
                 is ScheduledTaskAction.Pause -> setEnabled(state, requestId, fingerprint, action.taskId, action.expectedRevision, false, now)
@@ -564,6 +761,28 @@ private class ScheduledTasksService(
                 is ScheduledTaskAction.Complete -> complete(state, requestId, fingerprint, action, creationSource, now)
                 is ScheduledTaskAction.Delete -> delete(state, requestId, fingerprint, action.taskId, action.expectedRevision)
                 is ScheduledTaskAction.RunNow -> runNow(state, requestId, fingerprint, action, now)
+            }
+            val saved = outcome.second as? ScheduledTaskActionResult.Saved
+            if (readingPlan == null || saved == null) outcome else {
+                val task = outcome.first.tasks.getValue(saved.task.id)
+                val previous = state.tasks[task.id]
+                val sameAccount = previous?.readingPlan?.readGrant?.let {
+                    it.installationIdentity == readingPlan.readGrant.installationIdentity && it.accountId == readingPlan.readGrant.accountId
+                } == true
+                val runs = if (previous?.readingPlan != null && !sameAccount) {
+                    outcome.first.runs.mapValues { (_, run) ->
+                        if (run.taskId == task.id) run.copy(
+                            readingCounts = null, readingMatchedIds = emptySet(), claimedNotificationIds = emptySet(),
+                        ) else run
+                    }
+                } else outcome.first.runs
+                val next = outcome.first.copy(
+                    tasks = outcome.first.tasks + (task.id to task.copy(
+                        readingPlan = readingPlan, notifiedPostIds = if (sameAccount) previous?.notifiedPostIds.orEmpty() else emptySet(),
+                    )),
+                    runs = runs,
+                )
+                next to outcome.second
             }
         }
     }
@@ -628,6 +847,8 @@ private class ScheduledTasksService(
             state = existing.state,
             completedAt = existing.completedAt,
             completionReason = existing.completionReason,
+            readingPlan = existing.readingPlan,
+            notifiedPostIds = existing.notifiedPostIds,
         )
         val nextRuns = invalidateQueuedRuns(state.runs, existing.id, updated.revision, now)
         val receipt = MutationReceipt(requestId, fingerprint, MutationResultKind.UPDATED, updated.id, updated.revision)
@@ -1082,7 +1303,20 @@ private class ScheduledTasksToolSource(
             context.toolCallOrdinal.toString(),
             call.callId,
         ).joinToString(":")
-        return when (val result = handle.requestAction(access, requestId, action)) {
+        val reading = try {
+            (args["_reading"] as? JsonObject)?.toReadingPlan()
+        } catch (error: ToolInputException) {
+            return rejected(call.callId, error.message ?: "Invalid reading plan.")
+        }
+        if ("reading" in args && reading == null) return rejected(call.callId, ScheduledTaskRejection.UNAUTHORIZED)
+        val result = if (reading != null) {
+            if (access.origin != ScheduledTaskAccessOrigin.APP_AGENT_MAIN || action !is ScheduledTaskAction.Create &&
+                action !is ScheduledTaskAction.Update && action !is ScheduledTaskAction.Resume) {
+                return rejected(call.callId, ScheduledTaskRejection.UNAUTHORIZED)
+            }
+            handle.requestReadingAction(access, requestId, action, reading)
+        } else handle.requestAction(access, requestId, action)
+        return when (result) {
             is ScheduledTaskActionResult.Rejected -> {
                 val validationError = if (result.reason == ScheduledTaskRejection.INVALID_INPUT) {
                     handle.validationErrorForTool(action)
@@ -1188,6 +1422,25 @@ private class ScheduledTasksToolSource(
             (it as? JsonObject ?: throw ToolInputException("Each grant must be an object.")).toGrant()
         }.orEmpty()
         return ApiTaskDraft(title, prompt, start, zone, repeat, end, target, monitor, grants, string("agentCompletionCondition"))
+    }
+
+    private fun JsonObject.toReadingPlan(): ScheduledTaskReadingPlan {
+        val source = requiredObject("source", "reading")
+        val parsed = when (source.requiredString("kind", "source")) {
+            "SEARCH" -> ScheduledReadingSource.Search(source.string("theme").orEmpty(), source.string("tag"))
+            "SECTION" -> ScheduledReadingSource.Section(source.requiredString("name", "source"))
+            "AUTHOR" -> ScheduledReadingSource.Author(source.requiredString("profileUrl", "source"))
+            else -> throw ToolInputException("Unsupported reading source.")
+        }
+        val delivery = requiredObject("delivery", "reading")
+        val output = when (delivery.requiredString("kind", "delivery")) {
+            "APP_LINK" -> ScheduledReadingDelivery.AppLink
+            "PUBLIC_MENTION" -> ScheduledReadingDelivery.PublicMention(
+                delivery.requiredString("accountId", "delivery"), requiredObject("writeGrant", "reading").toGrant())
+            else -> throw ToolInputException("Select App links or a verified public mention target.")
+        }
+        return ScheduledTaskReadingPlan(ScheduledReadingKind.DELEGATION,
+            requiredObject("readGrant", "reading").toGrant(), parsed, requiredInt("postsPerRun", "reading"), output)
     }
 
     private fun JsonObject.toIdentity(): ToolInstallationIdentity = ToolInstallationIdentity(
@@ -1431,9 +1684,21 @@ private class ScheduledTasksToolSource(
         private const val PARAMETERS_SCHEMA = """
             {
               "type": "object",
-              "description": "Authorized actions apply immediately. Required fields by action are enforced below; endCondition defaults to NEVER for create/update when omitted.",
+              "description": "Use list with readingOptions=true to discover authorized reading platforms. A reading delegation requires an explicit delivery choice and confirmation. Authorized actions apply immediately. Required fields by action are enforced below; endCondition defaults to NEVER for create/update when omitted.",
               "properties": {
                 "action": {"type":"string","enum":["list","create","update","pause","resume","complete","delete","run_now"],"description":"List tasks or manage one authorized task. Complete requires an explicitly authorized completion condition."},
+                "readingOptions":{"type":"boolean","description":"For list, ask the host for authorized reading platforms."},
+                "reading": {
+                  "type":"object",
+                  "description":"Optional reading delegation for create, update or resume. Explicitly choose delivery with the user. Never use a public mention without an explicit target and available write capability.",
+                  "properties":{
+                    "platformId":{"type":"string","description":"Use the host-provided platform ID from reading_options."},
+                    "source":{"type":"object","properties":{"kind":{"type":"string","enum":["SEARCH","SECTION","AUTHOR"]},"theme":{"type":"string"},"tag":{"type":"string"},"name":{"type":"string"},"profileUrl":{"type":"string"}},"required":["kind"],"additionalProperties":false},
+                    "postsPerRun":{"type":"integer","minimum":1,"maximum":8},
+                    "delivery":{"type":"object","properties":{"kind":{"type":"string","enum":["APP_LINK","PUBLIC_MENTION"]},"accountId":{"type":"string"}},"required":["kind"],"additionalProperties":false}
+                  },
+                  "required":["platformId","source","postsPerRun","delivery"],"additionalProperties":false
+                },
                 "target": $TARGET_SCHEMA,
                 "monitor": $MONITOR_SCHEMA,
                 "grants": {"type":"array","items":$GRANT_SCHEMA,"maxItems":100},

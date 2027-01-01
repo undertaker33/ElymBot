@@ -82,6 +82,7 @@ internal fun normalizeQqHosting(settings: PlatformAccountSettings): PlatformAcco
 
 private fun encodeSettings(settings: PlatformAccountSettings): JsonObject = buildJsonObject {
     put("type", settings.type.name)
+    put("communityReplyLimit", settings.communityReplyLimit?.let(::JsonPrimitive) ?: JsonNull)
     val r = settings.rules
     fun strings(key: String, values: Collection<String>) = put(key, JsonArray(values.map(::JsonPrimitive)))
     put("whitelist", r.whitelistEnabled); strings("users", r.users); strings("private", r.privateUsers)
@@ -179,5 +180,6 @@ private fun decodeSettings(value: String): PlatformAccountSettings {
                     field("account"), field("actor")))
             }.getOrNull()
         } ?: PlatformPublicContext.Restricted,
+        (o["communityReplyLimit"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 },
     )
 }

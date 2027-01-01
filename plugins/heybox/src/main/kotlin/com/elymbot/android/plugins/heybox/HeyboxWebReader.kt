@@ -10,16 +10,35 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+internal data class HeyboxNotificationLocation(val url: String, val root: String, val comment: String)
+internal data class HeyboxNotificationBatch(
+    val keys: List<String>, val anchor: String?, val complete: Boolean, val limited: Boolean,
+    val firstKey: String? = null,
+)
+private data class HeyboxNotificationSnapshot(val keys: List<String>, val end: Boolean)
 
 /** Site-specific navigation and fixed page operations. No page supplies executable code. */
 internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
     suspend fun <T> session(anonymous: Boolean = false, block: suspend Page.() -> T): T {
-        val session = host.openWebSession(HeyboxSite.ORIGIN, mapOf(HeyboxDom.OPERATION_ID to HeyboxDom.operationScript), anonymous)
+        val session = host.openWebSession(HeyboxSite.ORIGIN, mapOf(
+            HeyboxDom.OPERATION_ID to HeyboxDom.operationScript,
+            "heybox.community" to communityScript,
+        ), anonymous)
         try {
             return Page(session).block()
         } finally {
             withContext(NonCancellable) { session.close() }
         }
+    }
+
+    private val communityScript: String by lazy {
+        requireNotNull(HeyboxWebReader::class.java.getResourceAsStream("/heybox/community.js"))
+            .bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
 
     class Page(private val session: PlatformWebSession) {
@@ -47,11 +66,24 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
             currentUrl = url
         }
 
-        private suspend fun evaluate(arguments: String, timeoutMillis: Long = 30_000): JsonObject {
-            val raw = withTimeoutOrNull(timeoutMillis) { check(session.evaluate(HeyboxDom.OPERATION_ID, arguments)) }
+        private suspend fun evaluate(arguments: String, timeoutMillis: Long = 30_000, operation: String = HeyboxDom.OPERATION_ID): JsonObject {
+            val raw = withTimeoutOrNull(timeoutMillis) { check(session.evaluate(operation, arguments)) }
                 ?: throw HeyboxReadFailure(HeyboxReadError.UNAVAILABLE)
             return HeyboxDom.result(raw)
         }
+
+        suspend fun interaction(
+            op: String, url: String, account: String, root: String?, comment: String?,
+            author: String?, body: String?, text: String,
+        ): JsonObject = evaluate(buildJsonObject {
+            put("op", op); put("url", url); put("account", account); put("text", text)
+            if (root != null) put("root", root)
+            if (comment != null) put("comment", comment)
+            if (author != null) put("author", author)
+            if (body != null) put("body", body)
+        }.toString(), operation = "heybox.community")
+
+        suspend fun openPost(url: String) = navigate(url)
 
         /** Retry only a still-loading page, never a challenge, denial, or rate limit. */
         private suspend fun await(arguments: String, navigation: Boolean = false): JsonObject {
@@ -102,6 +134,11 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
 
         suspend fun account(): String {
             navigate(HeyboxSite.HOME)
+            return currentAccount()
+        }
+
+        /** Verify the visible account menu without navigating away from the current post. */
+        suspend fun currentAccount(): String {
             try {
                 return accountSnapshot()
             } catch (failure: HeyboxReadFailure) {
@@ -119,6 +156,110 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
         suspend fun sections(): HeyboxSections {
             navigate(HeyboxSite.HOME)
             return HeyboxDom.sections(await(HeyboxDom.sectionsArguments()))
+        }
+
+        private suspend fun notificationSnapshot(tab: String): HeyboxNotificationSnapshot {
+            if (tab !in setOf("comment", "at")) throw HeyboxReadFailure(HeyboxReadError.INVALID)
+            navigate("${HeyboxSite.ORIGIN}/message/home/$tab")
+            val data = await(buildJsonObject { put("op", "notifications"); put("tab", tab) }.toString(), navigation = true)
+            if ((data["kind"] as? JsonPrimitive)?.content != "notifications") throw HeyboxReadFailure(HeyboxReadError.STRUCTURE)
+            val keys = (data["keys"] as? JsonArray).orEmpty().mapNotNull {
+                (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.takeIf(String::isNotBlank)
+            }
+            return HeyboxNotificationSnapshot(keys, (data["end"] as? JsonPrimitive)?.content == "true")
+        }
+
+        private suspend fun scrollNotifications(tab: String) {
+            val data = evaluate(buildJsonObject { put("op", "scrollNotifications"); put("tab", tab) }.toString())
+            if ((data["kind"] as? JsonPrimitive)?.content != "notificationScroll") {
+                throw HeyboxReadFailure(HeyboxReadError.STRUCTURE)
+            }
+        }
+
+        /** Stop at the previous verified watermark, enough work for this poll, or the visible end. */
+        suspend fun scanNotifications(
+            tab: String, watermark: String?, processed: Set<String>, budget: Int, limitedFirst: String? = null,
+        ): HeyboxNotificationBatch {
+            require(budget in 1..4)
+            var previousCount = -1
+            var unchanged = 0
+            repeat(8) { page ->
+                val snapshot = notificationSnapshot(tab)
+                val duplicateKeys = snapshot.keys.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+                val keys = snapshot.keys.filterNot { it in duplicateKeys }
+                val anchor = watermark?.takeIf { it in keys }
+                val beforeAnchor = if (anchor == null) keys else keys.take(keys.indexOf(anchor))
+                if (anchor != null || snapshot.end) {
+                    return HeyboxNotificationBatch(beforeAnchor, anchor, complete = duplicateKeys.isEmpty(),
+                        limited = duplicateKeys.isNotEmpty(), firstKey = keys.firstOrNull())
+                }
+                if (beforeAnchor.count { it !in processed } >= budget) {
+                    return HeyboxNotificationBatch(beforeAnchor, null, complete = false, limited = false,
+                        firstKey = keys.firstOrNull())
+                }
+                if ((page == 0 && limitedFirst != null && keys.firstOrNull() == limitedFirst) ||
+                    snapshot.keys.size >= 160 || page == 7 || unchanged >= 2
+                ) {
+                    return HeyboxNotificationBatch(beforeAnchor, null, complete = false, limited = true,
+                        firstKey = keys.firstOrNull())
+                }
+                if (snapshot.keys.size == previousCount) unchanged++ else unchanged = 0
+                previousCount = snapshot.keys.size
+                scrollNotifications(tab)
+                delay(900)
+            }
+            return HeyboxNotificationBatch(emptyList(), null, complete = false, limited = true)
+        }
+
+        suspend fun openNotification(tab: String, key: String): HeyboxNotificationLocation {
+            // Recreate the bounded visible range before clicking the unique row.
+            var found = false
+            for (page in 0 until 8) {
+                val snapshot = notificationSnapshot(tab)
+                if (snapshot.keys.count { it == key } == 1) { found = true; break }
+                if (snapshot.end || snapshot.keys.size >= 160 || page == 7) break
+                scrollNotifications(tab)
+                delay(900)
+            }
+            if (!found) throw HeyboxReadFailure(HeyboxReadError.TARGET_MISMATCH)
+            HeyboxDom.navigation(evaluate(buildJsonObject {
+                put("op", "openNotification"); put("tab", tab); put("key", key)
+            }.toString()))
+            currentUrl = null
+            val data = await("""{"op":"notificationLocation"}""", navigation = true)
+            if ((data["kind"] as? JsonPrimitive)?.content != "notificationLocation") {
+                throw HeyboxReadFailure(HeyboxReadError.STRUCTURE)
+            }
+            val url = HeyboxSite.post((data["url"] as? JsonPrimitive)?.content)
+                ?: throw HeyboxReadFailure(HeyboxReadError.TARGET_MISMATCH)
+            val root = (data["root"] as? JsonPrimitive)?.content.orEmpty()
+            val comment = (data["comment"] as? JsonPrimitive)?.content.orEmpty()
+            if (!Regex("[1-9][0-9]{0,19}").matches(root) || !Regex("[1-9][0-9]{0,19}").matches(comment)) {
+                throw HeyboxReadFailure(HeyboxReadError.TARGET_MISMATCH)
+            }
+            // The official SPA has already navigated to this post with its locator query.
+            currentUrl = url
+            return HeyboxNotificationLocation(url, root, comment)
+        }
+
+        suspend fun focusedDetail(location: HeyboxNotificationLocation, history: Boolean = false): HeyboxPost {
+            val target = HeyboxReadTarget(HeyboxCandidate(location.url, "", "", emptyList(), null,
+                HeyboxVisibility.UNKNOWN), null)
+            suspend fun sample() = HeyboxDom.post(target, await(HeyboxDom.detailArguments(
+                target, comments = true, rootId = location.root, commentId = location.comment, history = history,
+            )))
+            var post = sample()
+            if (post.comments.any { it.id == location.comment && it.rootId == location.root }) return post
+            // Expand only the identified root, at most once. A missing control is a failed lookup.
+            HeyboxDom.navigation(evaluate(buildJsonObject {
+                put("op", "expandComment"); put("rootId", location.root)
+            }.toString()))
+            repeat(6) {
+                delay(350)
+                post = sample()
+                if (post.comments.any { it.id == location.comment && it.rootId == location.root }) return post
+            }
+            throw HeyboxReadFailure(HeyboxReadError.TARGET_MISMATCH)
         }
 
         private suspend fun openSection(name: String): HeyboxReadSource.Section {

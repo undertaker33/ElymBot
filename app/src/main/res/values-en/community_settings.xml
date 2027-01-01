@@ -1,0 +1,28 @@
+<resources>
+    <string name="community_settings_changed">Settings changed. Your changes were not saved.</string>
+    <string name="community_account_changed">Account or binding is no longer valid</string>
+    <string name="community_daily">Daily browsing</string>
+    <string name="community_tasks">Manage tasks</string>
+    <string name="community_owner">Owner account</string>
+    <string name="community_context">Owner conversation context</string>
+    <string name="community_auto">Auto-reply</string>
+    <string name="community_rules">Comment reply rules</string>
+    <string name="community_whitelist">Allowlist</string>
+    <string name="community_open">Open replies</string>
+    <string name="community_unbind_confirm">Unbind %1$s?</string>
+    <string name="community_bind">Bind</string>
+    <string name="community_always">Always reply</string>
+    <string name="community_window">Reply during a time window</string>
+    <string name="community_next_day">Ends the next day</string>
+    <string name="community_all_day">All day</string>
+    <string name="community_add">Add</string>
+    <string name="community_remove">Remove</string>
+    <string name="community_limit">Total auto-replies per proactive comment</string>
+    <string name="community_limit_required">Enter a positive whole number for the reply limit</string>
+    <string name="community_invalid_time">Invalid time (HH:mm)</string>
+    <string name="community_pending_id">User ID not yet added</string>
+    <string name="community_owner_input">User ID or name</string>
+    <string name="community_replace">Replace</string>
+    <string name="community_invalid_owner">Invalid owner ID</string>
+    <string name="community_sync_pending">Signed in · History sync incomplete</string>
+</resources>

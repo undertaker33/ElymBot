@@ -848,7 +848,7 @@ internal fun FlClashAnchoredMenu(
                 shadowElevation = 6.dp,
             ) {
                 Column(
-                    modifier = Modifier.padding(6.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState()).padding(6.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     content = content,
                 )

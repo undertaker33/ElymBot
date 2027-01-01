@@ -187,6 +187,12 @@ internal class FileScheduledTaskRepository(
             agentCompletionCondition = input.readNullableText(),
             lastCheckedAt = input.readNullableInstant(),
             dependencyReason = input.readNullableText(),
+            readingPlan = if (version >= 6) ReadingPlanStorage.read(input) else null,
+            notifiedPostIds = if (version >= 7) ReadingPlanStorage.readIds(input) else {
+                // Version 6 stored every read post, which is not evidence of a successful notification.
+                if (version >= 6) ReadingPlanStorage.readIds(input)
+                emptySet()
+            },
         )
     }
 
@@ -219,6 +225,8 @@ internal class FileScheduledTaskRepository(
         output.writeNullableText(task.agentCompletionCondition)
         output.writeNullableInstant(task.lastCheckedAt)
         output.writeNullableText(task.dependencyReason)
+        ReadingPlanStorage.write(output, task.readingPlan)
+        ReadingPlanStorage.writeIds(output, task.notifiedPostIds)
     }
 
     private fun readRun(input: DataInputStream, version: Int): TaskRunRecord {
@@ -254,6 +262,25 @@ internal class FileScheduledTaskRepository(
                     if (ids.size != count || ids.any(String::isBlank)) throw IOException("Invalid retry actions.")
                 }
             } else null,
+            readingCounts = if (version >= 6 && input.readBoolean()) {
+                val read = input.readInt()
+                val matched = input.readInt()
+                if (read !in 0..8 || matched !in -1..read) throw IOException("Invalid reading counts.")
+                val status = if (version >= 7) {
+                    try { com.elymbot.core.contract.ScheduledReadingRunStatus.valueOf(input.readUTF()) }
+                    catch (failure: IllegalArgumentException) { throw IOException("Invalid reading status.", failure) }
+                } else com.elymbot.core.contract.ScheduledReadingRunStatus.COMPLETE
+                val summary = if (version >= 7) input.readNullableText()?.also {
+                    if (it.length > 4000) throw IOException("Invalid reading summary.")
+                } else null
+                com.elymbot.core.contract.ScheduledReadingRunCounts(read, matched.takeIf { it >= 0 }, status, summary)
+            } else null,
+            readingMatchedIds = if (version >= 7) ReadingPlanStorage.readIds(input).also {
+                if (it.size > 8) throw IOException("Invalid matched post count.")
+            } else emptySet(),
+            claimedNotificationIds = if (version >= 7) ReadingPlanStorage.readIds(input).also {
+                if (it.size > 8) throw IOException("Invalid notification count.")
+            } else emptySet(),
         )
     }
 
@@ -280,6 +307,13 @@ internal class FileScheduledTaskRepository(
             output.writeInt(ids.size)
             ids.sorted().forEach(output::writeUTF)
         }
+        output.writeBoolean(run.readingCounts != null)
+        run.readingCounts?.let {
+            output.writeInt(it.readCount); output.writeInt(it.matchCount ?: -1)
+            output.writeUTF(it.status.name); output.writeNullableText(it.summary)
+        }
+        ReadingPlanStorage.writeIds(output, run.readingMatchedIds)
+        ReadingPlanStorage.writeIds(output, run.claimedNotificationIds)
     }
 
     private fun readMutationReceipt(input: DataInputStream): MutationReceipt = MutationReceipt(
@@ -363,7 +397,7 @@ internal class FileScheduledTaskRepository(
         const val LOCK_FILE_NAME = "scheduled-tasks.lock"
         const val MAGIC = 0x45595354
         const val LEGACY_SCHEMA_VERSION = 1
-        const val SCHEMA_VERSION = 5
+        const val SCHEMA_VERSION = 7
         const val HEADER_SIZE = 8
         const val MAX_FILE_SIZE_BYTES = 32L * 1024L * 1024L
         const val MAX_TASKS = 10_000

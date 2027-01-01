@@ -111,6 +111,17 @@ class CommunityPlatformPageTest {
     }
 
     @Test
+    fun incompleteHistorySyncPreservesLoginAndShowsWarning() {
+        val runtime = PlatformRuntimeState(
+            PlatformRuntimePhase.CONNECTED, accountId = "live",
+            failure = PlatformRuntimeFailure(PlatformRuntimeFailureReason.PROTOCOL, true),
+        )
+        val live = stopped.copy(accountId = "live", editingAccountId = "live", runtime = runtime)
+        assertEquals(R.string.community_sync_pending, CommunityAccount("Platform", live).status)
+        assertEquals(R.string.pa_signed_in, CommunityAccount("Platform", live.copy(runtime = runtime.copy(failure = null))).status)
+    }
+
+    @Test
     fun webLoginRequiresForegroundAndMatchingInstallationInLoginPhase() {
         val waiting = stopped.copy(runtime = PlatformRuntimeState(PlatformRuntimePhase.WAITING_FOR_LOGIN))
         assertTrue(waiting.canOpenWebLogin(installation, true))

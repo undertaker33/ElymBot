@@ -18,6 +18,13 @@ internal object AgentMessageJson {
                 put("parent", reference.parentMessageId?.let(::JsonPrimitive) ?: JsonNull)
             }
         } ?: JsonNull)
+        message.communityContext?.let { context ->
+            put("community", buildJsonObject {
+                put("author", context.postAuthorId)
+                put("body", context.postBody)
+                put("root", context.rootCommentId?.let(::JsonPrimitive) ?: JsonNull)
+            })
+        }
         put("segments", buildJsonArray { message.segments.forEach { add(encodeSegment(it)) } })
     }
 
@@ -30,7 +37,13 @@ internal object AgentMessageJson {
             MessageReference(readRoute(it.getValue("route").jsonObject), it.string("id"), it.stringOrNull("root"), it.stringOrNull("parent"))
         },
         segments = value.getValue("segments").jsonArray.map { decodeSegment(it.jsonObject) },
-    )
+    ).let { message ->
+        value.objectOrNull("community")?.let { context ->
+            message.withCommunityContext(CommunityMessageContext(
+                context.string("author"), context.string("body"), context.stringOrNull("root"),
+            ))
+        } ?: message
+    }
 
     fun encodeSegment(segment: AgentMessageSegment): JsonObject = buildJsonObject {
         fun type(name: String) = put("type", name)

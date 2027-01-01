@@ -7,6 +7,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
@@ -20,6 +21,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.elymbot.android.R
 import com.elymbot.core.contract.ScheduledTask
+import com.elymbot.core.contract.ScheduledReadingKind
+import com.elymbot.core.contract.ScheduledTaskReadingPlan
 import com.elymbot.core.contract.ScheduledTaskMonitorMode
 import com.elymbot.core.contract.ScheduledTaskState
 import com.elymbot.core.contract.ScheduledTaskDraft
@@ -52,7 +55,10 @@ internal fun ScheduledTaskEditor(
     sessionId: String,
     dismiss: () -> Unit,
     createMonitor: Boolean = false,
-    save: (ScheduledTaskDraft) -> Unit,
+    readingOption: ScheduledReadingOption? = null,
+    readingKind: ScheduledReadingKind? = null,
+    existingPlan: ScheduledTaskReadingPlan? = null,
+    save: (ScheduledTaskDraft, ScheduledTaskReadingPlan?) -> Unit,
 ) {
     val restarting = task?.state == ScheduledTaskState.COMPLETED
     val initial = remember(task) {
@@ -61,10 +67,11 @@ internal fun ScheduledTaskEditor(
         } else task.startLocalDateTime
     }
     var condition by rememberSaveable(task?.id) { mutableStateOf(task?.agentCompletionCondition.orEmpty()) }
-    val options by remember(service, sessionId) {
-        service.scheduledTaskMonitorOptions(sessionId)
+    val options by remember(service, sessionId, readingKind) {
+        if (readingKind == null) service.scheduledTaskMonitorOptions(sessionId)
+        else kotlinx.coroutines.flow.flowOf(emptyList<PlatformMonitorOption>())
     }.collectAsStateWithLifecycle(emptyList())
-    var monitoring by rememberSaveable(task?.id) { mutableStateOf(createMonitor || task?.monitor != null) }
+    var monitoring by rememberSaveable(task?.id) { mutableStateOf(readingKind == null && (createMonitor || task?.monitor != null)) }
     var mode by rememberSaveable(task?.id) { mutableStateOf(task?.monitor?.mode ?: ScheduledTaskMonitorMode.NEXT_CHANGE) }
     val scope = rememberCoroutineScope()
     var checking by remember { mutableStateOf(false) }
@@ -77,7 +84,7 @@ internal fun ScheduledTaskEditor(
     var timeZone by rememberSaveable(task?.id) { mutableStateOf(task?.timeZoneId ?: ZoneId.systemDefault().id) }
     var repeat by rememberSaveable(task?.id) {
         mutableStateOf(when (task?.repeatRule) {
-            null, ScheduledTaskRepeatRule.Once -> if (createMonitor) RepeatOption.Daily else RepeatOption.Once
+            null, ScheduledTaskRepeatRule.Once -> if (createMonitor || readingKind != null) RepeatOption.Daily else RepeatOption.Once
             ScheduledTaskRepeatRule.Daily -> RepeatOption.Daily
             ScheduledTaskRepeatRule.Weekly -> RepeatOption.Weekly
             is ScheduledTaskRepeatRule.IntervalHours -> RepeatOption.Interval
@@ -101,9 +108,12 @@ internal fun ScheduledTaskEditor(
     }
     var invalid by rememberSaveable(task?.id) { mutableStateOf(false) }
     val isoDate = stringResource(R.string.elym_task_date_format)
+    val readingPlatform = readingOption?.platformId ?: existingPlan?.readGrant?.installationIdentity?.pluginId
     Sheet(
-        stringResource(when {
+        if (readingPlatform != null && readingKind == ScheduledReadingKind.DELEGATION) pluginName(readingPlatform)
+        else stringResource(when {
             restarting -> R.string.task_restart
+            readingKind == ScheduledReadingKind.DAILY_BROWSING -> R.string.tc_daily
             monitoring -> R.string.tm_title
             task == null -> R.string.elym_task_new
             else -> R.string.elym_task_edit
@@ -113,7 +123,13 @@ internal fun ScheduledTaskEditor(
         deliberateSwipe = true,
         canDismiss = !busy,
     ) {
-        if (!createMonitor && task?.monitor == null && task?.target == null && (monitoring || options.isNotEmpty())) {
+        val reading = if (readingKind == null) null else if (readingOption == null) {
+            Text(stringResource(R.string.tc_unavailable), color = Danger)
+            null
+        } else key(sessionId, readingKind, readingOption) {
+            ReadingFields(service, sessionId, readingOption, readingKind, existingPlan)
+        }
+        if (readingKind == null && !createMonitor && task?.monitor == null && task?.target == null && (monitoring || options.isNotEmpty())) {
             TagChip(stringResource(R.string.task_monitor), monitoring) {
                 monitoring = !monitoring
                 if (monitoring && repeat == RepeatOption.Once) repeat = RepeatOption.Daily
@@ -158,14 +174,17 @@ internal fun ScheduledTaskEditor(
         }
         if (!monitoring) {
             Field(stringResource(R.string.elym_task_name), title, { title = it.take(40) })
-            Field(stringResource(R.string.elym_prompt), prompt, { prompt = it.take(1600) }, multiline = true)
+            Field(stringResource(if (readingKind == null) R.string.elym_prompt else R.string.tc_content), prompt, { prompt = it.take(1600) }, multiline = true)
         }
         val monitor = if (monitoring && task?.monitor == null) MonitorFields(options, mode, schedule) else {
             schedule()
-            task?.monitor?.copy(mode = mode)
+            if (readingKind == null) task?.monitor?.copy(mode = mode) else null
         }
         task?.let { Text(stringResource(it.statusLabel), color = Muted) }
-        val grants = if (monitor != null && task?.monitor == null) {
+        val grants = if (readingKind != null) {
+            listOfNotNull(reading?.readGrant,
+                (reading?.delivery as? com.elymbot.core.contract.ScheduledReadingDelivery.PublicMention)?.writeGrant)
+        } else if (monitor != null && task?.monitor == null) {
             (task?.grants.orEmpty() + listOf(monitor.checkTool, monitor.actionTool)).distinct()
         } else task?.grants.orEmpty()
         MonitorGroup(if (monitoring) R.string.tm_details else null) {
@@ -173,8 +192,8 @@ internal fun ScheduledTaskEditor(
                 Field(stringResource(R.string.elym_task_name), title, { title = it.take(40) })
                 Field(stringResource(R.string.elym_prompt), prompt, { prompt = it.take(1600) }, multiline = true)
             }
-            TaskBindings(monitor, task?.target, grants, null, showMode = false)
-            Field(stringResource(R.string.task_condition), condition, { condition = it })
+            if (readingKind == null) TaskBindings(monitor, task?.target, grants, null, showMode = false)
+            if (readingKind == null) Field(stringResource(R.string.task_condition), condition, { condition = it })
         }
         if (rejected) Text(stringResource(R.string.tm_rejected), color = Danger)
         if (invalid) Text(stringResource(R.string.elym_invalid_input), color = Danger)
@@ -196,14 +215,14 @@ internal fun ScheduledTaskEditor(
                     }
                     ScheduledTaskDraft(
                         title.trim(), prompt.trim(), start, zone.id, repeatRule, endCondition,
-                        target = task?.target, monitor = monitor,
-                        grants = grants, agentCompletionCondition = condition.trim().ifBlank { null },
+                        target = task?.target?.takeIf { readingKind == null }, monitor = monitor,
+                        grants = grants, agentCompletionCondition = condition.trim().takeIf { readingKind == null && it.isNotEmpty() },
                     )
                 }.getOrNull()
                 invalid = draft == null
                 if (draft != null && !busy) {
                     if (monitor == null) {
-                        if (!monitoring) save(draft)
+                        if (!monitoring && (readingKind == null || reading != null)) save(draft, reading)
                     } else {
                         checking = true
                         rejected = false
@@ -218,11 +237,11 @@ internal fun ScheduledTaskEditor(
                                 checking = false
                             }
                             rejected = !valid
-                            if (valid) save(draft)
+                            if (valid) save(draft, null)
                         }
                     }
                 }
-            }, primary = true, enabled = !busy && (!monitoring || monitor != null) && title.isNotBlank() && prompt.isNotBlank())
+            }, primary = true, enabled = !busy && (readingKind == null || reading != null) && (!monitoring || monitor != null) && title.isNotBlank() && prompt.isNotBlank())
             Action(stringResource(R.string.elym_cancel), dismiss, enabled = !busy)
         }
     }

@@ -7,6 +7,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -79,6 +81,10 @@ class ScheduledTaskChatCardTest {
                     Conversation(messages = listOf(ChatMessage("card", task.title, assistant = true, scheduledTaskId = task.id))),
                 )
                 override fun scheduledTasksAvailable(sessionId: String) = flowOf(sessionId == mainSummary.id)
+                override fun scheduledTaskReadingPlans(sessionId: String) =
+                    flowOf(emptyMap<String, com.elymbot.core.contract.ScheduledTaskReadingPlan>())
+                override fun scheduledReadingOptions(sessionId: String) =
+                    flowOf(emptyList<com.elymbot.android.ui.ScheduledReadingOption>())
                 override fun scheduledTaskUiState(sessionId: String, taskId: String?) = updates
             }
             activity.viewModelStore.clear()
@@ -102,6 +108,21 @@ class ScheduledTaskChatCardTest {
         compose.waitUntil(timeoutMillis = 5_000) {
             compose.onAllNodes(hasText(view)).fetchSemanticsNodes().size == 1
         }
+        val menu = compose.activity.getString(R.string.elym_chat_menu)
+        val center = compose.activity.getString(R.string.tc_center)
+        val legacy = compose.activity.getString(R.string.elym_scheduled_tasks)
+        compose.onNodeWithContentDescription(menu).performClick()
+        compose.onNodeWithText(legacy).assertExists()
+        compose.onNodeWithText(center).performScrollTo().performClick()
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodes(hasText(other.title)).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText(center).assertIsDisplayed()
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.elym_back)).performClick()
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodes(hasText(view)).fetchSemanticsNodes().size == 1
+        }
+        compose.onNodeWithContentDescription(menu).assertIsDisplayed()
         for ((state, label) in listOf(
             ScheduledTaskState.RUNNING to R.string.elym_task_enabled,
             ScheduledTaskState.PAUSED to R.string.elym_task_paused,

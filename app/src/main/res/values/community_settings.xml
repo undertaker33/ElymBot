@@ -1,0 +1,28 @@
+<resources>
+    <string name="community_settings_changed">设置已变更，本次修改未保存</string>
+    <string name="community_account_changed">账号或绑定信息已失效</string>
+    <string name="community_daily">日常浏览</string>
+    <string name="community_tasks">委托管理</string>
+    <string name="community_owner">主人账号</string>
+    <string name="community_context">主人互动上下文</string>
+    <string name="community_auto">自动回复</string>
+    <string name="community_rules">评论回复规则</string>
+    <string name="community_whitelist">白名单</string>
+    <string name="community_open">开放回复</string>
+    <string name="community_unbind_confirm">解除与 %1$s 的绑定？</string>
+    <string name="community_bind">绑定</string>
+    <string name="community_always">始终自动回复</string>
+    <string name="community_window">指定时间段自动回复</string>
+    <string name="community_next_day">次日结束</string>
+    <string name="community_all_day">全天</string>
+    <string name="community_add">添加</string>
+    <string name="community_remove">移除</string>
+    <string name="community_limit">每条主动评论的自动回复总上限</string>
+    <string name="community_limit_required">回复上限须为正整数</string>
+    <string name="community_invalid_time">时间格式无效（HH:mm）</string>
+    <string name="community_pending_id">用户 ID 尚未添加</string>
+    <string name="community_owner_input">用户 ID 或昵称</string>
+    <string name="community_replace">更换</string>
+    <string name="community_invalid_owner">主人 ID 无效</string>
+    <string name="community_sync_pending">已登录 · 历史消息未同步完毕</string>
+</resources>

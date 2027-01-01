@@ -136,4 +136,19 @@ class HeyboxDomTest {
         val wrongTitle = JsonObject(result + ("title" to JsonPrimitive("Changed")))
         expectError(HeyboxReadError.TARGET_MISMATCH) { HeyboxDom.post(target, wrongTitle) }
     }
+
+    @Test fun duplicateCommentIdsRequireIdenticalEvidence() {
+        fun detail(secondAuthor: String) = json("""{"kind":"detail","url":"$url","authorUrl":"$author",
+            "title":"A title","body":"Body","comments":[
+                {"id":"r1","rootId":"r1","authorUrl":"$author","text":"Root"},
+                {"id":"c1","rootId":"r1","parentId":"r1","authorUrl":"$author","text":"Child"},
+                {"id":"c1","rootId":"r1","parentId":"r1","authorUrl":"$secondAuthor","text":"Child"}
+            ],"images":[]}""")
+        val post = HeyboxDom.post(target, detail(author))
+        assertEquals(listOf("r1", "c1"), post.comments.map { it.id })
+        assertEquals("r1", post.comments.last().parentId)
+        expectError(HeyboxReadError.TARGET_MISMATCH) {
+            HeyboxDom.post(target, detail("$origin/app/user/profile/other"))
+        }
+    }
 }

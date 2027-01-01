@@ -14,6 +14,8 @@ internal object HeyboxSite {
     private val profileId = Regex("[A-Za-z0-9_-]{1,80}")
 
     fun post(raw: String?): String? = canonical(raw, postPath)
+    fun postForId(id: String): String? = id.takeIf { it.matches(Regex("[A-Za-z0-9]{1,32}")) }
+        ?.let { "$ORIGIN/app/bbs/link/$it" }
     fun profile(raw: String?): String? = canonical(raw, profilePath)
     fun topic(raw: String?): String? = canonical(raw, topicPath)
     fun profileForId(id: String): String? =
@@ -73,6 +75,8 @@ internal data class HeyboxComment(
     val parentId: String?,
     val authorUrl: String?,
     val text: String,
+    val authorName: String? = null,
+    val mentionedAccounts: Set<String> = emptySet(),
 )
 
 internal data class HeyboxPost(
@@ -87,6 +91,7 @@ internal data class HeyboxPost(
     /** Observed image URLs only. Each must pass the anonymous image policy before use. */
     val imageUrls: List<String>,
     val imageState: HeyboxImageState = HeyboxImageState.NONE,
+    val authorName: String? = null,
 )
 
 internal enum class HeyboxImageState { NONE, NOT_READY, REJECTED, READY }

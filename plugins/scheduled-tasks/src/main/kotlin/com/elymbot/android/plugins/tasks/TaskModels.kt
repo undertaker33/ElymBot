@@ -8,6 +8,7 @@ import com.elymbot.core.contract.ScheduledTaskTarget
 import com.elymbot.core.contract.ScheduledTaskToolGrant
 import com.elymbot.core.contract.ScheduledTaskGrantOrigin
 import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.ScheduledTaskReadingPlan
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -80,6 +81,8 @@ internal data class TaskRecord(
     val agentCompletionCondition: String? = null,
     val lastCheckedAt: Instant? = null,
     val dependencyReason: String? = null,
+    val readingPlan: ScheduledTaskReadingPlan? = null,
+    val notifiedPostIds: Set<String> = emptySet(),
 )
 
 internal enum class TaskRunOrigin {
@@ -124,6 +127,9 @@ internal data class TaskRunRecord(
     val target: ScheduledTaskTarget? = null,
     val actionReceipts: List<ScheduledTaskActionReceipt> = emptyList(),
     val retryActionIds: Set<String>? = null,
+    val readingCounts: com.elymbot.core.contract.ScheduledReadingRunCounts? = null,
+    val readingMatchedIds: Set<String> = emptySet(),
+    val claimedNotificationIds: Set<String> = emptySet(),
 )
 
 internal enum class MutationResultKind {

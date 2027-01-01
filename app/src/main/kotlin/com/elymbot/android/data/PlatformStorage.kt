@@ -241,6 +241,21 @@ internal object PlatformCommandReceiptStatus {
 
 @Dao
 interface PlatformRouteDao {
+    /** Count automatic reply turns with a confirmed or possibly applied effect. */
+    @Query("""
+        SELECT COUNT(*) FROM (
+            SELECT s.turnSequence FROM reply_submissions s
+            JOIN reply_deliveries d ON d.messageId = s.messageId
+            WHERE s.sessionId = :session AND s.turnSequence != :exceptTurn
+            AND s.toolCallId NOT LIKE 'manual:%' AND d.targetKey NOT LIKE 'manual:%'
+            AND d.targetKind = 'PLATFORM' AND d.status IN ('DELIVERED', 'SENDING', 'UNKNOWN')
+            UNION
+            SELECT turnSequence FROM retired_reply_receipts
+            WHERE sessionId = :session AND turnSequence != :exceptTurn
+            AND targetKey NOT LIKE 'manual:%' AND status IN ('DELIVERED', 'UNKNOWN')
+        )
+    """)
+    suspend fun communityAutomaticReplyCount(session: String, exceptTurn: Long): Int
     @Query("SELECT * FROM platform_rate_states WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId = :scope LIMIT 1")
     suspend fun rateState(plugin: String, instance: String, account: String, scope: String): PlatformRateStateEntity?
 
@@ -458,8 +473,14 @@ interface PlatformRouteDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertInbound(item: PlatformInboundInboxEntity): Long
 
+    @Update
+    suspend fun updateInbound(item: PlatformInboundInboxEntity): Int
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertInboundSegments(items: List<PlatformInboundSegmentEntity>)
+
+    @Query("DELETE FROM platform_inbound_segments WHERE inboxId = :inboxId")
+    suspend fun deleteInboundSegments(inboxId: String)
 
     @Query("SELECT * FROM platform_inbound_segments WHERE inboxId = :inboxId ORDER BY segmentIndex")
     suspend fun inboundSegments(inboxId: String): List<PlatformInboundSegmentEntity>

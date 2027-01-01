@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.MessageReference
 import com.elymbot.core.contract.PlatformPluginHandle
 import com.elymbot.core.contract.QqPlatformSettings
@@ -142,8 +143,7 @@ internal class AppReplyTargetSnapshotProvider(
             }
             target.scene in setOf(com.elymbot.core.contract.PlatformMessageScene.COMMENT,
                 com.elymbot.core.contract.PlatformMessageScene.DISCUSSION) -> {
-                val id = message.messageId ?: throw ReplyTargetAuthorizationException()
-                MessageReference(target, id, message.reference?.rootMessageId ?: id, id)
+                communityReplyReference(target, message) ?: throw ReplyTargetAuthorizationException()
             }
             else -> null
         }
@@ -326,6 +326,16 @@ internal fun PlatformTurnRouteEntity.toPlatformTargetRoute() = MessageRoute(
 
 internal fun PlatformTurnRouteEntity.toPlatformReplyReference(): MessageReference? =
     referenceMessageId?.let { MessageReference(toPlatformTargetRoute(), it) }
+
+/** The target is the triggering comment even when its parent is not observable. */
+internal fun communityReplyReference(target: MessageRoute, message: AgentMessage): MessageReference? {
+    val id = message.messageId?.takeIf(String::isNotBlank) ?: return null
+    val context = message.communityContext
+    val root = if (context != null) {
+        context.rootCommentId?.takeIf { it.isNotBlank() && it == target.threadId } ?: return null
+    } else message.reference?.rootMessageId ?: id
+    return MessageReference(target, id, root, id)
+}
 
 internal fun PlatformInboundInboxEntity.authorizedOwnerRoute(
     identity: ToolInstallationIdentity,

@@ -38,8 +38,14 @@ internal class HeyboxTools(
 
     val declarations = listOf(SECTIONS, SEARCH, LIST, READ).map {
         PluginToolDeclaration(it, PluginToolAccess.PUBLIC_READ, requiresAccount = true)
+    } + PluginToolDeclaration(COMMENT, PluginToolAccess.PLATFORM_ACTION, requiresAccount = true, requiresTarget = true)
+    val sources: List<ToolSource> = declarations.map {
+        when (it.toolId) {
+            READ -> ImageSource()
+            COMMENT -> HeyboxCommentTool(installation) { handle }
+            else -> Source(it.toolId)
+        }
     }
-    val sources: List<ToolSource> = declarations.map { if (it.toolId == READ) ImageSource() else Source(it.toolId) }
 
     private open inner class Source(private val id: String) : ReadOnlyToolSource {
         override val definition = ToolDefinition(
@@ -77,10 +83,12 @@ internal class HeyboxTools(
             return try {
                 val args = arguments(call.argumentsJson)
                 val successful = mutableListOf<String>()
+                val observed = mutableListOf<HeyboxPost>()
                 onProgress(ToolProgress("正在读取小黑盒公开内容"))
                 val content = handle.withReader(context, onVerified = { account ->
                     val scope = HeyboxCandidateScope.of(context, account)
                     successful.forEach { candidates.finish(scope, it, true) }
+                    handle.observe(account.substringAfterLast('/'), observed)
                 }) { reader, page, account ->
                     val scope = HeyboxCandidateScope.of(context, account)
                     when (id) {
@@ -142,6 +150,7 @@ internal class HeyboxTools(
                                 read = { page.detail(it, includeComments, includeImages) },
                                 failed = { candidates.finish(scope, it, false) })
                             val round = batch.round
+                            observed += round.posts
                             val skipped = batch.skipped
                             successful += round.posts.map { it.url }
                             val projected = mutableListOf<ModelContentPart.Image>()
@@ -285,6 +294,7 @@ internal class HeyboxTools(
         const val SEARCH = "heybox_search"
         const val LIST = "heybox_list"
         const val READ = "heybox_read"
+        const val COMMENT = "heybox_comment"
     }
 }
 

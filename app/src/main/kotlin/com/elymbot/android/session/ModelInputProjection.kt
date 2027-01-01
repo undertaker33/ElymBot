@@ -140,6 +140,12 @@ internal class ModelInputProjection(
         val range = MediaTimeRangeParser.parseResult(rangeText)
         var inline = false
         val message = projectQqOfficialSelfMentionForModel(source.platformInbox, source.message)
+        if (!referenced) message.communityContext?.let { context ->
+            if (!stillAuthorized()) throw IllegalStateException("Input authorization changed")
+            val body = context.postBody.take(minOf(textRemaining / 2, 16_384))
+            textRemaining -= body.length
+            if (body.isNotEmpty()) parts += ModelContentPart.Text("[Public post by ${context.postAuthorId}]\n$body\n[Comment]\n")
+        }
         for ((index, segment) in message.segments.withIndex()) {
             if (!includeInlineQuote && source.details[index]?.inlineQuote == true) continue
             if (!stillAuthorized()) throw IllegalStateException("Input authorization changed")

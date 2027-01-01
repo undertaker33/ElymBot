@@ -9,6 +9,12 @@ import com.elymbot.core.contract.PlatformCapabilities
 import com.elymbot.core.contract.PlatformDeliveryFailure
 import com.elymbot.core.contract.PlatformDeliveryResult
 import com.elymbot.core.contract.PlatformInboundSink
+import com.elymbot.core.contract.PlatformDirectoryHandle
+import com.elymbot.core.contract.PlatformDirectoryEntry
+import com.elymbot.core.contract.PlatformCommunityPolicyProvider
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformSceneCapability
+import com.elymbot.core.contract.PlatformSegmentType
 import com.elymbot.core.contract.PlatformLoginException
 import com.elymbot.core.contract.PlatformMediaReadResult
 import com.elymbot.core.contract.PlatformOutboundMessage
@@ -20,10 +26,21 @@ import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.PlatformWebResult
 import com.elymbot.core.contract.PlatformWebSessionProvider
+import com.elymbot.core.contract.ScheduledPlatformReadingHandle
+import com.elymbot.core.contract.ScheduledPlatformReadRequest
+import com.elymbot.core.contract.ScheduledPlatformReadResult
+import com.elymbot.core.contract.ScheduledPlatformMentionRequest
+import com.elymbot.core.contract.ScheduledReadingSections
+import com.elymbot.core.contract.ScheduledReadingSource
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolInstallationIdentity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,11 +53,34 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class HeyboxPlatformHandle(
     private val installation: ToolInstallationIdentity,
     private val images: HeyboxImageFetcher = HeyboxPublicImages(),
-) : PlatformPluginHandle, BotSettingsUiHandle {
+) : PlatformPluginHandle, BotSettingsUiHandle, ScheduledPlatformReadingHandle, PlatformDirectoryHandle {
     private val gate = Mutex()
     private val closed = AtomicBoolean(false)
     private val stateValue = MutableStateFlow(PlatformRuntimeState(PlatformRuntimePhase.STOPPED))
     private val tools = HeyboxTools(installation, images)
+    private val interactions = HeyboxInteractions(this, installation)
+    private val directory = HeyboxDirectory()
+    override val directoryVersion = directory.version
+    override suspend fun observedDirectory(): List<PlatformDirectoryEntry> =
+        directory.snapshot(stateValue.value.accountId?.takeIf { stateValue.value.phase == PlatformRuntimePhase.CONNECTED })
+
+    /** Call only after the reader has reverified the active account. */
+    fun observe(account: String, posts: List<HeyboxPost>) {
+        if (running && stateValue.value.phase == PlatformRuntimePhase.CONNECTED && stateValue.value.accountId == account) {
+            directory.observe(account, posts)
+        }
+    }
+
+    fun reportNotificationLimit(account: String, limited: Boolean) {
+        val current = stateValue.value
+        if (!running || current.phase != PlatformRuntimePhase.CONNECTED || current.accountId != account) return
+        stateValue.compareAndSet(current, current.copy(failure = if (limited)
+            PlatformRuntimeFailure(PlatformRuntimeFailureReason.PROTOCOL, retryable = true) else null))
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var polling: Job? = null
+    private var policy: PlatformCommunityPolicyProvider? = null
+    private var inbound: PlatformInboundSink? = null
     @Volatile private var provider: PlatformWebSessionProvider? = null
     @Volatile private var running = false
     @Volatile private var activeJob: Job? = null
@@ -50,16 +90,40 @@ internal class HeyboxPlatformHandle(
 
     override val platformId = "heybox"
     override val state = stateValue.asStateFlow()
-    override val capabilities = PlatformCapabilities(accountTypes = setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT))
+    override val capabilities = PlatformCapabilities(
+        accountTypes = setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT),
+        scenes = mapOf(PlatformMessageScene.COMMENT to PlatformSceneCapability(
+            receive = true, send = true, reply = true, nestedReply = true,
+            segmentTypes = setOf(PlatformSegmentType.TEXT),
+        )),
+    )
     override val toolSources = tools.sources
     override val toolDeclarations = tools.declarations
     override fun createSettingsPresenter(): BotSettingsPresenter = HeyboxSettingsPresenter()
+    override val scheduledReadingToolId = HeyboxTools.READ
+    override fun requiredScheduledReadTools(source: ScheduledReadingSource): Set<String> = when (source) {
+        is ScheduledReadingSource.Search -> setOf(HeyboxTools.SEARCH, HeyboxTools.READ)
+        is ScheduledReadingSource.Section -> setOf(HeyboxTools.SECTIONS, HeyboxTools.LIST, HeyboxTools.READ)
+        is ScheduledReadingSource.Author -> setOf(HeyboxTools.LIST, HeyboxTools.READ)
+    }
+
+    override suspend fun readScheduledPosts(request: ScheduledPlatformReadRequest): ScheduledPlatformReadResult =
+        HeyboxScheduledReader(this, installation).read(request)
+
+    override suspend fun scheduledReadingSections(accountId: String): ScheduledReadingSections =
+        HeyboxScheduledReader(this, installation).sections(accountId)
+
+    // The public editor has no verified account-selection control for a real mention.
+    override suspend fun mentionScheduledPost(request: ScheduledPlatformMentionRequest): PlatformDeliveryResult =
+        PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MENTION, retryable = false)
 
     override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) {
         exclusive {
             check(!closed.get())
             running = true
             provider = runtimeHost as? PlatformWebSessionProvider
+            policy = runtimeHost as? PlatformCommunityPolicyProvider
+            inbound = inboundSink
             stateValue.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTING)
             restore()
         }
@@ -130,6 +194,9 @@ internal class HeyboxPlatformHandle(
 
     override suspend fun stop() {
         running = false
+        directory.activate(null)
+        polling?.cancel()
+        polling = null
         val current = currentCoroutineContext()[Job]
         activeJob?.takeUnless { it === current }?.cancel()
         gate.withLock {
@@ -139,6 +206,9 @@ internal class HeyboxPlatformHandle(
     }
 
     override suspend fun logout() {
+        directory.activate(null)
+        polling?.cancel()
+        polling = null
         exclusive {
             val host = provider ?: throw PlatformLoginException(PlatformLoginException.Reason.NOT_READY)
             tools.clear()
@@ -169,11 +239,20 @@ internal class HeyboxPlatformHandle(
         context: ToolExecutionContext,
         onVerified: (String) -> Unit = {},
         block: suspend (HeyboxWebReader, HeyboxWebReader.Page, String) -> T,
+    ): T = withAccountReader(context.installationIdentity, null, onVerified, block)
+
+    /** Operations are serialized and the account is verified before and after page access. */
+    suspend fun <T> withAccountReader(
+        identity: ToolInstallationIdentity?,
+        expectedAccount: String?,
+        onVerified: (String) -> Unit = {},
+        block: suspend (HeyboxWebReader, HeyboxWebReader.Page, String) -> T,
     ): T = exclusive {
         val host = provider
         val profile = confirmedProfile
         if (closed.get() || !running || host == null || profile == null ||
-            stateValue.value.phase != PlatformRuntimePhase.CONNECTED || context.installationIdentity != installation
+            stateValue.value.phase != PlatformRuntimePhase.CONNECTED || identity != installation ||
+            (expectedAccount != null && profile.substringAfterLast('/') != expectedAccount)
         ) throw HeyboxReadFailure(HeyboxReadError.LOGIN_REQUIRED)
         val reader = HeyboxWebReader(host)
         try {
@@ -218,10 +297,20 @@ internal class HeyboxPlatformHandle(
     private fun connected(profile: String) {
         if (confirmedProfile != profile) tools.clear()
         confirmedProfile = profile
+        directory.activate(profile.substringAfterLast('/'))
         stateValue.value = PlatformRuntimeState(PlatformRuntimePhase.CONNECTED, accountId = profile.substringAfterLast('/'))
+        val currentPolicy = policy
+        val currentSink = inbound
+        if (running && currentPolicy != null && currentSink != null && polling?.isActive != true) {
+            polling = scope.launch {
+                HeyboxCommunityPoller(this@HeyboxPlatformHandle, installation,
+                    currentPolicy::communityPollingEnabled, currentSink).run()
+            }
+        }
     }
 
     private fun failed(code: HeyboxReadError) {
+        directory.activate(null)
         tools.invalidateCandidates()
         stateValue.value = if (code in setOf(HeyboxReadError.LOGIN_REQUIRED, HeyboxReadError.IDENTITY_UNVERIFIED,
                 HeyboxReadError.CHALLENGE)
@@ -240,7 +329,7 @@ internal class HeyboxPlatformHandle(
     }
 
     override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult =
-        PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_SCENE, retryable = false)
+        interactions.send(request)
 
     override suspend fun copyMedia(
         reference: MediaResourceReference,
@@ -251,6 +340,11 @@ internal class HeyboxPlatformHandle(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         running = false
+        scope.cancel()
+        directory.activate(null)
+        polling = null
+        policy = null
+        inbound = null
         activeJob?.cancel()
         provider = null
         confirmedProfile = null

@@ -2429,6 +2429,53 @@ class T04PlatformHostTest {
     }
 
     @Test
+    fun storedCommunityContextPromotesOnceWhenAnIndependentLiveMentionArrives() = runBlocking {
+        val fixture = Fixture.create()
+        try {
+            val policies = PlatformAccountPolicyStore(fixture.database)
+            val current = requireNotNull(policies.read(fixture.identity, "account"))
+            assertEquals(PlatformUiActionResult.Completed, fixture.service.savePlatformAccountSettings(
+                "main", fixture.identity, "account", current.revision,
+                current.settings.copy(hosting = PlatformHostingSettings(PlatformHostingMode.ALWAYS),
+                    communityReplyLimit = 3), false,
+            ))
+            val sink = fixture.sink()
+            val route = fixture.route(PlatformMessageScene.COMMENT, "owner")
+            val root = requireNotNull(route.threadId)
+            val scopeId = platformConversationScopeId(fixture.identity, route, true)
+            val dao = fixture.database.platformRouteDao()
+            suspend fun stored() = requireNotNull(dao.scopedInbound(
+                fixture.identity.pluginId, fixture.identity.instanceId, scopeId, root,
+            ))
+            fun incoming(actor: String, mention: Boolean): PlatformInboundEnvelope {
+                val envelope = fixture.envelope(route.copy(actorId = actor), root, "PROMOTED_MENTION", mention)
+                return envelope.copy(message = envelope.message.withCommunityContext(
+                    CommunityMessageContext("account", "Public post", root),
+                ))
+            }
+            assertEquals(PlatformInboundResult.Accepted, sink.accept(incoming("owner", false)))
+            val prior = stored()
+            assertEquals("STORED_CONTEXT", prior.status)
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(incoming("other", true)))
+            assertEquals("STORED_CONTEXT", stored().status)
+            val results = withTimeout(10_000) {
+                List(2) { async { sink.accept(incoming("owner", true)) } }.awaitAll()
+            }
+            assertEquals(1, results.count { it == PlatformInboundResult.Accepted })
+            assertEquals(1, results.count { it == PlatformInboundResult.Duplicate })
+            fixture.awaitRequest("PROMOTED_MENTION")
+            val promoted = stored()
+            assertEquals(prior.id, promoted.id)
+            assertEquals(prior.sessionId, promoted.sessionId)
+            assertEquals("TRIGGER_AGENT", promoted.processing)
+            assertEquals("owner", promoted.targetActorId)
+            assertEquals(PlatformInboundResult.Duplicate, sink.accept(incoming("owner", false)))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun communityContinuationAndGroupHistoryStayInsideTheirScope() = runBlocking {
         val fixture = Fixture.create()
         try {

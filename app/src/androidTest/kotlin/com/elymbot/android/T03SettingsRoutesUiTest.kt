@@ -105,6 +105,32 @@ class T03SettingsRoutesUiTest {
     val compose = createAndroidComposeRule<MainActivity>()
 
     @Test
+    fun taskCenterReturnsToFilteredSettings() {
+        val base = createSyntheticUiService(MutableStateFlow(AppGuideState(AppGuideStatus.Ready, ProbeStatus.Supported)))
+        setAppContent(
+            service = object : ElymBotUiService by base {
+                override fun scheduledTasksAvailable(sessionId: String) = flowOf(false)
+            },
+            motionMode = MotionMode.REDUCED,
+            backgroundPort = FakeBackgroundSettingsPort(healthyBackgroundSnapshot()),
+        )
+        compose.onNode(tabMatcher() and hasText(label(R.string.elym_settings))).performClick()
+        waitForHeading(R.string.elym_settings)
+        val search = label(R.string.elym_search)
+        val title = label(R.string.tc_center)
+        compose.onNodeWithContentDescription(search).performClick()
+        compose.onNode(hasContentDescription(search) and hasSetTextAction()).performTextInput(title)
+        val row = hasText(title) and hasClickAction() and !hasSetTextAction()
+        compose.onNode(row).performClick()
+        waitForHeading(R.string.tc_center)
+        compose.onNodeWithText(label(R.string.elym_plugins_discover)).assertExists()
+        compose.onNodeWithContentDescription(label(R.string.elym_back)).performClick()
+        waitForHeading(R.string.elym_settings)
+        compose.onNode(row).assertIsDisplayed()
+        compose.onNode(hasSetTextAction() and hasText(title)).assertExists()
+    }
+
+    @Test
     fun settingsBackgroundRouteOpensTogglesRefreshesAndReturnsPreservingSettingsSearch() {
         val backgroundPort = FakeBackgroundSettingsPort(attentionBackgroundSnapshot())
         val requestedPermissions = CopyOnWriteArrayList<String>()

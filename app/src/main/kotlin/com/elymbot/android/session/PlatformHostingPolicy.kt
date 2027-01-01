@@ -44,7 +44,11 @@ data class PlatformAccountSettings(
     val hosting: PlatformHostingSettings,
     val persona: PlatformPersonaSelection = PlatformPersonaSelection.FollowMain,
     val publicContext: PlatformPublicContext = PlatformPublicContext.Restricted,
-)
+    /** Open community replies require an explicitly configured per-thread limit. */
+    val communityReplyLimit: Int? = null,
+) {
+    init { require(communityReplyLimit == null || communityReplyLimit > 0) }
+}
 
 /** Full context requires a recorded confirmation for the current verified owner and installation. */
 sealed interface PlatformPublicContext {
@@ -76,6 +80,27 @@ internal fun allowsFullPublicContext(
         (route.scene == PlatformMessageScene.COMMENT || route.scene == PlatformMessageScene.DISCUSSION) &&
         !route.contentId.isNullOrBlank() && !route.threadId.isNullOrBlank()
 }
+
+/** Community accounts support only continuous or scheduled automatic replies. */
+internal fun communityAutomaticEnabled(settings: PlatformAccountSettings, now: Long): Boolean {
+    val hosting = settings.hosting
+    if (!hosting.autoReplyEnabled) return false
+    val time = Instant.ofEpochMilli(now).atZone(hosting.zone).toLocalTime()
+    val within = when (hosting.mode) {
+        PlatformHostingMode.ALWAYS -> true
+        PlatformHostingMode.TIME_WINDOW -> when {
+            hosting.windowStart == hosting.windowEnd -> true
+            hosting.windowStart < hosting.windowEnd -> time >= hosting.windowStart && time < hosting.windowEnd
+            else -> time >= hosting.windowStart || time < hosting.windowEnd
+        }
+        PlatformHostingMode.MANUAL, PlatformHostingMode.AFTER_TIMEOUT -> false
+    }
+    return within && (settings.rules.whitelistEnabled || settings.communityReplyLimit != null)
+}
+
+internal fun communityReplyAvailable(settings: PlatformAccountSettings, now: Long, replies: Int): Boolean =
+    communityAutomaticEnabled(settings, now) &&
+        (settings.rules.whitelistEnabled || settings.communityReplyLimit?.let { replies < it } == true)
 
 /** Persist a restriction on identity changes to prevent a later revival. */
 internal fun restrictPublicContextForIdentity(

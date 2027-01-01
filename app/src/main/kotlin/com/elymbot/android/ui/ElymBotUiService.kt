@@ -177,6 +177,20 @@ interface ElymBotUiService {
     suspend fun dismissFailedDelivery(sessionId: String, messageId: String, deliveryId: String)
     suspend fun skipAppGuide()
     suspend fun setTimeAwarenessEnabled(enabled: Boolean) = Unit
+    fun scheduledReadingRunCounts(sessionId: String): Flow<Map<String, com.elymbot.core.contract.ScheduledReadingRunCounts>> = flowOf(emptyMap())
+    suspend fun scheduledTaskPendingReadingPlan(
+        sessionId: String, confirmationId: String,
+    ): com.elymbot.core.contract.ScheduledTaskReadingPlan? = null
+    fun scheduledTaskReadingPlans(sessionId: String): Flow<Map<String, com.elymbot.core.contract.ScheduledTaskReadingPlan>> = flowOf(emptyMap())
+    fun scheduledReadingOptions(sessionId: String): Flow<List<ScheduledReadingOption>> = flowOf(emptyList())
+    suspend fun requestScheduledReadingTaskAction(
+        sessionId: String, requestId: String, action: ScheduledTaskAction,
+        plan: com.elymbot.core.contract.ScheduledTaskReadingPlan,
+    ): ScheduledTaskActionResult = ScheduledTaskActionResult.Rejected(com.elymbot.core.contract.ScheduledTaskRejection.UNAUTHORIZED)
+    suspend fun scheduledReadingSections(
+        sessionId: String, readGrant: com.elymbot.core.contract.ScheduledTaskToolGrant,
+    ): com.elymbot.core.contract.ScheduledReadingSections = com.elymbot.core.contract.ScheduledReadingSections(emptyList(), false)
+
     suspend fun scheduledTasksSnapshot(
         sessionId: String,
         taskId: String? = null,
@@ -270,6 +284,12 @@ data class PluginConfigurationUiState(
     val supportsUsage: Boolean = false,
 )
 data class PlatformConversationHostingState(val pausedUntil: Long?, val firstUnansweredAt: Long?, val settings: com.elymbot.android.session.PlatformHostingSettings)
+
+data class ScheduledReadingOption(
+    val platformId: String,
+    val readGrant: com.elymbot.core.contract.ScheduledTaskToolGrant,
+    val writeGrants: List<com.elymbot.core.contract.ScheduledTaskToolGrant>,
+)
 
 data class PlatformMonitorOption(
     val installation: ToolInstallationIdentity,

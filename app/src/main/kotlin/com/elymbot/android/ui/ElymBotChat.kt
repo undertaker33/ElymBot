@@ -87,6 +87,8 @@ internal fun ChatPage(
     anchorRecordId: String? = null,
     anchorAvailable: Boolean? = null,
     onClearAnchor: () -> Unit = {},
+    onTaskCenter: (() -> Unit)? = null,
+    onReadingPermissions: (() -> Unit)? = null,
 ) {
     val service = model.service
     val reduced = LocalReducedMotion.current
@@ -129,6 +131,10 @@ internal fun ChatPage(
     var showMissingMainModel by remember(id) { mutableStateOf(false) }
     var mediaInputFeedback by remember(id) { mutableStateOf<ChatMediaInputFeedback?>(null) }
     var manualReply by remember(id, current) { mutableStateOf<ManualReplySelection?>(null) }
+    var readNow by remember(id, current) { mutableStateOf(false) }
+    val readingOptions by remember(service, id) {
+        service.scheduledReadingOptions(id)
+    }.collectAsStateWithLifecycle(emptyList())
     var scheduledTaskDetailId by remember(id, current) { mutableStateOf<String?>(null) }
     var confirmationId by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var confirmingTask by remember(id) { mutableStateOf(false) }
@@ -429,7 +435,7 @@ internal fun ChatPage(
         } == true
         if (current && (writable || manual)) model.perform { service.retryDelivery(messageId, deliveryId) }
     }
-    fun submitTextOnly(text: String) {
+    fun submitTextOnly(text: String, fromComposer: Boolean = true) {
         val targetSessionId = id
         if (
             !writable ||
@@ -447,7 +453,7 @@ internal fun ChatPage(
             try {
                 service.send(targetSessionId, text, null)
                 pendingSendScrollBySession = pendingSendScrollBySession + (targetSessionId to sentDraft)
-                draftStore.clearTextOnlyIfMatches(targetSessionId, text)
+                if (fromComposer) draftStore.clearTextOnlyIfMatches(targetSessionId, text)
             } catch (failure: UiServiceException) {
                 if (failure.issue != UiIssue.MainModelMissing) throw failure
                 if (latestSessionId == targetSessionId) showMissingMainModel = true
@@ -606,10 +612,22 @@ internal fun ChatPage(
                         offset = IntOffset(0, menuOffsetY),
                     ) {
                         var itemIndex = 0
+                        if (readingOptions.isNotEmpty() || LocalCommunityAccounts.current.isNotEmpty()) {
+                            FlClashMenuItem(stringResource(R.string.tc_read), R.drawable.elym_search, itemIndex++) {
+                                menu = false
+                                readNow = true
+                            }
+                        }
                         if (main) {
                             FlClashMenuItem(stringResource(R.string.elym_sessions), R.drawable.elym_chat, itemIndex++) {
                                 menu = false
                                 onSessions(persona.id)
+                            }
+                            if (onTaskCenter != null) {
+                                FlClashMenuItem(stringResource(R.string.tc_center), R.drawable.elym_clock, itemIndex++) {
+                                    menu = false
+                                    onTaskCenter()
+                                }
                             }
                             if (onOpenTasks != null) {
                                 FlClashMenuItem(stringResource(R.string.elym_scheduled_tasks), R.drawable.elym_clock, itemIndex++) {
@@ -1161,6 +1179,17 @@ internal fun ChatPage(
     manualReply?.let { selection ->
         ManualReplySheet(model, id, selection) { if (manualReply == selection) manualReply = null }
     }
+    if (readNow && current) {
+        ImmediateReadingSheet(service, id, readingOptions,
+            canSend = writable && controls.mode == ChatTurnMode.Idle &&
+                id !in submittingSessions && id !in controllingSessions && id !in stoppingSessions,
+            dismiss = { readNow = false },
+            onPermissions = onReadingPermissions,
+        ) { request ->
+            readNow = false
+            submitTextOnly(request, fromComposer = false)
+        }
+    }
     scheduledTaskDetailId?.takeIf { current }?.let { taskId ->
         key(id, taskId) {
             ScheduledTaskChatDetail(service, id, taskId) { scheduledTaskDetailId = null }
@@ -1168,7 +1197,7 @@ internal fun ChatPage(
     }
 
     pendingTask?.takeIf { current && it.confirmationId == confirmationId }?.let { pending ->
-        ScheduledTaskConfirmation(pending, confirmingTask) { approved ->
+        ScheduledTaskConfirmation(service, id, pending, confirmingTask) { approved ->
             if (!confirmingTask) {
                 confirmingTask = true
                 model.perform {

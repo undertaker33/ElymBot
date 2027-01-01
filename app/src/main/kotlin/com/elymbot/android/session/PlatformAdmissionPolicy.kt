@@ -120,6 +120,24 @@ internal data class ConfirmedCommunityReply(
     val recipientActorId: String,
 )
 
+/** A history item may only supply public context for this exact post and root. */
+internal fun communityHistoryMatches(
+    trigger: AgentMessage, item: AgentMessage, stable: ToolInstallationIdentity, runtime: ToolInstallationIdentity,
+): Boolean {
+    val context = trigger.communityContext ?: return false
+    val itemContext = item.communityContext ?: return false
+    val route = item.origin
+    return !item.messageId.isNullOrBlank() && !route.actorId.isNullOrBlank() && route.actorId != trigger.origin.accountId &&
+        (route.installationIdentity == null || route.installationIdentity in setOf(stable, runtime)) &&
+        route.copy(actorId = null, installationIdentity = null) == trigger.origin.copy(actorId = null, installationIdentity = null) &&
+        itemContext.rootCommentId == context.rootCommentId && itemContext.postAuthorId == context.postAuthorId &&
+        item.reference?.let { reference ->
+            reference.rootMessageId != context.rootCommentId ||
+                reference.route.copy(actorId = null, installationIdentity = null) !=
+                route.copy(actorId = null, installationIdentity = null)
+        } != true
+}
+
 internal enum class PlatformAdmissionAction { TRIGGER, CONTEXT_ONLY, HUMAN, ECHO, REJECT }
 
 internal data class PlatformAdmissionDecision(
@@ -141,6 +159,8 @@ internal fun platformAdmission(
     source: PlatformInboundSource = PlatformInboundSource.REAL_TIME,
     confirmedParent: ConfirmedCommunityReply? = null,
     confirmedBotReply: Boolean = false,
+    knownCommunityThread: Boolean = false,
+    communityMode: Boolean = false,
 ): PlatformAdmissionDecision {
     val reject = PlatformAdmissionDecision(PlatformAdmissionAction.REJECT)
     val route = message.origin
@@ -183,6 +203,18 @@ internal fun platformAdmission(
     val admin = actor in rules.administrators
     val owner = kind == PlatformActorKind.OWNER
     val scene = route.scene
+    val communityContext = message.communityContext
+    val community = scene in setOf(PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION) &&
+        (communityMode || communityContext != null)
+    // A comment must be tied to a specific public post and root. An incomplete
+    // observation cannot select a conversation or a reply destination.
+    if (community && (communityContext == null || communityContext.postAuthorId.isBlank() || communityContext.postBody.isBlank() ||
+            route.contentId.isNullOrBlank() || route.threadId.isNullOrBlank() ||
+            communityContext.rootCommentId != route.threadId ||
+            message.reference?.let { reference ->
+                reference.rootMessageId != route.threadId || reference.route.copy(actorId = null) != route.copy(actorId = null)
+            } == true)
+    ) return reject.copy(actor = kind)
     val allowed = when (scene) {
         PlatformMessageScene.PRIVATE -> when (rules.privateMode) {
             PlatformPrivateMode.OWNER_ONLY -> owner
@@ -199,14 +231,17 @@ internal fun platformAdmission(
         } else !rules.whitelistEnabled || actor in rules.users || route.conversationId in rules.groups ||
             PlatformGroupMember(route.conversationId, actor) in rules.groupMembers || (admin && rules.administratorGroupBypass)
         PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION ->
-            !route.contentId.isNullOrBlank() && !route.threadId.isNullOrBlank() && actor in rules.communityUsers
+            if (community) owner || !rules.whitelistEnabled || actor in rules.communityUsers ||
+                knownCommunityThread || (communityContext?.postAuthorId == account && message.messageId == route.threadId)
+            else !route.contentId.isNullOrBlank() && !route.threadId.isNullOrBlank() && actor in rules.communityUsers
         else -> false
     }
     if (!allowed) return reject.copy(actor = kind)
-    val publicHistory = scene == PlatformMessageScene.GROUP && route.conversationId in rules.publicGroupHistory
+    val publicHistory = scene == PlatformMessageScene.GROUP && route.conversationId in rules.publicGroupHistory || community
     val context = PlatformAdmissionDecision(PlatformAdmissionAction.CONTEXT_ONLY, kind, publicGroupHistory = publicHistory)
     if (source == PlatformInboundSource.BACKFILL) {
-        return if (scene == PlatformMessageScene.PRIVATE || publicHistory) context else reject.copy(actor = kind)
+        return if (scene == PlatformMessageScene.PRIVATE || publicHistory && (!community || knownCommunityThread)) context
+            else reject.copy(actor = kind)
     }
     val mentioned = message.segments.any { it is AgentMessageSegment.Mention && !it.all && it.accountId == account }
     val mentionedAll = scene == PlatformMessageScene.GROUP && rules.groupMentionAllTriggers &&
@@ -240,11 +275,15 @@ internal fun platformAdmission(
                 (PlatformGroupTrigger.REPLY in triggers && confirmedBotReply)
         } else (rules.groupMentionTriggers && (mentioned || mentionedAll) &&
             (rules.mentionOnlyTriggers || hasOtherContent)) || wake || command
-        PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION -> mentioned || directCommunityReply
+        PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION ->
+            if (community) (owner || !rules.whitelistEnabled || actor in rules.communityUsers) &&
+                (mentioned || directCommunityReply || confirmedBotReply)
+            else mentioned || directCommunityReply
         else -> false
     }
     if (!trigger) {
-        return if (scene == PlatformMessageScene.PRIVATE || scene == PlatformMessageScene.GROUP) context
+        return if (scene == PlatformMessageScene.PRIVATE || scene == PlatformMessageScene.GROUP ||
+            community && (knownCommunityThread || communityContext?.postAuthorId == account && message.messageId == route.threadId)) context
         else reject.copy(actor = kind)
     }
     if (rules.blockedPatterns.any { pattern ->
@@ -254,7 +293,7 @@ internal fun platformAdmission(
     return PlatformAdmissionDecision(
         PlatformAdmissionAction.TRIGGER, kind,
         useMainSession = owner && (scene == PlatformMessageScene.PRIVATE ||
-            scene == PlatformMessageScene.COMMENT || scene == PlatformMessageScene.DISCUSSION),
+            !community && scene in setOf(PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION)),
         publicGroupHistory = publicHistory,
     )
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import com.elymbot.android.runtime.container.ProotGuestLauncher
 import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.contract.PlatformGuestProcess
+import com.elymbot.core.contract.PlatformCommunityPolicyProvider
 import com.elymbot.core.contract.PlatformHistoryScopeProvider
 import com.elymbot.core.contract.PlatformHistoryScopeSnapshot
 import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
@@ -33,7 +34,8 @@ internal class AppPlatformRuntimeHost(
     private val historyScopeProvider: PlatformHistoryScopeProvider? = null,
     networkRecoveryContext: Context? = null,
     webSessions: AppPlatformWebSessions? = null,
-) : PlatformWebSessionProvider, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider {
+    private val communityPolicy: (suspend (String) -> Boolean)? = null,
+) : PlatformWebSessionProvider, PlatformHistoryScopeProvider, PlatformNetworkRecoveryProvider, PlatformCommunityPolicyProvider {
     private val networkRecoveryEvents = networkRecoveryContext?.let { AppPlatformNetworkRecoveryEvents(it) }
     private val webBinding = webSessions?.bind(installation)
 
@@ -49,6 +51,9 @@ internal class AppPlatformRuntimeHost(
 
     override suspend fun historyScopeSnapshot(): PlatformHistoryScopeSnapshot =
         historyScopeProvider?.historyScopeSnapshot() ?: CLOSED_HISTORY_SCOPE_SNAPSHOT
+
+    override suspend fun communityPollingEnabled(accountId: String): Boolean =
+        pluginRuntimeManager.isActive(installation) && communityPolicy?.invoke(accountId) == true
 
     override fun networkRestoredEvents(): Flow<Unit> =
         networkRecoveryEvents?.networkRestoredEvents() ?: emptyFlow()

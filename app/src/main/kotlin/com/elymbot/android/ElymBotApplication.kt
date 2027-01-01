@@ -275,6 +275,10 @@ class ElymBotApplication : Application() {
                 platformToolVisible = { context, declaration -> sessionService.platformToolVisible(context, declaration) },
                 platformToolAccess = { context, declaration -> sessionService.platformToolAccess(context, declaration) },
                 authorizePlatformAction = { context, declaration -> sessionService.authorizePlatformAction(context, declaration) },
+                recordCommunityAction = { action, receipt -> sessionService.recordCommunityAction(action, receipt) },
+                dispatchCommunityAction = { context, declaration, dispatch ->
+                    sessionService.dispatchCommunityAction(context, declaration, dispatch)
+                },
                 timeAwarenessEnabled = { timeAwarenessPreferences.enabled.value },
                 platformAuthorityRevision = { pluginId -> sessionService.platformAuthorityRevision(pluginId) },
             ),

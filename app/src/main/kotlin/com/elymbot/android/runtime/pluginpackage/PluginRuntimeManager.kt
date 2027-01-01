@@ -580,6 +580,13 @@ internal class PluginRuntimeManager(context: Context) : ToolRuntimeAccess {
         installed.values.map(::statusLocked)
     }
 
+    /** Read live platform state without waiting on the lock used by platform I/O. */
+    internal fun activePlatformHandleSnapshot(identity: ToolInstallationIdentity): PlatformPluginHandle? = synchronized(stateLock) {
+        if (!isRestorationComplete || identity in retiring) return@synchronized null
+        val runtime = active[identity.pluginId]?.takeIf { it.installationIdentity == identity }
+        runtime?.pluginHandle as? PlatformPluginHandle
+    }
+
     /** Serializes a feature-specific action against disable, replacement and uninstall. */
     suspend fun <T : PluginHandle, Result> withActivePluginHandle(
         pluginId: String,

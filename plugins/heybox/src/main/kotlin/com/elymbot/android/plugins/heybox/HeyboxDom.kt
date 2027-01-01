@@ -58,6 +58,7 @@ internal object HeyboxDom {
 
     fun detailArguments(
         target: HeyboxReadTarget, comments: Boolean = false, images: Boolean = false, scrollImage: Boolean = false,
+        rootId: String? = null, commentId: String? = null, history: Boolean = false,
     ): String {
         val url = HeyboxSite.post(target.candidate.url) ?: fail(HeyboxReadError.INVALID)
         val author = target.expectedAuthor?.let { HeyboxSite.profile(it) ?: fail(HeyboxReadError.INVALID) }
@@ -69,8 +70,16 @@ internal object HeyboxDom {
             put("comments", comments)
             put("images", images)
             if (scrollImage) put("scrollImage", true)
+            if (rootId != null && commentId != null) {
+                if (!commentIdPattern.matches(rootId) || !commentIdPattern.matches(commentId)) fail(HeyboxReadError.INVALID)
+                put("rootId", rootId)
+                put("commentId", commentId)
+                if (history) put("history", true)
+            }
         }.toString()
     }
+
+    private val commentIdPattern = Regex("[1-9][0-9]{0,19}")
 
     fun account(result: JsonObject): String {
         if (result.string("kind") != "account") fail(HeyboxReadError.IDENTITY_UNVERIFIED)
@@ -174,17 +183,27 @@ internal object HeyboxDom {
             (target.candidate.title.isNotBlank() && title.heyboxTitleKey() != target.candidate.title.heyboxTitleKey())
         ) fail(HeyboxReadError.TARGET_MISMATCH)
         val comments = mutableListOf<HeyboxComment>()
-        val ids = mutableSetOf<String>()
+        val byId = mutableMapOf<String, HeyboxComment>()
         val roots = mutableSetOf<String>()
         for (entry in result.array("comments").take(24)) {
             val item = entry as? JsonObject ?: continue
             val id = item.string("id")?.takeIf(commentId::matches) ?: continue
             val root = item.string("rootId")?.takeIf(commentId::matches) ?: continue
             val text = item.string("text").orEmpty().take(800)
-            if (text.isBlank() || !ids.add(id)) continue
-            if (id == root) roots.add(root) else if (root !in roots) continue
+            if (text.isBlank()) continue
             val parent = item.string("parentId")?.takeIf(commentId::matches)?.takeUnless { it == id }
-            comments += HeyboxComment(id, root, parent, HeyboxSite.profile(item.string("authorUrl")), text)
+            val mentioned = (item["mentionedAccounts"] as? JsonArray).orEmpty().take(20)
+                .mapNotNull { it.textOrNull() }.filter { it.matches(Regex("[A-Za-z0-9_-]{1,80}")) }.toSet()
+            val comment = HeyboxComment(id, root, parent, HeyboxSite.profile(item.string("authorUrl")), text,
+                item.string("authorName").safeDisplayName(), mentioned)
+            val previous = byId[id]
+            if (previous != null) {
+                if (previous != comment) fail(HeyboxReadError.TARGET_MISMATCH)
+                continue
+            }
+            if (id == root) roots.add(root) else if (root !in roots) continue
+            byId[id] = comment
+            comments += comment
         }
         val normalizedComments = comments.map { comment ->
             val parent = comment.parentId?.takeIf { id ->
@@ -200,7 +219,12 @@ internal object HeyboxDom {
             else -> if (images.isNotEmpty()) HeyboxImageState.READY else HeyboxImageState.NONE
         }
         return HeyboxPost(url, author, title, body, result.boolean("bodyPartial") ?: true,
-            result.boolean("commentsLoaded") ?: false, normalizedComments, images, imageState)
+            result.boolean("commentsLoaded") ?: false, normalizedComments, images, imageState,
+            result.string("authorName").safeDisplayName())
+    }
+
+    private fun String?.safeDisplayName(): String? = this?.trim()?.takeIf {
+        it.isNotEmpty() && it.length <= 80 && it.none(Char::isISOControl)
     }
 
     private fun JsonObject.string(key: String): String? = this[key]?.textOrNull()

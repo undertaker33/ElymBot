@@ -330,9 +330,15 @@ internal data class Destination(
     val tools: Boolean = false,
     val anchorMessageId: String? = null,
     val anchorRecordId: String? = null,
+    val taskOrigin: Destination? = null,
+    val dailyBrowsing: Boolean = false,
 ) {
     val depth: Int
         get() {
+            if (taskOrigin != null) return taskOrigin.depth + when (page) {
+                Page.ScheduledTaskDetail, Page.PluginDetail -> 2
+                else -> 1
+            }
             val sessionsDepth = if (mainId == null) 1 else 2
             return when (page) {
                 Page.Chat -> if (backPages.isNotEmpty()) 1 + backPages.size else if (sessionId == null) 1 else sessionsDepth + 1
@@ -356,6 +362,7 @@ internal data class Destination(
     val key: String get() = "${page.name}:$mainId:$ownerId:$sessionId" +
         (if (pluginId != null) ":$pluginId" else "") +
         (if (pluginPublisherId != null) ":$pluginPublisherId" else "") +
+        (if (taskOrigin != null) ":$dailyBrowsing:${taskOrigin.key}" else "") +
         (if (taskId != null) ":$taskId" else "") +
         (if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")) +
         (if (page == Page.QqRules) ":$rulesEntry:$tools" else "") +
@@ -376,22 +383,31 @@ internal data class Destination(
         Page.BotPermissions -> copy(page = Page.Bot)
         Page.QrBotPermissions -> copy(page = Page.QrBot)
         Page.WechatPermissions -> copy(page = Page.Wechat)
-        Page.PluginDetail -> Destination(Page.Plugins, backPages = backPages)
+        Page.PluginDetail -> Destination(Page.Plugins, backPages = backPages, taskOrigin = taskOrigin)
         Page.ScheduledTaskDetail -> copy(page = Page.ScheduledTasks, taskId = null)
-        else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
+        else -> taskOrigin ?: backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
             Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
             Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
             Page.ToolPermissions, Page.CacheSettings, Page.MaterialSpace, Page.About, Page.Faq, Page.BackgroundSettings -> Destination(Page.Settings)
+            Page.ScheduledTasks -> Destination(Page.Chat, mainId = mainId)
             Page.Diagnostics -> Destination(Page.Faq)
             Page.Qq -> Destination(Page.Platform)
-            Page.ScheduledTasks -> Destination(Page.Chat, mainId = mainId)
             else -> Destination()
         }
     }
 
     companion object {
         val Saver = listSaver<Destination, String>(
-            save = { destination ->
+            save = { encode(it) },
+            restore = { decode(it) },
+        )
+
+        private fun encode(destination: Destination): List<String> {
+            destination.taskOrigin?.let { origin ->
+                val frame = encode(destination.copy(taskOrigin = null))
+                return listOf("center", frame.size.toString(), destination.dailyBrowsing.toString()) + frame + encode(origin)
+            }
+            return run {
                 val itemId = when (destination.page) {
                     Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions, Page.PluginDetail, Page.Community, Page.PluginConfiguration -> listOf(destination.pluginId.orEmpty())
                     Page.QqRules -> listOf(destination.tools.toString())
@@ -412,8 +428,15 @@ internal data class Destination(
                     destination.sessionId.orEmpty(),
                     destination.title,
                 ) + itemId + destination.backPages.map(Page::name) + metadata
-            },
-            restore = { saved ->
+            }
+        }
+
+        private fun decode(saved: List<String>): Destination {
+            if (saved.first() == "center") {
+                val end = 3 + saved[1].toInt()
+                return decode(saved.subList(3, end)).copy(taskOrigin = decode(saved.drop(end)), dailyBrowsing = saved[2].toBoolean())
+            }
+            return run {
                 val page = saved[0]
                 val main = saved[1]
                 val owner = saved[2]
@@ -447,8 +470,8 @@ internal data class Destination(
                     anchorMessageId = anchorMessageId,
                     anchorRecordId = anchorRecordId,
                 )
-            },
-        )
+            }
+        }
     }
 }
 
@@ -860,6 +883,7 @@ internal fun ElymBotApp(
                                     appearanceMode = appearanceMode,
                                     onAppearanceModeChange = onAppearanceModeChange,
                                     footerClearance = footerClearance,
+                                    onTaskCenter = { if (current) navigate(Destination(Page.ScheduledTasks, mainId = mainId, taskOrigin = screen)) },
                                     onAbout = { if (current) navigate(Destination(Page.About)) },
                                     onFaq = { if (current) navigate(Destination(Page.Faq)) },
                                     motionMode = motionMode,
@@ -1230,17 +1254,18 @@ internal fun ElymBotApp(
                             }
                             Page.Plugins -> stateHolder.SaveableStateProvider(screen.key) {
                                 val fromFaq = screen.backPages.lastOrNull() == Page.Faq
+                                var centerTab by rememberSaveable { mutableStateOf(PluginTab.Discover) }
                                 PluginsPage(
                                     model, pluginManagement, current, footerClearance,
                                     platformConnections = platformState?.takeIf { it.authorized }?.connections.orEmpty(),
                                     sessionId = mainId,
-                                    tab = if (fromFaq) faqPluginTab else dockPluginTab,
+                                    tab = if (screen.taskOrigin != null) centerTab else if (fromFaq) faqPluginTab else dockPluginTab,
                                     onTabChange = { tab ->
                                         if (current) {
-                                            if (fromFaq) faqPluginTab = tab else dockPluginTab = tab
+                                            if (screen.taskOrigin != null) centerTab = tab else if (fromFaq) faqPluginTab = tab else dockPluginTab = tab
                                         }
                                     },
-                                    onBack = backFromScreen.takeIf { fromFaq },
+                                    onBack = backFromScreen.takeIf { fromFaq || screen.taskOrigin != null },
                                     onOpenPlugin = { id, publisherId ->
                                         if (current) {
                                             navigate(
@@ -1248,6 +1273,7 @@ internal fun ElymBotApp(
                                                     Page.PluginDetail,
                                                     pluginId = id,
                                                     pluginPublisherId = publisherId,
+                                                    taskOrigin = screen.taskOrigin,
                                                     backPages = screen.backPages,
                                                 ),
                                             )
@@ -1262,7 +1288,10 @@ internal fun ElymBotApp(
                                             plugin.pluginId == screen.pluginId && plugin.publisherId == screen.pluginPublisherId &&
                                                 plugin.enabled && !plugin.cleanupPending && plugin.availability == PluginRuntimeAvailability.Active
                                         } == true)
-                                }, current, backFromScreen,
+                                }, current, openTaskCenter = { daily ->
+                                    if (current) navigate(Destination(Page.ScheduledTasks, mainId = screen.mainId,
+                                        taskOrigin = screen, dailyBrowsing = daily))
+                                }, back = backFromScreen,
                             )
                             Page.PluginConfiguration -> screen.pluginId?.let { id ->
                                 val installed = pluginManagement?.installed?.singleOrNull {
@@ -1383,7 +1412,8 @@ internal fun ElymBotApp(
                                 current, backFromScreen,
                                 onPermissions = { if (current) navigate(screen.copy(page = Page.WechatPermissions)) },
                             )
-                            Page.ScheduledTasks -> screen.mainId?.let { id ->
+                            Page.ScheduledTasks -> {
+                                val id = screen.mainId.orEmpty()
                                 stateHolder.SaveableStateProvider(screen.key) {
                                     ScheduledTasksPage(
                                         model = model,
@@ -1392,6 +1422,11 @@ internal fun ElymBotApp(
                                         current = current,
                                         available = id == mainId && tasksAvailable,
                                         back = backFromScreen,
+                                        center = screen.taskOrigin != null,
+                                        platformId = screen.taskOrigin?.pluginId,
+                                        daily = screen.dailyBrowsing,
+                                        onMarket = { if (current) navigate(Destination(Page.Plugins, taskOrigin = screen)) },
+                                        onPermissions = { if (current) navigate(Destination(Page.ToolPermissions, taskOrigin = screen)) },
                                         onOpenTask = { taskId ->
                                             if (destination.key == screen.key) {
                                                 navigate(screen.copy(page = Page.ScheduledTaskDetail, taskId = taskId))
@@ -1427,6 +1462,10 @@ internal fun ElymBotApp(
                                         onEdit = { if (current) personaForm = persona },
                                         onDelete = { if (current) deletePersona = persona },
                                         onRename = { if (destination.key == screen.key) destination = screen.copy(title = it) },
+                                        onReadingPermissions = { if (current) navigate(Destination(Page.ToolPermissions, taskOrigin = screen)) },
+                                        onTaskCenter = if (screen.sessionId == null && id == mainId) {
+                                            { if (current) navigate(Destination(Page.ScheduledTasks, mainId = id, taskOrigin = screen)) }
+                                        } else null,
                                         onOpenTasks = if (screen.sessionId == null && id == mainId && tasksAvailable) {
                                             { if (current) navigate(Destination(Page.ScheduledTasks, mainId = id)) }
                                         } else null,

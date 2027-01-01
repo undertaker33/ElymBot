@@ -289,3 +289,11 @@ QQ 绑定时即可确定私聊目标。通用平台由已绑定用户的合规�
 - [网页工作进程](../../../../app/src/main/kotlin/com/elymbot/android/session/PlatformWebWorker.kt) 在首次读取导航时建立[私有绘制窗口](../../../../app/src/main/kotlin/com/elymbot/android/session/PlatformWebReadWindow.kt)，按尺寸等比缩小，最大 720 × 1280。只显示本实例的网页，不镜像设备屏幕，不接收触摸或焦点。系统缓冲帧用后即释放，不读取像素或保存画面。
 - 会话内复用窗口，进入本人登录界面前先拆除。窗口创建失败、丢失或渲染器退出时释放资源，读取失败按原有受限路径处理。登录、匿名资料隔离和可见元素检查保持不变。主树不包含临时的账号采样或诊断记录。
 - 主树独立复审通过。`PlatformWebProtocolTest` 11 项、`PlatformProcessRestartTest` 4 项、`CommunityPlatformPageTest` 11 项全部通过。`:app:compileDebugAndroidTestKotlin` 通过。[窗口仪器测试](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/PlatformWebReadWindowTest.kt) 覆盖合成视图连续绘制、私有显示、焦点、释放及重新挂载，本轮编译时未在运行用户会话的应用上启动仪器。
+
+## 2027-01-01 T04.45 评论会话与投递
+
+- [会话准入](../../../../app/src/main/kotlin/com/elymbot/android/session/PlatformHostAdmission.kt)区分只作上下文的发言、真实提及及对已确认 Agent 评论的直接回复。已随楼层历史保存的真人发言，收到同一发言人的有效实时通知时可按原消息晋升一次。自身回传与重复通知不触发。
+- 同楼公开发言按群聊共享，授权、待答目标仍按真实发言人校验。会话隔离安装、账号、帖子和楼层。主人补充上下文只适用于已绑定主人的 Bot 专属账号，受当轮授权和文本预算约束，未扩展私有附件的投影范围。
+- 自动回复校验总开关、时段、白名单或同楼共用的开放回复上限。主动开楼不扣次数，自动答复从第一次计数。未知投递结果保留占用，不能当作失败后自动重发。
+- 将运行实例认领与网页操作分开。最终提交前遇到授权锁占用时先释放网页，再有界等待和复核，明确提交后不重试。[并发检查](../../../../app/src/test/kotlin/com/elymbot/android/session/CommunityDispatchBarrierTest.kt)与[宿主入站用例](../../../../app/src/androidTest/kotlin/com/elymbot/android/session/T04PlatformHostTest.kt)分别覆盖权限变化与同一条发言的竞争。
+- 复审核对了获取锁的顺序、等待后重新授权、楼内上下文晋升和父评论定位。`:app:testDebugUnitTest` 本轮 447 项通过，无跳过，包括两项 `CommunityDispatchBarrierTest` 和楼层可见性回归。

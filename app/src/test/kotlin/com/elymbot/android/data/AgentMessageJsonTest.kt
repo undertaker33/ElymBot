@@ -8,6 +8,16 @@ import org.junit.Test
 
 class AgentMessageJsonTest {
     @Test
+    fun communityContextSurvivesHistoryEncoding() {
+        val context = com.elymbot.core.contract.CommunityMessageContext("author", "Public post", "root")
+        val message = AgentMessage(
+            "comment", origin = MessageRoute("community", "forum"), segments = listOf(AgentMessageSegment.Text("reply")),
+        ).withCommunityContext(context)
+        val decoded = AgentMessageJson.decode(AgentMessageJson.encode(message))
+        assertEquals(context, decoded.communityContext)
+        assertEquals(message.segments, decoded.segments)
+    }
+    @Test
     fun roundTripPreservesRoutesReferencesAndSegmentOrder() {
         val identity = ToolInstallationIdentity("plugin", "install")
         val route = MessageRoute("platform", "conversation", "account", "actor", identity,

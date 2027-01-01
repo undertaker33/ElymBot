@@ -11,6 +11,7 @@ import com.elymbot.core.contract.BotLabel
 import com.elymbot.core.contract.BotSettingsUiHandle
 import com.elymbot.core.contract.CommunitySettingsPresenter
 import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformDirectoryHandle
 import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PlatformMediaReplyHandle
 import com.elymbot.core.contract.PlatformMonitoringHandle
@@ -24,6 +25,11 @@ import com.elymbot.core.contract.PluginUsageResult
 import com.elymbot.core.contract.PluginToolAccess
 import com.elymbot.core.contract.ReadOnlyToolSource
 import com.elymbot.core.contract.ScheduledTasksPluginHandle
+import com.elymbot.core.contract.ScheduledPlatformReadRequest
+import com.elymbot.core.contract.ScheduledPlatformReadStatus
+import com.elymbot.core.contract.ScheduledPlatformReadingHandle
+import com.elymbot.core.contract.ScheduledReadingSource
+import com.elymbot.core.contract.ScheduledTasksReadingHandle
 import com.elymbot.core.contract.ToolExecutionContext
 import com.elymbot.core.contract.ToolRegistrationOwner
 import com.elymbot.core.contract.ToolResultStatus
@@ -67,10 +73,24 @@ class SignedPluginIntegrationTest {
     @Test
     fun scheduledTasksAlone() = exercise(listOf("scheduled-tasks"))
 
+    /** Requires the separately supplied, signed Alpha.3 package and its publisher key. */
+    @Test
+    fun scheduledTasksLegacyAlpha3() {
+        assumeTrue(
+            "Legacy Alpha.3 fixture was not requested",
+            InstrumentationRegistry.getArguments().getString("signedPluginLegacyScheduledTasks") == "true",
+        )
+        exercise(listOf("scheduled-tasks"), legacyScheduledTasks = true)
+    }
+
+    @Test
+    fun heyboxAndScheduledTasksTogether() = exercise(listOf("heybox", "scheduled-tasks"))
+
     @Test
     fun allThreeTogether() = exercise(listOf("wechat", "web-search", "scheduled-tasks"))
 
-    private fun exercise(pluginIds: List<String>) {
+    private fun exercise(pluginIds: List<String>, legacyScheduledTasks: Boolean = false) {
+        require(!legacyScheduledTasks || pluginIds == listOf("scheduled-tasks"))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         assumeTrue(
             "Signed offline fixtures were not requested",
@@ -82,8 +102,10 @@ class SignedPluginIntegrationTest {
         check(keyFile.isFile) { "Missing signed-plugin-integration/fixture.der" }
         val key = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(keyFile.readBytes()))
         val packages = pluginIds.associateWith { pluginId ->
-            val file = File(fixtures, "$pluginId.elymbot-plugin")
-            check(file.isFile) { "Missing signed-plugin-integration/$pluginId.elymbot-plugin" }
+            val fileName = if (legacyScheduledTasks && pluginId == "scheduled-tasks")
+                "scheduled-tasks-0.4.0-alpha.3.elymbot-plugin" else "$pluginId.elymbot-plugin"
+            val file = File(fixtures, fileName)
+            check(file.isFile) { "Missing signed-plugin-integration/$fileName" }
             // Version is checked against this expectation again after signature verification.
             val version = ZipFile(file).use { archive ->
                 val entry = requireNotNull(archive.getEntry("manifest.json"))
@@ -91,6 +113,7 @@ class SignedPluginIntegrationTest {
                 val manifest = archive.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
                 JSONObject(manifest).getString("version")
             }
+            if (legacyScheduledTasks) assertEquals("0.4.0-alpha.3", version)
             file to PluginPackageExpectation(
                 publisherId = "elymbot",
                 pluginId = pluginId,
@@ -129,7 +152,7 @@ class SignedPluginIntegrationTest {
                 for (id in pluginIds) {
                     assertEquals(installationIds.getValue(id), initial.activeInstallationId(installed.getValue(id).installationIdentity))
                 }
-                verifyContributions(initial, pluginIds)
+                verifyContributions(initial, pluginIds, legacyScheduledTasks)
                 for (id in pluginIds) {
                     val identity = installed.getValue(id).installationIdentity
                     val disabled = initial.disable(id)
@@ -156,7 +179,7 @@ class SignedPluginIntegrationTest {
                         assertEquals(installationIds.getValue(id), resumed.activeInstallationId(it.installationIdentity))
                     }
                 }
-                verifyContributions(resumed, pluginIds)
+                verifyContributions(resumed, pluginIds, legacyScheduledTasks)
 
                 // Reverify and load enabled packages from persisted state.
                 val restored = newManager()
@@ -167,7 +190,7 @@ class SignedPluginIntegrationTest {
                     assertEquals(enabled.getValue(it.pluginId).installationIdentity, it.installationIdentity)
                     assertEquals(installationIds.getValue(it.pluginId), restored.activeInstallationId(it.installationIdentity))
                 }
-                verifyContributions(restored, pluginIds)
+                verifyContributions(restored, pluginIds, legacyScheduledTasks)
                 for (id in pluginIds) {
                     val identity = enabled.getValue(id).installationIdentity
                     assertTrue(restored.uninstall(id, deleteData = true))
@@ -191,7 +214,9 @@ class SignedPluginIntegrationTest {
         }
     }
 
-    private suspend fun verifyContributions(manager: PluginRuntimeManager, pluginIds: List<String>) {
+    private suspend fun verifyContributions(
+        manager: PluginRuntimeManager, pluginIds: List<String>, legacyScheduledTasks: Boolean,
+    ) {
         val statuses = manager.statusSnapshot().associateBy { it.pluginId }
         assertEquals(pluginIds.toSet(), statuses.keys)
         val expected = mapOf(
@@ -199,7 +224,7 @@ class SignedPluginIntegrationTest {
             "web-search" to setOf("web_fetch", "web_search", "web_extract"),
             "scheduled-tasks" to setOf("elymbot.scheduled-tasks"),
             "qq-official" to setOf("qq_official_user_info"),
-            "heybox" to setOf("heybox_sections", "heybox_search", "heybox_list", "heybox_read"),
+            "heybox" to setOf("heybox_sections", "heybox_search", "heybox_list", "heybox_read", "heybox_comment"),
         )
         val registrations = manager.activeRegistrations()
         val discovery = manager.pluginToolDiscoverySnapshot()
@@ -268,15 +293,18 @@ class SignedPluginIntegrationTest {
                     for (tool in owned) {
                         val toolId = tool.source.definition.id
                         val declaration = requireNotNull(manager.activeToolDeclaration(identity, toolId))
-                        assertEquals(PluginToolAccess.PUBLIC_READ, declaration.access)
                         assertTrue(declaration.requiresAccount)
-                        assertFalse(declaration.requiresTarget)
-                        assertTrue(tool.source is ReadOnlyToolSource)
+                        val comment = toolId == "heybox_comment"
+                        assertEquals(if (comment) PluginToolAccess.PLATFORM_ACTION else PluginToolAccess.PUBLIC_READ,
+                            declaration.access)
+                        assertEquals(comment, declaration.requiresTarget)
+                        assertEquals(!comment, tool.source is ReadOnlyToolSource)
                         val arguments = when (toolId) {
                             "heybox_sections" -> "{}"
                             "heybox_search" -> """{"theme":"games"}"""
                             "heybox_list" -> """{"author":"owner"}"""
                             "heybox_read" -> """{"urls":["https://www.xiaoheihe.cn/app/bbs/link/Post1"]}"""
+                            "heybox_comment" -> """{"target":{"channelId":"heybox","accountId":"123456","conversationId":"Post1","scene":"COMMENT","contentId":"Post1"},"text":"fixture"}"""
                             else -> error("Unexpected heybox tool $toolId")
                         }
                         val result = tool.source.execute(
@@ -287,15 +315,44 @@ class SignedPluginIntegrationTest {
                             ),
                         ) { }
                         assertEquals(ToolResultStatus.REJECTED, result.status)
-                        assertEquals("login_required", JSONObject(result.content).getString("status"))
+                        assertEquals(if (comment) "not_authorized" else "login_required",
+                            JSONObject(result.content).getString("status"))
                     }
                     val checked = manager.withActivePluginHandle(id, identity, PlatformPluginHandle::class.java) { handle ->
                         assertEquals("heybox", handle.platformId)
                         assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
                         assertEquals(setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT), handle.capabilities.accountTypes)
-                        assertTrue(handle.capabilities.scenes.isEmpty())
+                        assertEquals(setOf(PlatformMessageScene.COMMENT), handle.capabilities.scenes.keys)
+                        val scene = requireNotNull(handle.capabilities.scenes[PlatformMessageScene.COMMENT])
+                        assertTrue(scene.receive && scene.send && scene.reply && scene.nestedReply)
+                        assertFalse(scene.history || scene.monitor)
+                        assertEquals(setOf(PlatformSegmentType.TEXT), scene.segmentTypes)
+                        assertFalse(handle.capabilities.identifiesHumanMessages)
                         assertFalse(handle is PlatformMonitoringHandle)
                         assertFalse(handle is PlatformMediaReplyHandle)
+                        assertTrue(handle is PlatformDirectoryHandle)
+                        assertTrue((handle as PlatformDirectoryHandle).observedDirectory().isEmpty())
+                        assertTrue(handle is ScheduledPlatformReadingHandle)
+                        val reading = handle as ScheduledPlatformReadingHandle
+                        assertEquals("heybox_read", reading.scheduledReadingToolId)
+                        assertNull(reading.scheduledMentionToolId)
+                        assertEquals(setOf("heybox_search", "heybox_read"),
+                            reading.requiredScheduledReadTools(ScheduledReadingSource.Search("games")))
+                        assertEquals(setOf("heybox_sections", "heybox_list", "heybox_read"),
+                            reading.requiredScheduledReadTools(ScheduledReadingSource.Section("fixture")))
+                        assertEquals(setOf("heybox_list", "heybox_read"),
+                            reading.requiredScheduledReadTools(ScheduledReadingSource.Author("https://www.xiaoheihe.cn/app/user/profile/123456")))
+                        // The stopped plugin has no host session. These checks cannot start it.
+                        val unavailable = reading.readScheduledPosts(ScheduledPlatformReadRequest(
+                            identity, "123456", ScheduledReadingSource.Search("games"), emptySet(), 1,
+                        ))
+                        assertFalse(unavailable.available)
+                        assertEquals(ScheduledPlatformReadStatus.FAILED, unavailable.status)
+                        assertEquals(0, unavailable.verifiedReadCount)
+                        assertTrue(unavailable.posts.isEmpty())
+                        val sections = reading.scheduledReadingSections("123456")
+                        assertTrue(sections.names.isEmpty())
+                        assertFalse(sections.complete)
                         val presenter = (handle as BotSettingsUiHandle).createSettingsPresenter()
                         assertTrue(presenter is CommunitySettingsPresenter)
                         assertTrue(presenter.credentialKey.isEmpty())
@@ -335,9 +392,20 @@ class SignedPluginIntegrationTest {
                         assertTrue(it.monitorChecks(identity, now).isEmpty())
                         assertTrue(it.activeMonitors(identity).isEmpty())
                         assertNull(it.nextWakeAt(now, identity))
+                        if (legacyScheduledTasks) {
+                            assertFalse(it is ScheduledTasksReadingHandle)
+                        } else {
+                            assertTrue(it is ScheduledTasksReadingHandle)
+                            val reading = it as ScheduledTasksReadingHandle
+                            assertTrue(reading.readingPlans(identity).isEmpty())
+                            assertTrue(reading.pendingReadingPlans().isEmpty())
+                            assertTrue(reading.readingRunCounts(identity).isEmpty())
+                        }
                         true
                     }
                     assertEquals(true, empty)
+                    assertEquals(PluginToolAccess.TASK_MANAGEMENT,
+                        requireNotNull(manager.activeToolDeclaration(identity, "elymbot.scheduled-tasks")).access)
                 }
             }
         }

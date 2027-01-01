@@ -64,7 +64,8 @@
   }
   function barrier() {
     if (location.origin !== origin ||
-        !(path() === home || location.pathname === "/app/search/list" || postPath.test(location.pathname) ||
+        !(path() === home || location.pathname === "/app/search/list" ||
+          /^\/message\/home\/(comment|at)$/.test(location.pathname) || postPath.test(location.pathname) ||
           profilePath.test(location.pathname) || topicPath.test(location.pathname))) return "NAVIGATION";
     const dialogs = [...document.querySelectorAll("dialog[open],[role=dialog],.el-dialog")].filter(inView);
     const labels = dialogs.flatMap(d => [...d.querySelectorAll(".el-dialog__title,h1,h2,h3,[role=heading],button")]
@@ -85,7 +86,7 @@
   const sections = () => [...document.querySelectorAll("button.bbs-home__topic-item")]
     .filter(b => shown(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true" && safeText(b.innerText));
   if (request.op === "account" || request.op === "openAccountMenu") {
-    if (path() !== home) return fail("NAVIGATION");
+    if (path() !== home && !postPath.test(location.pathname)) return fail("NAVIGATION");
     if (document.readyState === "loading") return fail("LOADING");
     const actions = [...document.querySelectorAll("nav .nav-content .nav-actions")].filter(shown);
     if (!actions.length) return fail("LOADING");
@@ -319,6 +320,62 @@
     return result.posts.length || result.restrictedUrls.length || emptyListing(outer[0]) ? {kind: "listing", ...result} : fail("LOADING");
   }
 
+  // The official message page renders buttons, which navigate to a post with
+  // root_comment_id and comment_id. Never derive a target from a display name.
+  if (["notifications", "scrollNotifications", "openNotification"].includes(request.op)) {
+    if (!/^(comment|at)$/.test(request.tab || "") ||
+        location.pathname !== "/message/home/" + request.tab) return fail("NAVIGATION");
+    const lists = [...document.querySelectorAll(".message-home__detail-list")].filter(shown);
+    if (lists.length !== 1) return fail("LOADING");
+    const rows = [...lists[0].querySelectorAll("button.comment-message-item")].filter(shown);
+    if (!rows.length && !emptyListing(lists[0])) return fail("LOADING");
+    const rowKey = row => {
+      const fields = [".comment-message-item__username", ".comment-message-item__text", ".comment-message-item__preview"]
+        .map(selector => [...row.querySelectorAll(selector)].filter(shown).map(n => safeText(n.innerText)).join(" "))
+        .map(s => s.slice(0, 400));
+      return fields.some(Boolean) ? JSON.stringify(fields) : safeText(row.innerText).slice(0, 1200);
+    };
+    const keys = rows.slice(0, 160).map(rowKey);
+    const end = rows.length <= 160 && (emptyListing(lists[0]) ||
+      [...lists[0].querySelectorAll("[class*=more], [role=status]")]
+        .filter(shown).some(n => /^(没有更多了|已显示全部|暂无更多)$/.test(safeText(n.innerText))));
+    if (request.op === "notifications") return {kind: "notifications", keys,
+      truncated: rows.length > 160 || !end, count: rows.length, end};
+    if (request.op === "scrollNotifications") {
+      if (!rows.length || rows.length >= 160) return fail("SCAN_LIMIT");
+      rows[rows.length - 1].scrollIntoView({block: "end", behavior: "auto"});
+      return {kind: "notificationScroll"};
+    }
+    if (typeof request.key !== "string" || !request.key || keys.filter(k => k === request.key).length !== 1)
+      return fail("TARGET_MISMATCH");
+    const index = keys.indexOf(request.key), row = rows[index];
+    if (!row || row.disabled || row.getAttribute("aria-disabled") === "true") return fail("TARGET_MISMATCH");
+    row.click();
+    return {kind: "navigation"};
+  }
+  if (request.op === "notificationLocation") {
+    if (!postPath.test(location.pathname)) return fail("LOADING");
+    const query = new URL(location.href).searchParams;
+    const root = query.get("root_comment_id"), comment = query.get("comment_id");
+    if (!/^[1-9][0-9]{0,19}$/.test(root || "") || !/^[1-9][0-9]{0,19}$/.test(comment || ""))
+      return fail("TARGET_MISMATCH");
+    return {kind: "notificationLocation", url: path(), root, comment};
+  }
+  if (request.op === "expandComment") {
+    if (!postPath.test(location.pathname) || !/^[1-9][0-9]{0,19}$/.test(request.rootId || ""))
+      return fail("INVALID");
+    const rows = [...document.querySelectorAll("div.link-comment__comment-item[data-comment-id]")]
+      .filter(n => shown(n) && n.getAttribute("data-comment-id") === request.rootId);
+    if (rows.length !== 1) return fail("LOADING");
+    const buttons = [...rows[0].querySelectorAll(".link-comment__comment-children.can-load button.comment-children__load-all")]
+      .filter(n => shown(n) && n.closest(".link-comment__comment-item") === rows[0] && !n.disabled &&
+        n.getAttribute("aria-disabled") !== "true");
+    if (buttons.length !== 1 || !/^全部\s*[1-9]\d{0,2}\s*条回复$/.test(safeText(buttons[0].innerText)))
+      return fail("TARGET_MISMATCH");
+    buttons[0].click();
+    return {kind: "navigation"};
+  }
+
   if (request.op !== "detail") return fail("INVALID");
   const expected = link(request.url, postPath);
   if (!expected || path() !== expected) return fail("NAVIGATION");
@@ -339,6 +396,18 @@
   }
   const author = authorOf(root);
   if (!author) return fail("LOADING");
+  function authorNameOf(scope, url, comment = false) {
+    if (!url) return null;
+    const names = [...scope.querySelectorAll("a[href*='/app/user/profile/']")].filter(a => {
+      if (!shown(a) || link(a.href, profilePath) !== url) return false;
+      return comment ? a.closest(".link-comment__comment-item,.comment-children-item") === scope &&
+        !a.closest(".comment-item__content,.link-comment__comment-content,.children-item__comment-content") :
+        !a.closest(omit) && (a.closest(".link-section-user,.link-user") ||
+          a.querySelector(".link-section-user__name,.link-user__username"));
+    }).map(a => safeText(a.innerText)).filter(n => n && n.length <= 80 && !/[\u0000-\u001f\u007f]/.test(n));
+    const unique = [...new Set(names)];
+    return unique.length === 1 ? unique[0] : null;
+  }
   if (request.authorUrl && link(request.authorUrl, profilePath) !== author) return fail("AUTHOR_MISMATCH");
   const titleSelectors = [".section-title__content", "h1", "[itemprop=headline]", ".link-content__title",
     ".bbs-link__title", ".link__title", ".link-section-title", ".image-text__title"];
@@ -415,7 +484,7 @@
     "[contenteditable],[role=dialog],[role=navigation],[role=form],.link-reply__main-box," +
     "[class*=avatar],[class*=account],[class*=profile],[class*=user-info],[class*=user-card],a[href*='/app/user/']";
   const commentRows = ".link-comment__comment-item,.comment-children-item";
-  const commentTextOmit = commentNoise + "," + commentRows;
+  const commentTextOmit = commentNoise.replace(",a[href*='/app/user/']", "") + "," + commentRows;
   const idOf = n => {
     const id = n.getAttribute("data-comment-id") || "";
     return /^[A-Za-z0-9_-]{1,80}$/.test(id) ? id : null;
@@ -426,11 +495,22 @@
     const text = textOf(content, null, commentTextOmit).slice(0, 800);
     if (!id || ids.has(id) || !text) return;
     ids.add(id);
-    comments.push({id, rootId, parentId, authorUrl: authorOf(node, true), text});
+    const authorUrl = authorOf(node, true);
+    // An @ notification alone can point to a post. Require a visible profile link
+    // explicitly rendered as a mention in this exact comment before triggering it.
+    const mentions = [...content.querySelectorAll("a[href*='/app/user/profile/']")]
+      .filter(a => shown(a) && /^[@＠]/.test(safeText(a.innerText)))
+      .map(a => link(a.href, profilePath)).filter(Boolean)
+      .map(url => url.slice(url.lastIndexOf("/") + 1));
+    comments.push({id, rootId, parentId, authorUrl, authorName: authorNameOf(node, authorUrl, true),
+      mentionedAccounts: [...new Set(mentions)], text});
   }
   if (commentsLoaded) {
+    const focused = /^[1-9][0-9]{0,19}$/.test(request.rootId || "") &&
+      /^[1-9][0-9]{0,19}$/.test(request.commentId || "");
     const rows = [...list.querySelectorAll("div.link-comment__comment-item[data-comment-id]")]
-      .filter(n => shown(n) && !n.parentElement?.closest(commentRows)).slice(0, 6);
+      .filter(n => shown(n) && !n.parentElement?.closest(commentRows) &&
+        (!focused || idOf(n) === request.rootId)).slice(0, focused ? 2 : 6);
     for (const row of rows) {
       const rootId = idOf(row);
       if (!rootId) continue;
@@ -438,9 +518,26 @@
         .find(n => shown(n) && !n.closest(commentNoise) && n.closest(commentRows) === row);
       if (!content) continue;
       addComment(row, content, rootId, null);
-      const children = [...row.querySelectorAll("div.comment-children-item[data-comment-id]")]
+      const allChildren = [...row.querySelectorAll("div.comment-children-item[data-comment-id]")]
         .filter(n => shown(n) && n.closest(".link-comment__comment-item") === row &&
-          !n.parentElement?.closest(".comment-children-item")).slice(0, 3);
+          !n.parentElement?.closest(".comment-children-item"));
+      const targetRows = focused ? allChildren.filter(n => idOf(n) === request.commentId) : [];
+      const parentId = targetRows.length === 1 ? targetRows[0].getAttribute("data-parent-id") : null;
+      let children;
+      if (focused && request.history === true) {
+        const targetIndex = allChildren.findIndex(n => idOf(n) === request.commentId);
+        const chosen = new Set();
+        if (targetIndex >= 0) {
+          chosen.add(targetIndex);
+          const parentIndex = allChildren.findIndex(n => idOf(n) === parentId);
+          if (parentIndex >= 0 && parentIndex < targetIndex) chosen.add(parentIndex);
+          for (let i = targetIndex - 1; i >= 0 && chosen.size < 23; i--) chosen.add(i);
+        }
+        children = allChildren.filter((_, i) => chosen.has(i));
+      } else {
+        children = allChildren.filter(n => !focused || idOf(n) === request.commentId ||
+          (!!parentId && idOf(n) === parentId)).slice(0, focused ? 2 : 3);
+      }
       for (const child of children) {
         const parent = child.getAttribute("data-parent-id");
         const childContent = [...child.querySelectorAll(".children-item__comment-content")]
@@ -482,6 +579,7 @@
     if (images.length && (imageState !== "not_ready" || images.length >= 4)) imageState = "ready";
     else if (scroll && request.scrollImage === true) scroll.scrollIntoView({block: "center", behavior: "instant"});
   }
-  return {kind: "detail", url: expected, authorUrl: author, title, body, bodyPartial, commentsLoaded, comments,
+  return {kind: "detail", url: expected, authorUrl: author, authorName: authorNameOf(root, author),
+    title, body, bodyPartial, commentsLoaded, comments,
     images: images.slice(0, 4), imageState};
 })

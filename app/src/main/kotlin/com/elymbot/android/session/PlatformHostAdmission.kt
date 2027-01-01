@@ -2,15 +2,32 @@ package com.elymbot.android.session
 
 import com.elymbot.android.data.AgentMessageJson
 import com.elymbot.android.data.ElymBotDatabase
+import com.elymbot.android.data.PlatformInboundInboxEntity
+import com.elymbot.android.data.platformConversationScopeId
 import com.elymbot.core.contract.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+
+internal const val INBOUND_STATUS_STORED_CONTEXT = "STORED_CONTEXT"
 
 internal data class PlatformAdmissionSnapshot(
     val policy: PlatformAccountPolicySnapshot,
     val decision: PlatformAdmissionDecision,
     val confirmedParent: ConfirmedCommunityReply?,
 )
+
+/** Even in shared history, only the same remote message from the same actor can be promoted. */
+internal fun canPromoteCommunityContext(previous: PlatformInboundInboxEntity, message: AgentMessage): Boolean {
+    val context = message.communityContext ?: return false
+    val encoded = previous.normalizedRouteJson ?: return false
+    if (previous.status != INBOUND_STATUS_STORED_CONTEXT ||
+        previous.processing != PlatformInboundProcessing.CONTEXT_ONLY.name || previous.actorId != message.origin.actorId ||
+        previous.messageId != message.messageId
+    ) return false
+    val stored = runCatching { AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject) }.getOrNull() ?: return false
+    return stored.origin == message.origin && stored.communityContext?.rootCommentId == context.rootCommentId &&
+        stored.communityContext?.postAuthorId == context.postAuthorId
+}
 
 internal fun isWechatPairedRoute(route: MessageRoute, account: String, peer: String?, owner: PlatformOwnerIdentity?): Boolean =
     peer != null && peer.isNotBlank() && peer != account && owner != null && owner.accountId == account && owner.actorId == peer &&
@@ -30,6 +47,7 @@ internal class PlatformHostAdmission(
         message: AgentMessage,
         authorship: PlatformMessageAuthorship,
         source: PlatformInboundSource,
+        authorizedCommunityHistory: Boolean = false,
     ): PlatformAdmissionSnapshot? {
         val runtime = handle.state.value
         val account = runtime.accountId?.takeIf(String::isNotBlank) ?: return null
@@ -86,8 +104,15 @@ internal class PlatformHostAdmission(
                 PlatformMessageAuthorship.SELF_UNCERTAIN
             } else authorship
         } else authorship
-        val confirmedBotReply = if (message.origin.scene == PlatformMessageScene.GROUP && reference != null) {
-            database.platformRouteDao().confirmedEchoDeliveries(
+        val communityMode = (handle as? BotSettingsUiHandle)?.createSettingsPresenter() is CommunitySettingsPresenter
+        val communityScene = communityMode && message.origin.scene in setOf(PlatformMessageScene.COMMENT, PlatformMessageScene.DISCUSSION)
+        val knownCommunityThread = if (communityScene && authorizedCommunityHistory) true else if (communityScene) {
+            val scope = platformConversationScopeId(identity, message.origin, true)
+            database.platformRouteDao().getBinding(identity.pluginId, handle.platformId, account, scope)
+                ?.installationInstanceId == identity.instanceId
+        } else false
+        val confirmedBotReply = if ((message.origin.scene == PlatformMessageScene.GROUP || communityScene) && reference != null) {
+            val deliveredReply = database.platformRouteDao().confirmedEchoDeliveries(
                 identity.pluginId, identity.instanceId, account, handle.platformId,
                 message.origin.conversationId, reference.messageId,
             ).any { delivery ->
@@ -95,11 +120,27 @@ internal class PlatformHostAdmission(
                     runCatching { AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject) }.getOrNull()
                 } ?: return@any false
                 saved.target?.let { it.copy(actorId = null) == message.origin.copy(actorId = null) } == true &&
-                    reference.route.copy(actorId = null) == message.origin.copy(actorId = null)
+                    reference.route.copy(actorId = null) == message.origin.copy(actorId = null) &&
+                    (!communityScene || reference.rootMessageId == message.origin.threadId)
             }
+            val proactiveRoot = if (communityScene && reference.rootMessageId == message.origin.threadId &&
+                reference.route.copy(actorId = null) == message.origin.copy(actorId = null)
+            ) {
+                val scope = platformConversationScopeId(identity, message.origin, true)
+                val root = database.platformRouteDao().scopedInbound(identity.pluginId, identity.instanceId, scope, reference.messageId)
+                val saved = root?.normalizedRouteJson?.let { encoded ->
+                    runCatching { AgentMessageJson.decode(Json.parseToJsonElement(encoded).jsonObject) }.getOrNull()
+                }
+                root != null && root.actorId == account && root.processing == PlatformInboundProcessing.CONTEXT_ONLY.name &&
+                    saved?.origin?.copy(actorId = null) == message.origin.copy(actorId = null) &&
+                    saved?.communityContext?.rootCommentId == message.origin.threadId &&
+                    saved?.origin?.actorId == account
+            } else false
+            deliveredReply || proactiveRoot
         } else false
         val facts = PlatformAdmissionFacts(identity, active(identity), runtime, handle.capabilities, policy.settings.type, owner, handle.platformId)
-        val decision = platformAdmission(facts, policy.settings.rules, message, checkedAuthorship, source, parent, confirmedBotReply)
+        val decision = platformAdmission(facts, policy.settings.rules, message, checkedAuthorship, source, parent,
+            confirmedBotReply, knownCommunityThread, communityMode)
         val latest = policies.read(identity, account) ?: return null
         if (latest.revision != policy.revision || !active(identity) || handle.state.value.accountId != account ||
             handle.state.value.phase != PlatformRuntimePhase.CONNECTED

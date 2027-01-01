@@ -54,6 +54,7 @@ internal fun SettingsPage(
     onCacheSettings: (() -> Unit)? = null,
     visibleMediaSpace: StateFlow<MediaSpaceUiState?>? = null,
     onMaterialSpace: () -> Unit = {},
+    onTaskCenter: (() -> Unit)? = null,
 ) {
     var editing by remember { mutableStateOf(false) }
     var appearanceOpen by remember { mutableStateOf(false) }
@@ -164,6 +165,11 @@ internal fun SettingsPage(
                     ),
                 )
             },
+            listOfNotNull(
+                onTaskCenter?.let {
+                    SettingsEntry(title = stringResource(R.string.tc_center), icon = R.drawable.elym_clock, onClick = it)
+                },
+            ),
             listOf(
                 SettingsEntry(
                     title = stringResource(R.string.elym_faq),

@@ -22,6 +22,13 @@ import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolResultImageSource
 import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
+import com.elymbot.core.contract.ScheduledPlatformReadRequest
+import com.elymbot.core.contract.ScheduledReadingSource
+import com.elymbot.core.contract.CommunityMessageContext
+import com.elymbot.core.contract.CommunityDispatchAuthorization
+import com.elymbot.core.contract.CommunityDispatchResult
+import com.elymbot.core.contract.PlatformInboundRejection
+import com.elymbot.core.contract.PlatformInboundEnvelope
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -43,6 +50,9 @@ class HeyboxPlatformHandleTest {
         scope = ToolScope.MAIN_SESSION, executionId = "execution", installationIdentity = installation,
     )
     private val sink = PlatformInboundSink { PlatformInboundResult.Accepted }
+    private fun permitDispatch() = CommunityDispatchAuthorization { action ->
+        if (action()) CommunityDispatchResult.Submitted else CommunityDispatchResult.Rejected
+    }
 
     private class Images : HeyboxImageFetcher {
         var requests = 0
@@ -58,6 +68,7 @@ class HeyboxPlatformHandleTest {
 
     private inner class Host : PlatformWebSessionProvider {
         var account: String? = profile
+        var postAuthor: String = profile
         var loginCount = 0
         var clearCount = 0
         var signedSessions = 0
@@ -65,6 +76,7 @@ class HeyboxPlatformHandleTest {
         var rotateAfterDetail = false
         var secondPost = false
         var failSecond = false
+        var secondFailure: String? = null
         val accountResults = ArrayDeque<String>()
         val menuResults = ArrayDeque<String>()
         var accountProbes = 0
@@ -73,6 +85,10 @@ class HeyboxPlatformHandleTest {
         var restriction: com.elymbot.core.contract.PlatformWebRestriction? = null
         val detailCalls = mutableListOf<String>()
         var activeSigned = 0
+        val communityOps = mutableListOf<String>()
+        var confirmDelivery = true
+        var notificationKeys: List<String>? = null
+        var notificationKey = ""
         override suspend fun launchGuest(rootfsRelativePath: String, guestEntry: String): PlatformGuestProcess =
             error("Guest processes are not used")
 
@@ -86,7 +102,7 @@ class HeyboxPlatformHandleTest {
             origin: String, operations: Map<String, String>, anonymous: Boolean,
         ): PlatformWebSession {
             assertEquals(HeyboxSite.ORIGIN, origin)
-            assertEquals(setOf(HeyboxDom.OPERATION_ID), operations.keys)
+            assertEquals(setOf(HeyboxDom.OPERATION_ID, "heybox.community"), operations.keys)
             if (anonymous) guestSessions++ else {
                 signedSessions++
                 activeSigned++
@@ -103,9 +119,23 @@ class HeyboxPlatformHandleTest {
                 }
                 override suspend fun evaluate(operationId: String, argumentsJson: String): PlatformWebResult {
                     check(!closed)
-                    assertEquals(HeyboxDom.OPERATION_ID, operationId)
                     val args = Json.parseToJsonElement(argumentsJson) as JsonObject
                     val op = (args["op"] as JsonPrimitive).content
+                    if (operationId == "heybox.community") {
+                        communityOps += op
+                        val response = buildJsonObject {
+                            put("kind", "interaction")
+                            put("stage", when (op) {
+                                "prepare" -> "prepared"
+                                "submit" -> "dispatched"
+                                "audit" -> if (confirmDelivery) "confirmed" else "unconfirmed"
+                                else -> error("Unexpected community operation")
+                            })
+                            if (op == "audit" && confirmDelivery) put("id", "55")
+                        }
+                        return PlatformWebResult.Data(response.toString())
+                    }
+                    assertEquals(HeyboxDom.OPERATION_ID, operationId)
                     val result = when (op) {
                         "account" -> {
                             accountProbes++
@@ -136,6 +166,21 @@ class HeyboxPlatformHandleTest {
                             buildJsonObject { put("kind", "navigation") }
                         }
                         "sectionLocation" -> buildJsonObject { put("kind", "sectionLocation"); put("url", url) }
+                        "notifications" -> buildJsonObject {
+                            put("kind", "notifications"); put("end", true)
+                            put("keys", buildJsonArray {
+                                if ((args["tab"] as JsonPrimitive).content == "at")
+                                    notificationKeys.orEmpty().forEach { add(JsonPrimitive(it)) }
+                            })
+                        }
+                        "openNotification" -> {
+                            notificationKey = (args["key"] as JsonPrimitive).content
+                            buildJsonObject { put("kind", "navigation") }
+                        }
+                        "notificationLocation" -> buildJsonObject {
+                            put("kind", "notificationLocation"); put("url", post); put("root", "10")
+                            put("comment", notificationKey)
+                        }
                         "search", "section", "profile" -> buildJsonObject {
                             put("kind", "listing"); put("scanComplete", true); put("truncated", false)
                             put("restrictedUrls", buildJsonArray {})
@@ -160,12 +205,28 @@ class HeyboxPlatformHandleTest {
                             val requested = (args["url"] as JsonPrimitive).content
                             detailCalls += requested
                             if (rotateAfterDetail) account = HeyboxSite.ORIGIN + "/app/user/profile/other"
-                            if (failSecond && requested == post + "B") buildJsonObject { put("error", "TARGET_MISMATCH") }
+                            if ((failSecond || secondFailure != null) && requested == post + "B")
+                                buildJsonObject { put("error", secondFailure ?: "TARGET_MISMATCH") }
                             else buildJsonObject {
-                                put("kind", "detail"); put("url", requested); put("authorUrl", profile)
+                                put("kind", "detail"); put("url", requested); put("authorUrl", postAuthor)
+                                put("authorName", "Observed author")
                                 put("title", if (requested == post) "A title" else "B title")
                                 put("body", "Public body"); put("bodyPartial", false)
-                                put("commentsLoaded", true); put("comments", buildJsonArray {})
+                                put("commentsLoaded", true); put("comments", buildJsonArray {
+                                    val focus = (args["commentId"] as? JsonPrimitive)?.content
+                                    if (focus != null && notificationKeys != null) {
+                                        add(buildJsonObject {
+                                            put("id", "10"); put("rootId", "10"); put("text", "root")
+                                            put("authorUrl", HeyboxSite.ORIGIN + "/app/user/profile/rootAuthor")
+                                        })
+                                        add(buildJsonObject {
+                                            put("id", focus); put("rootId", "10"); put("parentId", "10")
+                                            put("text", "message $focus")
+                                            put("authorUrl", HeyboxSite.ORIGIN + "/app/user/profile/other")
+                                            put("mentionedAccounts", buildJsonArray { add(JsonPrimitive("owner")) })
+                                        })
+                                    }
+                                })
                                 put("images", buildJsonArray {
                                     add(JsonPrimitive("https://imgheybox1.max-c.com/bbs/example.png"))
                                 })
@@ -195,6 +256,216 @@ class HeyboxPlatformHandleTest {
         val call = ModelToolCall(callId, name, args)
         val source = handle.toolSources.single { it.definition.id == name }
         return call to source.execute(call, ctx) {}
+    }
+
+    @Test fun scheduledReadingUsesVerifiedAccountAndExcludesPreviouslyReadPosts() = runBlocking {
+        val host = Host()
+        val handle = HeyboxPlatformHandle(installation, Images())
+        try {
+            handle.start(host, sink)
+            val request = ScheduledPlatformReadRequest(installation, "owner", ScheduledReadingSource.Search("games"),
+                emptySet(), 1)
+            val result = handle.readScheduledPosts(request)
+            assertTrue(result.available)
+            assertEquals(listOf("Post1"), result.posts.map { it.id })
+            val calls = host.detailCalls.size
+            assertTrue(handle.readScheduledPosts(request.copy(excludedPostIds = setOf("Post1"))).posts.isEmpty())
+            val longHistory = (1..5000).map { "Old$it" }.toSet() + "Post1"
+            val exhausted = handle.readScheduledPosts(request.copy(excludedPostIds = longHistory))
+            assertTrue(exhausted.available)
+            assertTrue(exhausted.posts.isEmpty())
+            assertFalse(handle.readScheduledPosts(request.copy(accountId = "other")).available)
+            assertEquals(calls, host.detailCalls.size)
+            assertEquals(listOf("Games"), handle.scheduledReadingSections("owner").names)
+            assertTrue(handle.scheduledReadingSections("other").names.isEmpty())
+            assertEquals(PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MENTION, false),
+                handle.mentionScheduledPost(com.elymbot.core.contract.ScheduledPlatformMentionRequest(
+                    installation, "owner", "Post1", post, "other", "operation")))
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun scheduledReadFailureReportsOnlyVerifiedCountAndStopsWithoutDeliveringPosts() = runBlocking {
+        for (failure in listOf("TARGET_MISMATCH", "CHALLENGE", "RATE_LIMITED", "PRIVATE")) {
+            val host = Host().apply { secondPost = true; secondFailure = failure }
+            val handle = HeyboxPlatformHandle(installation, Images())
+            try {
+                handle.start(host, sink)
+                val request = ScheduledPlatformReadRequest(installation, "owner", ScheduledReadingSource.Search("games"),
+                    emptySet(), 2)
+                val result = handle.readScheduledPosts(request)
+                assertEquals(com.elymbot.core.contract.ScheduledPlatformReadStatus.FAILED, result.status)
+                assertFalse(result.available)
+                assertTrue(result.posts.isEmpty())
+                assertEquals(1, result.verifiedReadCount)
+                assertEquals(listOf(post, post + "B"), host.detailCalls)
+            } finally {
+                handle.close()
+            }
+        }
+    }
+
+    @Test fun scheduledReadDoesNotCountDetailsIfAccountRecheckFails() = runBlocking {
+        val host = Host().apply { rotateAfterDetail = true }
+        val handle = HeyboxPlatformHandle(installation, Images())
+        try {
+            handle.start(host, sink)
+            val result = handle.readScheduledPosts(ScheduledPlatformReadRequest(
+                installation, "owner", ScheduledReadingSource.Search("games"), emptySet(), 1,
+            ))
+            assertFalse(result.available)
+            assertTrue(result.posts.isEmpty())
+            assertEquals(0, result.verifiedReadCount)
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun uncertainDispatchCannotBeRetriedByTheHandle() = runBlocking {
+        val host = Host()
+        val handle = HeyboxPlatformHandle(installation, Images())
+        val target = MessageRoute("heybox", "Post1", "owner", installationIdentity = installation,
+            scene = PlatformMessageScene.COMMENT, contentId = "Post1")
+        fun request(text: String) = PlatformOutboundMessage(target, listOf(AgentMessageSegment.Text(text)))
+            .withCommunityContext(CommunityMessageContext("owner", "Public body"))
+            .withCommunityDispatchAuthorization(permitDispatch())
+        try {
+            handle.start(host, sink)
+            assertEquals(PlatformDeliveryResult.Delivered("55"), handle.send(request("first")))
+            host.confirmDelivery = false
+            assertTrue(handle.send(request("second")) is PlatformDeliveryResult.Unknown)
+            val submissions = host.communityOps.count { it == "submit" }
+            assertEquals(2, submissions)
+            assertTrue(handle.send(request("second")) is PlatformDeliveryResult.Unknown)
+            assertEquals(submissions, host.communityOps.count { it == "submit" })
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun revokedDispatchDoesNotClickOrClaim() = runBlocking {
+        val host = Host()
+        val handle = HeyboxPlatformHandle(installation, Images())
+        val target = MessageRoute("heybox", "Post1", "owner", installationIdentity = installation,
+            scene = PlatformMessageScene.COMMENT, contentId = "Post1")
+        val base = PlatformOutboundMessage(target, listOf(AgentMessageSegment.Text("fixture")))
+            .withCommunityContext(CommunityMessageContext("owner", "Public body"))
+        try {
+            handle.start(host, sink)
+            val denied = base.withCommunityDispatchAuthorization(CommunityDispatchAuthorization { CommunityDispatchResult.Rejected })
+            assertTrue(handle.send(denied) is PlatformDeliveryResult.Failed)
+            assertFalse("submit" in host.communityOps)
+            val permitted = base.withCommunityDispatchAuthorization(permitDispatch())
+            assertEquals(PlatformDeliveryResult.Delivered("55"), handle.send(permitted))
+            assertEquals(1, host.communityOps.count { it == "submit" })
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun busyDispatchReleasesReaderBeforeWaitingAndSubmitsOnlyOnce() = runBlocking {
+        val host = Host()
+        val handle = HeyboxPlatformHandle(installation, Images())
+        val target = MessageRoute("heybox", "Post1", "owner", installationIdentity = installation,
+            scene = PlatformMessageScene.COMMENT, contentId = "Post1")
+        var authorizations = 0
+        var waited = false
+        val request = PlatformOutboundMessage(target, listOf(AgentMessageSegment.Text("fixture")))
+            .withCommunityContext(CommunityMessageContext("owner", "Public body"))
+            .withCommunityDispatchAuthorization(CommunityDispatchAuthorization { action ->
+                authorizations++
+                if (authorizations == 1) CommunityDispatchResult.Busy {
+                    assertEquals(0, host.activeSigned)
+                    assertFalse("submit" in host.communityOps)
+                    waited = true
+                } else if (action()) CommunityDispatchResult.Submitted else CommunityDispatchResult.Rejected
+            })
+        try {
+            handle.start(host, sink)
+            assertEquals(PlatformDeliveryResult.Delivered("55"), handle.send(request))
+            assertTrue(waited)
+            assertEquals(2, authorizations)
+            assertEquals(2, host.communityOps.count { it == "prepare" })
+            assertEquals(1, host.communityOps.count { it == "submit" })
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun commentToolWithoutHostActionDoesNotOpenTheSite() = runBlocking {
+        val host = Host()
+        val handle = HeyboxPlatformHandle(installation, Images())
+        try {
+            handle.start(host, sink)
+            val sessions = host.signedSessions + host.guestSessions
+            val result = execute(handle, HeyboxTools.COMMENT, "{}").second
+            assertEquals(ToolResultStatus.REJECTED, result.status)
+            assertTrue(result.content.contains("not_authorized"))
+            assertEquals(sessions, host.signedSessions + host.guestSessions)
+            assertTrue(host.communityOps.isEmpty())
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun directoryPublishesOnlyAfterAccountRecheckAndClearsOnStop() = runBlocking {
+        val host = Host().apply { postAuthor = HeyboxSite.ORIGIN + "/app/user/profile/other" }
+        val handle = HeyboxPlatformHandle(installation, Images())
+        try {
+            handle.start(host, sink)
+            execute(handle, HeyboxTools.SEARCH, """{"theme":"games"}""")
+            execute(handle, HeyboxTools.READ, """{"urls":["$post"]}""")
+            assertEquals(listOf("other"), handle.observedDirectory().map { it.id })
+            assertEquals("Observed author", handle.observedDirectory().single().title)
+            handle.stop()
+            assertTrue(handle.observedDirectory().isEmpty())
+        } finally {
+            handle.close()
+        }
+        val changed = Host().apply {
+            postAuthor = HeyboxSite.ORIGIN + "/app/user/profile/other"
+            rotateAfterDetail = true
+        }
+        val second = HeyboxPlatformHandle(installation, Images())
+        try {
+            second.start(changed, sink)
+            execute(second, HeyboxTools.SEARCH, """{"theme":"games"}""")
+            execute(second, HeyboxTools.READ, """{"urls":["$post"]}""")
+            assertTrue(second.observedDirectory().isEmpty())
+        } finally {
+            second.close()
+        }
+    }
+
+    @Test fun mixedNotificationsContinuePastDenialsAndRetryOnlyPersistenceFailures() = runBlocking {
+        val host = Host().apply { notificationKeys = listOf("11", "12", "13") }
+        val handle = HeyboxPlatformHandle(installation, Images())
+        val received = mutableListOf<PlatformInboundEnvelope>()
+        var time = 0L
+        val poller = HeyboxCommunityPoller(handle, installation, { true }, PlatformInboundSink { envelope ->
+            received += envelope
+            when (envelope.message.messageId) {
+                "11" -> PlatformInboundResult.Rejected(PlatformInboundRejection.UNAUTHORIZED_ROUTE)
+                "12" -> if (received.count { it.message.messageId == "12" } == 1)
+                    PlatformInboundResult.Rejected(PlatformInboundRejection.PERSISTENCE) else PlatformInboundResult.Accepted
+                else -> PlatformInboundResult.Accepted
+            }
+        }, now = { time })
+        try {
+            handle.start(host, sink)
+            poller.poll("owner")
+            assertEquals(listOf("11", "12", "13"), received.map { it.message.messageId })
+            assertEquals(listOf("10"), received.last().communityHistory.map { it.messageId })
+            assertEquals("rootAuthor", received.last().communityHistory.single().origin.actorId)
+            poller.poll("owner")
+            assertEquals(3, received.size)
+            time = 300_001
+            poller.poll("owner")
+            assertEquals(listOf("11", "12", "13", "12"), received.map { it.message.messageId })
+        } finally {
+            handle.close()
+        }
     }
 
     @Test fun loginIsForegroundOnlyAndStopPreservesTheSession() = runBlocking {
@@ -243,6 +514,8 @@ class HeyboxPlatformHandleTest {
             val (call, result) = execute(handle, HeyboxTools.READ, args)
             assertEquals(ToolResultStatus.SUCCESS, result.status)
             assertTrue(result.content.contains("Public body"))
+            // This fixture's post author is the logged-in account and must not be selectable.
+            assertTrue(handle.observedDirectory().isEmpty())
             assertFalse(result.content.contains("imgheybox"))
             assertEquals(1, images.requests)
             val source = handle.toolSources.single { it.definition.id == HeyboxTools.READ } as ToolResultImageSource
@@ -253,6 +526,7 @@ class HeyboxPlatformHandleTest {
             assertTrue(source.readToolImages(call.copy(argumentsJson = "{}"), context).isEmpty())
             assertTrue(source.readToolImages(call, other).isEmpty())
             handle.stop()
+            assertTrue(handle.observedDirectory().isEmpty())
             assertFalse(source.hasToolImages(call, context))
             assertTrue(source.readToolImages(call, context).isEmpty())
         } finally {
@@ -312,15 +586,17 @@ class HeyboxPlatformHandleTest {
         }
     }
 
-    @Test fun publicReadDeclarationsRequireLoginAndUnsupportedWritesNeverOpenTheSite() = runBlocking {
+    @Test fun declarationsRequireAccountAndInvalidWritesNeverOpenTheSite() = runBlocking {
         val host = Host().apply { account = null }
         val images = Images()
         val handle = HeyboxPlatformHandle(installation, images)
         try {
-            assertEquals(setOf(HeyboxTools.SECTIONS, HeyboxTools.SEARCH, HeyboxTools.LIST, HeyboxTools.READ),
+            assertEquals(setOf(HeyboxTools.SECTIONS, HeyboxTools.SEARCH, HeyboxTools.LIST, HeyboxTools.READ, HeyboxTools.COMMENT),
                 handle.toolDeclarations.map { it.toolId }.toSet())
-            assertEquals(4, handle.toolDeclarations.size)
-            assertTrue(handle.toolDeclarations.all { it.access == PluginToolAccess.PUBLIC_READ && it.requiresAccount })
+            assertEquals(5, handle.toolDeclarations.size)
+            assertTrue(handle.toolDeclarations.filterNot { it.toolId == HeyboxTools.COMMENT }
+                .all { it.access == PluginToolAccess.PUBLIC_READ && it.requiresAccount })
+            assertEquals(PluginToolAccess.PLATFORM_ACTION, handle.toolDeclarations.single { it.toolId == HeyboxTools.COMMENT }.access)
             assertTrue(handle.toolSources.all {
                 it.definition.scopes == setOf(ToolScope.MAIN_SESSION, ToolScope.PERSONA_SESSION)
             })
@@ -342,7 +618,7 @@ class HeyboxPlatformHandleTest {
                 MessageRoute("heybox", "post", scene = PlatformMessageScene.COMMENT),
                 listOf(AgentMessageSegment.Text("test")),
             ))
-            assertEquals(PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_SCENE, false), delivery)
+            assertEquals(PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, false), delivery)
             assertEquals(sessionsBefore, host.signedSessions + host.guestSessions)
             assertEquals(0, host.loginCount)
             assertEquals(0, images.requests)

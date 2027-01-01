@@ -9,6 +9,9 @@ import com.elymbot.android.runtime.pluginpackage.ToolRuntimeAccess
 import com.elymbot.android.runtime.pluginpackage.PluginToolAccessState
 import com.elymbot.core.contract.AgentTurnInitiator
 import com.elymbot.core.contract.BuiltInOnlyToolAccessPolicy
+import com.elymbot.core.contract.CommunityActionReceipt
+import com.elymbot.core.contract.CommunityDispatchResult
+import com.elymbot.core.contract.PlatformActionArguments
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.PluginToolAccess
@@ -37,6 +40,10 @@ internal class AppToolAccessPolicy(
     private val platformToolVisible: (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
     private val platformToolAccess: suspend (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
     private val authorizePlatformAction: suspend (ToolAccessContext, PluginToolDeclaration) -> Boolean = { _, _ -> false },
+    private val recordCommunityAction: suspend (PlatformActionArguments, CommunityActionReceipt) -> Boolean = { _, _ -> false },
+    private val dispatchCommunityAction: suspend (
+        ToolAccessContext, PluginToolDeclaration, suspend () -> Boolean,
+    ) -> CommunityDispatchResult = { _, _, _ -> CommunityDispatchResult.Rejected },
     private val platformAuthorityRevision: (String) -> Long = { 0L },
     private val timeAwarenessEnabled: () -> Boolean = { true },
 ) : ToolAccessPolicy, ToolImageAccessPolicy {
@@ -196,7 +203,12 @@ internal class AppToolAccessPolicy(
             if (!pluginRuntimeManager.isToolConfigured(identity, definition.id)) return deny(ToolAccessDenial.PRECONDITION_MISSING)
         }
         if (!permissionAllows(definition.id, context, declaration, identity)) return deny()
-        return if (action != null) ToolAccessDecision.PlatformActionAllowed(action) else ToolAccessDecision.Allowed
+        if (action == null) return ToolAccessDecision.Allowed
+        val actionDeclaration = declaration ?: return deny()
+        return ToolAccessDecision.PlatformActionAllowed(action).withCommunityRecorder(recordCommunityAction)
+            .withCommunityDispatch(singleCommunityDispatch { dispatch ->
+                dispatchCommunityAction(context, actionDeclaration, dispatch)
+            })
     }
 
     private fun declarationAllows(
