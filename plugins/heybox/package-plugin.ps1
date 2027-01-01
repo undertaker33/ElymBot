@@ -9,7 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $readScript = Join-Path $PSScriptRoot 'src/main/resources/heybox/read.js'
-$expectedHash = '63DB2FACBCD2A22AEAB9A3FCCB1E3A6741F5BFAA027733A7D481F63247279407'
+$expectedHash = '4DD5C29E2967660DB33CB05A929E318106BE921A16C27BD2303E2CB47C22EDC6'
 if (-not (Test-Path -LiteralPath $readScript -PathType Leaf)) {
     throw 'The reviewed Heybox page script is missing or has changed.'
 }

@@ -117,38 +117,84 @@ test("only visible unique section buttons are returned", () => {
   assert.deepEqual(run(origin + "/app/bbs/home", root, {op: "sections"}).sections, ["A"]);
 });
 
-test("account requires a uniquely linked avatar menu and own profile", () => {
-  const avatar = el("button", {type: "button", "aria-controls": "accountMenu"}, cls("span", "avatar", "Avatar"));
-  const logout = el("button", {}, "退出登录");
-  const menu = el("div", {role: "menu", id: "accountMenu"}, el("a", {href: profileUrl("own")}, "我的主页"), logout);
-  const nav = cls("div", "nav-links", avatar);
-  const root = el("main", {}, el("nav", {}, nav), menu);
+const home = origin + "/app/bbs/home";
+function accountFixture(id = "ID: own_1") {
+  const trigger = el("button", {class: "nav-user-trigger", type: "button", "aria-haspopup": "menu", "aria-expanded": "false"},
+    cls("span", "nav-user-avatar", "Avatar"));
+  const homeButton = el("button", {class: "nav-user-popover-item", role: "menuitem", type: "button"}, "我的主页");
+  const logout = el("button", {class: "nav-user-popover-item", role: "menuitem", type: "button"}, "退出登录");
+  const idNode = cls("span", "nav-user-popover-id", id);
+  const menu = el("div", {class: "nav-user-popover", role: "menu", "aria-label": "用户菜单"}, idNode, homeButton, logout);
   menu.hidden = true;
-  avatar.onClick = () => { menu.hidden = false; };
-  assert.equal(run(origin + "/app/bbs/home", root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
-  assert.equal(run(origin + "/app/bbs/home", root, {op: "openAccountMenu"}).kind, "menu_opened");
-  assert.equal(run(origin + "/app/bbs/home", root, {op: "account"}).profileUrl, profileUrl("own"));
-  assert.equal(avatar.clicked, 1);
-  assert.equal(logout.clicked, undefined);
-  const other = el("a", {href: profileUrl("other")}, "Other");
-  other.parentElement = menu;
-  menu.childNodes.push(other);
-  assert.equal(run(origin + "/app/bbs/home", root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+  const user = cls("div", "nav-user", trigger, menu);
+  const actions = cls("div", "nav-actions", user);
+  const unrelated = el("a", {class: "avatar", href: profileUrl("other")}, "Other");
+  const root = el("main", {}, el("nav", {}, cls("div", "nav-content", cls("div", "nav-links", unrelated), actions)));
+  trigger.onClick = () => { trigger.attrs["aria-expanded"] = "true"; menu.hidden = false; };
+  return {root, actions, user, trigger, menu, idNode, homeButton, logout, unrelated};
+}
+
+test("account uses the unique visible ID inside the expanded account menu", () => {
+  const f = accountFixture();
+  assert.equal(run(home, f.root, {op: "account"}).error, "MENU_CLOSED");
+  assert.equal(run(home, f.root, {op: "openAccountMenu"}).kind, "menu_opened");
+  assert.equal(run(home, f.root, {op: "account"}).profileUrl, profileUrl("own_1"));
+  assert.equal(f.trigger.clicked, 1);
+  assert.equal(f.homeButton.clicked, undefined);
+  assert.equal(f.logout.clicked, undefined);
+  assert.equal(f.unrelated.clicked, undefined);
+  assert.equal(run(home, f.root, {op: "openAccountMenu"}).kind, "menu_opened");
+  assert.equal(f.trigger.clicked, 1);
 });
 
-test("unrelated nav avatars and independent logout menus never establish identity", () => {
-  const unrelated = el("a", {class: "avatar", href: profileUrl("other")}, "Other");
-  const menu = el("div", {role: "menu", id: "unrelatedMenu"},
-    el("a", {href: profileUrl("own")}, "我的主页"), el("button", {}, "退出登录"));
-  const root = el("main", {}, el("nav", {}, cls("div", "nav-links", unrelated)), menu);
-  assert.equal(run(origin + "/app/bbs/home", root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
-  assert.equal(run(origin + "/app/bbs/home", root, {op: "openAccountMenu"}).error, "IDENTITY_UNVERIFIED");
-  assert.equal(unrelated.clicked, undefined);
-  const trigger = el("button", {"aria-controls": "differentMenu"}, cls("span", "avatar", "Avatar"));
-  const second = el("main", {}, el("nav", {}, cls("div", "nav-links", trigger)), menu);
-  assert.equal(run(origin + "/app/bbs/home", second, {op: "account"}).error, "IDENTITY_UNVERIFIED");
-  assert.equal(run(origin + "/app/bbs/home", second, {op: "openAccountMenu"}).error, "IDENTITY_UNVERIFIED");
-  assert.equal(trigger.clicked, undefined);
+test("unrelated navigation and menus cannot establish an account", () => {
+  const unrelatedMenu = el("div", {class: "nav-user-popover", role: "menu", "aria-label": "用户菜单"},
+    cls("span", "nav-user-popover-id", "ID: other"),
+    el("button", {class: "nav-user-popover-item", role: "menuitem"}, "我的主页"),
+    el("button", {class: "nav-user-popover-item", role: "menuitem"}, "退出登录"));
+  const avatar = el("a", {class: "avatar", href: profileUrl("other")}, "Other");
+  const root = el("main", {}, el("nav", {}, cls("div", "nav-content",
+    cls("div", "nav-links", avatar), cls("div", "nav-actions"))), unrelatedMenu);
+  assert.equal(run(home, root, {op: "account"}).error, "LOADING");
+  assert.equal(run(home, root, {op: "openAccountMenu"}).error, "LOADING");
+  assert.equal(avatar.clicked, undefined);
+});
+
+test("missing initialization, explicit login, ambiguity and placeholders are distinct", () => {
+  const empty = el("main", {});
+  assert.equal(run(home, empty, {op: "account"}).error, "LOADING");
+  const login = el("button", {class: "login-btn", type: "button"}, "登录");
+  const loggedOut = el("main", {}, el("nav", {}, cls("div", "nav-content", cls("div", "nav-actions", login))));
+  assert.equal(run(home, loggedOut, {op: "account"}).error, "LOGIN_REQUIRED");
+  assert.equal(run(home, loggedOut, {op: "openAccountMenu"}).error, "LOGIN_REQUIRED");
+  assert.equal(login.clicked, undefined);
+  for (const id of ["ID: --", "ID: ", "ID: a/b", "other", "ID: <bad>"]) {
+    const f = accountFixture(id);
+    run(home, f.root, {op: "openAccountMenu"});
+    assert.equal(run(home, f.root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+  }
+  const f = accountFixture();
+  run(home, f.root, {op: "openAccountMenu"});
+  const duplicate = cls("span", "nav-user-popover-id", "ID: other");
+  duplicate.parentElement = f.menu;
+  f.menu.childNodes.push(duplicate);
+  assert.equal(run(home, f.root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+  const loading = accountFixture();
+  loading.trigger.hidden = true;
+  assert.equal(run(home, loading.root, {op: "account"}).error, "LOADING");
+  const disabled = accountFixture();
+  run(home, disabled.root, {op: "openAccountMenu"});
+  disabled.homeButton.disabled = true;
+  assert.equal(run(home, disabled.root, {op: "account"}).error, "IDENTITY_UNVERIFIED");
+  const detached = accountFixture();
+  detached.trigger.attrs["aria-expanded"] = "true";
+  detached.menu.hidden = false;
+  detached.menu.parentElement = detached.actions;
+  detached.user.childNodes = detached.user.childNodes.filter(n => n !== detached.menu);
+  detached.actions.childNodes.push(detached.menu);
+  assert.equal(run(home, detached.root, {op: "account"}).error, "LOADING");
+  assert.equal(detached.homeButton.clicked, undefined);
+  assert.equal(detached.logout.clicked, undefined);
 });
 
 test("section location is accepted only on a topic page", () => {

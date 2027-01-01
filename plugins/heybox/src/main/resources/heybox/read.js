@@ -86,44 +86,56 @@
     .filter(b => shown(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true" && safeText(b.innerText));
   if (request.op === "account" || request.op === "openAccountMenu") {
     if (path() !== home) return fail("NAVIGATION");
-    const nav = [...document.querySelectorAll("nav .nav-links")].filter(shown);
-    if (nav.length !== 1) return fail("IDENTITY_UNVERIFIED");
-    const menus = [...document.querySelectorAll(".el-dropdown-menu,[role=menu]")].filter(shown);
-    const triggers = [...nav[0].querySelectorAll("button,a")]
-      .filter(n => shown(n) && (n.matches("[class*=avatar]") || !!n.querySelector("[class*=avatar]")) &&
-        !n.closest("form") && !n.disabled && n.getAttribute("type") !== "submit");
+    if (document.readyState === "loading") return fail("LOADING");
+    const actions = [...document.querySelectorAll("nav .nav-content .nav-actions")].filter(shown);
+    if (!actions.length) return fail("LOADING");
+    if (actions.length !== 1) return fail("IDENTITY_UNVERIFIED");
+    const users = [...actions[0].querySelectorAll(".nav-user")].filter(shown);
+    const logins = [...actions[0].querySelectorAll("button.login-btn[type=button]")].filter(n =>
+      shown(n) && !n.disabled && n.getAttribute("aria-disabled") !== "true" &&
+      /^(登录|Login)$/.test(safeText(n.innerText)));
+    if (!users.length) {
+      if (logins.length > 1) return fail("IDENTITY_UNVERIFIED");
+      return fail(logins.length === 1 ? "LOGIN_REQUIRED" : "LOADING");
+    }
+    if (users.length !== 1 || logins.length) return fail("IDENTITY_UNVERIFIED");
+    const user = users[0];
+    const triggers = [...user.querySelectorAll("button.nav-user-trigger[type=button][aria-haspopup=menu]")]
+      .filter(n => shown(n) && n.closest(".nav-user") === user && !n.disabled &&
+        n.getAttribute("aria-disabled") !== "true" && !n.closest("form"));
+    if (!triggers.length) return fail("LOADING");
     if (triggers.length !== 1) return fail("IDENTITY_UNVERIFIED");
     const trigger = triggers[0];
-    const controlId = trigger.getAttribute("aria-controls") || trigger.getAttribute("aria-owns");
-    const component = trigger.closest(".el-dropdown,[class*=account-menu],[class*=user-menu],[class*=avatar-menu]");
-    const controlled = controlId && /^[A-Za-z][A-Za-z0-9_-]{0,80}$/.test(controlId) ?
-      [...document.querySelectorAll("#" + controlId)] : [];
-    const linked = menus.filter(menu => {
-      if (controlled.length === 1 && controlled[0] === menu) return true;
-      return !!component && nav[0].contains(component) && component.contains(menu) &&
-        [...component.querySelectorAll("button,a")].filter(n => triggers.includes(n)).length === 1;
-    });
-    if (linked.length > 1) return fail("IDENTITY_UNVERIFIED");
-    if (linked.length === 1) {
-      const menu = linked[0];
-      const logout = [...menu.querySelectorAll("button,a,[role=menuitem]")]
-        .filter(n => shown(n) && safeText(n.innerText) === "退出登录");
-      const ownLink = trigger.matches("a[href*='/app/user/profile/']") ? link(trigger.href, profilePath) : null;
-      const profiles = [...menu.querySelectorAll("a[href*='/app/user/profile/']")].filter(shown);
-      const identities = [...new Set([ownLink, ...profiles.map(a => link(a.href, profilePath))].filter(Boolean))];
-      const explicitOwn = profiles.every(a => /^(我的主页|个人主页|我的空间|个人中心)$/.test(safeText(a.innerText)) ||
-        a.matches("[class*=avatar]") || !!a.querySelector("[class*=avatar]"));
-      if (logout.length === 1 && identities.length === 1 && explicitOwn && (ownLink || profiles.length === 1))
-        return {kind: "account", profileUrl: identities[0]};
+    const avatars = [...trigger.querySelectorAll(".nav-user-avatar")].filter(shown);
+    if (!avatars.length) return fail("LOADING");
+    if (avatars.length !== 1) return fail("IDENTITY_UNVERIFIED");
+    const expanded = trigger.getAttribute("aria-expanded");
+    if (expanded !== "true" && expanded !== "false") return fail("LOADING");
+    const menus = [...user.querySelectorAll(".nav-user-popover[role=menu][aria-label=用户菜单]")]
+      .filter(n => shown(n) && n.closest(".nav-user") === user);
+    if (menus.length > 1 || (expanded === "false" && menus.length)) return fail("IDENTITY_UNVERIFIED");
+    if (request.op === "openAccountMenu") {
+      // Only this non-submitting avatar trigger may be clicked.
+      if (expanded === "false") trigger.click();
+      return {kind: "menu_opened"};
     }
-    if (request.op === "account") return fail("IDENTITY_UNVERIFIED");
-    // Never click a link or an already open menu. Only an explicitly associated avatar menu may open.
-    const canOpen = (controlled.length === 1 && controlled[0].matches(".el-dropdown-menu,[role=menu]")) ||
-      (!!component && nav[0].contains(component));
-    if (!trigger.matches("button") || linked.length || !canOpen ||
-        safeText(trigger.innerText) === "退出登录") return fail("IDENTITY_UNVERIFIED");
-    trigger.click();
-    return {kind: "menu_opened"};
+    if (expanded === "false") return fail("MENU_CLOSED");
+    if (!menus.length) return fail("LOADING");
+    const menu = menus[0];
+    const items = [...menu.querySelectorAll("button.nav-user-popover-item[role=menuitem]")]
+      .filter(n => shown(n) && n.closest(".nav-user-popover") === menu);
+    const homeItems = items.filter(n => safeText(n.innerText) === "我的主页");
+    const logoutItems = items.filter(n => safeText(n.innerText) === "退出登录");
+    const ids = [...menu.querySelectorAll(".nav-user-popover-id")]
+      .filter(n => shown(n) && n.closest(".nav-user-popover") === menu);
+    if (homeItems.length > 1 || logoutItems.length > 1 || ids.length > 1) return fail("IDENTITY_UNVERIFIED");
+    if (!homeItems.length || !logoutItems.length || !ids.length) return fail("LOADING");
+    if ([...homeItems, ...logoutItems].some(n => n.disabled || n.getAttribute("aria-disabled") === "true"))
+      return fail("IDENTITY_UNVERIFIED");
+    // The displayed ID is the value used by this menu's own profile route.
+    const match = /^ID:\s*([A-Za-z0-9_-]{1,80})$/.exec(safeText(ids[0].innerText));
+    if (!match || match[1] === "--" || !/[A-Za-z0-9]/.test(match[1])) return fail("IDENTITY_UNVERIFIED");
+    return {kind: "account", profileUrl: origin + "/app/user/profile/" + match[1]};
   }
   if (request.op === "sectionLocation") {
     const url = link(location.href, topicPath);

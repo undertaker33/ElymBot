@@ -64,6 +64,9 @@ class HeyboxPlatformHandleTest {
         var rotateAfterDetail = false
         var secondPost = false
         var failSecond = false
+        val accountResults = ArrayDeque<String>()
+        var accountProbes = 0
+        var menuOpens = 0
         var restriction: com.elymbot.core.contract.PlatformWebRestriction? = null
         val detailCalls = mutableListOf<String>()
         var activeSigned = 0
@@ -101,9 +104,17 @@ class HeyboxPlatformHandleTest {
                     val args = Json.parseToJsonElement(argumentsJson) as JsonObject
                     val op = (args["op"] as JsonPrimitive).content
                     val result = when (op) {
-                        "account" -> if (account == null || anonymous) buildJsonObject { put("error", "IDENTITY_UNVERIFIED") }
+                        "account" -> {
+                            accountProbes++
+                            val pending = accountResults.removeFirstOrNull()
+                            if (pending != null) buildJsonObject { put("error", pending) }
+                            else if (account == null || anonymous) buildJsonObject { put("error", "IDENTITY_UNVERIFIED") }
                             else buildJsonObject { put("kind", "account"); put("profileUrl", account!!) }
-                        "openAccountMenu" -> buildJsonObject { put("error", "IDENTITY_UNVERIFIED") }
+                        }
+                        "openAccountMenu" -> {
+                            menuOpens++
+                            buildJsonObject { put("kind", "menu_opened") }
+                        }
                         "sections" -> buildJsonObject {
                             put("kind", "sections"); put("truncated", false)
                             put("sections", buildJsonArray { add(JsonPrimitive("Games")) })
@@ -348,6 +359,58 @@ class HeyboxPlatformHandleTest {
             handle.reconnect()
             assertEquals(PlatformRuntimePhase.WAITING_FOR_LOGIN, handle.state.value.phase)
             assertEquals(com.elymbot.core.contract.PlatformRuntimeFailureReason.AUTHENTICATION, handle.state.value.failure?.reason)
+            assertEquals(0, host.loginCount)
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun accountInitializationIsBoundedAndNeverReopensTheMenu() = runBlocking {
+        val host = Host().apply {
+            accountResults.addAll(listOf("LOADING", "LOGIN_REQUIRED", "LOADING", "MENU_CLOSED", "MENU_CLOSED", "LOADING"))
+        }
+        val handle = HeyboxPlatformHandle(installation, Images())
+        try {
+            handle.start(host, sink)
+            assertEquals(PlatformRuntimePhase.CONNECTED, handle.state.value.phase)
+            assertEquals(7, host.accountProbes)
+            assertEquals(1, host.menuOpens)
+            assertEquals(0, host.loginCount)
+        } finally {
+            handle.close()
+        }
+    }
+
+    @Test fun persistentLoginAndAmbiguousOrRestrictedAccountsStopWithoutOpeningMenus() = runBlocking {
+        val cases = listOf(
+            listOf("LOGIN_REQUIRED", "LOGIN_REQUIRED", "LOGIN_REQUIRED") to 3,
+            listOf("IDENTITY_UNVERIFIED") to 1,
+            listOf("CHALLENGE") to 1,
+            listOf("RATE_LIMITED") to 1,
+        )
+        for ((results, probes) in cases) {
+            val host = Host().apply { accountResults.addAll(results) }
+            val handle = HeyboxPlatformHandle(installation, Images())
+            try {
+                handle.start(host, sink)
+                assertTrue(handle.state.value.phase != PlatformRuntimePhase.CONNECTED)
+                assertEquals(probes, host.accountProbes)
+                assertEquals(0, host.menuOpens)
+                assertEquals(0, host.loginCount)
+            } finally {
+                handle.close()
+            }
+        }
+    }
+
+    @Test fun anUnrenderedAccountNavigationStopsAtThePollingLimit() = runBlocking {
+        val host = Host().apply { accountResults.addAll(List(12) { "LOADING" }) }
+        val handle = HeyboxPlatformHandle(installation, Images())
+        try {
+            handle.start(host, sink)
+            assertEquals(PlatformRuntimePhase.FAILED, handle.state.value.phase)
+            assertEquals(12, host.accountProbes)
+            assertEquals(0, host.menuOpens)
             assertEquals(0, host.loginCount)
         } finally {
             handle.close()

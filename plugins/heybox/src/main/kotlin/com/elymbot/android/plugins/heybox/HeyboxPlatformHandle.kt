@@ -117,7 +117,8 @@ internal class HeyboxPlatformHandle(
                 throw PlatformLoginException(when (failure.code) {
                     HeyboxReadError.RATE_LIMITED -> PlatformLoginException.Reason.RATE_LIMITED
                     HeyboxReadError.PRIVATE -> PlatformLoginException.Reason.ACCESS_DENIED
-                    HeyboxReadError.UNAVAILABLE, HeyboxReadError.WEBVIEW_UNAVAILABLE -> PlatformLoginException.Reason.NOT_READY
+                    HeyboxReadError.UNAVAILABLE, HeyboxReadError.WEBVIEW_UNAVAILABLE, HeyboxReadError.LOADING ->
+                        PlatformLoginException.Reason.NOT_READY
                     else -> PlatformLoginException.Reason.REJECTED
                 })
             } catch (_: Exception) {

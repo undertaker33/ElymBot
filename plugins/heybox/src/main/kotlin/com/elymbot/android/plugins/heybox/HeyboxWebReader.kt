@@ -65,25 +65,40 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
             throw HeyboxReadFailure(HeyboxReadError.LOADING)
         }
 
-        suspend fun account(): String {
-            navigate(HeyboxSite.HOME)
-            try {
-                return HeyboxDom.account(await(HeyboxDom.accountArguments()))
-            } catch (failure: HeyboxReadFailure) {
-                if (failure.code != HeyboxReadError.IDENTITY_UNVERIFIED) throw failure
-            }
-            val opened = evaluate(HeyboxDom.openAccountMenuArguments())
-            if (opened["kind"]?.toString() == "\"account\"") return HeyboxDom.account(opened)
-            if (opened["kind"]?.toString() != "\"menu_opened\"") throw HeyboxReadFailure(HeyboxReadError.IDENTITY_UNVERIFIED)
-            repeat(8) { attempt ->
+        private suspend fun accountSnapshot(opening: Boolean = false): String {
+            var loginSamples = 0
+            repeat(12) { attempt ->
                 try {
                     return HeyboxDom.account(evaluate(HeyboxDom.accountArguments()))
                 } catch (failure: HeyboxReadFailure) {
-                    if (failure.code != HeyboxReadError.IDENTITY_UNVERIFIED || attempt == 7) throw failure
+                    when (failure.code) {
+                        HeyboxReadError.LOGIN_REQUIRED -> {
+                            loginSamples++
+                            if (loginSamples >= 3) throw failure
+                        }
+                        HeyboxReadError.LOADING -> loginSamples = 0
+                        HeyboxReadError.MENU_CLOSED -> {
+                            if (!opening) throw failure
+                            loginSamples = 0
+                        }
+                        else -> throw failure
+                    }
                 }
-                delay(250)
+                if (attempt < 11) delay(200)
             }
-            throw HeyboxReadFailure(HeyboxReadError.IDENTITY_UNVERIFIED)
+            throw HeyboxReadFailure(HeyboxReadError.LOADING)
+        }
+
+        suspend fun account(): String {
+            navigate(HeyboxSite.HOME)
+            try {
+                return accountSnapshot()
+            } catch (failure: HeyboxReadFailure) {
+                if (failure.code != HeyboxReadError.MENU_CLOSED) throw failure
+            }
+            val opened = evaluate(HeyboxDom.openAccountMenuArguments())
+            if (opened["kind"]?.toString() != "\"menu_opened\"") throw HeyboxReadFailure(HeyboxReadError.IDENTITY_UNVERIFIED)
+            return accountSnapshot(opening = true)
         }
 
         /** Must be called directly in the foreground refreshLogin coroutine. */
