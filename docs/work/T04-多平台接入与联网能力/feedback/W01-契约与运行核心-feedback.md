@@ -42,3 +42,10 @@ W05 本轮复用已有 `ToolAccessContext.turnInitiator` 只读身份。补充 C
 - 首轮 `:core:test` 290 项中 3 项失败。两项插件测试误拒绝宿主回复，一项资料图测试重复返回同一回复。修正夹具并补充挂起授权、换号及异常覆盖后，复测 292 项全部通过。证据来自合成工具与模型网关，正式插件和真实模型另验。
 - 复审补充同一安装切回原账号和同账号重新登录的场景。图片绑定同时比较当前账号与宿主权限修订号，旧调用的图片失效，新调用仍可读图。W01 和 App 授权接线独审通过，`.\gradlew.bat --offline --no-daemon :core:test` 最终复跑 292 项全部通过，无跳过。
 - 正式插件接线后，图片工具可在成功时声明本次未生成附件。无图调用只保留文字结果，不占据图片配额。合成用例在一次请求中保留六个工具结果的正文和一张有效图片，只对坏图提示不可用。另提供可选的 `CommunitySettingsPresenter` 标识，供 App 识别使用官网前台登录的社区账号页面。两项增量独审通过，`:core:test` 293 项全部通过。
+
+## 2027-01-01 T04.45 评论上下文与阅读契约
+
+- [消息契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/MessageContracts.kt) 承载原帖作者、获准读取的正文和楼层标识。楼层公开历史和主人本轮补充材料分别交给上下文编译器，后者不写回楼层。
+- 通过[工具契约](../../../../core/src/main/kotlin/com/elymbot/core/contract/ToolContracts.kt)传递本次目标的提交授权和平台回执。主动评论必须经宿主复核，按平台确认的身份、账号、帖子和评论归档。提交结果不确定时禁止盲目重发。
+- [计划阅读](../../../../core/src/main/kotlin/com/elymbot/core/contract/ScheduledTaskReadingContracts.kt)作为定时任务和平台的可选能力，分别传递来源、账号、每轮数量、读取结果及提醒领用状态。未提供该能力的既有任务插件仍可处理原有定时任务。
+- 本轮 `:core:test` 全量 296 项通过，无跳过。其中 `CommunityDeliveryTest` 两项均通过。

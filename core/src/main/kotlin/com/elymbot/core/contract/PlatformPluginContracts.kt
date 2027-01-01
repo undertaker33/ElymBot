@@ -131,6 +131,11 @@ interface PlatformRuntimeHost {
     ): PlatformGuestProcess
 }
 
+/** Optional host capability. Polling must stop when this returns false. */
+interface PlatformCommunityPolicyProvider {
+    suspend fun communityPollingEnabled(accountId: String): Boolean
+}
+
 /** Optional per-start host signal for recovery from an unavailable default network. */
 interface PlatformNetworkRecoveryProvider {
     /**
@@ -235,6 +240,18 @@ data class PlatformInboundEnvelope(
     val authorship: PlatformMessageAuthorship = PlatformMessageAuthorship.UNKNOWN,
 ) {
     private var storedSegmentDetails: Map<Int, PlatformSegmentDetails> = emptyMap()
+    private var storedCommunityHistory: List<AgentMessage> = emptyList()
+
+    /** Ordered public messages from the same verified comment root, preceding this trigger. */
+    val communityHistory: List<AgentMessage> get() = storedCommunityHistory
+
+    fun withCommunityHistory(history: List<AgentMessage>): PlatformInboundEnvelope {
+        require(history.size <= 100)
+        return copy().also {
+            it.storedSegmentDetails = storedSegmentDetails
+            it.storedCommunityHistory = history.toList()
+        }
+    }
 
     /** Optional adapter observations indexed by the original segment position. */
     val segmentDetails: Map<Int, PlatformSegmentDetails>
@@ -249,6 +266,7 @@ data class PlatformInboundEnvelope(
         require(details.keys.all { it in message.segments.indices }) { "Invalid segment index" }
         return copy().also { envelope ->
             envelope.storedSegmentDetails = Collections.unmodifiableMap(LinkedHashMap(details))
+            envelope.storedCommunityHistory = storedCommunityHistory
         }
     }
 }
@@ -303,7 +321,38 @@ data class PlatformOutboundMessage(
     val target: MessageRoute,
     val segments: List<AgentMessageSegment>,
     val reference: MessageReference? = null,
-)
+) {
+    /** Public context for a community destination, when supplied by the host. */
+    var communityContext: CommunityMessageContext? = null
+        private set
+
+    fun withCommunityContext(context: CommunityMessageContext?): PlatformOutboundMessage =
+        copy().also { it.communityContext = context; it.communityDispatch = communityDispatch }
+
+    private var communityDispatch: CommunityDispatchAuthorization? = null
+
+    fun withCommunityDispatchAuthorization(authorization: CommunityDispatchAuthorization): PlatformOutboundMessage =
+        copy().also { it.communityContext = communityContext; it.communityDispatch = authorization }
+
+    fun withCommunityDispatch(context: ToolExecutionContext): PlatformOutboundMessage =
+        withCommunityDispatchAuthorization(CommunityDispatchAuthorization { action -> context.dispatchCommunityAction(action) })
+
+    /** Wrap only the final external submission, after all page reads and target checks. */
+    suspend fun dispatchCommunityAction(action: suspend () -> Boolean): CommunityDispatchResult =
+        communityDispatch?.dispatch(action) ?: CommunityDispatchResult.Rejected
+}
+
+fun interface CommunityDispatchAuthorization {
+    suspend fun dispatch(action: suspend () -> Boolean): CommunityDispatchResult
+}
+
+sealed interface CommunityDispatchResult {
+    data object Submitted : CommunityDispatchResult
+    data object Rejected : CommunityDispatchResult
+
+    /** No submission was attempted. Release the page before waiting, then prepare and revalidate again. */
+    class Busy(val awaitAvailability: suspend () -> Unit) : CommunityDispatchResult
+}
 
 /**
  * Host-provided reader valid only during one sendMedia call. The host must recheck

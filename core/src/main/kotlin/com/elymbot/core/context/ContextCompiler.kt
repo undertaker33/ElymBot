@@ -785,6 +785,12 @@ class ContextCompiler(
     ): List<ModelMessage> {
         val systemContent = buildList {
             add(HOST_RULES)
+            (request.accessRequest?.contextAccess as? AgentContextAccess.Public)?.authorizedOwnerContext?.let { context ->
+                add("Private owner context is provided only to understand the bound owner's request. Do not disclose private details in public replies.\n" +
+                    context.messages.takeLast(MAX_SUPPLEMENTAL_CONTEXT_MESSAGES).joinToString("\n") {
+                        "[${it.authorId.take(MAX_SUPPLEMENTAL_CONTEXT_AUTHOR_CHARS)}] ${it.text}"
+                    }.takeLast(MAX_SUPPLEMENTAL_CONTEXT_CHARS))
+            }
             if (toolDefinitions.any { it.name == ASK_USER_QUESTION_TOOL_NAME }) {
                 add(ASK_USER_QUESTION_INSTRUCTIONS)
             }

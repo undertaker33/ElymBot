@@ -25,6 +25,16 @@ data class MessageReference(
     val parentMessageId: String? = null,
 )
 
+/**
+ * Public post context observed by the platform adapter. The root is absent only
+ * for a new top-level comment. Identifiers must come from the platform.
+ */
+data class CommunityMessageContext(
+    val postAuthorId: String,
+    val postBody: String,
+    val rootCommentId: String? = null,
+)
+
 /** Opaque reference to media held by the host, without Android or plugin SDK types. */
 data class MediaResourceReference(
     val resourceId: String,
@@ -87,4 +97,11 @@ data class AgentMessage(
     val target: MessageRoute? = null,
     val reference: MessageReference? = null,
     val segments: List<AgentMessageSegment>,
-)
+) {
+    /** Optional public context for a comment. Older adapters can omit it. */
+    var communityContext: CommunityMessageContext? = null
+        private set
+
+    fun withCommunityContext(context: CommunityMessageContext?): AgentMessage =
+        copy().also { it.communityContext = context }
+}

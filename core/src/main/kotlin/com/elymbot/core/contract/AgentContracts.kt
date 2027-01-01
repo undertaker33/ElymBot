@@ -391,6 +391,18 @@ sealed interface AgentContextAccess {
         val allowedToolIds: Set<String> = emptySet(),
     ) : AgentContextAccess {
         init { require(scopeId.isNotBlank() && revision.isNotBlank()) }
+
+        /** Ephemeral owner-only material, never part of the platform message or shared history. */
+        internal var authorizedOwnerContext: AgentSupplementalContext? = null
+            private set
+
+        fun withAuthorizedOwnerContext(context: AgentSupplementalContext?): Public {
+            require(context == null || context.visibilityScopeId == scopeId)
+            return copy().also { it.authorizedOwnerContext = context }
+        }
+
+        internal fun withCurrentInput(input: ModelMessage): Public =
+            copy(currentInput = input).also { it.authorizedOwnerContext = authorizedOwnerContext }
     }
 }
 

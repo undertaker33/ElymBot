@@ -35,8 +35,10 @@ import com.elymbot.core.contract.ToolResultImageSource
 import com.elymbot.core.contract.ModelContentPart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -389,9 +391,9 @@ class ToolRegistry(
                             if (action == null || decision.action != action) {
                                 return@withTimeout rejected(call.callId, "Platform action was not authorized.", ToolExecutionErrorCode.ROUTE_NOT_AUTHORIZED)
                             }
-                            registeredContext.withAuthorizedPlatformAction(action)
+                            registeredContext.withAuthorizedPlatformAction(action, decision.communityDispatch)
                         } else registeredContext
-                        registration.source.execute(call, executionContext) { progress ->
+                        val result = registration.source.execute(call, executionContext) { progress ->
                         if (progressEvents < MAX_PROGRESS_EVENTS_PER_CALL) {
                             sanitizeProgress(progress.text)?.let { safeText ->
                                 progressEvents += 1
@@ -405,6 +407,7 @@ class ToolRegistry(
                             }
                         }
                         }.withFallbackError().withBoundedFailureText()
+                        recordCommunityDelivery(result, action, (decision as? ToolAccessDecision.PlatformActionAllowed)?.communityRecorder)
                     }
                     is ToolAccessDecision.Rejected -> rejected(
                         call.callId,
@@ -1276,6 +1279,24 @@ internal data class ToolRegistryExecution(
     val askUserSubmission: AskUserSubmissionMetadata? = null,
     val imageReceipt: ToolImageReadReceipt? = null,
 )
+
+internal suspend fun recordCommunityDelivery(
+    result: ToolExecutionResult,
+    action: com.elymbot.core.contract.PlatformActionArguments?,
+    recorder: (suspend (com.elymbot.core.contract.PlatformActionArguments, com.elymbot.core.contract.CommunityActionReceipt) -> Boolean)?,
+): ToolExecutionResult {
+    val receipt = result.communityReceipt ?: return result
+    if (receipt.result !is com.elymbot.core.contract.PlatformDeliveryResult.Delivered) return result
+    val recorded = if (recorder == null || action == null) false else withContext(NonCancellable) {
+        try { recorder(action, receipt) } catch (_: Exception) { false }
+    }
+    return if (recorded) result else ToolExecutionResult(
+        result.callId, ToolResultStatus.FAILED,
+        "The platform action was delivered, but the host could not record it. Do not retry.",
+    ).withExecutionError(ToolExecutionError(
+        ToolExecutionErrorCode.RESULT_STORAGE_FAILED, ToolRetryDisposition.DO_NOT_RETRY, ToolEffectCertainty.APPLIED,
+    ))
+}
 
 /** Created only after the registry has executed this exact registered plugin invocation. */
 internal data class ToolImageReadReceipt(

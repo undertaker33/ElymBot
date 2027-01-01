@@ -174,7 +174,19 @@ sealed interface ToolAccessDecision {
     data object Allowed : ToolAccessDecision
 
     /** The host approved this exact parsed action for this invocation. */
-    data class PlatformActionAllowed(val action: PlatformActionArguments) : ToolAccessDecision
+    data class PlatformActionAllowed(val action: PlatformActionArguments) : ToolAccessDecision {
+        internal var communityRecorder: (suspend (PlatformActionArguments, CommunityActionReceipt) -> Boolean)? = null
+            private set
+        internal var communityDispatch: CommunityDispatchAuthorization? = null
+            private set
+
+        fun withCommunityRecorder(
+            recorder: suspend (PlatformActionArguments, CommunityActionReceipt) -> Boolean,
+        ): PlatformActionAllowed = copy().also { it.communityRecorder = recorder }
+
+        fun withCommunityDispatch(authorization: CommunityDispatchAuthorization): PlatformActionAllowed =
+            copy().also { it.communityRecorder = communityRecorder; it.communityDispatch = authorization }
+    }
 
     data class Rejected(val reason: ToolAccessDenial) : ToolAccessDecision
 }
@@ -270,10 +282,18 @@ data class ToolExecutionContext(
     /** Platform implementations must use this host-authorized target and text for external actions. */
     val authorizedPlatformAction: PlatformActionArguments? get() = hostAuthorizedPlatformAction
     private var hostAuthorizedPlatformAction: PlatformActionArguments? = null
+    private var hostCommunityDispatch: CommunityDispatchAuthorization? = null
 
-    internal fun withAuthorizedPlatformAction(action: PlatformActionArguments): ToolExecutionContext =
+    internal fun withAuthorizedPlatformAction(
+        action: PlatformActionArguments,
+        dispatch: CommunityDispatchAuthorization? = null,
+    ): ToolExecutionContext =
         copy().also { it.hostTurnInitiator = hostTurnInitiator; it.hostScheduledTurn = hostScheduledTurn
-            it.hostAuthorizedPlatformAction = action }
+            it.hostAuthorizedPlatformAction = action; it.hostCommunityDispatch = dispatch }
+
+    /** The host rechecks this invocation while dispatching the final external action. */
+    suspend fun dispatchCommunityAction(action: suspend () -> Boolean): CommunityDispatchResult =
+        hostCommunityDispatch?.dispatch(action) ?: CommunityDispatchResult.Rejected
     /** Host-only access to the original owner; plugin sources do not need this identity. */
     internal val turnInitiator: AgentTurnInitiator?
         get() = hostTurnInitiator
@@ -324,6 +344,14 @@ data class ToolExecutionResult(
     val status: ToolResultStatus,
     val content: String,
 ) {
+    internal var communityReceipt: CommunityActionReceipt? = null
+        private set
+
+    /** Reports a platform-verified effect to the host after an authorized action. */
+    fun withCommunityDelivery(
+        result: PlatformDeliveryResult,
+        context: CommunityMessageContext,
+    ): ToolExecutionResult = copyWithHostMetadata().also { it.communityReceipt = CommunityActionReceipt(result, context) }
     /** Structured host-side failure metadata; it is not part of the plugin constructor ABI. */
     internal val executionError: ToolExecutionError?
         get() = hostExecutionError
@@ -351,8 +379,11 @@ data class ToolExecutionResult(
     private fun copyWithHostMetadata(): ToolExecutionResult = copy().also {
         it.hostExecutionError = hostExecutionError
         it.hostAskUserSubmission = hostAskUserSubmission
+        it.communityReceipt = communityReceipt
     }
 }
+
+data class CommunityActionReceipt(val result: PlatformDeliveryResult, val context: CommunityMessageContext)
 
 /** Registry-issued authorization that one named plugin tool was queried in this exact turn. */
 internal data class ToolQueryReceipt(

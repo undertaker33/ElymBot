@@ -43,6 +43,25 @@ import org.junit.Test
 
 class ContextCompilerTest {
     @Test
+    fun privateOwnerContextIsEphemeralAndScoped() = kotlinx.coroutines.runBlocking {
+        val input = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("PUBLIC_INPUT")))
+        val owner = AgentContextAccess.Public("owner-scope", "rev", input).withAuthorizedOwnerContext(
+            AgentSupplementalContext("private", listOf(AgentSupplementalContextMessage("user", "PRIVATE_MAIN", 1)), "owner-scope"),
+        )
+        val compiler = ContextCompiler(FakeHistoryReader(emptyList()), FakeSummaryStore(),
+            FakeGateway { ModelResponse("summary", ModelFinishReason.STOP) }, DefaultModelContextBudgetProvider(), CharacterTokenCounter())
+        fun CompiledContext.text() = messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
+        assertTrue(compiler.compile(request().copy(contextAccess = owner), emptyList()).text().contains("PRIVATE_MAIN"))
+        assertFalse(compiler.compile(request().copy(contextAccess = AgentContextAccess.Public("public-scope", "rev", input)),
+            emptyList()).text().contains("PRIVATE_MAIN"))
+        assertTrue(owner.withCurrentInput(input).authorizedOwnerContext != null)
+        assertTrue(runCatching {
+            AgentContextAccess.Public("public-scope", "rev", input).withAuthorizedOwnerContext(
+                AgentSupplementalContext("private", emptyList(), "owner-scope"),
+            )
+        }.isFailure)
+    }
+    @Test
     fun publicCompactionNeverWritesPrivateStoreAndPreservesScope() = kotlinx.coroutines.runBlocking {
         val records = completeTurns(2).map { it.copy(visibilityScopeId = "thread") } +
             HistoryRecord("private", 3, 0, HistoryRole.USER, "PRIVATE_SECRET", HistoryMessageStatus.COMPLETE)

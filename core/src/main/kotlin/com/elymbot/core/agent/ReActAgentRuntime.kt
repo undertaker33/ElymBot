@@ -2325,5 +2325,5 @@ private fun AgentContextAccess.Public.publicToolIds(): Set<String> = allowedTool
 
 private fun AgentRequest.withProjectedInput(input: ModelMessage): AgentRequest = copy(
     currentInput = input,
-    contextAccess = (contextAccess as? AgentContextAccess.Public)?.copy(currentInput = input) ?: contextAccess,
+    contextAccess = (contextAccess as? AgentContextAccess.Public)?.withCurrentInput(input) ?: contextAccess,
 )
