@@ -752,3 +752,46 @@ APK 的 `BuildConfig.RELEASE_CHANNEL` 和 sidecar 均为 `alpha`。内置根 DER
 - 微信已获用户确认。Telegram、QQ 官方机器人、资料空间的工程证据见 [W13](W13-Telegram接入-feedback.md)、[W14](W14-QQ%20官方机器人接入-feedback.md) 和 [W22](W22-资料空间界面-feedback.md)。尚未取得上述三项的用户验收结论。napcatqq 接入有风险，真实联验暂停。T04.42 双 QQ 联验已撤销。
 - 原清单有效 64 项通过 48 项，统一资料空间增补 6 项通过 6 项。合计 54/70，另有 1 项撤销。16 个未勾选项包含 T04.28–31、39、43，暂缓的 T04.44–51，以及整包 T04.52–53。本阶段审查仅覆盖本版，未关闭整包。
 - 本次授权为准备制品和创建 PR。合并、公开发布以及实际双源附件和线上索引同步另行处理。
+
+### 源码与自动化验证
+
+- 分支 `T04-v0.4.0-stable`，构建输入 `e4dac7e`。与 `7ffe7ee` 比较只更新 Stable 默认版本 `0.4.0` 和版本码 14。Alpha 保持 `0.4.0-alpha.5` 和版本码 13。文档提交 `a74e6de` 不改变 App 或插件的生产构建输入。公开发布前仍须核对合并后的 `main`，输入变化时重建并复验受影响部分。
+- Gradle Wrapper 离线执行 `:core:test`、`:app:testDebugUnitTest` 和六款插件各自的 `testDebugUnitTest`。共 1,017 项，1,015 项通过、2 项跳过、0 项失败。Core 285、App 382、QQ 197、QQ 官方机器人 65、Telegram 15、微信 16、定时任务 33 项全部通过。联网搜索 24 项中通过 22 项，未显式开启普通公网网站及 Tavily 两项在线测试。
+- 全仓文档更新已独审，保留已发布版本和历史记录。首次升级须先另存重要资料及待重建任务，卸载受影响的旧插件和旧版 Stable，再安装新宿主、所需插件并重新配置。外部资料目录可保留，无法从会话副本自动恢复。
+
+### 应用与版本
+
+使用 Stable 默认版本执行 `:app:assembleRelease`、`:app:assembleDebug` 和 `:app:lintVitalRelease`，正式发行与 Debug 签名、sidecar、频道、基础 APK 隔离均已核对。公开根 DER 的 SHA-256 为 `CE097AC1F107E93D5D2F899376171C70F29A59AB60500924278B0358B1A871A2`。
+
+| 安装包 | 字节数 | 包名与版本 | SHA-256 |
+| --- | ---: | --- | --- |
+| `ElymBot-v0.4.0-release.apk` | 16,366,497 | `com.elymbot.android` · `0.4.0` / 14 | `DB11719074C1F00972302D9D2CFBE43B1E01D88688FB228ED6335019AED746C1` |
+| `ElymBot-v0.4.0-debug.apk` | 22,807,454 | `com.elymbot.android.debug` · `0.4.0-debug` / 14 | `3CB2A440958A21941380C0707833C9C49807E9A26524F9B34376E797E7EF1B3E` |
+
+Android 15 模拟器以没有存量安装和数据的用户分别安装两款候选。设备 APK 摘要与上表一致，设置页均可见「资料空间」和「权限中心」。实际进入「设置 → 关于」，两者均显示短版本 `0.4.0`。Debug 后缀在系统包元数据中核实。未做旧版数据覆盖安装。
+
+### 六款 Stable 插件
+
+各模块分别执行 `./plugins/<插件 ID>/package-plugin.ps1 -Version 0.4.0 -SigningPrivateKeyPath <发布者私钥路径> -Offline`。QQ 另传 `-RootfsPath`，使用经已签包及脚本摘要核对的原运行资产。原 Stable 的 QQ 和定时任务使用旧版插件协议，本次两者升级至 v2，其他四款首次随 Stable 交付。发布者 `elymbot`，ABI 为 `arm64-v8a`。逐份核对入口、DEX、所属资源、发布者签名及篡改拒绝。
+
+| 插件包 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `qq-0.4.0.elymbot-plugin` | 65,921,907 | `D5CD6CC902EB9255E44B1CA96574B0393893EA6EC847F9775FF6ACCF51DE60FC` |
+| `qq-official-0.4.0.elymbot-plugin` | 2,394,952 | `00B437079B94971B8D1279DB2883FBE8B7FF70769040136DA7531FA71E08893D` |
+| `scheduled-tasks-0.4.0.elymbot-plugin` | 272,490 | `ACA98774B0B0D3B33F498EDA435A61B0A85E8D3E2C9E7C329A1056C2DBA44D1A` |
+| `telegram-0.4.0.elymbot-plugin` | 1,585,040 | `B872098739ADF3D514BEF3FCFCCF3C25A53A7432BD7965569B7BAB2955DDAD0F` |
+| `web-search-0.4.0.elymbot-plugin` | 1,872,387 | `52BE3BC94A8CDBE6A084B924DF26992163FA8D8E281B15BF4420B3E9850AB4F7` |
+| `wechat-0.4.0.elymbot-plugin` | 2,140,839 | `C9670597BB1681AEA90543E4C45DE018EA285400E7D0E1ED974AD712E9C324D4` |
+
+### 目录与发布边界
+
+- 双源公开索引在准备阶段一致，SHA-256 为 `3DA52BDEE7CEDA5A618D42EDAA82D1D2374B65957B93E0BAB78820114B61FED9`。Stable 为 `0.3.0`，Alpha 为 `0.4.0-alpha.5`。新签 Stable 目录保留 4 条旧记录，新增 6 条 `0.4.0`，均要求最低应用版本码 14。Release 和 Debug 共用插件目录。
+- 本地候选目录的 SHA-256 为 `8E00F1C7EE1897EB9645189C13B9490A1D3C21ED19D09BD8E0779202826874B5`，签名候选索引为 `8B988BCE8C98A18A5CB45347EAFBC3BCC653A97B53D57AAE47D3502F3DA9848B`。已核对根签名、篡改拒绝及 Alpha 频道不变。本地候选中的下载地址尚未上线，不能用于证明双源公开下载、市场安装或 OTA。
+- [Stable 0.4.0 更新说明](../../../../updates/stable/v0.4.0/CHANGELOG.md)列出八个附件。核对入口为「设置 → 关于」「设置 → 资料空间」和「设置 → 权限中心」。正式目录上线后再从「插件 → 发现」安装所需插件，按[平台与插件上手](../../../../README.md#平台与插件上手)完成配置。
+
+### 模拟器离线联验与独立审查
+
+- Stable Debug 使用配套的 `:app:assembleDebugAndroidTest` 仪器包。将六款已核验的签名插件按 `<id>.elymbot-plugin` 和发布者公开密钥 `fixture.der` 放入测试包专用的 `cache/signed-plugin-integration/`。设备与本地七份输入逐件核对摘要。设置 `signedPluginFixtures=true` 和 `signedPluginAllSix=true` 后执行 [SignedPluginIntegrationTest.allSixTogetherOffline](../../../../app/src/androidTest/kotlin/com/elymbot/android/runtime/pluginpackage/SignedPluginIntegrationTest.kt)，1 项通过。覆盖验签、装载、工具归属、平台停止态、停用、重新启用、重建管理器恢复和卸载。没有启动真实平台服务。
+- 另运行 `QqOfficialReplyTargetUiTest`、`ManualReplySheetTest`、`MaterialHistoryAccessIntegrationTest`，以及 `T04PlatformHostTest` 中的 `telegramStoredPrivateContextFollowsResetAndCheckpointWithoutCrossingSessions`、`failedManualRepliesCanBeRemovedWithoutSendingOrAffectingOtherTargets`、`resetRetiresLaterManualReplyToAnEarlierPlatformTurnWithoutResending`。10 项合成用例通过，覆盖原目标、明确失败与未知投递的不同处置、重置及检查点恢复、会话隔离及资料授权。两批共 11 项通过，零跳过。未使用真实账号收发。
+- 独立版本审查核对了与 `main` 的差异、交付边界、升级说明、八个附件的名称、大小、摘要、侧车与签名目录记录以及 Alpha 频道保留情况。未发现本阶段候选或 PR 阻塞。签名与篡改拒绝由发布代理验证，装机和离线用例由设备代理另验。
+- 测试结束后移除本轮新增的 Release、Debug、仪器包及私有夹具。复核各用户无三包登记，临时文件、相关进程与本轮启动的模拟器及专用连接均已清理。

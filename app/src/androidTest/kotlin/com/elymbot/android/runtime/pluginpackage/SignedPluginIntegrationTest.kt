@@ -61,6 +61,15 @@ class SignedPluginIntegrationTest {
     @Test
     fun allThreeTogether() = exercise(listOf("wechat", "web-search", "scheduled-tasks"))
 
+    @Test
+    fun allSixTogetherOffline() {
+        assumeTrue(
+            "Six signed offline fixtures were not requested",
+            InstrumentationRegistry.getArguments().getString("signedPluginAllSix") == "true",
+        )
+        exercise(listOf("qq", "qq-official", "wechat", "telegram", "web-search", "scheduled-tasks"))
+    }
+
     private fun exercise(pluginIds: List<String>) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         assumeTrue(
@@ -178,6 +187,8 @@ class SignedPluginIntegrationTest {
             "web-search" to setOf("web_fetch", "web_search", "web_extract"),
             "scheduled-tasks" to setOf("elymbot.scheduled-tasks"),
             "qq-official" to setOf("qq_official_user_info"),
+            "qq" to setOf("qq_friends", "qq_group_members", "qq_send", "qq_share", "qq_resource_read"),
+            "telegram" to setOf("telegram_chat", "telegram_member", "telegram_file", "telegram_send"),
         )
         val registrations = manager.activeRegistrations()
         val discovery = manager.pluginToolDiscoverySnapshot()
@@ -239,6 +250,36 @@ class SignedPluginIntegrationTest {
                         val declaration = requireNotNull(manager.activeToolDeclaration(identity, toolId))
                         assertEquals(PluginToolAccess.ACCOUNT_READ, declaration.access)
                         assertTrue(declaration.requiresAccount && declaration.requiresTarget)
+                    }
+                }
+                "qq", "telegram" -> {
+                    assertTrue(manager.isPlatformInstallation(identity))
+                    val checked = manager.withActivePluginHandle(id, identity, PlatformPluginHandle::class.java) { handle ->
+                        assertEquals(id, handle.platformId)
+                        assertEquals(PlatformRuntimePhase.STOPPED, handle.state.value.phase)
+                        assertTrue(handle is PlatformMediaReplyHandle)
+                        assertFalse(handle is PlatformMonitoringHandle)
+                        assertEquals(
+                            if (id == "qq") setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT)
+                            else setOf(PlatformAccountType.BOT),
+                            handle.capabilities.accountTypes,
+                        )
+                        if (id == "telegram") {
+                            assertTrue(handle is com.elymbot.core.contract.PlatformDirectoryHandle)
+                            assertTrue(handle is com.elymbot.core.contract.PlatformVerifiedConfigurationHandle)
+                        }
+                        true
+                    }
+                    assertEquals(true, checked)
+                    for (toolId in expected.getValue(id)) {
+                        val declaration = requireNotNull(manager.activeToolDeclaration(identity, toolId))
+                        val isSend = toolId == id + "_send"
+                        assertEquals(
+                            if (isSend) PluginToolAccess.PLATFORM_ACTION else PluginToolAccess.ACCOUNT_READ,
+                            declaration.access,
+                        )
+                        assertTrue(declaration.requiresAccount)
+                        assertEquals(isSend, declaration.requiresTarget)
                     }
                 }
                 "web-search" -> {
