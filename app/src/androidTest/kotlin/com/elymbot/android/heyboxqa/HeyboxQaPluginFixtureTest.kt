@@ -3,8 +3,10 @@ package com.elymbot.android.heyboxqa
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import android.view.ViewTreeObserver
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
@@ -13,6 +15,8 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.room.withTransaction
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -23,6 +27,13 @@ import com.elymbot.android.MainActivity
 import com.elymbot.android.R
 import com.elymbot.android.data.ElymBotDatabase
 import com.elymbot.android.data.JsonlSessionHistoryStore
+import com.elymbot.android.data.AppToolPermissionMatrix
+import com.elymbot.android.data.ToolPermissionAccountScope
+import com.elymbot.android.data.ToolPermissionKey
+import com.elymbot.android.data.ToolPermissionLevel
+import com.elymbot.android.data.ToolPermissionSource
+import com.elymbot.android.data.ToolPermissionSourceSnapshot
+import com.elymbot.android.data.ToolResultFileStore
 import com.elymbot.android.runtime.pluginpackage.AppHostManagementUiService
 import com.elymbot.android.runtime.pluginpackage.OfficialPluginDistributionConfiguration
 import com.elymbot.android.runtime.pluginpackage.PluginInstanceAvailability
@@ -31,9 +42,12 @@ import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.android.session.PlatformAccountPolicySnapshot
 import com.elymbot.android.ui.CommunityAccount
 import com.elymbot.android.ui.CommunityPlatformPage
+import com.elymbot.android.ui.ChatToolTraceState
 import com.elymbot.android.ui.ElymBotTheme
 import com.elymbot.android.ui.ElymBotUiService
+import com.elymbot.android.ui.MessageStatus
 import com.elymbot.android.ui.PersonaCard
+import com.elymbot.android.ui.PlatformAccountUiState
 import com.elymbot.android.ui.PlatformUiActionResult
 import com.elymbot.android.ui.communityDefaults
 import com.elymbot.core.contract.BotLabel
@@ -46,7 +60,9 @@ import java.security.MessageDigest
 import java.security.spec.X509EncodedKeySpec
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -56,13 +72,26 @@ import org.junit.Assert.assertNull
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
+import org.junit.runner.Description
 import org.junit.runner.RunWith
+import org.junit.runners.model.Statement
 
-/** Opt-in QA for a disposable, empty app. No login, model or outbound action is performed. */
+/** Opt-in QA for a disposable app, including explicitly selected manual login and read-only stages. */
 @RunWith(AndroidJUnit4::class)
 class HeyboxQaPluginFixtureTest {
+    private val compose by lazy { createEmptyComposeRule() }
+
+    // Manual stages never initialize Compose testing or its UI synchronization.
     @get:Rule
-    val compose = createEmptyComposeRule()
+    val composeOnlyForOfflineUi = object : TestRule {
+        override fun apply(base: Statement, description: Description): Statement {
+            val stage = InstrumentationRegistry.getArguments().getString(STAGE_ARGUMENT)
+            return if (description.methodName == "offlinePlatformUi" && stage == "offline") {
+                compose.apply(base, description)
+            } else base
+        }
+    }
 
     @Test
     fun offlinePlatformUi() = runBlocking {
@@ -75,20 +104,10 @@ class HeyboxQaPluginFixtureTest {
             assertNull(live.accountId)
             assertNull(live.ownerActorId)
             assertEquals(setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT), live.supportedAccountTypes)
-            val presenter = requireNotNull(ui.botSettingsPresenter(fixture.mainId, live.installation))
-            val language = fixture.context.resources.configuration.locales[0].language
-            val name = presenter.text(BotLabel.NAME, language).also { check(it.isNotBlank()) }
+            val name = accountName(fixture, live)
 
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                click(fixture.context.getString(R.string.elym_platform))
-                awaitText(name)
-                click(name, scroll = true)
-                val login = fixture.context.getString(R.string.pa_web_login)
-                awaitText(login)
-                awaitText(fixture.context.getString(R.string.pa_signed_out))
-                click(fixture.context.getString(R.string.pa_shared), scroll = true)
-                compose.onNodeWithText(fixture.context.getString(R.string.pa_shared)).assertIsSelected()
-                compose.onNodeWithText(login).assertIsEnabled()
+                openSharedAccount(fixture, name)
                 assertAbsent(fixture.context, R.string.pa_owner, R.string.pa_bind_owner, R.string.pa_unbind,
                     R.string.pa_manual, R.string.pa_takeover, R.string.pa_manage, R.string.pa_logout)
 
@@ -148,7 +167,7 @@ class HeyboxQaPluginFixtureTest {
                     PlatformRuntimePhase.CONNECTED -> error("Unexpected connected state in an empty QA installation")
                     PlatformRuntimePhase.WAITING_FOR_LOGIN -> {
                         check(runtime.accountId == null)
-                        Log.i(TAG, "UNAUTHENTICATED_START_WAITING_FOR_LOGIN_OR_USER_ACTION")
+                        signal(StageSignal.UNAUTHENTICATED_START_WAITING_FOR_LOGIN_OR_USER_ACTION)
                     }
                     else -> error("Unauthenticated start is restricted or failed: ${runtime.failure?.reason}")
                 }
@@ -160,7 +179,236 @@ class HeyboxQaPluginFixtureTest {
         }
     }
 
-    private data class Fixture(val context: Context, val ui: ElymBotUiService, val mainId: String)
+    @Test
+    fun userLogin() = runBlocking {
+        requireUserAction("user-login", "login")
+        withManualFixture("user-login", StageSignal.USER_LOGIN_VERIFIED) { fixture ->
+            withManualLogin(fixture) {}
+        }
+    }
+
+    @Test
+    fun userReadOnce() = runBlocking {
+        requireUserAction("user-read", "read-once")
+        withManualFixture("user-read", StageSignal.READ_ONCE_TRACE_COMPLETED) { fixture ->
+            val input = HeyboxQaModelInput.consume(fixture.context)
+            val ui = fixture.ui
+            val rollback = requireNotNull(fixture.permissionRollback)
+            withManualLogin(fixture) { snapshot ->
+                val scope = ToolPermissionAccountScope(PLUGIN_ID, snapshot.installationId, snapshot.accountId)
+                val keys = READ_TOOLS.map { ToolPermissionKey(it, ToolPermissionSource.APP_MAIN, scope) }
+                try {
+                    // Only the two account-bound reads may be used by this fresh app's main session.
+                    AppToolPermissionMatrix.builtInCatalog().filter {
+                        AppToolPermissionMatrix.scope(ToolPermissionSource.APP_MAIN) in it.scopes
+                    }.forEach { item ->
+                        val key = ToolPermissionKey(item.toolId, ToolPermissionSource.APP_MAIN)
+                        rollback.own(key)
+                        ui.setToolPermission(key, ToolPermissionLevel.DENY)
+                    }
+                    keys.forEach {
+                        rollback.own(it)
+                        ui.setPlatformToolPermission(it, ToolPermissionLevel.ALLOW, snapshot)
+                    }
+                    signal(StageSignal.READ_PERMISSIONS_GRANTED)
+                    input.withModel(ui) {
+                        try {
+                            val current = ui.toolPermissionSourceSnapshots.first()[PLUGIN_ID]
+                                ?: error("QA permission authority is unavailable for revocation")
+                            check(current == snapshot) { "The QA account authority changed" }
+                            val permissions = ui.toolPermissions.first()
+                            check(keys.all { permissions[it] == ToolPermissionLevel.ALLOW } && permissions.none { (key, level) ->
+                                key.source == ToolPermissionSource.APP_MAIN && level != ToolPermissionLevel.DENY && key !in keys
+                            }) { "The QA main-session permissions are not restricted to the two reads" }
+                            check(ui.conversation(fixture.mainId).first().messages.isEmpty()) { "The QA main session is not empty" }
+                            // This is the only submitted message. The proxy enforces the same fixed input and tool allowlist.
+                            withTimeout(READ_TIMEOUT_MS) {
+                                signal(StageSignal.READ_TURN_STARTED)
+                                ui.send(fixture.mainId, READ_PROMPT, null)
+                                awaitReadTrace(ui, fixture.mainId)
+                            }
+                        } finally {
+                            withContext(NonCancellable) {
+                                withTimeout(CLEANUP_TIMEOUT_MS) { ui.stop(fixture.mainId) }
+                            }
+                        }
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        val granted = ui.toolPermissions.first().let { permissions -> keys.filter {
+                            permissions[it] == ToolPermissionLevel.ALLOW
+                        } }
+                        if (granted.isNotEmpty()) {
+                            val current = ui.toolPermissionSourceSnapshots.first()[PLUGIN_ID]
+                            check(current == snapshot) { "QA permission authority changed before revocation" }
+                            granted.forEach { ui.setPlatformToolPermission(it, ToolPermissionLevel.DENY, current) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun withManualFixture(stage: String, success: StageSignal, block: suspend (Fixture) -> Unit) {
+        try {
+            withFixture(stage, block)
+            signal(success)
+        } catch (failure: Throwable) {
+            signal(StageSignal.MANUAL_STAGE_FAILED)
+            throw failure
+        }
+    }
+
+    private fun requireUserAction(stage: String, action: String) {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Manual Heybox QA is opt-in", args.getString(STAGE_ARGUMENT) == stage)
+        check(args.getString(USER_ACTION_ARGUMENT) == action) { "The manual QA action was not explicitly requested" }
+    }
+
+    private suspend fun withManualLogin(fixture: Fixture, block: suspend (ToolPermissionSourceSnapshot) -> Unit) {
+        val ui = fixture.ui
+        val live = withTimeout(UI_TIMEOUT_MS) {
+            ui.platformAccountSettings(fixture.mainId, PLUGIN_ID).first { it != null }
+        } ?: error("The QA platform account page is unavailable")
+        check(live.runtime.phase == PlatformRuntimePhase.STOPPED && live.accountId == null && live.policy == null) {
+            "Manual QA requires a fresh signed-out platform"
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                withTimeout(UI_TIMEOUT_MS) {
+                    ui.mainSession.first { it?.id == fixture.mainId }
+                    ui.platformConnections(fixture.mainId).first { state -> state.authorized && state.connections.any {
+                        it.pluginId == PLUGIN_ID && it.enabled && it.availability == com.elymbot.android.ui.PlatformAvailability.Active
+                    } }
+                    accountName(fixture, live)
+                    awaitResumedFocus(scenario)
+                }
+                signal(StageSignal.READY_FOR_MANUAL_NAVIGATION)
+                // The user navigates and opens the official login. No UI is read during login.
+                var waitingSignalled = false
+                val snapshot = withTimeout(MANUAL_LOGIN_TIMEOUT_MS) {
+                    combine(ui.platformAccountSettings(fixture.mainId, PLUGIN_ID), ui.toolPermissionSourceSnapshots) { state, sources ->
+                        val source = sources[PLUGIN_ID]
+                        check(state?.runtime?.phase != PlatformRuntimePhase.FAILED) { "The QA platform connection failed" }
+                        if (state?.runtime?.phase == PlatformRuntimePhase.WAITING_FOR_LOGIN && !waitingSignalled) {
+                            waitingSignalled = true
+                            signal(StageSignal.WAITING_FOR_LOGIN)
+                        }
+                        if (state == null || state.runtime.phase != PlatformRuntimePhase.CONNECTED || source == null) null
+                        else {
+                            check(state.policy?.settings?.type == PlatformAccountType.SHARED && state.ownerActorId == null &&
+                                source.ownerActorId == null && source.installationId == state.installation.instanceId &&
+                                source.accountId == state.accountId && source.accountId.isNotBlank()
+                            ) { "The connected QA account is not the current shared account" }
+                            source
+                        }
+                    }.first { it != null }
+                } ?: error("The verified QA account is unavailable")
+                signal(StageSignal.SHARED_ACCOUNT_CONNECTED)
+                block(snapshot)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                withTimeout(CLEANUP_TIMEOUT_MS) {
+                    check(ui.stopPlatform(fixture.mainId, PLUGIN_ID) == PlatformUiActionResult.Completed) { "QA platform stop failed" }
+                }
+            }
+        }
+    }
+
+    /** Wait for the real Activity to be resumed and focused without querying its UI. */
+    private suspend fun awaitResumedFocus(scenario: ActivityScenario<MainActivity>) {
+        val ready = CompletableDeferred<Unit>()
+        var removeListeners: (() -> Unit)? = null
+        scenario.onActivity { activity ->
+            val decor = activity.window.decorView
+            fun checkReady() {
+                if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && activity.hasWindowFocus()) {
+                    ready.complete(Unit)
+                }
+            }
+            val focus = ViewTreeObserver.OnWindowFocusChangeListener { checkReady() }
+            val lifecycle = LifecycleEventObserver { _, _ -> checkReady() }
+            decor.viewTreeObserver.addOnWindowFocusChangeListener(focus)
+            activity.lifecycle.addObserver(lifecycle)
+            removeListeners = {
+                if (decor.viewTreeObserver.isAlive) decor.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
+                activity.lifecycle.removeObserver(lifecycle)
+            }
+            checkReady()
+        }
+        try {
+            ready.await()
+        } finally {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync { removeListeners?.invoke() }
+        }
+    }
+
+    private suspend fun accountName(fixture: Fixture, live: PlatformAccountUiState): String {
+        val presenter = requireNotNull(fixture.ui.botSettingsPresenter(fixture.mainId, live.installation))
+        val language = fixture.context.resources.configuration.locales[0].language
+        return presenter.text(BotLabel.NAME, language).also { check(it.isNotBlank()) }
+    }
+
+    /** Navigates the real UI and selects the shared type. The login action remains with the user. */
+    private fun openSharedAccount(fixture: Fixture, name: String) {
+        click(fixture.context.getString(R.string.elym_platform))
+        awaitText(name)
+        click(name, scroll = true)
+        val login = fixture.context.getString(R.string.pa_web_login)
+        awaitText(login)
+        awaitText(fixture.context.getString(R.string.pa_signed_out))
+        val shared = fixture.context.getString(R.string.pa_shared)
+        click(shared, scroll = true)
+        compose.onNodeWithText(shared).assertIsSelected()
+        compose.onNodeWithText(login).performScrollTo().assertIsDisplayed().assertIsEnabled()
+    }
+
+    private enum class StageSignal {
+        READY_FOR_MANUAL_NAVIGATION, WAITING_FOR_LOGIN, SHARED_ACCOUNT_CONNECTED, READ_PERMISSIONS_GRANTED,
+        READ_TURN_STARTED, READ_ONCE_TRACE_COMPLETED, USER_LOGIN_VERIFIED, MANUAL_STAGE_FAILED,
+        UNAUTHENTICATED_START_WAITING_FOR_LOGIN_OR_USER_ACTION,
+    }
+
+    private fun signal(stage: StageSignal) {
+        Log.i(TAG, stage.name)
+    }
+
+    private suspend fun awaitReadTrace(ui: ElymBotUiService, mainId: String) {
+        ui.conversation(mainId).first { conversation ->
+            val messages = conversation.messages
+            val users = messages.filter { !it.assistant && !it.localReceipt && it.toolTrace == null }
+            check(users.size <= 1 && users.all { it.text == READ_PROMPT }) { "Unexpected QA user input" }
+            check(conversation.issue == null && messages.none {
+                it.status == MessageStatus.Stopped || it.status == MessageStatus.Interrupted
+            }) { "The QA read turn failed or stopped" }
+            check(conversation.platformChannelId == null && conversation.detachedDeliveryReceipts.isEmpty() &&
+                messages.all { message -> message.deliveryTargets.all { it.kind == "APP_TRANSCRIPT" } } &&
+                conversation.pendingDeliveries.all { it.kind == "APP_TRANSCRIPT" }
+            ) { "The QA reply must remain in the App transcript" }
+            val traces = messages.mapNotNull { it.toolTrace }
+            check(traces.size <= 1 && traces.none { it.state == ChatToolTraceState.Failed }) {
+                "The QA tool trace failed or contains multiple executions"
+            }
+            val trace = traces.singleOrNull()
+            val answered = messages.any { it.assistant && it.toolTrace == null && it.text.isNotBlank() }
+            if (trace == null || conversation.generating || trace.state != ChatToolTraceState.Succeeded || !answered) false
+            else {
+                val steps = trace.steps
+                val names = steps.map { it.toolName }
+                check(steps.all { it.state == ChatToolTraceState.Succeeded } && names.firstOrNull() == "ToolQuery" &&
+                    names.lastOrNull() == "reply" &&
+                    names.filterNot { it == "ToolQuery" } == listOf("heybox_search", "heybox_read", "reply")
+                ) { "The QA turn did not follow the permitted query, search and read sequence" }
+                users.size == 1
+            }
+        }
+    }
+
+    private data class Fixture(
+        val context: Context, val ui: ElymBotUiService, val mainId: String,
+        val permissionRollback: HeyboxQaPermissionRollback?,
+    )
 
     private suspend fun withFixture(stage: String, block: suspend (Fixture) -> Unit) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -207,6 +455,14 @@ class HeyboxQaPluginFixtureTest {
         check(manager.statusSnapshot().isEmpty()) { "The isolated QA application has existing plugins" }
         val ui = application.uiService
         check(ui.mainSession.first() == null && ui.personas.first().isEmpty()) { "The isolated QA application is not empty" }
+        val manual = stage == "user-login" || stage == "user-read"
+        if (manual) {
+            val models = ui.models.first()
+            check(models.services.isEmpty() && models.text == null && models.vision == null &&
+                ui.toolPermissions.first().isEmpty()
+            ) { "Manual QA requires an empty model and permission configuration" }
+        }
+        val permissionRollback = if (stage == "user-read") HeyboxQaPermissionRollback.create(context, ui) else null
         val personaId = "t04-45-qa-${UUID.randomUUID()}"
         var installationId: String? = null
         try {
@@ -228,27 +484,41 @@ class HeyboxQaPluginFixtureTest {
                     it.pluginId == PLUGIN_ID && it.enabled && it.availability == com.elymbot.android.ui.PlatformAvailability.Active
                 } }
             }
-            block(Fixture(context, ui, mainId))
+            block(Fixture(context, ui, mainId, permissionRollback))
         } finally {
             withContext(NonCancellable) {
                 try {
                     if (manager.statusSnapshot().any { it.pluginId == PLUGIN_ID }) {
-                        check(ui.uninstallPlugin(PLUGIN_ID, deleteData = true) ==
-                            com.elymbot.android.ui.PluginManagementActionResult.Completed) { "QA plugin cleanup failed" }
+                        val result = if (manual) withTimeout(CLEANUP_TIMEOUT_MS) {
+                            ui.uninstallPlugin(PLUGIN_ID, deleteData = true)
+                        } else ui.uninstallPlugin(PLUGIN_ID, deleteData = true)
+                        check(result == com.elymbot.android.ui.PluginManagementActionResult.Completed) { "QA plugin cleanup failed" }
                     }
                 } finally {
-                    cleanFixtureData(context, personaId, installationId)
+                    try {
+                        cleanFixtureData(context, personaId, installationId, stage == "user-read")
+                    } finally {
+                        permissionRollback?.restore()
+                    }
                 }
             }
         }
     }
 
-    private suspend fun cleanFixtureData(context: Context, personaId: String, installationId: String?) = withContext(Dispatchers.IO) {
+    private suspend fun cleanFixtureData(
+        context: Context, personaId: String, installationId: String?, clearToolResults: Boolean,
+    ) = withContext(Dispatchers.IO) {
         val database = ElymBotDatabase.open(context)
         try {
             val mainId = database.withTransaction {
                 val main = database.conversationDao().getMain()?.takeIf { it.personaId == personaId }
-                if (main != null) database.conversationDao().delete(listOf(main.id))
+                if (main != null) {
+                    database.conversationDao().delete(listOf(main.id))
+                    if (clearToolResults) {
+                        database.retiredReplyDao().deleteExecutionsForSessions(listOf(main.id))
+                        database.retiredReplyDao().deleteReceiptsForSessions(listOf(main.id))
+                    }
+                }
                 database.personaDao().delete(personaId)
                 if (installationId != null) {
                     database.openHelper.writableDatabase.delete(
@@ -260,6 +530,11 @@ class HeyboxQaPluginFixtureTest {
             }
             if (mainId != null) {
                 JsonlSessionHistoryStore(File(context.filesDir, "session-history")).deleteSession(mainId)
+                if (clearToolResults) {
+                    ToolResultFileStore(context.filesDir, sessionExists = { false },
+                        trustedDataDirectory = context.applicationInfo.dataDir?.let(::File))
+                        .withDeletedSessions { Unit to listOf(mainId) }
+                }
             }
         } finally {
             database.close()
@@ -299,6 +574,7 @@ class HeyboxQaPluginFixtureTest {
         const val STAGE_ARGUMENT = "t04HeyboxQa"
         const val VERSION_ARGUMENT = "t04HeyboxQaVersion"
         const val KEY_ARGUMENT = "t04HeyboxQaPublisherSha256"
+        const val USER_ACTION_ARGUMENT = "t04HeyboxQaUserAction"
         const val FIXTURE_DIRECTORY = "t04-45-heybox-qa"
         const val PLUGIN_ID = "heybox"
         const val PUBLISHER_ID = "elymbot"
@@ -306,6 +582,11 @@ class HeyboxQaPluginFixtureTest {
         const val SYNTHETIC_ACCOUNT = "qa-synthetic"
         const val MAX_PACKAGE_BYTES = 64L * 1024 * 1024
         const val UI_TIMEOUT_MS = 120_000L
+        const val MANUAL_LOGIN_TIMEOUT_MS = 10 * 60 * 1000L
+        const val READ_TIMEOUT_MS = 5 * 60 * 1000L
+        const val CLEANUP_TIMEOUT_MS = 60_000L
+        const val READ_PROMPT = "请用小黑盒搜索星露谷物语，从本轮候选中选一篇有图片的公开帖子，阅读正文、图片和评论，用中文概述并附原帖链接。只读，不要评论、回复他人、发帖或创建任务。"
+        val READ_TOOLS = listOf("heybox_search", "heybox_read")
         val SHA256 = Regex("[A-F0-9]{64}")
     }
 }
