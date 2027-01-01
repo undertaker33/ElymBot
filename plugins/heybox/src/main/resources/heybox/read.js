@@ -178,6 +178,71 @@
     matches[0].click();
     return {kind: "navigation"};
   }
+  const imageHostDomain = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+max-c\.com$/;
+  const imageHostLabel = /^(?:img|image|images|pic|pics|photo|photos)(?:heybox)?(?:-?[0-9]+)?$/;
+  const nonPostImagePath = /(?:^|\/)(?:api|app|account|auth|login|oauth|users?|profile|private|personal|avatars?|comments?|covers?)(?=\/|[.;]|$)/i;
+  const sensitiveKey = /(^|[-_])(sig(nature)?|sign|token|auth(orization)?|credential|key|session|cookie|policy|expires?|secret|jwt)($|[-_])|^x-(amz|goog)-|^x-oss-(?!process$)|access.?key|^(wssecret|wstime|hdnts|hdnea)$/i;
+  const controls = /[\u0000-\u001f\u007f]/;
+  const pathUrl = /[a-z][a-z0-9+.-]*:\/\//i;
+  const nestedUrl = /(?:^|[=,;&|?])\s*(?:\/\/|(?:https?|data|blob|file|javascript):)/i;
+  const queryTraversal = /(?:^|[=/,;&|?])\.\.?(?=[/,;&|?]|$)/;
+  const encoded = /%[0-9a-f]{2}/i;
+  const separators = /%(?:2f|5c|3f|23)/i;
+  function safeQuery(raw) {
+    let value = raw;
+    for (let i = 0; i < 5; i++) {
+      if (controls.test(value) || value.includes("\\") || pathUrl.test(value) ||
+          nestedUrl.test(value) || queryTraversal.test(value) ||
+          value.split(/[&;|?]/).some(part => sensitiveKey.test(part.split(/[=/]/, 1)[0].trim()))) return false;
+      if (!encoded.test(value)) return true;
+      value = decodeURIComponent(value);
+    }
+    return false;
+  }
+  // Only currentSrc may be returned. The native policy checks it again before fetching.
+  function publicImage(image) {
+    const raw = image.currentSrc;
+    if (!raw || raw.length > 2048 || controls.test(raw)) return false;
+    const parts = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?(#.*)?$/i.exec(raw);
+    if (!parts || parts[1].includes("@") || parts[4] !== undefined) return false;
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== "https:" || u.username || u.password || u.port ||
+          !imageHostDomain.test(u.hostname) || !imageHostLabel.test(u.hostname.split(".")[0])) return false;
+      let path = parts[2];
+      if (!path.startsWith("/")) return false;
+      for (let i = 0; i < 5; i++) {
+        if (pathUrl.test(path) || path.includes("\\") || separators.test(path) || controls.test(path) ||
+            path.split("/").some(p => p === "." || p === "..")) return false;
+        if (!encoded.test(path)) {
+          return !nonPostImagePath.test(path) && (parts[3] === undefined || safeQuery(parts[3]));
+        }
+        path = decodeURIComponent(path);
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  const imageOmit = bodyOmit + ",[class*=cover],[class*=advert],[class*=banner],[class*=icon],[class*=recommend],[class*=sponsor]";
+  const imageSizeOK = i => i.complete && i.naturalWidth >= 64 && i.naturalHeight >= 64 &&
+    i.naturalWidth * i.naturalHeight <= 20000000 && Math.max(i.naturalWidth, i.naturalHeight) <= 40000;
+  function omittedInCard(node, card) {
+    for (let n = node; n && n !== card; n = n.parentElement) {
+      if (n.matches(imageOmit)) return true;
+    }
+    return false;
+  }
+  function postImageEvidence(card) {
+    if (!card.matches(".hb-cpt__bbs-list-item,.profile-post-item,.user-profile__post-item")) return false;
+    return [...card.querySelectorAll(".hb-bbs-post .post__content img")].slice(0, 128).some(i => {
+      if (i.closest(".hb-cpt__bbs-list-item,.profile-post-item,.user-profile__post-item") !== card ||
+          !shown(i) || omittedInCard(i, card) || !imageSizeOK(i) || !publicImage(i)) return false;
+      const url = new URL(i.currentSrc);
+      return /^imgheybox[0-9]+\.max-c\.com$/.test(url.hostname) &&
+        url.pathname.startsWith("/bbs/") && !/thumb/i.test(url.pathname);
+    });
+  }
+
   const postLink = a => link(a.href, postPath);
   function tags(card) {
     // A level badge also has "tag" in its class. Only explicit HTML tag links
@@ -217,7 +282,8 @@
       const title = metadata ? safeText(a.querySelector(".bbs-content__title")?.innerText).slice(0, 200) : "";
       const excerpt = metadata ? safeText(a.querySelector(".bbs-content__content")?.innerText).slice(0, 300) : "";
       if (sensitive(title + " " + excerpt)) continue;
-      posts.push({url, title, excerpt, tags: metadata ? tags(card) : [], visibility: scopeVisibility});
+      posts.push({url, title, excerpt, tags: metadata ? tags(card) : [], visibility: scopeVisibility,
+        ...(metadata && postImageEvidence(card) ? {hasPostImage: true} : {})});
     }
     return {posts, restrictedUrls, scanComplete: true, truncated: groups.size - restrictedUrls.length > posts.length};
   }
@@ -336,6 +402,8 @@
   const title = textOf(titleNode).slice(0, 200), fullBody = textOf(bodyNode, titleNode);
   const body = fullBody.slice(0, 12000);
   if (!title || !body) return fail("LOADING");
+  if (request.expectedTitle && title.replace(/\s+/g, " ").trim() !== request.expectedTitle.replace(/\s+/g, " ").trim())
+    return fail("TARGET_MISMATCH");
   const expand = [...bodyNode.querySelectorAll("button,a,[role=button]")].filter(shown)
     .some(n => /^(展开全文|查看全文|查看更多|展开阅读)$/.test(safeText(n.innerText)));
   const bodyPartial = expand || Number(getComputedStyle(bodyNode).webkitLineClamp) > 0 || fullBody.length > 12000;
@@ -387,10 +455,33 @@
   const gallery = component ? [...component.querySelectorAll(".image-text__header-image .header-image__item-image")]
     .filter(e => e.closest(".hb-bbs-image-text") === component)
     .map(e => e.matches("img") ? e : e.querySelector("img")).filter(Boolean) : [];
-  const images = (request.images === true ? [...new Set([...bodyNode.querySelectorAll("img"), ...gallery])] : []).slice(0, 16)
-    .filter(i => shown(i) && inView(i) && i.complete && i.naturalWidth >= 64 && i.naturalHeight >= 64 &&
-      i.naturalWidth * i.naturalHeight <= 20000000 &&
-      !i.closest(bodyOmit + ",[class*=cover],[class*=advert],[class*=banner],[class*=icon]"))
-    .slice(0, 4).map(i => i.currentSrc).filter(Boolean);
-  return {kind: "detail", url: expected, authorUrl: author, title, body, bodyPartial, commentsLoaded, comments, images};
+  const images = [];
+  let imageState = "none", scroll = null;
+  if (request.images === true) {
+    const candidates = [...new Set([...bodyNode.querySelectorAll("img"), ...gallery])].slice(0, 128);
+    for (const i of candidates) {
+      if (!shown(i) || i.closest(imageOmit) ||
+          i.closest(".hb-bbs-post") !== bodyNode.closest(".hb-bbs-post") ||
+          i.closest(".hb-bbs-image-text") !== component) continue;
+      const validUrl = publicImage(i);
+      // An unselected lazy image may have no currentSrc yet. Attribute presence only
+      // establishes a real image element; no attribute URL is returned or fetched.
+      const emptyPending = !i.currentSrc && (!i.complete || i.loading === "lazy") &&
+        (i.hasAttribute("src") || i.hasAttribute("srcset"));
+      const pending = !i.complete || (i.loading === "lazy" && !i.naturalWidth);
+      if (emptyPending) {
+        imageState = "not_ready";
+        if (!inView(i) && !scroll) scroll = i;
+      } else if (validUrl && imageSizeOK(i) && inView(i)) {
+        if (!images.includes(i.currentSrc)) images.push(i.currentSrc);
+      } else if (validUrl && (pending || (imageSizeOK(i) && !inView(i)))) {
+        imageState = "not_ready";
+        if (!inView(i) && !scroll) scroll = i;
+      } else if (imageState === "none") imageState = "rejected";
+    }
+    if (images.length && (imageState !== "not_ready" || images.length >= 4)) imageState = "ready";
+    else if (scroll && request.scrollImage === true) scroll.scrollIntoView({block: "center", behavior: "instant"});
+  }
+  return {kind: "detail", url: expected, authorUrl: author, title, body, bodyPartial, commentsLoaded, comments,
+    images: images.slice(0, 4), imageState};
 })

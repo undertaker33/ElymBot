@@ -56,7 +56,9 @@ class Element {
   getClientRects() { return this.hidden ? [] : [{}]; }
   getBoundingClientRect() { return {left: 0, top: 0, right: 100, bottom: 100}; }
   getAttribute(key) { return this.attrs[key] ?? null; }
+  hasAttribute(key) { return Object.prototype.hasOwnProperty.call(this.attrs, key); }
   click() { this.clicked = (this.clicked || 0) + 1; this.onClick?.(); }
+  scrollIntoView() { this.scrolled = (this.scrolled || 0) + 1; this.onScroll?.(); }
   matches(selectors) {
     return selectors.split(",").some(selector => {
       const parts = selector.trim().match(/(?:[^\s\[]|\[[^\]]*\])+/g) || [];
@@ -316,4 +318,108 @@ test("hidden, editor, account and nested foreign child content cannot enter a co
     cls("div", "link-section-user", el("a", {href: profileUrl("user")}, "Author")), component, comments));
   const result = run(postUrl("A"), root, {op: "detail", url: postUrl("A"), comments: true});
   assert.deepEqual(result.comments.map(c => [c.id, c.text]), [["r1", "Root"], ["c1", "Child"]]);
+});
+
+test("only a qualified body image in the same public card is a positive hint", () => {
+  const image = (src, name = "") => el("img", {src, class: name});
+  const content = (...images) => cls("div", "hb-bbs-post", cls("div", "post__content", ...images));
+  const root = el("main", {},
+    card("A", "public", content(image("https://imgheybox1.max-c.com/bbs/a.png"))),
+    card("B", "public", content(image("https://imgheybox1.max-c.com/bbs/b.png", "avatar"))),
+    card("C", "public", image("https://imgheybox1.max-c.com/bbs/cover.png", "cover")),
+    card("D", "public", content(image("https://imgheybox1.max-c.com/bbs/d.png?token=x"))),
+    card("E", "private", content(image("https://imgheybox1.max-c.com/bbs/e.png"))),
+    card("F", "public", content(image("https://imgheybox1.max-c.com/bbs/thumb/f.png"))),
+    card("G", "public", content(image("https://imgheybox1.max-c.com/other/g.png"))));
+  const result = run(origin + "/app/search/list?q=theme", root, {op: "search", query: "theme"});
+  assert.deepEqual(result.posts.map(p => [p.url, p.hasPostImage]), [
+    [postUrl("A"), true], [postUrl("B"), undefined], [postUrl("C"), undefined], [postUrl("D"), undefined],
+    [postUrl("F"), undefined], [postUrl("G"), undefined]
+  ]);
+  assert.equal(JSON.stringify(result).includes("max-c.com"), false);
+});
+
+test("read-image scrolling is limited to a qualified bound image and occurs after target checks", () => {
+  const pending = el("img", {src: "https://imgheybox1.max-c.com/bbs/a.png"});
+  Object.defineProperty(pending, "complete", {value: false});
+  pending.getBoundingClientRect = () => ({left: 0, right: 100, top: 900, bottom: 1000});
+  const rejected = el("img", {src: "https://imgheybox1.max-c.com/bbs/private/a.png"});
+  const root = el("main", {}, cls("div", "hb-bbs-link__container",
+    cls("div", "link-section-user", el("a", {href: profileUrl("user")}, "Author")),
+    cls("div", "hb-bbs-image-text", cls("h1", "section-title__content", "Title"),
+      cls("div", "image-text__content", "Body", rejected, pending))));
+  const request = {op: "detail", url: postUrl("A"), authorUrl: profileUrl("user"), images: true, scrollImage: true};
+  assert.equal(run(postUrl("A"), root, {...request, expectedTitle: "Other"}).error, "TARGET_MISMATCH");
+  assert.equal(run(postUrl("A"), root, {...request, authorUrl: profileUrl("other")}).error, "AUTHOR_MISMATCH");
+  const challenge = el("div", {role: "dialog"}, el("h2", {}, "安全验证"));
+  challenge.parentElement = root;
+  root.childNodes.push(challenge);
+  assert.equal(run(postUrl("A"), root, request).error, "CHALLENGE");
+  root.childNodes.pop();
+  const detail = root.querySelector(".hb-bbs-link__container");
+  detail.attrs["data-visibility"] = "private";
+  assert.equal(run(postUrl("A"), root, request).error, "PRIVATE");
+  delete detail.attrs["data-visibility"];
+  assert.equal(pending.scrolled, undefined);
+  const first = run(postUrl("A"), root, request);
+  assert.equal(first.body, "Body");
+  assert.equal(first.imageState, "not_ready");
+  assert.deepEqual(first.images, []);
+  assert.equal(pending.scrolled, 1);
+  assert.equal(rejected.scrolled, undefined);
+  run(postUrl("A"), root, {...request, scrollImage: false});
+  run(postUrl("A"), root, {...request, images: false});
+  assert.equal(pending.scrolled, 1);
+});
+
+test("qualify before limiting images and reject non-body and unsafe URLs", () => {
+  const bad = Array.from({length: 8}, () => el("img", {src: "https://other.test/bbs/a.png"}));
+  const good = Array.from({length: 5}, (_, i) => el("img", {src: "https://imgheybox1.max-c.com/bbs/p" + i + ".png"}));
+  const root = el("main", {}, cls("div", "hb-bbs-link__container",
+    cls("div", "link-section-user", el("a", {href: profileUrl("user")}, "Author")),
+    cls("div", "hb-bbs-image-text", cls("h1", "section-title__content", "Title"),
+      cls("div", "image-text__content", "Body", ...bad, ...good,
+        cls("div", "link-comment__list", el("img", {src: "https://imgheybox1.max-c.com/bbs/comment.png"}))))));
+  const result = run(postUrl("A"), root, {op: "detail", url: postUrl("A"), images: true});
+  assert.equal(result.imageState, "ready");
+  assert.deepEqual(result.images, good.slice(0, 4).map(i => i.currentSrc));
+});
+
+test("a profile root does not hide a qualified image inside its own post card", () => {
+  const image = el("img", {src: "https://imgheybox1.max-c.com/bbs/a.png"});
+  const root = el("main", {}, cls("div", "user-profile",
+    el("div", {class: "profile-post-item", "data-visibility": "public"},
+      el("a", {class: "bbs-content", href: postUrl("A")},
+        cls("span", "bbs-content__title", "Title"),
+        cls("div", "hb-bbs-post", cls("div", "post__content", image))))));
+  const result = run(profileUrl("user"), root, {op: "profile", url: profileUrl("user")});
+  assert.equal(result.posts[0].hasPostImage, true);
+  image.attrs.class = "avatar";
+  assert.equal(run(profileUrl("user"), root, {op: "profile", url: profileUrl("user")}).posts[0].hasPostImage, undefined);
+});
+
+test("empty currentSrc waits only for a bound declared lazy image without returning its attributes", () => {
+  const image = el("img", {src: "https://imgheybox1.max-c.com/bbs/a.png", loading: "lazy"});
+  Object.defineProperty(image, "currentSrc", {value: "", writable: true});
+  Object.defineProperty(image, "loading", {value: "lazy"});
+  image.getBoundingClientRect = () => ({left: 0, right: 100, top: 900, bottom: 1000});
+  const root = el("main", {}, cls("div", "hb-bbs-link__container",
+    cls("div", "link-section-user", el("a", {href: profileUrl("user")}, "Author")),
+    cls("div", "hb-bbs-image-text", cls("h1", "section-title__content", "Title"),
+      cls("div", "image-text__content", "Body", image))));
+  const request = {op: "detail", url: postUrl("A"), images: true, scrollImage: true};
+  const first = run(postUrl("A"), root, request);
+  assert.equal(first.imageState, "not_ready");
+  assert.deepEqual(first.images, []);
+  assert.equal(image.scrolled, 1);
+  assert.equal(image.attrs.src, "https://imgheybox1.max-c.com/bbs/a.png");
+  image.currentSrc = "https://imgheybox1.max-c.com/bbs/a.png";
+  image.getBoundingClientRect = () => ({left: 0, right: 100, top: 0, bottom: 100});
+  assert.deepEqual(run(postUrl("A"), root, {...request, scrollImage: false}).images, [image.currentSrc]);
+  image.currentSrc = "https://other.test/bbs/a.png";
+  assert.equal(run(postUrl("A"), root, request).imageState, "rejected");
+  assert.equal(image.scrolled, 1);
+  image.currentSrc = "";
+  delete image.attrs.src;
+  assert.equal(run(postUrl("A"), root, request).imageState, "rejected");
 });

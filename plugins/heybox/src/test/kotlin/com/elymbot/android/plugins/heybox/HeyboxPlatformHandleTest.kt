@@ -279,7 +279,7 @@ class HeyboxPlatformHandleTest {
         }
     }
 
-    @Test fun repeatedListingsAndPartialFailuresNeverRetryTheSamePost() = runBlocking {
+    @Test fun failedTargetReturnsVerifiedPrefixWithoutImagesOrRetryingPosts() = runBlocking {
         val host = Host().apply { secondPost = true; failSecond = true }
         val images = Images()
         val handle = HeyboxPlatformHandle(installation, images)
@@ -290,8 +290,12 @@ class HeyboxPlatformHandleTest {
             val args = """{"urls":["$post","$second"],"images":true}"""
             val first = execute(handle, HeyboxTools.READ, args).second
             assertEquals(ToolResultStatus.SUCCESS, first.status)
+            assertTrue(first.content.contains("target_mismatch"))
+            assertTrue(first.content.contains("\"status\":\"partial\""))
             assertTrue(first.content.contains("\"read\":1"))
             assertTrue(first.content.contains("\"totalRead\":1"))
+            assertTrue(first.content.contains("Public body"))
+            assertTrue(first.content.contains("\"preparedImageCount\":0"))
             val listedAgain = execute(handle, HeyboxTools.SEARCH, """{"theme":"games"}""").second
             assertTrue(listedAgain.content.contains("\"candidates\":[]"))
             val repeated = execute(handle, HeyboxTools.READ, args).second
@@ -301,7 +305,7 @@ class HeyboxPlatformHandleTest {
             assertTrue(repeated.content.contains("\"totalRead\":1"))
             assertTrue(repeated.content.contains("\"imageStatus\":\"not_read_again\""))
             assertFalse(repeated.content.contains("no_visible_image"))
-            assertEquals(1, images.requests)
+            assertEquals(0, images.requests)
             assertEquals(listOf(post, second), host.detailCalls)
         } finally {
             handle.close()

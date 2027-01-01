@@ -56,15 +56,19 @@ internal object HeyboxDom {
         }
     }
 
-    fun detailArguments(target: HeyboxReadTarget, comments: Boolean = false, images: Boolean = false): String {
+    fun detailArguments(
+        target: HeyboxReadTarget, comments: Boolean = false, images: Boolean = false, scrollImage: Boolean = false,
+    ): String {
         val url = HeyboxSite.post(target.candidate.url) ?: fail(HeyboxReadError.INVALID)
         val author = target.expectedAuthor?.let { HeyboxSite.profile(it) ?: fail(HeyboxReadError.INVALID) }
         return buildJsonObject {
             put("op", "detail")
             put("url", url)
             if (author != null) put("authorUrl", author)
+            if (target.candidate.title.isNotBlank()) put("expectedTitle", target.candidate.title)
             put("comments", comments)
             put("images", images)
+            if (scrollImage) put("scrollImage", true)
         }.toString()
     }
 
@@ -149,7 +153,8 @@ internal object HeyboxDom {
                 HeyboxSite.profile(it) ?: return@mapNotNull null
             }
             HeyboxCandidate(url, item.string("title").orEmpty().take(200),
-                item.string("excerpt").orEmpty().take(300), tags, author, visibility)
+                item.string("excerpt").orEmpty().take(300), tags, author, visibility,
+                item.boolean("hasPostImage") == true)
         }
         return HeyboxListing(source, candidates, result.boolean("truncated") ?: true, restricted)
     }
@@ -187,10 +192,15 @@ internal object HeyboxDom {
             }
             comment.copy(parentId = parent)
         }
-        val images = result.array("images").take(4).mapNotNull { it.textOrNull() }
-            .filter { HeyboxImageUrlPolicy.inspect(it).reason == null }.distinct()
+        val images = result.array("images").mapNotNull { it.textOrNull() }
+            .filter { HeyboxImageUrlPolicy.inspect(it).reason == null }.distinct().take(4)
+        val imageState = when (result.string("imageState")) {
+            "not_ready" -> HeyboxImageState.NOT_READY
+            "rejected", "ready" -> if (images.isNotEmpty()) HeyboxImageState.READY else HeyboxImageState.REJECTED
+            else -> if (images.isNotEmpty()) HeyboxImageState.READY else HeyboxImageState.NONE
+        }
         return HeyboxPost(url, author, title, body, result.boolean("bodyPartial") ?: true,
-            result.boolean("commentsLoaded") ?: false, normalizedComments, images)
+            result.boolean("commentsLoaded") ?: false, normalizedComments, images, imageState)
     }
 
     private fun JsonObject.string(key: String): String? = this[key]?.textOrNull()

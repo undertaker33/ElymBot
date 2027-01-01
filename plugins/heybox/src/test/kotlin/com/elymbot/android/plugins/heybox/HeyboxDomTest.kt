@@ -79,6 +79,32 @@ class HeyboxDomTest {
         }
     }
 
+    @Test fun imageHintsArePositiveOnlyAndImageStatesDoNotExposeRejectedUrls() {
+        val listing = HeyboxDom.listing(HeyboxReadSource.Search("theme"), json(
+            """{"kind":"listing","scanComplete":true,"restrictedUrls":[],"posts":[
+                {"url":"$url","title":"A title","visibility":"PUBLIC","hasPostImage":true},
+                {"url":"$origin/app/bbs/link/Test2","visibility":"PUBLIC","hasPostImage":"true"}
+            ]}""",
+        ))
+        assertTrue(listing.candidates[0].hasPostImage)
+        assertFalse(listing.candidates[1].hasPostImage)
+        val detail = """{"kind":"detail","url":"$url","authorUrl":"$author","title":"A title",
+            "body":"Body","comments":[],"images":["https://other.test/bbs/a.png",
+            "https://imgheybox1.max-c.com/bbs/a.png?token=x",
+            "https://imgheybox1.max-c.com/bbs/1.png","https://imgheybox1.max-c.com/bbs/2.png",
+            "https://imgheybox1.max-c.com/bbs/3.png","https://imgheybox1.max-c.com/bbs/4.png"],
+            "imageState":"ready"}"""
+        val post = HeyboxDom.post(target, json(detail))
+        assertEquals(HeyboxImageState.READY, post.imageState)
+        assertEquals(4, post.imageUrls.size)
+        for ((state, expected) in listOf("not_ready" to HeyboxImageState.NOT_READY, "rejected" to HeyboxImageState.REJECTED,
+            "none" to HeyboxImageState.NONE)) {
+            val empty = JsonObject(json(detail) + mapOf("images" to kotlinx.serialization.json.JsonArray(emptyList()),
+                "imageState" to JsonPrimitive(state)))
+            assertEquals(expected, HeyboxDom.post(target, empty).imageState)
+        }
+    }
+
     @Test fun detailsBindUrlAuthorTitleAndCommentTreeAndFilterImages() {
         val result = json(
             """{"kind":"detail","url":"$url","authorUrl":"$author","title":"A title","body":"Body",

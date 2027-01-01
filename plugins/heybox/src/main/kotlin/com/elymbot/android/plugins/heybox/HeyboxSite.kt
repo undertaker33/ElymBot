@@ -43,6 +43,7 @@ internal data class HeyboxCandidate(
     val tags: List<String>,
     val authorUrl: String?,
     val visibility: HeyboxVisibility,
+    val hasPostImage: Boolean = false,
 )
 
 internal sealed interface HeyboxReadSource {
@@ -85,7 +86,10 @@ internal data class HeyboxPost(
     val comments: List<HeyboxComment>,
     /** Observed image URLs only. Each must pass the anonymous image policy before use. */
     val imageUrls: List<String>,
+    val imageState: HeyboxImageState = HeyboxImageState.NONE,
 )
+
+internal enum class HeyboxImageState { NONE, NOT_READY, REJECTED, READY }
 
 internal fun String.heyboxNormalized(): String =
     java.text.Normalizer.normalize(this, java.text.Normalizer.Form.NFKC)

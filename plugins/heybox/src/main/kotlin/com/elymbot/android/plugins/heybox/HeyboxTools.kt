@@ -137,34 +137,20 @@ internal class HeyboxTools(
                             val includeComments = args.bool("comments")
                             val includeImages = args.bool("images")
                             val targets = candidates.targets(scope, urls) ?: invalid()
-                            val round = HeyboxReadRound(targets.size)
-                            val errors = mutableListOf<HeyboxReadError>()
-                            var skipped = 0
-                            for (target in targets) {
-                                val url = target.candidate.url
-                                if (!candidates.begin(scope, url)) { skipped++; continue }
-                                if (!round.begin(target)) invalid()
-                                try {
-                                    val success = round.finish(page.detail(target, includeComments, includeImages))
-                                    if (success) successful += url
-                                    else errors += HeyboxReadError.TARGET_MISMATCH
-                                } catch (failure: HeyboxReadFailure) {
-                                    round.finish(null)
-                                    candidates.finish(scope, url, false)
-                                    if (failure.code in setOf(HeyboxReadError.LOGIN_REQUIRED, HeyboxReadError.CHALLENGE,
-                                            HeyboxReadError.RATE_LIMITED, HeyboxReadError.UNAVAILABLE,
-                                            HeyboxReadError.WEBVIEW_UNAVAILABLE,
-                                            HeyboxReadError.IDENTITY_UNVERIFIED, HeyboxReadError.PRIVATE)
-                                    ) throw failure
-                                    errors += failure.code
-                                }
-                            }
+                            val batch = readHeyboxBatch(targets,
+                                begin = { candidates.begin(scope, it) },
+                                read = { page.detail(it, includeComments, includeImages) },
+                                failed = { candidates.finish(scope, it, false) })
+                            val round = batch.round
+                            val skipped = batch.skipped
+                            successful += round.posts.map { it.url }
                             val projected = mutableListOf<ModelContentPart.Image>()
                             var imageLimited = false
                             var imageUnavailable = 0
                             var imageBytes = 0L
                             val imageUrls = if (includeImages) round.posts.flatMap { it.imageUrls }.distinct() else emptyList()
-                            if (includeImages) {
+                            // After a target mismatch, return verified text without starting image fetches.
+                            if (includeImages && batch.failure == null) {
                                 for (url in imageUrls.take(4)) {
                                     when (val fetched = imageFetcher.fetch(url)) {
                                         is HeyboxImageResult.Available -> {
@@ -179,7 +165,6 @@ internal class HeyboxTools(
                                     }
                                 }
                             }
-                            if (round.posts.isEmpty() && errors.isNotEmpty()) throw HeyboxReadFailure(errors.first())
                             imageStore.put(account, call, context, projected)
                             projected.forEach { it.bytes.fill(0) }
                             buildJsonObject {
@@ -193,7 +178,9 @@ internal class HeyboxTools(
                                 put("totalRead", candidates.completedCount(scope) + successful.size)
                                 put("alreadyAttempted", skipped)
                                 put("posts", buildJsonArray { round.posts.forEach { add(it.json(includeComments)) } })
-                                put("errors", buildJsonArray { errors.forEach { add(JsonPrimitive(it.name.lowercase(Locale.ROOT))) } })
+                                put("errors", buildJsonArray {
+                                    batch.failure?.let { add(JsonPrimitive(it.name.lowercase(Locale.ROOT))) }
+                                })
                                 if (includeImages) {
                                     put("preparedImageCount", projected.size)
                                     put("imageUnavailable", imageUnavailable)
@@ -201,9 +188,12 @@ internal class HeyboxTools(
                                     put("imageStatus", when {
                                         skipped == targets.size -> "not_read_again"
                                         imageLimited -> "rate_limited"
+                                        imageUrls.isEmpty() && round.posts.any { it.imageState == HeyboxImageState.NOT_READY } -> "image_not_ready"
+                                        imageUrls.isEmpty() && round.posts.any { it.imageState == HeyboxImageState.REJECTED } -> "image_rejected"
                                         imageUrls.isEmpty() -> "no_visible_image"
                                         projected.isEmpty() -> "unavailable"
-                                        imageUnavailable > 0 || imageUrls.size > 4 -> "partial"
+                                        imageUnavailable > 0 || imageUrls.size > 4 ||
+                                            round.posts.any { it.imageState == HeyboxImageState.NOT_READY } -> "partial"
                                         else -> "prepared"
                                     })
                                 }
@@ -269,6 +259,7 @@ internal class HeyboxTools(
         put("title", candidate.title)
         put("excerpt", candidate.excerpt)
         put("tags", buildJsonArray { candidate.tags.forEach { add(JsonPrimitive(it)) } })
+        if (candidate.hasPostImage) put("hasPostImage", true)
         expectedAuthor?.let { put("authorUrl", it) }
     }
     private fun HeyboxPost.json(includeComments: Boolean): JsonObject = buildJsonObject {
@@ -295,6 +286,37 @@ internal class HeyboxTools(
         const val LIST = "heybox_list"
         const val READ = "heybox_read"
     }
+}
+
+internal data class HeyboxReadBatch(val round: HeyboxReadRound, val skipped: Int, val failure: HeyboxReadError?)
+
+/** A failed detail ends the batch before any further post navigation. */
+internal suspend fun readHeyboxBatch(
+    targets: List<HeyboxReadTarget>,
+    begin: (String) -> Boolean,
+    read: suspend (HeyboxReadTarget) -> HeyboxPost,
+    failed: (String) -> Unit,
+): HeyboxReadBatch {
+    val round = HeyboxReadRound(targets.size)
+    var skipped = 0
+    for (target in targets) {
+        val url = target.candidate.url
+        if (!begin(url)) { skipped++; continue }
+        if (!round.begin(target)) throw HeyboxReadFailure(HeyboxReadError.INVALID)
+        try {
+            if (!round.finish(read(target))) throw HeyboxReadFailure(HeyboxReadError.TARGET_MISMATCH)
+        } catch (failure: HeyboxReadFailure) {
+            round.finish(null)
+            failed(url)
+            // The caller still verifies the account before publishing this prefix.
+            if (round.posts.isNotEmpty() && failure.code in setOf(
+                    HeyboxReadError.TARGET_MISMATCH, HeyboxReadError.AUTHOR_MISMATCH,
+                )
+            ) return HeyboxReadBatch(round, skipped, failure.code)
+            throw failure
+        }
+    }
+    return HeyboxReadBatch(round, skipped, null)
 }
 
 /** Candidates cannot cross an installation, account, session, turn, attempt, or public scope. */

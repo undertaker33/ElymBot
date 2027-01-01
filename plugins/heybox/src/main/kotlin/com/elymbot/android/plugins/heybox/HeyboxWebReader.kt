@@ -24,6 +24,8 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
 
     class Page(private val session: PlatformWebSession) {
         private var currentUrl: String? = null
+        // Image waiting is shared by all details in this sequential session.
+        private var imageWaitRemainingNanos = 3_000_000_000L
         private fun check(result: PlatformWebResult): String? = when (result) {
             PlatformWebResult.Ready -> null
             is PlatformWebResult.Data -> result.json
@@ -45,8 +47,8 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
             currentUrl = url
         }
 
-        private suspend fun evaluate(arguments: String): JsonObject {
-            val raw = withTimeoutOrNull(30_000) { check(session.evaluate(HeyboxDom.OPERATION_ID, arguments)) }
+        private suspend fun evaluate(arguments: String, timeoutMillis: Long = 30_000): JsonObject {
+            val raw = withTimeoutOrNull(timeoutMillis) { check(session.evaluate(HeyboxDom.OPERATION_ID, arguments)) }
                 ?: throw HeyboxReadFailure(HeyboxReadError.UNAVAILABLE)
             return HeyboxDom.result(raw)
         }
@@ -170,7 +172,47 @@ internal class HeyboxWebReader(private val host: PlatformWebSessionProvider) {
 
         suspend fun detail(target: HeyboxReadTarget, comments: Boolean, images: Boolean): HeyboxPost {
             navigate(target.candidate.url)
-            return HeyboxDom.post(target, await(HeyboxDom.detailArguments(target, comments, images)))
+            val first = HeyboxDom.post(target, await(HeyboxDom.detailArguments(
+                target, comments, images, scrollImage = images && imageWaitRemainingNanos >= 800_000_000L,
+            )))
+            if (!images || first.imageState != HeyboxImageState.NOT_READY || imageWaitRemainingNanos < 800_000_000L) return first
+            // Bind every subsequent sample to the first verified post and author. The initial
+            // sample is the only one allowed to scroll, and its safe text remains the result.
+            val bound = target.copy(candidate = target.candidate.copy(title = first.title), expectedAuthor = first.authorUrl)
+            var last = first
+            var lastSampleVerified = true
+            val started = System.nanoTime()
+            fun remainingMillis() = (imageWaitRemainingNanos - (System.nanoTime() - started)) / 1_000_000
+            try {
+                repeat(3) { attempt ->
+                    if (remainingMillis() < 800) {
+                        if (!lastSampleVerified) throw HeyboxReadFailure(HeyboxReadError.LOADING)
+                        return last
+                    }
+                    delay(500)
+                    val timeout = minOf(1_200L, remainingMillis())
+                    if (timeout <= 0) throw HeyboxReadFailure(HeyboxReadError.UNAVAILABLE)
+                    val sample = try {
+                        HeyboxDom.post(bound, evaluate(HeyboxDom.detailArguments(bound, comments, images = true), timeout))
+                    } catch (failure: HeyboxReadFailure) {
+                        if (failure.code == HeyboxReadError.LOADING && attempt < 2) {
+                            lastSampleVerified = false
+                            return@repeat
+                        }
+                        throw failure
+                    }
+                    if (sample.imageState == HeyboxImageState.NONE || sample.imageState == HeyboxImageState.REJECTED) {
+                        throw HeyboxReadFailure(HeyboxReadError.STRUCTURE)
+                    }
+                    lastSampleVerified = true
+                    val collected = (last.imageUrls + sample.imageUrls).distinct().take(4)
+                    last = first.copy(imageUrls = collected, imageState = sample.imageState)
+                    if (sample.imageState != HeyboxImageState.NOT_READY || collected.size >= 4) return last
+                }
+                return last
+            } finally {
+                imageWaitRemainingNanos -= (System.nanoTime() - started).coerceAtMost(imageWaitRemainingNanos)
+            }
         }
     }
 }
