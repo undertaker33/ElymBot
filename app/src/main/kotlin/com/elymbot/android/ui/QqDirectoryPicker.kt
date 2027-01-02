@@ -7,7 +7,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import kotlinx.coroutines.CancellationException
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
@@ -39,6 +47,7 @@ internal val QqDirectoryFailure.label: Int
 @Composable
 internal fun QqDirectoryIdPickerSheet(
     title: String,
+    directoryVersion: Long = 0L,
     initialSelected: Set<String>,
     manualPlaceholder: Int,
     loadCandidates: suspend () -> QqDirectoryResult,
@@ -48,23 +57,12 @@ internal fun QqDirectoryIdPickerSheet(
     var selected by remember(initialSelected) { mutableStateOf(initialSelected) }
     var inputText by remember { mutableStateOf("") }
     var refreshKey by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(true) }
-    var result by remember { mutableStateOf<QqDirectoryResult?>(null) }
-
-    LaunchedEffect(refreshKey) {
-        loading = true
-        result = try {
-            loadCandidates()
-        } catch (_: Throwable) {
-            QqDirectoryResult.Failed(QqDirectoryFailure.QUERY_FAILED)
-        } finally {
-            loading = false
-        }
-    }
-
+    val (loading, result) = directoryResult(directoryVersion, refreshKey, null, loadCandidates)
     val entries = (result as? QqDirectoryResult.Available)?.entries.orEmpty()
     val entryById = remember(entries) { entries.associateBy { it.id } }
-    val manualOnlySelected = remember(selected, entryById) { selected.filter { it !in entryById }.sorted() }
+    val manualOnlySelected = remember(selected, entryById, inputText) {
+        selected.filter { it !in entryById && it.contains(inputText.trim()) }.sorted()
+    }
     val filteredEntries = remember(entries, inputText) {
         val needle = inputText.trim()
         if (needle.isEmpty()) entries
@@ -76,6 +74,7 @@ internal fun QqDirectoryIdPickerSheet(
     val manualCandidateId = inputText.trim().takeIf { it.length in 1..32 && it.all(Char::isDigit) }
 
     Sheet(
+        opaque = true,
         title = title,
         onDismiss = onDismiss,
         maxContentHeightFraction = 0.88f,
@@ -86,7 +85,7 @@ internal fun QqDirectoryIdPickerSheet(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Input(
+            DirectoryInput(
                 value = inputText,
                 onChange = { inputText = it },
                 hint = stringResource(manualPlaceholder),
@@ -109,27 +108,24 @@ internal fun QqDirectoryIdPickerSheet(
             )
         }
 
-        if (manualOnlySelected.isNotEmpty()) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                manualOnlySelected.forEach { id ->
-                    RemovableSelectionChip(label = id) {
-                        selected = selected - id
-                    }
+        if (result != null && manualOnlySelected.isNotEmpty()) {
+            Group {
+                manualOnlySelected.forEachIndexed { index, id ->
+                    if (index > 0) HorizontalDivider(color = Line)
+                    DirectoryCandidateRow(stringResource(R.string.qr_manual), id, true) { selected = selected - id }
                 }
             }
         }
 
         when {
-            loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            result == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
             result is QqDirectoryResult.Failed -> {
-                val failure = (result as QqDirectoryResult.Failed).reason
+                val failure = result.reason
                 DirectoryStatusBanner(stringResource(failure.label))
             }
-            entries.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_qq_dir_empty))
-            filteredEntries.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_no_search_results))
+            entries.isEmpty() && inputText.isBlank() -> DirectoryStatusBanner(stringResource(R.string.elym_qq_dir_empty))
+            filteredEntries.isEmpty() && manualOnlySelected.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_no_search_results))
+            filteredEntries.isEmpty() -> Unit
             else -> Group {
                 filteredEntries.forEachIndexed { index, entry ->
                     if (index > 0) HorizontalDivider(color = Line)
@@ -148,20 +144,9 @@ internal fun QqDirectoryIdPickerSheet(
             }
         }
 
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                stringResource(R.string.elym_qq_dir_selected_count, selected.size),
-                color = Muted,
-                fontSize = 13.sp,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Action(stringResource(R.string.elym_cancel), onDismiss)
-                Action(stringResource(R.string.elym_done), { onConfirm(selected) }, primary = true)
-            }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(stringResource(R.string.qr_save), { onConfirm(selected) }, primary = true)
+            Action(stringResource(R.string.elym_cancel), onDismiss)
         }
     }
 }
@@ -170,6 +155,7 @@ internal fun QqDirectoryIdPickerSheet(
 @Composable
 internal fun QqDirectoryGroupMemberPickerSheet(
     title: String,
+    directoryVersion: Long = 0L,
     initialSelected: Set<QqGroupMember>,
     loadGroups: suspend () -> QqDirectoryResult,
     loadGroupMembers: suspend (String) -> QqDirectoryResult,
@@ -180,21 +166,10 @@ internal fun QqDirectoryGroupMemberPickerSheet(
     var activeGroup by remember { mutableStateOf<QqDirectoryEntry?>(null) }
     var inputText by remember { mutableStateOf("") }
     var refreshKey by remember { mutableIntStateOf(0) }
-    var loading by remember { mutableStateOf(true) }
-    var result by remember { mutableStateOf<QqDirectoryResult?>(null) }
-
-    LaunchedEffect(activeGroup?.id, refreshKey) {
-        loading = true
-        val currentGroup = activeGroup
-        result = try {
-            if (currentGroup == null) loadGroups() else loadGroupMembers(currentGroup.id)
-        } catch (_: Throwable) {
-            QqDirectoryResult.Failed(QqDirectoryFailure.QUERY_FAILED)
-        } finally {
-            loading = false
-        }
+    val group = activeGroup
+    val (loading, result) = directoryResult(directoryVersion, refreshKey, group?.id) {
+        if (group == null) loadGroups() else loadGroupMembers(group.id)
     }
-
     val entries = (result as? QqDirectoryResult.Available)?.entries.orEmpty()
     val filteredEntries = remember(entries, inputText) {
         val needle = inputText.trim()
@@ -206,7 +181,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
     }
     val trimmedInput = inputText.trim()
     val directPair = remember(trimmedInput) {
-        val parts = trimmedInput.replace('，', ',').split(',')
+        val parts = trimmedInput.replace('，', ',').replace('/', ',').split(',')
         if (parts.size == 2) {
             val g = parts[0].trim()
             val u = parts[1].trim()
@@ -218,13 +193,14 @@ internal fun QqDirectoryGroupMemberPickerSheet(
     val manualNumericId = trimmedInput.takeIf { it.length in 1..32 && it.all(Char::isDigit) }
 
     Sheet(
+        opaque = true,
         title = title,
         onDismiss = onDismiss,
         maxContentHeightFraction = 0.88f,
         deliberateSwipe = true,
     ) {
-        if (activeGroup != null) {
-            val groupTitle = activeGroup?.name?.takeIf { it.isNotBlank() } ?: activeGroup!!.id
+        if (group != null) {
+            val groupTitle = group.name?.takeIf { it.isNotBlank() } ?: group.id
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -251,16 +227,16 @@ internal fun QqDirectoryGroupMemberPickerSheet(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Input(
+            DirectoryInput(
                 value = inputText,
                 onChange = { inputText = it },
                 hint = stringResource(
-                    if (activeGroup == null) R.string.elym_qq_dir_search_or_add_group
+                    if (group == null) R.string.qr_member
                     else R.string.elym_qq_dir_search_or_add_user,
                 ),
                 modifier = Modifier.weight(1f),
             )
-            if (activeGroup == null) {
+            if (group == null) {
                 Action(
                     label = stringResource(
                         if (directPair != null) R.string.elym_qq_dir_add else R.string.elym_qq_dir_open_group,
@@ -281,7 +257,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
                     enabled = directPair != null || manualNumericId != null,
                 )
             } else {
-                val currentGroupId = activeGroup!!.id
+                val currentGroupId = group.id
                 Action(
                     label = stringResource(R.string.elym_qq_dir_add),
                     onClick = {
@@ -306,7 +282,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 selected.sortedWith(compareBy({ it.groupId }, { it.userId })).forEach { item ->
-                    RemovableSelectionChip(label = "${item.groupId},${item.userId}") {
+                    RemovableSelectionChip(label = "${item.groupId} / ${item.userId}") {
                         selected = selected - item
                     }
                 }
@@ -314,14 +290,14 @@ internal fun QqDirectoryGroupMemberPickerSheet(
         }
 
         when {
-            loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            result == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
             result is QqDirectoryResult.Failed -> {
-                val failure = (result as QqDirectoryResult.Failed).reason
+                val failure = result.reason
                 DirectoryStatusBanner(stringResource(failure.label))
             }
-            entries.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_qq_dir_empty))
+            entries.isEmpty() && inputText.isBlank() -> DirectoryStatusBanner(stringResource(R.string.elym_qq_dir_empty))
             filteredEntries.isEmpty() -> DirectoryStatusBanner(stringResource(R.string.elym_no_search_results))
-            activeGroup == null -> Group {
+            group == null -> Group {
                 filteredEntries.forEachIndexed { index, group ->
                     if (index > 0) HorizontalDivider(color = Line)
                     val displayName = group.name?.takeIf { it.isNotBlank() } ?: group.id
@@ -340,7 +316,7 @@ internal fun QqDirectoryGroupMemberPickerSheet(
                 }
             }
             else -> {
-                val groupId = activeGroup!!.id
+                val groupId = group.id
                 Group {
                     filteredEntries.forEachIndexed { index, member ->
                         if (index > 0) HorizontalDivider(color = Line)
@@ -361,20 +337,9 @@ internal fun QqDirectoryGroupMemberPickerSheet(
             }
         }
 
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                stringResource(R.string.elym_qq_dir_selected_count, selected.size),
-                color = Muted,
-                fontSize = 13.sp,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Action(stringResource(R.string.elym_cancel), onDismiss)
-                Action(stringResource(R.string.elym_done), { onConfirm(selected) }, primary = true)
-            }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(stringResource(R.string.qr_save), { onConfirm(selected) }, primary = true)
+            Action(stringResource(R.string.elym_cancel), onDismiss)
         }
     }
 }
@@ -389,19 +354,23 @@ internal fun DirectoryCandidateRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .clickable(role = Role.Checkbox, onClick = onToggle)
+            .heightIn(min = 63.dp)
+            .background(if (checked) Soft.copy(alpha = 0.65f) else SurfaceColor)
+            .toggleable(value = checked, role = Role.Checkbox) { onToggle() }
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Checkbox(checked = checked, onCheckedChange = null)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(primary, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (secondary != null) {
                 Text(secondary, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+        Checkbox(
+            checked = checked, onCheckedChange = null,
+            colors = CheckboxDefaults.colors(checkedColor = Accent, uncheckedColor = Muted, checkmarkColor = AccentInk),
+        )
     }
 }
 
@@ -447,4 +416,59 @@ internal fun RemovableSelectionChip(
             }
         }
     }
+}
+
+@Composable
+private fun DirectoryInput(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier) {
+    val shape = RoundedCornerShape(17.dp)
+    BasicTextField(
+        value = value,
+        onValueChange = onChange,
+        singleLine = true,
+        textStyle = TextStyle(color = Ink, fontSize = 14.sp),
+        cursorBrush = SolidColor(Accent),
+        modifier = modifier.semanticsLabel(hint),
+        decorationBox = { field ->
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 50.dp).border(1.dp, Line, shape).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(painterResource(R.drawable.elym_search), null, Modifier.size(18.dp), tint = Ink)
+                Box(Modifier.weight(1f)) {
+                    if (value.isEmpty()) Text(hint, color = Muted, fontSize = 13.sp)
+                    field()
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun directoryResult(
+    version: Long,
+    refresh: Int,
+    groupId: String?,
+    load: suspend () -> QqDirectoryResult,
+): Pair<Boolean, QqDirectoryResult?> {
+    val latestLoad by rememberUpdatedState(load)
+    val trigger by rememberUpdatedState(version to refresh)
+    var loading by remember(groupId) { mutableStateOf(true) }
+    var result by remember(groupId) { mutableStateOf<QqDirectoryResult?>(null) }
+    LaunchedEffect(groupId) {
+        // Preserve the last result during refresh, but never across groups.
+        snapshotFlow { trigger }.collect {
+            loading = true
+            result = try {
+                latestLoad()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                QqDirectoryResult.Failed(QqDirectoryFailure.QUERY_FAILED)
+            } finally {
+                loading = false
+            }
+        }
+    }
+    return loading to result
 }

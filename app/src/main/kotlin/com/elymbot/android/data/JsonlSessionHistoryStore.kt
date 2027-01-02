@@ -10,7 +10,7 @@ import com.elymbot.core.contract.HistoryRecord
 import com.elymbot.core.contract.HistoryRole
 import com.elymbot.core.contract.HistorySummary
 import com.elymbot.core.contract.HistorySummaryCandidate
-import com.elymbot.core.contract.HistorySummaryStore
+import com.elymbot.core.contract.ScopedHistorySummaryStore
 import com.elymbot.core.contract.SummaryCommitResult
 import java.io.File
 import java.io.IOException
@@ -53,12 +53,13 @@ import kotlinx.serialization.json.put
 internal class JsonlSessionHistoryStore(
     rootDirectory: File,
     private val now: () -> Long = System::currentTimeMillis,
-) : HistoryReader, HistorySummaryStore {
+) : HistoryReader, ScopedHistorySummaryStore {
     private val root = rootDirectory.absoluteFile.toPath().normalize()
     private val json = Json
     private val locks = sessionLocks
     private val stateCache = ConcurrentHashMap<String, SessionState>()
     private val sessionRevisions = ConcurrentHashMap<String, MutableStateFlow<Long>>()
+    @Volatile internal var archiveListener: ((SessionArchiveChange) -> Unit)? = null
 
     init {
         require(root != root.root) { "Session history root must not be a filesystem root." }
@@ -73,11 +74,22 @@ internal class JsonlSessionHistoryStore(
             return@withSession false
         }
         check(state.messagesByPosition[message.position] == null) { "A history position cannot contain two messages." }
+        val atEnd = state.messagesByPosition.isEmpty() || message.position > state.messagesByPosition.lastKey()
         appendEvent(path, message.toEvent())
         state.messagesById[message.id] = message
         state.messagesByPosition[message.position] = message
+        if (atEnd && message.isTranscriptMessage() && message.category == CATEGORY_HISTORY) {
+            message.attachments.forEach { attachment ->
+                state.archiveIndexes[MaterialCategory.ATTACHMENT]?.append(
+                    MaterialArchiveKey(message.sessionId, MaterialCategory.ATTACHMENT, attachment.id, message.id),
+                )
+            }
+        } else if (!atEnd) state.archiveIndexes.remove(MaterialCategory.ATTACHMENT)
+        state.archiveCounts = null
         refreshStateMetadata(path, state)
         signalChanged(message.sessionId)
+        archiveAppend(path, message.sessionId, MaterialCategory.CHAT, message.id)
+        if (message.attachments.isNotEmpty()) archiveNotify(SessionArchiveChange.Attachments(message.sessionId, message.id))
         true
     }
 
@@ -91,8 +103,13 @@ internal class JsonlSessionHistoryStore(
         appendEvent(path, message.toEvent())
         state.messagesById[message.id] = message
         state.messagesByPosition[message.position] = message
+        if (current.isTranscriptMessage() != message.isTranscriptMessage()) {
+            state.archiveIndexes.remove(MaterialCategory.ATTACHMENT)
+            state.archiveCounts = null
+        }
         refreshStateMetadata(path, state)
         signalChanged(message.sessionId)
+        archiveNotify(SessionArchiveChange.Rebuild(message.sessionId, setOf(MaterialCategory.CHAT)))
         true
     }
 
@@ -182,8 +199,13 @@ internal class JsonlSessionHistoryStore(
                 },
             )
             state.checkpoints[checkpoint.id] = checkpoint
+            state.archiveIndexes[MaterialCategory.CHECKPOINT]?.append(
+                MaterialArchiveKey(checkpoint.sessionId, MaterialCategory.CHECKPOINT, checkpoint.id),
+            )
+            state.archiveCounts = null
             refreshStateMetadata(path, state)
             signalChanged(checkpoint.sessionId)
+            archiveAppend(path, checkpoint.sessionId, MaterialCategory.CHECKPOINT, checkpoint.id)
             true
         }
 
@@ -225,6 +247,39 @@ internal class JsonlSessionHistoryStore(
         )
     }
 
+    /** Reads a bounded transcript window around an exact, currently visible message. */
+    suspend fun transcriptAround(
+        sessionId: String, messageId: String, before: Int, after: Int,
+    ): SessionHistoryTranscriptWindow? {
+        if (before < 0 || after < 0 || before.toLong() + after + 1 > 200) return null
+        return withSession(sessionId) { path ->
+            val state = readState(path, sessionId)
+            val anchor = state.messagesById[messageId]?.takeIf { it.isTranscriptMessage() }
+                ?: return@withSession null
+            val older = state.messagesByPosition.headMap(anchor.position, false).descendingMap().values.asSequence()
+                .filter { it.isTranscriptMessage() }.take(before + 1).toList()
+            val newer = state.messagesByPosition.tailMap(anchor.position, false).values.asSequence()
+                .filter { it.isTranscriptMessage() }.take(after + 1).toList()
+            SessionHistoryTranscriptWindow(
+                older.take(before).asReversed() + anchor + newer.take(after),
+                hasBefore = older.size > before, hasAfter = newer.size > after,
+            )
+        }
+    }
+
+    /** Reads the next transcript page after an exact visible message. */
+    suspend fun transcriptPageAfter(
+        sessionId: String, afterMessageId: String, pageSize: Int,
+    ): SessionHistoryTranscriptPage = withSession(sessionId) { path ->
+        require(pageSize in 1..200)
+        val state = readState(path, sessionId)
+        val anchor = state.messagesById[afterMessageId]?.takeIf { it.isTranscriptMessage() }
+            ?: return@withSession SessionHistoryTranscriptPage(emptyList(), hasMore = false, anchorFound = false)
+        val newer = state.messagesByPosition.tailMap(anchor.position, false).values.asSequence()
+            .filter { it.isTranscriptMessage() }.take(pageSize + 1).toList()
+        SessionHistoryTranscriptPage(newer.take(pageSize), hasMore = newer.size > pageSize)
+    }
+
     /** Reads the live transcript suffix beginning at a stable message ID. */
     suspend fun transcriptFrom(
         sessionId: String,
@@ -261,6 +316,12 @@ internal class JsonlSessionHistoryStore(
         readState(path, sessionId).messagesById[messageId]
     }
 
+    /** Changes to retained history invalidate an in-progress material projection. */
+    internal fun materialRevision(sessionId: String): Long = revisionFor(sessionId).value
+
+    /** A lightweight invalidation signal for bounded material and transcript windows. */
+    internal fun observeMaterialRevision(sessionId: String): Flow<Long> = revisionFor(sessionId)
+
     suspend fun nextMessageIndex(sessionId: String, turnSequence: Long): Int = withSession(sessionId) { path ->
         (readState(path, sessionId).messagesByPosition.values
             .asSequence()
@@ -295,8 +356,14 @@ internal class JsonlSessionHistoryStore(
             step.artifactRefId?.let { put("artifactRefId", it) }
         })
         state.toolTraces[step.id] = step
+        if (prior == null) state.archiveIndexes[MaterialCategory.TOOL_RESULT]?.append(
+            MaterialArchiveKey(step.sessionId, MaterialCategory.TOOL_RESULT, step.id),
+        )
+        state.archiveCounts = null
         refreshStateMetadata(path, state)
         signalChanged(step.sessionId)
+        if (prior == null) archiveAppend(path, step.sessionId, MaterialCategory.TOOL_RESULT, step.id)
+        else archiveNotify(SessionArchiveChange.Rebuild(step.sessionId, setOf(MaterialCategory.TOOL_RESULT)))
     }
 
     suspend fun toolTraces(sessionId: String): List<SessionToolTraceStep> = withSession(sessionId) { path ->
@@ -350,6 +417,7 @@ internal class JsonlSessionHistoryStore(
             replaceEvents(path, retained)
             stateCache.remove(path.toString())
             signalChanged(sessionId)
+            archiveNotify(SessionArchiveChange.Rebuild(sessionId, ARCHIVE_CATEGORIES))
             discarded
         }
 
@@ -362,6 +430,7 @@ internal class JsonlSessionHistoryStore(
         Files.deleteIfExists(path)
         stateCache.remove(path.toString())
         signalChanged(sessionId)
+        archiveNotify(SessionArchiveChange.Delete(sessionId))
         paths
     }
 
@@ -375,18 +444,24 @@ internal class JsonlSessionHistoryStore(
             replaceEvents(path, events.filter { it.message?.id !in messageIds })
             stateCache.remove(path.toString())
             signalChanged(sessionId)
+            archiveNotify(SessionArchiveChange.Rebuild(sessionId, ARCHIVE_CATEGORIES))
             removed
         }
 
-    suspend fun restoreCheckpoint(sessionId: String, checkpointId: String): Pair<SessionHistoryCheckpoint, List<SessionHistoryMessage>> =
+    suspend fun restoreCheckpoint(
+        sessionId: String,
+        checkpointId: String,
+        excludedMessageIds: Set<String> = emptySet(),
+    ): Pair<SessionHistoryCheckpoint, List<SessionHistoryMessage>> =
         withSession(sessionId) { path ->
             val state = readState(path, sessionId)
             val selected = state.checkpoints[checkpointId]
                 ?: throw IllegalArgumentException("Checkpoint is not retained in session history.")
             val discarded = state.messagesByPosition.values
-                .filter { it.turnSequence > selected.boundaryTurnSequence }
+                .filter { it.turnSequence > selected.boundaryTurnSequence || it.id in excludedMessageIds }
             val events = readEvents(path, sessionId)
             val retained = events.filter { event ->
+                if (event.message?.id?.let(excludedMessageIds::contains) == true) return@filter false
                 if (event.type == EVENT_CHECKPOINT) {
                     val checkpoint = event.checkpoint ?: return@filter false
                     checkpoint.creationOrder <= selected.creationOrder
@@ -397,6 +472,7 @@ internal class JsonlSessionHistoryStore(
             replaceEvents(path, retained)
             stateCache.remove(path.toString())
             signalChanged(sessionId)
+            archiveNotify(SessionArchiveChange.Rebuild(sessionId, ARCHIVE_CATEGORIES))
             selected to discarded
         }
 
@@ -416,6 +492,7 @@ internal class JsonlSessionHistoryStore(
             .filter { it.turnSequence < request.upperBoundExclusive }
             .filter { range == null || it.turnSequence in range.fromTurnInclusive..range.toTurnInclusive }
             .filter { it.historyVisible }
+            .filter { request.visibilityScopeId == null || it.visibilityScopeId == request.visibilityScopeId }
             .filter { message ->
                 cursor == null || when (request.direction) {
                     HistoryDirection.OLDEST_TO_NEWEST -> message.position > cursor.position()
@@ -480,11 +557,25 @@ internal class JsonlSessionHistoryStore(
     override suspend fun read(sessionId: String, upperBoundExclusive: Long): List<HistorySummary> =
         withSession(sessionId) { path ->
             readState(path, sessionId).summaries.values
-                .filter { it.toTurnInclusive < upperBoundExclusive }
+                .filter { it.toTurnInclusive < upperBoundExclusive && it.visibilityScopeId == null }
+                .sortedBy { it.fromTurnInclusive }
+        }
+
+    override suspend fun readScoped(sessionId: String, upperBoundExclusive: Long, visibilityScopeId: String): List<HistorySummary> =
+        withSession(sessionId) { path ->
+            if (visibilityScopeId.isBlank()) return@withSession emptyList()
+            readState(path, sessionId).summaries.values
+                .filter { it.toTurnInclusive < upperBoundExclusive && it.visibilityScopeId == visibilityScopeId }
                 .sortedBy { it.fromTurnInclusive }
         }
 
     override suspend fun commit(candidate: HistorySummaryCandidate): SummaryCommitResult =
+        if (candidate.visibilityScopeId != null) SummaryCommitResult.RejectedStaleCoverage else commitInScope(candidate)
+
+    override suspend fun commitScoped(candidate: HistorySummaryCandidate): SummaryCommitResult =
+        if (candidate.visibilityScopeId.isNullOrBlank()) SummaryCommitResult.RejectedStaleCoverage else commitInScope(candidate)
+
+    private suspend fun commitInScope(candidate: HistorySummaryCandidate): SummaryCommitResult =
         withSession(candidate.sessionId) { path ->
             if (candidate.text.isBlank() || candidate.fromTurnInclusive < 0 ||
                 candidate.fromTurnInclusive > candidate.toTurnInclusive || candidate.toTurnInclusive == Long.MAX_VALUE
@@ -492,8 +583,12 @@ internal class JsonlSessionHistoryStore(
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
             }
             val state = readState(path, candidate.sessionId)
+            if (candidate.replacesSummaryIds.any { id ->
+                    state.summaries[id]?.visibilityScopeId != candidate.visibilityScopeId || id !in state.summaries
+                }
+            ) return@withSession SummaryCommitResult.RejectedStaleCoverage
             state.summaries.values.firstOrNull { summary ->
-                summary.fromTurnInclusive == candidate.fromTurnInclusive &&
+                summary.visibilityScopeId == candidate.visibilityScopeId && summary.fromTurnInclusive == candidate.fromTurnInclusive &&
                     summary.toTurnInclusive == candidate.toTurnInclusive &&
                     summary.text == candidate.text
             }?.let { return@withSession SummaryCommitResult.Committed(it) }
@@ -514,9 +609,15 @@ internal class JsonlSessionHistoryStore(
             ) {
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
             }
+            if (candidate.visibilityScopeId != null && coveredTurns.any { turn ->
+                    state.messagesByPosition.values.none { it.turnSequence == turn.turnSequence &&
+                        it.category == CATEGORY_HISTORY && it.historyVisible && it.visibilityScopeId == candidate.visibilityScopeId }
+                }
+            ) return@withSession SummaryCommitResult.RejectedStaleCoverage
             if (state.messagesByPosition.values.any { message ->
                     message.turnSequence in candidate.fromTurnInclusive..candidate.toTurnInclusive &&
-                        message.category == CATEGORY_HISTORY && !message.historyVisible
+                        message.category == CATEGORY_HISTORY && (!message.historyVisible ||
+                        candidate.visibilityScopeId != null && message.visibilityScopeId != candidate.visibilityScopeId)
                 }
             ) {
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
@@ -525,13 +626,14 @@ internal class JsonlSessionHistoryStore(
             val replacementIds = candidate.replacesSummaryIds
             val replacements = state.summaries.values.filter { it.id in replacementIds }
             if (replacements.size != replacementIds.size || replacements.any {
-                    it.fromTurnInclusive < candidate.fromTurnInclusive || it.toTurnInclusive > candidate.toTurnInclusive
+                    it.visibilityScopeId != candidate.visibilityScopeId ||
+                        it.fromTurnInclusive < candidate.fromTurnInclusive || it.toTurnInclusive > candidate.toTurnInclusive
                 }
             ) {
                 return@withSession SummaryCommitResult.RejectedStaleCoverage
             }
             if (state.summaries.values.any { summary ->
-                    summary.id !in replacementIds &&
+                    summary.visibilityScopeId == candidate.visibilityScopeId && summary.id !in replacementIds &&
                         summary.fromTurnInclusive <= candidate.toTurnInclusive &&
                         summary.toTurnInclusive >= candidate.fromTurnInclusive
                 }
@@ -545,6 +647,7 @@ internal class JsonlSessionHistoryStore(
                 fromTurnInclusive = candidate.fromTurnInclusive,
                 toTurnInclusive = candidate.toTurnInclusive,
                 text = candidate.text,
+                visibilityScopeId = candidate.visibilityScopeId,
             )
             appendEvent(
                 path,
@@ -556,14 +659,21 @@ internal class JsonlSessionHistoryStore(
                     put("fromTurnInclusive", summary.fromTurnInclusive)
                     put("toTurnInclusive", summary.toTurnInclusive)
                     put("text", summary.text)
+                    summary.visibilityScopeId?.let { put("visibilityScopeId", it) }
                     put("createdAtEpochMillis", now())
                     put("replacesSummaryIds", JsonArray(replacementIds.sorted().map(::JsonPrimitive)))
                 },
             )
             replacementIds.forEach(state.summaries::remove)
             state.summaries[summary.id] = summary
+            if (replacementIds.isEmpty()) state.archiveIndexes[MaterialCategory.SUMMARY]?.append(
+                MaterialArchiveKey(summary.sessionId, MaterialCategory.SUMMARY, summary.id),
+            ) else state.archiveIndexes.remove(MaterialCategory.SUMMARY)
+            state.archiveCounts = null
             refreshStateMetadata(path, state)
             signalChanged(candidate.sessionId)
+            if (replacementIds.isEmpty()) archiveAppend(path, candidate.sessionId, MaterialCategory.SUMMARY, summary.id)
+            else archiveNotify(SessionArchiveChange.Rebuild(candidate.sessionId, setOf(MaterialCategory.SUMMARY)))
             SummaryCommitResult.Committed(summary)
         }
 
@@ -572,6 +682,186 @@ internal class JsonlSessionHistoryStore(
 
     private fun signalChanged(sessionId: String) {
         revisionFor(sessionId).value += 1L
+    }
+
+    private fun archiveNotify(change: SessionArchiveChange) { archiveListener?.invoke(change) }
+
+    private fun archiveAppend(path: java.nio.file.Path, session: String, category: MaterialCategory, id: String) {
+        if (archiveListener != null) archiveNotify(SessionArchiveChange.Append(session, category, id, Files.size(path)))
+    }
+
+    internal suspend fun archiveItems(session: String, category: MaterialCategory): List<MaterialArchiveItem> =
+        withSession(session) { path -> archiveRows(readState(path, session), category).map { it.item }.toList() }
+
+    internal suspend fun archiveItemRows(session: String, category: MaterialCategory): List<SessionArchiveRow> =
+        withSession(session) { path -> archiveRows(readState(path, session), category).toList() }
+
+    internal suspend fun archiveRow(key: MaterialArchiveKey): SessionArchiveRow? =
+        withSession(key.sessionId) { path ->
+            archiveRow(readState(path, key.sessionId), key)
+        }
+
+    private fun archiveRow(state: SessionState, key: MaterialArchiveKey): SessionArchiveRow? = when (key.category) {
+        MaterialCategory.CHAT -> state.messagesById[key.recordId]?.takeIf {
+            it.category == CATEGORY_HISTORY && key.messageId == it.id
+        }?.let(::archiveMessageRow)
+        MaterialCategory.SUMMARY -> state.summaries[key.recordId]?.takeIf { key.messageId == null }?.let(::archiveSummaryRow)
+        MaterialCategory.CHECKPOINT -> state.checkpoints[key.recordId]?.takeIf { key.messageId == null }?.let(::archiveCheckpointRow)
+        MaterialCategory.TOOL_RESULT -> state.toolTraces[key.recordId]?.takeIf { key.messageId == null }?.let(::archiveToolRow)
+        MaterialCategory.ATTACHMENT -> key.messageId?.let(state.messagesById::get)?.let { message ->
+            message.attachments.firstOrNull { it.id == key.recordId }?.let { archiveAttachmentRow(message, it) }
+        }
+        else -> null
+    }
+
+    /**
+     * Captures only the requested immutable rows under the session lock. Chat uses the existing
+     * position tree and ID index. Other categories build a metadata-only index once, then update it
+     * with the retained facts. No attachment or tool artifact is opened here.
+     */
+    internal suspend fun archiveWindow(
+        session: String, category: MaterialCategory, cursor: MaterialArchiveCursor?, anchor: String?, limit: Int,
+    ): SessionArchiveWindow? = withSession(session) { path ->
+        val state = readState(path, session)
+        if (cursor != null && (anchor != null || cursor.key.sessionId != session || cursor.key.category != category)) {
+            return@withSession null
+        }
+        val index = if (category == MaterialCategory.CHAT) null else archiveIndex(state, session, category)
+        fun chatMessage(key: MaterialArchiveKey): SessionHistoryMessage? =
+            state.messagesById[key.recordId]?.takeIf {
+                key.messageId == it.id && it.category == CATEGORY_HISTORY && it.isTranscriptMessage()
+            }
+        fun contains(key: MaterialArchiveKey): Boolean =
+            if (index == null) chatMessage(key) != null else index.position(key) != null
+        fun near(key: MaterialArchiveKey?, before: Boolean, count: Int): List<MaterialArchiveKey> {
+            if (index != null) return index.near(key, before, count)
+            val anchorPosition = key?.let(::chatMessage)?.position
+            val messages = when {
+                anchorPosition == null -> state.messagesByPosition.descendingMap()
+                before -> state.messagesByPosition.headMap(anchorPosition, false).descendingMap()
+                else -> state.messagesByPosition.tailMap(anchorPosition, false)
+            }
+            return messages.values.asSequence().filter { it.category == CATEGORY_HISTORY && it.isTranscriptMessage() }
+                .take(count).map { MaterialArchiveKey(session, category, it.id, it.id) }.toList()
+        }
+        val pivot = when {
+            cursor != null -> cursor.key.takeIf(::contains) ?: return@withSession null
+            anchor != null -> {
+                val message = state.messagesById[anchor]?.takeIf {
+                    it.category == CATEGORY_HISTORY && it.isTranscriptMessage()
+                }
+                val key = when (category) {
+                    MaterialCategory.CHAT -> message?.let { MaterialArchiveKey(session, category, it.id, it.id) }
+                    MaterialCategory.ATTACHMENT -> message?.attachments?.firstOrNull()?.let {
+                        MaterialArchiveKey(session, category, it.id, message.id)
+                    }
+                    else -> null
+                }
+                key?.takeIf(::contains) ?: return@withSession SessionArchiveWindow(emptyList(), false, false, false, 0)
+            }
+            else -> null
+        }
+        val keys: List<MaterialArchiveKey>
+        val hasBefore: Boolean
+        val hasAfter: Boolean
+        val focus: Int
+        when {
+            anchor != null && pivot != null -> {
+                val older = near(pivot, true, limit)
+                val newer = near(pivot, false, limit)
+                var left = minOf(limit / 2, older.size)
+                val right = minOf(limit - 1 - left, newer.size)
+                left = minOf(limit - 1 - right, older.size)
+                keys = older.take(left).asReversed() + pivot + newer.take(right)
+                hasBefore = older.size > left
+                hasAfter = newer.size > right
+                focus = left
+            }
+            cursor?.direction == MaterialPageDirection.AFTER -> {
+                val newer = near(pivot, false, limit + 1)
+                keys = newer.take(limit)
+                hasBefore = true
+                hasAfter = newer.size > limit
+                focus = 0
+            }
+            else -> {
+                val older = near(pivot, true, limit + 1)
+                keys = older.take(limit).asReversed()
+                hasBefore = older.size > limit
+                hasAfter = cursor != null
+                focus = (keys.size - 1).coerceAtLeast(0)
+            }
+        }
+        SessionArchiveWindow(keys.mapNotNull { archiveRow(state, it) }, hasBefore, hasAfter, true, focus)
+    }
+
+    internal suspend fun archiveCounts(session: String): Map<MaterialCategory, Int> = withSession(session) { path ->
+        val state = readState(path, session)
+        state.archiveCounts ?: mapOf(
+            MaterialCategory.CHAT to state.messagesByPosition.values.count { it.category == CATEGORY_HISTORY && it.isTranscriptMessage() },
+            MaterialCategory.SUMMARY to state.summaries.size,
+            MaterialCategory.CHECKPOINT to state.checkpoints.size,
+            MaterialCategory.TOOL_RESULT to state.toolTraces.size,
+            MaterialCategory.ATTACHMENT to archiveIndex(state, session, MaterialCategory.ATTACHMENT).size,
+        ).also { state.archiveCounts = it }
+    }
+
+    private fun archiveIndex(state: SessionState, session: String, category: MaterialCategory): ArchiveKeyIndex =
+        state.archiveIndexes.getOrPut(category) {
+            val keys = if (category == MaterialCategory.ATTACHMENT) {
+                state.messagesByPosition.values.asSequence().filter { it.category == CATEGORY_HISTORY && it.isTranscriptMessage() }
+                    .flatMap { message -> message.attachments.asSequence().map { attachment ->
+                        MaterialArchiveKey(session, category, attachment.id, message.id)
+                    } }
+            } else archiveRows(state, category).map { it.item.key }
+            ArchiveKeyIndex().apply { keys.forEach(::append) }
+        }
+
+    private class ArchiveKeyIndex {
+        private val keys = ArrayList<MaterialArchiveKey>()
+        private val positions = HashMap<MaterialArchiveKey, Int>()
+        val size: Int get() = keys.size
+        fun position(key: MaterialArchiveKey): Int? = positions[key]
+        fun append(key: MaterialArchiveKey) {
+            if (key !in positions) {
+                positions[key] = keys.size
+                keys.add(key)
+            }
+        }
+        fun near(key: MaterialArchiveKey?, before: Boolean, count: Int): List<MaterialArchiveKey> {
+            val position = if (key == null) { if (before) keys.size else -1 } else positions[key] ?: return emptyList()
+            val result = ArrayList<MaterialArchiveKey>(count)
+            var i = position + if (before) -1 else 1
+            while (i in keys.indices && result.size < count) {
+                result.add(keys[i])
+                i += if (before) -1 else 1
+            }
+            return result
+        }
+    }
+
+    /** Writes a consistent local snapshot while holding only this session's history lock. */
+    internal suspend fun archiveSnapshot(
+        session: String, category: MaterialCategory, emit: suspend (SessionArchiveRow) -> Unit,
+    ): Long {
+        // Rows hold immutable facts. Slow provider or tool-result reads must not hold the history lock.
+        val (rows, length) = withSession(session) { path ->
+            val state = readState(path, session)
+            archiveRows(state, category).toList() to if (Files.exists(path)) Files.size(path) else 0L
+        }
+        for (row in rows) emit(row)
+        return length
+    }
+
+    private fun archiveRows(state: SessionState, category: MaterialCategory): Sequence<SessionArchiveRow> = when (category) {
+        MaterialCategory.CHAT -> state.messagesByPosition.values.asSequence()
+            .filter { it.category == CATEGORY_HISTORY }.map(::archiveMessageRow)
+        MaterialCategory.SUMMARY -> state.summaries.values.asSequence().map(::archiveSummaryRow)
+        MaterialCategory.CHECKPOINT -> state.checkpoints.values.asSequence().map(::archiveCheckpointRow)
+        MaterialCategory.TOOL_RESULT -> state.toolTraces.values.asSequence().map(::archiveToolRow)
+        MaterialCategory.ATTACHMENT -> state.messagesByPosition.values.asSequence()
+            .flatMap { message -> message.attachments.asSequence().map { archiveAttachmentRow(message, it) } }
+        else -> emptySequence()
     }
 
     private fun firstSessionId(path: java.nio.file.Path): String? {
@@ -768,6 +1058,7 @@ internal class JsonlSessionHistoryStore(
                     fromTurnInclusive = value.long("fromTurnInclusive"),
                     toTurnInclusive = value.long("toTurnInclusive"),
                     text = value.string("text"),
+                    visibilityScopeId = value.optionalString("visibilityScopeId"),
                 )
                 val replaced = value.array("replacesSummaryIds").map { element ->
                     (element as? JsonPrimitive)?.contentOrNull
@@ -912,6 +1203,8 @@ internal class JsonlSessionHistoryStore(
         status?.let { put("status", it) }
         author?.let { put("author", it) }
         scheduledTaskId?.let { put("scheduledTaskId", it) }
+        normalizedMessageJson?.let { put("normalizedMessageJson", it) }
+        visibilityScopeId?.let { put("visibilityScopeId", it) }
         put("historyVisible", historyVisible)
         put("attachments", buildJsonArray {
             attachments.forEach { attachment ->
@@ -940,7 +1233,9 @@ internal class JsonlSessionHistoryStore(
         status = optionalString("status"),
         author = optionalString("author"),
         scheduledTaskId = optionalString("scheduledTaskId"),
+        normalizedMessageJson = optionalString("normalizedMessageJson"),
         historyVisible = optionalBoolean("historyVisible") ?: true,
+        visibilityScopeId = optionalString("visibilityScopeId"),
         attachments = array("attachments").map { element ->
             val attachment = element as? JsonObject ?: throw IOException("Session history has an invalid attachment.")
             SessionHistoryAttachment(
@@ -970,6 +1265,7 @@ internal class JsonlSessionHistoryStore(
             role = if (role == ROLE_USER) HistoryRole.USER else HistoryRole.ASSISTANT,
             text = text,
             status = historyStatus,
+            visibilityScopeId = visibilityScopeId,
             successfulSilence = role == ROLE_USER && turnState?.let {
                 it.status == TURN_STATUS_COMPLETED && it.successfulSilence
             } == true,
@@ -1049,6 +1345,8 @@ internal class JsonlSessionHistoryStore(
         val toolTraces: MutableMap<String, SessionToolTraceStep>,
         var fileLength: Long,
         var lastModifiedMillis: Long,
+        val archiveIndexes: MutableMap<MaterialCategory, ArchiveKeyIndex> = mutableMapOf(),
+        var archiveCounts: Map<MaterialCategory, Int>? = null,
     )
 
     private data class StoredEvent(
@@ -1111,6 +1409,8 @@ internal data class SessionHistoryMessage(
     val historyVisible: Boolean = true,
     val attachments: List<SessionHistoryAttachment> = emptyList(),
     val displayedAtEpochMillis: Long? = null,
+    val visibilityScopeId: String? = null,
+    val normalizedMessageJson: String? = null,
 ) {
     val position: SessionHistoryPosition
         get() = SessionHistoryPosition(turnSequence, messageIndex)
@@ -1126,6 +1426,8 @@ internal data class SessionHistoryMessage(
             createdAtEpochMillis == other.createdAtEpochMillis &&
             author == other.author &&
             scheduledTaskId == other.scheduledTaskId &&
+            visibilityScopeId == other.visibilityScopeId &&
+            normalizedMessageJson == other.normalizedMessageJson &&
             attachments == other.attachments
 }
 
@@ -1133,6 +1435,12 @@ internal data class SessionHistoryPosition(val turnSequence: Long, val messageIn
     override fun compareTo(other: SessionHistoryPosition): Int =
         compareValuesBy(this, other, SessionHistoryPosition::turnSequence, SessionHistoryPosition::messageIndex)
 }
+
+internal data class SessionHistoryTranscriptWindow(
+    val messages: List<SessionHistoryMessage>,
+    val hasBefore: Boolean,
+    val hasAfter: Boolean,
+)
 
 internal data class SessionHistoryTranscriptPage(
     val messages: List<SessionHistoryMessage>,

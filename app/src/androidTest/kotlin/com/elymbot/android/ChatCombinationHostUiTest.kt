@@ -320,6 +320,7 @@ class ChatCombinationHostUiTest {
     private data class Held(val request: AgentRequest, val release: CompletableDeferred<Unit>)
     private class NumericQqHandle(private val delegate: PlatformMessageNotificationProducerTest.FakeQqPlatformHandle) :
         PlatformPluginHandle by delegate, QqPlatformSettingsHandle by delegate {
+        override val toolDeclarations get() = emptyList<com.elymbot.core.contract.PluginToolDeclaration>()
         override val state = MutableStateFlow(PlatformRuntimeState(phase = PlatformRuntimePhase.CONNECTED, accountId = "123456"))
         override val toolSources get() = delegate.toolSources
         override fun close() = delegate.close()

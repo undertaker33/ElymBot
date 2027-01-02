@@ -10,6 +10,10 @@ import kotlinx.coroutines.flow.StateFlow
 interface PlatformPluginHandle : PluginHandle {
     val platformId: String
 
+    /** Declared support by scene. An absent scene grants no capability. */
+    val capabilities: PlatformCapabilities
+        get() = PlatformCapabilities()
+
     /** Short-lived observable state for the host UI; login challenge data must not be persisted. */
     val state: StateFlow<PlatformRuntimeState>
 
@@ -34,6 +38,90 @@ interface PlatformPluginHandle : PluginHandle {
         maxBytes: Long,
     ): PlatformMediaReadResult
 }
+
+/** Account mode is selected before authentication and validated by the host after login. */
+enum class PlatformAccountType { SHARED, BOT }
+
+data class PlatformCapabilities(
+    val accountTypes: Set<PlatformAccountType> = emptySet(),
+    val scenes: Map<PlatformMessageScene, PlatformSceneCapability> = emptyMap(),
+    val identifiesHumanMessages: Boolean = false,
+)
+
+data class PlatformSceneCapability(
+    val receive: Boolean = false,
+    val send: Boolean = false,
+    val history: Boolean = false,
+    val monitor: Boolean = false,
+    val reply: Boolean = false,
+    val nestedReply: Boolean = false,
+    val segmentTypes: Set<PlatformSegmentType> = emptySet(),
+)
+
+enum class PlatformSegmentType { TEXT, IMAGE, AUDIO, VIDEO, FILE, MENTION, EMOJI, LINK, CARD, LOCATION, FORWARD, UNKNOWN }
+
+/** Checks required semantics before sending. A caller must never downgrade a rejected action. */
+fun PlatformCapabilities.outboundRejection(request: PlatformOutboundMessage): PlatformDeliveryFailure? {
+    val scene = scenes[request.target.scene] ?: return PlatformDeliveryFailure.UNSUPPORTED_SCENE
+    if (!scene.send) return PlatformDeliveryFailure.UNSUPPORTED_SCENE
+    val reference = request.reference
+    if (reference != null) {
+        if (!scene.reply) return PlatformDeliveryFailure.UNSUPPORTED_REPLY
+        if (reference.parentMessageId != null && !scene.nestedReply) return PlatformDeliveryFailure.UNSUPPORTED_REPLY
+        if (reference.route.copy(actorId = null) != request.target.copy(actorId = null)) return PlatformDeliveryFailure.INVALID_TARGET
+    }
+    if (request.segments.any { it.type !in scene.segmentTypes }) {
+        return if (request.segments.any { it is AgentMessageSegment.Mention }) {
+            PlatformDeliveryFailure.UNSUPPORTED_MENTION
+        } else PlatformDeliveryFailure.UNSUPPORTED_SEGMENT
+    }
+    return null
+}
+
+val AgentMessageSegment.type: PlatformSegmentType
+    get() = when (this) {
+        is AgentMessageSegment.Text -> PlatformSegmentType.TEXT
+        is AgentMessageSegment.Image -> PlatformSegmentType.IMAGE
+        is AgentMessageSegment.Audio -> PlatformSegmentType.AUDIO
+        is AgentMessageSegment.Video -> PlatformSegmentType.VIDEO
+        is AgentMessageSegment.File -> PlatformSegmentType.FILE
+        is AgentMessageSegment.Mention -> PlatformSegmentType.MENTION
+        is AgentMessageSegment.Emoji -> PlatformSegmentType.EMOJI
+        is AgentMessageSegment.Link -> PlatformSegmentType.LINK
+        is AgentMessageSegment.Card -> PlatformSegmentType.CARD
+        is AgentMessageSegment.Location -> PlatformSegmentType.LOCATION
+        is AgentMessageSegment.Forward -> PlatformSegmentType.FORWARD
+        is AgentMessageSegment.Unknown -> PlatformSegmentType.UNKNOWN
+    }
+
+/** Optional plugin capability for a bounded, host-authorized change check. */
+interface PlatformMonitoringHandle : PlatformPluginHandle {
+    /** Query only the specified source; the cursor is opaque and scoped to that source. */
+    suspend fun check(request: PlatformMonitorCheck): PlatformMonitorResult
+
+    /** Optional cold change signal. Collection must unregister listeners on cancellation. */
+    fun observeChanges(request: PlatformMonitorCheck): kotlinx.coroutines.flow.Flow<PlatformMonitorResult>? = null
+}
+
+data class PlatformMonitorCheck(
+    val source: MessageRoute,
+    val cursor: String?,
+    val limit: Int,
+) {
+    init { require(limit in 1..100) }
+}
+
+sealed interface PlatformMonitorResult {
+    data class Changes(val items: List<PlatformMonitorItem>, val nextCursor: String?) : PlatformMonitorResult
+    data object NoChange : PlatformMonitorResult
+    data class Rejected(val reason: PlatformDeliveryFailure) : PlatformMonitorResult
+}
+
+data class PlatformMonitorItem(
+    val content: MessageRoute,
+    val contentId: String,
+    val createdAtEpochMillis: Long?,
+)
 
 /** The App binds this capability to the active plugin's private data directory. */
 interface PlatformRuntimeHost {
@@ -143,7 +231,44 @@ data class PlatformInboundEnvelope(
     val message: AgentMessage,
     val processing: PlatformInboundProcessing,
     val historyVisibility: PlatformHistoryVisibility,
-)
+    /** Adapter observation from the authenticated platform event, rechecked by the host. */
+    val authorship: PlatformMessageAuthorship = PlatformMessageAuthorship.UNKNOWN,
+) {
+    private var storedSegmentDetails: Map<Int, PlatformSegmentDetails> = emptyMap()
+
+    /** Optional adapter observations indexed by the original segment position. */
+    val segmentDetails: Map<Int, PlatformSegmentDetails>
+        get() = storedSegmentDetails
+
+    /**
+     * Returns a new envelope with a defensive snapshot of the supplied details.
+     * The generated data-class copy retains its original JVM signature and does not
+     * carry these optional details. Reapply them after copying when positions still match.
+     */
+    fun withSegmentDetails(details: Map<Int, PlatformSegmentDetails>): PlatformInboundEnvelope {
+        require(details.keys.all { it in message.segments.indices }) { "Invalid segment index" }
+        return copy().also { envelope ->
+            envelope.storedSegmentDetails = Collections.unmodifiableMap(LinkedHashMap(details))
+        }
+    }
+}
+
+/** Optional source metadata; an absent detail does not imply a quote or voice message. */
+data class PlatformSegmentDetails(
+    val inlineQuote: Boolean = false,
+    val voice: Boolean = false,
+    val transcript: String? = null,
+    val durationMillis: Long? = null,
+) {
+    init {
+        require(durationMillis == null || durationMillis >= 0) { "Duration must be non-negative" }
+    }
+}
+
+/** Never infer human authorship from a display name or from message text. */
+enum class PlatformMessageAuthorship {
+    OTHER, HUMAN, AGENT_ECHO, SELF_UNCERTAIN, UNKNOWN,
+}
 
 enum class PlatformInboundProcessing {
     /** Accepted message starts one host Agent turn after App binding authorization. */
@@ -180,6 +305,36 @@ data class PlatformOutboundMessage(
     val reference: MessageReference? = null,
 )
 
+/**
+ * Host-provided reader valid only during one sendMedia call. The host must recheck
+ * authorization and resource scope before copying, and enforce maxBytes while writing.
+ * The plugin must not retain the reader or the destination after the call returns.
+ */
+interface PlatformOutboundMediaReader {
+    /** Rechecks the exact resource and destination immediately before the external send. */
+    suspend fun isAuthorized(reference: MediaResourceReference): Boolean = false
+
+    suspend fun copyMedia(
+        reference: MediaResourceReference,
+        output: OutputStream,
+        maxBytes: Long,
+    ): PlatformMediaReadResult
+}
+
+/**
+ * Optional capability implemented alongside PlatformPluginHandle. The host checks
+ * the original context and scene capabilities before calling; implementations must
+ * reject unsupported segments without falling back to a different target or format.
+ * Unknown results must be reconciled before any retry.
+ */
+interface PlatformMediaReplyHandle {
+    suspend fun sendMedia(
+        request: PlatformOutboundMessage,
+        contextMessageId: String,
+        reader: PlatformOutboundMediaReader,
+    ): PlatformDeliveryResult
+}
+
 sealed interface PlatformDeliveryResult {
     data class Delivered(val remoteMessageId: String? = null) : PlatformDeliveryResult
 
@@ -196,6 +351,10 @@ enum class PlatformDeliveryFailure {
     NOT_CONNECTED,
     INVALID_TARGET,
     UNSUPPORTED_MEDIA,
+    UNSUPPORTED_SCENE,
+    UNSUPPORTED_REPLY,
+    UNSUPPORTED_MENTION,
+    UNSUPPORTED_SEGMENT,
     MESSAGE_REJECTED,
     RESPONSE_INVALID,
     CONNECTION_LOST,

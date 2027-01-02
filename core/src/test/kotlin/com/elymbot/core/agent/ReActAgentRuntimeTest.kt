@@ -4,6 +4,8 @@ import com.elymbot.core.context.ContextBudget
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ConservativeContextTokenCounter
 import com.elymbot.core.context.DefaultModelContextBudgetProvider
+import com.elymbot.core.contract.AgentContextAccess
+import com.elymbot.core.contract.AgentContextAccessProvider
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentControlAction
 import com.elymbot.core.contract.AgentControlRejection
@@ -99,6 +101,55 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReActAgentRuntimeTest {
+    @Test
+    fun publicToolsReceiveOnlyTheHostProjectedInput() = runTest {
+        val contexts = mutableListOf<ToolExecutionContext>()
+        val order = mutableListOf<String>()
+        val gateway = FakeGateway { call, _ ->
+            if (call == 1) {
+                ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("call", "search", "{}")))
+            } else ModelResponse("", ModelFinishReason.STOP)
+        }
+        val safeInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("PUBLIC_INPUT")))
+        val original = AgentMessage(
+            origin = MessageRoute("community", "thread"),
+            segments = listOf(AgentMessageSegment.Text("PRIVATE_INPUT")),
+        )
+        runtime(gateway).run(
+            request(toolSources = listOf(RecordingTool("search", order, contexts = contexts))).copy(
+                inputMessage = original,
+                contextAccessProvider = AgentContextAccessProvider {
+                    AgentContextAccess.Public("thread", "revision", safeInput, setOf("test.search"))
+                },
+            ),
+        ).toList()
+        assertEquals(listOf("search"), order)
+        assertEquals(listOf(AgentMessageSegment.Text("PUBLIC_INPUT")), contexts.single().inputMessage?.segments)
+    }
+
+    @Test
+    fun revokedPublicScopeStopsBeforeToolExecution() = runTest {
+        val order = mutableListOf<String>()
+        val safeInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("PUBLIC_INPUT")))
+        var access: AgentContextAccess = AgentContextAccess.Public("thread", "revision-1", safeInput, setOf("test.search"))
+        val gateway = FakeGateway { _, _ ->
+            access = AgentContextAccess.Public("thread", "revision-2", safeInput)
+            ModelResponse("", ModelFinishReason.TOOL_CALLS, listOf(ModelToolCall("call", "search", "{}")))
+        }
+        val events = runtime(gateway).run(
+            request(toolSources = listOf(RecordingTool("search", order))).copy(
+                contextAccessProvider = AgentContextAccessProvider { access },
+            ),
+        ).toList()
+        assertTrue(order.isEmpty())
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+        val input = gateway.requests.single().messages.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
+        assertTrue(input.contains("PUBLIC_INPUT"))
+        assertFalse(input.contains("Question?"))
+    }
+
     @Test
     fun askUserContinuationRebuildsSameExecutionWithoutResubmittingTheDeliveredQuestion() = runTest {
         val store = FakeContinuationStore()
@@ -2949,6 +3000,77 @@ class ReActAgentRuntimeTest {
     }
 
     @Test
+    fun visionFallbackPreservesImagePositionsAndDoesNotCombineFrames() = runTest {
+        val gateway = FakeGateway { _, modelRequest ->
+            if (modelRequest.model.modelId == "vision") {
+                val image = modelRequest.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Image>().single()
+                ModelResponse("frame-${image.bytes.single()}", ModelFinishReason.STOP)
+            } else ModelResponse("", ModelFinishReason.STOP)
+        }
+        val input = request().copy(
+            primaryModel = selection("primary", CapabilityStatus.UNSUPPORTED),
+            visionModel = selection("vision", CapabilityStatus.SUPPORTED),
+            currentInput = ModelMessage(ModelRole.USER, listOf(
+                ModelContentPart.Image(byteArrayOf(1), "image/png"),
+                ModelContentPart.Text("at 00:10"),
+                ModelContentPart.Image(byteArrayOf(2), "image/png"),
+                ModelContentPart.Text("at 00:20"),
+                ModelContentPart.Image(byteArrayOf(3), "image/png"),
+            )),
+        )
+        runtime(gateway).run(input).toList()
+        assertEquals(listOf("vision", "vision", "vision", "primary"), gateway.requests.map { it.model.modelId })
+        val content = gateway.requests.last().messages.last().content.filterIsInstance<ModelContentPart.Text>().joinToString("") { it.value }
+        val markers = listOf("frame-1", "at 00:10", "frame-2", "at 00:20", "frame-3").map { content.indexOf(it) }
+        assertTrue(markers.all { it >= 0 })
+        assertEquals(markers.sorted(), markers)
+        assertTrue(content.contains("Image 2 description:"))
+        assertFalse(gateway.requests.last().messages.flatMap { it.content }.any { it is ModelContentPart.Image })
+    }
+
+    @Test
+    fun visionFallbackRechecksAccessBeforeSendingTheNextImage() = runTest {
+        var access: AgentContextAccess = AgentContextAccess.Full
+        val gateway = FakeGateway { _, _ ->
+            access = AgentContextAccess.Public("other", "rev", ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("safe"))))
+            ModelResponse("first image", ModelFinishReason.STOP)
+        }
+        val input = request().copy(
+            primaryModel = selection("primary", CapabilityStatus.UNSUPPORTED),
+            visionModel = selection("vision", CapabilityStatus.SUPPORTED),
+            contextAccessProvider = AgentContextAccessProvider { access },
+            currentInput = ModelMessage(ModelRole.USER, listOf(
+                ModelContentPart.Image(byteArrayOf(1), "image/png"),
+                ModelContentPart.Image(byteArrayOf(2), "image/png"),
+            )),
+        )
+        val events = runtime(gateway).run(input).toList()
+        assertEquals(listOf("vision"), gateway.requests.map { it.model.modelId })
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
+    fun mediaOptionLookupCannotHideAChangedContextAuthority() = runTest {
+        var access: AgentContextAccess = AgentContextAccess.Full
+        val host = object : com.elymbot.core.contract.MediaReplySubmitter {
+            override suspend fun availableMedia(key: AgentExecutionKey): List<com.elymbot.core.contract.ReplyMediaOption> {
+                access = AgentContextAccess.Public("other", "rev", ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("safe"))))
+                error("lookup unavailable")
+            }
+            override suspend fun submitMedia(submission: com.elymbot.core.contract.MediaReplySubmission): ReplySubmissionResult =
+                error("Unexpected media submission")
+            override suspend fun submit(submission: ReplySubmission): ReplySubmissionResult = error("Unexpected text submission")
+        }
+        val gateway = FakeGateway { _, _ -> error("Changed authority must not call a model") }
+        val events = runtime(gateway).run(request().copy(
+            replySubmitter = host,
+            contextAccessProvider = AgentContextAccessProvider { access },
+        )).toList()
+        assertTrue(gateway.requests.isEmpty())
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
+    }
+
+    @Test
     fun historyImageIsReauthorizedAndDeliveredAfterTheToolBatch() = runTest {
         val reader = TestHistoryImageReader()
         val gateway = FakeGateway { call, _ ->
@@ -2988,6 +3110,27 @@ class ReActAgentRuntimeTest {
         runtime(gateway, historyReader = reader).run(request()).toList()
         assertTrue(reader.requests.size >= 2)
         assertFalse(gateway.requests[1].messages.any { message -> message.content.any { it is ModelContentPart.Image } })
+    }
+
+    @Test
+    fun historyImageIsNotDeliveredAfterPublicAuthorityNarrows() = runTest {
+        val input = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("public")))
+        var access: AgentContextAccess = AgentContextAccess.Public("thread", "revision-1", input, setOf("public.read"))
+        val reader = object : com.elymbot.core.contract.AuthorizedPublicHistoryImageReader {
+            override suspend fun read(request: HistoryReadRequest) = HistoryReadPage(emptyList(), null, false)
+            override suspend fun readAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image? = null
+            override suspend fun readPublicAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image {
+                access = AgentContextAccess.Public("thread", "revision-2", input, emptySet())
+                return ModelContentPart.Image(byteArrayOf(1, 2, 3), "image/png")
+            }
+        }
+        val gateway = FakeGateway { _, _ -> ModelResponse("", ModelFinishReason.TOOL_CALLS,
+            listOf(ModelToolCall("image", "HistoryRead", """{"imageLocator":"opaque_1"}"""))) }
+        val initial = access
+        val events = runtime(gateway, historyReader = reader).run(request().copy(contextAccess = initial,
+            contextAccessProvider = AgentContextAccessProvider { access })).toList()
+        assertEquals(1, gateway.requests.size)
+        assertEquals(AgentTerminalStatus.FAILED, (events.last() as AgentEvent.Finished).status)
     }
 
     @Test

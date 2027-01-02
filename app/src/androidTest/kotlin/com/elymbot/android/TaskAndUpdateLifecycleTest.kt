@@ -489,7 +489,7 @@ class TaskAndUpdateLifecycleTest {
 
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
         compose.onNode(tab and hasText(label(R.string.elym_plugins))).performClick()
-        compose.onAllNodesWithText(label(R.string.elym_plugin_qq)).assertCountEquals(1)
+        compose.onAllNodesWithText("napcatqq").assertCountEquals(1)
         compose.onAllNodesWithText(label(R.string.elym_scheduled_tasks)).assertCountEquals(1)
 
         compose.onNodeWithText(label(R.string.elym_plugin_qq)).performClick()

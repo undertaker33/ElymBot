@@ -74,7 +74,10 @@ data class SessionContinuationSummary(
 sealed interface SessionContinuationInputPart {
     data class Text(val value: String) : SessionContinuationInputPart
     data class Image(val resourceId: String, val mediaType: String) : SessionContinuationInputPart
+    data class Frame(val resourceId: String, val mediaType: String, val timeMs: Long?, val page: Int?) : SessionContinuationInputPart
 }
+
+data class SessionFrameSource(val resourceId: String, val timeMs: Long?, val page: Int?)
 
 /** Frozen request data. Runtime services, credentials and tool authority are supplied afresh by the host. */
 data class SessionContinuationInput(
@@ -94,12 +97,16 @@ data class SessionContinuationInput(
     /** Host-only provenance, in supplemental message order. */
     val supplementalInboxIds: List<String> = emptyList(),
 ) {
-    suspend fun restoreCurrentInput(loadImage: suspend (String) -> ByteArray): ModelMessage = ModelMessage(
+    suspend fun restoreCurrentInput(
+        loadFrame: suspend (SessionContinuationInputPart.Frame) -> ByteArray = { error("Frame is unavailable") },
+        loadImage: suspend (String) -> ByteArray,
+    ): ModelMessage = ModelMessage(
         inputRole,
         inputParts.map { part ->
             when (part) {
                 is SessionContinuationInputPart.Text -> ModelContentPart.Text(part.value)
                 is SessionContinuationInputPart.Image -> ModelContentPart.Image(loadImage(part.resourceId), part.mediaType)
+                is SessionContinuationInputPart.Frame -> ModelContentPart.Image(loadFrame(part), part.mediaType)
             }
         },
         inputToolCallId,
@@ -118,19 +125,28 @@ internal class RoomSessionContinuationStore(private val database: ElymBotDatabas
         inputImageResourceIds: List<String> = emptyList(),
         platformInboxId: String? = null,
         supplementalInboxIds: List<String> = emptyList(),
+        inputFrameSources: Map<Int, SessionFrameSource> = emptyMap(),
     ) {
         require(request.currentInput.content.count { it is ModelContentPart.Image } == inputImageResourceIds.size)
         require(inputImageResourceIds.all(String::isNotBlank))
+        require(inputFrameSources.keys.all { it in inputImageResourceIds.indices })
+        require(inputFrameSources.all { (index, frame) -> frame.resourceId == inputImageResourceIds[index] })
         require(supplementalInboxIds.size == request.supplementalContext.sumOf { it.messages.size })
         require(supplementalInboxIds.distinct().size == supplementalInboxIds.size)
         val imageIds = inputImageResourceIds.iterator()
+        var imageIndex = 0
         val input = SessionContinuationInput(
             request.historyUpperBoundExclusive, request.persona, request.primaryModel, request.visionModel,
             request.toolScope, request.currentInput.role,
             request.currentInput.content.map { part ->
                 when (part) {
                     is ModelContentPart.Text -> SessionContinuationInputPart.Text(part.value)
-                    is ModelContentPart.Image -> SessionContinuationInputPart.Image(imageIds.next(), part.mediaType)
+                    is ModelContentPart.Image -> {
+                        val resourceId = imageIds.next()
+                        val frame = inputFrameSources[imageIndex++]
+                        if (frame == null) SessionContinuationInputPart.Image(resourceId, part.mediaType)
+                        else SessionContinuationInputPart.Frame(resourceId, part.mediaType, frame.timeMs, frame.page)
+                    }
                 }
             },
             request.currentInput.toolCallId, request.currentInput.toolCalls.toList(),
@@ -236,6 +252,8 @@ private object ContinuationCodec {
                 when (part) {
                     is SessionContinuationInputPart.Text -> obj("type" to "text", "value" to part.value)
                     is SessionContinuationInputPart.Image -> obj("type" to "image", "id" to part.resourceId, "media" to part.mediaType)
+                    is SessionContinuationInputPart.Frame -> obj("type" to "frame", "id" to part.resourceId,
+                        "media" to part.mediaType, "time" to part.timeMs, "page" to part.page)
                 }
             },
             "callId" to input.inputToolCallId, "calls" to input.inputToolCalls.map(::call),
@@ -296,6 +314,8 @@ private object ContinuationCodec {
                 when (part.string("type")) {
                     "text" -> SessionContinuationInputPart.Text(part.string("value"))
                     "image" -> SessionContinuationInputPart.Image(part.string("id"), part.string("media"))
+                    "frame" -> SessionContinuationInputPart.Frame(part.string("id"), part.string("media"),
+                        part["time"]?.jsonPrimitive?.longOrNull, part["page"]?.jsonPrimitive?.intOrNull)
                     else -> error("Unknown continuation input part")
                 }
             },
@@ -314,11 +334,9 @@ private object ContinuationCodec {
         return checkpoint to input
     }
 
-    private fun route(r: MessageRoute): JsonObject = obj(
-        "channel" to r.channelId, "conversation" to r.conversationId, "account" to r.accountId, "actor" to r.actorId,
-    )
+    private fun route(r: MessageRoute): JsonObject = AgentMessageJson.route(r)
 
-    private fun readRoute(r: JsonObject) = MessageRoute(r.string("channel"), r.string("conversation"), r.optional("account"), r.optional("actor"))
+    private fun readRoute(r: JsonObject): MessageRoute = AgentMessageJson.readRoute(r)
 
     private fun call(c: ModelToolCall) = obj("id" to c.callId, "name" to c.name, "args" to c.argumentsJson)
     private fun readCall(c: JsonObject) = ModelToolCall(c.string("id"), c.string("name"), c.string("args"))
@@ -373,43 +391,9 @@ private object ContinuationCodec {
         ))
     }
 
-    private fun agentMessage(m: AgentMessage): JsonObject = obj(
-        "id" to m.messageId, "created" to m.createdAtEpochMillis, "origin" to route(m.origin),
-        "target" to m.target?.let(::route),
-        "reference" to m.reference?.let { obj("route" to route(it.route), "id" to it.messageId) },
-        "segments" to m.segments.map { segment ->
-            when (segment) {
-                is AgentMessageSegment.Text -> obj("type" to "text", "value" to segment.value)
-                is AgentMessageSegment.Image -> media("image", segment.resource)
-                is AgentMessageSegment.Audio -> media("audio", segment.resource)
-                is AgentMessageSegment.Video -> media("video", segment.resource)
-                is AgentMessageSegment.File -> media("file", segment.resource)
-            }
-        },
-    )
+    private fun agentMessage(message: AgentMessage): JsonObject = AgentMessageJson.encode(message)
 
-    private fun media(type: String, resource: MediaResourceReference): JsonObject = obj(
-        "type" to type, "id" to resource.resourceId, "media" to resource.mediaType,
-        "name" to resource.displayName, "size" to resource.sizeBytes,
-    )
-
-    private fun readAgentMessage(m: JsonObject): AgentMessage = AgentMessage(
-        messageId = m.optional("id"), createdAtEpochMillis = m.getValue("created").jsonPrimitive.longOrNull,
-        origin = readRoute(m.getValue("origin").jsonObject), target = m.optionalObject("target")?.let(::readRoute),
-        reference = m.optionalObject("reference")?.let { MessageReference(readRoute(it.getValue("route").jsonObject), it.string("id")) },
-        segments = m.array("segments").map {
-            val s = it.jsonObject
-            fun resource() = MediaResourceReference(s.string("id"), s.string("media"), s.optional("name"), s.getValue("size").jsonPrimitive.longOrNull)
-            when (s.string("type")) {
-                "text" -> AgentMessageSegment.Text(s.string("value"))
-                "image" -> AgentMessageSegment.Image(resource())
-                "audio" -> AgentMessageSegment.Audio(resource())
-                "video" -> AgentMessageSegment.Video(resource())
-                "file" -> AgentMessageSegment.File(resource())
-                else -> error("Unknown continuation message segment")
-            }
-        },
-    )
+    private fun readAgentMessage(message: JsonObject): AgentMessage = AgentMessageJson.decode(message)
 
     private fun obj(vararg values: Pair<String, Any?>): JsonObject =
         JsonObject(values.associate { (key, value) -> key to element(value) })

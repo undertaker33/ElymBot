@@ -1,5 +1,6 @@
 package com.elymbot.android.ui
 
+import android.content.ActivityNotFoundException
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -29,11 +30,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,8 +54,19 @@ import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal enum class ChatAnchorStatus {
+    IDLE,
+    LOCATING,
+    FOUND,
+    NOT_FOUND,
+}
 
 @Composable
 internal fun ChatPage(
@@ -67,6 +83,10 @@ internal fun ChatPage(
     onDelete: () -> Unit,
     onRename: (String) -> Unit,
     onOpenTasks: (() -> Unit)? = null,
+    anchorMessageId: String? = null,
+    anchorRecordId: String? = null,
+    anchorAvailable: Boolean? = null,
+    onClearAnchor: () -> Unit = {},
 ) {
     val service = model.service
     val reduced = LocalReducedMotion.current
@@ -85,23 +105,39 @@ internal fun ChatPage(
     }.collectAsStateWithLifecycle(emptyList())
     val displayTitle = sessionList.firstOrNull { it.id == id }?.title ?: title
     val commandNames by service.commandNames.collectAsStateWithLifecycle(emptyMap())
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    var loadingLatest by remember(id) { mutableStateOf(false) }
+    var latestFailed by remember(id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var chooseSessions by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }
     var delete by remember { mutableStateOf(false) }
     var showCheckpoints by remember { mutableStateOf(false) }
-    var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
-    var image by rememberSaveable { mutableStateOf<String?>(null) }
-    var submitting by remember(id) { mutableStateOf(false) }
-    var controlling by remember(id) { mutableStateOf(false) }
-    var stopping by remember(id) { mutableStateOf(false) }
-    var showMissingMainModel by remember { mutableStateOf(false) }
+    val draftStore = rememberSaveable(saver = ChatSessionDraftStore.Saver) { ChatSessionDraftStore() }
+    val sessionDraft = draftStore.get(id)
+    val draft = sessionDraft.textFieldValue
+    val draftState = sessionDraft.draftState
+    var submittingSessions by remember { mutableStateOf(emptySet<String>()) }
+    var controllingSessions by remember { mutableStateOf(emptySet<String>()) }
+    var stoppingSessions by remember { mutableStateOf(emptySet<String>()) }
+    var inspectingSessions by remember { mutableStateOf(emptySet<String>()) }
+    val submitting = id in submittingSessions
+    val controlling = id in controllingSessions
+    val stopping = id in stoppingSessions
+    val inspectingMedia = id in inspectingSessions
+    var showMissingMainModel by remember(id) { mutableStateOf(false) }
+    var mediaInputFeedback by remember(id) { mutableStateOf<ChatMediaInputFeedback?>(null) }
+    var manualReply by remember(id, current) { mutableStateOf<ManualReplySelection?>(null) }
     var scheduledTaskDetailId by remember(id, current) { mutableStateOf<String?>(null) }
     var confirmationId by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var confirmingTask by remember(id) { mutableStateOf(false) }
     var taskIssue by remember(id) { mutableStateOf<ScheduledTaskRejection?>(null) }
     LaunchedEffect(current) {
-        if (!current) menu = false
+        if (!current) {
+            menu = false
+            mediaInputFeedback = null
+        }
     }
     val canUseTasks = writable && main && onOpenTasks != null
     val taskState by key(id, canUseTasks) {
@@ -113,9 +149,6 @@ internal fun ChatPage(
     }
     val pendingConfirmations = (taskState as? ScheduledTaskUiStateResult.Visible)?.state?.pendingConfirmations.orEmpty()
     val pendingTask = pendingConfirmations.firstOrNull { it.confirmationId == confirmationId } ?: pendingConfirmations.firstOrNull()
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) image = uri.toString()
-    }
     val last = conversation.messages.lastOrNull()
     var timeRefreshTick by remember { mutableIntStateOf(0) }
     var timeZoneId by remember { mutableStateOf(ZoneId.systemDefault()) }
@@ -131,8 +164,31 @@ internal fun ChatPage(
             zoneId = timeZoneId,
         )
     }
-    var follow by remember(id) { mutableStateOf(true) }
-    var pendingSendScroll by remember(id) { mutableStateOf<SentDraft?>(null) }
+    var follow by remember(id, anchorMessageId) { mutableStateOf(anchorMessageId == null) }
+    var anchorStatus by remember(id, anchorMessageId, anchorRecordId) {
+        mutableStateOf(if (anchorMessageId != null) ChatAnchorStatus.LOCATING else ChatAnchorStatus.IDLE)
+    }
+    var highlightedMessageId by remember(id, anchorMessageId, anchorRecordId) { mutableStateOf<String?>(null) }
+    var anchorWindowReady by remember(id, anchorMessageId, anchorRecordId) { mutableStateOf(false) }
+    LaunchedEffect(current, id, anchorMessageId, anchorRecordId, anchorAvailable) {
+        if (!current || anchorMessageId == null) return@LaunchedEffect
+        when (anchorAvailable) {
+            true -> {
+                anchorStatus = ChatAnchorStatus.LOCATING
+                anchorWindowReady = true
+            }
+            false -> {
+                anchorWindowReady = false
+                anchorStatus = ChatAnchorStatus.NOT_FOUND
+            }
+            null -> {
+                anchorWindowReady = false
+                anchorStatus = ChatAnchorStatus.LOCATING
+            }
+        }
+    }
+    var pendingSendScrollBySession by remember { mutableStateOf<Map<String, SentDraft>>(emptyMap()) }
+    val pendingSendScroll = pendingSendScrollBySession[id]
     val pending = conversation.pendingDeliveries
     val unreleasedReceipts = pending.filterNot { it.status.inFlight }
     val receipts = conversation.detachedDeliveryReceipts
@@ -146,12 +202,105 @@ internal fun ChatPage(
         writable = writable,
         hasActiveDelivery = hasActiveDelivery,
         draftText = draft.text,
-        hasImage = image != null,
+        hasDraftSegments = draftState.hasAnyContent,
         commandNames = commandNames,
-        submitting = submitting,
+        submitting = submitting || inspectingMedia,
         controlling = controlling,
         stopping = stopping,
     )
+    val latestSessionId by rememberUpdatedState(id)
+    val latestWritable by rememberUpdatedState(writable)
+    val latestAttachmentsEnabled by rememberUpdatedState(controls.attachmentsEnabled)
+    var pendingPickerSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingPickerKindName by rememberSaveable { mutableStateOf<String?>(null) }
+    fun handlePickedUris(expectedKind: ChatMediaKind, uris: List<Uri>) {
+        val targetSessionId = pendingPickerSessionId
+        val targetKind = pendingPickerKindName?.let { name -> runCatching { ChatMediaKind.valueOf(name) }.getOrNull() }
+        pendingPickerSessionId = null
+        pendingPickerKindName = null
+        if (targetSessionId == null || targetKind != expectedKind || uris.isEmpty()) return
+        if (targetSessionId != latestSessionId || !latestWritable || !latestAttachmentsEnabled) return
+        if (targetSessionId in submittingSessions || targetSessionId in inspectingSessions) return
+        inspectingSessions = inspectingSessions + targetSessionId
+        coroutineScope.launch {
+            try {
+                val candidates = inspectPickedMediaCandidates(context, uris, expectedKind)
+                if (targetSessionId != latestSessionId || !latestWritable || !latestAttachmentsEnabled) return@launch
+                if (targetSessionId in submittingSessions) return@launch
+                val currentEntry = draftStore.get(targetSessionId)
+                val result = appendPickedMedia(
+                    currentState = currentEntry.draftState,
+                    currentDraftText = currentEntry.textFieldValue.text,
+                    candidates = candidates,
+                )
+                if (result.addedCount > 0) {
+                    val updatedText = if (result.draftCleared) TextFieldValue() else currentEntry.textFieldValue
+                    draftStore.update(
+                        targetSessionId,
+                        ChatSessionDraftEntry(
+                            textFieldValue = updatedText,
+                            draftState = result.state,
+                        ),
+                    )
+                }
+                if (result.rejectedCount > 0 && result.primaryRejection != null) {
+                    mediaInputFeedback = ChatMediaInputFeedback(
+                        rejection = result.primaryRejection,
+                        skippedCount = if (result.addedCount > 0) result.rejectedCount else 0,
+                    )
+                }
+            } finally {
+                inspectingSessions = inspectingSessions - targetSessionId
+            }
+        }
+    }
+    val imagePickerContract = remember {
+        ActivityResultContracts.PickMultipleVisualMedia(ChatMediaInputLimits.MaxPartsPerTurn)
+    }
+    val documentPickerContract = remember { OpenMultipleChatDocumentsContract() }
+    val imagePicker = rememberLauncherForActivityResult(imagePickerContract) { uris ->
+        handlePickedUris(ChatMediaKind.IMAGE, uris)
+    }
+    val audioPicker = rememberLauncherForActivityResult(documentPickerContract) { uris ->
+        handlePickedUris(ChatMediaKind.AUDIO, uris)
+    }
+    val videoPicker = rememberLauncherForActivityResult(documentPickerContract) { uris ->
+        handlePickedUris(ChatMediaKind.VIDEO, uris)
+    }
+    val filePicker = rememberLauncherForActivityResult(documentPickerContract) { uris ->
+        handlePickedUris(ChatMediaKind.FILE, uris)
+    }
+    fun launchMediaPicker(kind: ChatMediaKind) {
+        if (!writable || !controls.attachmentsEnabled || submitting || inspectingMedia) return
+        pendingPickerSessionId = id
+        pendingPickerKindName = kind.name
+        try {
+            when (kind) {
+                ChatMediaKind.IMAGE -> imagePicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+                ChatMediaKind.AUDIO -> audioPicker.launch(arrayOf("audio/*"))
+                ChatMediaKind.VIDEO -> videoPicker.launch(arrayOf("video/*"))
+                ChatMediaKind.FILE -> filePicker.launch(arrayOf("*/*"))
+                ChatMediaKind.VOICE -> {
+                    pendingPickerSessionId = null
+                    pendingPickerKindName = null
+                }
+            }
+        } catch (_: ActivityNotFoundException) {
+            pendingPickerSessionId = null
+            pendingPickerKindName = null
+            mediaInputFeedback = ChatMediaInputFeedback(pickerUnavailable = true)
+        } catch (_: SecurityException) {
+            pendingPickerSessionId = null
+            pendingPickerKindName = null
+            mediaInputFeedback = ChatMediaInputFeedback(pickerUnavailable = true)
+        } catch (_: IllegalStateException) {
+            pendingPickerSessionId = null
+            pendingPickerKindName = null
+            mediaInputFeedback = ChatMediaInputFeedback(pickerUnavailable = true)
+        }
+    }
     val activeTurn = controls.activeTurn
     val sessionBusy = controls.blocksSessionMutation
     val showTyping = (controls.mode == ChatTurnMode.Running && pendingTask == null) ||
@@ -202,97 +351,164 @@ internal fun ChatPage(
     )
 
     fun stopReply() {
-        if (!writable || stopping) return
-        stopping = true
+        val targetSessionId = id
+        if (!writable || targetSessionId in stoppingSessions) return
+        stoppingSessions = stoppingSessions + targetSessionId
         model.perform {
             try {
-                service.stop(id)
+                service.stop(targetSessionId)
             } finally {
-                stopping = false
+                stoppingSessions = stoppingSessions - targetSessionId
             }
         }
     }
     fun pauseReply() {
-        if (!writable || controlling || submitting || stopping || !conversation.canPauseTurn) return
-        controlling = true
+        val targetSessionId = id
+        if (
+            !writable ||
+            targetSessionId in controllingSessions ||
+            targetSessionId in submittingSessions ||
+            targetSessionId in stoppingSessions ||
+            !conversation.canPauseTurn
+        ) return
+        controllingSessions = controllingSessions + targetSessionId
         model.perform {
             try {
-                service.pauseTurn(id)
+                service.pauseTurn(targetSessionId)
             } finally {
-                controlling = false
+                controllingSessions = controllingSessions - targetSessionId
             }
         }
     }
     fun resumeReply() {
-        if (!writable || controlling || submitting || stopping || !conversation.canResumeTurn) return
-        controlling = true
+        val targetSessionId = id
+        if (
+            !writable ||
+            targetSessionId in controllingSessions ||
+            targetSessionId in submittingSessions ||
+            targetSessionId in stoppingSessions ||
+            !conversation.canResumeTurn
+        ) return
+        controllingSessions = controllingSessions + targetSessionId
         model.perform {
             try {
-                service.resumeTurn(id)
+                service.resumeTurn(targetSessionId)
             } finally {
-                controlling = false
+                controllingSessions = controllingSessions - targetSessionId
             }
         }
     }
     fun steerReply(text: String) {
-        if (!writable || controlling || submitting || stopping || !conversation.canSteerTurn) return
+        val targetSessionId = id
+        if (
+            !writable ||
+            targetSessionId in controllingSessions ||
+            targetSessionId in submittingSessions ||
+            targetSessionId in stoppingSessions ||
+            !conversation.canSteerTurn
+        ) return
         if (text.isBlank()) return
-        val sentDraft = SentDraft(text, hasAttachment = false).watchNewEcho(conversation.messages, pendingSendScroll)
-        controlling = true
+        val sentDraft = SentDraft.fromText(text).watchNewEcho(
+            conversation.messages,
+            pendingSendScrollBySession[targetSessionId],
+        )
+        controllingSessions = controllingSessions + targetSessionId
         model.perform {
             try {
-                service.steerTurn(id, text)
-                pendingSendScroll = sentDraft
-                if (text == draft.text.trim()) {
-                    draft = TextFieldValue()
-                }
+                service.steerTurn(targetSessionId, text)
+                pendingSendScrollBySession = pendingSendScrollBySession + (targetSessionId to sentDraft)
+                draftStore.clearTextOnlyIfMatches(targetSessionId, text)
             } finally {
-                controlling = false
+                controllingSessions = controllingSessions - targetSessionId
             }
         }
     }
     fun retryDelivery(messageId: String, deliveryId: String) {
-        if (writable) model.perform { service.retryDelivery(messageId, deliveryId) }
+        val manual = conversation.messages.firstOrNull { it.id == messageId }?.deliveryTargets?.any {
+            it.id == deliveryId && it.manual && it.retryable && it.status == ChatDeliveryStatus.Failed
+        } == true
+        if (current && (writable || manual)) model.perform { service.retryDelivery(messageId, deliveryId) }
     }
-    fun submit(text: String, attachment: Uri?, clearAttachment: Boolean = true) {
-        if (!writable || submitting || controlling || stopping) return
-        if (text.isBlank() && attachment == null) return
-        val sentDraft = SentDraft(text, attachment != null).watchNewEcho(conversation.messages, pendingSendScroll)
-        submitting = true
+    fun submitTextOnly(text: String) {
+        val targetSessionId = id
+        if (
+            !writable ||
+            targetSessionId in submittingSessions ||
+            targetSessionId in controllingSessions ||
+            targetSessionId in stoppingSessions
+        ) return
+        if (text.isBlank()) return
+        val sentDraft = SentDraft.fromText(text).watchNewEcho(
+            conversation.messages,
+            pendingSendScrollBySession[targetSessionId],
+        )
+        submittingSessions = submittingSessions + targetSessionId
         model.perform {
             try {
-                service.send(id, text, attachment)
-                pendingSendScroll = sentDraft
-                if (clearAttachment) {
-                    if (text == draft.text.trim() && attachment?.toString() == image) {
-                        draft = TextFieldValue()
-                        image = null
-                    }
-                } else if (text == draft.text.trim()) {
-                    draft = TextFieldValue()
+                service.send(targetSessionId, text, null)
+                pendingSendScrollBySession = pendingSendScrollBySession + (targetSessionId to sentDraft)
+                draftStore.clearTextOnlyIfMatches(targetSessionId, text)
+            } catch (failure: UiServiceException) {
+                if (failure.issue != UiIssue.MainModelMissing) throw failure
+                if (latestSessionId == targetSessionId) showMissingMainModel = true
+            } finally {
+                submittingSessions = submittingSessions - targetSessionId
+            }
+        }
+    }
+    fun submitFullDraft() {
+        val targetSessionId = id
+        if (
+            !writable ||
+            targetSessionId in submittingSessions ||
+            targetSessionId in controllingSessions ||
+            targetSessionId in stoppingSessions ||
+            targetSessionId in inspectingSessions
+        ) return
+        val snapshot = draftStore.get(targetSessionId)
+        val trimmedText = snapshot.textFieldValue.text.trim()
+        val validation = validateDraftForSubmission(snapshot.draftState, snapshot.textFieldValue.text)
+        val submissionParts = when (validation) {
+            ChatDraftValidationResult.Empty -> return
+            is ChatDraftValidationResult.Rejected -> {
+                mediaInputFeedback = ChatMediaInputFeedback(rejection = validation.reason)
+                return
+            }
+            is ChatDraftValidationResult.Valid -> validation.parts
+        }
+        val sentDraft = SentDraft.fromSubmissionParts(submissionParts).watchNewEcho(
+            conversation.messages,
+            pendingSendScrollBySession[targetSessionId],
+        )
+        val expectedSegments = snapshot.draftState.segments
+        submittingSessions = submittingSessions + targetSessionId
+        model.perform {
+            try {
+                if (canUseLegacySingleSend(submissionParts, replyToMessageId = null)) {
+                    service.send(targetSessionId, (submissionParts.single() as ChatDraftSubmissionPart.Text).text, null)
+                } else {
+                    service.sendParts(targetSessionId, toChatInputParts(submissionParts), replyToMessageId = null)
+                }
+                pendingSendScrollBySession = pendingSendScrollBySession + (targetSessionId to sentDraft)
+                draftStore.clearIfMatches(targetSessionId, trimmedText, expectedSegments)
+            } catch (failure: ChatMediaLimitException) {
+                if (latestSessionId == targetSessionId) {
+                    mediaInputFeedback = ChatMediaInputFeedback(rejection = failure.reason)
                 }
             } catch (failure: UiServiceException) {
                 if (failure.issue != UiIssue.MainModelMissing) throw failure
-                showMissingMainModel = true
+                if (latestSessionId == targetSessionId) showMissingMainModel = true
             } finally {
-                submitting = false
+                submittingSessions = submittingSessions - targetSessionId
             }
         }
     }
     fun dispatchComposerAction(kind: ChatComposerActionKind) {
         when (kind) {
-            ChatComposerActionKind.SendMessage -> submit(
-                text = draft.text.trim(),
-                attachment = image?.let(Uri::parse),
-                clearAttachment = true,
-            )
+            ChatComposerActionKind.SendMessage -> submitFullDraft()
             ChatComposerActionKind.SendAskUserAnswer,
             ChatComposerActionKind.SendStatusCommand,
-            -> submit(
-                text = draft.text.trim(),
-                attachment = null,
-                clearAttachment = false,
-            )
+            -> submitTextOnly(draft.text.trim())
             ChatComposerActionKind.StopTurn,
             ChatComposerActionKind.StopDelivery,
             ChatComposerActionKind.CancelCompaction,
@@ -442,12 +658,70 @@ internal fun ChatPage(
             }
         }
         HorizontalDivider(color = Line.copy(alpha = 0.7f))
+        if (conversation.hasNewerMessages) {
+            Action(
+                label = stringResource(if (latestFailed) R.string.elym_retry else R.string.ms_latest),
+                enabled = !loadingLatest && anchorStatus != ChatAnchorStatus.LOCATING,
+                onClick = {
+                    coroutineScope.launch {
+                        loadingLatest = true
+                        latestFailed = false
+                        try {
+                            service.loadLatestMessages(id)
+                            follow = true
+                            onClearAnchor()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            latestFailed = true
+                        } finally {
+                            loadingLatest = false
+                        }
+                    }
+                },
+            )
+        }
+        if (anchorStatus == ChatAnchorStatus.LOCATING || anchorStatus == ChatAnchorStatus.NOT_FOUND) {
+            val notFound = anchorStatus == ChatAnchorStatus.NOT_FOUND
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .testTag(if (notFound) "chat_anchor_not_found_banner" else "chat_anchor_locating_banner"),
+                shape = RoundedCornerShape(14.dp),
+                color = if (notFound) ElymColors.warningBackground else Soft,
+                border = BorderStroke(1.dp, if (notFound) ElymColors.warning.copy(alpha = 0.35f) else Line),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (notFound) R.string.ms_chat_anchor_not_found else R.string.ms_chat_anchor_loading,
+                        ),
+                        color = if (notFound) ElymColors.warning else Accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (notFound) {
+                        RoundAction(
+                            icon = R.drawable.elym_close,
+                            label = stringResource(R.string.elym_close),
+                            onClick = { anchorStatus = ChatAnchorStatus.IDLE },
+                        )
+                    }
+                }
+            }
+        }
         FloatingComposerLayout(Modifier.weight(1f).fillMaxWidth().then(LocalPageBodyMotion.current), timeline = { bottomPadding ->
             if (!loaded) {
                 Box(Modifier.fillMaxSize())
             } else {
                 val list = rememberLazyListState(
-                    initialFirstVisibleItemIndex = itemCount.coerceAtLeast(0),
+                    initialFirstVisibleItemIndex = if (anchorMessageId != null) 0 else itemCount.coerceAtLeast(0),
                 )
                 val currentMessageIds = remember(conversation.messages) { conversation.messages.map(ChatMessage::id) }
                 val scrollState = remember(id) { ChatScrollAnchorState() }
@@ -455,6 +729,9 @@ internal fun ChatPage(
                 var userDragging by remember(id) { mutableStateOf(false) }
                 var anchorRestorePending by remember(id) { mutableStateOf(false) }
                 var loadingOlderMessages by remember(id) { mutableStateOf(false) }
+                var loadingNewerMessages by remember(id) { mutableStateOf(false) }
+                var newerLoadFailed by remember(id) { mutableStateOf(false) }
+                var newerRetry by remember(id) { mutableIntStateOf(0) }
                 var topOverscrollSignal by remember(id) { mutableIntStateOf(0) }
                 val currentState = rememberUpdatedState(current)
                 val hasOlderMessagesState = rememberUpdatedState(conversation.hasOlderMessages)
@@ -493,7 +770,28 @@ internal fun ChatPage(
                 }
                 LaunchedEffect(list) {
                     snapshotFlow { list.isScrollInProgress to !list.canScrollForward }.collect { (scrolling, atEnd) ->
-                        if (scrolling) follow = atEnd
+                        if (scrolling) follow = atEnd && !conversation.hasNewerMessages
+                    }
+                }
+                LaunchedEffect(list, conversation.hasNewerMessages, current, anchorStatus) {
+                    if (!current || !conversation.hasNewerMessages || anchorStatus == ChatAnchorStatus.LOCATING) return@LaunchedEffect
+                    follow = false
+                    var handledRetry = newerRetry
+                    snapshotFlow { (list.isScrollInProgress && !list.canScrollForward) to newerRetry }.collect { (atEnd, retry) ->
+                        val requestedRetry = retry != handledRetry
+                        if ((!atEnd && !requestedRetry) || loadingNewerMessages || loadingOlderMessages) return@collect
+                        handledRetry = retry
+                        loadingNewerMessages = true
+                        newerLoadFailed = false
+                        try {
+                            service.loadNewerMessages(id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            newerLoadFailed = true
+                        } finally {
+                            loadingNewerMessages = false
+                        }
                     }
                 }
                 LaunchedEffect(list, scrollState) {
@@ -528,8 +826,8 @@ internal fun ChatPage(
                         userDragging = false
                     }
                 }
-                LaunchedEffect(current, currentMessageIds, last?.id, last?.text, tailItemCount, revealedSend, bottomPadding) {
-                    if (!current) return@LaunchedEffect
+                LaunchedEffect(current, currentMessageIds, last?.id, last?.text, last?.parts, last?.reference, tailItemCount, revealedSend, bottomPadding, anchorStatus) {
+                    if (!current || anchorStatus == ChatAnchorStatus.LOCATING) return@LaunchedEffect
                     val hasRevealedSend = revealedSend != null && pendingSendScroll == revealedSend
                     try {
                         executeChatScrollAction(
@@ -538,7 +836,9 @@ internal fun ChatPage(
                             itemCount = itemCount,
                             follow = follow,
                             hasRevealedSend = hasRevealedSend,
-                            onConsumeRevealedSend = { pendingSendScroll = null },
+                            onConsumeRevealedSend = {
+                                pendingSendScrollBySession = pendingSendScrollBySession - id
+                            },
                             onFollowChanged = { follow = it },
                             scrollToAnchor = { index, offset ->
                                 list.scrollToItem(index, offset)
@@ -552,10 +852,33 @@ internal fun ChatPage(
                         anchorRestorePending = scrollState.pendingAnchor != null
                     }
                 }
+                val latestMessageIds = rememberUpdatedState(currentMessageIds)
+                val latestMessages = rememberUpdatedState(conversation.messages)
+                LaunchedEffect(current, loaded, anchorMessageId, anchorStatus, anchorWindowReady) {
+                    val targetId = anchorMessageId ?: return@LaunchedEffect
+                    if (!current || !loaded || !anchorWindowReady || anchorStatus != ChatAnchorStatus.LOCATING) return@LaunchedEffect
+                    val ids = withTimeoutOrNull(5_000L) {
+                        snapshotFlow { latestMessageIds.value }.first { targetId in it }
+                    }
+                    val targetIndex = ids?.indexOf(targetId) ?: -1
+                    val recordExists = anchorRecordId == null || anchorRecordId == targetId ||
+                        latestMessages.value.getOrNull(targetIndex)?.parts?.any {
+                            it is ChatDisplayPart.Attachment && it.recordId == anchorRecordId
+                        } == true
+                    if (targetIndex >= 0 && recordExists) {
+                        follow = false
+                        scrollState.clearPendingAnchor()
+                        highlightedMessageId = targetId
+                        anchorStatus = ChatAnchorStatus.FOUND
+                        list.scrollToItem(targetIndex)
+                    } else {
+                        anchorStatus = ChatAnchorStatus.NOT_FOUND
+                    }
+                }
                 LaunchedEffect(id, list, paginationState) {
                     snapshotFlow {
                         ChatPaginationObservation(
-                            current = currentState.value,
+                            current = currentState.value && anchorStatus != ChatAnchorStatus.LOCATING,
                             hasOlderMessages = hasOlderMessagesState.value,
                             oldestMessageId = oldestMessageIdState.value,
                             firstLaidOutVisibleIndex = list.layoutInfo.visibleItemsInfo.firstOrNull()?.index,
@@ -564,7 +887,7 @@ internal fun ChatPage(
                             isUserDragging = userDragging,
                             hasPendingAnchor = anchorRestorePending,
                             hasPendingSendScroll = hasPendingSendScrollState.value,
-                            isLoading = loadingOlderMessages,
+                            isLoading = loadingOlderMessages || loadingNewerMessages,
                             topOverscrollSignal = topOverscrollSignal,
                         )
                     }.collect { observation ->
@@ -611,7 +934,9 @@ internal fun ChatPage(
                             if (trace != null) {
                                 ChatToolTraceCard(id, message.id, trace, service::readToolArtifactPreview)
                             } else if (taskId != null) {
-                                ScheduledTaskChatEntry(message.text, enabled = current) { scheduledTaskDetailId = taskId }
+                                val task = (taskState as? ScheduledTaskUiStateResult.Visible)?.state?.snapshot
+                                    ?.tasks?.firstOrNull { it.id == taskId }
+                                ScheduledTaskChatEntry(message.text, enabled = current, task = task) { scheduledTaskDetailId = taskId }
                             } else if (message.localReceipt) {
                                 val statusReceipt = message.statusReceipt
                                 if (statusReceipt != null && !conversation.readOnly) {
@@ -620,26 +945,62 @@ internal fun ChatPage(
                                     LocalChatReceipt(message.text)
                                 }
                             } else {
+                                val target = if (current && !message.assistant && (main || conversation.readOnly)) {
+                                    remember(service, id, message.id) {
+                                        service.manualReplyTarget(id, message.id)
+                                    }.collectAsStateWithLifecycle(null).value
+                                } else null
                                 MessageBubble(
-                                    message, persona.name,
-                                    onRetryDelivery = if (writable) ({ deliveryId -> retryDelivery(message.id, deliveryId) }) else null,
+                                    message,
+                                    persona.name,
+                                    onRetryDelivery = if (writable || current && message.deliveryTargets.all { it.manual && it.retryable }) {
+                                        { deliveryId -> retryDelivery(message.id, deliveryId) }
+                                    } else null,
                                     readOnlyExternal = conversation.readOnly,
                                     popIn = message.id in popInIds,
+                                    highlighted = message.id == highlightedMessageId,
+                                    highlightedRecordId = anchorRecordId.takeIf { message.id == highlightedMessageId },
                                 )
+                                if (target != null) {
+                                    ManualReplyEntry(target, message.id) { selection ->
+                                        val excerpt = resolveChatDisplayParts(message)
+                                            .filterIsInstance<ChatDisplayPart.Text>()
+                                            .firstOrNull { it.text.isNotBlank() }?.text?.take(240)
+                                        manualReply = selection.copy(preview = sanitizeInlineExcerpt(excerpt).orEmpty())
+                                    }
+                                }
                             }
                         }
                     }
+                    if (newerLoadFailed) item(key = "retry-newer") {
+                        Action(label = stringResource(R.string.elym_retry), onClick = { newerRetry++ })
+                    }
                     items(receipts, key = { "detached:${it.id}" }) { receipt ->
                         val status = if (receipt.status == ChatDeliveryStatus.Sending) ChatDeliveryStatus.Unknown else receipt.status
-                        ReplyDeliveryStatusLine(receipt.channelId, receipt.conversationId, status)
+                        ReplyDeliveryStatusLine(receipt.pluginId, status)
                     }
                     items(unreleasedReceipts, key = { "unreleased:${it.id}" }) { delivery ->
-                        ReplyDeliveryStatusLine(
-                            delivery.channelId, delivery.conversationId, delivery.status,
-                            onRetry = if (writable && delivery.status == ChatDeliveryStatus.Failed) {
-                                { retryDelivery(delivery.messageId, delivery.id) }
-                            } else null,
-                        )
+                        val failed = current && delivery.status == ChatDeliveryStatus.Failed
+                        val canRetry = if (delivery.manual) delivery.retryable else writable
+                        Column(Modifier.semantics { isTraversalGroup = true }) {
+                            if (delivery.manual && delivery.status == ChatDeliveryStatus.Failed) {
+                                delivery.manualPreview?.takeIf { it.isNotBlank() }?.let { preview ->
+                                    Text(
+                                        preview, modifier = Modifier.padding(horizontal = 4.dp),
+                                        color = Ink, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            ReplyDeliveryStatusLine(
+                                delivery.channelId, delivery.status, scene = delivery.scene,
+                                onRetry = if (failed && canRetry) {
+                                    { model.perform { service.retryDelivery(delivery.messageId, delivery.id) } }
+                                } else null,
+                                onRemove = if (failed && delivery.manual) {
+                                    { model.perform { service.dismissFailedDelivery(id, delivery.messageId, delivery.id) } }
+                                } else null,
+                            )
+                        }
                     }
                     if (pendingTask != null) item(key = "scheduled-task-confirmation") {
                         Row(
@@ -707,19 +1068,46 @@ internal fun ChatPage(
                     )
                     ChatComposer(
                         draft = draft,
-                        onDraftChange = { draft = it },
+                        onDraftChange = { draftStore.updateText(id, it) },
                         commandNames = commandNames,
                         main = main,
                         enabled = writable,
-                        image = image,
-                        onRemoveImage = { if (controls.attachmentsEnabled) image = null },
-                        onPickImage = {
-                            if (controls.attachmentsEnabled) {
-                                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        draftSegments = draftState.segments,
+                        onRemoveSegment = { segmentId ->
+                            if (controls.attachmentsEnabled && !submitting && !inspectingMedia) {
+                                val currentEntry = draftStore.get(id)
+                                val result = removeDraftSegment(
+                                    currentState = currentEntry.draftState,
+                                    currentDraftText = currentEntry.textFieldValue.text,
+                                    segmentId = segmentId,
+                                )
+                                val updatedText = result.restoredDraftText?.let { restored ->
+                                    TextFieldValue(restored, TextRange(restored.length))
+                                } ?: currentEntry.textFieldValue
+                                draftStore.update(id, ChatSessionDraftEntry(updatedText, result.state))
                             }
                         },
+                        onPullBackTextSegment = { segmentId ->
+                            if (controls.attachmentsEnabled && !submitting && !inspectingMedia) {
+                                val currentEntry = draftStore.get(id)
+                                val result = pullBackTrailingTextSegment(
+                                    currentState = currentEntry.draftState,
+                                    currentDraftText = currentEntry.textFieldValue.text,
+                                    segmentId = segmentId,
+                                )
+                                val updatedText = result.restoredDraftText?.let { restored ->
+                                    TextFieldValue(restored, TextRange(restored.length))
+                                } ?: currentEntry.textFieldValue
+                                draftStore.update(id, ChatSessionDraftEntry(updatedText, result.state))
+                            }
+                        },
+                        onPickImages = { launchMediaPicker(ChatMediaKind.IMAGE) },
+                        onPickAudio = { launchMediaPicker(ChatMediaKind.AUDIO) },
+                        onPickVideo = { launchMediaPicker(ChatMediaKind.VIDEO) },
+                        onPickFiles = { launchMediaPicker(ChatMediaKind.FILE) },
                         onSend = { controls.imeSubmitAction?.let(::dispatchComposerAction) },
                         attachmentsEnabled = controls.attachmentsEnabled,
+                        canMutateAttachments = controls.attachmentsEnabled && !submitting && !inspectingMedia,
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                             controls.leftAction?.let { action ->
@@ -742,6 +1130,18 @@ internal fun ChatPage(
         }
     }
 
+    if (writable && manualReply == null && scheduledTaskDetailId == null && confirmationId == null &&
+        !menu && !chooseSessions && !rename && !delete && !showCheckpoints && !showMissingMainModel &&
+        taskIssue == null && mediaInputFeedback == null
+    ) {
+        val pendingFileOps by remember(service) { service.fileOperationConfirmations }.collectAsStateWithLifecycle()
+        if (pendingFileOps.any { it.sessionId == id }) {
+            FileOperationPrompt(model, id)
+        } else {
+            PlatformActionPrompt(model, id)
+        }
+    }
+
     if (writable && showMissingMainModel) ElymDialog(
         onDismissRequest = { showMissingMainModel = false },
         message = stringResource(R.string.elym_main_missing),
@@ -749,6 +1149,18 @@ internal fun ChatPage(
         onConfirm = { showMissingMainModel = false },
     )
 
+    mediaInputFeedback?.takeIf { writable }?.let { feedback ->
+        ElymDialog(
+            onDismissRequest = { mediaInputFeedback = null },
+            message = formatChatMediaInputFeedback(feedback),
+            confirmLabel = stringResource(R.string.elym_close),
+            onConfirm = { mediaInputFeedback = null },
+        )
+    }
+
+    manualReply?.let { selection ->
+        ManualReplySheet(model, id, selection) { if (manualReply == selection) manualReply = null }
+    }
     scheduledTaskDetailId?.takeIf { current }?.let { taskId ->
         key(id, taskId) {
             ScheduledTaskChatDetail(service, id, taskId) { scheduledTaskDetailId = null }
@@ -819,6 +1231,7 @@ private fun ChatHeaderStatusBadge(label: String) {
 }
 
 internal fun externalChannelLabelRes(channelId: String?, kind: ExternalConversationKind?): Int = when {
+    channelId.equals(WechatPluginId, ignoreCase = true) -> R.string.wx_name
     channelId.equals("qq", ignoreCase = true) && kind == ExternalConversationKind.GROUP -> R.string.elym_channel_qq_group
     channelId.equals("qq", ignoreCase = true) && kind == ExternalConversationKind.PRIVATE -> R.string.elym_channel_qq_private
     else -> R.string.elym_external_conversation
@@ -826,29 +1239,6 @@ internal fun externalChannelLabelRes(channelId: String?, kind: ExternalConversat
 
 private val ChatDeliveryStatus.inFlight: Boolean
     get() = this == ChatDeliveryStatus.Pending || this == ChatDeliveryStatus.Sending
-
-private data class SentDraft(
-    val text: String,
-    val hasAttachment: Boolean,
-    val knownEchoIds: Set<String> = emptySet(),
-    val expectedEchoes: Int = 1,
-) {
-    fun watchNewEcho(messages: List<ChatMessage>, pending: SentDraft?): SentDraft {
-        val known = messages.asSequence().filter(::matches).map(ChatMessage::id).toSet()
-        val unseen = if (pending != null && text == pending.text && hasAttachment == pending.hasAttachment) {
-            (pending.expectedEchoes - known.count { it !in pending.knownEchoIds }).coerceAtLeast(0)
-        } else {
-            0
-        }
-        return copy(knownEchoIds = known, expectedEchoes = unseen + 1)
-    }
-
-    fun hasNewEcho(messages: List<ChatMessage>): Boolean =
-        messages.count { matches(it) && it.id !in knownEchoIds } >= expectedEchoes
-
-    private fun matches(message: ChatMessage): Boolean =
-        !message.assistant && message.text == text && (message.image != null) == hasAttachment
-}
 
 internal data class CapturedMessageAnchor(
     val messageId: String,

@@ -27,6 +27,11 @@ internal class PluginOwnedDirectoryCleaner(private val filesDirectory: File) {
         return deleteDirectory(listOf("plugin-packages", "data", pluginId))
     }
 
+    fun deleteInstallationData(pluginId: String, installationId: String): Boolean {
+        if (!PLUGIN_ID.matches(pluginId) || !PACKAGE_ID.matches(installationId)) return false
+        return deleteDirectory(listOf("plugin-packages", "data", pluginId, installationId))
+    }
+
     private fun deleteDirectory(parts: List<String>): Boolean = try {
         withDirectory(filesDirectory.canonicalPath) { root ->
             deleteRelative(root, parts, 0)

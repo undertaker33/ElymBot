@@ -106,6 +106,7 @@ data class ReplyDeliveryEntity(
     val remoteMessageId: String?,
     val failureCode: String?,
     val updatedAtEpochMillis: Long,
+    val targetMessageJson: String? = null,
 )
 
 data class ReplyDeliveryWithSubmission(
@@ -141,6 +142,7 @@ data class DeliveredHistoryVisibilityMessage(
     val author: String?,
     val acceptedAtEpochMillis: Long,
     val deliveredAtEpochMillis: Long,
+    val normalizedMessageJson: String?,
 )
 
 @Entity(
@@ -215,6 +217,12 @@ data class RetirableReplyDelivery(
 
 @Dao
 interface ReplySubmissionDao {
+    @Query("""
+        SELECT MAX(acceptedAtEpochMillis) FROM reply_submissions
+        WHERE sessionId = :sessionId AND toolCallId LIKE 'manual:%'
+    """)
+    suspend fun latestManualAcceptedAt(sessionId: String): Long?
+
     @Query("SELECT * FROM reply_submissions WHERE messageId = :messageId LIMIT 1")
     suspend fun get(messageId: String): ReplySubmissionEntity?
 
@@ -235,6 +243,21 @@ interface ReplySubmissionDao {
         toolStepOrdinal: Int,
         toolCallOrdinal: Int,
     ): List<ReplySubmissionEntity>
+
+    @Query("""
+        SELECT MAX(messageOrdinal) FROM reply_submissions
+        WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId
+            AND turnSequence = :turnSequence AND toolStepOrdinal = :toolStepOrdinal
+            AND toolCallOrdinal = :toolCallOrdinal
+    """)
+    suspend fun highestMessageOrdinalForCall(
+        sessionId: String,
+        executionId: String,
+        attemptId: String,
+        turnSequence: Long,
+        toolStepOrdinal: Int,
+        toolCallOrdinal: Int,
+    ): Int?
 
     @Query(
         """
@@ -266,7 +289,9 @@ interface ReplySubmissionDao {
             reply_deliveries.remoteMessageId AS remoteMessageId
         FROM reply_submissions
         INNER JOIN reply_deliveries ON reply_deliveries.messageId = reply_submissions.messageId
-        WHERE reply_submissions.sessionId = :sessionId AND reply_submissions.turnSequence > :boundaryExclusive
+        WHERE reply_submissions.sessionId = :sessionId
+            AND (reply_submissions.turnSequence > :boundaryExclusive OR
+                (reply_submissions.toolCallId LIKE 'manual:%' AND reply_submissions.acceptedAtEpochMillis > :checkpointCreatedAt))
             AND reply_deliveries.targetKind = 'PLATFORM'
             AND reply_deliveries.status IN ('UNKNOWN', 'SENDING')
         """,
@@ -274,6 +299,7 @@ interface ReplySubmissionDao {
     suspend fun externalEffectsAfter(
         sessionId: String,
         boundaryExclusive: Long,
+        checkpointCreatedAt: Long,
     ): List<RetirableReplyDelivery>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
@@ -312,11 +338,13 @@ interface ReplySubmissionDao {
         attemptId: String,
     ): List<ReplyDeliveryEntity>
 
+    /** The first Agent reply fixes its target. Manual replies have their own target. */
     @Query(
         """
         SELECT * FROM reply_submissions
         WHERE sessionId = :sessionId AND turnSequence = :turnSequence
             AND executionId = :executionId AND attemptId = :attemptId
+            AND toolCallId NOT LIKE 'manual:%'
         ORDER BY acceptedAtEpochMillis, messageOrdinal
         LIMIT 1
         """,
@@ -356,6 +384,27 @@ interface ReplySubmissionDao {
 
 @Dao
 interface ReplyDeliveryDao {
+    @Query("SELECT * FROM attachments WHERE messageId = :messageId")
+    suspend fun replyAttachments(messageId: String): List<AttachmentEntity>
+
+    @Query("""SELECT * FROM reply_deliveries WHERE pluginId = :plugin AND installationInstanceId = :instance
+        AND accountId = :account AND targetKind = 'PLATFORM' AND status = 'PENDING' AND targetKey NOT LIKE 'manual:%'""")
+    suspend fun pendingForPlatform(plugin: String, instance: String, account: String): List<ReplyDeliveryEntity>
+
+    @Query("UPDATE reply_deliveries SET status = 'CANCELLED', updatedAtEpochMillis = :now WHERE id = :id AND status = 'PENDING' AND targetKey NOT LIKE 'manual:%'")
+    suspend fun cancelAutomaticPending(id: String, now: Long): Int
+
+    @Query("""SELECT EXISTS(SELECT 1 FROM reply_deliveries d JOIN reply_submissions s ON s.messageId = d.messageId
+        WHERE s.sessionId = :session AND s.turnSequence = :turn AND d.targetKind = 'PLATFORM' AND d.status = 'DELIVERED')""")
+    suspend fun hasDeliveredPlatformForTurn(session: String, turn: Long): Boolean
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM reply_deliveries d JOIN reply_submissions s ON s.messageId = d.messageId
+        WHERE s.sessionId = :session AND s.turnSequence = :turn AND d.targetKind = 'PLATFORM'
+        AND d.status IN ('PENDING', 'SENDING'))
+    """)
+    suspend fun hasPendingPlatformForTurn(session: String, turn: Long): Boolean
+
     @Query(
         """
         SELECT delivery.remoteMessageId AS remoteMessageId,
@@ -367,7 +416,7 @@ interface ReplyDeliveryDao {
             AND delivery.status = 'DELIVERED'
             AND delivery.remoteMessageId IS NOT NULL
             AND LENGTH(TRIM(delivery.remoteMessageId)) > 0
-            AND messages.category = 'OUTBOX'
+            AND messages.category IN ('OUTBOX', 'PROJECTED_REPLY')
             AND delivery.pluginId = :pluginId
             AND delivery.installationInstanceId = :installationInstanceId
             AND delivery.channelId = :channelId
@@ -384,7 +433,7 @@ interface ReplyDeliveryDao {
                     AND candidate.status = 'DELIVERED'
                     AND candidate.remoteMessageId IS NOT NULL
                     AND LENGTH(TRIM(candidate.remoteMessageId)) > 0
-                    AND candidateMessage.category = 'OUTBOX'
+                    AND candidateMessage.category IN ('OUTBOX', 'PROJECTED_REPLY')
                     AND candidate.pluginId = :pluginId
                     AND candidate.installationInstanceId = :installationInstanceId
                     AND candidate.channelId = :channelId
@@ -414,13 +463,14 @@ interface ReplyDeliveryDao {
             messages.messageIndex AS messageIndex,
             messages.text AS text,
             messages.author AS author,
+            messages.normalizedMessageJson AS normalizedMessageJson,
             reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
             MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
         FROM reply_deliveries
         INNER JOIN reply_submissions ON reply_submissions.messageId = reply_deliveries.messageId
         INNER JOIN messages ON messages.id = reply_submissions.messageId
         WHERE reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
-            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND messages.category = 'OUTBOX' AND (LENGTH(TRIM(messages.text)) > 0 OR messages.normalizedMessageJson IS NOT NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM retired_reply_executions retired
                 WHERE retired.sessionId = reply_submissions.sessionId
@@ -440,6 +490,7 @@ interface ReplyDeliveryDao {
             messages.messageIndex AS messageIndex,
             messages.text AS text,
             messages.author AS author,
+            messages.normalizedMessageJson AS normalizedMessageJson,
             reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
             MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
         FROM reply_deliveries
@@ -447,7 +498,7 @@ interface ReplyDeliveryDao {
         INNER JOIN messages ON messages.id = reply_submissions.messageId
         WHERE reply_submissions.sessionId = :sessionId
             AND reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
-            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND messages.category = 'OUTBOX' AND (LENGTH(TRIM(messages.text)) > 0 OR messages.normalizedMessageJson IS NOT NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM retired_reply_executions retired
                 WHERE retired.sessionId = reply_submissions.sessionId
@@ -469,6 +520,7 @@ interface ReplyDeliveryDao {
             messages.messageIndex AS messageIndex,
             messages.text AS text,
             messages.author AS author,
+            messages.normalizedMessageJson AS normalizedMessageJson,
             reply_submissions.acceptedAtEpochMillis AS acceptedAtEpochMillis,
             MIN(reply_deliveries.updatedAtEpochMillis) AS deliveredAtEpochMillis
         FROM reply_deliveries
@@ -476,7 +528,7 @@ interface ReplyDeliveryDao {
         INNER JOIN messages ON messages.id = reply_submissions.messageId
         WHERE reply_submissions.sessionId = :sessionId AND reply_submissions.messageId = :messageId
             AND reply_deliveries.historyVisibilityGate = 1 AND reply_deliveries.status = 'DELIVERED'
-            AND messages.category = 'OUTBOX' AND LENGTH(TRIM(messages.text)) > 0
+            AND messages.category = 'OUTBOX' AND (LENGTH(TRIM(messages.text)) > 0 OR messages.normalizedMessageJson IS NOT NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM retired_reply_executions retired
                 WHERE retired.sessionId = reply_submissions.sessionId
@@ -636,8 +688,50 @@ interface ReplyDeliveryDao {
         now: Long,
     ): Int
 
-    @Query("UPDATE reply_deliveries SET status = 'PENDING', failureCode = NULL, remoteMessageId = NULL, updatedAtEpochMillis = :now WHERE id = :deliveryId AND messageId = :messageId AND status = 'FAILED'")
-    suspend fun retryConfirmedFailure(messageId: String, deliveryId: String, now: Long): Int
+    @Query("""
+        UPDATE reply_deliveries SET status = 'PENDING', failureCode = NULL, remoteMessageId = NULL,
+            targetMessageJson = :targetMessageJson, updatedAtEpochMillis = :now
+        WHERE id = :deliveryId AND messageId = :messageId AND status = 'FAILED'
+            AND failureCode IS :expectedFailureCode AND targetMessageJson IS :expectedTargetMessageJson
+    """)
+    suspend fun retryConfirmedFailure(
+        messageId: String,
+        deliveryId: String,
+        expectedFailureCode: String?,
+        expectedTargetMessageJson: String?,
+        targetMessageJson: String?,
+        now: Long,
+    ): Int
+
+    @Query("""
+        UPDATE reply_deliveries SET status = 'CANCELLED', updatedAtEpochMillis = :now
+        WHERE id = :deliveryId AND messageId = :messageId AND targetKind = 'PLATFORM'
+            AND targetKey LIKE 'manual:%' AND status = 'FAILED'
+            AND messageId IN (
+                SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId AND toolCallId LIKE 'manual:%'
+            )
+    """)
+    suspend fun dismissFailedManual(sessionId: String, messageId: String, deliveryId: String, now: Long): Int
+
+    @Query("""
+        UPDATE reply_deliveries SET historyVisibilityGate = 0,
+            status = CASE WHEN status IN ('PENDING', 'FAILED') THEN 'CANCELLED' ELSE status END,
+            updatedAtEpochMillis = CASE WHEN status IN ('PENDING', 'FAILED') THEN :now ELSE updatedAtEpochMillis END
+        WHERE targetKind = 'PLATFORM' AND targetKey LIKE 'manual:%'
+            AND messageId IN (
+                SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId AND toolCallId LIKE 'manual:%'
+                    AND acceptedAtEpochMillis > :checkpointCreatedAt
+            )
+    """)
+    suspend fun retireManualAfterCheckpoint(sessionId: String, checkpointCreatedAt: Long, now: Long): Int
+
+    @Query("""
+        SELECT DISTINCT s.messageId FROM reply_submissions s
+        INNER JOIN reply_deliveries d ON d.messageId = s.messageId
+        WHERE s.sessionId = :sessionId AND s.toolCallId LIKE 'manual:%'
+            AND d.targetKind = 'PLATFORM' AND d.targetKey LIKE 'manual:%' AND d.historyVisibilityGate = 0
+    """)
+    suspend fun retiredManualMessageIds(sessionId: String): List<String>
 
     @Query("UPDATE reply_deliveries SET status = 'CANCELLED', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId) AND status = 'PENDING'")
     suspend fun cancelPendingForSession(sessionId: String, now: Long): Int
@@ -645,7 +739,7 @@ interface ReplyDeliveryDao {
     @Query("UPDATE reply_deliveries SET status = 'UNKNOWN', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId) AND status = 'SENDING'")
     suspend fun markSendingUnknownForSession(sessionId: String, now: Long): Int
 
-    @Query("UPDATE reply_deliveries SET status = 'CANCELLED', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId) AND status = 'PENDING'")
+    @Query("UPDATE reply_deliveries SET status = 'CANCELLED', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId AND toolCallId NOT LIKE 'manual:%') AND status = 'PENDING'")
     suspend fun cancelPendingForAttempt(sessionId: String, executionId: String, attemptId: String, now: Long): Int
 
     @Query("UPDATE reply_deliveries SET status = 'UNKNOWN', updatedAtEpochMillis = :now WHERE messageId IN (SELECT messageId FROM reply_submissions WHERE sessionId = :sessionId AND executionId = :executionId AND attemptId = :attemptId) AND status = 'SENDING'")

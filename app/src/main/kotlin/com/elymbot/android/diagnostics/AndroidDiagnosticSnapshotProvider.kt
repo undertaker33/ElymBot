@@ -15,6 +15,7 @@ import com.elymbot.core.contract.AgentExecutionPhase
 import com.elymbot.core.contract.AgentExecutionSnapshot
 import com.elymbot.core.contract.ModelReference
 import com.elymbot.core.contract.PlatformRuntimePhase
+import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -138,6 +139,11 @@ internal fun projectDiagnosticSnapshot(
 
 private fun summarizePlatforms(state: PlatformRuntimeObservationSnapshot?): PlatformDiagnosticSummary {
     if (state == null || !state.restorationComplete) return unknownPlatformSummary()
+    val failureReasons = state.connections.asSequence()
+        .filter { it.availability == PlatformAvailability.Active && it.runtime?.phase == PlatformRuntimePhase.FAILED }
+        .mapNotNull { it.runtime?.failure?.reason }
+        .groupingBy { it }
+        .eachCount()
 
     var stopped = 0
     var connecting = 0
@@ -157,10 +163,10 @@ private fun summarizePlatforms(state: PlatformRuntimeObservationSnapshot?): Plat
                 PlatformRuntimePhase.STOPPING -> stopping += 1
                 PlatformRuntimePhase.CONNECTED -> connected += 1
                 PlatformRuntimePhase.FAILED -> failed += 1
-                null -> return unknownPlatformSummary()
+                null -> return unknownPlatformSummary(failureReasons)
             }
             PlatformAvailability.Restoring,
-            PlatformAvailability.Unavailable -> return unknownPlatformSummary()
+            PlatformAvailability.Unavailable -> return unknownPlatformSummary(failureReasons)
         }
     }
     return PlatformDiagnosticSummary(
@@ -170,16 +176,18 @@ private fun summarizePlatforms(state: PlatformRuntimeObservationSnapshot?): Plat
         connectedCount = connected,
         retryingCount = null,
         failedCount = failed,
+        failureReasons = failureReasons,
     )
 }
 
-private fun unknownPlatformSummary() = PlatformDiagnosticSummary(
+private fun unknownPlatformSummary(failureReasons: Map<PlatformRuntimeFailureReason, Int> = emptyMap()) = PlatformDiagnosticSummary(
     stoppedCount = null,
     connectingCount = null,
     stoppingCount = null,
     connectedCount = null,
     retryingCount = null,
     failedCount = null,
+    failureReasons = failureReasons,
 )
 
 private fun notificationPermissionCheck(

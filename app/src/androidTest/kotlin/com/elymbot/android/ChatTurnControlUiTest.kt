@@ -295,7 +295,7 @@ class ChatTurnControlUiTest {
             canAnswerAskUser = true,
         )
         compose.waitForIdle()
-        compose.onNodeWithText("Select output format").assertIsDisplayed()
+        compose.onNodeWithText("Select **output** format").assertIsDisplayed()
         compose.onNodeWithText("1. Table\n2. Bullets").assertIsDisplayed()
         compose.onNodeWithText(label(R.string.elym_chat_waiting_answer)).assertIsDisplayed()
         compose.onAllNodesWithText(label(R.string.elym_chat_typing)).assertCountEquals(0)
@@ -620,11 +620,11 @@ class ChatTurnControlUiTest {
         val input = description(R.string.elym_type_message)
         val stop = description(R.string.elym_stop)
 
-        compose.onNodeWithText("Paused assistant draft").assertIsDisplayed()
+        compose.onNodeWithText("Paused **assistant** draft").assertIsDisplayed()
         val timeline = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
         repeat(3) { timeline.performTouchInput { swipeDown() } }
         compose.waitForIdle()
-        compose.onAllNodesWithText("Paused assistant draft").assertCountEquals(0)
+        compose.onAllNodesWithText("Paused **assistant** draft").assertCountEquals(0)
 
         input.performTextInput("Switch to step two")
         input.performImeAction()

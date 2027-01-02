@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -39,6 +40,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
+import com.elymbot.core.contract.PlatformMessageScene
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
@@ -199,11 +201,15 @@ internal fun MessageBubble(
     onRetryDelivery: ((String) -> Unit)?,
     readOnlyExternal: Boolean = false,
     popIn: Boolean = false,
+    highlighted: Boolean = false,
+    highlightedRecordId: String? = null,
 ) {
     val reduced = LocalReducedMotion.current
     val density = LocalDensity.current
-    val onLeft = if (readOnlyExternal) !message.assistant else message.assistant
+    val manual = message.deliveryTargets.any { it.manual }
+    val onLeft = !manual && if (readOnlyExternal) !message.assistant else message.assistant
     val authorLabel = when {
+        manual -> stringResource(R.string.pc_manual)
         readOnlyExternal -> if (!message.assistant) message.author?.takeIf { it.isNotBlank() } else null
         message.assistant -> message.author ?: persona
         else -> null
@@ -286,13 +292,49 @@ internal fun MessageBubble(
         }
         Column(
             Modifier.widthIn(max = 345.dp)
+                .then(if (highlighted) Modifier.testTag("chat_anchor_highlighted_${message.id}") else Modifier)
                 .background(if (onLeft) SurfaceColor else Soft, shape)
-                .then(if (onLeft) Modifier.border(1.dp, Line, shape) else Modifier)
+                .then(
+                    when {
+                        highlighted -> Modifier.border(2.dp, Accent, shape)
+                        onLeft -> Modifier.border(1.dp, Line, shape)
+                        else -> Modifier
+                    },
+                )
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
-            message.image?.let { Photo(it, Modifier.widthIn(max = 210.dp).heightIn(max = 175.dp).clip(RoundedCornerShape(10.dp))) }
-            if (message.text.isNotEmpty()) ChatMessageBody(message.text)
-            else if (message.status == MessageStatus.Waiting) {
+            if (highlighted) {
+                Text(
+                    text = stringResource(R.string.ms_original_message_tag),
+                    color = Accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            }
+            val displayParts = resolveChatDisplayParts(message)
+            val reference = message.reference
+            if (reference != null) {
+                ChatReferencePreview(
+                    reference = reference,
+                    onLeft = onLeft,
+                )
+                if (displayParts.isNotEmpty() || message.status == MessageStatus.Waiting) {
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+            if (displayParts.isNotEmpty()) {
+                displayParts.forEachIndexed { index, part ->
+                    if (index > 0) Spacer(Modifier.height(8.dp))
+                    ChatDisplayPartItem(
+                        part = part,
+                        onLeft = onLeft,
+                        modifier = if (part is ChatDisplayPart.Attachment && highlightedRecordId != null && part.recordId == highlightedRecordId) {
+                            Modifier.testTag("chat_anchor_attachment_$highlightedRecordId").border(2.dp, Accent, RoundedCornerShape(12.dp))
+                        } else Modifier,
+                    )
+                }
+            } else if (message.status == MessageStatus.Waiting) {
                 WaitingDots(Modifier.semanticsLabel(stringResource(R.string.elym_waiting)))
             }
             MessageDeliveryStatusIndicator(
@@ -312,7 +354,7 @@ internal fun MessageBubble(
 }
 
 @Composable
-private fun ChatMessageBody(source: String) {
+internal fun ChatMessageBody(source: String) {
     val context = LocalContext.current
     val label = stringResource(R.string.elym_chat_copy_original)
     SelectionContainer(
@@ -338,11 +380,8 @@ private fun deliveryStatusLabelRes(status: ChatDeliveryStatus): Int? = when (sta
 }
 
 @Composable
-private fun deliveryTargetPlatformLabel(channelId: String?): String = when {
-    channelId == null -> stringResource(R.string.elym_reply_target_app)
-    channelId.equals("qq", ignoreCase = true) -> stringResource(R.string.elym_plugin_qq)
-    else -> stringResource(R.string.elym_platform)
-}
+private fun deliveryTargetPlatformLabel(channelId: String?, scene: PlatformMessageScene): String =
+    if (channelId == null) stringResource(R.string.elym_reply_target_app) else replyDestination(channelId, scene)
 
 private fun deliveryPrimaryStatus(targets: List<ChatDeliveryTarget>): ChatDeliveryStatus = when {
     targets.any { it.status == ChatDeliveryStatus.Failed } -> ChatDeliveryStatus.Failed
@@ -394,7 +433,7 @@ private fun MessageDeliveryStatusIndicator(
     val primaryTarget = visibleTargets.firstOrNull { it.status == primaryStatus } ?: visibleTargets.first()
     val summaryLabel = stringResource(
         R.string.elym_reply_target_status,
-        deliveryTargetPlatformLabel(primaryTarget.channelId),
+        deliveryTargetPlatformLabel(primaryTarget.channelId, primaryTarget.scene),
         primaryStatusLabel,
     )
 
@@ -417,7 +456,7 @@ private fun MessageDeliveryStatusIndicator(
             maxWidth = 220.dp,
         ) {
             visibleTargets.forEach { target ->
-                val platformLabel = deliveryTargetPlatformLabel(target.channelId)
+                val platformLabel = deliveryTargetPlatformLabel(target.channelId, target.scene)
                 val statusLabel = deliveryStatusLabelRes(target.status)?.let { stringResource(it) }.orEmpty()
                 Row(
                     modifier = Modifier
@@ -432,10 +471,8 @@ private fun MessageDeliveryStatusIndicator(
                         color = if (target.status == ChatDeliveryStatus.Failed) Danger else Ink,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                    if (target.status == ChatDeliveryStatus.Failed && onRetryDelivery != null) {
+                    if (target.status == ChatDeliveryStatus.Failed && (!target.manual || target.retryable) && onRetryDelivery != null) {
                         Text(
                             stringResource(R.string.elym_retry),
                             modifier = Modifier
@@ -464,20 +501,21 @@ private fun MessageDeliveryStatusIndicator(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ReplyDeliveryStatusLine(
     channelId: String?,
-    @Suppress("UNUSED_PARAMETER") conversationId: String?,
     status: ChatDeliveryStatus,
     modifier: Modifier = Modifier,
+    scene: PlatformMessageScene = PlatformMessageScene.UNSPECIFIED,
     onRetry: (() -> Unit)? = null,
+    onRemove: (() -> Unit)? = null,
 ) {
     val statusLabel = deliveryStatusLabelRes(status) ?: return
-    val target = deliveryTargetPlatformLabel(channelId)
-    Row(modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    val target = deliveryTargetPlatformLabel(channelId, scene)
+    FlowRow(modifier.padding(horizontal = 4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         Text(
             stringResource(R.string.elym_reply_target_status, target, stringResource(statusLabel)),
-            Modifier.weight(1f, fill = false),
             color = if (status == ChatDeliveryStatus.Failed) Danger else Muted,
             fontSize = 12.sp,
         )
@@ -486,6 +524,12 @@ internal fun ReplyDeliveryStatusLine(
                 onClick = onRetry,
                 modifier = Modifier.semanticsLabel(stringResource(R.string.elym_reply_retry_target, target)),
             ) { Text(stringResource(R.string.elym_retry)) }
+        }
+        if (onRemove != null && status == ChatDeliveryStatus.Failed) {
+            TextButton(
+                onClick = onRemove,
+                modifier = Modifier.semanticsLabel(stringResource(R.string.mr_remove_target, target)),
+            ) { Text(stringResource(R.string.mr_remove)) }
         }
     }
 }

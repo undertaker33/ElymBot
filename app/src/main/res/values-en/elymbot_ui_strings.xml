@@ -22,7 +22,7 @@
     <string name="elym_command_compact_failed_commit">Saving the compacted summary failed.</string>
     <string name="elym_command_compact_cancelled">Compaction stopped.</string>
     <string name="elym_command_status_phase_compacting">Compacting</string>
-    <string name="elym_command_help_qq">QQ plugin admin commands (available only to QQ-side admins):\n/op &lt;QQ ID&gt;: Add an admin.\n/deop &lt;QQ ID&gt;: Remove an admin.\n/wl &lt;target&gt;: Add an allowlist entry (QQ ID, group ID, or groupID_memberID).\n/dwl &lt;target&gt;: Remove an allowlist entry.</string>
+    <string name="elym_command_help_qq">napcatqq plugin admin commands (available only to QQ-side admins):\n/op &lt;QQ ID&gt;: Add an admin.\n/deop &lt;QQ ID&gt;: Remove an admin.\n/wl &lt;target&gt;: Add an allowlist entry (QQ ID, group ID, or groupID_memberID).\n/dwl &lt;target&gt;: Remove an allowlist entry.</string>
     <string name="elym_command_status">Status</string>
     <string name="elym_command_status_report">Run status: %1$s\nText model: %2$s\nPersona: %3$s\nContext estimate: %4$s\nCompaction: %5$s\nSummary coverage: %6$s\nCurrent checkpoint: %7$s</string>
     <string name="elym_command_status_phase_idle">Idle</string>

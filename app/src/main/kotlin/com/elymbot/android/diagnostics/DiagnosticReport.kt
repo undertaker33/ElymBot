@@ -1,6 +1,7 @@
 package com.elymbot.android.diagnostics
 
 import com.elymbot.android.runtime.background.BackgroundSettingsAction
+import com.elymbot.core.contract.PlatformRuntimeFailureReason
 
 internal enum class DiagnosticCheckId {
     NOTIFICATION_PERMISSION,
@@ -57,6 +58,8 @@ internal data class PlatformDiagnosticSummary(
     /** The platform contract has no RETRYING phase; a retryable failure is not a retry in progress. */
     val retryingCount: Int?,
     val failedCount: Int?,
+    /** Counts only host-defined failure reasons, without account or payload data. */
+    val failureReasons: Map<PlatformRuntimeFailureReason, Int> = emptyMap(),
 )
 
 internal data class CacheDiagnosticSummary(
@@ -162,6 +165,9 @@ internal object DiagnosticReportBuilder {
         appendLine()
         appendLine("## 平台状态")
         appendLine("- 已连接 ${snapshot.platforms.connectedCount.reportValue()}，连接中 ${snapshot.platforms.connectingCount.reportValue()}，停止中 ${snapshot.platforms.stoppingCount.reportValue()}，重试中 ${snapshot.platforms.retryingCount.reportValue()}，已停止 ${snapshot.platforms.stoppedCount.reportValue()}，失败 ${snapshot.platforms.failedCount.reportValue()}")
+        if (snapshot.platforms.failureReasons.isNotEmpty()) {
+            appendLine("- 失败类型：${snapshot.platforms.failureReasons.entries.sortedBy { it.key.name }.joinToString { "${it.key.name}=${it.value}" }}")
+        }
         appendLine()
         appendLine("## 缓存状态")
         appendLine("- 可回收 ${snapshot.cache.reclaimableBytes.reportValue()} bytes，受保护 ${snapshot.cache.protectedBytes.reportValue()} bytes，近期崩溃记录 ${snapshot.cache.recentCrashCount.reportValue()}")
@@ -200,6 +206,9 @@ internal object DiagnosticReportBuilder {
         }
         appendLine("会话：idle=${snapshot.sessions.idleCount.modelValue()}, running=${snapshot.sessions.runningCount.modelValue()}, paused=${snapshot.sessions.pausedCount.modelValue()}, waiting=${snapshot.sessions.waitingForAnswerCount.modelValue()}, failed=${snapshot.sessions.failedCount.modelValue()}, queued=${snapshot.sessions.queuedInputCount.modelValue()}")
         appendLine("平台：connected=${snapshot.platforms.connectedCount.modelValue()}, connecting=${snapshot.platforms.connectingCount.modelValue()}, stopping=${snapshot.platforms.stoppingCount.modelValue()}, retrying=${snapshot.platforms.retryingCount.modelValue()}, stopped=${snapshot.platforms.stoppedCount.modelValue()}, failed=${snapshot.platforms.failedCount.modelValue()}")
+        if (snapshot.platforms.failureReasons.isNotEmpty()) {
+            appendLine("平台失败类型：${snapshot.platforms.failureReasons.entries.sortedBy { it.key.name }.joinToString { "${it.key.name}=${it.value}" }}")
+        }
         appendLine("缓存：reclaimable=${snapshot.cache.reclaimableBytes.modelValue()} bytes, protected=${snapshot.cache.protectedBytes.modelValue()} bytes, recent crashes=${snapshot.cache.recentCrashCount.modelValue()}")
         if (!symptom.isNullOrBlank()) {
             appendLine("用户自愿提供的现象：")
@@ -222,6 +231,9 @@ internal object DiagnosticReportBuilder {
         }
         appendLine("- Sessions: idle=${snapshot.sessions.idleCount.modelValue()}, running=${snapshot.sessions.runningCount.modelValue()}, paused=${snapshot.sessions.pausedCount.modelValue()}, waiting=${snapshot.sessions.waitingForAnswerCount.modelValue()}, failed=${snapshot.sessions.failedCount.modelValue()}, queued=${snapshot.sessions.queuedInputCount.modelValue()}")
         appendLine("- Platforms: connected=${snapshot.platforms.connectedCount.modelValue()}, connecting=${snapshot.platforms.connectingCount.modelValue()}, stopping=${snapshot.platforms.stoppingCount.modelValue()}, retrying=${snapshot.platforms.retryingCount.modelValue()}, stopped=${snapshot.platforms.stoppedCount.modelValue()}, failed=${snapshot.platforms.failedCount.modelValue()}")
+        if (snapshot.platforms.failureReasons.isNotEmpty()) {
+            appendLine("- Platform failure types: ${snapshot.platforms.failureReasons.entries.sortedBy { it.key.name }.joinToString { "${it.key.name}=${it.value}" }}")
+        }
         appendLine("- Cache: reclaimable=${snapshot.cache.reclaimableBytes.modelValue()} bytes, protected=${snapshot.cache.protectedBytes.modelValue()} bytes, recent crashes=${snapshot.cache.recentCrashCount.modelValue()}")
         if (!symptom.isNullOrBlank()) {
             appendLine()

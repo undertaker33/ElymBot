@@ -430,6 +430,11 @@ class ScheduledTasksHandleTest {
         val repository = InMemoryScheduledTaskRepository()
         val handle = handle(repository)
         val source = handle.toolSources.single()
+        assertEquals("elymbot.scheduled-tasks", source.definition.id)
+        assertEquals(source.definition.id, handle.toolDeclarations.single().toolId)
+        assertEquals(com.elymbot.core.contract.PluginToolAccess.TASK_MANAGEMENT, handle.toolDeclarations.single().access)
+        var timeAwarenessEnabled = true
+        var disabledStep = 0
         val appRoute = MessageRoute("app", "main", actorId = "local-user")
         val observedOrigins = mutableListOf<String>()
         val toolAccessPolicy = object : ToolAccessPolicy {
@@ -437,6 +442,7 @@ class ScheduledTasksHandleTest {
                 ToolRegistrationOwner.Host -> true
                 is ToolRegistrationOwner.Plugin ->
                     owner.installation == identity &&
+                        handle.toolDeclarations.any { it.toolId == source.definition.id && it.access == com.elymbot.core.contract.PluginToolAccess.TASK_MANAGEMENT } &&
                         context.scope == ToolScope.MAIN_SESSION &&
                         context.sessionId == "main" &&
                         context.inputMessage?.origin == appRoute &&
@@ -451,7 +457,7 @@ class ScheduledTasksHandleTest {
                 if (owner is ToolRegistrationOwner.Plugin) {
                     observedOrigins += context.scheduledTaskManagementOrigin?.name ?: "missing"
                 }
-                return allowed(owner, context)
+                return allowed(owner, context) && (owner == ToolRegistrationOwner.Host || timeAwarenessEnabled)
             }
 
             override suspend fun authorize(
@@ -461,6 +467,9 @@ class ScheduledTasksHandleTest {
             ): ToolAccessDecision {
                 if (owner is ToolRegistrationOwner.Plugin) {
                     observedOrigins += context.scheduledTaskManagementOrigin?.name ?: "missing"
+                }
+                if (owner is ToolRegistrationOwner.Plugin && allowed(owner, context) && !timeAwarenessEnabled) {
+                    return ToolAccessDecision.Rejected(ToolAccessDenial.PRECONDITION_MISSING)
                 }
                 return if (allowed(owner, context)) {
                     ToolAccessDecision.Allowed
@@ -494,7 +503,21 @@ class ScheduledTasksHandleTest {
             )
 
             override suspend fun complete(request: ModelRequest): ModelResponse {
-                val step = modelCallIndex++ % 6
+                if (!timeAwarenessEnabled) {
+                    return when (disabledStep++) {
+                        0 -> {
+                            assertTrue(request.tools.none { it.name == "ScheduledTasks" })
+                            toolResponse("disabled-query", "ToolQuery", """{"toolName":"ScheduledTasks"}""")
+                        }
+                        1 -> {
+                            assertTrue(toolResultText(request, "disabled-query").contains("precondition_missing"))
+                            assertTrue(request.tools.none { it.name == "ScheduledTasks" })
+                            ModelResponse(text = "", finishReason = ModelFinishReason.STOP)
+                        }
+                        else -> error("Unexpected disabled-tool model request")
+                    }
+                }
+                val step = modelCallIndex++ % 7
                 return when (step) {
                     0 -> {
                         assertTrue(request.tools.any { it.name == "ToolQuery" })
@@ -538,13 +561,20 @@ class ScheduledTasksHandleTest {
                         val result = Json.parseToJsonElement(toolResultText(request, "create-call")).jsonObject
                         assertEquals("SAVED", result.getValue("status").jsonPrimitive.content)
                         val task = result.getValue("task").jsonObject
-                        assertEquals("Created through Core", task.getValue("title").jsonPrimitive.content)
+                        assertEquals(if (savedTaskIds.isEmpty()) "Created through Core" else "Updated through Core",
+                            task.getValue("title").jsonPrimitive.content)
                         val taskId = task.getValue("id").jsonPrimitive.content
                         if (savedTaskIds.isEmpty()) {
                             savedTaskIds += taskId
                         } else {
                             assertEquals("The replay must return the original task ID", savedTaskIds.single(), taskId)
                         }
+                        toolResponse("update-call", "ScheduledTasks", """{"action":"update","taskId":"$taskId","expectedRevision":1,"title":"Updated through Core","prompt":"Updated task","startLocalDateTime":"2026-11-24T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"}}""")
+                    }
+                    5 -> {
+                        val result = Json.parseToJsonElement(toolResultText(request, "update-call")).jsonObject
+                        assertEquals("SAVED", result.getValue("status").jsonPrimitive.content)
+                        assertEquals("Updated through Core", result.getValue("task").jsonObject.getValue("title").jsonPrimitive.content)
                         toolResponse(
                             "reply-call",
                             "reply",
@@ -614,9 +644,13 @@ class ScheduledTasksHandleTest {
         runTurn()
 
         assertEquals("The same Core tool call must replay without mutating stored task state", savedState, repository.snapshot())
-        assertEquals(2, modelCallIndex / 6)
+        assertEquals(2, modelCallIndex / 7)
         assertTrue(observedOrigins.isNotEmpty())
         assertTrue(observedOrigins.all { it == ScheduledTaskManagementOrigin.APP_MAIN.name })
+        timeAwarenessEnabled = false
+        runTurn()
+        assertEquals(2, disabledStep)
+        assertEquals(savedState, repository.snapshot())
     }
 
     @Test
@@ -717,6 +751,38 @@ class ScheduledTasksHandleTest {
         executionId = executionId,
     )
 
+    @Test
+    fun grantProvenanceIsStampedByCallerAndCannotBeSuppliedByModel() = runBlocking {
+        val repository = InMemoryScheduledTaskRepository()
+        val handle = handle(repository)
+        val platform = ToolInstallationIdentity("platform", "platform-install")
+        val forged = com.elymbot.core.contract.ScheduledTaskToolGrant(platform, "send", "bot",
+            com.elymbot.core.contract.ScheduledTaskGrantOrigin.APP_MAIN)
+        val draft = draft("Review").copy(grants = listOf(forged))
+        val owner = boundOwnerAccess()
+        val confirmation = handle.requestAction(owner, "owner-create", ScheduledTaskAction.Create(draft)) as ScheduledTaskActionResult.ConfirmationRequired
+        val proposed = (confirmation.requestedAction as ScheduledTaskAction.Create).draft.grants.single()
+        assertEquals(com.elymbot.core.contract.ScheduledTaskGrantOrigin.BOUND_OWNER_PLATFORM_PRIVATE, proposed.authorizationOrigin)
+        assertEquals(owner.authorizationRoute, proposed.authorizationRoute)
+        val wrongRoute = owner.copy(authorizationRoute = owner.authorizationRoute?.copy(actorId = "other"))
+        val denied = handle.confirmAction(wrongRoute, confirmation.confirmationId, confirmation.initiatingExecutionId, true)
+        assertEquals(ScheduledTaskRejection.UNAUTHORIZED, (denied as ScheduledTaskActionResult.Rejected).reason)
+        val saved = handle.confirmAction(owner, confirmation.confirmationId, confirmation.initiatingExecutionId, true) as ScheduledTaskActionResult.Saved
+        assertEquals(proposed, saved.task.grants.single())
+        val panel = handle.requestAction(uiAccess(), "panel-create", ScheduledTaskAction.Create(
+            draft.copy(grants = listOf(proposed)))) as ScheduledTaskActionResult.Saved
+        assertEquals(com.elymbot.core.contract.ScheduledTaskGrantOrigin.APP_MAIN, panel.task.grants.single().authorizationOrigin)
+        assertNull(panel.task.grants.single().authorizationRoute)
+        val automatic = handle.requestAction(owner.copy(origin = ScheduledTaskAccessOrigin.OTHER), "auto-create", ScheduledTaskAction.Create(draft))
+        assertEquals(ScheduledTaskRejection.UNAUTHORIZED, (automatic as ScheduledTaskActionResult.Rejected).reason)
+        val forgedCall = handle.toolSources.single().execute(
+            ModelToolCall("forged", "ScheduledTasks", """{"action":"create","title":"Review","prompt":"Review","startLocalDateTime":"2026-11-23T11:00","timeZoneId":"UTC","repeatRule":{"kind":"ONCE"},"grants":[{"identity":{"pluginId":"platform","instanceId":"platform-install"},"toolId":"send","accountId":"bot","authorizationOrigin":"APP_MAIN"}]}"""),
+            toolContext("app", "local-user"), {},
+        )
+        assertEquals(ToolResultStatus.REJECTED, forgedCall.status)
+        assertTrue(forgedCall.content.contains("supplied by the host"))
+    }
+
     private fun boundOwnerAccess(executionId: String = "execution-1") = ScheduledTaskAccessContext(
         origin = ScheduledTaskAccessOrigin.BOUND_OWNER_QQ_PRIVATE,
         sessionId = "main",
@@ -724,6 +790,8 @@ class ScheduledTasksHandleTest {
         sessionScope = ToolScope.MAIN_SESSION,
         installationIdentity = identity,
         executionId = executionId,
+        authorizationRoute = MessageRoute("qq", "private", "bot", "owner", ToolInstallationIdentity("qq", "qq-install"),
+            com.elymbot.core.contract.PlatformMessageScene.PRIVATE),
     )
 
     private fun toolContext(

@@ -1,0 +1,12 @@
+<resources>
+    <string name="pc_title">%1$s configuration</string>
+    <string name="pc_platform_tools">Platform tool permissions</string>
+    <string name="pc_platform_plugins">Platform plugins</string>
+    <string name="pc_grant">Tool access</string>
+    <string name="pc_missing_key">Missing key</string>
+    <string name="pc_set_key">Set key</string>
+    <string name="pc_replace_key">Replace key</string>
+    <string name="pc_failed">Could not save settings</string>
+    <string name="pc_separator">,\u0020</string>
+    <string name="pc_api_key">API Key</string>
+</resources>

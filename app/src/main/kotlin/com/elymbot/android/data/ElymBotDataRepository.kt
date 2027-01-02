@@ -48,6 +48,9 @@ class ElymBotDataRepository internal constructor(
         sessionSuspended = { continuationStore.summary(it) != null },
         trustedDataDirectory = context.applicationContext.applicationInfo.dataDir?.let(::File),
     )
+    internal val materialArchive: SessionMaterialArchive by lazy {
+        SessionMaterialArchive(appContext, historyStore, assets, toolResultFileStore, database)
+    }
     @Volatile private var initialized = false
 
     suspend fun initialize() {
@@ -208,7 +211,10 @@ class ElymBotDataRepository internal constructor(
         withContext(NonCancellable) {
             val current = database.conversationDao().get(sessionId)
                 ?.takeIf { it.historyRestoreCheckpointId == checkpointId } ?: return@withContext emptySet()
-            val (checkpoint, removed) = historyStore.restoreCheckpoint(sessionId, checkpointId)
+            val (checkpoint, removed) = withHistoryProjectionLock(sessionId) {
+                val excluded = database.replyDeliveryDao().retiredManualMessageIds(sessionId).toSet()
+                historyStore.restoreCheckpoint(sessionId, checkpointId, excluded)
+            }
             val retainedReferences = historyStore.messages(sessionId).asSequence()
                 .flatMap { TOOL_RESULT_REFERENCE.findAll(it.text) }
                 .map { it.value }
@@ -307,6 +313,9 @@ class ElymBotDataRepository internal constructor(
                 continue
             }
             val createdAt = acceptedControl?.createdAtEpochMillis ?: projectedInputTime(message, turn)
+            val visibilityScopeId = if (message.role == MESSAGE_ROLE_USER && acceptedControl == null) {
+                database.platformRouteDao().getTriggeredInboundForTurn(message.sessionId, message.turnSequence)?.visibilityScopeId
+            } else null
             val projectionLeases = item.attachments.map { attachment ->
                 assets.retainReferenceLease(attachment.privatePath)
             }
@@ -318,6 +327,7 @@ class ElymBotDataRepository internal constructor(
                     messageIndex = message.messageIndex,
                     role = message.role,
                     text = message.text,
+                    normalizedMessageJson = message.normalizedMessageJson,
                     category = when {
                         acceptedControl != null -> MESSAGE_CATEGORY_HISTORY
                         message.scheduledTaskId != null -> MESSAGE_CATEGORY_SCHEDULED_TASK
@@ -328,6 +338,7 @@ class ElymBotDataRepository internal constructor(
                     status = message.status,
                     author = message.author,
                     scheduledTaskId = message.scheduledTaskId,
+                    visibilityScopeId = visibilityScopeId,
                     attachments = item.attachments.map { attachment ->
                         SessionHistoryAttachment(
                             id = attachment.id,
@@ -486,6 +497,20 @@ class ElymBotDataRepository internal constructor(
             null
         }
         val isScheduledResult = scheduledRun?.origin == ScheduledTaskRunOrigin.SCHEDULED.name
+        val publicScope = database.platformRouteDao().getTriggeredInboundForTurn(delivered.sessionId, delivered.turnSequence)
+            ?.takeIf { inbound ->
+                database.replyDeliveryDao().forMessage(delivered.messageId).any { delivery ->
+                    delivery.status == "DELIVERED" && delivery.targetKind == "PLATFORM" &&
+                        delivery.pluginId == inbound.pluginId && delivery.installationInstanceId == inbound.installationInstanceId &&
+                        delivery.channelId == inbound.channelId && delivery.accountId == inbound.accountId &&
+                        delivery.conversationId == inbound.targetConversationId
+                }
+            }?.visibilityScopeId
+        // Reply attachments retain the original segment index in their IDs. Preserve
+        // those IDs when projecting so mixed replies can be reconstructed in order.
+        val attachments = database.replyDeliveryDao().replyAttachments(delivered.messageId)
+            .sortedBy { it.id.substringAfterLast(':').toIntOrNull() ?: Int.MAX_VALUE }
+            .map { SessionHistoryAttachment(it.id, it.privatePath, it.mediaType, it.byteSize) }
         val projected = SessionHistoryMessage(
             id = delivered.messageId,
             sessionId = delivered.sessionId,
@@ -499,6 +524,9 @@ class ElymBotDataRepository internal constructor(
             author = delivered.author,
             historyVisible = true,
             displayedAtEpochMillis = delivered.deliveredAtEpochMillis,
+            visibilityScopeId = publicScope,
+            attachments = attachments,
+            normalizedMessageJson = delivered.normalizedMessageJson,
         )
         val current = historyStore.message(sessionId, messageId)
         withContext(NonCancellable) {

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="media_space_title">Media space</string>
+    <string name="media_space_not_selected">Not selected</string>
+    <string name="media_space_status_available">Available</string>
+    <string name="media_space_status_unavailable">Unavailable</string>
+    <string name="media_space_status_available_named">Available · %1$s</string>
+    <string name="media_space_status_unavailable_named">Unavailable · %1$s</string>
+    <string name="media_space_updating">Updating…</string>
+    <string name="media_space_selected_directory">Selected folder</string>
+    <string name="media_space_change_directory">Change folder</string>
+    <string name="media_space_revoke_access">Revoke access</string>
+    <string name="media_space_unavailable_badge">Media space unavailable</string>
+    <string name="media_space_picker_unavailable">Could not open system folder picker</string>
+    <string name="media_space_update_failed">Could not authorize selected folder</string>
+    <string name="media_space_clear_failed">Could not revoke folder access</string>
+</resources>

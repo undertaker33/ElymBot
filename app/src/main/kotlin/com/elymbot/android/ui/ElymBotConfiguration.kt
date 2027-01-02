@@ -1,6 +1,8 @@
 package com.elymbot.android.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.verticalScroll
@@ -38,13 +40,19 @@ internal fun ConfigurationPage(
     category: ConfigurationCategory,
     onCategoryChange: (ConfigurationCategory) -> Unit,
     onBack: (() -> Unit)? = null,
+    sessionId: String? = null,
+    installed: List<InstalledPluginSummary> = emptyList(),
+    platformConnections: List<PlatformConnectionState> = emptyList(),
+    onConfigure: (InstalledPluginSummary) -> Unit = {},
+    onPlatformTools: () -> Unit = {},
 ) {
+    val toolScroll = rememberScrollState()
     val modelScroll = rememberScrollState()
     val contextScroll = rememberScrollState()
     val pageScroll = when (category) {
         ConfigurationCategory.Models -> modelScroll
         ConfigurationCategory.Context -> contextScroll
-        ConfigurationCategory.Tools -> null
+        ConfigurationCategory.Tools -> toolScroll
     }
     var savingTimeAwareness by remember(model) { mutableStateOf(false) }
     PrimaryPage(
@@ -112,8 +120,36 @@ internal fun ConfigurationPage(
                     }
                 }
             }
-            ConfigurationCategory.Tools -> Box(Modifier.padding(clearance)) {
-                EmptyMessage(emptyLabel, R.drawable.elym_box)
+            ConfigurationCategory.Tools -> Column(
+                Modifier.fillMaxWidth().verticalScroll(toolScroll).padding(horizontal = 18.dp)
+                    .padding(top = clearance.calculateTopPadding(), bottom = clearance.calculateBottomPadding() + 12.dp),
+            ) {
+                val configs = installed.mapNotNull { plugin ->
+                    if (!plugin.enabled || plugin.cleanupPending || plugin.availability != PluginRuntimeAvailability.Active) return@mapNotNull null
+                    val config = key(plugin.pluginId) { pluginConfigurationState(model, sessionId, plugin.pluginId) }
+                        ?: return@mapNotNull null
+                    val title = config.configurationTitle()
+                    val subtitle = config.configurationSummary()
+                    if (query.matchesPageSearch(title, subtitle, plugin.pluginId)) Triple(plugin, title, subtitle) else null
+                }
+                val platformTitle = stringResource(R.string.pc_platform_tools)
+                val qqName = stringResource(R.string.pa_qq)
+                val qq = platformConnections.firstOrNull { it.pluginId == QqPluginId && it.availability != PlatformAvailability.NotInstalled }
+                    ?.takeIf { query.matchesPageSearch(platformTitle, qqName) }
+                if (configs.isNotEmpty()) Section(stringResource(R.string.elym_config_tools)) {
+                    configs.forEachIndexed { index, (plugin, title, subtitle) ->
+                        if (index > 0) HorizontalDivider(color = Line)
+                        ListRow(title, R.drawable.elym_plugin, { onConfigure(plugin) }, subtitle = subtitle, enabled = current)
+                    }
+                }
+                if (qq != null) Section(platformTitle) {
+                    ListRow(
+                        qqName, R.drawable.elym_lock, onPlatformTools,
+                        enabled = current && qq.enabled && qq.availability == PlatformAvailability.Active,
+                        badge = if (!qq.enabled) stringResource(R.string.tp_disabled) else null,
+                    )
+                }
+                if (configs.isEmpty() && qq == null) EmptyMessage(emptyLabel, R.drawable.elym_box)
             }
         }
     }

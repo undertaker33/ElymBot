@@ -1,6 +1,13 @@
 package com.elymbot.android.plugins.tasks
 
 import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.ScheduledTaskActionReceipt
+import com.elymbot.core.contract.ScheduledTaskMonitor
+import com.elymbot.core.contract.ScheduledTaskState
+import com.elymbot.core.contract.ScheduledTaskTarget
+import com.elymbot.core.contract.ScheduledTaskToolGrant
+import com.elymbot.core.contract.ScheduledTaskGrantOrigin
+import com.elymbot.core.contract.PlatformMessageScene
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -36,6 +43,10 @@ internal data class TaskDraft(
     val timeZoneId: String,
     val repeatRule: TaskRepeatRule,
     val endCondition: TaskEndCondition,
+    val target: ScheduledTaskTarget? = null,
+    val monitor: ScheduledTaskMonitor? = null,
+    val grants: List<ScheduledTaskToolGrant> = emptyList(),
+    val agentCompletionCondition: String? = null,
 )
 
 internal enum class TaskCreationSource {
@@ -57,6 +68,18 @@ internal data class TaskRecord(
     val creationSource: TaskCreationSource,
     val createdAt: Instant,
     val updatedAt: Instant,
+    val state: ScheduledTaskState = if (enabled) ScheduledTaskState.RUNNING else ScheduledTaskState.PAUSED,
+    val completedAt: Instant? = null,
+    val completionReason: String? = null,
+    val target: ScheduledTaskTarget? = null,
+    val monitor: ScheduledTaskMonitor? = null,
+    val grants: List<ScheduledTaskToolGrant> = emptyList(),
+    val monitorInitialized: Boolean = false,
+    val monitorCursor: String? = null,
+    val acceptedCount: Int = 0,
+    val agentCompletionCondition: String? = null,
+    val lastCheckedAt: Instant? = null,
+    val dependencyReason: String? = null,
 )
 
 internal enum class TaskRunOrigin {
@@ -97,6 +120,10 @@ internal data class TaskRunRecord(
     val status: TaskRunStatus,
     val updatedAt: Instant,
     val failureKind: TaskRunFailureKind? = null,
+    val contentId: String? = null,
+    val target: ScheduledTaskTarget? = null,
+    val actionReceipts: List<ScheduledTaskActionReceipt> = emptyList(),
+    val retryActionIds: Set<String>? = null,
 )
 
 internal enum class MutationResultKind {
@@ -104,6 +131,7 @@ internal enum class MutationResultKind {
     UPDATED,
     PAUSED,
     RESUMED,
+    COMPLETED,
     DELETED,
     RUN_QUEUED,
 }
@@ -143,4 +171,25 @@ internal data class TaskRunRequest(
     val timeZoneId: String,
     val origin: TaskRunOrigin,
     val installationIdentity: ToolInstallationIdentity,
+    val target: ScheduledTaskTarget? = null,
+    val monitor: ScheduledTaskMonitor? = null,
+    val grants: List<ScheduledTaskToolGrant> = emptyList(),
+    val contentId: String? = null,
+    val retryActionIds: Set<String>? = null,
 )
+
+/** Legacy grants without provenance require a new user authorization. */
+internal fun TaskRecord.hasGrantProvenance(): Boolean {
+    fun valid(grant: ScheduledTaskToolGrant): Boolean = when (grant.authorizationOrigin) {
+        ScheduledTaskGrantOrigin.APP_MAIN -> grant.authorizationRoute == null
+        ScheduledTaskGrantOrigin.BOUND_OWNER_PLATFORM_PRIVATE -> grant.authorizationRoute?.let {
+            it.scene == PlatformMessageScene.PRIVATE && it.installationIdentity != null &&
+                !it.accountId.isNullOrBlank() && !it.actorId.isNullOrBlank()
+        } == true
+        null -> false
+    }
+    val monitorGrants = monitor?.let { listOf(it.checkTool, it.actionTool) }.orEmpty()
+    if (!(grants + monitorGrants).all(::valid)) return false
+    val destination = target ?: return true
+    return grants.any { it.installationIdentity == destination.installationIdentity && it.accountId == destination.route.accountId }
+}

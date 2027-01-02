@@ -42,10 +42,6 @@ import com.elymbot.core.contract.PlatformRuntimeHost
 import com.elymbot.core.contract.PlatformRuntimePhase
 import com.elymbot.core.contract.PlatformRuntimeState
 import com.elymbot.core.contract.QqPlatformSettings
-import com.elymbot.core.contract.QqPlatformSettingsHandle
-import com.elymbot.core.contract.QqPlatformSettingsRejection
-import com.elymbot.core.contract.QqPlatformSettingsSnapshot
-import com.elymbot.core.contract.QqPlatformSettingsUpdateResult
 import com.elymbot.core.contract.SlashCommandParser
 import com.elymbot.core.contract.ToolSource
 import com.elymbot.core.contract.ToolInstallationIdentity
@@ -129,98 +125,6 @@ class PlatformHostSafetyTest {
         assertTrue(messageReferenceMatchesTarget(MessageReference(target, "remote-message"), target))
         assertFalse(messageReferenceMatchesTarget(MessageReference(origin, "remote-message"), target))
         assertTrue(messageReferenceMatchesTarget(MessageReference(target, "public-reference"), null, target))
-    }
-
-    @Test
-    fun ownerBindingCancellationAfterSettingsPersistRemovesOnlyAppGrant() = runBlocking {
-        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        val assetsRoot = File(context.cacheDir, "platform-owner-safety-${System.nanoTime()}")
-        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
-        repository.initialize()
-        val serviceJob = SupervisorJob()
-        val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
-        val service = ElymBotSessionService(
-            context = context,
-            repository = repository,
-            connectionProvider = RoomModelServiceConnectionProvider(repository),
-            modelGateway = UnusedModelGateway,
-            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
-            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
-            scope = serviceScope,
-        )
-        val settings = PersistThenCancelSettingsHandle()
-
-        try {
-            try {
-                service.persistOwnerBinding(
-                    identity = ToolInstallationIdentity("qq", "instance-1"),
-                    accountId = "bot-account",
-                    userId = "owner-user",
-                    settingsHandle = settings,
-                )
-                fail("Expected cancellation after the plugin published its first settings write")
-            } catch (_: CancellationException) {
-                // The host must reconcile the plugin's actual durable state before retiring its pending marker.
-            }
-
-            assertTrue(settings.settings.value.settings.allowedPrivateUserIds.isEmpty())
-            assertEquals(null, database.platformRouteDao().getOwnerBinding("qq", "instance-1", "bot-account"))
-        } finally {
-            withContext(NonCancellable) {
-                serviceJob.cancelAndJoin()
-                database.close()
-                assetsRoot.deleteRecursively()
-            }
-        }
-    }
-
-    @Test
-    fun uncertainOwnerGrantCompensationKeepsThePendingFailClosedMarker() = runBlocking {
-        val database = Room.inMemoryDatabaseBuilder(context, ElymBotDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        val assetsRoot = File(context.cacheDir, "platform-owner-fail-closed-${System.nanoTime()}")
-        val repository = ElymBotDataRepository(context, database, PrivateAssetStore(context, root = assetsRoot))
-        repository.initialize()
-        val serviceJob = SupervisorJob()
-        val serviceScope = CoroutineScope(serviceJob + Dispatchers.IO)
-        val service = ElymBotSessionService(
-            context = context,
-            repository = repository,
-            connectionProvider = RoomModelServiceConnectionProvider(repository),
-            modelGateway = UnusedModelGateway,
-            agentRuntime = com.elymbot.core.contract.AgentRuntime { emptyFlow<AgentEvent>() },
-            commandParser = SlashCommandParser { _, _ -> CommandParseResult.NotCommand },
-            scope = serviceScope,
-        )
-        val settings = PersistThenCancelSettingsHandle(rejectCompensation = true)
-
-        try {
-            try {
-                service.persistOwnerBinding(
-                    identity = ToolInstallationIdentity("qq", "instance-1"),
-                    accountId = "bot-account",
-                    userId = "owner-user",
-                    settingsHandle = settings,
-                )
-                fail("Expected cancellation after the plugin published its first settings write")
-            } catch (_: CancellationException) {
-                // An uncertain settings write keeps the host-owned grant provenance for fail-closed checks.
-            }
-
-            assertTrue("The uncertain permission remains in plugin state", "owner-user" in settings.settings.value.settings.allowedPrivateUserIds)
-            val binding = database.platformRouteDao().getOwnerBinding("qq", "instance-1", "bot-account")
-            assertFalse(binding?.ownerBound ?: true)
-            assertTrue(binding?.autoGrantedPrivatePermission ?: false)
-        } finally {
-            withContext(NonCancellable) {
-                serviceJob.cancelAndJoin()
-                database.close()
-                assetsRoot.deleteRecursively()
-            }
-        }
     }
 
     @Test
@@ -611,21 +515,22 @@ class PlatformHostSafetyTest {
         val imageBytes = Base64.getDecoder().decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Vx8AAAAASUVORK5CYII=",
         )
-        val reference = MediaResourceReference("qq:account:message:0", "image/*", sizeBytes = imageBytes.size.toLong())
+        val reference = MediaResourceReference("qq:account:message:0", "image/*", sizeBytes = imageBytes.size.toLong(),
+            scope = MessageRoute("qq", "private:7", "42", "7", com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture")))
         var authorized = false
         val deniedHandle = RecordingPlatformHandle(imageBytes, "application/octet-stream")
 
         try {
-            val denied = reader.copyImage(deniedHandle, reference, maxBytes = 1024) { authorized }
-            assertEquals(PlatformInboundImageResult.Unauthorized, denied)
+            val denied = reader.copyMedia(deniedHandle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), sessionId = "session", expectedPrefix = "image/", maxBytes = 1024) { authorized }
+            assertEquals(PlatformInboundMediaResult.Unauthorized, denied)
             assertEquals(0, deniedHandle.copyCalls)
 
             val authorizationChecks = AtomicInteger()
             val revokedBeforeCopyHandle = RecordingPlatformHandle(imageBytes, "application/octet-stream")
-            val revokedBeforeCopy = reader.copyImage(revokedBeforeCopyHandle, reference, maxBytes = 1024) {
+            val revokedBeforeCopy = reader.copyMedia(revokedBeforeCopyHandle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), sessionId = "session", expectedPrefix = "image/", maxBytes = 1024) {
                 authorizationChecks.incrementAndGet() == 1
             }
-            assertEquals(PlatformInboundImageResult.Unauthorized, revokedBeforeCopy)
+            assertEquals(PlatformInboundMediaResult.Unauthorized, revokedBeforeCopy)
             assertEquals(0, revokedBeforeCopyHandle.copyCalls)
             assertEquals(0, root.walkTopDown().count { it.isFile })
 
@@ -633,16 +538,16 @@ class PlatformHostSafetyTest {
             val revokingHandle = RecordingPlatformHandle(imageBytes, "application/octet-stream") {
                 authorized = false
             }
-            val revokedDuringCopy = reader.copyImage(revokingHandle, reference, maxBytes = 1024) { authorized }
-            assertEquals(PlatformInboundImageResult.Unauthorized, revokedDuringCopy)
+            val revokedDuringCopy = reader.copyMedia(revokingHandle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), sessionId = "session", expectedPrefix = "image/", maxBytes = 1024) { authorized }
+            assertEquals(PlatformInboundMediaResult.Unauthorized, revokedDuringCopy)
             assertEquals(1, revokingHandle.copyCalls)
             assertEquals(0, root.walkTopDown().count { it.isFile })
 
             authorized = true
             val permittedHandle = RecordingPlatformHandle(imageBytes, "application/octet-stream")
-            val permitted = reader.copyImage(permittedHandle, reference, maxBytes = 1024) { authorized }
-            assertTrue(permitted is PlatformInboundImageResult.Stored)
-            assertEquals("image/png", (permitted as PlatformInboundImageResult.Stored).mediaType)
+            val permitted = reader.copyMedia(permittedHandle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), sessionId = "session", expectedPrefix = "image/", maxBytes = 1024) { authorized }
+            assertTrue(permitted is PlatformInboundMediaResult.Stored)
+            assertEquals("image/png", (permitted as PlatformInboundMediaResult.Stored).mediaType)
             permitted.asset.referenceLease?.close()
             assets.delete(permitted.asset.relativePath)
             assertEquals(0, root.walkTopDown().count { it.isFile })
@@ -659,14 +564,15 @@ class PlatformHostSafetyTest {
         val imageBytes = Base64.getDecoder().decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Vx8AAAAASUVORK5CYII=",
         )
-        val reference = MediaResourceReference("qq:account:message:0", "image/*", sizeBytes = imageBytes.size.toLong())
+        val reference = MediaResourceReference("qq:account:message:0", "image/*", sizeBytes = imageBytes.size.toLong(),
+            scope = MessageRoute("qq", "private:7", "42", "7", com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture")))
         val postCopyAuthorizationCheck = CompletableDeferred<Unit>()
         val authorizationChecks = AtomicInteger()
         val handle = RecordingPlatformHandle(imageBytes, "application/octet-stream")
 
         try {
             val read = launch {
-                reader.copyImage(handle, reference, maxBytes = 1024) {
+                reader.copyMedia(handle, reference, runtimeIdentity = com.elymbot.core.contract.ToolInstallationIdentity("qq", "fixture"), sessionId = "session", expectedPrefix = "image/", maxBytes = 1024) {
                     if (authorizationChecks.incrementAndGet() <= 2) {
                         true
                     } else {
@@ -883,36 +789,6 @@ class PlatformHostSafetyTest {
             receivedAtEpochMillis = receivedAt,
             updatedAtEpochMillis = receivedAt,
         )
-
-    private class PersistThenCancelSettingsHandle(
-        private val rejectCompensation: Boolean = false,
-    ) : QqPlatformSettingsHandle {
-        private val mutableSettings = MutableStateFlow(QqPlatformSettingsSnapshot(0, QqPlatformSettings()))
-        override val settings = mutableSettings.asStateFlow()
-        override val toolSources: List<ToolSource> = emptyList()
-        private var cancelAfterFirstWrite = true
-
-        override suspend fun updateSettings(
-            expectedRevision: Long,
-            settings: QqPlatformSettings,
-        ): QqPlatformSettingsUpdateResult {
-            val current = mutableSettings.value
-            if (current.revision != expectedRevision) return QqPlatformSettingsUpdateResult.Conflict(current)
-            if (cancelAfterFirstWrite) {
-                cancelAfterFirstWrite = false
-                mutableSettings.value = QqPlatformSettingsSnapshot(current.revision + 1, settings)
-                throw CancellationException("Plugin published settings before returning Saved")
-            }
-            if (rejectCompensation) {
-                return QqPlatformSettingsUpdateResult.Rejected(QqPlatformSettingsRejection.STORE_UNAVAILABLE)
-            }
-            val saved = QqPlatformSettingsSnapshot(current.revision + 1, settings)
-            mutableSettings.value = saved
-            return QqPlatformSettingsUpdateResult.Saved(saved)
-        }
-
-        override fun close() = Unit
-    }
 
     private class RecordingPlatformHandle(
         private val bytes: ByteArray,

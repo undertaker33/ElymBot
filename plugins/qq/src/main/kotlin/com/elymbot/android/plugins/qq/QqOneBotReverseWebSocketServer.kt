@@ -22,11 +22,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -95,7 +94,13 @@ internal class QqOneBotReverseWebSocketServer(
         }
     }
 
-    suspend fun sendAction(action: String, params: JsonObject, expectedRevision: Long? = null): QqOneBotActionResult {
+    suspend fun sendAction(
+        action: String,
+        params: JsonObject,
+        expectedRevision: Long? = null,
+        timeoutMillis: Long = QQ_ONEBOT_ACTION_TIMEOUT_MILLIS,
+    ): QqOneBotActionResult {
+        require(timeoutMillis in QQ_ONEBOT_ACTION_TIMEOUT_MILLIS..QQ_ONEBOT_MEDIA_MAX_TIMEOUT_MILLIS)
         val (connection, revision) = synchronized(this) {
             if (expectedRevision != null && expectedRevision != currentConnectionRevision) {
                 return QqOneBotActionResult.NotConnected
@@ -103,7 +108,7 @@ internal class QqOneBotReverseWebSocketServer(
             val current = currentConnection?.takeIf { it.isOpen } ?: return QqOneBotActionResult.NotConnected
             current to currentConnectionRevision
         }
-        val result = connection.sendAction(action, params)
+        val result = connection.sendAction(action, params, timeoutMillis)
         return if (currentConnection === connection && connection.isOpen && currentConnectionRevision == revision) {
             result
         } else {
@@ -263,7 +268,7 @@ private class QqOneBotSocketConnection(
     var isOpen: Boolean = true
         private set
 
-    suspend fun sendAction(action: String, params: JsonObject): QqOneBotActionResult {
+    suspend fun sendAction(action: String, params: JsonObject, timeoutMillis: Long): QqOneBotActionResult {
         if (!isOpen || closed.get() || socket.isClosed) return QqOneBotActionResult.NotConnected
         val echo = UUID.randomUUID().toString()
         val response = CompletableDeferred<JsonObject>()
@@ -284,13 +289,11 @@ private class QqOneBotSocketConnection(
             return QqOneBotActionResult.Unknown
         }
         return try {
-            QqOneBotActionResult.Response(withTimeout(ACTION_TIMEOUT_MILLIS) { response.await() })
+            val received = withTimeoutOrNull(timeoutMillis) { response.await() }
+                ?: return QqOneBotActionResult.Unknown
+            QqOneBotActionResult.Response(received)
         } catch (cancelled: CancellationException) {
-            if (cancelled is TimeoutCancellationException) {
-                QqOneBotActionResult.Unknown
-            } else {
-                throw cancelled
-            }
+            throw cancelled
         } catch (_: Exception) {
             QqOneBotActionResult.Unknown
         } finally {
@@ -433,8 +436,12 @@ private class QqOneBotSocketConnection(
         const val OPCODE_PING = 0x9
         const val OPCODE_PONG = 0xa
         const val MAX_CONTROL_FRAME_BYTES = 125
-        const val MAX_FRAME_BYTES = 1_048_576
-        const val ACTION_TIMEOUT_MILLIS = 10_000L
+        const val MAX_FRAME_BYTES = QQ_ONEBOT_MAX_FRAME_BYTES
         val UTF8: Charset = Charsets.UTF_8
     }
 }
+
+/** Applies to both received frames and outgoing action requests. */
+internal const val QQ_ONEBOT_MAX_FRAME_BYTES = 1_048_576
+internal const val QQ_ONEBOT_ACTION_TIMEOUT_MILLIS = 10_000L
+internal const val QQ_ONEBOT_MEDIA_MAX_TIMEOUT_MILLIS = 415_000L

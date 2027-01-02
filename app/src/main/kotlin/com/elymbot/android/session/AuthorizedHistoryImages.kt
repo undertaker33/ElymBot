@@ -1,11 +1,14 @@
 package com.elymbot.android.session
 
 import com.elymbot.android.data.PlatformInboundSegmentEntity
+import com.elymbot.android.data.AgentMessageJson
 import com.elymbot.android.data.PlatformInboundInboxEntity
 import com.elymbot.core.contract.AgentSupplementalContext
 import com.elymbot.core.contract.AuthorizedHistoryImageReader
+import com.elymbot.core.contract.AuthorizedPublicHistoryImageReader
 import com.elymbot.core.contract.HistoryImageReadRequest
 import com.elymbot.core.contract.HistoryReader
+import com.elymbot.core.contract.AgentMessage
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelFinishReason
 import com.elymbot.core.contract.ModelGateway
@@ -15,6 +18,8 @@ import com.elymbot.core.contract.ModelRequest
 import com.elymbot.core.contract.ModelRole
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 
 /** The host resolves this token against authorized records. It never contains a path. */
 internal fun historyImageLocator(inboxId: String, segmentIndex: Int): String =
@@ -25,9 +30,12 @@ internal fun historyImageLocator(inboxId: String, segmentIndex: Int): String =
 internal class AppAuthorizedHistoryReader(
     private val history: HistoryReader,
     private val readImage: suspend (HistoryImageReadRequest) -> ModelContentPart.Image?,
-) : AuthorizedHistoryImageReader, HistoryReader by history {
+) : AuthorizedPublicHistoryImageReader, HistoryReader by history {
     override suspend fun readAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image? =
         readImage(request)
+
+    override suspend fun readPublicAuthorizedImage(request: HistoryImageReadRequest): ModelContentPart.Image? =
+        if (request.visibilityScopeId.isNullOrBlank()) null else readImage(request)
 }
 
 /** Reauthorize frozen supplemental messages without requesting new descriptions. */
@@ -59,11 +67,23 @@ internal fun matchFrozenHistoryContext(
 /** Projects each attachment in place. Failed descriptions retain the host-issued locator. */
 internal suspend fun projectHistorySegments(
     segments: List<PlatformInboundSegmentEntity>,
+    modelInbox: PlatformInboundInboxEntity? = null,
+    modelMessage: AgentMessage? = null,
     describe: suspend (PlatformInboundSegmentEntity) -> String?,
 ): String = buildString {
     for (segment in segments.sortedBy { it.segmentIndex }) {
         when (segment.kind) {
             "TEXT" -> append(segment.textValue.orEmpty())
+            "STRUCTURED" -> segment.textValue?.let {
+                val decoded = AgentMessageJson.decodeSegment(Json.parseToJsonElement(it).jsonObject)
+                val projected = if (modelMessage == null) decoded else {
+                    projectQqOfficialSelfMentionForModel(
+                        modelInbox,
+                        modelMessage.copy(segments = listOf(decoded)),
+                    ).segments.single()
+                }
+                append(AgentMessageJson.describe(projected))
+            }
             "IMAGE" -> {
                 if (segment.privatePath == null || segment.mediaType?.startsWith("image/", ignoreCase = true) != true) {
                     append("[Image unavailable]")

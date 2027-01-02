@@ -1,5 +1,7 @@
 package com.elymbot.core.context
 
+import com.elymbot.core.contract.AgentContextAccess
+import com.elymbot.core.contract.AgentContextAccessProvider
 import com.elymbot.core.contract.AgentRequest
 import com.elymbot.core.contract.AgentSupplementalContext
 import com.elymbot.core.contract.AgentSupplementalContextMessage
@@ -13,6 +15,7 @@ import com.elymbot.core.contract.HistoryRecord
 import com.elymbot.core.contract.HistoryRole
 import com.elymbot.core.contract.HistorySummary
 import com.elymbot.core.contract.HistorySummaryCandidate
+import com.elymbot.core.contract.ScopedHistorySummaryStore
 import com.elymbot.core.contract.HistorySummaryStore
 import com.elymbot.core.contract.ModelCapabilityReport
 import com.elymbot.core.contract.ModelContentPart
@@ -39,6 +42,123 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ContextCompilerTest {
+    @Test
+    fun publicCompactionNeverWritesPrivateStoreAndPreservesScope() = kotlinx.coroutines.runBlocking {
+        val records = completeTurns(2).map { it.copy(visibilityScopeId = "thread") } +
+            HistoryRecord("private", 3, 0, HistoryRole.USER, "PRIVATE_SECRET", HistoryMessageStatus.COMPLETE)
+        val reader = FakeHistoryReader(records)
+        val privateStore = FakeSummaryStore()
+        val gateway = FakeGateway { ModelResponse("PUBLIC_SUMMARY", ModelFinishReason.STOP) }
+        val budget = DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1))
+        val safeInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("PUBLIC_INPUT")))
+        val req = request().copy(contextAccess = AgentContextAccess.Public("thread", "rev", safeInput))
+        val compiler = ContextCompiler(reader, privateStore, gateway, budget, CharacterTokenCounter())
+
+        val compiled = compiler.compile(req, emptyList(), forceCompaction = true)
+        val text = compiled.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
+        assertTrue(text.contains("PUBLIC_SUMMARY"))
+        assertFalse(text.contains("PRIVATE_SECRET"))
+        assertTrue(privateStore.candidates.isEmpty())
+        assertTrue(gateway.requests.single().messages.flatMap { it.content }
+            .filterIsInstance<ModelContentPart.Text>().none { it.value.contains("PRIVATE_SECRET") })
+
+        val explicit = compiler.compactHistory(operationRequest().copy(publicScopeId = "thread"))
+        assertEquals(ContextCompactionResult.NoChange(ContextCompactionNoChangeReason.STORE_REJECTED), explicit)
+        assertTrue(privateStore.candidates.isEmpty())
+    }
+
+    @Test
+    fun scopedCompactionCommitsAndReloadsOnlyItsOwnScope() = kotlinx.coroutines.runBlocking {
+        val records = completeTurns(2).map { it.copy(visibilityScopeId = "thread") }
+        val privateStore = FakeSummaryStore()
+        val scoped = object : ScopedHistorySummaryStore {
+            val entries = mutableListOf<HistorySummary>()
+            val candidates = mutableListOf<HistorySummaryCandidate>()
+            override suspend fun read(sessionId: String, upperBoundExclusive: Long) = privateStore.read(sessionId, upperBoundExclusive)
+            override suspend fun commit(candidate: HistorySummaryCandidate) = privateStore.commit(candidate)
+            override suspend fun readScoped(sessionId: String, upperBoundExclusive: Long, visibilityScopeId: String) =
+                entries.filter { it.sessionId == sessionId && it.visibilityScopeId == visibilityScopeId }
+            override suspend fun commitScoped(candidate: HistorySummaryCandidate): SummaryCommitResult {
+                require(candidate.visibilityScopeId == "thread")
+                candidates += candidate
+                val summary = HistorySummary("scoped", candidate.sessionId, candidate.fromTurnInclusive,
+                    candidate.toTurnInclusive, candidate.text, candidate.visibilityScopeId)
+                entries += summary
+                return SummaryCommitResult.Committed(summary)
+            }
+        }
+        val gateway = FakeGateway { ModelResponse("SCOPED_SUMMARY", ModelFinishReason.STOP) }
+        val compiler = ContextCompiler(FakeHistoryReader(records), scoped, gateway,
+            DefaultModelContextBudgetProvider(ContextBudget(recentCompleteTurnsToKeep = 1)), CharacterTokenCounter())
+        val req = request().copy(contextAccess = AgentContextAccess.Public(
+            "thread", "rev", ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("PUBLIC_INPUT"))),
+        ))
+        compiler.compile(req, emptyList(), forceCompaction = true)
+        assertEquals("thread", scoped.candidates.single().visibilityScopeId)
+        assertTrue(privateStore.candidates.isEmpty())
+        val reloaded = compiler.compile(req, emptyList())
+        assertTrue(reloaded.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>()
+            .any { it.value.contains("SCOPED_SUMMARY") })
+        val other = compiler.compile(req.copy(contextAccess = AgentContextAccess.Public(
+            "other", "rev", ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("OTHER_INPUT"))),
+        )), emptyList())
+        assertFalse(other.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>()
+            .any { it.value.contains("SCOPED_SUMMARY") })
+    }
+
+    @Test
+    fun publicScopeFiltersHistorySummariesAndSupplementalContextOnEveryCompilation() = kotlinx.coroutines.runBlocking {
+        val reader = FakeHistoryReader(listOf(
+            HistoryRecord("private", 3, 0, HistoryRole.USER, "PRIVATE_HISTORY", HistoryMessageStatus.COMPLETE),
+            HistoryRecord("public", 4, 0, HistoryRole.USER, "PUBLIC_HISTORY", HistoryMessageStatus.COMPLETE,
+                visibilityScopeId = "thread-1"),
+            HistoryRecord("other", 5, 0, HistoryRole.USER, "OTHER_THREAD", HistoryMessageStatus.COMPLETE,
+                visibilityScopeId = "thread-2"),
+        ))
+        val summaries = FakeSummaryStore(listOf(
+            HistorySummary("s1", "session-1", 0, 0, "PRIVATE_SUMMARY"),
+            HistorySummary("s2", "session-1", 1, 1, "PUBLIC_SUMMARY", "thread-1"),
+        ))
+        val gateway = FakeGateway { error("No summary request expected") }
+        val safeInput = ModelMessage(ModelRole.USER, listOf(ModelContentPart.Text("PUBLIC_INPUT")))
+        var access: AgentContextAccess = AgentContextAccess.Public("thread-1", "rev-1", safeInput)
+        val req = request().copy(
+            contextAccess = access,
+            contextAccessProvider = AgentContextAccessProvider { access },
+            supplementalContext = listOf(
+                AgentSupplementalContext("private", listOf(AgentSupplementalContextMessage("a", "PRIVATE_EXTRA", 1))),
+                AgentSupplementalContext("public", listOf(AgentSupplementalContextMessage("b", "PUBLIC_EXTRA", 2)), "thread-1"),
+            ),
+        )
+        val scopedStore = object : ScopedHistorySummaryStore {
+            override suspend fun read(sessionId: String, upperBoundExclusive: Long) =
+                summaries.read(sessionId, upperBoundExclusive)
+            override suspend fun readScoped(sessionId: String, upperBoundExclusive: Long, visibilityScopeId: String) =
+                summaries.read(sessionId, upperBoundExclusive)
+            override suspend fun commit(candidate: HistorySummaryCandidate) = summaries.commit(candidate)
+            override suspend fun commitScoped(candidate: HistorySummaryCandidate) = error("Unexpected commit")
+        }
+        val compiler = ContextCompiler(reader, scopedStore, gateway,
+            DefaultModelContextBudgetProvider(ContextBudget(2_000, 100, 100, 0.8)))
+        val compiled = compiler.compile(req, emptyList())
+        val text = compiled.messages.flatMap { it.content }.filterIsInstance<ModelContentPart.Text>().joinToString { it.value }
+        assertTrue(text.contains("PUBLIC_INPUT"))
+        assertTrue(text.contains("PUBLIC_HISTORY"))
+        assertTrue(text.contains("PUBLIC_SUMMARY"))
+        assertTrue(text.contains("PUBLIC_EXTRA"))
+        assertFalse(text.contains("PRIVATE_"))
+        assertFalse(text.contains("OTHER_THREAD"))
+        assertFalse(text.contains("Current question"))
+        assertEquals("thread-1", reader.requests.first().visibilityScopeId)
+        access = AgentContextAccess.Public("thread-1", "rev-2", safeInput)
+        try {
+            compiler.recoverAfterContextLimit(req, emptyList())
+            throw AssertionError("Changed authority must reject recovery")
+        } catch (_: IllegalStateException) {
+            assertEquals(0, gateway.calls)
+        }
+    }
+
     @Test
     fun userVisibleFormatRuleSurvivesCompilationAndRecoveryWithoutRewritingContent() = kotlinx.coroutines.runBlocking {
         val compiler = compiler(

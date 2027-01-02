@@ -29,7 +29,8 @@ import java.util.UUID
 import kotlinx.coroutines.flow.flowOf
 
 private enum class TaskFilter(val label: Int) {
-    All(R.string.elym_all), Enabled(R.string.elym_task_enabled), Paused(R.string.elym_task_paused),
+    All(R.string.elym_all), Running(R.string.elym_task_enabled), Paused(R.string.elym_task_paused),
+    Completed(R.string.elym_task_ended),
 }
 
 @Composable
@@ -46,6 +47,7 @@ internal fun ScheduledTasksPage(
     val latestOpenTask by rememberUpdatedState(onOpenTask)
     var refresh by remember(sessionId) { mutableIntStateOf(0) }
     var filter by rememberSaveable(sessionId) { mutableStateOf(TaskFilter.All) }
+    var creatingMonitor by rememberSaveable(sessionId) { mutableStateOf(false) }
     var creating by rememberSaveable(sessionId) { mutableStateOf(false) }
     var issue by remember(sessionId) { mutableStateOf<ScheduledTaskRejection?>(null) }
     var busy by remember(sessionId) { mutableStateOf(false) }
@@ -63,6 +65,7 @@ internal fun ScheduledTasksPage(
         when (result) {
             is ScheduledTaskActionResult.Saved -> {
                 creating = false
+                creatingMonitor = false
                 latestOpenTask(result.task.id)
             }
             is ScheduledTaskActionResult.Deleted,
@@ -133,8 +136,14 @@ internal fun ScheduledTasksPage(
                             TagChip(stringResource(choice.label), choice == filter) { filter = choice }
                         }
                     }
+                    val options by remember(service, sessionId) {
+                        service.scheduledTaskMonitorOptions(sessionId)
+                    }.collectAsStateWithLifecycle(emptyList())
+                    if (options.isNotEmpty()) Group {
+                        ListRow(stringResource(R.string.tm_create), R.drawable.elym_plus, { creatingMonitor = true })
+                    }
                     val tasks = snapshot.tasks.filter {
-                        filter == TaskFilter.All || it.enabled == (filter == TaskFilter.Enabled)
+                        filter == TaskFilter.All || it.filter == filter
                     }
                     if (tasks.isEmpty()) EmptyMessage(stringResource(R.string.elym_task_empty), R.drawable.elym_clock) {
                         if (filter == TaskFilter.All) Action(stringResource(R.string.elym_task_new), { creating = true }, primary = true)
@@ -156,8 +165,8 @@ internal fun ScheduledTasksPage(
         }
     }
 
-    if (current && available && creating) {
-        ScheduledTaskEditor(null, busy, dismiss = { creating = false }) { draft ->
+    if (current && available && (creating || creatingMonitor)) {
+        ScheduledTaskEditor(null, busy, service, sessionId, dismiss = { creating = false; creatingMonitor = false }, createMonitor = creatingMonitor) { draft ->
             request(ScheduledTaskAction.Create(draft))
         }
     }
@@ -252,19 +261,27 @@ internal fun ScheduledTaskDetailPage(
                     selected, snapshot.runs, busy,
                     onRun = { request(ScheduledTaskAction.RunNow(selected.id, selected.revision)) },
                     onToggle = {
-                        request(if (selected.enabled) ScheduledTaskAction.Pause(selected.id, selected.revision)
-                            else ScheduledTaskAction.Resume(selected.id, selected.revision))
+                        when (selected.state) {
+                            ScheduledTaskState.COMPLETED -> editing = selected
+                            ScheduledTaskState.RUNNING -> request(ScheduledTaskAction.Pause(selected.id, selected.revision))
+                            else -> request(ScheduledTaskAction.Resume(selected.id, selected.revision))
+                        }
                     },
                     onEdit = { editing = selected },
                     onDelete = { deleting = selected },
+                    onComplete = { request(ScheduledTaskAction.Complete(selected.id, selected.revision)) },
                 )
             }
         }
     }
 
     editing?.takeIf { current && available }?.let { original ->
-        ScheduledTaskEditor(original, busy, dismiss = { editing = null }) { draft ->
-            request(ScheduledTaskAction.Update(original.id, original.revision, draft))
+        ScheduledTaskEditor(original, busy, service, sessionId, dismiss = { editing = null }) { draft ->
+            request(
+                if (original.state == ScheduledTaskState.COMPLETED) {
+                    ScheduledTaskAction.Resume(original.id, original.revision, draft)
+                } else ScheduledTaskAction.Update(original.id, original.revision, draft),
+            )
         }
     }
     deleting?.takeIf { current && available }?.let { task ->
@@ -303,12 +320,13 @@ private fun ScheduledTaskGuide(onCreate: () -> Unit, onSkip: () -> Unit) {
 }
 
 @Composable
-internal fun ScheduledTaskChatEntry(title: String, enabled: Boolean, onOpen: () -> Unit) {
+internal fun ScheduledTaskChatEntry(title: String, enabled: Boolean, task: ScheduledTask?, onOpen: () -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(title, Modifier.weight(1f, fill = false), color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        task?.let { Text(stringResource(it.statusLabel), color = Muted) }
         Action(stringResource(R.string.elym_task_card_view), onOpen, enabled = enabled)
     }
 }
@@ -356,12 +374,23 @@ internal fun ScheduledTaskDetail(
     onToggle: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onComplete: (() -> Unit)? = null,
 ) {
     ScheduledTaskDetailContent(task, runs) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Action(stringResource(R.string.elym_task_run_now), onRun, primary = true, enabled = !busy)
-            Action(stringResource(if (task.enabled) R.string.elym_task_pause else R.string.elym_task_resume), onToggle, enabled = !busy)
-            Action(stringResource(R.string.elym_task_edit), onEdit, enabled = !busy)
+            if (task.state == ScheduledTaskState.RUNNING || task.state == ScheduledTaskState.PAUSED) {
+                Action(stringResource(R.string.elym_task_run_now), onRun, primary = true, enabled = !busy)
+            }
+            val toggle = when (task.state) {
+                ScheduledTaskState.RUNNING -> R.string.elym_task_pause
+                ScheduledTaskState.COMPLETED -> R.string.task_restart
+                else -> R.string.elym_task_resume
+            }
+            Action(stringResource(toggle), onToggle, enabled = !busy)
+            if (task.state != ScheduledTaskState.COMPLETED) {
+                Action(stringResource(R.string.elym_task_edit), onEdit, enabled = !busy)
+                if (onComplete != null) Action(stringResource(R.string.task_complete), onComplete, enabled = !busy)
+            }
         }
     }
     Action(stringResource(R.string.elym_task_delete), onDelete, danger = true, enabled = !busy)
@@ -377,6 +406,20 @@ private fun ScheduledTaskDetailContent(
     Text(stringResource(task.statusLabel), color = Muted, fontSize = 14.sp)
     actions()
     TaskDetails(task.prompt, task.startLocalDateTime.toString().replace('T', ' '), task.timeZoneId, task.repeatRule, task.endCondition)
+    TaskBindings(task.monitor, task.target, task.grants, task.agentCompletionCondition)
+    task.completedAt?.let { Text(stringResource(R.string.task_completed_at, taskTime(it, task.timeZoneId)), color = Muted) }
+    task.completionReason?.let { reason ->
+        val label = when (reason) {
+            "USER_COMPLETED" -> R.string.task_user_done
+            "AGENT_COMPLETED" -> R.string.task_agent_done
+            "DATE_REACHED" -> R.string.task_date_done
+            "COUNT_REACHED" -> R.string.task_count_done
+            "ACTION_SUCCEEDED" -> R.string.elym_task_run_succeeded
+            "MONITOR_COMPLETED" -> R.string.task_monitor_done
+            else -> null
+        }
+        Text(if (label == null) reason else stringResource(label), color = Muted)
+    }
     task.nextRunAt?.let { Text(stringResource(R.string.elym_task_next_at, taskTime(it, task.timeZoneId)), color = Muted) }
     Text(stringResource(if (task.creationSource == ScheduledTaskCreationSource.APP) R.string.elym_task_origin_app else R.string.elym_task_origin_agent), color = Muted)
     Section(stringResource(R.string.elym_task_runs)) {
@@ -390,6 +433,15 @@ private fun ScheduledTaskDetailContent(
                 Text(stringResource(run.status.label), color = if (run.status == ScheduledTaskRunStatus.FAILED) Danger else Muted)
                 if (plannedAt != null) Text(stringResource(R.string.elym_task_planned_at, taskTime(plannedAt, task.timeZoneId)), color = Muted)
                 else if (run.origin == ScheduledTaskRunOrigin.MANUAL) Text(stringResource(R.string.elym_task_manual), color = Muted)
+                run.actionReceipts.forEach { receipt ->
+                    val status = when (receipt.status) {
+                        ScheduledTaskActionStatus.PENDING -> R.string.task_pending
+                        ScheduledTaskActionStatus.SUCCEEDED -> R.string.elym_task_run_succeeded
+                        ScheduledTaskActionStatus.FAILED -> R.string.elym_task_run_failed
+                        ScheduledTaskActionStatus.UNKNOWN -> R.string.task_unknown
+                    }
+                    Text(listOfNotNull(receipt.contentId, stringResource(status)).joinToString(" · "), color = Muted)
+                }
                 run.failureKind?.let { Text(stringResource(it.label), color = Danger) }
             }
         }
@@ -410,8 +462,10 @@ internal fun ScheduledTaskConfirmation(
         val draft = when (val action = confirmation.requestedAction) {
             is ScheduledTaskAction.Create -> action.draft
             is ScheduledTaskAction.Update -> action.draft
+            is ScheduledTaskAction.Resume -> action.draft
             else -> null
         }
+        draft?.let { TaskBindings(it.monitor, it.target, it.grants, it.agentCompletionCondition) }
         draft?.let { TaskDetails(it.prompt, it.startLocalDateTime.toString().replace('T', ' '), it.timeZoneId, it.repeatRule, it.endCondition) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Action(stringResource(R.string.elym_task_approve), { onDecision(true) }, primary = true, enabled = !busy)
@@ -449,16 +503,20 @@ private fun repeatLabel(rule: ScheduledTaskRepeatRule): String = when (rule) {
     is ScheduledTaskRepeatRule.IntervalHours -> pluralStringResource(R.plurals.elym_task_every_hours, rule.hours, rule.hours)
 }
 
-private fun taskTime(at: Instant, zone: String): String =
+internal fun taskTime(at: Instant, zone: String): String =
     DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT).withZone(ZoneId.of(zone)).format(at)
 
-private val ScheduledTask.statusLabel: Int get() = when {
-    !enabled -> R.string.elym_task_paused
-    nextRunAt == null -> R.string.elym_task_ended
-    else -> R.string.elym_task_enabled
+private val ScheduledTask.filter: TaskFilter get() = when (state) {
+    ScheduledTaskState.RUNNING -> TaskFilter.Running
+    ScheduledTaskState.PAUSED -> TaskFilter.Paused
+    ScheduledTaskState.DEPENDENCY_MISSING -> TaskFilter.Paused
+    ScheduledTaskState.COMPLETED -> TaskFilter.Completed
 }
 
+internal val ScheduledTask.statusLabel: Int get() = filter.label
+
 private val ScheduledTaskActionKind.label: Int get() = when (this) {
+    ScheduledTaskActionKind.COMPLETE -> R.string.task_complete
     ScheduledTaskActionKind.CREATE -> R.string.elym_task_new
     ScheduledTaskActionKind.UPDATE -> R.string.elym_task_edit
     ScheduledTaskActionKind.PAUSE -> R.string.elym_task_pause
@@ -496,4 +554,33 @@ private val ScheduledTaskRunFailureKind.label: Int get() = when (this) {
     ScheduledTaskRunFailureKind.TASK_PAUSED -> R.string.elym_task_paused
     ScheduledTaskRunFailureKind.PLUGIN_REPLACED -> R.string.elym_task_plugin_replaced
     ScheduledTaskRunFailureKind.UNKNOWN -> R.string.elym_task_failure_unknown
+}
+
+@Composable
+internal fun TaskBindings(
+    monitor: ScheduledTaskMonitor?,
+    target: ScheduledTaskTarget?,
+    grants: List<ScheduledTaskToolGrant>,
+    condition: String?,
+    showMode: Boolean = true,
+) {
+    fun MessageRoute.location() =
+        listOfNotNull(channelId, accountId, conversationId, actorId, contentId, threadId).joinToString(" · ")
+    monitor?.let {
+        if (showMode) Text(stringResource(if (it.mode == ScheduledTaskMonitorMode.NEXT_CHANGE) R.string.task_next else R.string.task_every), color = Ink)
+        Text(stringResource(R.string.task_source, it.source.location()), color = Muted)
+        Text(stringResource(R.string.task_check, it.checkTool.toolId), color = Muted)
+        Text(stringResource(R.string.task_action, it.actionTool.toolId), color = Muted)
+    }
+    listOfNotNull(target, monitor?.target).distinct().forEach {
+        val position = listOfNotNull(
+            it.route.location(), it.reference?.rootMessageId, it.reference?.parentMessageId,
+            it.reference?.messageId, it.mentionAccountId,
+        ).joinToString(" · ")
+        Text(stringResource(R.string.task_target, position), color = Muted)
+    }
+    grants.forEach {
+        Text(stringResource(R.string.task_grant, listOfNotNull(it.toolId, it.accountId).joinToString(" · ")), color = Ink)
+    }
+    condition?.let { Text(stringResource(R.string.task_condition_value, it), color = Ink) }
 }

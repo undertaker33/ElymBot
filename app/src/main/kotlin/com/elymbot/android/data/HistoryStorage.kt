@@ -44,6 +44,7 @@ data class MessageEntity(
     val status: String?,
     val author: String?,
     val scheduledTaskId: String? = null,
+    val normalizedMessageJson: String? = null,
 )
 
 @Entity(
@@ -342,6 +343,13 @@ interface AttachmentDao {
 
 @Dao
 interface CheckpointDao {
+    @Query("""
+        SELECT c.createdAt FROM checkpoints c
+        INNER JOIN conversations s ON s.currentCheckpointId = c.id AND s.id = c.sessionId
+        WHERE s.id = :sessionId LIMIT 1
+    """)
+    suspend fun currentCreatedAt(sessionId: String): Long?
+
     @Query("SELECT * FROM checkpoints WHERE sessionId = :sessionId ORDER BY creationOrder")
     suspend fun getForSession(sessionId: String): List<CheckpointEntity>
 

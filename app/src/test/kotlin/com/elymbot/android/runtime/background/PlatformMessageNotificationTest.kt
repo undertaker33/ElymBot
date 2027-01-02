@@ -8,6 +8,25 @@ import org.junit.Test
 
 class PlatformMessageNotificationTest {
     @Test
+    fun notificationBatchDiagnosticsDoNotExposePrivateMessageOrRoutingData() {
+        val content = PlatformMessageNotificationContent(
+            personaName = "private-persona",
+            conversationName = "private-conversation",
+            senderName = "private-sender",
+            body = "private-body",
+            createdAtEpochMillis = 1L,
+            scheduledTaskName = "private-task",
+        )
+        val entry = PlatformMessageNotificationEntry(PlatformNotificationEventOrigin.LIVE_INBOUND, content)
+        val batch = PlatformMessageNotificationBatch("private-session", setOf("private-event"), listOf(entry))
+        assertEquals(1, batch.eventCount)
+        listOf(content.toString(), entry.toString(), batch.toString()).forEach { diagnostic ->
+            listOf("private-persona", "private-conversation", "private-sender", "private-body", "private-task", "private-session", "private-event")
+                .forEach { assertFalse(diagnostic.contains(it)) }
+        }
+    }
+
+    @Test
     fun appMessageNotificationsRemainEnabledByDefault() {
         assertTrue(DEFAULT_PLATFORM_MESSAGE_NOTIFICATIONS_ENABLED)
     }

@@ -711,6 +711,36 @@ class AppTurnControlIntegrationTest {
     }
 
     @Test
+    fun independentSessionsReachTheModelWithoutAGlobalConcurrencyLimit() = runBlocking {
+        val sessionCount = 6
+        val modelGateway = ConcurrentSessionModelGateway(sessionCount)
+        val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val fixture = newSessionFixture(modelGateway, serviceScope)
+        val sessions = mutableListOf(fixture.mainSessionId)
+
+        try {
+            repeat(sessionCount - 1) { sessions += fixture.service.newSession(fixture.personaId) }
+            for ((index, session) in sessions.withIndex()) {
+                fixture.service.send(session, "Independent request $index", null)
+            }
+            withTimeout(30_000L) { modelGateway.allEntered.await() }
+            assertEquals(sessionCount, modelGateway.calls.get())
+            for (session in sessions) {
+                assertEquals("RUNNING", fixture.database.turnDao().latest(session)?.status)
+            }
+            modelGateway.release.complete(Unit)
+            for (session in sessions) awaitTurnStatus(fixture, session, "COMPLETED")
+        } finally {
+            modelGateway.release.complete(Unit)
+            for (session in sessions) runCatching { fixture.service.stop(session) }
+            serviceScope.cancel()
+            serviceScope.coroutineContext[Job]?.join()
+            fixture.database.close()
+            fixture.historyDirectory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun appAskUserAnswersAndConcurrentSessionsStayIsolatedOnTheRealHost() = runBlocking {
         val modelGateway = ConcurrentAskUserModelGateway()
         val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -1052,6 +1082,27 @@ class AppTurnControlIntegrationTest {
         val mainSessionId: String,
         val historyDirectory: File,
     )
+
+    private class ConcurrentSessionModelGateway(private val expected: Int) : ModelGateway {
+        val calls = AtomicInteger()
+        val allEntered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        override suspend fun listModels(serviceId: String): List<String> = emptyList()
+
+        override suspend fun probe(model: ModelReference) = ModelCapabilityReport(
+            model = model,
+            availability = CapabilityStatus.SUPPORTED,
+            vision = CapabilityStatus.UNSUPPORTED,
+            structuredToolCalls = CapabilityStatus.SUPPORTED,
+        )
+
+        override suspend fun complete(request: ModelRequest): ModelResponse {
+            if (calls.incrementAndGet() == expected) allEntered.complete(Unit)
+            release.await()
+            return ModelResponse(text = "Completed.", finishReason = ModelFinishReason.STOP)
+        }
+    }
 
     private class ConcurrentAskUserModelGateway : ModelGateway {
         val secondSessionEntered = CompletableDeferred<ModelRequest>()

@@ -199,6 +199,9 @@ interface ConversationDao {
 
 @Dao
 interface TurnDao {
+    @Query("SELECT * FROM turns WHERE sessionId = :session AND executionId = :execution LIMIT 1")
+    suspend fun forExecution(session: String, execution: String): TurnEntity?
+
     @Query("SELECT * FROM turns ORDER BY sessionId, sequence")
     suspend fun getAll(): List<TurnEntity>
 

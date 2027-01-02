@@ -7,15 +7,26 @@ import com.elymbot.android.runtime.pluginpackage.PluginRuntimeManager
 import com.elymbot.core.contract.ScheduledTaskAccessContext
 import com.elymbot.core.contract.ScheduledTaskAccessOrigin
 import com.elymbot.core.contract.ScheduledTaskAction
+import com.elymbot.core.contract.ScheduledTaskTarget
+import com.elymbot.core.contract.ScheduledTaskMonitor
+import com.elymbot.core.contract.ScheduledTaskToolGrant
+import com.elymbot.core.contract.ScheduledTaskGrantOrigin
+import com.elymbot.core.contract.ScheduledTaskDraft
+import com.elymbot.core.contract.ScheduledTask
+import com.elymbot.core.contract.ScheduledTaskRejection
 import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskRunFailureKind
 import com.elymbot.core.contract.ScheduledTaskRunReceipt
 import com.elymbot.core.contract.ScheduledTaskRunRequest
 import com.elymbot.core.contract.ScheduledTaskRunStatus
+import com.elymbot.core.contract.ScheduledTaskMonitorCheck
+import com.elymbot.core.contract.ScheduledTaskActionReceipt
+import com.elymbot.core.contract.PlatformMonitorResult
 import com.elymbot.core.contract.ScheduledTaskSnapshotResult
 import com.elymbot.core.contract.ScheduledTaskUiStateResult
 import com.elymbot.core.contract.ScheduledTasksPluginHandle
 import com.elymbot.core.contract.ScheduledTasksUiHandle
+import com.elymbot.core.contract.ScheduledTaskPendingActionProvider
 import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.contract.ToolScope
 import java.time.Instant
@@ -23,6 +34,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal const val SCHEDULED_TASKS_PLUGIN_ID = "scheduled-tasks"
 internal const val SCHEDULED_RUN_STATUS_QUEUED = "QUEUED"
@@ -44,6 +62,50 @@ internal sealed interface ScheduledRunClaimResult {
     data object Lost : ScheduledRunClaimResult
 }
 
+/** Host-side decision shared by direct actions and confirmation replay. */
+internal suspend fun scheduledTaskActionAuthorized(
+    action: ScheduledTaskAction?,
+    stampMainDraft: Boolean = false,
+    lookup: suspend (String) -> ScheduledTask?,
+    authorize: suspend (ScheduledTaskTarget?, ScheduledTaskMonitor?, List<ScheduledTaskToolGrant>) -> Boolean,
+): Boolean {
+    if (action == null) return false
+    suspend fun authorizedDraft(draft: ScheduledTaskDraft): Boolean {
+        if (!stampMainDraft) return authorize(draft.target, draft.monitor, draft.grants)
+        fun stamp(grant: ScheduledTaskToolGrant) =
+            grant.copy(authorizationOrigin = ScheduledTaskGrantOrigin.APP_MAIN, authorizationRoute = null)
+        val monitor = draft.monitor?.let { it.copy(checkTool = stamp(it.checkTool), actionTool = stamp(it.actionTool)) }
+        return authorize(draft.target, monitor, draft.grants.map(::stamp))
+    }
+    val (taskId, revision) = when (action) {
+        is ScheduledTaskAction.Resume -> action.taskId to action.expectedRevision
+        is ScheduledTaskAction.RunNow -> action.taskId to action.expectedRevision
+        is ScheduledTaskAction.Create -> return authorizedDraft(action.draft)
+        is ScheduledTaskAction.Update -> action.taskId to action.expectedRevision
+        else -> return true
+    }
+    val task = lookup(taskId) ?: return false
+    if (task.revision != revision) return false
+    val draft = when (action) {
+        is ScheduledTaskAction.Resume -> action.draft
+        is ScheduledTaskAction.Update -> action.draft
+        else -> null
+    }
+    return if (draft != null) authorizedDraft(draft) else authorize(task.target, task.monitor, task.grants)
+}
+
+/** A revoked run stops its schedule only while the same run is current. */
+internal suspend fun scheduledRunAuthorized(
+    current: suspend () -> Boolean,
+    authorize: suspend () -> Boolean,
+    onRevoked: suspend () -> Unit,
+): Boolean {
+    if (!current()) return false
+    if (authorize()) return true
+    onRevoked()
+    return false
+}
+
 internal sealed interface ScheduledRunCollection {
     data class Ready(val requests: List<ScheduledTaskRunRequest>) : ScheduledRunCollection
 
@@ -56,7 +118,31 @@ internal class ScheduledTaskHost(
     private val pluginRuntimeManager: PluginRuntimeManager,
     private val systemScheduler: ScheduledTaskWakeScheduler,
     private val now: () -> Instant = Instant::now,
+    /** Checks both saved grants against current installation, account and source authorization. */
+    private val checkMonitor: suspend (ScheduledTaskMonitorCheck) -> PlatformMonitorResult? = { null },
+    /** Returns a cold signal only while the same source and grants are authorized. */
+    private val observeMonitor: suspend (ScheduledTaskMonitorCheck) -> Flow<PlatformMonitorResult>? = { null },
+    /** Rechecks saved targets and grants against the current host authority. */
+    private val authorizeTask: suspend (ScheduledTaskTarget?, ScheduledTaskMonitor?, List<ScheduledTaskToolGrant>) -> Boolean =
+        { target, monitor, grants -> target == null && monitor == null && grants.isEmpty() },
 ) {
+    private val mutationGate = ScheduledTaskMutationGate()
+
+    /** Only host-mediated task mutations and short delivery commits enter this gate. */
+    internal suspend fun <T> withTaskMutation(block: suspend () -> T): T = mutationGate.withMutation(block)
+
+    internal suspend fun commitScheduledDelivery(request: ScheduledTaskRunRequest, commit: suspend () -> Boolean): Boolean =
+        withTaskMutation {
+            if (activeIdentityOrNull() != request.installationIdentity) return@withTaskMutation false
+            withActiveHandle(request.installationIdentity) { handle ->
+                handle.canContinueRun(request.installationIdentity, request.runId) && commit()
+            } == true
+        }
+
+    private val monitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val monitorMutex = Mutex()
+    private val monitorJobs = mutableMapOf<String, Pair<Pair<ToolInstallationIdentity, Long>, Job>>()
+
     suspend fun onProcessReady(): ScheduledRunCollection {
         return collectPendingRuns(mode = ScheduledTaskScheduleMode.KEEP)
     }
@@ -69,10 +155,25 @@ internal class ScheduledTaskHost(
     private suspend fun collectPendingRuns(mode: ScheduledTaskScheduleMode): ScheduledRunCollection {
         val active = activeIdentityOrNull()
         if (active == null) {
+            refreshMonitorSubscriptions(null)
             val unavailable = scheduledPluginUnavailable()
             if (unavailable) return ScheduledRunCollection.Deferred
             systemScheduler.schedule(null, mode)
             return ScheduledRunCollection.Ready(emptyList())
+        }
+
+        // Release the scheduled plugin's handle lock before calling a platform plugin.
+        val checks = withActiveHandle(active) { it.monitorChecks(active, now()) }
+            ?: return ScheduledRunCollection.Deferred
+        for (check in checks) {
+            val result = checkMonitor(check)
+            if (result == null) {
+                withActiveHandle(active) {
+                    it.setDependencyAvailability(active, check.taskId, check.revision, false, "AUTHORIZATION_UNAVAILABLE", now())
+                }
+            } else {
+                withActiveHandle(active) { it.recordMonitorCheck(active, check, result, now()) }
+            }
         }
 
         val result = pluginRuntimeManager.withActivePluginHandle(
@@ -86,12 +187,14 @@ internal class ScheduledTaskHost(
             systemScheduler.schedule(nextWakeAt, mode)
             requests
         } ?: return ScheduledRunCollection.Deferred
+        refreshMonitorSubscriptions(active)
         return ScheduledRunCollection.Ready(result)
     }
 
     suspend fun refreshSchedule() {
         val active = activeIdentityOrNull()
         if (active == null) {
+            refreshMonitorSubscriptions(null)
             if (!scheduledPluginUnavailable()) systemScheduler.schedule(null, ScheduledTaskScheduleMode.REPLACE)
             return
         }
@@ -101,6 +204,51 @@ internal class ScheduledTaskHost(
             handleType = ScheduledTasksPluginHandle::class.java,
         ) { handle ->
             systemScheduler.schedule(handle.nextWakeAt(now(), active), ScheduledTaskScheduleMode.REPLACE)
+        }
+        refreshMonitorSubscriptions(active)
+    }
+
+    private suspend fun refreshMonitorSubscriptions(active: ToolInstallationIdentity?) = monitorMutex.withLock {
+        val monitors = if (active == null) emptyList() else
+            withActiveHandle(active) { it.activeMonitors(active) }.orEmpty()
+        val desired = monitors.associateBy { it.taskId }
+        val iterator = monitorJobs.iterator()
+        while (iterator.hasNext()) {
+            val (taskId, existing) = iterator.next()
+            if (desired[taskId]?.revision != existing.first.second || active != existing.first.first || !existing.second.isActive) {
+                existing.second.cancel()
+                iterator.remove()
+            }
+        }
+        if (active == null) return@withLock
+        for (check in monitors) {
+            if (check.taskId in monitorJobs) continue
+            val signals = observeMonitor(check) ?: continue
+            val job = monitorScope.launch {
+                try {
+                    signals.collect {
+                        // Signals are hints. Recheck current authorization and query from the durable cursor.
+                        if (activeIdentityOrNull() != active) return@collect
+                        val current = withActiveHandle(active) { it.activeMonitors(active) }
+                            ?.firstOrNull { it.taskId == check.taskId && it.revision == check.revision } ?: return@collect
+                        val result = checkMonitor(current)
+                        withActiveHandle(active) { handle ->
+                            if (result == null) {
+                                handle.setDependencyAvailability(active, current.taskId, current.revision, false,
+                                    "AUTHORIZATION_UNAVAILABLE", now())
+                            } else {
+                                handle.recordMonitorCheck(active, current, result, now())
+                            }
+                        }
+                        systemScheduler.schedule(now(), ScheduledTaskScheduleMode.APPEND)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Periodic checks remain scheduled when a signal source fails.
+                }
+            }
+            monitorJobs[check.taskId] = (active to check.revision) to job
         }
     }
 
@@ -137,7 +285,10 @@ internal class ScheduledTaskHost(
             ?: return ScheduledTaskActionResult.Rejected(
                 com.elymbot.core.contract.ScheduledTaskRejection.UNAUTHORIZED,
             )
-        val result = withActiveHandle(active) { handle -> handle.requestAction(access, requestId, action) }
+        if (!authorizeAction(active, access, action, stampMainDraft = true)) {
+            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        }
+        val result = withTaskMutation { withActiveHandle(active) { handle -> handle.requestAction(access, requestId, action) } }
             ?: return ScheduledTaskActionResult.Rejected(
                 com.elymbot.core.contract.ScheduledTaskRejection.INACTIVE_INSTALLATION,
             )
@@ -164,11 +315,43 @@ internal class ScheduledTaskHost(
             ?: return ScheduledTaskActionResult.Rejected(
                 com.elymbot.core.contract.ScheduledTaskRejection.UNAUTHORIZED,
             )
-        val result = withActiveHandle(active) { handle ->
+        if (approved && !authorizeConfirmation(active, accessNow, confirmationId)) {
+            return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+        }
+        val result = withTaskMutation { withActiveHandle(active) { handle ->
             handle.confirmAction(accessNow, confirmationId, initiatingExecutionId, approved)
-        } ?: return ScheduledTaskActionResult.Rejected(
+        } } ?: return ScheduledTaskActionResult.Rejected(
             com.elymbot.core.contract.ScheduledTaskRejection.INACTIVE_INSTALLATION,
         )
+        refreshSchedule()
+        return result
+    }
+
+    /** Called only after the host verifies an explicit confirmation from the original caller. */
+    suspend fun confirmOriginalAction(
+        accessNow: ScheduledTaskAccessContext,
+        confirmationId: String,
+        initiatingExecutionId: String,
+        approved: Boolean,
+        /** Host-only recheck. Must not acquire a plugin handle or the task mutation gate. */
+        authorizeOriginal: suspend () -> Boolean,
+    ): ScheduledTaskActionResult {
+        val active = activeIdentityOrNull()
+            ?: return ScheduledTaskActionResult.Rejected(com.elymbot.core.contract.ScheduledTaskRejection.INACTIVE_INSTALLATION)
+        if (accessNow.installationIdentity != active || accessNow.origin == ScheduledTaskAccessOrigin.APP_UI_MAIN ||
+            confirmationId.isBlank() || initiatingExecutionId.isBlank()
+        ) return ScheduledTaskActionResult.Rejected(com.elymbot.core.contract.ScheduledTaskRejection.UNAUTHORIZED)
+        if (approved) {
+            val uiAccess = mainUiAccess(active, MAIN_SESSION_ID)
+                ?: return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+            if (!authorizeConfirmation(active, uiAccess, confirmationId)) {
+                return ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+            }
+        }
+        val result = withTaskMutation { withActiveHandle(active) {
+            if (!authorizeOriginal()) ScheduledTaskActionResult.Rejected(ScheduledTaskRejection.UNAUTHORIZED)
+            else it.confirmAction(accessNow, confirmationId, initiatingExecutionId, approved)
+        } } ?: ScheduledTaskActionResult.Rejected(com.elymbot.core.contract.ScheduledTaskRejection.INACTIVE_INSTALLATION)
         refreshSchedule()
         return result
     }
@@ -179,6 +362,10 @@ internal class ScheduledTaskHost(
             PluginInstanceAvailability.UNAVAILABLE -> return ScheduledRunClaimResult.Deferred
             PluginInstanceAvailability.INVALIDATED -> return ScheduledRunClaimResult.Stale
             PluginInstanceAvailability.ACTIVE -> Unit
+        }
+        if (!authorized(request.target, request.monitor, request.grants)) {
+            blockUnauthorizedRun(request)
+            return ScheduledRunClaimResult.Stale
         }
         val result = pluginRuntimeManager.withActivePluginHandle(
             pluginId = request.installationIdentity.pluginId,
@@ -249,19 +436,109 @@ internal class ScheduledTaskHost(
             )
     }
 
-    suspend fun resumeClaimedRun(request: ScheduledTaskRunRequest): ScheduledRunClaimResult =
-        when (pluginRuntimeManager.instanceAvailability(request.installationIdentity)) {
-            PluginInstanceAvailability.ACTIVE -> ScheduledRunClaimResult.Claimed
+    suspend fun resumeClaimedRun(request: ScheduledTaskRunRequest): ScheduledRunClaimResult {
+        return when (pluginRuntimeManager.instanceAvailability(request.installationIdentity)) {
+            PluginInstanceAvailability.ACTIVE -> {
+                if (!authorized(request.target, request.monitor, request.grants)) {
+                    blockUnauthorizedRun(request)
+                    return ScheduledRunClaimResult.Stale
+                }
+                val valid = withActiveHandle(request.installationIdentity) {
+                    it.canContinueRun(request.installationIdentity, request.runId)
+                } ?: return ScheduledRunClaimResult.Deferred
+                if (valid) ScheduledRunClaimResult.Claimed else ScheduledRunClaimResult.Stale
+            }
             PluginInstanceAvailability.RESTORING,
             PluginInstanceAvailability.UNAVAILABLE -> ScheduledRunClaimResult.Deferred
             PluginInstanceAvailability.INVALIDATED -> ScheduledRunClaimResult.Stale
         }
+    }
+
+    /**
+     * Called outside the plugin handle lock so the host can inspect other installed plugins.
+     * The plugin also checks the task revision when it applies the action.
+     */
+    private suspend fun authorizeAction(
+        identity: ToolInstallationIdentity,
+        access: ScheduledTaskAccessContext,
+        action: ScheduledTaskAction,
+        stampMainDraft: Boolean = false,
+    ): Boolean = scheduledTaskActionAuthorized(
+        action = action,
+        stampMainDraft = stampMainDraft,
+        lookup = { taskId ->
+            val snapshot = withActiveHandle(identity) { it.snapshot(access, taskId) }
+                as? ScheduledTaskSnapshotResult.Visible
+            snapshot?.snapshot?.tasks?.singleOrNull { it.id == taskId }
+        },
+        authorize = ::authorized,
+    )
+
+    private suspend fun authorizeConfirmation(
+        identity: ToolInstallationIdentity,
+        access: ScheduledTaskAccessContext,
+        confirmationId: String,
+    ): Boolean {
+        val action = pluginRuntimeManager.withActivePluginHandle(
+            pluginId = identity.pluginId,
+            installationIdentity = identity,
+            handleType = ScheduledTaskPendingActionProvider::class.java,
+        ) { it.pendingAction(confirmationId) } ?: return false
+        return authorizeAction(identity, access, action)
+    }
+
+    /** Stop the same revision before settling the run, so the next alarm cannot enqueue it again. */
+    private suspend fun blockUnauthorizedRun(request: ScheduledTaskRunRequest, settle: Boolean = true) {
+        withActiveHandle(request.installationIdentity) { handle ->
+            handle.setDependencyAvailability(
+                request.installationIdentity, request.taskId, request.scheduleRevision,
+                false, "AUTHORIZATION_UNAVAILABLE", now(),
+            )
+            if (settle) {
+                handle.recordRunReceipt(
+                    request.installationIdentity,
+                    request.toReceipt(ScheduledTaskRunStatus.CANCELLED, ScheduledTaskRunFailureKind.HOST_REJECTED),
+                )
+            }
+        }
+    }
+
+    /** Recheck while an Agent turn is running, before each model request and tool execution. */
+    internal suspend fun recheckRunningAuthorization(request: ScheduledTaskRunRequest): Boolean {
+        if (activeIdentityOrNull() != request.installationIdentity) return false
+        return scheduledRunAuthorized(
+            current = {
+                withActiveHandle(request.installationIdentity) {
+                    it.canContinueRun(request.installationIdentity, request.runId)
+                } ?: false
+            },
+            authorize = { authorized(request.target, request.monitor, request.grants) },
+            // The running turn owns its final receipt, including any already delivered actions.
+            onRevoked = { blockUnauthorizedRun(request, settle = false) },
+        )
+    }
+
+    private suspend fun authorized(
+        target: ScheduledTaskTarget?,
+        monitor: ScheduledTaskMonitor?,
+        grants: List<ScheduledTaskToolGrant>,
+    ): Boolean {
+        if (target == null && monitor == null && grants.isEmpty()) return true
+        return try {
+            authorizeTask(target, monitor, grants)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     /** Returns whether the App can clear the pending receipt, including permanently retired installations. */
     suspend fun settleRunReceipt(
         request: ScheduledTaskRunRequest,
         status: ScheduledTaskRunStatus,
         failureKind: ScheduledTaskRunFailureKind? = null,
+        actionReceipts: List<ScheduledTaskActionReceipt> = emptyList(),
     ): Boolean {
         val identity = request.installationIdentity
         return when (pluginRuntimeManager.instanceAvailability(identity)) {
@@ -269,7 +546,7 @@ internal class ScheduledTaskHost(
             PluginInstanceAvailability.RESTORING,
             PluginInstanceAvailability.UNAVAILABLE -> false
             PluginInstanceAvailability.ACTIVE -> withActiveHandle(identity) { handle ->
-                handle.recordRunReceipt(identity, request.toReceipt(status, failureKind))
+                handle.recordRunReceipt(identity, request.toReceipt(status, failureKind, actionReceipts))
                 true
             } ?: (pluginRuntimeManager.instanceAvailability(identity) == PluginInstanceAvailability.INVALIDATED)
         }
@@ -324,6 +601,7 @@ internal class ScheduledTaskHost(
     private fun ScheduledTaskRunRequest.toReceipt(
         status: ScheduledTaskRunStatus,
         failureKind: ScheduledTaskRunFailureKind?,
+        actionReceipts: List<ScheduledTaskActionReceipt> = emptyList(),
     ) = ScheduledTaskRunReceipt(
         taskId = taskId,
         runId = runId,
@@ -331,6 +609,7 @@ internal class ScheduledTaskHost(
         status = status,
         updatedAt = now(),
         failureKind = failureKind,
+        actionReceipts = actionReceipts,
     )
 
     private companion object {

@@ -1,0 +1,4 @@
+<resources>
+    <string name="elym_platform_command_updated">平台权限已更新。</string>
+    <string name="elym_platform_command_denied">没有执行此命令的权限。</string>
+</resources>

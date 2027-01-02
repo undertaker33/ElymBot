@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="elym_media_image">Image</string>
+    <string name="elym_media_voice">Voice</string>
+    <string name="elym_media_audio">Audio</string>
+    <string name="elym_media_video">Video</string>
+    <string name="elym_media_file">File</string>
+    <string name="elym_media_image_unavailable">Image unavailable</string>
+    <string name="elym_media_voice_unavailable">Voice unavailable</string>
+    <string name="elym_media_audio_unavailable">Audio unavailable</string>
+    <string name="elym_media_video_unavailable">Video unavailable</string>
+    <string name="elym_media_file_unavailable">File unavailable</string>
+    <string name="elym_media_too_large">%1$s exceeds the size limit</string>
+    <string name="elym_media_named_summary">%1$s · %2$s</string>
+    <string name="elym_media_unsupported">Unsupported content</string>
+    <string name="elym_media_unsupported_kind">Unsupported content · %1$s</string>
+    <string name="elym_media_reference_label">Quoted</string>
+    <string name="elym_media_reference_image">Quoted image thumbnail</string>
+    <string name="elym_media_reference_unavailable">Referenced message unavailable</string>
+</resources>

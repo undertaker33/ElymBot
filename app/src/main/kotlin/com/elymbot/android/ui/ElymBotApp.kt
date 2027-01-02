@@ -8,6 +8,8 @@ import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.ui.unit.Density
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
@@ -50,6 +52,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.runtime.rememberCoroutineScope
 import com.elymbot.android.ElymBotApplication
 import com.elymbot.android.R
 import com.elymbot.android.data.AppearanceMode
@@ -64,14 +67,19 @@ import com.elymbot.android.runtime.background.ForegroundServiceObservation
 import com.elymbot.android.runtime.background.PlatformNotificationRouteRequest
 import com.elymbot.android.runtime.background.PlatformNotificationSessionRoute
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal class ElymBotViewModel(val service: ElymBotUiService) : ViewModel() {
     var issue by mutableStateOf<UiIssue?>(null)
@@ -98,13 +106,21 @@ internal enum class Page(val title: Int, val icon: Int) {
     Gallery(R.string.elym_persona, R.drawable.elym_person),
     Models(R.string.elym_config, R.drawable.elym_sliders),
     Platform(R.string.elym_platform, R.drawable.elym_platform),
+    Bot(R.string.tp_title, R.drawable.elym_platform),
+    BotPermissions(R.string.tp_title, R.drawable.elym_lock),
+    QrBot(R.string.elym_platform, R.drawable.elym_platform),
+    QrBotPermissions(R.string.tp_title, R.drawable.elym_lock),
+    Wechat(R.string.tp_wechat, R.drawable.elym_platform),
+    WechatPermissions(R.string.tp_title, R.drawable.elym_lock),
     Qq(R.string.elym_plugin_qq, R.drawable.elym_platform),
     QqRules(R.string.elym_qq_rules, R.drawable.elym_sliders),
     Plugins(R.string.elym_plugins, R.drawable.elym_plugin),
+    PluginConfiguration(R.string.elym_config, R.drawable.elym_sliders),
     PluginDetail(R.string.elym_plugins, R.drawable.elym_plugin),
     Settings(R.string.elym_settings, R.drawable.elym_settings),
     ToolPermissions(R.string.tp_title, R.drawable.elym_lock),
     CacheSettings(R.string.cache_title, R.drawable.elym_box),
+    MaterialSpace(R.string.media_space_title, R.drawable.elym_box),
     BackgroundSettings(R.string.elym_bg_settings_title, R.drawable.elym_lock),
     About(R.string.elym_about, R.drawable.elym_settings),
     Faq(R.string.elym_faq, R.drawable.elym_info),
@@ -121,6 +137,142 @@ internal enum class NavTransitionKind {
     Forward,
     Container,
     Back,
+}
+
+internal fun materialSlideDirection(kind: NavTransitionKind, reverseTab: Boolean): Int = when (kind) {
+    NavTransitionKind.Back -> -1
+    NavTransitionKind.Tab -> if (reverseTab) -1 else 1
+    NavTransitionKind.Forward, NavTransitionKind.Container -> 1
+}
+
+// Move both opaque pages by exactly one width on the same timeline.
+internal fun AnimatedContentTransitionScope<*>.materialPageTransition(
+    kind: NavTransitionKind,
+    reducedMotion: Boolean,
+    reverseTab: Boolean = false,
+): ContentTransform {
+    if (reducedMotion) return (EnterTransition.None togetherWith ExitTransition.None).using(null)
+    val duration = when (kind) {
+        NavTransitionKind.Back -> ElymBotMotion.PageBackOutMillis
+        NavTransitionKind.Tab -> ElymBotMotion.PageTabMillis
+        NavTransitionKind.Forward, NavTransitionKind.Container -> ElymBotMotion.PageForwardMillis
+    }
+    val sign = materialSlideDirection(kind, reverseTab)
+    val enter = slideInHorizontally(tween(duration, easing = ElymBotMotion.EaseEffects)) { sign * it }
+    val exit = slideOutHorizontally(tween(duration, easing = ElymBotMotion.EaseEffects)) { -sign * it }
+    return (enter togetherWith exit).using(null)
+}
+
+internal fun AnimatedContentTransitionScope<*>.pageTransition(
+    kind: NavTransitionKind,
+    reducedMotion: Boolean,
+    density: Density,
+): ContentTransform = if (reducedMotion) {
+    (EnterTransition.None togetherWith ExitTransition.None).using(null)
+} else {
+    val enter: EnterTransition
+    val exit: ExitTransition
+    val zIndex: Float
+    when (kind) {
+        NavTransitionKind.Container -> {
+            val d = ElymBotMotion.PageContainerMillis
+            val ease = ElymBotMotion.SpringSpatialEasing
+            enter = slideInVertically(tween(d, easing = ease)) { with(density) { 26.dp.roundToPx() } } +
+                scaleIn(tween(d, easing = ease), initialScale = 0.91f, transformOrigin = TransformOrigin(0.5f, 0.5f)) +
+                fadeIn(tween(160, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.84f)
+            exit = ExitTransition.KeepUntilTransitionsFinished
+            zIndex = 2f
+        }
+        NavTransitionKind.Forward -> {
+            val d = ElymBotMotion.PageForwardMillis
+            val ease = ElymBotMotion.SpringForwardEasing
+            enter = slideInHorizontally(tween(d, easing = ease)) { with(density) { 30.dp.roundToPx() } } +
+                scaleIn(tween(d, easing = ease), initialScale = 0.972f) +
+                fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.80f)
+            exit = ExitTransition.KeepUntilTransitionsFinished
+            zIndex = 2f
+        }
+        NavTransitionKind.Tab -> {
+            val d = ElymBotMotion.PageTabMillis
+            val ease = ElymBotMotion.SpringTabEasing
+            enter = slideInVertically(tween(d, easing = ease)) { with(density) { 11.dp.roundToPx() } } +
+                scaleIn(tween(d, easing = ease), initialScale = 0.985f) +
+                fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.72f)
+            exit = ExitTransition.KeepUntilTransitionsFinished
+            zIndex = 2f
+        }
+        NavTransitionKind.Back -> {
+            enter = scaleIn(tween(ElymBotMotion.PageBackInMillis, easing = ElymBotMotion.SpringBackInEasing), initialScale = 0.955f) +
+                fadeIn(tween(240, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.82f)
+            exit = slideOutHorizontally(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing)) {
+                with(density) { 40.dp.roundToPx() }
+            } +
+                scaleOut(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing), targetScale = 0.88f) +
+                fadeOut(tween(240, easing = ElymBotMotion.SpringBackOutEasing))
+            zIndex = 0f
+        }
+    }
+    ContentTransform(enter, exit, targetContentZIndex = zIndex, sizeTransform = null)
+}
+
+internal class PageBackGesture {
+    val progress = Animatable(0f)
+    var fromRight by mutableStateOf(false)
+
+    fun pageModifier(reducedMotion: Boolean): Modifier = Modifier
+        .fillMaxSize()
+        .clipToBounds()
+        .graphicsLayer {
+            val gestureProgress = if (reducedMotion) 0f else progress.value
+            if (gestureProgress > 0.001f) {
+                val s = 1f - gestureProgress * 0.12f
+                scaleX = s
+                scaleY = s
+                val dir = if (fromRight) -1f else 1f
+                translationX = dir * gestureProgress * 36.dp.toPx()
+                shadowElevation = gestureProgress * 24.dp.toPx()
+                shape = RoundedCornerShape((gestureProgress * 30f).dp)
+                clip = true
+            }
+        }
+}
+
+@Composable
+internal fun rememberPageBackGesture(enabled: Boolean, reducedMotion: Boolean, back: () -> Unit): PageBackGesture {
+    val gesture = remember { PageBackGesture() }
+    PredictiveBackHandler(enabled = enabled) { progressFlow ->
+        try {
+            progressFlow.collect { event ->
+                gesture.fromRight = event.swipeEdge == BackEventCompat.EDGE_RIGHT
+                if (!reducedMotion) {
+                    gesture.progress.snapTo(event.progress.coerceIn(0f, 1f))
+                }
+            }
+            gesture.progress.snapTo(0f)
+            back()
+        } catch (cancelled: CancellationException) {
+            if (reducedMotion) {
+                gesture.progress.snapTo(0f)
+            } else {
+                gesture.progress.animateTo(0f, ElymBotMotion.plushSpring())
+            }
+            throw cancelled
+        }
+    }
+    return gesture
+}
+
+@Composable
+internal fun BoxScope.PageBackIndicator(gesture: PageBackGesture, reducedMotion: Boolean) {
+    if (!reducedMotion && gesture.progress.value > 0.01f) {
+        PredictiveBackEdgeDroplet(
+            progress = gesture.progress.value,
+            fromRight = gesture.fromRight,
+            modifier = Modifier
+                .align(if (gesture.fromRight) Alignment.CenterEnd else Alignment.CenterStart)
+                .padding(horizontal = 8.dp),
+        )
+    }
 }
 
 internal fun resolveNavTransitionKind(
@@ -168,20 +320,25 @@ internal data class Destination(
     val transition: NavTransitionKind = NavTransitionKind.Tab,
     val backPages: List<Page> = emptyList(),
     val rulesEntry: Int = 0,
+    val tools: Boolean = false,
+    val anchorMessageId: String? = null,
+    val anchorRecordId: String? = null,
 ) {
     val depth: Int
         get() {
             val sessionsDepth = if (mainId == null) 1 else 2
             return when (page) {
-                Page.Chat -> if (sessionId == null) 1 else sessionsDepth + 1
+                Page.Chat -> if (backPages.isNotEmpty()) 1 + backPages.size else if (sessionId == null) 1 else sessionsDepth + 1
                 Page.Sessions -> sessionsDepth
-                Page.ToolPermissions, Page.CacheSettings, Page.About, Page.Faq -> 1
+                Page.ToolPermissions, Page.CacheSettings, Page.MaterialSpace, Page.About, Page.Faq -> 1
                 Page.BackgroundSettings -> 1 + backPages.size
                 Page.Diagnostics -> if (backPages.isEmpty()) 2 else 1 + backPages.size
                 Page.Models, Page.Plugins -> if (backPages.isEmpty()) 0 else 1 + backPages.size
                 Page.PluginDetail -> if (backPages.isEmpty()) 1 else 2 + backPages.size
-                Page.Qq -> 1 + backPages.size
-                Page.QqRules -> 2 + backPages.size
+                Page.BotPermissions, Page.QrBotPermissions, Page.WechatPermissions -> 2 + backPages.size
+                Page.Bot, Page.QrBot, Page.Wechat, Page.Qq -> 1 + backPages.size
+                Page.PluginConfiguration -> back().depth + 1
+                Page.QqRules -> if (backPages.lastOrNull() in listOf(Page.Models, Page.ToolPermissions)) back().depth + 1 else 2 + backPages.size
                 Page.AppSetup -> 1 + backPages.size
                 Page.ScheduledTasks -> 2 + backPages.size
                 Page.ScheduledTaskDetail -> 3 + backPages.size
@@ -194,16 +351,29 @@ internal data class Destination(
         (if (pluginPublisherId != null) ":$pluginPublisherId" else "") +
         (if (taskId != null) ":$taskId" else "") +
         (if (backPages.isEmpty()) "" else backPages.joinToString(prefix = ":")) +
-        (if (page == Page.QqRules) ":$rulesEntry" else "")
+        (if (page == Page.QqRules) ":$rulesEntry:$tools" else "") +
+        (if (anchorMessageId != null) ":anchor=$anchorMessageId:${anchorRecordId.orEmpty()}" else "")
 
     fun back(): Destination = when (page) {
-        Page.QqRules -> copy(page = Page.Qq)
+        Page.Bot, Page.QrBot, Page.Wechat -> if (backPages.lastOrNull() == Page.PluginDetail) {
+            Destination(Page.PluginDetail, pluginId = pluginId, pluginPublisherId = pluginPublisherId, backPages = backPages.dropLast(1))
+        } else Destination(Page.Platform)
+        Page.PluginConfiguration -> if (backPages.lastOrNull() == Page.PluginDetail) {
+            Destination(Page.PluginDetail, pluginId = pluginId, pluginPublisherId = pluginPublisherId, backPages = backPages.dropLast(1))
+        } else Destination(Page.Models, backPages = backPages.dropLast(1))
+        Page.QqRules -> when (val parent = backPages.lastOrNull()) {
+            Page.Models, Page.ToolPermissions -> Destination(parent, backPages = backPages.dropLast(1))
+            else -> copy(page = Page.Qq, tools = false)
+        }
+        Page.BotPermissions -> copy(page = Page.Bot)
+        Page.QrBotPermissions -> copy(page = Page.QrBot)
+        Page.WechatPermissions -> copy(page = Page.Wechat)
         Page.PluginDetail -> Destination(Page.Plugins, backPages = backPages)
         Page.ScheduledTaskDetail -> copy(page = Page.ScheduledTasks, taskId = null)
         else -> backPages.lastOrNull()?.let { Destination(it, backPages = backPages.dropLast(1)) } ?: when (page) {
             Page.Chat -> if (sessionId == null) Destination() else copy(page = Page.Sessions, sessionId = null, title = "")
             Page.Sessions -> if (mainId == null) Destination() else copy(page = Page.Chat, ownerId = null)
-            Page.ToolPermissions, Page.CacheSettings, Page.About, Page.Faq, Page.BackgroundSettings -> Destination(Page.Settings)
+            Page.ToolPermissions, Page.CacheSettings, Page.MaterialSpace, Page.About, Page.Faq, Page.BackgroundSettings -> Destination(Page.Settings)
             Page.Diagnostics -> Destination(Page.Faq)
             Page.Qq -> Destination(Page.Platform)
             Page.ScheduledTasks -> Destination(Page.Chat, mainId = mainId)
@@ -215,19 +385,25 @@ internal data class Destination(
         val Saver = listSaver<Destination, String>(
             save = { destination ->
                 val itemId = when (destination.page) {
-                    Page.PluginDetail -> listOf(destination.pluginId.orEmpty())
+                    Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions, Page.PluginDetail, Page.PluginConfiguration -> listOf(destination.pluginId.orEmpty())
+                    Page.QqRules -> listOf(destination.tools.toString())
                     Page.ScheduledTaskDetail -> listOf(destination.taskId.orEmpty())
                     else -> emptyList()
                 }
-                // An empty entry separates publisher metadata from the saved back stack.
-                val publisher = destination.pluginPublisherId?.let { listOf("", it) }.orEmpty()
+                // An empty entry separates publisher or anchor metadata from the saved back stack.
+                val metadata = when {
+                    destination.pluginPublisherId != null -> listOf("", destination.pluginPublisherId)
+                    destination.page == Page.Chat && destination.anchorMessageId != null ->
+                        listOf("", destination.anchorMessageId, destination.anchorRecordId.orEmpty())
+                    else -> emptyList()
+                }
                 listOf(
                     destination.page.name,
                     destination.mainId.orEmpty(),
                     destination.ownerId.orEmpty(),
                     destination.sessionId.orEmpty(),
                     destination.title,
-                ) + itemId + destination.backPages.map(Page::name) + publisher
+                ) + itemId + destination.backPages.map(Page::name) + metadata
             },
             restore = { saved ->
                 val page = saved[0]
@@ -236,14 +412,17 @@ internal data class Destination(
                 val session = saved[3]
                 val title = saved[4]
                 val restoredPage = Page.valueOf(page)
-                val isPluginDetail = restoredPage == Page.PluginDetail
+                val isPluginDetail = restoredPage in listOf(Page.PluginDetail, Page.PluginConfiguration, Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions)
+                val savedTools = saved.getOrNull(5)?.takeIf { restoredPage == Page.QqRules }?.toBooleanStrictOrNull()
                 val isTaskDetail = restoredPage == Page.ScheduledTaskDetail
-                val hasItemId = isPluginDetail || isTaskDetail
+                val hasItemId = isPluginDetail || isTaskDetail || savedTools != null
                 val pluginId = saved.getOrNull(5)?.takeIf { isPluginDetail && it.isNotEmpty() }
                 val taskId = saved.getOrNull(5)?.takeIf { isTaskDetail && it.isNotEmpty() }
                 val savedTail = saved.drop(if (hasItemId) 6 else 5)
                 val backPages = savedTail.takeWhile { it.isNotEmpty() }
                 val pluginPublisherId = savedTail.getOrNull(backPages.size + 1)?.takeIf { isPluginDetail && it.isNotEmpty() }
+                val anchorMessageId = savedTail.getOrNull(backPages.size + 1)?.takeIf { restoredPage == Page.Chat && it.isNotEmpty() }
+                val anchorRecordId = savedTail.getOrNull(backPages.size + 2)?.takeIf { restoredPage == Page.Chat && it.isNotEmpty() }
                 // Earlier versions opened configuration over the current chat.
                 val target = if (restoredPage == Page.Models && (main.isNotEmpty() || session.isNotEmpty())) Page.Chat else restoredPage
                 Destination(
@@ -255,7 +434,10 @@ internal data class Destination(
                     pluginId = pluginId,
                     pluginPublisherId = pluginPublisherId,
                     taskId = taskId,
+                    tools = savedTools == true,
                     backPages = backPages.map(Page::valueOf),
+                    anchorMessageId = anchorMessageId,
+                    anchorRecordId = anchorRecordId,
                 )
             },
         )
@@ -328,8 +510,8 @@ internal fun ElymBotApp(
     val tasksAvailable by tasksAvailability.collectAsStateWithLifecycle(false)
     val appUpdate by service.appUpdate.collectAsStateWithLifecycle(AppUpdateState())
     val pluginManagement by service.pluginManagement.collectAsStateWithLifecycle(initialValue = null)
-    val qqInstalledWithoutMain = mainId == null &&
-        pluginManagement?.installed?.any { it.pluginId == QqPluginId } == true
+    val platformInstalledWithoutMain = mainId == null &&
+        pluginManagement?.installed?.any { it.pluginId in setOf(QqPluginId, WechatPluginId, BotPluginId, QrBotPluginId) } == true
     val selectedLaunchPlatformIds by service.selectedLaunchPlatformIds.collectAsStateWithLifecycle(emptySet())
     val platformState by key(service, mainId) {
         val updates = remember { mainId?.let(service::platformConnections) ?: flowOf<PlatformConnectionsState?>(null) }
@@ -337,7 +519,26 @@ internal fun ElymBotApp(
     }
     val qqConnection = platformState?.takeIf { it.authorized }?.connections
         ?.firstOrNull { it.pluginId == QqPluginId && it.availability != PlatformAvailability.NotInstalled }
+    val botConnection = platformState?.takeIf { it.authorized }?.connections
+        ?.firstOrNull { it.pluginId == BotPluginId && it.availability != PlatformAvailability.NotInstalled }
+    val qrBotConnection = platformState?.takeIf { it.authorized }?.connections
+        ?.firstOrNull { it.pluginId == QrBotPluginId && it.availability != PlatformAvailability.NotInstalled }
+    val wechatConnection = platformState?.takeIf { it.authorized }?.connections
+        ?.firstOrNull { it.pluginId == WechatPluginId && it.availability != PlatformAvailability.NotInstalled }
+    val qrBotDynamicName = rememberDynamicPluginName(
+        service = service,
+        sessionId = mainId,
+        pluginId = QrBotPluginId,
+        active = qrBotConnection?.enabled == true && qrBotConnection.availability == PlatformAvailability.Active,
+    )
+    val dynamicPlatformNames = remember(qrBotDynamicName) {
+        if (qrBotDynamicName != null) mapOf(QrBotPluginId to qrBotDynamicName) else emptyMap()
+    }
     val qqSettingsSession = mainId?.takeIf { qqConnection?.enabled == true }
+    val qqAccountState = key(service, qqSettingsSession) {
+        val policy = remember { qqSettingsSession?.let { service.platformAccountSettings(it, QqPluginId) } ?: flowOf(null) }
+        policy.collectAsStateWithLifecycle(initialValue = null)
+    }
     val qqPolicyState = key(service, qqSettingsSession) {
         val policy = remember { qqSettingsSession?.let(service::qqPlatformSettings) ?: flowOf(null) }
         policy.collectAsStateWithLifecycle(initialValue = null)
@@ -365,6 +566,20 @@ internal fun ElymBotApp(
     val currentPersonas by rememberUpdatedState(personas)
     val currentActivePersona by rememberUpdatedState(active)
     val activeBackgroundPort = backgroundSettingsPort ?: rememberBackgroundSettingsPort()
+    val mediaRefreshScope = rememberCoroutineScope()
+    // The two screens overlap during navigation. Only their active lifecycle collectors
+    // keep the grant snapshot alive, and the last unsubscribe drops the replay.
+    val visibleMediaSpace = remember(service) {
+        service.mediaSpace.stateIn(
+            mediaRefreshScope,
+            SharingStarted.WhileSubscribed(replayExpirationMillis = 0),
+            initialValue = null,
+        )
+    }
+    LifecycleResumeEffect(service) {
+        val refresh = mediaRefreshScope.launch { service.refreshMediaSpace() }
+        onPauseOrDispose { refresh.cancel() }
+    }
     var backgroundSummarySnapshot by remember(activeBackgroundPort) {
         mutableStateOf(activeBackgroundPort.refresh())
     }
@@ -399,9 +614,6 @@ internal fun ElymBotApp(
     }
     val reducedMotion = motionMode == MotionMode.REDUCED || !systemAnimatorsEnabled
 
-    val backProgress = remember { Animatable(0f) }
-    var backFromRight by remember { mutableStateOf(false) }
-
     fun navigate(next: Destination, returning: Boolean = false, container: Boolean = false) {
         if (destination.page == Page.AppSetup && next.page != Page.AppSetup &&
             next.page != Page.BackgroundSettings
@@ -417,30 +629,33 @@ internal fun ElymBotApp(
     }
     val back = { navigate(destination.back(), returning = true) }
     val canNavigateBack = destination.page != Page.Gallery || destination.backPages.isNotEmpty()
-    PredictiveBackHandler(enabled = canNavigateBack) { progressFlow ->
-        try {
-            progressFlow.collect { event ->
-                backFromRight = event.swipeEdge == BackEventCompat.EDGE_RIGHT
-                if (!reducedMotion) {
-                    backProgress.snapTo(event.progress.coerceIn(0f, 1f))
-                }
-            }
-            backProgress.snapTo(0f)
-            back()
-        } catch (cancelled: CancellationException) {
-            if (reducedMotion) {
-                backProgress.snapTo(0f)
-            } else {
-                backProgress.animateTo(0f, ElymBotMotion.plushSpring())
-            }
-            throw cancelled
-        }
-    }
+    val backGesture = rememberPageBackGesture(canNavigateBack, reducedMotion) { back() }
 
     val visibleChatId = destination.displayedChatId
-    LifecycleStartEffect(visibleChatId) {
-        model.perform { service.setViewedConversation(visibleChatId) }
-        onStopOrDispose { model.perform { service.setViewedConversation(null) } }
+    val viewedAnchor = destination.anchorMessageId
+    val viewedLock = remember { Mutex() }
+    var anchorAvailable by remember(visibleChatId, viewedAnchor, destination.anchorRecordId) { mutableStateOf<Boolean?>(null) }
+    LifecycleStartEffect(Triple(visibleChatId, viewedAnchor, destination.anchorRecordId)) {
+        val job = mediaRefreshScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                viewedLock.withLock {
+                    if (visibleChatId != null && viewedAnchor != null) {
+                        anchorAvailable = service.setViewedConversationAtMessage(visibleChatId, viewedAnchor)
+                    } else {
+                        service.setViewedConversation(visibleChatId)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (viewedAnchor != null) anchorAvailable = false
+            }
+        }
+        onStopOrDispose {
+            job.cancel()
+            anchorAvailable = null
+            model.perform { viewedLock.withLock { service.setViewedConversation(null) } }
+        }
     }
 
     val pendingNotification by key(pendingNotificationRoute) {
@@ -491,7 +706,14 @@ internal fun ElymBotApp(
     }
     LaunchedEffect(mainId, destination.page, destination.sessionId) {
         if (mainId != null && destination.page == Page.Chat && destination.sessionId == mainId) {
-            destination = Destination(page = Page.Chat, mainId = mainId, transition = destination.transition)
+            destination = Destination(
+                page = Page.Chat,
+                mainId = mainId,
+                transition = destination.transition,
+                backPages = destination.backPages,
+                anchorMessageId = destination.anchorMessageId,
+                anchorRecordId = destination.anchorRecordId,
+            )
         }
     }
 
@@ -518,12 +740,10 @@ internal fun ElymBotApp(
     }
 
     ElymBotTheme(dark = darkTheme, reducedMotion = reducedMotion) {
+        CompositionLocalProvider(LocalDynamicPlatformNames provides dynamicPlatformNames) {
         val pageBackground = pageBackgroundBrush()
         val imeVisible = WindowInsets.isImeVisible
         val density = LocalDensity.current
-        val gestureActive by remember(reducedMotion) {
-            derivedStateOf { !reducedMotion && backProgress.value > 0.01f }
-        }
         Box(
             Modifier.fillMaxSize()
                 .background(pageBackground)
@@ -531,72 +751,14 @@ internal fun ElymBotApp(
         ) {
             AnimatedContent(
                 targetState = destination,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clipToBounds()
-                    .graphicsLayer {
-                        val gestureProgress = if (reducedMotion) 0f else backProgress.value
-                        if (gestureProgress > 0.001f) {
-                            val s = 1f - gestureProgress * 0.12f
-                            scaleX = s
-                            scaleY = s
-                            val dir = if (backFromRight) -1f else 1f
-                            translationX = dir * gestureProgress * with(density) { 36.dp.toPx() }
-                            shadowElevation = gestureProgress * with(density) { 24.dp.toPx() }
-                            shape = RoundedCornerShape((gestureProgress * 30f).dp)
-                            clip = true
-                        }
-                    },
+                modifier = backGesture.pageModifier(reducedMotion),
                 contentKey = { it.key },
                 label = "Page navigation",
                 transitionSpec = {
-                    if (reducedMotion) {
-                        (EnterTransition.None togetherWith ExitTransition.None).using(null)
+                    if (initialState.page == Page.MaterialSpace || targetState.page == Page.MaterialSpace) {
+                        materialPageTransition(targetState.transition, reducedMotion)
                     } else {
-                        val kind = targetState.transition
-                        val enter: EnterTransition
-                        val exit: ExitTransition
-                        val zIndex: Float
-                        when (kind) {
-                            NavTransitionKind.Container -> {
-                                val d = ElymBotMotion.PageContainerMillis
-                                val ease = ElymBotMotion.SpringSpatialEasing
-                                enter = slideInVertically(tween(d, easing = ease)) { with(density) { 26.dp.roundToPx() } } +
-                                    scaleIn(tween(d, easing = ease), initialScale = 0.91f, transformOrigin = TransformOrigin(0.5f, 0.5f)) +
-                                    fadeIn(tween(160, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.84f)
-                                exit = ExitTransition.KeepUntilTransitionsFinished
-                                zIndex = 2f
-                            }
-                            NavTransitionKind.Forward -> {
-                                val d = ElymBotMotion.PageForwardMillis
-                                val ease = ElymBotMotion.SpringForwardEasing
-                                enter = slideInHorizontally(tween(d, easing = ease)) { with(density) { 30.dp.roundToPx() } } +
-                                    scaleIn(tween(d, easing = ease), initialScale = 0.972f) +
-                                    fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.80f)
-                                exit = ExitTransition.KeepUntilTransitionsFinished
-                                zIndex = 2f
-                            }
-                            NavTransitionKind.Tab -> {
-                                val d = ElymBotMotion.PageTabMillis
-                                val ease = ElymBotMotion.SpringTabEasing
-                                enter = slideInVertically(tween(d, easing = ease)) { with(density) { 11.dp.roundToPx() } } +
-                                    scaleIn(tween(d, easing = ease), initialScale = 0.985f) +
-                                    fadeIn(tween(180, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.72f)
-                                exit = ExitTransition.KeepUntilTransitionsFinished
-                                zIndex = 2f
-                            }
-                            NavTransitionKind.Back -> {
-                                enter = scaleIn(tween(ElymBotMotion.PageBackInMillis, easing = ElymBotMotion.SpringBackInEasing), initialScale = 0.955f) +
-                                    fadeIn(tween(240, easing = ElymBotMotion.EaseEffects), initialAlpha = 0.82f)
-                                exit = slideOutHorizontally(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing)) {
-                                    with(density) { 40.dp.roundToPx() }
-                                } +
-                                    scaleOut(tween(ElymBotMotion.PageBackOutMillis, easing = ElymBotMotion.SpringBackOutEasing), targetScale = 0.88f) +
-                                    fadeOut(tween(240, easing = ElymBotMotion.SpringBackOutEasing))
-                                zIndex = 0f
-                            }
-                        }
-                        ContentTransform(enter, exit, targetContentZIndex = zIndex, sizeTransform = null)
+                        pageTransition(targetState.transition, reducedMotion, density)
                     }
                 },
             ) { screen ->
@@ -638,6 +800,25 @@ internal fun ElymBotApp(
                                 val isSubRoute = screen.backPages.isNotEmpty()
                                 ConfigurationPage(
                                     model, config, current, footerClearance,
+                                    sessionId = mainId,
+                                    installed = pluginManagement?.installed.orEmpty(),
+                                    platformConnections = platformState?.takeIf { it.authorized }?.connections.orEmpty(),
+                                    onConfigure = { installed ->
+                                        if (current && mainId != null) navigate(
+                                            Destination(
+                                                Page.PluginConfiguration, mainId = mainId, pluginId = installed.pluginId,
+                                                pluginPublisherId = installed.publisherId, backPages = screen.backPages + Page.Models,
+                                            ),
+                                        )
+                                    },
+                                    onPlatformTools = {
+                                        if (current && mainId != null && qqConnection != null) navigate(
+                                            Destination(
+                                                Page.QqRules, mainId = mainId, tools = true, rulesEntry = ++qqRulesEntry,
+                                                backPages = screen.backPages + Page.Models,
+                                            ),
+                                        )
+                                    },
                                     category = if (isSubRoute) faqConfigurationCategory else dockConfigurationCategory,
                                     onCategoryChange = { category ->
                                         if (current) {
@@ -653,6 +834,7 @@ internal fun ElymBotApp(
                                     resolveBackgroundSettingsSummaryStatusRes(backgroundSummarySnapshot),
                                 )
                                 SettingsPage(
+                                    visibleMediaSpace = visibleMediaSpace,
                                     model = model,
                                     names = commands,
                                     current = current,
@@ -666,6 +848,7 @@ internal fun ElymBotApp(
                                     hasAppUpdate = availableUpdate != null,
                                     onToolPermissions = { if (current) navigate(Destination(Page.ToolPermissions)) },
                                     onCacheSettings = { if (current) navigate(Destination(Page.CacheSettings)) },
+                                    onMaterialSpace = { if (current) navigate(Destination(Page.MaterialSpace)) },
                                     onBackgroundSettings = {
                                         if (current) navigate(Destination(Page.BackgroundSettings))
                                     },
@@ -681,10 +864,103 @@ internal fun ElymBotApp(
                                 onLaunchSettingsIntent = onLaunchBackgroundSettingsIntent,
                                 shouldRouteNotificationPermissionToSettings = shouldRouteBackgroundPermissionToSettings,
                             )
-                            Page.ToolPermissions -> ToolPermissionsPage(
-                                service.toolPermissionCatalog, service.toolPermissions, service::setToolPermission, backFromScreen,
-                            )
+                            Page.ToolPermissions, Page.BotPermissions, Page.QrBotPermissions, Page.WechatPermissions, Page.QqRules -> stateHolder.SaveableStateProvider(screen.key) {
+                                if (screen.page == Page.QqRules && !screen.tools) {
+                                    QqRulesScreen(
+                                        model, mainId?.takeIf { it == screen.mainId }, qqConnection?.takeIf { mainId == screen.mainId },
+                                        current, backFromScreen, accountState = qqAccountState.value.takeIf { mainId == screen.mainId },
+                                    )
+                                } else {
+                                    val valid = screen.page == Page.ToolPermissions || mainId == screen.mainId
+                                    ToolPermissionsPage(
+                                        remember(service) { service.toolPermissionCatalog },
+                                        remember(service) { service.toolPermissions },
+                                        service::setToolPermission, backFromScreen,
+                                        installed = pluginManagement?.installed?.map { it.pluginId }?.toSet(),
+                                        initial = when (screen.page) {
+                                            Page.QqRules -> PermissionTarget.Qq
+                                            Page.WechatPermissions -> PermissionTarget.Wechat
+                                            Page.BotPermissions -> PermissionTarget.Bot
+                                            Page.QrBotPermissions -> PermissionTarget.QrBot
+                                            else -> null
+                                        },
+                                        account = qqAccountState.value.takeIf { valid },
+                                        model = model, sessionId = mainId, current = current,
+                                        qqActive = valid && qqConnection?.enabled == true &&
+                                            qqConnection.availability == PlatformAvailability.Active,
+                                        qqOnline = valid && qqConnection?.runtime?.phase ==
+                                            com.elymbot.core.contract.PlatformRuntimePhase.CONNECTED,
+                                        botOnline = valid && botConnection?.enabled == true &&
+                                            botConnection.availability == PlatformAvailability.Active &&
+                                            botConnection.runtime?.phase == com.elymbot.core.contract.PlatformRuntimePhase.CONNECTED,
+                                        qrBotOnline = valid && qrBotConnection?.enabled == true &&
+                                            qrBotConnection.availability == PlatformAvailability.Active &&
+                                            qrBotConnection.runtime?.phase == com.elymbot.core.contract.PlatformRuntimePhase.CONNECTED,
+                                        wechatOnline = valid && wechatConnection?.runtime?.phase ==
+                                            com.elymbot.core.contract.PlatformRuntimePhase.CONNECTED,
+                                        wechatActive = valid && wechatConnection?.enabled == true &&
+                                            wechatConnection.availability == PlatformAvailability.Active,
+                                    )
+                                }
+                            }
                             Page.CacheSettings -> CacheSettingsPage(backFromScreen)
+                            Page.MaterialSpace -> stateHolder.SaveableStateProvider(screen.key) {
+                                MaterialSpacePage(
+                                    visibleMediaSpace = visibleMediaSpace,
+                                    model = model,
+                                    current = current,
+                                    back = backFromScreen,
+                                    onOpenSessionMessage = { targetSessionId, messageId, recordId ->
+                                        val originKey = screen.key
+                                        val ownerId = try {
+                                            service.resolveSessionOwner(targetSessionId)
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (_: Exception) {
+                                            null
+                                        }?.takeIf { it.isNotBlank() }
+                                        val activeMainId = currentMainId ?: try {
+                                            service.mainSession.firstOrNull()?.id
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                        val isMainSession = activeMainId != null && targetSessionId == activeMainId
+                                        val personaExists = if (isMainSession) {
+                                            currentActivePersona != null
+                                        } else {
+                                            ownerId != null && currentPersonas.any { it.id == ownerId }
+                                        }
+                                        currentCoroutineContext().ensureActive()
+                                        if (destination.key != originKey) return@MaterialSpacePage false
+                                        if (ownerId != null && personaExists) {
+                                            val next = if (isMainSession) {
+                                                Destination(
+                                                    page = Page.Chat,
+                                                    mainId = targetSessionId,
+                                                    backPages = listOf(Page.MaterialSpace),
+                                                    anchorMessageId = messageId,
+                                                    anchorRecordId = recordId,
+                                                )
+                                            } else {
+                                                Destination(
+                                                    page = Page.Chat,
+                                                    ownerId = ownerId,
+                                                    sessionId = targetSessionId,
+                                                    backPages = listOf(Page.MaterialSpace),
+                                                    anchorMessageId = messageId,
+                                                    anchorRecordId = recordId,
+                                                )
+                                            }
+                                            navigate(next)
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                )
+                            }
                             Page.About -> AboutPage(
                                 backFromScreen, appUpdate,
                                 onCheckForUpdate = {
@@ -937,6 +1213,8 @@ internal fun ElymBotApp(
                                 val fromFaq = screen.backPages.lastOrNull() == Page.Faq
                                 PluginsPage(
                                     model, pluginManagement, current, footerClearance,
+                                    platformConnections = platformState?.takeIf { it.authorized }?.connections.orEmpty(),
+                                    sessionId = mainId,
                                     tab = if (fromFaq) faqPluginTab else dockPluginTab,
                                     onTabChange = { tab ->
                                         if (current) {
@@ -958,14 +1236,50 @@ internal fun ElymBotApp(
                                     },
                                 )
                             }
+                            Page.PluginConfiguration -> screen.pluginId?.let { id ->
+                                val installed = pluginManagement?.installed?.singleOrNull {
+                                    it.pluginId == id && it.publisherId == screen.pluginPublisherId &&
+                                        it.enabled && it.availability == PluginRuntimeAvailability.Active && !it.cleanupPending
+                                }
+                                PluginConfigurationPage(
+                                    model, id, mainId?.takeIf { it == screen.mainId && installed != null }, current, backFromScreen,
+                                )
+                            }
                             Page.PluginDetail -> screen.pluginId?.let { id ->
                                 PluginDetailPage(
+                                    sessionId = mainId,
                                     model = model,
                                     pluginId = id,
                                     publisherId = screen.pluginPublisherId,
                                     state = pluginManagement,
                                     current = current,
                                     onBack = backFromScreen,
+                                    onConfigure = {
+                                        if (current && mainId != null) navigate(
+                                            screen.copy(
+                                                page = Page.PluginConfiguration, mainId = mainId,
+                                                backPages = screen.backPages + Page.PluginDetail,
+                                            ),
+                                        )
+                                    },
+                                    onOpenBot = mainId?.takeIf { botConnection != null }?.let { sessionId ->
+                                        {
+                                            if (current) navigate(screen.copy(page = Page.Bot, mainId = sessionId,
+                                                backPages = screen.backPages + Page.PluginDetail))
+                                        }
+                                    },
+                                    onOpenQrBot = mainId?.takeIf { qrBotConnection != null }?.let { sessionId ->
+                                        {
+                                            if (current) navigate(screen.copy(page = Page.QrBot, mainId = sessionId,
+                                                backPages = screen.backPages + Page.PluginDetail))
+                                        }
+                                    },
+                                    onOpenWechat = mainId?.takeIf { wechatConnection != null }?.let { sessionId ->
+                                        {
+                                            if (current) navigate(screen.copy(page = Page.Wechat, mainId = sessionId,
+                                                backPages = screen.backPages + Page.PluginDetail))
+                                        }
+                                    },
                                     onOpenQq = mainId?.takeIf { qqConnection != null }?.let { sessionId ->
                                         { if (current) navigate(Destination(Page.Qq, mainId = sessionId, backPages = listOf(Page.Plugins))) }
                                     },
@@ -979,14 +1293,24 @@ internal fun ElymBotApp(
                                     state = platformState,
                                     current = current,
                                     footerClearance = footerClearance,
+                                    onBot = mainId?.takeIf { botConnection != null }?.let { sessionId ->
+                                        { if (current) navigate(Destination(Page.Bot, mainId = sessionId)) }
+                                    },
+                                    onQrBot = mainId?.takeIf { qrBotConnection != null }?.let { sessionId ->
+                                        { if (current) navigate(Destination(Page.QrBot, mainId = sessionId, pluginId = QrBotPluginId)) }
+                                    },
+                                    onWechat = mainId?.takeIf { wechatConnection != null }?.let { sessionId ->
+                                        { if (current) navigate(Destination(Page.Wechat, mainId = sessionId)) }
+                                    },
                                     onQq = { if (current && mainId != null && qqConnection != null) navigate(Destination(Page.Qq, mainId = mainId)) },
                                     onPlugins = if (pluginManagement != null) ({ if (current) navigate(Destination(Page.Plugins)) }) else null,
-                                    onActivatePersona = if (qqInstalledWithoutMain) {
+                                    onActivatePersona = if (platformInstalledWithoutMain) {
                                         { if (current) navigate(Destination(Page.Gallery)) }
                                     } else null,
                                     model = model,
                                     sessionId = mainId,
                                     selectedLaunchIds = selectedLaunchPlatformIds,
+                                    qqAccount = qqAccountState.value,
                                 )
                             }
                             Page.Qq -> QqPlatformPage(
@@ -998,18 +1322,33 @@ internal fun ElymBotApp(
                                         navigate(Destination(Page.Plugins))
                                     }
                                 }) else null,
-                                onEditRules = {
+                                policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
+                                onEditRules = { tools ->
                                     if (current) {
                                         qqRulesEntry += 1
-                                        navigate(screen.copy(page = Page.QqRules, rulesEntry = qqRulesEntry))
+                                        navigate(screen.copy(page = Page.QqRules, rulesEntry = qqRulesEntry, tools = tools))
                                     }
                                 },
-                                policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
+                                accountState = qqAccountState.value.takeIf { mainId == screen.mainId },
                             )
-                            Page.QqRules -> QqRulesScreen(
-                                model, mainId?.takeIf { it == screen.mainId }, qqConnection?.takeIf { mainId == screen.mainId },
+                            Page.Bot -> BotPlatformPage(
+                                model, mainId?.takeIf { it == screen.mainId }, botConnection?.takeIf { mainId == screen.mainId },
                                 current, backFromScreen,
-                                policyState = qqPolicyState.value.takeIf { mainId == screen.mainId },
+                                onPermissions = { if (current) navigate(screen.copy(page = Page.BotPermissions)) },
+                            )
+                            Page.QrBot -> QrBotPlatformPage(
+                                model = model,
+                                sessionId = mainId?.takeIf { it == screen.mainId },
+                                connection = qrBotConnection?.takeIf { mainId == screen.mainId },
+                                current = current,
+                                back = backFromScreen,
+                                onPermissions = { if (current) navigate(screen.copy(page = Page.QrBotPermissions)) },
+                                pluginId = screen.pluginId ?: QrBotPluginId,
+                            )
+                            Page.Wechat -> WechatPlatformPage(
+                                model, mainId?.takeIf { it == screen.mainId }, wechatConnection?.takeIf { mainId == screen.mainId },
+                                current, backFromScreen,
+                                onPermissions = { if (current) navigate(screen.copy(page = Page.WechatPermissions)) },
                             )
                             Page.ScheduledTasks -> screen.mainId?.let { id ->
                                 stateHolder.SaveableStateProvider(screen.key) {
@@ -1058,6 +1397,14 @@ internal fun ElymBotApp(
                                         onOpenTasks = if (screen.sessionId == null && id == mainId && tasksAvailable) {
                                             { if (current) navigate(Destination(Page.ScheduledTasks, mainId = id)) }
                                         } else null,
+                                        anchorMessageId = screen.anchorMessageId,
+                                        anchorRecordId = screen.anchorRecordId,
+                                        anchorAvailable = if (current) anchorAvailable else null,
+                                        onClearAnchor = {
+                                            if (current && destination.key == screen.key) {
+                                                destination = destination.copy(anchorMessageId = null, anchorRecordId = null)
+                                            }
+                                        },
                                     )
                                 }
                             }
@@ -1066,20 +1413,12 @@ internal fun ElymBotApp(
                 }
             }
 
-            if (gestureActive) {
-                PredictiveBackEdgeDroplet(
-                    progress = backProgress.value,
-                    fromRight = backFromRight,
-                    modifier = Modifier
-                        .align(if (backFromRight) Alignment.CenterEnd else Alignment.CenterStart)
-                        .padding(horizontal = 8.dp),
-                )
-            }
+            PageBackIndicator(backGesture, reducedMotion)
 
             var selectedRoot by remember {
                 mutableStateOf(
                     destination.page.takeIf { destination.depth == 0 } ?: when (destination.page) {
-                        Page.ToolPermissions, Page.CacheSettings, Page.About, Page.Faq, Page.Diagnostics -> Page.Settings
+                        Page.ToolPermissions, Page.CacheSettings, Page.MaterialSpace, Page.About, Page.Faq, Page.Diagnostics -> Page.Settings
                         Page.BackgroundSettings -> when (destination.backPages.firstOrNull()) {
                             Page.AppSetup -> Page.Gallery
                             else -> Page.Settings
@@ -1087,7 +1426,17 @@ internal fun ElymBotApp(
                         Page.Models -> if (destination.backPages.isEmpty()) Page.Models else Page.Settings
                         Page.Plugins -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
                         Page.PluginDetail -> if (destination.backPages.isEmpty()) Page.Plugins else Page.Settings
-                        Page.Qq, Page.QqRules -> if (destination.backPages.isEmpty()) Page.Platform else Page.Settings
+                        Page.PluginConfiguration -> when (destination.backPages.firstOrNull()) {
+                            Page.Models -> Page.Models
+                            Page.PluginDetail -> Page.Plugins
+                            else -> Page.Settings
+                        }
+                        Page.Bot, Page.BotPermissions, Page.QrBot, Page.QrBotPermissions, Page.Wechat, Page.WechatPermissions, Page.Qq, Page.QqRules -> when (destination.backPages.firstOrNull()) {
+                            null -> Page.Platform
+                            Page.Models -> Page.Models
+                            Page.Plugins, Page.PluginDetail -> Page.Plugins
+                            else -> Page.Settings
+                        }
                         Page.AppSetup -> destination.backPages.lastOrNull()?.let { Page.Settings } ?: Page.Gallery
                         Page.ScheduledTasks, Page.ScheduledTaskDetail -> when (destination.backPages.firstOrNull()) {
                             Page.Faq -> Page.Settings
@@ -1165,5 +1514,6 @@ internal fun ElymBotApp(
                 updateSheetOpen = false
             },
         )
+        }
     }
 }

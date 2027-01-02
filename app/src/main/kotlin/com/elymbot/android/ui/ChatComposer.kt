@@ -1,6 +1,5 @@
 package com.elymbot.android.ui
 
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -47,7 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elymbot.android.R
 
-private const val MaxDraftLength = 1800
+internal const val MaxComposerDraftLength = 1800
 internal val FloatingComposerHorizontalMargin = 12.dp
 internal val FloatingComposerInnerPadding = 5.dp
 internal val FloatingComposerSingleLineHeight = 48.dp + FloatingComposerInnerPadding * 2
@@ -77,11 +76,16 @@ internal fun ChatComposer(
     commandNames: Map<ChatCommand, String>,
     main: Boolean,
     enabled: Boolean,
-    image: String?,
-    onRemoveImage: () -> Unit,
-    onPickImage: () -> Unit,
+    draftSegments: List<ChatDraftSegment>,
+    onRemoveSegment: (Long) -> Unit,
+    onPullBackTextSegment: (Long) -> Unit,
+    onPickImages: () -> Unit,
+    onPickAudio: () -> Unit,
+    onPickVideo: () -> Unit,
+    onPickFiles: () -> Unit,
     onSend: () -> Unit,
     attachmentsEnabled: Boolean = true,
+    canMutateAttachments: Boolean = attachmentsEnabled,
     sendAction: @Composable () -> Unit,
 ) {
     var expanded by remember(enabled, attachmentsEnabled) { mutableStateOf(false) }
@@ -101,30 +105,20 @@ internal fun ChatComposer(
     }
     val commandDraft = SlashCommandTrigger.prompt(draft.text, availableCommands.values)
     BackHandler(candidates.isNotEmpty()) { dismissed = true }
-    val visibleImage = image.takeIf { attachmentsEnabled }
+    val visibleSegments = if (attachmentsEnabled) draftSegments else emptyList()
     Column(
         Modifier.fillMaxWidth().onFocusChanged { composerHasFocus = it.hasFocus }.focusGroup(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (visibleImage != null || candidates.isNotEmpty()) {
+        if (visibleSegments.isNotEmpty() || candidates.isNotEmpty()) {
             Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (visibleImage != null) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = SurfaceColor,
-                        border = BorderStroke(1.dp, Line),
-                        shadowElevation = 3.dp,
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Photo(Uri.parse(visibleImage), Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)))
-                            Text(stringResource(R.string.elym_attachment), Modifier.weight(1f), color = Muted, fontSize = 12.sp)
-                            RoundAction(R.drawable.elym_close, stringResource(R.string.elym_remove_image), onRemoveImage)
-                        }
-                    }
+                if (visibleSegments.isNotEmpty()) {
+                    ChatDraftPreviewStrip(
+                        segments = visibleSegments,
+                        enabled = enabled && canMutateAttachments,
+                        onRemoveSegment = onRemoveSegment,
+                        onPullBackTextSegment = onPullBackTextSegment,
+                    )
                 }
                 if (match != null && candidates.isNotEmpty()) {
                     Surface(
@@ -140,7 +134,7 @@ internal fun ChatComposer(
                                 val selectedDraft = match.replace(draft.text, literal, takesArgument)
                                 DropdownMenuItem(
                                     text = { Text(literal, fontSize = 14.sp, color = Ink) },
-                                    enabled = selectedDraft.text.length <= MaxDraftLength,
+                                    enabled = selectedDraft.text.length <= MaxComposerDraftLength,
                                     onClick = {
                                         dismissed = true
                                         onDraftChange(selectedDraft)
@@ -182,18 +176,52 @@ internal fun ChatComposer(
                                 label = stringResource(R.string.elym_add_image),
                                 icon = R.drawable.elym_photo,
                                 index = menuIndex++,
+                                enabled = enabled && canMutateAttachments,
                                 upward = true,
                             ) {
                                 expanded = false
                                 dismissed = true
-                                onPickImage()
+                                onPickImages()
+                            }
+                            ChatInputMenuItem(
+                                label = stringResource(R.string.chat_input_add_audio),
+                                icon = { tint -> ChatInputMediaGlyph(ChatMediaKind.AUDIO, tint, size = 18.dp) },
+                                index = menuIndex++,
+                                enabled = enabled && canMutateAttachments,
+                                upward = true,
+                            ) {
+                                expanded = false
+                                dismissed = true
+                                onPickAudio()
+                            }
+                            ChatInputMenuItem(
+                                label = stringResource(R.string.chat_input_add_video),
+                                icon = { tint -> ChatInputMediaGlyph(ChatMediaKind.VIDEO, tint, size = 18.dp) },
+                                index = menuIndex++,
+                                enabled = enabled && canMutateAttachments,
+                                upward = true,
+                            ) {
+                                expanded = false
+                                dismissed = true
+                                onPickVideo()
+                            }
+                            ChatInputMenuItem(
+                                label = stringResource(R.string.chat_input_add_file),
+                                icon = { tint -> ChatInputMediaGlyph(ChatMediaKind.FILE, tint, size = 18.dp) },
+                                index = menuIndex++,
+                                enabled = enabled && canMutateAttachments,
+                                upward = true,
+                            ) {
+                                expanded = false
+                                dismissed = true
+                                onPickFiles()
                             }
                         }
                         FlClashMenuItem(
                             label = stringResource(R.string.elym_composer_commands),
                             icon = R.drawable.elym_chat,
                             index = menuIndex,
-                            enabled = commandDraft.text.length <= MaxDraftLength,
+                            enabled = commandDraft.text.length <= MaxComposerDraftLength,
                             upward = true,
                         ) {
                             expanded = false
@@ -208,10 +236,10 @@ internal fun ChatComposer(
                     value = draft,
                     onValueChange = { value ->
                         if (value.text != draft.text || value.selection != draft.selection) dismissed = false
-                        if (value.text.length <= MaxDraftLength) {
+                        if (value.text.length <= MaxComposerDraftLength) {
                             onDraftChange(value)
                         } else {
-                            onDraftChange(TextFieldValue(value.text.take(MaxDraftLength), value.selection))
+                            onDraftChange(TextFieldValue(value.text.take(MaxComposerDraftLength), value.selection))
                         }
                     },
                     maxLines = 5,
@@ -292,7 +320,7 @@ internal fun resolveChatComposerControlState(
     writable: Boolean,
     hasActiveDelivery: Boolean,
     draftText: String,
-    hasImage: Boolean,
+    hasDraftSegments: Boolean,
     commandNames: Map<ChatCommand, String>,
     submitting: Boolean,
     controlling: Boolean,
@@ -416,7 +444,7 @@ internal fun resolveChatComposerControlState(
         )
     }
 
-    val canSendIdle = canMutateControl && (hasText || hasImage)
+    val canSendIdle = canMutateControl && (hasText || hasDraftSegments)
     return ChatComposerControlState(
         mode = ChatTurnMode.Idle,
         attachmentsEnabled = true,

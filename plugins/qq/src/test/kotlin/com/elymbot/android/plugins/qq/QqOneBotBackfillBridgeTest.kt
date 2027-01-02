@@ -1,5 +1,6 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PlatformHistoryScope
 import com.elymbot.core.contract.PlatformHistoryScopeProvider
@@ -30,6 +31,7 @@ class QqOneBotBackfillBridgeTest {
             conversationId = "private:$PEER_ID",
             accountId = ACCOUNT_ID,
             actorId = PEER_ID,
+            scene = PlatformMessageScene.PRIVATE,
         )
         val provider = scopeProvider(
             listOf(
@@ -92,6 +94,7 @@ class QqOneBotBackfillBridgeTest {
             conversationId = "group:$GROUP_ID",
             accountId = ACCOUNT_ID,
             actorId = null,
+            scene = PlatformMessageScene.GROUP,
         )
         val bridge = bridge(
             sendAction = { _, _ ->
@@ -127,13 +130,14 @@ class QqOneBotBackfillBridgeTest {
         )
 
         assertEquals(2, result.fetchedRecordCount)
-        assertEquals(1, sink.messages.size)
-        assertEquals(groupRoute.copy(actorId = PEER_ID), sink.messages.single().message.origin)
-        assertEquals(null, sink.messages.single().message.target)
-        assertEquals(PlatformInboundProcessing.CONTEXT_ONLY, sink.messages.single().processing)
-        assertEquals(PlatformHistoryVisibility.GROUP_PUBLIC, sink.messages.single().historyVisibility)
-        assertEquals(PlatformInboundSource.BACKFILL, sink.sources.single())
-        assertEquals(POLICY_REVISION, sink.revisions.single())
+        assertEquals(2, sink.messages.size)
+        assertEquals(setOf(PEER_ID, OTHER_PEER_ID), sink.messages.map { it.message.origin.actorId }.toSet())
+        assertTrue(sink.messages.all { it.message.origin.copy(actorId = null) == groupRoute })
+        assertTrue(sink.messages.all { it.message.target == null })
+        assertTrue(sink.messages.all { it.processing == PlatformInboundProcessing.CONTEXT_ONLY })
+        assertTrue(sink.messages.all { it.historyVisibility == PlatformHistoryVisibility.GROUP_PUBLIC })
+        assertEquals(List(2) { PlatformInboundSource.BACKFILL }, sink.sources)
+        assertEquals(List(2) { POLICY_REVISION }, sink.revisions)
     }
 
     @Test
@@ -226,6 +230,7 @@ class QqOneBotBackfillBridgeTest {
         conversationId = "private:$PEER_ID",
         accountId = ACCOUNT_ID,
         actorId = PEER_ID,
+        scene = PlatformMessageScene.PRIVATE,
     )
 
     private fun historyResponse(messages: List<kotlinx.serialization.json.JsonObject>) = buildJsonObject {

@@ -3,6 +3,7 @@ package com.elymbot.android.ui
 import com.elymbot.core.contract.PlatformLoginException.Reason
 import com.elymbot.android.data.ToolPermissionCatalogItem
 import com.elymbot.android.data.ToolPermissionKey
+import com.elymbot.android.data.ToolPermissionAccountScope
 import com.elymbot.android.data.ToolPermissionLevel
 import android.net.Uri
 import android.content.Intent
@@ -16,6 +17,15 @@ import com.elymbot.core.contract.QqPlatformSettingsRejection
 import com.elymbot.core.contract.QqPlatformSettings
 import com.elymbot.core.contract.QqPlatformSettingsSnapshot
 import com.elymbot.core.contract.PlatformRuntimeState
+import com.elymbot.core.contract.PlatformCapabilities
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.MessageRoute
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.MessageReference
+import com.elymbot.core.contract.ScheduledTaskMonitor
+import com.elymbot.core.contract.PluginConfigurationField
+import com.elymbot.android.session.PlatformAccountSettings
+import com.elymbot.android.session.PlatformAccountPolicySnapshot
 import com.elymbot.core.contract.ScheduledTaskAction
 import com.elymbot.core.contract.ScheduledTaskActionResult
 import com.elymbot.core.contract.ScheduledTaskSnapshotResult
@@ -24,13 +34,93 @@ import com.elymbot.core.contract.ToolInstallationIdentity
 import com.elymbot.core.context.ContextBudget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+
+/** An exact, one-use action awaiting a host user decision. */
+data class PlatformActionConfirmation(
+    val id: String,
+    val sessionId: String,
+    val installation: ToolInstallationIdentity,
+    val accountId: String,
+    val toolId: String,
+    val toolName: String,
+    val target: MessageRoute,
+    val text: String,
+    val expiresAtEpochMillis: Long,
+)
+
+/** A one-use decision for an exact ordinary material operation. Paths are tree-relative labels. */
+data class FileOperationConfirmation(
+    val id: String,
+    val sessionId: String,
+    val operation: com.elymbot.android.data.MaterialOperation,
+    val sourcePath: String,
+    val destinationPath: String?,
+    val contentPreview: String?,
+    val contentTruncated: Boolean,
+    val expiresAtEpochMillis: Long,
+)
 
 interface ElymBotUiService {
+    /** Current-tree file operations. Callers supply their own authorization decision. */
+    val materialFiles: com.elymbot.android.data.MaterialFiles? get() = null
+    val materialArchive: com.elymbot.android.data.MaterialArchive? get() = null
+    val mediaSpace: Flow<MediaSpaceUiState> get() = flowOf(MediaSpaceUiState())
+    suspend fun setMediaSpace(treeUri: Uri, grantFlags: Int): Boolean = false
+    suspend fun clearMediaSpace() = Unit
+    suspend fun refreshMediaSpace() = Unit
+    val fileOperationConfirmations: StateFlow<List<FileOperationConfirmation>> get() = MutableStateFlow(emptyList())
+    suspend fun confirmFileOperation(id: String, approved: Boolean): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+    val platformActionConfirmations: StateFlow<List<PlatformActionConfirmation>> get() = MutableStateFlow(emptyList())
+    suspend fun confirmPlatformAction(id: String, approved: Boolean): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+    suspend fun queryPluginUsage(sessionId: String, installation: ToolInstallationIdentity): com.elymbot.core.contract.PluginUsageResult =
+        com.elymbot.core.contract.PluginUsageResult.Failure(com.elymbot.core.contract.PluginUsageError.UNAVAILABLE)
+    suspend fun submitPlatformVerificationCode(sessionId: String, pluginId: String, code: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    fun pluginConfiguration(sessionId: String, pluginId: String): Flow<PluginConfigurationUiState?> = flowOf(null)
+    suspend fun updatePluginConfiguration(sessionId: String, installation: ToolInstallationIdentity, key: String, value: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    fun platformConversationHosting(sessionId: String, messageId: String): Flow<PlatformConversationHostingState?> = flowOf(null)
+    suspend fun setPlatformConversationPaused(sessionId: String, messageId: String, paused: Boolean): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+    fun scheduledTaskMonitorOptions(sessionId: String): Flow<List<PlatformMonitorOption>> = flowOf(emptyList())
+    suspend fun validateScheduledTaskMonitor(sessionId: String, monitor: ScheduledTaskMonitor): Boolean = false
+    fun manualReplyTarget(sessionId: String, messageId: String): Flow<MessageReference?> = flowOf(null)
+    suspend fun sendManualReply(sessionId: String, messageId: String, expectedTarget: MessageReference, text: String): PlatformUiActionResult =
+        PlatformUiActionResult.Rejected(PlatformUiFailure.InvalidBinding)
+    fun platformAccountSettings(sessionId: String, pluginId: String): Flow<PlatformAccountUiState?> = flowOf(null)
+    fun platformObservedDirectory(sessionId: String, pluginId: String): Flow<List<com.elymbot.core.contract.PlatformDirectoryEntry>> = flowOf(emptyList())
+    suspend fun botSettingsPresenter(sessionId: String, installation: ToolInstallationIdentity): com.elymbot.core.contract.BotSettingsPresenter? = null
+    suspend fun setPlatformAccountHostingPause(
+        sessionId: String, installation: ToolInstallationIdentity, accountId: String, minutes: Long?,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    suspend fun savePlatformAccountSettings(
+        sessionId: String, installation: ToolInstallationIdentity, accountId: String?,
+        expectedRevision: Long?, settings: PlatformAccountSettings, confirmPublicFull: Boolean = false,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    suspend fun bindPlatformOwner(
+        sessionId: String, installation: ToolInstallationIdentity, accountId: String, actorId: String?,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
+    suspend fun resumePlatformHosting(
+        sessionId: String, installation: ToolInstallationIdentity, route: MessageRoute,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     val toolPermissions: Flow<Map<ToolPermissionKey, ToolPermissionLevel>> get() = flowOf(emptyMap())
+    val toolPermissionSourceSnapshots: Flow<Map<String, com.elymbot.android.data.ToolPermissionSourceSnapshot>> get() = flowOf(emptyMap())
     val toolPermissionCatalog: Flow<List<ToolPermissionCatalogItem>> get() = flowOf(emptyList())
     suspend fun setToolPermission(key: ToolPermissionKey, level: ToolPermissionLevel) {
         throw UnsupportedOperationException("Tool permission storage is unavailable")
     }
+    suspend fun setPlatformToolPermission(
+        key: ToolPermissionKey, level: ToolPermissionLevel, source: com.elymbot.android.data.ToolPermissionSourceSnapshot,
+    ) {
+        throw UnsupportedOperationException("Platform permission storage is unavailable")
+    }
+    suspend fun setPlatformToolEnabled(
+        sessionId: String, scope: ToolPermissionAccountScope, toolId: String, enabled: Boolean,
+    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.SettingsUnavailable)
     val executionSnapshots: Flow<Map<String, AgentExecutionSnapshot>> get() = flowOf(emptyMap())
     val personas: Flow<List<PersonaCard>>
     val personaTags: Flow<List<String>>
@@ -51,10 +141,14 @@ interface ElymBotUiService {
     suspend fun readToolArtifactPreview(sessionId: String, refId: String): String? = null
 
     suspend fun loadOlderMessages(sessionId: String) = Unit
+    suspend fun loadNewerMessages(sessionId: String) = Unit
+    suspend fun loadLatestMessages(sessionId: String) = Unit
     fun checkpoints(sessionId: String): Flow<List<ChatCheckpoint>>
     suspend fun saveCheckpoint(sessionId: String)
     suspend fun restoreCheckpoint(sessionId: String, displayNumber: Int, expectedCheckpointId: String)
     suspend fun setViewedConversation(sessionId: String?)
+    /** Opens a retained original message in its own conversation. False means the anchor is unavailable. */
+    suspend fun setViewedConversationAtMessage(sessionId: String, messageId: String): Boolean = false
     suspend fun newSession(personaId: String): String
     suspend fun resolveSessionOwner(sessionId: String): String? = null
     suspend fun activatePersona(personaId: String)
@@ -65,12 +159,21 @@ interface ElymBotUiService {
     suspend fun renameSession(sessionId: String, title: String)
     suspend fun deleteSessions(personaId: String, sessionIds: Set<String>)
     suspend fun send(sessionId: String, text: String, image: Uri?)
+    suspend fun sendParts(sessionId: String, parts: List<ChatInputPart>, replyToMessageId: String? = null) {
+        val text = parts.filterIsInstance<ChatInputPart.Text>().joinToString("") { it.text }
+        val attachments = parts.filterIsInstance<ChatInputPart.Attachment>()
+        require(replyToMessageId == null && attachments.size <= 1 &&
+            attachments.all { it.kind == ChatMediaKind.IMAGE })
+        send(sessionId, text, attachments.singleOrNull()?.uri)
+    }
     suspend fun stop(sessionId: String)
     suspend fun pauseTurn(sessionId: String)
     suspend fun resumeTurn(sessionId: String)
     suspend fun steerTurn(sessionId: String, text: String)
     suspend fun retry(sessionId: String)
     suspend fun retryDelivery(messageId: String, deliveryId: String)
+    /** Removes one confirmed failed manual delivery from this conversation's pending actions. */
+    suspend fun dismissFailedDelivery(sessionId: String, messageId: String, deliveryId: String)
     suspend fun skipAppGuide()
     suspend fun setTimeAwarenessEnabled(enabled: Boolean) = Unit
     suspend fun scheduledTasksSnapshot(
@@ -114,6 +217,8 @@ interface ElymBotUiService {
         PlatformBatchActionResult(PlatformBatchAction.Stop, listOf(PlatformBatchActionOutcome.Skipped(null, PlatformBatchSkipReason.NoSelection)))
     fun platformConnections(sessionId: String): Flow<PlatformConnectionsState> = flowOf(PlatformConnectionsState())
     fun qqPlatformSettings(sessionId: String): Flow<QqPlatformSettingsUiState> = flowOf(QqPlatformSettingsUiState())
+    val qqObservedCandidatesVersion: StateFlow<Long> get() = MutableStateFlow(0L)
+    suspend fun listQqObservedUsers(sessionId: String): QqDirectoryResult = listQqFriends(sessionId)
     suspend fun listQqFriends(sessionId: String): QqDirectoryResult =
         QqDirectoryResult.Failed(QqDirectoryFailure.UNSUPPORTED)
     suspend fun listQqGroups(sessionId: String): QqDirectoryResult =
@@ -129,13 +234,6 @@ interface ElymBotUiService {
     suspend fun reconnectPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
     suspend fun logoutPlatform(sessionId: String, pluginId: String): PlatformUiActionResult =
-        PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-    suspend fun bindQqOwnerPrivate(
-        sessionId: String,
-        accountId: String,
-        userId: String,
-    ): PlatformUiActionResult = PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
-    suspend fun unbindQqOwnerPrivate(sessionId: String): PlatformUiActionResult =
         PlatformUiActionResult.Rejected(PlatformUiFailure.PluginUnavailable)
     suspend fun updateQqPlatformSettings(
         sessionId: String,
@@ -160,6 +258,41 @@ interface ElymBotUiService {
     fun probeModel(service: ModelServiceDraft): Flow<ModelProbe>
     suspend fun setModel(role: ModelRole, model: ModelChoice?)
     suspend fun saveCommandNames(names: Map<ChatCommand, String>)
+}
+
+data class PluginConfigurationUiState(
+    val installation: ToolInstallationIdentity,
+    val fields: List<PluginConfigurationField>,
+    val toolIds: List<String> = emptyList(),
+    val toolNames: Map<String, String> = emptyMap(),
+    val supportsUsage: Boolean = false,
+)
+data class PlatformConversationHostingState(val pausedUntil: Long?, val firstUnansweredAt: Long?, val settings: com.elymbot.android.session.PlatformHostingSettings)
+
+data class PlatformMonitorOption(
+    val installation: ToolInstallationIdentity,
+    val channelId: String,
+    val accountId: String,
+    val sourceScenes: Set<com.elymbot.core.contract.PlatformMessageScene>,
+    val targetScenes: Set<com.elymbot.core.contract.PlatformMessageScene>,
+    val checkTools: List<String>,
+    val actionTools: List<String>,
+)
+
+data class PlatformAccountUiState(
+    val installation: ToolInstallationIdentity,
+    val accountId: String?,
+    val runtime: PlatformRuntimeState,
+    val capabilities: PlatformCapabilities,
+    val policy: PlatformAccountPolicySnapshot?,
+    val ownerActorId: String?,
+    val editingAccountId: String? = accountId,
+    val hostingPausedUntil: Long? = null,
+    val automaticOwner: Boolean = false,
+    /** Display hint only. It does not indicate a live session or grant authority. */
+    val hasPreviousLogin: Boolean = false,
+) {
+    val supportedAccountTypes: Set<PlatformAccountType> get() = capabilities.accountTypes
 }
 
 data class ImagePosition(val x: Float = 0.5f, val y: Float = 0.5f)
@@ -208,9 +341,43 @@ data class Conversation(
     val compacting: Boolean = false,
     val canStopCompaction: Boolean = false,
     val hasOlderMessages: Boolean = false,
+    val hasNewerMessages: Boolean = false,
 )
 
 enum class ExternalConversationKind { PRIVATE, GROUP }
+
+data class MediaSpaceUiState(
+    val directoryName: String? = null,
+    val configured: Boolean = false,
+    val available: Boolean = false,
+)
+
+enum class ChatMediaKind { IMAGE, VOICE, AUDIO, VIDEO, FILE }
+
+sealed interface ChatInputPart {
+    data class Text(val text: String) : ChatInputPart
+    data class Attachment(val uri: Uri, val kind: ChatMediaKind) : ChatInputPart
+}
+
+sealed interface ChatDisplayPart {
+    data class Text(val text: String) : ChatDisplayPart
+    data class Attachment(
+        val uri: Uri?,
+        val kind: ChatMediaKind,
+        val name: String? = null,
+        val tooLarge: Boolean = false,
+        /** Retained attachment identity in this message, including unavailable originals. */
+        val recordId: String? = null,
+    ) : ChatDisplayPart
+    data class Unsupported(val kind: String) : ChatDisplayPart
+}
+
+data class ChatMessageReference(
+    val messageId: String,
+    val author: String? = null,
+    val text: String? = null,
+    val parts: List<ChatDisplayPart> = emptyList(),
+)
 
 data class ChatMessage(
     val id: String,
@@ -225,6 +392,8 @@ data class ChatMessage(
     val timestampEpochMillis: Long? = null,
     val statusReceipt: ChatStatusReceipt? = null,
     val toolTrace: ChatToolTrace? = null,
+    val parts: List<ChatDisplayPart> = emptyList(),
+    val reference: ChatMessageReference? = null,
 )
 
 data class ChatToolTrace(
@@ -251,6 +420,9 @@ data class ChatDeliveryTarget(
     val conversationId: String?,
     val accountId: String?,
     val status: ChatDeliveryStatus,
+    val manual: Boolean = false,
+    val retryable: Boolean = false,
+    val scene: PlatformMessageScene = PlatformMessageScene.UNSPECIFIED,
 )
 
 data class ChatDetachedDeliveryReceipt(
@@ -277,6 +449,10 @@ data class ChatPendingDelivery(
     val status: ChatDeliveryStatus,
     val availableAtEpochMillis: Long,
     val releasesChatMessage: Boolean = false,
+    val scene: PlatformMessageScene = PlatformMessageScene.UNSPECIFIED,
+    val manual: Boolean = false,
+    val retryable: Boolean = false,
+    val manualPreview: String? = null,
 )
 
 enum class ChatDeliveryStatus { Pending, Sending, Delivered, Failed, Unknown, Cancelled, Stale }
@@ -435,6 +611,7 @@ data class PlatformConnectionState(
     val availability: PlatformAvailability,
     val runtime: PlatformRuntimeState? = null,
     val ownerBinding: QqOwnerBinding? = null,
+    val verificationRequired: Boolean = false,
 )
 
 enum class PlatformAvailability { NotInstalled, Disabled, Restoring, Active, Unavailable }

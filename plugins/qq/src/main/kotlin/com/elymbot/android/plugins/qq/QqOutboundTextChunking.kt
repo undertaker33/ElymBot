@@ -2,8 +2,54 @@ package com.elymbot.android.plugins.qq
 
 import com.elymbot.core.contract.PlatformDeliveryFailure
 import com.elymbot.core.contract.PlatformDeliveryResult
+import com.elymbot.core.contract.AgentMessageSegment
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 internal const val QQ_OUTBOUND_TEXT_CHUNK_CODE_POINTS = 3_500
+
+/** Splits text at code point boundaries and keeps real mentions in their original order. */
+internal fun qqOutboundChunks(segments: List<AgentMessageSegment>): List<List<JsonObject>> {
+    val chunks = mutableListOf<List<JsonObject>>()
+    var current = mutableListOf<JsonObject>()
+    var remaining = QQ_OUTBOUND_TEXT_CHUNK_CODE_POINTS
+    fun flush() {
+        if (current.isNotEmpty()) chunks += current
+        current = mutableListOf()
+        remaining = QQ_OUTBOUND_TEXT_CHUNK_CODE_POINTS
+    }
+    segments.forEach { segment ->
+        when (segment) {
+            is AgentMessageSegment.Text -> {
+                var start = 0
+                while (start < segment.value.length) {
+                    if (remaining == 0) flush()
+                    val count = minOf(remaining, segment.value.codePointCount(start, segment.value.length))
+                    val end = segment.value.offsetByCodePoints(start, count)
+                    val value = segment.value.substring(start, end)
+                    current += buildJsonObject {
+                        put("type", "text")
+                        put("data", buildJsonObject { put("text", value) })
+                    }
+                    remaining -= count
+                    start = end
+                }
+            }
+            is AgentMessageSegment.Mention -> {
+                if (remaining == 0) flush()
+                current += buildJsonObject {
+                    put("type", "at")
+                    put("data", buildJsonObject { put("qq", segment.accountId) })
+                }
+                remaining--
+            }
+            else -> error("Unsupported QQ outbound segment")
+        }
+    }
+    flush()
+    return chunks
+}
 
 internal fun splitQqOutboundText(
     text: String,

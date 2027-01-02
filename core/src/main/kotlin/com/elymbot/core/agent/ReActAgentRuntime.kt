@@ -3,6 +3,8 @@ package com.elymbot.core.agent
 import com.elymbot.core.context.CompiledContext
 import com.elymbot.core.context.ContextCompiler
 import com.elymbot.core.context.ContextLimitExceededException
+import com.elymbot.core.contract.AgentContextAccess
+import com.elymbot.core.contract.requireCurrentContextAccess
 import com.elymbot.core.contract.AgentEvent
 import com.elymbot.core.contract.AgentToolReceipt
 import com.elymbot.core.contract.AgentControlRejection
@@ -27,6 +29,8 @@ import com.elymbot.core.contract.AskUserReplyDeliveryLookup
 import com.elymbot.core.contract.AskUserSubmissionMetadata
 import com.elymbot.core.contract.CapabilityStatus
 import com.elymbot.core.contract.HistoryReader
+import com.elymbot.core.contract.AuthorizedHistoryMaterialReader
+import com.elymbot.core.contract.HistoryAttachmentKey
 import com.elymbot.core.contract.HistoryImageReadRequest
 import com.elymbot.core.contract.ModelContentPart
 import com.elymbot.core.contract.ModelFinishReason
@@ -56,7 +60,9 @@ import com.elymbot.core.contract.ToolResultStatus
 import com.elymbot.core.contract.ToolScope
 import com.elymbot.core.contract.ModelContentPart.Text
 import com.elymbot.core.tool.HistoryReadToolSource
+import com.elymbot.core.tool.MaterialFileToolSource
 import com.elymbot.core.tool.HISTORY_IMAGE_AVAILABLE
+import com.elymbot.core.tool.HISTORY_ATTACHMENT_IMAGE_AVAILABLE
 import com.elymbot.core.tool.HISTORY_IMAGE_LOCATOR
 import com.elymbot.core.tool.readHistoryImage
 import com.elymbot.core.tool.ReplyToolSource
@@ -125,7 +131,25 @@ class ReActAgentRuntime(
 
     override fun resume(request: AgentRequest): Flow<AgentEvent> = runInternal(request, restore = true)
 
-    private fun runInternal(request: AgentRequest, restore: Boolean): Flow<AgentEvent> = channelFlow {
+    private fun runInternal(inputRequest: AgentRequest, restore: Boolean): Flow<AgentEvent> = channelFlow {
+        val access = try {
+            inputRequest.contextAccessProvider?.current(inputRequest.executionKey) ?: inputRequest.contextAccess
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            send(finished(inputRequest, AgentTerminalStatus.FAILED, AgentFailure(AgentFailureKind.INTERNAL, false)))
+            return@channelFlow
+        }
+        val request = inputRequest.copy(
+            contextAccess = access,
+            currentInput = (access as? AgentContextAccess.Public)?.currentInput ?: inputRequest.currentInput,
+            inputMessage = if (access is AgentContextAccess.Public) {
+                inputRequest.inputMessage?.copy(
+                    segments = access.currentInput.content.filterIsInstance<Text>()
+                        .map { AgentMessageSegment.Text(it.value) },
+                )
+            } else inputRequest.inputMessage,
+        )
         val restoredCheckpoint = if (restore) {
             val store = continuationStore
             if (store == null || activeControls.containsKey(request.executionKey)) {
@@ -643,6 +667,7 @@ class ReActAgentRuntime(
                     is AgentMessageSegment.Audio -> Text("[An audio attachment accompanied this same-turn message.] ")
                     is AgentMessageSegment.Video -> Text("[A video attachment accompanied this same-turn message.] ")
                     is AgentMessageSegment.File -> Text("[A file attachment accompanied this same-turn message.] ")
+                    else -> Text(segment.describeForModel())
                 }
             }
             batches += listOf(ModelMessage(role = ModelRole.USER, content = content))
@@ -717,12 +742,24 @@ class ReActAgentRuntime(
                 AgentFailure(AgentFailureKind.MODEL_REJECTED, retryable = false),
             )
         }
-        replyToolSource = ReplyToolSource(request.replySubmitter)
+        val mediaOptions = (request.replySubmitter as? com.elymbot.core.contract.MediaReplySubmitter)?.let { media ->
+            request.requireCurrentContextAccess()
+            val options = try {
+                media.availableMedia(request.executionKey)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            }
+            request.requireCurrentContextAccess()
+            options
+        }.orEmpty()
+        replyToolSource = ReplyToolSource(request.replySubmitter, mediaOptions)
         val registrations = buildList {
             addAll(request.toolRegistrations)
             add(ToolRegistration(replyToolSource))
             add(ToolRegistration(HistoryReadToolSource(historyReader)))
-            request.toolResultStore?.let { store ->
+            request.toolResultStore?.takeIf { request.contextAccess == AgentContextAccess.Full }?.let { store ->
                 add(ToolRegistration(ToolResultReadToolSource(store)))
             }
             if (askUserDeliveryLookup != null) {
@@ -735,7 +772,7 @@ class ReActAgentRuntime(
                 executionTimeoutMillis = toolTimeoutMillis,
                 registrations = registrations,
                 accessPolicy = request.toolAccessPolicy,
-                resultMaterializer = DefaultToolResultMaterializer(store = request.toolResultStore),
+                resultMaterializer = DefaultToolResultMaterializer(store = request.toolResultStore.takeIf { request.contextAccess == AgentContextAccess.Full }),
             )
         } catch (_: IllegalArgumentException) {
             throw AgentRunFailure(
@@ -751,6 +788,8 @@ class ReActAgentRuntime(
             turnSequence = request.turnSequence,
             historyUpperBoundExclusive = request.historyUpperBoundExclusive,
             inputMessage = request.inputMessage,
+            publicScopeId = (request.contextAccess as? AgentContextAccess.Public)?.scopeId,
+            publicAllowedToolIds = (request.contextAccess as? AgentContextAccess.Public)?.publicToolIds(),
         ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn)
 
         while (true) {
@@ -1178,6 +1217,7 @@ class ReActAgentRuntime(
                                     ),
                                 )
                             } else {
+                                request.requireCurrentContextAccess()
                                 val execution = registry.executeObserved(
                                     call = call,
                                     context = ToolExecutionContext(
@@ -1190,6 +1230,8 @@ class ReActAgentRuntime(
                                         inputMessage = request.inputMessage,
                                         toolStepOrdinal = currentToolStepOrdinal,
                                         toolCallOrdinal = toolCallOrdinal,
+                                        publicScopeId = (request.contextAccess as? AgentContextAccess.Public)?.scopeId,
+                                        publicAllowedToolIds = (request.contextAccess as? AgentContextAccess.Public)?.publicToolIds(),
                                     ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn),
                                     queryReceipts = receiptsForModelBatch,
                                     onExecutionState = { active ->
@@ -1408,10 +1450,13 @@ class ReActAgentRuntime(
         compiled: CompiledContext,
     ): ModelResponse {
         try {
+            request.requireCurrentContextAccess()
+            val messages = projectHistoryImages(request, compiled.messages)
+            request.requireCurrentContextAccess()
             return modelGateway.complete(
                 ModelRequest(
                     model = request.primaryModel.reference,
-                    messages = projectHistoryImages(request, compiled.messages),
+                    messages = messages,
                     tools = compiled.toolDefinitions,
                 ),
             )
@@ -1427,6 +1472,8 @@ class ReActAgentRuntime(
     /** Deliver authorized images only after a complete tool batch. Closed batches contain no image bytes. */
     private suspend fun projectHistoryImages(request: AgentRequest, messages: List<ModelMessage>): List<ModelMessage> {
         val locators = linkedMapOf<Int, String>()
+        val attachmentKeys = linkedMapOf<Int, HistoryAttachmentKey>()
+        val materialImages = linkedMapOf<Int, Pair<ModelToolCall, String>>()
         var calls = emptyMap<String, ModelToolCall>()
         messages.forEachIndexed { index, message ->
             when (message.role) {
@@ -1438,12 +1485,31 @@ class ReActAgentRuntime(
                         val locator = (args?.get("imageLocator") as? JsonPrimitive)?.takeIf { it.isString }?.content
                         if (args?.size == 1 && locator != null && HISTORY_IMAGE_LOCATOR.matches(locator)) locators[index] = locator
                     }
+                    if (call?.name == "HistoryRead" && message.content == listOf(Text(HISTORY_ATTACHMENT_IMAGE_AVAILABLE))) {
+                        val args = runCatching { Json.parseToJsonElement(call.argumentsJson) as? JsonObject }.getOrNull()
+                        fun field(name: String) = (args?.get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        val session = field("sessionId") ?: request.sessionId
+                        val messageId = field("messageId")
+                        val attachmentId = field("attachmentId")
+                        val page = (args?.get("attachmentPage") as? JsonPrimitive)?.content?.toIntOrNull()
+                        if (args != null && args.keys.all { it in setOf("sessionId", "messageId", "attachmentId", "attachmentPage") } &&
+                            messageId != null && attachmentId != null
+                        ) attachmentKeys[index] = HistoryAttachmentKey(session, messageId, attachmentId, page)
+                    }
+                    if (call?.name == "MaterialRead") {
+                        val text = (message.content.singleOrNull() as? Text)?.value
+                        val result = text?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+                        val data = result?.get("data") as? JsonObject
+                        val success = (result?.get("status") as? JsonPrimitive)?.content == "SUCCESS"
+                        val locator = (data?.get("imageLocator") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        if (success && locator != null && locator.matches(Regex("[a-f0-9]{64}-[0-9]{1,2}"))) materialImages[index] = call to locator
+                    }
                 }
                 else -> calls = emptyMap()
             }
         }
-        if (locators.isEmpty()) return messages
-        val selected = locators.keys.toList().takeLast(MAX_HISTORY_IMAGES_PER_REQUEST).toSet()
+        if (locators.isEmpty() && attachmentKeys.isEmpty() && materialImages.isEmpty()) return messages
+        val selected = (locators.keys + attachmentKeys.keys + materialImages.keys).sorted().takeLast(MAX_HISTORY_IMAGES_PER_REQUEST).toSet()
         var remainingBytes = MAX_HISTORY_IMAGE_BYTES_PER_REQUEST
         return buildList {
             val attachments = mutableListOf<ModelContentPart>()
@@ -1456,11 +1522,35 @@ class ReActAgentRuntime(
             messages.forEachIndexed { index, message ->
                 if (message.role != ModelRole.TOOL) flushAttachments()
                 add(message)
-                val locator = locators[index]?.takeIf { index in selected } ?: return@forEachIndexed
-                val image = readHistoryImage(
-                    historyReader,
-                    HistoryImageReadRequest(request.executionKey, request.historyUpperBoundExclusive, locator),
-                )
+                if (index !in selected) return@forEachIndexed
+                val locator = locators[index]
+                val attachment = attachmentKeys[index]
+                val material = materialImages[index]
+                fun executionContext() = ToolExecutionContext(request.sessionId, request.turnSequence, request.attemptId,
+                    request.historyUpperBoundExclusive, request.toolScope, request.executionId, request.inputMessage,
+                    publicScopeId = (request.contextAccess as? AgentContextAccess.Public)?.scopeId,
+                    publicAllowedToolIds = (request.contextAccess as? AgentContextAccess.Public)?.publicToolIds(),
+                ).withTurnInitiator(request.turnInitiator, request.isScheduledTurn)
+                val image = if (locator != null) readHistoryImage(
+                    historyReader, HistoryImageReadRequest(request.executionKey, request.historyUpperBoundExclusive,
+                        locator, (request.contextAccess as? AgentContextAccess.Public)?.scopeId),
+                ) else if (attachment != null) {
+                    val reader = historyReader as? AuthorizedHistoryMaterialReader
+                    try {
+                        reader?.readHistoryAttachment(executionContext(), attachment) as? ModelContentPart.Image
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else if (material != null) {
+                    val source = request.toolRegistrations.singleOrNull {
+                        it.owner == com.elymbot.core.contract.ToolRegistrationOwner.Host && it.source is MaterialFileToolSource && it.source.definition.name == material.first.name
+                    }?.source as? MaterialFileToolSource
+                    try { source?.readImage(executionContext(), material.first.argumentsJson, material.second) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { null }
+                } else null
                 if (image == null || image.bytes.size > remainingBytes) {
                     attachments += Text("Historical image unavailable or outside the attachment limit.")
                 } else {
@@ -1598,6 +1688,7 @@ class ReActAgentRuntime(
         emitPhaseSnapshot: suspend (AgentExecutionPhase) -> Unit,
     ): AgentRequest {
         var request = original
+        request.requireCurrentContextAccess()
         val images = request.currentInput.content.filterIsInstance<ModelContentPart.Image>()
         if (images.isEmpty()) return request
         when (request.primaryModel.capabilities.vision) {
@@ -1627,15 +1718,29 @@ class ReActAgentRuntime(
             CapabilityStatus.SUPPORTED -> Unit
         }
         while (true) {
-            val description = requestActiveStepOrControl(coordinator) {
-                requestVisionDescription(vision, images)
-            }
-            if (description != null) {
-                val content = buildList<ModelContentPart> {
-                    addAll(request.currentInput.content.filterIsInstance<Text>())
-                    add(Text("Image description:\n$description"))
+            val descriptions = requestActiveStepOrControl(coordinator) {
+                images.map { image ->
+                    request.requireCurrentContextAccess()
+                    val description = requestVisionDescription(vision, listOf(image))
+                    request.requireCurrentContextAccess()
+                    description
                 }
-                return request.copy(currentInput = request.currentInput.copy(content = content))
+            }
+            if (descriptions != null) {
+                var imageIndex = 0
+                val content = buildList<ModelContentPart> {
+                    request.currentInput.content.forEach { part ->
+                        when (part) {
+                            is Text -> add(part)
+                            is ModelContentPart.Image -> {
+                                val description = descriptions[imageIndex++]
+                                val label = if (images.size == 1) "Image description" else "Image $imageIndex description"
+                                add(Text("\n$label:\n$description\n"))
+                            }
+                        }
+                    }
+                }
+                return request.withProjectedInput(request.currentInput.copy(content = content))
             }
 
             while (true) {
@@ -1669,9 +1774,10 @@ class ReActAgentRuntime(
                 is AgentMessageSegment.Audio -> Text("[An audio attachment accompanied this same-turn message.] ")
                 is AgentMessageSegment.Video -> Text("[A video attachment accompanied this same-turn message.] ")
                 is AgentMessageSegment.File -> Text("[A file attachment accompanied this same-turn message.] ")
+                else -> Text(segment.describeForModel())
             }
         }
-        return request.copy(currentInput = request.currentInput.copy(content = request.currentInput.content + content))
+        return request.withProjectedInput(request.currentInput.copy(content = request.currentInput.content + content))
     }
 
     private suspend fun requestVisionDescription(
@@ -1855,6 +1961,15 @@ class ReActAgentRuntime(
             fields += route.accountId.orEmpty()
             fields += route.actorId.orEmpty()
         }
+        when (val access = request.contextAccess) {
+            AgentContextAccess.Full -> fields += "full-context"
+            is AgentContextAccess.Public -> {
+                fields += "public-context"
+                fields += access.scopeId
+                fields += access.revision
+                fields += access.allowedToolIds.sorted()
+            }
+        }
         addSelection(request.primaryModel)
         addSelection(request.visionModel)
         fields += request.currentInput.role.name
@@ -1909,6 +2024,10 @@ class ReActAgentRuntime(
                         fields += "message-file"
                         fields += segment.resource.resourceId
                         fields += segment.resource.mediaType
+                    }
+                    else -> {
+                        fields += "message-structured"
+                        fields += segment.toString()
                     }
                 }
             }
@@ -2094,3 +2213,24 @@ private fun safeToolTraceIdentifier(value: String): String? {
         }
     }
 }
+
+/** Structured platform material is presented as data, preserving its type and order. */
+private fun AgentMessageSegment.describeForModel(): String = when (this) {
+    is AgentMessageSegment.Mention -> if (all) "[Mention all] " else "[Mention: ${accountId}; display: ${displayName.orEmpty()}] "
+    is AgentMessageSegment.Emoji -> "[Emoji: ${code}; display: ${displayName.orEmpty()}] "
+    is AgentMessageSegment.Link -> "[Link: ${url}; title: ${title.orEmpty()}] "
+    is AgentMessageSegment.Card -> "[Card: ${title}; URL: ${url.orEmpty()}; ${description.orEmpty()}] "
+    is AgentMessageSegment.Location -> "[Location: ${latitude}, ${longitude}; ${label.orEmpty()}] "
+    is AgentMessageSegment.Forward -> "[Forwarded messages: ${messages.size}] "
+    is AgentMessageSegment.Unknown -> "[Unsupported content: ${kind}] "
+    else -> "[Attachment] "
+}
+
+private fun AgentContextAccess.Public.publicToolIds(): Set<String> = allowedToolIds + setOf(
+    "core.reply", "core.history-read", "core.ask_user_question", "core.tool_query",
+)
+
+private fun AgentRequest.withProjectedInput(input: ModelMessage): AgentRequest = copy(
+    currentInput = input,
+    contextAccess = (contextAccess as? AgentContextAccess.Public)?.copy(currentInput = input) ?: contextAccess,
+)

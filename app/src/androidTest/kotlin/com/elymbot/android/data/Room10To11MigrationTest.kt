@@ -394,7 +394,7 @@ class Room10To11MigrationTest {
                 SQLiteDatabase.OPEN_READWRITE,
             )
             try {
-                assertEquals(14, userVersion(sqliteDatabase))
+                assertEquals(23, userVersion(sqliteDatabase))
                 assertTrue(hasColumn(sqliteDatabase, "conversations", "historyRestoreCheckpointId"))
                 assertTrue(hasTable(sqliteDatabase, "session_control_intents"))
                 // Recreate the version 10 schema for the tables changed after version 10.
@@ -402,6 +402,20 @@ class Room10To11MigrationTest {
                 sqliteDatabase.execSQL("DROP TABLE `session_continuations`")
                 sqliteDatabase.execSQL("ALTER TABLE `conversations` DROP COLUMN `historyRestoreCheckpointId`")
                 sqliteDatabase.execSQL("DROP TABLE `session_control_intents`")
+                // Remove columns and tables introduced after version 10 before replaying the migrations.
+                sqliteDatabase.execSQL("DROP INDEX `index_platform_inbound_inbox_pluginId_installationInstanceId_routeScopeId_messageId`")
+                sqliteDatabase.execSQL("ALTER TABLE `platform_inbound_inbox` DROP COLUMN `routeScopeId`")
+                sqliteDatabase.execSQL("ALTER TABLE `platform_inbound_inbox` DROP COLUMN `visibilityScopeId`")
+                sqliteDatabase.execSQL("ALTER TABLE `platform_inbound_inbox` DROP COLUMN `normalizedRouteJson`")
+                sqliteDatabase.execSQL("CREATE UNIQUE INDEX `index_platform_inbound_inbox_pluginId_channelId_accountId_conversationId_messageId` ON `platform_inbound_inbox` (`pluginId`, `channelId`, `accountId`, `conversationId`, `messageId`)")
+                sqliteDatabase.execSQL("ALTER TABLE `scheduled_task_run_inbox` DROP COLUMN `taskPayloadJson`")
+                sqliteDatabase.execSQL("ALTER TABLE `scheduled_task_run_inbox` DROP COLUMN `actionReceiptsJson`")
+                sqliteDatabase.execSQL("ALTER TABLE `reply_deliveries` DROP COLUMN `targetMessageJson`")
+                sqliteDatabase.execSQL("ALTER TABLE `messages` DROP COLUMN `normalizedMessageJson`")
+                sqliteDatabase.execSQL("ALTER TABLE `platform_inbound_segments` DROP COLUMN `detailsJson`")
+                sqliteDatabase.execSQL("DROP TABLE `platform_account_policies`")
+                sqliteDatabase.execSQL("DROP TABLE `platform_hosting_states`")
+                sqliteDatabase.execSQL("DROP TABLE `platform_rate_states`")
                 sqliteDatabase.execSQL(
                     """CREATE TABLE `platform_owner_bindings_v10` (
                         `pluginId` TEXT NOT NULL, `installationInstanceId` TEXT NOT NULL,
@@ -445,7 +459,7 @@ class Room10To11MigrationTest {
                 assertTrue(cursor.moveToFirst())
                 cursor.getInt(0)
             }
-            assertEquals(14, currentVersion)
+            assertEquals(23, currentVersion)
             for (table in listOf("session_continuations", "session_continuation_chunks")) {
                 migratedDatabase.openHelper.readableDatabase.query(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", arrayOf(table),
@@ -555,7 +569,9 @@ class Room10To11MigrationTest {
                 ).isEmpty(),
             )
             assertTrue(migratedDatabase.platformRouteDao().inboundSegments("stored-context-inbox-$token").isEmpty())
-            assertEquals(0, migratedDatabase.replyDeliveryDao().retryConfirmedFailure(replyMessageId, "failed-$token", now))
+            assertEquals(0, migratedDatabase.replyDeliveryDao().retryConfirmedFailure(
+                replyMessageId, "failed-$token", "confirmed-no-delivery", null, null, now,
+            ))
             assertTrue(migratedDatabase.replyDeliveryDao().pendingPlatformSnapshot().isEmpty())
             assertTrue(migratedDatabase.replyDeliveryDao().pendingAppTranscriptSnapshot().isEmpty())
             val mainSummary = migratedDatabase.conversationDao().observeMainSummary().first()

@@ -3,6 +3,7 @@ package com.elymbot.android.plugins.tasks
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
+import com.elymbot.core.contract.PlatformMessageScene
 
 internal object TaskDraftValidator {
     fun validationError(
@@ -10,6 +11,38 @@ internal object TaskDraftValidator {
         now: Instant,
         existing: TaskRecord? = null,
     ): String? {
+        if (draft.grants.size > 100 || draft.grants.any { it.toolId.isBlank() || it.accountId.isNullOrBlank() }) {
+            return "Task tool grants require an explicit account and tool."
+        }
+        fun validTarget(target: com.elymbot.core.contract.ScheduledTaskTarget): Boolean {
+            val route = target.route
+            val reference = target.reference
+            return route.installationIdentity == target.installationIdentity && !route.accountId.isNullOrBlank() &&
+                route.channelId.isNotBlank() && route.conversationId.isNotBlank() &&
+                route.scene != PlatformMessageScene.UNSPECIFIED &&
+                (reference == null || reference.route == route)
+        }
+        if (draft.target != null && !validTarget(draft.target)) return "Task target is invalid."
+        if (draft.target != null && draft.grants.none {
+                it.installationIdentity == draft.target.installationIdentity && it.accountId == draft.target.route.accountId
+            }) return "Task target requires a matching tool grant."
+        val monitor = draft.monitor
+        if (monitor != null) {
+            val source = monitor.source
+            val target = monitor.target
+            if (!validTarget(target) || source.actorId.isNullOrBlank() || source.accountId.isNullOrBlank() ||
+                source.installationIdentity == null || monitor.checkTool.installationIdentity != source.installationIdentity ||
+                monitor.checkTool.accountId != source.accountId || monitor.checkTool.toolId.isBlank() ||
+                monitor.actionTool.installationIdentity != target.installationIdentity ||
+                monitor.actionTool.accountId != target.route.accountId || monitor.actionTool.toolId.isBlank() ||
+                source.installationIdentity != target.installationIdentity || source.channelId != target.route.channelId ||
+                source.accountId != target.route.accountId || draft.target != null ||
+                draft.repeatRule.kind == TaskRepeatKind.ONCE
+            ) return "Task monitor source, target, and tools must identify the same authorized account and a repeating check."
+        }
+        if (draft.agentCompletionCondition != null && draft.agentCompletionCondition.isBlank()) {
+            return "Task completion condition is required."
+        }
         if (draft.title.trim().isEmpty() || draft.title.trim().length > MAX_TITLE_LENGTH) {
             return "Task title is required and must be at most $MAX_TITLE_LENGTH characters."
         }

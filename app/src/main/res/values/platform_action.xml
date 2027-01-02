@@ -1,0 +1,9 @@
+<resources>
+    <string name="outbound_title">确认对外发送</string>
+    <string name="outbound_account">%1$s · 账号 %2$s</string>
+    <string name="outbound_action">动作 %1$s</string>
+    <string name="outbound_actor">对象 %1$s</string>
+    <string name="outbound_content">内容位置 %1$s</string>
+    <string name="outbound_thread">评论串 %1$s</string>
+    <string name="outbound_confirm">确认发送</string>
+</resources>

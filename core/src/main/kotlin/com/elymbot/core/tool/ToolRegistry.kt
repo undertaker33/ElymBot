@@ -268,15 +268,32 @@ class ToolRegistry(
         if (validation != null) return inlineMaterialization(rejected(call.callId, validation.message, validation.code))
 
         val registeredContext = context.withInstallation(registration.installationIdentity())
+        val action = registration.installationIdentity()?.let {
+            com.elymbot.core.contract.PlatformActionArguments.parse(call.argumentsJson, it)
+        }
         val callerJob = currentCoroutineContext()[Job]
         var started = false
         var progressEvents = 0
         val executionResult = try {
             onExecutionState(true)
             started = true
-            withTimeout(executionTimeoutMillis) {
-                when (val decision = authorize(registration, registeredContext)) {
-                    ToolAccessDecision.Allowed -> registration.source.execute(call, registeredContext) { progress ->
+            // Host confirmation may suspend independently of the tool's execution timeout.
+            val decision = withTimeout(if (action == null) executionTimeoutMillis else maxOf(executionTimeoutMillis, 125_000L)) {
+                authorize(definition, registration.owner, registeredContext.toAccessContext().withInvocation(action))
+            }
+            val confirmationAllowance = if (registration.owner == ToolRegistrationOwner.Host &&
+                (registration.source as? MaterialFileToolSource)?.canRequestConfirmation == true
+            ) 120_000L else 0L
+            withTimeout(executionTimeoutMillis + confirmationAllowance) {
+                when (decision) {
+                    ToolAccessDecision.Allowed, is ToolAccessDecision.PlatformActionAllowed -> {
+                        val executionContext = if (decision is ToolAccessDecision.PlatformActionAllowed) {
+                            if (action == null || decision.action != action) {
+                                return@withTimeout rejected(call.callId, "Platform action was not authorized.", ToolExecutionErrorCode.ROUTE_NOT_AUTHORIZED)
+                            }
+                            registeredContext.withAuthorizedPlatformAction(action)
+                        } else registeredContext
+                        registration.source.execute(call, executionContext) { progress ->
                         if (progressEvents < MAX_PROGRESS_EVENTS_PER_CALL) {
                             sanitizeProgress(progress.text)?.let { safeText ->
                                 progressEvents += 1
@@ -289,7 +306,8 @@ class ToolRegistry(
                                 }
                             }
                         }
-                    }.withFallbackError().withBoundedFailureText()
+                        }.withFallbackError().withBoundedFailureText()
+                    }
                     is ToolAccessDecision.Rejected -> rejected(
                         call.callId,
                         denialMessage(decision.reason),
@@ -507,7 +525,7 @@ class ToolRegistry(
                 )
             }
 
-            ToolAccessDecision.Allowed -> Unit
+            ToolAccessDecision.Allowed, is ToolAccessDecision.PlatformActionAllowed -> Unit
         }
         val availabilityStatus = discovery.availability.toQueryStatus()
         if (availabilityStatus != null && availabilityStatus != "precondition_missing") return ToolQueryInspection(
@@ -543,6 +561,8 @@ class ToolRegistry(
                 attemptId = context.attemptId,
                 turnSequence = context.turnSequence,
                 scope = context.scope,
+                inputRoute = context.turnInitiator?.route ?: context.inputMessage?.origin,
+                inputMessageId = context.turnInitiator?.messageId ?: context.inputMessage?.messageId,
             )
         } else {
             null
@@ -728,7 +748,9 @@ class ToolRegistry(
                 receipt.executionId == context.executionId &&
                 receipt.attemptId == context.attemptId &&
                 receipt.turnSequence == context.turnSequence &&
-                receipt.scope == context.scope
+                receipt.scope == context.scope &&
+                receipt.inputRoute == (context.turnInitiator?.route ?: context.inputMessage?.origin) &&
+                receipt.inputMessageId == (context.turnInitiator?.messageId ?: context.inputMessage?.messageId)
         }
     }
 
@@ -1022,7 +1044,8 @@ class ToolRegistry(
         owner: ToolRegistrationOwner,
         context: ToolAccessContext,
     ): Boolean = try {
-        accessPolicy.canAdvertise(definition, owner, context)
+        (context.publicAllowedToolIds == null || definition.id in context.publicAllowedToolIds) &&
+            accessPolicy.canAdvertise(definition, owner, context)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -1043,7 +1066,9 @@ class ToolRegistry(
         owner: ToolRegistrationOwner,
         context: ToolAccessContext,
     ): ToolAccessDecision = try {
-        accessPolicy.authorize(definition, owner, context)
+        if (context.publicAllowedToolIds != null && definition.id !in context.publicAllowedToolIds) {
+            ToolAccessDecision.Rejected(ToolAccessDenial.ROUTE_NOT_AUTHORIZED)
+        } else accessPolicy.authorize(definition, owner, context)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -1062,6 +1087,8 @@ class ToolRegistry(
         historyUpperBoundExclusive = historyUpperBoundExclusive,
         inputMessage = inputMessage,
         installationIdentity = installationIdentity,
+        publicScopeId = publicScopeId,
+        publicAllowedToolIds = publicAllowedToolIds,
     ).withTurnInitiator(turnInitiator, isScheduledTurn)
 
     private fun rejected(

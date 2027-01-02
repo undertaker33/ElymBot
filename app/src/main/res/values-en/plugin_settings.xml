@@ -1,0 +1,10 @@
+<resources>
+    <string name="pc_set">Configured</string>
+    <string name="pc_missing">Not configured</string>
+    <string name="pc_clear">Clear configuration</string>
+    <string name="pc_paused">Paused until %1$s</string>
+    <string name="pc_resume">Resume hosting for this chat</string>
+    <string name="pc_takeover">Pause hosting for this chat</string>
+    <string name="pc_waiting">Waiting for manual reply</string>
+    <string name="pc_manual">Manual reply</string>
+</resources>

@@ -8,6 +8,23 @@ class NavigationTransitionTest {
     private val saverScope = SaverScope { true }
 
     @Test
+    fun materialSlideReversesForBackAndEarlierTabsOnly() {
+        assertEquals(1, materialSlideDirection(NavTransitionKind.Forward, reverseTab = true))
+        assertEquals(-1, materialSlideDirection(NavTransitionKind.Back, reverseTab = false))
+        assertEquals(1, materialSlideDirection(NavTransitionKind.Tab, reverseTab = false))
+        assertEquals(-1, materialSlideDirection(NavTransitionKind.Tab, reverseTab = true))
+    }
+
+    @Test
+    fun materialSpaceUsesStackDepthForNestedPagesAndHomeTabs() {
+        assertEquals(NavTransitionKind.Tab, materialTransitionKind(0, 0))
+        assertEquals(NavTransitionKind.Forward, materialTransitionKind(0, 1))
+        assertEquals(NavTransitionKind.Forward, materialTransitionKind(2, 3))
+        assertEquals(NavTransitionKind.Back, materialTransitionKind(3, 2))
+        assertEquals(NavTransitionKind.Back, materialTransitionKind(2, 0))
+    }
+
+    @Test
     fun scheduledTaskListAndDetailUseForwardAndBackTransitionsAndPreserveBackStack() {
         val chat = Destination(Page.Chat, mainId = "main-1")
         val taskList = Destination(Page.ScheduledTasks, mainId = "main-1")
@@ -89,5 +106,20 @@ class NavigationTransitionTest {
         val savedPlugin = with(Destination.Saver) { saverScope.save(pluginDetail) }
         val restoredPlugin = Destination.Saver.restore(checkNotNull(savedPlugin))
         assertEquals(pluginDetail, restoredPlugin)
+    }
+
+    @Test
+    fun toolRoutesRestoreTheOriginalEntryAndPlatformPermissionMode() {
+        val detail = Destination(Page.PluginDetail, pluginId = "fixture", pluginPublisherId = "publisher", backPages = listOf(Page.Faq))
+        val config = detail.copy(page = Page.PluginConfiguration, mainId = "main", backPages = detail.backPages + Page.PluginDetail)
+        val tools = Destination(Page.QqRules, mainId = "main", tools = true, backPages = listOf(Page.Models))
+        val advanced = tools.copy(backPages = listOf(Page.ToolPermissions))
+        for ((page, parent) in listOf(config to detail, tools to Destination(Page.Models), advanced to Destination(Page.ToolPermissions))) {
+            val saved = with(Destination.Saver) { saverScope.save(page) }
+            val restored = checkNotNull(Destination.Saver.restore(checkNotNull(saved)))
+            assertEquals(page, restored)
+            assertEquals(parent, restored.back())
+            assertEquals(parent.depth + 1, restored.depth)
+        }
     }
 }

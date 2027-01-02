@@ -55,6 +55,31 @@ data class PlatformOwnerBindingEntity(
     val updatedAtEpochMillis: Long,
 )
 
+/** Host-owned policy is scoped to an installation and verified account. */
+@Entity(tableName = "platform_account_policies", primaryKeys = ["pluginId", "installationInstanceId", "accountId"])
+data class PlatformAccountPolicyEntity(
+    val pluginId: String,
+    val installationInstanceId: String,
+    val accountId: String,
+    val revision: Long,
+    val settingsJson: String,
+)
+
+@Entity(tableName = "platform_hosting_states", primaryKeys = ["pluginId", "installationInstanceId", "accountId", "scopeId"])
+data class PlatformHostingStateEntity(
+    val pluginId: String,
+    val installationInstanceId: String,
+    val accountId: String,
+    val scopeId: String,
+    val firstUnansweredAt: Long?,
+    val pausedUntil: Long?,
+)
+
+@Entity(tableName = "platform_rate_states", primaryKeys = ["pluginId", "installationInstanceId", "accountId", "scopeId"])
+data class PlatformRateStateEntity(
+    val pluginId: String, val installationInstanceId: String, val accountId: String, val scopeId: String, val stateJson: String,
+)
+
 /** Stable inbound idempotency record and durable queue for accepted platform messages. */
 @Entity(
     tableName = "platform_inbound_inbox",
@@ -67,7 +92,7 @@ data class PlatformOwnerBindingEntity(
         ),
     ],
     indices = [
-        Index(value = ["pluginId", "channelId", "accountId", "conversationId", "messageId"], unique = true),
+        Index(value = ["pluginId", "installationInstanceId", "routeScopeId", "messageId"], unique = true),
         Index(value = ["sessionId", "status", "receivedAtEpochMillis"]),
         Index(value = ["accountId", "conversationId", "installationInstanceId", "receivedAtEpochMillis"]),
     ],
@@ -96,6 +121,9 @@ data class PlatformInboundInboxEntity(
     val turnSequence: Long?,
     val receivedAtEpochMillis: Long,
     val updatedAtEpochMillis: Long,
+    val normalizedRouteJson: String? = null,
+    val visibilityScopeId: String? = null,
+    val routeScopeId: String? = null,
 )
 
 /** Ordered host-owned projection of the normalized message, including unsupported media metadata. */
@@ -124,6 +152,7 @@ data class PlatformInboundSegmentEntity(
     val privatePath: String?,
     val byteSize: Long?,
     val projectionStatus: String,
+    val detailsJson: String? = null,
 )
 
 /** Source and original reply route for a platform-created Agent turn. */
@@ -212,6 +241,89 @@ internal object PlatformCommandReceiptStatus {
 
 @Dao
 interface PlatformRouteDao {
+    @Query("SELECT * FROM platform_rate_states WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId = :scope LIMIT 1")
+    suspend fun rateState(plugin: String, instance: String, account: String, scope: String): PlatformRateStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putRateState(state: PlatformRateStateEntity)
+
+    @Query("SELECT COUNT(*) FROM platform_rate_states")
+    suspend fun rateStateCount(): Int
+
+    @Query("SELECT * FROM platform_rate_states")
+    suspend fun allRateStates(): List<PlatformRateStateEntity>
+
+    @Query("DELETE FROM platform_rate_states WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId = :scope")
+    suspend fun deleteRateState(plugin: String, instance: String, account: String, scope: String)
+
+    @Query("UPDATE platform_inbound_inbox SET policyRevision = :revision WHERE id = :id AND status = 'QUEUED'")
+    suspend fun updateQueuedPolicyRevision(id: String, revision: Long): Int
+    @Query("""
+        SELECT * FROM platform_inbound_inbox WHERE sessionId = :session AND pluginId = :plugin
+        AND installationInstanceId = :instance AND accountId = :account AND routeScopeId = :scope
+        AND visibilityScopeId = :visibility AND processing = 'CONTEXT_ONLY' AND historyVisibility = 'GROUP_PUBLIC'
+        AND status = 'STORED_CONTEXT' AND rowid < (SELECT rowid FROM platform_inbound_inbox WHERE id = :trigger)
+        ORDER BY rowid DESC LIMIT :limit
+    """)
+    suspend fun scopedPublicHistory(session: String, plugin: String, instance: String, account: String, scope: String,
+        visibility: String, trigger: String, limit: Int): List<PlatformInboundInboxEntity>
+
+    @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance AND routeScopeId = :scope AND status IN ('QUEUED', 'RUNNING') ORDER BY receivedAtEpochMillis, rowid")
+    suspend fun scopedQueued(plugin: String, instance: String, scope: String): List<PlatformInboundInboxEntity>
+
+    @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance " +
+        "AND accountId = :account AND processing = 'TRIGGER_AGENT' AND status IN ('QUEUED', 'RUNNING', 'RATE_STASHED')")
+    suspend fun accountPendingAutomatic(plugin: String, instance: String, account: String): List<PlatformInboundInboxEntity>
+
+    @Query("SELECT * FROM platform_inbound_inbox WHERE pluginId = :plugin AND installationInstanceId = :instance AND routeScopeId = :scope AND messageId = :message LIMIT 1")
+    suspend fun scopedInbound(plugin: String, instance: String, scope: String, message: String): PlatformInboundInboxEntity?
+
+    @Query("""SELECT * FROM platform_inbound_inbox WHERE sessionId = :session AND pluginId = :plugin
+        AND installationInstanceId = :instance AND accountId = :account AND routeScopeId = :scope
+        ORDER BY rowid DESC LIMIT 1""")
+    suspend fun latestScopedSource(session: String, plugin: String, instance: String, account: String, scope: String): PlatformInboundInboxEntity?
+
+    @Query("""
+        SELECT i.* FROM platform_inbound_inbox i
+        JOIN reply_submissions s ON s.sessionId = i.sessionId AND s.turnSequence = i.turnSequence
+        JOIN reply_deliveries d ON d.messageId = s.messageId
+        WHERE d.pluginId = :plugin AND d.installationInstanceId = :instance AND d.accountId = :account
+            AND d.channelId = :channel AND d.remoteMessageId = :remoteId AND d.status = 'DELIVERED'
+            AND d.targetKind = 'PLATFORM' AND i.processing = 'TRIGGER_AGENT'
+            AND s.toolCallId NOT LIKE 'manual:%' AND d.targetKey NOT LIKE 'manual:%'
+        ORDER BY d.updatedAtEpochMillis DESC LIMIT 1
+    """)
+    suspend fun confirmedReplySource(plugin: String, instance: String, account: String, channel: String, remoteId: String): PlatformInboundInboxEntity?
+
+    /** Confirmed outbound receipts, including manual replies to context-only messages. */
+    @Query("""
+        SELECT d.* FROM reply_deliveries d
+        JOIN reply_submissions s ON s.messageId = d.messageId
+        WHERE d.pluginId = :plugin AND d.installationInstanceId = :instance AND d.accountId = :account
+            AND d.channelId = :channel AND d.conversationId = :conversation AND d.remoteMessageId = :remoteId
+            AND d.status = 'DELIVERED' AND d.targetKind = 'PLATFORM' AND d.targetMessageJson IS NOT NULL
+    """)
+    suspend fun confirmedEchoDeliveries(plugin: String, instance: String, account: String, channel: String,
+        conversation: String, remoteId: String): List<ReplyDeliveryEntity>
+
+    @Query("SELECT * FROM platform_account_policies WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account LIMIT 1")
+    suspend fun accountPolicy(plugin: String, instance: String, account: String): PlatformAccountPolicyEntity?
+
+    @Query("SELECT COUNT(*) FROM platform_account_policies WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId != ''")
+    suspend fun hasAccountPolicy(plugin: String, instance: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putAccountPolicy(policy: PlatformAccountPolicyEntity)
+
+    @Query("SELECT * FROM platform_hosting_states WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId = :scope LIMIT 1")
+    suspend fun hostingState(plugin: String, instance: String, account: String, scope: String): PlatformHostingStateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putHostingState(state: PlatformHostingStateEntity)
+
+    @Query("UPDATE platform_hosting_states SET firstUnansweredAt = NULL WHERE pluginId = :plugin AND installationInstanceId = :instance AND accountId = :account AND scopeId != 'account-pause'")
+    suspend fun clearHostingBatchTimes(plugin: String, instance: String, account: String)
+
     @Query(
         """
         SELECT inbox.receivedAtEpochMillis
@@ -234,7 +346,7 @@ interface PlatformRouteDao {
         SELECT id AS inboxId, messageId, receivedAtEpochMillis
         FROM platform_inbound_inbox
         WHERE sessionId = :sessionId AND turnSequence = :turnSequence
-            AND processing = 'TRIGGER_AGENT'
+            AND processing = 'TRIGGER_AGENT' AND status != 'STALE'
         ORDER BY CASE WHEN status = 'RUNNING' THEN 1 ELSE 0 END DESC,
             updatedAtEpochMillis DESC, receivedAtEpochMillis DESC, id DESC
         """,
@@ -373,7 +485,7 @@ interface PlatformRouteDao {
                         SELECT 1 FROM platform_conversation_bindings b WHERE b.sessionId = i.sessionId
                             AND b.pluginId = i.pluginId AND b.installationInstanceId = i.installationInstanceId
                             AND b.channelId = i.channelId AND b.accountId = i.accountId
-                            AND b.conversationId = i.conversationId AND b.historyVisibility = i.historyVisibility
+                            AND b.conversationId = COALESCE(i.routeScopeId, i.conversationId) AND b.historyVisibility = i.historyVisibility
                             AND (i.historyVisibility = 'GROUP_PUBLIC' OR b.actorId = i.actorId)
                     ) AND NOT EXISTS (
                         SELECT 1 FROM platform_owner_bindings o JOIN conversations c ON c.id = i.sessionId
@@ -427,6 +539,16 @@ interface PlatformRouteDao {
         messageId: String,
     ): PlatformInboundInboxEntity?
 
+    @Query(
+        "SELECT * FROM platform_inbound_inbox WHERE pluginId = :pluginId AND installationInstanceId = :installationId " +
+            "AND sessionId = :sessionId AND channelId = :channelId AND accountId = :accountId " +
+            "AND conversationId = :conversationId AND messageId = :messageId",
+    )
+    suspend fun referenceCandidates(
+        pluginId: String, installationId: String, sessionId: String, channelId: String,
+        accountId: String, conversationId: String, messageId: String,
+    ): List<PlatformInboundInboxEntity>
+
     /** A public group message and its member-trigger route share the same QQ message ID. */
     @Query(
         """
@@ -448,6 +570,31 @@ interface PlatformRouteDao {
 
     @Query("DELETE FROM platform_inbound_inbox WHERE id = :id AND processing = 'CONTEXT_ONLY' AND status = 'STORED_CONTEXT'")
     suspend fun deleteStoredContext(id: String): Int
+
+    @Query("""
+        SELECT MAX(updatedAtEpochMillis) FROM platform_inbound_inbox
+        WHERE sessionId = :sessionId AND processing = 'CONTEXT_ONLY' AND status = 'STORED_CONTEXT'
+    """)
+    suspend fun latestStoredContextTime(sessionId: String): Long?
+
+    @Query("""
+        UPDATE platform_inbound_inbox SET status = 'STALE', updatedAtEpochMillis = :now
+        WHERE sessionId = :sessionId AND processing = 'TRIGGER_AGENT'
+            AND turnSequence > :boundary AND status != 'STALE'
+    """)
+    suspend fun retireTriggeredAfterCheckpoint(sessionId: String, boundary: Long, now: Long): Int
+
+    /** Retire context received after the checkpoint while keeping its inbound deduplication key. */
+    @Query("""
+        UPDATE platform_inbound_inbox SET status = 'STALE', updatedAtEpochMillis = :now
+        WHERE sessionId = :sessionId AND processing = 'CONTEXT_ONLY' AND status = 'STORED_CONTEXT'
+            AND (turnSequence > :boundary OR (turnSequence IS NULL AND
+                (updatedAtEpochMillis > :checkpointCreatedAt OR
+                    (:includeEqual AND updatedAtEpochMillis = :checkpointCreatedAt))))
+    """)
+    suspend fun retireContextAfterCheckpoint(
+        sessionId: String, boundary: Long, checkpointCreatedAt: Long, includeEqual: Boolean, now: Long,
+    ): Int
 
     @Query("SELECT * FROM platform_inbound_inbox WHERE id = :id LIMIT 1")
     suspend fun inboundById(id: String): PlatformInboundInboxEntity?
@@ -485,7 +632,8 @@ interface PlatformRouteDao {
             "AND t.executionId = c.executionId AND t.attemptId = c.attemptId AND c.rowid <= t.rowid " +
             "AND c.action = 'OWNER_RESUME' AND c.status IN ('ACCEPTED','PROJECTED') " +
             "AND (t.action <> 'OWNER_RESUME' OR t.controlId = c.controlId) " +
-            "AND i.sessionId = c.sessionId AND i.status = 'CONTROLLED' AND i.pluginId = 'qq' " +
+            "AND i.sessionId = c.sessionId AND i.status = 'CONTROLLED' " +
+            "AND i.pluginId IN ('qq','qq-official') AND i.pluginId = c.principalChannelId " +
             "AND i.channelId = c.principalChannelId AND i.conversationId = c.principalConversationId " +
             "AND i.accountId = c.principalAccountId AND i.actorId = c.principalActorId " +
             "AND NOT EXISTS (SELECT 1 FROM session_control_intents a WHERE a.sessionId = c.sessionId " +
@@ -530,7 +678,7 @@ interface PlatformRouteDao {
 
     @Query(
         "SELECT * FROM platform_inbound_inbox WHERE sessionId = :sessionId " +
-            "AND turnSequence = :turnSequence AND processing = 'TRIGGER_AGENT' LIMIT 1",
+            "AND turnSequence = :turnSequence AND processing = 'TRIGGER_AGENT' AND status != 'STALE' LIMIT 1",
     )
     suspend fun getTriggeredInboundForTurn(sessionId: String, turnSequence: Long): PlatformInboundInboxEntity?
 
@@ -698,6 +846,11 @@ interface QqObservedCandidateDao {
         scopeId: String,
     ): List<QqObservedCandidateEntity>
 
+    @Query("SELECT * FROM qq_observed_candidates WHERE pluginId = :plugin AND channelId = :plugin " +
+        "AND accountId = :account AND installationInstanceId = :instance AND candidateKind = 'GROUP_MEMBER' " +
+        "ORDER BY candidateId, scopeId")
+    suspend fun observedGroupMembers(plugin: String, instance: String, account: String): List<QqObservedCandidateEntity>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfMissing(candidate: QqObservedCandidateEntity): Long
 
@@ -705,7 +858,8 @@ interface QqObservedCandidateDao {
         "UPDATE qq_observed_candidates SET displayName = COALESCE(:displayName, displayName) " +
             "WHERE pluginId = :pluginId AND channelId = :channelId AND accountId = :accountId " +
             "AND installationInstanceId = :installationInstanceId AND candidateKind = :candidateKind " +
-            "AND scopeId = :scopeId AND candidateId = :candidateId",
+            "AND scopeId = :scopeId AND candidateId = :candidateId AND :displayName IS NOT NULL " +
+            "AND (displayName IS NULL OR displayName != :displayName)",
     )
     suspend fun updateObservedName(
         pluginId: String,

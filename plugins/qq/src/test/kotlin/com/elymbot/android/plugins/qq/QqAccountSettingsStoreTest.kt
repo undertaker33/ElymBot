@@ -14,6 +14,28 @@ import org.junit.Test
 
 class QqAccountSettingsStoreTest {
     @Test
+    fun preparingCandidateDoesNotWriteAndActivationInvalidatesOldRevisions() = runBlocking {
+        val directory = Files.createTempDirectory("qq-prepare-policy").toFile()
+        try {
+            val active = QqAccountSettingsStore(directory, null)
+            assertTrue(directory.listFiles().orEmpty().isEmpty())
+            active.activate(checkNotNull(active.prepareAccount("1000")))
+            val oldRevision = active.settings.value.revision
+            val revisionFile = directory.resolve("qq-policy-revision")
+            val oldBytes = revisionFile.readBytes().toList()
+            val before = directory.list().orEmpty().toSet()
+            val candidate = QqAccountSettingsStore(directory, null)
+            assertEquals(before, directory.list().orEmpty().toSet())
+            assertEquals(oldBytes, revisionFile.readBytes().toList())
+            candidate.activate(checkNotNull(candidate.prepareAccount("1000")))
+            assertTrue(candidate.settings.value.revision > oldRevision)
+            assertTrue(candidate.updateSettings(oldRevision, QqPlatformSettings()) is QqPlatformSettingsUpdateResult.Conflict)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun migratesOnlyTrustedAccountAndKeepsRevisionsIsolated() = runBlocking {
         val directory = Files.createTempDirectory("qq-account-policy").toFile()
         try {

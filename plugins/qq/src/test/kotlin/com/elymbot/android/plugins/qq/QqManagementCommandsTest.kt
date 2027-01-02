@@ -1,5 +1,6 @@
 package com.elymbot.android.plugins.qq
 
+import com.elymbot.core.contract.PlatformMessageScene
 import com.elymbot.core.contract.MessageRoute
 import com.elymbot.core.contract.PlatformDeliveryFailure
 import com.elymbot.core.contract.PlatformDeliveryResult
@@ -206,11 +207,11 @@ class QqManagementCommandsTest {
             assertEquals(
                 listOf(
                     SentReply(
-                        MessageRoute("qq", "private:3000", accountId = "1000", actorId = "3000"),
+                        MessageRoute("qq", "private:3000", accountId = "1000", actorId = "3000", scene = PlatformMessageScene.PRIVATE),
                         "Permission denied by whitelist.",
                     ),
                     SentReply(
-                        MessageRoute("qq", "private:2000", accountId = "1000", actorId = "2000"),
+                        MessageRoute("qq", "private:2000", accountId = "1000", actorId = "2000", scene = PlatformMessageScene.PRIVATE),
                         "Wake word required.",
                     ),
                 ),
@@ -276,7 +277,7 @@ class QqManagementCommandsTest {
             assertEquals(QqOneBotIngressResult.Duplicate, duplicate)
             assertEquals(
                 listOf(SentReply(
-                    MessageRoute("qq", "private:2000", accountId = "1000", actorId = "2000"),
+                    MessageRoute("qq", "private:2000", accountId = "1000", actorId = "2000", scene = PlatformMessageScene.PRIVATE),
                     "你的消息或者大模型的响应中包含不适当的内容，已被屏蔽。",
                 )),
                 harness.replies,
@@ -326,7 +327,7 @@ class QqManagementCommandsTest {
             assertEquals(1, hostCalls)
             assertEquals(
                 listOf(SentReply(
-                    MessageRoute("qq", "private:2000", accountId = "1000", actorId = "2000"),
+                    MessageRoute("qq", "private:2000", accountId = "1000", actorId = "2000", scene = PlatformMessageScene.PRIVATE),
                     "Rate limit exceeded.",
                 )),
                 harness.replies,

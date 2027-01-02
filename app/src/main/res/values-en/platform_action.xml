@@ -1,0 +1,9 @@
+<resources>
+    <string name="outbound_title">Confirm external message</string>
+    <string name="outbound_account">%1$s · Account %2$s</string>
+    <string name="outbound_action">Action %1$s</string>
+    <string name="outbound_actor">Recipient %1$s</string>
+    <string name="outbound_content">Content %1$s</string>
+    <string name="outbound_thread">Thread %1$s</string>
+    <string name="outbound_confirm">Confirm send</string>
+</resources>

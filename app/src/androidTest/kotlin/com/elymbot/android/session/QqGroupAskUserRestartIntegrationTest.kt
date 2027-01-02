@@ -77,6 +77,7 @@ class QqGroupAskUserRestartIntegrationTest {
         val confirmSend = CompletableDeferred<Unit>()
         val sendCount = AtomicInteger()
         val handle = object : PlatformPluginHandle by baseHandle, QqPlatformSettingsHandle by baseHandle {
+        override val toolDeclarations get() = emptyList<com.elymbot.core.contract.PluginToolDeclaration>()
             override val toolSources = baseHandle.toolSources
             override fun close() = baseHandle.close()
             override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {

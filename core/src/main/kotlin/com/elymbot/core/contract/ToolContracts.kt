@@ -1,5 +1,43 @@
 package com.elymbot.core.contract
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+
+/**
+ * A single text action with JSON fields `target` and `text`. The target contains `channelId`,
+ * `accountId`, `conversationId`, `scene`, and optional `actorId`, `contentId`, `threadId`.
+ * Installation identity is supplied by the host registry.
+ */
+data class PlatformActionArguments(val target: MessageRoute, val text: String) {
+    companion object {
+        /** Accept only the documented target and text fields. Unknown fields cannot carry another destination. */
+        fun parse(json: String, installation: ToolInstallationIdentity): PlatformActionArguments? = runCatching {
+            val root = Json.parseToJsonElement(json).jsonObject
+            require(root.keys == setOf("target", "text"))
+            val target = root.getValue("target").jsonObject
+            require(target.keys.all { it in setOf("channelId", "accountId", "conversationId", "scene", "actorId", "contentId", "threadId") })
+            fun field(obj: JsonObject, key: String): String? = obj[key]?.let {
+                val value = it as? JsonPrimitive ?: error("Invalid action field")
+                require(value.isString && value.content.isNotBlank() && value.content.length <= 1024)
+                value.content
+            }
+            val scene = PlatformMessageScene.valueOf(requireNotNull(field(target, "scene")))
+            require(scene != PlatformMessageScene.UNSPECIFIED)
+            val text = (root["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?.takeIf { it.isNotBlank() && it.length <= 16_384 } ?: return null
+            PlatformActionArguments(MessageRoute(
+                channelId = requireNotNull(field(target, "channelId")),
+                conversationId = requireNotNull(field(target, "conversationId")),
+                accountId = requireNotNull(field(target, "accountId")),
+                actorId = field(target, "actorId"), installationIdentity = installation, scene = scene,
+                contentId = field(target, "contentId"), threadId = field(target, "threadId"),
+            ), text)
+        }.getOrNull()
+    }
+}
+
 enum class ToolScope {
     MAIN_SESSION,
     PERSONA_SESSION,
@@ -74,7 +112,18 @@ data class ToolAccessContext(
     val historyUpperBoundExclusive: Long? = null,
     val inputMessage: AgentMessage? = null,
     val installationIdentity: ToolInstallationIdentity? = null,
+    val publicScopeId: String? = null,
+    val publicAllowedToolIds: Set<String>? = null,
 ) {
+    /** Parsed from the current call and stamped with the registered installation. It remains untrusted until authorized. */
+    val platformAction: PlatformActionArguments? get() = hostPlatformAction
+    val isToolInvocation: Boolean get() = hostToolInvocation
+    private var hostPlatformAction: PlatformActionArguments? = null
+    private var hostToolInvocation: Boolean = false
+
+    internal fun withInvocation(action: PlatformActionArguments?): ToolAccessContext =
+        copy().also { it.hostTurnInitiator = hostTurnInitiator; it.hostScheduledTurn = hostScheduledTurn
+            it.hostPlatformAction = action; it.hostToolInvocation = true }
     /** Host-attested original turn owner; never reconstructed from later model or channel input. */
     val turnInitiator: AgentTurnInitiator?
         get() = hostTurnInitiator
@@ -84,6 +133,13 @@ data class ToolAccessContext(
     /** Narrow App policy projection; does not expose the initiator route or actor identity. */
     val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
         get() = hostTurnInitiator?.scheduledTaskManagementOrigin
+
+    /** Narrow host-attested route for scheduled-task authorization. */
+    val scheduledTaskAuthorizationRoute: MessageRoute?
+        get() = hostTurnInitiator?.takeIf {
+            it.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE ||
+                it.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE
+        }?.route
 
     @Volatile
     private var hostTurnInitiator: AgentTurnInitiator? = null
@@ -116,6 +172,9 @@ enum class ToolAccessDenial {
 
 sealed interface ToolAccessDecision {
     data object Allowed : ToolAccessDecision
+
+    /** The host approved this exact parsed action for this invocation. */
+    data class PlatformActionAllowed(val action: PlatformActionArguments) : ToolAccessDecision
 
     data class Rejected(val reason: ToolAccessDenial) : ToolAccessDecision
 }
@@ -181,7 +240,16 @@ data class ToolExecutionContext(
     val toolStepOrdinal: Int = 0,
     /** Host-assigned call position within the tool batch. */
     val toolCallOrdinal: Int = 0,
+    val publicScopeId: String? = null,
+    val publicAllowedToolIds: Set<String>? = null,
 ) {
+    /** Platform implementations must use this host-authorized target and text for external actions. */
+    val authorizedPlatformAction: PlatformActionArguments? get() = hostAuthorizedPlatformAction
+    private var hostAuthorizedPlatformAction: PlatformActionArguments? = null
+
+    internal fun withAuthorizedPlatformAction(action: PlatformActionArguments): ToolExecutionContext =
+        copy().also { it.hostTurnInitiator = hostTurnInitiator; it.hostScheduledTurn = hostScheduledTurn
+            it.hostAuthorizedPlatformAction = action }
     /** Host-only access to the original owner; plugin sources do not need this identity. */
     internal val turnInitiator: AgentTurnInitiator?
         get() = hostTurnInitiator
@@ -189,6 +257,13 @@ data class ToolExecutionContext(
     /** Host-attested scheduled-task authority, without exposing the original route or actor ID. */
     val scheduledTaskManagementOrigin: ScheduledTaskManagementOrigin?
         get() = hostTurnInitiator?.scheduledTaskManagementOrigin
+
+    /** Original verified owner route for scheduled-task grant stamping. */
+    val scheduledTaskAuthorizationRoute: MessageRoute?
+        get() = hostTurnInitiator?.takeIf {
+            it.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.BOUND_OWNER_PLATFORM_PRIVATE ||
+                it.scheduledTaskManagementOrigin == ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE
+        }?.route
 
     val isScheduledTurn: Boolean get() = hostScheduledTurn
 
@@ -265,6 +340,8 @@ internal data class ToolQueryReceipt(
     val attemptId: String,
     val turnSequence: Long,
     val scope: ToolScope,
+    val inputRoute: MessageRoute?,
+    val inputMessageId: String?,
 )
 
 /** Exact durable AskUser submission identity carried only from the built-in source to Runtime. */

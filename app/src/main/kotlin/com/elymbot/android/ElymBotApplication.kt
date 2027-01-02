@@ -3,16 +3,9 @@ package com.elymbot.android
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
-import com.elymbot.android.data.AppReadOnlyTextFileRootResolver
-import com.elymbot.android.data.AppMainWorkspaceAccess
 import com.elymbot.android.data.AppToolPermissionStore
-import com.elymbot.android.data.ToolPermissionKey
-import com.elymbot.android.data.ToolPermissionLevel
-import com.elymbot.android.data.ToolPermissionSource
-import com.elymbot.core.tool.ReadOnlyTextFileRootResolver
-import com.elymbot.core.tool.ReadFileToolSource
-import com.elymbot.core.tool.GlobToolSource
-import com.elymbot.core.tool.GrepToolSource
+import com.elymbot.core.tool.MaterialFileToolKind
+import com.elymbot.core.tool.MaterialFileToolSource
 import com.elymbot.android.data.ElymBotDataRepository
 import com.elymbot.android.data.JsonlSessionHistoryStore
 import com.elymbot.android.data.RoomModelServiceConnectionProvider
@@ -51,6 +44,9 @@ import com.elymbot.android.session.ScheduledTaskSystemScheduler
 import com.elymbot.android.session.AppToolAccessPolicy
 import com.elymbot.android.session.ElymBotSessionService
 import com.elymbot.android.session.AppAuthorizedHistoryReader
+import com.elymbot.android.session.AppHistoryMaterialReader
+import com.elymbot.android.session.AppMaterialFileAccess
+import com.elymbot.android.session.MaterialDocumentProjection
 import com.elymbot.android.session.AppReplyTargetSnapshotProvider
 import com.elymbot.android.ui.ElymBotUiService
 import com.elymbot.core.agent.ReActAgentRuntime
@@ -117,6 +113,8 @@ class ElymBotApplication : Application() {
         }
         applicationScope.launch {
             val graph = appGraph
+            graph.repository.initialize()
+            graph.repository.materialArchive.start(applicationScope)
             graph.sessionService.viewedConversation.collect {
                 updateNotificationVisibility(graph)
             }
@@ -199,54 +197,30 @@ class ElymBotApplication : Application() {
         val connectionProvider = RoomModelServiceConnectionProvider(repository)
         val modelGateway = OpenAiCompatibleModelGateway(connectionProvider)
         lateinit var sessionService: ElymBotSessionService
-        val historyReader = AppAuthorizedHistoryReader(historyStore) { request ->
+        val materialDocuments = MaterialDocumentProjection(applicationContext.cacheDir)
+        val baseHistoryReader = AppAuthorizedHistoryReader(historyStore) { request ->
             sessionService.readAuthorizedHistoryImage(request)
         }
+        val historyReader = AppHistoryMaterialReader(baseHistoryReader, historyStore, repository.materialArchive, repository.database,
+            { sessionService.authorizeMaterialAccess(it, "core.history-read") }, materialDocuments)
         val contextBudgetProvider = DefaultModelContextBudgetProvider()
         val contextCompiler = ContextCompiler(historyReader, historyStore, modelGateway, contextBudgetProvider)
         val agentRuntime = ReActAgentRuntime(modelGateway, contextCompiler, historyReader, continuationStore = repository.continuationStore)
         val cleanupCoordinator = CacheCleanupCoordinator()
         val toolResultFileStore = repository.toolResultFileStore
-        val workspaceAccess = AppMainWorkspaceAccess(repository.database) { identity, accountId, actorId ->
-            pluginRuntimeManager.withActivePluginHandle(
-                identity.pluginId, identity, PlatformPluginHandle::class.java,
-            ) { handle ->
-                val settings = (handle as? QqPlatformSettingsHandle)?.settings?.value?.settings
-                handle.platformId == identity.pluginId && handle.state.value.accountId == accountId &&
-                    settings != null && (
-                        !settings.whitelistEnabled || actorId in settings.allowedUserIds ||
-                            actorId in settings.allowedPrivateUserIds ||
-                            actorId in settings.adminUserIds && settings.adminPrivateBypassWhitelistEnabled
-                        )
-            } == true
+        val materialFileAccess = AppMaterialFileAccess(repository.assets.mediaSpace.documents,
+            { context, toolId -> sessionService.materialPermission(context, toolId) },
+            { context, action, content -> sessionService.requestFileOperationConfirmation(context, action, content) }, materialDocuments)
+        val materialFileRegistrations = MaterialFileToolKind.entries.map {
+            ToolRegistration(MaterialFileToolSource(it, materialFileAccess))
         }
-        val readOnlyTextFileRootResolver = AppReadOnlyTextFileRootResolver(
-            filesDirectory = applicationContext.filesDir,
-            sessionExists = { sessionId -> repository.database.conversationDao().get(sessionId) != null },
-            isWorkspaceAuthorized = workspaceAccess::allows,
-        )
-        fun permissionAwareResolver(toolId: String) = ReadOnlyTextFileRootResolver { context ->
-            val roots = readOnlyTextFileRootResolver.resolve(context)
-            val source = when (context.scheduledTaskManagementOrigin) {
-                com.elymbot.core.contract.ScheduledTaskManagementOrigin.APP_MAIN -> ToolPermissionSource.APP_MAIN
-                com.elymbot.core.contract.ScheduledTaskManagementOrigin.BOUND_OWNER_QQ_PRIVATE -> ToolPermissionSource.QQ_OWNER
-                null -> null
-            }
-            if (source != null && !context.isScheduledTurn &&
-                toolPermissionStore.effective(ToolPermissionKey(toolId, source)) == ToolPermissionLevel.ALLOW
-            ) roots else roots.copy(mainWorkspaceRoot = null).let { restricted ->
-                roots.toolResultTextRoot?.let { restricted.withToolResultTextRoot(it.directory) } ?: restricted
-            }
-        }
-        val readOnlyTextFileRegistrations = listOf(
-            ToolRegistration(ReadFileToolSource(permissionAwareResolver(ReadFileToolSource.TOOL_ID))),
-            ToolRegistration(GlobToolSource(permissionAwareResolver(GlobToolSource.TOOL_ID))),
-            ToolRegistration(GrepToolSource(permissionAwareResolver(GrepToolSource.TOOL_ID))),
-        )
         val scheduledTaskHost = ScheduledTaskHost(
             repository = repository,
             pluginRuntimeManager = pluginRuntimeManager,
             systemScheduler = ScheduledTaskSystemScheduler(applicationContext),
+            checkMonitor = { check -> sessionService.checkPlatformMonitor(check) },
+            observeMonitor = { check -> sessionService.observePlatformMonitor(check) },
+            authorizeTask = { target, monitor, grants -> sessionService.authorizeScheduledTask(target, monitor, grants) },
         )
         val messageNotificationPreferences = SharedPreferencesPlatformMessageNotificationPreferenceStore(
             applicationContext,
@@ -273,16 +247,22 @@ class ElymBotApplication : Application() {
             replyTargetSnapshotProvider = AppReplyTargetSnapshotProvider(
                 database = repository.database,
                 pluginRuntimeManager = pluginRuntimeManager,
+                authorizeScopedTarget = { sessionService.authorizeScopedReply(it) },
+                scheduledTarget = { sessionService.authorizedScheduledTarget(it) },
             ),
             toolRegistrations = {
                 pluginRuntimeManager.activeRegistrations() +
                     ToolRegistration(appHostManagementUiService.catalogTool) +
-                    readOnlyTextFileRegistrations
+                    materialFileRegistrations
             },
             toolAccessPolicy = AppToolAccessPolicy(
                 pluginRuntimeManager = pluginRuntimeManager,
                 permissionStore = toolPermissionStore,
+                originVisible = { context, source -> sessionService.toolOriginVisible(context, source) },
                 authorizeOrigin = { context, source -> sessionService.authorizeToolPermissionOrigin(context, source) },
+                platformToolVisible = { context, declaration -> sessionService.platformToolVisible(context, declaration) },
+                platformToolAccess = { context, declaration -> sessionService.platformToolAccess(context, declaration) },
+                authorizePlatformAction = { context, declaration -> sessionService.authorizePlatformAction(context, declaration) },
                 timeAwarenessEnabled = { timeAwarenessPreferences.enabled.value },
             ),
             toolResultFileStore = toolResultFileStore,
@@ -328,6 +308,7 @@ class ElymBotApplication : Application() {
         )
 
         AppGraph(
+            repository = repository,
             sessionService = sessionService,
             platformMessageNotificationHost = platformMessageNotificationHost,
             diagnosticService = diagnosticService,
@@ -363,6 +344,7 @@ class ElymBotApplication : Application() {
     }
 
     private data class AppGraph(
+        val repository: com.elymbot.android.data.ElymBotDataRepository,
         val sessionService: ElymBotSessionService,
         val platformMessageNotificationHost: PlatformMessageNotificationHost,
         val diagnosticService: AndroidDiagnosticService,

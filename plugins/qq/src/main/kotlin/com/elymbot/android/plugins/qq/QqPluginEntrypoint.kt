@@ -12,6 +12,8 @@ import com.elymbot.core.contract.PlatformMediaReadResult
 import com.elymbot.core.contract.PlatformNetworkRecoveryProvider
 import com.elymbot.core.contract.PlatformOutboundMessage
 import com.elymbot.core.contract.PlatformPluginHandle
+import com.elymbot.core.contract.PlatformMediaReplyHandle
+import com.elymbot.core.contract.PlatformOutboundMediaReader
 import com.elymbot.core.contract.PlatformRuntimeFailure
 import com.elymbot.core.contract.PlatformRuntimeFailureReason
 import com.elymbot.core.contract.PlatformRuntimePhase
@@ -37,6 +39,13 @@ import com.elymbot.core.contract.QqPlatformCommandSettingsHandle
 import com.elymbot.core.contract.QqPlatformCommandSettingsSnapshot
 import com.elymbot.core.contract.QqPlatformCommandSettingsUpdateResult
 import com.elymbot.core.contract.MessageReference
+import com.elymbot.core.contract.PlatformAccountType
+import com.elymbot.core.contract.PlatformCapabilities
+import com.elymbot.core.contract.PlatformMessageScene
+import com.elymbot.core.contract.PlatformSceneCapability
+import com.elymbot.core.contract.PlatformSegmentType
+import com.elymbot.core.contract.outboundRejection
+import com.elymbot.core.contract.PlatformCommandParser
 import java.io.IOException
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -237,7 +246,12 @@ internal class QqPlatformPluginHandleImpl(
     private val beforeRecoveryScheduleOverride: (suspend () -> Unit)? = null,
     private val loginThrottleOverride: QqLoginThrottle? = null,
     private val preparationNowNanos: () -> Long = System::nanoTime,
-) : PlatformPluginHandle, QqAccountScopedSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle {
+    private val loginNowNanos: () -> Long = System::nanoTime,
+) : PlatformPluginHandle, PlatformMediaReplyHandle, PlatformCommandParser, QqAccountScopedSettingsHandle, QqPlatformCommandSettingsHandle, QqAutoLoginSettingsHandle {
+    override fun parseCommand(text: String, aliases: Map<String, String>) =
+        QqPlatformCommandParser.parseCommand(text, aliases)
+    private val installation = context.installationIdentity
+    private val confirmedEchoes = LinkedHashSet<String>()
     private val dataDirectory = context.dataDirectory.canonicalFile
     private val assets = QqRuntimeAssets(dataDirectory, resourceLoader)
     private val savedLoginAccount = QqSavedLoginAccount(dataDirectory)
@@ -256,6 +270,11 @@ internal class QqPlatformPluginHandleImpl(
         currentSettingsProvider = { settingsStore.settings.value.settings },
         currentCommandSettingsProvider = { settingsStore.commandSettings.value.settings },
         commandReplySender = ::sendManagementReply,
+        isConfirmedEcho = { event ->
+            synchronized(confirmedEchoes) {
+                "${event.accountId}:${event.message.origin.conversationId}:${event.message.messageId}" in confirmedEchoes
+            }
+        },
     )
     private val backfillBridge = QqOneBotBackfillBridge(
         historyClient = QqOneBotHistoryClient { action, params ->
@@ -353,7 +372,40 @@ internal class QqPlatformPluginHandleImpl(
     private var cachedQrMatrix: PlatformQrMatrix? = null
 
     override val platformId: String = QQ_PLATFORM_ID
-    override val toolSources: List<com.elymbot.core.contract.ToolSource> = emptyList()
+    override val capabilities = PlatformCapabilities(
+        accountTypes = setOf(PlatformAccountType.SHARED, PlatformAccountType.BOT),
+        scenes = listOf(PlatformMessageScene.PRIVATE, PlatformMessageScene.GROUP).associateWith {
+            PlatformSceneCapability(
+                receive = true, send = true, history = true, reply = true,
+                segmentTypes = setOf(
+                    PlatformSegmentType.TEXT, PlatformSegmentType.IMAGE, PlatformSegmentType.AUDIO,
+                    PlatformSegmentType.VIDEO, PlatformSegmentType.FILE,
+                ) +
+                    if (it == PlatformMessageScene.GROUP) setOf(PlatformSegmentType.MENTION) else emptySet(),
+            )
+        },
+        // OneBot does not identify whether a self-authored message came from a human.
+        identifiesHumanMessages = false,
+    )
+    private val qqTools = QqPlatformTools(
+        accountId = {
+            synchronized(startupStateLock) {
+                verifiedOutboundAccount?.takeIf { isCurrentAccount(it.accountId) && isCurrentOneBotAccount(it) }?.accountId
+            }
+        },
+        send = ::send,
+        action = { action, params ->
+            val verified = synchronized(startupStateLock) {
+                verifiedOutboundAccount?.takeIf { isCurrentAccount(it.accountId) && isCurrentOneBotAccount(it) }
+            }
+            verified?.server?.sendAction(action, params, verified.connectionRevision)
+                ?: QqOneBotActionResult.NotConnected
+        },
+        installation = installation,
+        copyMedia = ::copyMedia,
+    )
+    override val toolSources get() = qqTools.sources
+    override val toolDeclarations get() = qqTools.declarations
     override val state: StateFlow<PlatformRuntimeState> = mutableState.asStateFlow()
     override val settings: StateFlow<QqPlatformSettingsSnapshot> = settingsStore.settings
     override val commandSettings: StateFlow<QqPlatformCommandSettingsSnapshot> = settingsStore.commandSettings
@@ -362,6 +414,7 @@ internal class QqPlatformPluginHandleImpl(
     override suspend fun start(runtimeHost: PlatformRuntimeHost, inboundSink: PlatformInboundSink) {
         operationMutex.withLock {
             check(!closed.get()) { "QQ plugin installation is closed" }
+            withContext(Dispatchers.IO) { assets.outboundMedia.cleanOrphans() }
             this.runtimeHost = runtimeHost
             this.activeInboundSink = inboundSink
             if (guestProcess != null &&
@@ -391,7 +444,7 @@ internal class QqPlatformPluginHandleImpl(
                 return@withLock
             }
             manualLoginWaitGeneration = null
-            if (!loginThrottle.newIntent(System.nanoTime())) {
+            if (!loginThrottle.newIntent(loginNowNanos())) {
                 manualLoginWaitGeneration = ++nextManualLoginWaitGeneration
                 mutableState.value = PlatformRuntimeState(
                     PlatformRuntimePhase.WAITING_FOR_LOGIN,
@@ -408,7 +461,7 @@ internal class QqPlatformPluginHandleImpl(
             coroutineScope {
                 manualRefreshJob.set(currentCoroutineContext()[Job])
                 try {
-                    if (guestProcess?.isAlive == true) loginThrottle.reserveManualQr(System.nanoTime())
+                    if (guestProcess?.isAlive == true) loginThrottle.reserveManualQr(loginNowNanos())
                     refreshLoginExclusive()
                 } finally {
                     manualRefreshJob.compareAndSet(currentCoroutineContext()[Job], null)
@@ -434,7 +487,7 @@ internal class QqPlatformPluginHandleImpl(
                     throw PlatformLoginException(Reason.NOT_READY)
                 }
                 val host = runtimeHost ?: throw PlatformLoginException(Reason.NOT_READY)
-                loginThrottle.newIntent(System.nanoTime(), explicit = true)
+                loginThrottle.newIntent(loginNowNanos(), explicit = true)
                 manualLoginWaitGeneration = null
                 synchronized(startupStateLock) {
                     automaticRecoveryGeneration += 1
@@ -486,18 +539,18 @@ internal class QqPlatformPluginHandleImpl(
             val observationCurrent = synchronized(startupStateLock) {
                 isCurrentLoginObservation(observation) && guestProcess?.isAlive == true
             }
-            if (observationCurrent && loginThrottle.reserveCheck(System.nanoTime(), urgent = true)) {
+            if (observationCurrent && loginThrottle.reserveCheck(loginNowNanos(), urgent = true)) {
                 refreshObservedLoginState(attempt, observation = observation)
             } else if (observationCurrent) {
-                loginThrottle.requestUrgent(System.nanoTime())
+                loginThrottle.requestUrgent(loginNowNanos())
             }
         } catch (cancelled: CancellationException) {
-            loginThrottle.block(System.nanoTime())
+            loginThrottle.block(loginNowNanos())
             withContext(NonCancellable) { publishLoginBlocked(observation) }
             throw cancelled
         } catch (failure: IOException) {
             val seconds = loginThrottle.block(
-                System.nanoTime(), restricted = failure is QqNapCatAccessRestricted,
+                loginNowNanos(), restricted = failure is QqNapCatAccessRestricted,
                 retryAfterSeconds = (failure as? QqNapCatAccessRestricted)?.retryAfterSeconds,
             )
             publishLoginBlocked(observation)
@@ -588,7 +641,24 @@ internal class QqPlatformPluginHandleImpl(
         }
     }
 
-    override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {
+    override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult =
+        sendParts(request, null)
+
+    override suspend fun sendMedia(
+        request: PlatformOutboundMessage,
+        contextMessageId: String,
+        reader: PlatformOutboundMediaReader,
+    ): PlatformDeliveryResult {
+        if (contextMessageId.isBlank()) {
+            return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, retryable = false)
+        }
+        return sendParts(request, reader)
+    }
+
+    private suspend fun sendParts(
+        request: PlatformOutboundMessage,
+        reader: PlatformOutboundMediaReader?,
+    ): PlatformDeliveryResult {
         val verified = synchronized(startupStateLock) {
             verifiedOutboundAccount?.takeIf {
                 mutableState.value.phase == PlatformRuntimePhase.CONNECTED &&
@@ -598,31 +668,31 @@ internal class QqPlatformPluginHandleImpl(
         } ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = false)
         val destination = parseTarget(request.target)
             ?: return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, retryable = false)
-        val unsupportedSegment = request.segments.any { it !is AgentMessageSegment.Text }
-        if (unsupportedSegment) {
-            return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA, retryable = false)
+        if (request.target.installationIdentity != null && request.target.installationIdentity != installation) {
+            return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, retryable = false)
         }
-        val text = request.segments.filterIsInstance<AgentMessageSegment.Text>().joinToString("") { it.value }
-        if (text.isBlank() && request.reference == null) {
+        capabilities.outboundRejection(request)?.let {
+            return PlatformDeliveryResult.Failed(it, retryable = false)
+        }
+        val reference = request.reference
+        if (reference != null && !isSameRoute(reference.route, request.target)) {
+            return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.INVALID_TARGET, retryable = false)
+        }
+        if (request.segments.filterIsInstance<AgentMessageSegment.Mention>().any { !QQ_ID_PATTERN.matches(it.accountId) }) {
+            return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MENTION, retryable = false)
+        }
+        if (request.segments.isEmpty() || request.segments.all { it is AgentMessageSegment.Text && it.value.isBlank() }) {
             return PlatformDeliveryResult.Failed(PlatformDeliveryFailure.MESSAGE_REJECTED, retryable = false)
         }
-        val reference = request.reference?.takeIf { isSameRoute(it.route, request.target) }
-        return deliverQqTextChunks(text, includeReplyReference = reference != null) { chunk, includeReference ->
+        return deliverQqParts(request, reader, assets.outboundMedia) { index, chunk, mediaBytes ->
             val message = buildJsonArray {
-                if (includeReference) {
-                    reference?.let { replyReference ->
-                        add(buildJsonObject {
-                            put("type", "reply")
-                            put("data", buildJsonObject { put("id", replyReference.messageId) })
-                        })
-                    }
-                }
-                if (chunk.isNotEmpty()) {
+                if (index == 0) request.reference?.let { reference ->
                     add(buildJsonObject {
-                        put("type", "text")
-                        put("data", buildJsonObject { put("text", chunk) })
+                        put("type", "reply")
+                        put("data", buildJsonObject { put("id", reference.messageId) })
                     })
                 }
+                chunk.forEach { add(it) }
             }
             val params = buildJsonObject {
                 when (destination) {
@@ -631,19 +701,33 @@ internal class QqPlatformPluginHandleImpl(
                 }
                 put("message", message)
             }
+            // Check the exact serialized action envelope before passing it to the socket.
+            if (!qqActionFitsFrame(destination.action, params)) {
+                return@deliverQqParts PlatformDeliveryResult.Failed(PlatformDeliveryFailure.UNSUPPORTED_MEDIA, retryable = false)
+            }
             val stillVerified = synchronized(startupStateLock) {
                 verifiedOutboundAccount == verified && mutableState.value.phase == PlatformRuntimePhase.CONNECTED &&
                     mutableState.value.accountId == verified.accountId && isCurrentOneBotAccount(verified)
             }
-            val result = if (stillVerified) verified.server.sendAction(destination.action, params, verified.connectionRevision)
+            val result = if (stillVerified) verified.server.sendAction(
+                destination.action, params, verified.connectionRevision,
+                mediaBytes?.let(::qqMediaActionTimeout) ?: QQ_ONEBOT_ACTION_TIMEOUT_MILLIS,
+            )
                 else QqOneBotActionResult.NotConnected
-            when (result) {
-                QqOneBotActionResult.NotConnected ->
-                    PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = false)
-                QqOneBotActionResult.Unknown ->
-                    PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST)
+            val delivery = when (result) {
+                QqOneBotActionResult.NotConnected -> PlatformDeliveryResult.Failed(PlatformDeliveryFailure.NOT_CONNECTED, retryable = false)
+                QqOneBotActionResult.Unknown -> PlatformDeliveryResult.Unknown(PlatformDeliveryFailure.CONNECTION_LOST)
                 is QqOneBotActionResult.Response -> result.json.toQqDeliveryResult()
             }
+            if (delivery is PlatformDeliveryResult.Delivered) {
+                delivery.remoteMessageId?.let { id ->
+                    synchronized(confirmedEchoes) {
+                        confirmedEchoes.add("${verified.accountId}:${request.target.conversationId}:$id")
+                        while (confirmedEchoes.size > 512) confirmedEchoes.remove(confirmedEchoes.first())
+                    }
+                }
+            }
+            delivery
         }
     }
 
@@ -666,15 +750,24 @@ internal class QqPlatformPluginHandleImpl(
         destination: OutputStream,
         maxBytes: Long,
     ): PlatformMediaReadResult = withContext(Dispatchers.IO) {
-        val source = mediaSources.find(reference.resourceId) ?: return@withContext PlatformMediaReadResult.NotFound
-        assets.copyMedia(source, destination, maxBytes) { resolveOneBotImage(source) }
+        val scope = reference.scope ?: return@withContext PlatformMediaReadResult.NotFound
+        if (scope.channelId != QQ_PLATFORM_ID ||
+                scope.accountId != mutableState.value.accountId ||
+                scope.installationIdentity != null && scope.installationIdentity != installation
+        ) return@withContext PlatformMediaReadResult.NotFound
+        val source = mediaSources.find(reference.resourceId, scope) ?: return@withContext PlatformMediaReadResult.NotFound
+        assets.copyMedia(source, destination, maxBytes) { resolveOneBotImage(source, scope.accountId) }
     }
 
-    private suspend fun resolveOneBotImage(source: OneBotMediaSource): OneBotMediaSource? {
+    private suspend fun resolveOneBotImage(source: OneBotMediaSource, accountId: String?): OneBotMediaSource? {
         val fileToken = source.fileToken?.takeIf(String::isNotBlank) ?: return null
-        val result = oneBotServer?.sendAction(
+        val verified = synchronized(startupStateLock) {
+            verifiedOutboundAccount?.takeIf { it.accountId == accountId && isCurrentOneBotAccount(it) }
+        } ?: return null
+        val result = verified.server.sendAction(
             action = "get_image",
             params = buildJsonObject { put("file", fileToken) },
+            expectedRevision = verified.connectionRevision,
         ) as? QqOneBotActionResult.Response ?: return null
         val response = result.json
         if ((response["status"] as? JsonPrimitive)?.contentOrNull != "ok" ||
@@ -931,6 +1024,7 @@ internal class QqPlatformPluginHandleImpl(
                 configuration = settings.value.settings,
                 sink = sink,
                 candidateObservationSink = sink as? QqInboundCandidateObservationSink,
+                hostManaged = true,
                 verifiedAccountIdProvider = {
                     if (activeInboundSink !== sink) {
                         null
@@ -1126,7 +1220,7 @@ internal class QqPlatformPluginHandleImpl(
                 loginPollingEpisode)
             val waitMillis = when {
                 shouldPollLogin -> minOf(
-                    loginThrottle.delayMillis(System.nanoTime()),
+                    loginThrottle.delayMillis(loginNowNanos()),
                     loginDeadlineDelayMillis() ?: Long.MAX_VALUE,
                 ).coerceAtLeast(250)
                 currentState.phase == PlatformRuntimePhase.CONNECTED -> heartbeatWaitMillis
@@ -1171,7 +1265,7 @@ internal class QqPlatformPluginHandleImpl(
             val networkRecoverySignal = pendingNetworkRecoverySignal.getAndSet(null)
             if (networkRecoverySignal != null && isCurrentNetworkRecoverySignal(networkRecoverySignal)) {
                 if (mutableState.value.phase == PlatformRuntimePhase.FAILED) continue
-                loginThrottle.requestUrgent(System.nanoTime())
+                loginThrottle.requestUrgent(loginNowNanos())
                 val checked = recheckMonitoredLoginState(
                     attempt = attempt,
                     allowVerifiedAccount = true,
@@ -1226,7 +1320,7 @@ internal class QqPlatformPluginHandleImpl(
     ): Boolean {
         if (!startupProgress.isCurrent(attempt) ||
             !loginThrottle.reserveCheck(
-                System.nanoTime(), urgent, deadline = (loginDeadlineDelayMillis() ?: Long.MAX_VALUE) <= 1L,
+                loginNowNanos(), urgent, deadline = (loginDeadlineDelayMillis() ?: Long.MAX_VALUE) <= 1L,
             )
         ) return false
         if (readProgress) readProgress(attempt)
@@ -1236,10 +1330,10 @@ internal class QqPlatformPluginHandleImpl(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (restricted: QqNapCatAccessRestricted) {
-            loginThrottle.block(System.nanoTime(), restricted = true, retryAfterSeconds = restricted.retryAfterSeconds)
+            loginThrottle.block(loginNowNanos(), restricted = true, retryAfterSeconds = restricted.retryAfterSeconds)
             publishLoginBlocked(observation)
         } catch (_: QqNapCatRequestRejected) {
-            loginThrottle.block(System.nanoTime())
+            loginThrottle.block(loginNowNanos())
             publishLoginBlocked(observation)
         } catch (_: QqLoginActionBlocked) {
             publishLoginBlocked(observation)
@@ -1340,7 +1434,7 @@ internal class QqPlatformPluginHandleImpl(
                 val wasActive = mutableState.value.phase != PlatformRuntimePhase.STOPPED &&
                     mutableState.value.phase != PlatformRuntimePhase.STOPPING
                 if (wasActive && isAutomaticRecoveryAllowedLocked() &&
-                    loginThrottle.allowGuestRecovery(System.nanoTime())
+                    loginThrottle.allowGuestRecovery(loginNowNanos())
                 ) {
                     consecutiveGuestFailureCount += 1
                     if (consecutiveGuestFailureCount <= MAX_AUTOMATIC_RECOVERY_FAILURES) {
@@ -1746,17 +1840,17 @@ internal class QqPlatformPluginHandleImpl(
                     val result = try {
                         loginApi.quickLogin(selected) {
                             !quickLoginSuppressed && synchronized(startupStateLock) {
-                                isCurrentLoginObservation(currentObservation) && loginThrottle.reserveQuick(System.nanoTime())
+                                isCurrentLoginObservation(currentObservation) && loginThrottle.reserveQuick(loginNowNanos())
                             }
                         }
                     } catch (restricted: QqNapCatAccessRestricted) {
-                        loginThrottle.block(System.nanoTime(), restricted = true, retryAfterSeconds = restricted.retryAfterSeconds)
+                        loginThrottle.block(loginNowNanos(), restricted = true, retryAfterSeconds = restricted.retryAfterSeconds)
                         throw restricted
                     } catch (cancelled: CancellationException) {
-                        loginThrottle.block(System.nanoTime())
+                        loginThrottle.block(loginNowNanos())
                         throw cancelled
                     }
-                    if (result == QqQuickLoginResult.REJECTED_OR_UNKNOWN) loginThrottle.block(System.nanoTime())
+                    if (result == QqQuickLoginResult.REJECTED_OR_UNKNOWN) loginThrottle.block(loginNowNanos())
                     if (result == QqQuickLoginResult.REJECTED_OR_UNKNOWN) throw QqLoginActionBlocked()
                     if (result == QqQuickLoginResult.SUBMISSION_REJECTED) {
                         // NapCat requests a new QR itself. Discard the pre-submission snapshot.
@@ -1797,7 +1891,7 @@ internal class QqPlatformPluginHandleImpl(
                 val coolingDown = qrNextRefreshNanos?.let { System.nanoTime() < it } == true
                 if (awaitingQuickFallbackQr || !nativeLoginReady || !phaseReady || waitingForNativeQr || quickPending || coolingDown ||
                     automaticQrRefreshAttempts >= MAX_AUTOMATIC_QR_REFRESH_ATTEMPTS ||
-                    !loginThrottle.reserveAutomaticQr(System.nanoTime())
+                    !loginThrottle.reserveAutomaticQr(loginNowNanos())
                 ) false
                 else {
                     automaticQrRefreshAttempts += 1
@@ -1813,11 +1907,11 @@ internal class QqPlatformPluginHandleImpl(
                         if (isCurrentLoginObservation(currentObservation)) automaticQrRefreshAttempts--
                     }
                 } catch (cancelled: CancellationException) {
-                    loginThrottle.block(System.nanoTime())
+                    loginThrottle.block(loginNowNanos())
                     throw cancelled
                 } catch (failure: IOException) {
                     loginThrottle.block(
-                        System.nanoTime(), restricted = failure is QqNapCatAccessRestricted,
+                        loginNowNanos(), restricted = failure is QqNapCatAccessRestricted,
                         retryAfterSeconds = (failure as? QqNapCatAccessRestricted)?.retryAfterSeconds,
                     )
                     if (failure is QqNapCatAccessRestricted) throw failure
@@ -1848,7 +1942,7 @@ internal class QqPlatformPluginHandleImpl(
                 val acceptedIdentity = verifiedId != null && targetMatches &&
                     preparedPolicy?.accountId == verifiedId
                 val accountId = verifiedId?.takeIf { acceptedIdentity }
-                if (accountId != null) loginThrottle.connected(System.nanoTime())
+                if (accountId != null) loginThrottle.connected(loginNowNanos())
                 val identityRejected = verifiedId != null && !targetMatches
                 val policyFailed = verifiedId != null && targetMatches && !acceptedIdentity
                 val accountVerificationRejected = login.isLoggedIn && allowVerifiedAccount &&
@@ -2126,7 +2220,7 @@ internal class QqPlatformPluginHandleImpl(
             if (!isCurrentOneBotTransport(attempt, server, connectionRevision, connected)) return
             if (connected) {
                 urgentLoginCheck.set(true)
-                loginThrottle.requestUrgent(System.nanoTime())
+                loginThrottle.requestUrgent(loginNowNanos())
             }
             verifiedOutboundAccount = null
             clearAccountProjection()
@@ -2191,7 +2285,7 @@ internal class QqPlatformPluginHandleImpl(
             if (heartbeat.isHealthy && health.heartbeat?.isHealthy == false &&
                 current.phase != PlatformRuntimePhase.CONNECTED
             ) {
-                loginThrottle.requestUrgent(System.nanoTime())
+                loginThrottle.requestUrgent(loginNowNanos())
                 urgentLoginCheck.set(true)
             }
             val accountMismatch = current.accountId != null && heartbeat.accountId != null &&
@@ -2240,12 +2334,15 @@ internal class QqPlatformPluginHandleImpl(
     private fun parseTarget(route: MessageRoute): QqOutboundTarget? {
         if (route.channelId != QQ_PLATFORM_ID || route.accountId.isNullOrBlank()) return null
         if (route.accountId != mutableState.value.accountId) return null
+        if (route.contentId != null || route.threadId != null) return null
         val privateId = route.conversationId.removePrefix("private:").takeIf {
-            route.conversationId.startsWith("private:") && QQ_ID_PATTERN.matches(it)
+            route.scene == PlatformMessageScene.PRIVATE && route.conversationId.startsWith("private:") &&
+                QQ_ID_PATTERN.matches(it) && route.actorId == it
         }
         if (privateId != null) return QqOutboundTarget.Private(privateId)
         val groupId = route.conversationId.removePrefix("group:").takeIf {
-            route.conversationId.startsWith("group:") && QQ_ID_PATTERN.matches(it)
+            route.scene == PlatformMessageScene.GROUP && route.conversationId.startsWith("group:") &&
+                QQ_ID_PATTERN.matches(it) && route.actorId == null
         } ?: return null
         return QqOutboundTarget.Group(groupId)
     }
@@ -2257,8 +2354,10 @@ internal class QqPlatformPluginHandleImpl(
     }
 
     private fun clearAccountProjection() {
+        inboundAdapter.clearMediaSources()
+        synchronized(confirmedEchoes) { confirmedEchoes.clear() }
         if (mutableState.value.accountId != null || mutableState.value.phase == PlatformRuntimePhase.CONNECTED) {
-            val now = System.nanoTime()
+            val now = loginNowNanos()
             loginThrottle.disconnected(now)
             loginThrottle.requestUrgent(now)
             loginPollingEpisodeAttempt = startupProgress.currentAttempt()

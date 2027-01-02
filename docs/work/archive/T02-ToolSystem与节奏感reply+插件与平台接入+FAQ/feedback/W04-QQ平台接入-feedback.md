@@ -130,12 +130,12 @@
 - 将 `QqRuntimeAssets` 中 `runtime/root_launcher.sh` 的固定长度更新为 14,914 字节、SHA-256 更新为 `db0cafeaba1608235517ac598ac36cd5eb5a2278600dbcadbfb3831cd08ecbb0`。源文件含 489 个 LF、0 个 CR；Kotlin pin 已同步。Contents API 版本待重新构建并复核 Debug AAR 与签名插件。
 - 6.1 Sol 对本次 Contents API HTTPS 传输、固定字节 SHA-256、脚本新长度与摘要 pin 完成独立高复审，未发现 P1/P2。
 
-| 检查 | 方法或命令 | 环境与结果 | 限制 |
-| --- | --- | --- | --- |
-| Shell 语法 | `bash -n plugins/qq/src/main/resources/runtime/root_launcher.sh` | Git Bash 解析通过 | 静态解析，不执行运行环境 |
+| 检查 | 方法或命令 | 环境 | 结果 | 限制 |
+| --- | --- | --- | --- | --- |
+| Shell 语法 | `bash -n plugins/qq/src/main/resources/runtime/root_launcher.sh` | — | Git Bash 解析通过 | 静态解析，不执行运行环境 |
 | QQ JVM 与 AAR | QQ worker 报告执行 `gradlew.bat :plugins:qq:testDebugUnitTest :plugins:qq:assembleDebug --offline --console=plain`；总控复核现存 Debug AAR 摘要 | Windows amd64；Gradle Wrapper 9.9.1、Microsoft JDK 17.0.17、AGP 9.5.1、Android SDK Build Tools 37.0.0 | worker 报告当前源码 52/52 JVM 用例通过、0 跳过。Debug AAR 为 336,902 字节，SHA-256 `60be08a48f68defb68bc004a80c9856e6a72ceb7a8c64bc252290e5f8bb91326` | AAR 编译不证明签名发行插件在线启动 |
 | AAR 资源与 pin | 总控从现存 AAR 的 `classes.jar` 抽取 `runtime/root_launcher.sh`，核对长度、SHA-256、LF/CR 和 Kotlin 常量 | Debug AAR：336,902 字节，SHA-256 `60be08a48f68defb68bc004a80c9856e6a72ceb7a8c64bc252290e5f8bb91326` | 14,914 字节、SHA-256 `db0cafeaba1608235517ac598ac36cd5eb5a2278600dbcadbfb3831cd08ecbb0`；489 LF、0 CR；源码、AAR 资源与 Kotlin pin 一致 | 未进行 Android 设备操作 |
-| 差异检查 | `git diff --check` | 通过 | — |
+| 差异检查 | `git diff --check` | — | 通过 | — |
 
 - 正式签名发行插件的 ARM64 在线准备仍待总控验证；本轮不构成发布制品或 QQ 登录、收发验收。
 

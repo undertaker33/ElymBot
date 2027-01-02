@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.IDN
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -15,9 +16,11 @@ import java.net.URI
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import kotlinx.coroutines.CancellationException
 
 internal sealed interface QqMediaDownloadResult {
     data class Payload(val bytes: ByteArray, val contentType: String?) : QqMediaDownloadResult
+    data class Streamed(val sizeBytes: Long, val contentType: String?) : QqMediaDownloadResult
 
     data object TooLarge : QqMediaDownloadResult
 
@@ -28,17 +31,18 @@ internal sealed interface QqMediaDownloadResult {
 
 /** Direct HTTPS transport for QQ media, pinned to DNS answers validated before each connection. */
 internal object QqMediaDownloader {
-    fun download(rawUrl: String, maxBytes: Long): QqMediaDownloadResult {
+    fun download(rawUrl: String, maxBytes: Long, destination: OutputStream? = null): QqMediaDownloadResult {
         if (maxBytes < 0) return QqMediaDownloadResult.Failed
         val deadlineNanos = System.nanoTime() + MEDIA_TOTAL_TIMEOUT_MILLIS * NANOS_PER_MILLISECOND
         var redirects = 0
         var validatedUrl = validateMediaUri(rawUrl, deadlineNanos) ?: return QqMediaDownloadResult.Unsupported
         while (true) {
-            when (val response = fetchMediaResponse(validatedUrl, maxBytes, deadlineNanos)) {
+            when (val response = fetchMediaResponse(validatedUrl, maxBytes, deadlineNanos, destination)) {
                 is MediaHttpResponse.Payload -> return QqMediaDownloadResult.Payload(
                     response.bytes,
                     response.contentType,
                 )
+                is MediaHttpResponse.Streamed -> return QqMediaDownloadResult.Streamed(response.sizeBytes, response.contentType)
                 MediaHttpResponse.TooLarge -> return QqMediaDownloadResult.TooLarge
                 MediaHttpResponse.Failed -> return QqMediaDownloadResult.Failed
                 MediaHttpResponse.Unsupported -> return QqMediaDownloadResult.Unsupported
@@ -146,6 +150,7 @@ internal object QqMediaDownloader {
         validatedUrl: ValidatedMediaUri,
         maxBytes: Long,
         deadlineNanos: Long,
+        destination: OutputStream?,
     ): MediaHttpResponse {
         for (address in validatedUrl.addresses) {
             val rawSocket = Socket()
@@ -197,8 +202,10 @@ internal object QqMediaDownloader {
                     tlsSocket.outputStream.flush()
                     val deadlineInput = DeadlineInputStream(tlsSocket.inputStream, tlsSocket, deadlineNanos)
                     val input = deadlineInput.buffered()
-                    return parseHttpResponse(input, maxBytes)
+                    return parseHttpResponse(input, maxBytes, destination)
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 if (connected) return MediaHttpResponse.Failed
             } finally {
@@ -208,14 +215,14 @@ internal object QqMediaDownloader {
         return MediaHttpResponse.Failed
     }
 
-    internal fun parseHttpResponse(input: InputStream, maxBytes: Long): MediaHttpResponse {
+    internal fun parseHttpResponse(input: InputStream, maxBytes: Long, destination: OutputStream? = null): MediaHttpResponse {
         if (maxBytes < 0) return MediaHttpResponse.Failed
         val headers = readHttpHeaders(input) ?: return MediaHttpResponse.Failed
         if (headers.statusCode in REDIRECT_STATUS_RANGE) {
             return headers.header("location")?.let(MediaHttpResponse::Redirect) ?: MediaHttpResponse.Failed
         }
         if (headers.statusCode !in HTTP_SUCCESS_STATUS_RANGE) return MediaHttpResponse.Failed
-        return readHttpBody(input, headers, maxBytes)
+        return readHttpBody(input, headers, maxBytes, destination)
     }
 
     private fun readHttpHeaders(input: InputStream): MediaHttpHeaders? {
@@ -258,6 +265,7 @@ internal object QqMediaDownloader {
         input: InputStream,
         headers: MediaHttpHeaders,
         maxBytes: Long,
+        destination: OutputStream?,
     ): MediaHttpResponse {
         val transferEncoding = headers.header("transfer-encoding")
             ?.split(',')
@@ -274,7 +282,8 @@ internal object QqMediaDownloader {
             !headers.header("content-encoding").equals("identity", ignoreCase = true)
         ) return MediaHttpResponse.Unsupported
 
-        val bytes = ByteArrayOutputStream()
+        val bytes = if (destination == null) ByteArrayOutputStream() else null
+        val output = CountingOutput(destination ?: checkNotNull(bytes))
         val rawContentLength = headers.header("content-length")
         val contentLength = rawContentLength?.toLongOrNull()
         if (rawContentLength != null && contentLength == null) return MediaHttpResponse.Failed
@@ -297,29 +306,30 @@ internal object QqMediaDownloader {
                     }
                     break
                 }
-                if (chunkSize < 0 || bytes.size().toLong() + chunkSize > maxBytes ||
-                    bytes.size().toLong() + chunkSize > Int.MAX_VALUE
+                if (chunkSize < 0 || chunkSize > maxBytes - output.count ||
+                    bytes != null && chunkSize > Int.MAX_VALUE.toLong() - output.count
                 ) return MediaHttpResponse.TooLarge
-                if (!readExactBytes(input, bytes, chunkSize)) return MediaHttpResponse.Failed
+                if (!readExactBytes(input, output, chunkSize)) return MediaHttpResponse.Failed
                 if (input.read() != CR_BYTE || input.read() != LF_BYTE) return MediaHttpResponse.Failed
             }
         } else if (contentLength != null) {
-            if (!readExactBytes(input, bytes, contentLength)) return MediaHttpResponse.Failed
+            if (!readExactBytes(input, output, contentLength)) return MediaHttpResponse.Failed
         } else {
             val buffer = ByteArray(COPY_BUFFER_BYTES)
             while (true) {
                 val count = input.read(buffer)
                 if (count < 0) break
-                if (bytes.size().toLong() + count > maxBytes || bytes.size().toLong() + count > Int.MAX_VALUE) {
+                if (count > maxBytes - output.count || bytes != null && count > Int.MAX_VALUE.toLong() - output.count) {
                     return MediaHttpResponse.TooLarge
                 }
-                bytes.write(buffer, 0, count)
+                output.write(buffer, 0, count)
             }
         }
-        return MediaHttpResponse.Payload(bytes.toByteArray(), headers.header("content-type"))
+        return if (bytes != null) MediaHttpResponse.Payload(bytes.toByteArray(), headers.header("content-type"))
+        else MediaHttpResponse.Streamed(output.count, headers.header("content-type"))
     }
 
-    private fun readExactBytes(input: InputStream, destination: ByteArrayOutputStream, byteCount: Long): Boolean {
+    private fun readExactBytes(input: InputStream, destination: OutputStream, byteCount: Long): Boolean {
         var remaining = byteCount
         val buffer = ByteArray(COPY_BUFFER_BYTES)
         while (remaining > 0) {
@@ -329,6 +339,19 @@ internal object QqMediaDownloader {
             remaining -= count
         }
         return true
+    }
+
+    private class CountingOutput(private val destination: OutputStream) : OutputStream() {
+        var count = 0L
+            private set
+        override fun write(value: Int) {
+            destination.write(value)
+            count++
+        }
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            destination.write(bytes, offset, length)
+            count += length
+        }
     }
 
     private fun isIpLiteral(host: String): Boolean =
@@ -358,6 +381,7 @@ internal object QqMediaDownloader {
 
     internal sealed interface MediaHttpResponse {
         data class Payload(val bytes: ByteArray, val contentType: String?) : MediaHttpResponse
+        data class Streamed(val sizeBytes: Long, val contentType: String?) : MediaHttpResponse
 
         data class Redirect(val location: String) : MediaHttpResponse
 

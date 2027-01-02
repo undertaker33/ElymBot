@@ -1,0 +1,21 @@
+<resources>
+    <string name="wx_name">ClawBot</string>
+    <string name="wx_open">打开 ClawBot</string>
+    <string name="wx_scan">使用微信扫码连接</string>
+    <string name="wx_qr">使用微信扫描的登录二维码</string>
+    <string name="wx_again">使用微信重新扫码</string>
+    <string name="wx_refresh">刷新二维码</string>
+    <string name="wx_pin">验证码</string>
+    <string name="wx_submit">提交验证码</string>
+    <string name="wx_resume">恢复连接</string>
+    <string name="wx_remove">移除本机连接</string>
+    <string name="wx_confirm">移除后需使用微信重新扫码连接。</string>
+    <string name="wx_chat">会话归属</string>
+    <string name="wx_main">主会话</string>
+    <string name="wx_connection">账号与连接</string>
+    <string name="wx_offline">未连接</string>
+    <string name="wx_pending">等待微信扫码确认</string>
+    <string name="wx_unavailable">ClawBot 服务不可用</string>
+    <string name="wx_failed">ClawBot 连接失败</string>
+    <string name="wx_rejected">ClawBot 登录失败</string>
+</resources>

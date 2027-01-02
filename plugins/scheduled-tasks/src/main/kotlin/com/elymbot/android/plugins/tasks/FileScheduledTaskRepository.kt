@@ -1,6 +1,7 @@
 package com.elymbot.android.plugins.tasks
 
 import com.elymbot.core.contract.ToolInstallationIdentity
+import com.elymbot.core.contract.ScheduledTaskState
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -77,16 +78,23 @@ internal class FileScheduledTaskRepository(
             if (version !in LEGACY_SCHEMA_VERSION..SCHEMA_VERSION) {
                 throw IOException("Scheduled task store schema is not supported.")
             }
-            val tasks = readItems(input, MAX_TASKS) { readTask(input) }.associateBy(TaskRecord::id)
-            val runs = readItems(input, MAX_RUNS) { readRun(input) }.associateBy(TaskRunRecord::runId)
+            val readTasks = readItems(input, MAX_TASKS) { readTask(input, version) }.associateBy(TaskRecord::id)
+            val runs = readItems(input, MAX_RUNS) { readRun(input, version) }.associateBy(TaskRunRecord::runId)
+            val tasks = if (version >= 3) readTasks else readTasks.mapValues { (_, task) ->
+                val accepted = runs.values.count { it.taskId == task.id && it.origin == TaskRunOrigin.SCHEDULED &&
+                    it.status !in setOf(TaskRunStatus.MISSED, TaskRunStatus.STALE) }
+                val migrated = task.copy(acceptedCount = accepted)
+                val lastUpdate = runs.values.filter { it.taskId == task.id }.maxOfOrNull { it.updatedAt } ?: task.updatedAt
+                TaskLifecycle.reconcile(migrated, runs.values, lastUpdate)
+            }
             val receipts = readItems(input, MAX_RECEIPTS) { readMutationReceipt(input) }
                 .associateBy(MutationReceipt::requestId)
-            val firstTaskCreated = if (version >= SCHEMA_VERSION) {
+            val firstTaskCreated = if (version >= 2) {
                 input.readBoolean()
             } else {
                 tasks.isNotEmpty() || receipts.values.any { it.resultKind == MutationResultKind.CREATED }
             }
-            val guideSkipped = if (version >= SCHEMA_VERSION) input.readBoolean() else false
+            val guideSkipped = if (version >= 2) input.readBoolean() else false
             if (input.read() != -1) throw IOException("Scheduled task store contains trailing data.")
             return TaskStoreState(
                 tasks = tasks,
@@ -142,7 +150,8 @@ internal class FileScheduledTaskRepository(
         }
     }
 
-    private fun readTask(input: DataInputStream): TaskRecord = TaskRecord(
+    private fun readTask(input: DataInputStream, version: Int): TaskRecord {
+        val task = TaskRecord(
         id = input.readText(),
         revision = input.readLong(),
         title = input.readText(),
@@ -163,7 +172,23 @@ internal class FileScheduledTaskRepository(
         creationSource = readEnum(input),
         createdAt = input.readInstant(),
         updatedAt = input.readInstant(),
-    )
+        )
+        if (version < 3) return task.copy(acceptedCount = 0)
+        return task.copy(
+            state = readEnum(input),
+            completedAt = input.readNullableInstant(),
+            completionReason = input.readNullableText(),
+            target = TaskContractStorage.readTarget(input),
+            monitor = TaskContractStorage.readMonitor(input, version),
+            grants = TaskContractStorage.readGrants(input, version),
+            monitorInitialized = input.readBoolean(),
+            monitorCursor = input.readNullableText(),
+            acceptedCount = input.readInt(),
+            agentCompletionCondition = input.readNullableText(),
+            lastCheckedAt = input.readNullableInstant(),
+            dependencyReason = input.readNullableText(),
+        )
+    }
 
     private fun writeTask(output: DataOutputStream, task: TaskRecord) {
         output.writeText(task.id)
@@ -182,9 +207,22 @@ internal class FileScheduledTaskRepository(
         output.writeEnum(task.creationSource)
         output.writeInstant(task.createdAt)
         output.writeInstant(task.updatedAt)
+        output.writeEnum(task.state)
+        output.writeNullableInstant(task.completedAt)
+        output.writeNullableText(task.completionReason)
+        TaskContractStorage.writeTarget(output, task.target)
+        TaskContractStorage.writeMonitor(output, task.monitor)
+        TaskContractStorage.writeGrants(output, task.grants)
+        output.writeBoolean(task.monitorInitialized)
+        output.writeNullableText(task.monitorCursor)
+        output.writeInt(task.acceptedCount)
+        output.writeNullableText(task.agentCompletionCondition)
+        output.writeNullableInstant(task.lastCheckedAt)
+        output.writeNullableText(task.dependencyReason)
     }
 
-    private fun readRun(input: DataInputStream): TaskRunRecord = TaskRunRecord(
+    private fun readRun(input: DataInputStream, version: Int): TaskRunRecord {
+        val run = TaskRunRecord(
         taskId = input.readText(),
         runId = input.readText(),
         occurrenceId = input.readNullableText(),
@@ -203,7 +241,21 @@ internal class FileScheduledTaskRepository(
                 throw IOException("Scheduled task run failure value is invalid.", failure)
             }
         },
-    )
+        )
+        if (version < 3) return run
+        return run.copy(
+            contentId = input.readNullableText(),
+            target = TaskContractStorage.readTarget(input),
+            actionReceipts = TaskContractStorage.readActions(input),
+            retryActionIds = if (version >= 4 && input.readBoolean()) {
+                val count = input.readInt()
+                if (count !in 1..100) throw IOException("Invalid retry action count.")
+                List(count) { input.readUTF() }.toSet().also { ids ->
+                    if (ids.size != count || ids.any(String::isBlank)) throw IOException("Invalid retry actions.")
+                }
+            } else null,
+        )
+    }
 
     private fun writeRun(output: DataOutputStream, run: TaskRunRecord) {
         output.writeText(run.taskId)
@@ -219,6 +271,15 @@ internal class FileScheduledTaskRepository(
         output.writeEnum(run.status)
         output.writeInstant(run.updatedAt)
         output.writeNullableText(run.failureKind?.name)
+        output.writeNullableText(run.contentId)
+        TaskContractStorage.writeTarget(output, run.target)
+        TaskContractStorage.writeActions(output, run.actionReceipts)
+        output.writeBoolean(run.retryActionIds != null)
+        run.retryActionIds?.let { ids ->
+            require(ids.size in 1..100 && ids.none(String::isBlank))
+            output.writeInt(ids.size)
+            ids.sorted().forEach(output::writeUTF)
+        }
     }
 
     private fun readMutationReceipt(input: DataInputStream): MutationReceipt = MutationReceipt(
@@ -302,7 +363,7 @@ internal class FileScheduledTaskRepository(
         const val LOCK_FILE_NAME = "scheduled-tasks.lock"
         const val MAGIC = 0x45595354
         const val LEGACY_SCHEMA_VERSION = 1
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 5
         const val HEADER_SIZE = 8
         const val MAX_FILE_SIZE_BYTES = 32L * 1024L * 1024L
         const val MAX_TASKS = 10_000

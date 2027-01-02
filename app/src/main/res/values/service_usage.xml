@@ -1,0 +1,26 @@
+<resources>
+    <string name="su_probe">探测</string>
+    <string name="su_quota">剩余额度</string>
+    <string name="su_refresh">刷新额度</string>
+    <string name="su_ok">探测成功</string>
+    <string name="su_limit">额度已用尽</string>
+    <string name="su_rate">请求过于频繁</string>
+    <string name="su_network">网络连接失败</string>
+    <string name="su_invalid">API Key 无效</string>
+    <string name="su_bad">用量数据异常</string>
+    <string name="su_unavailable">服务不可用</string>
+    <string name="su_plan">套餐</string>
+    <string name="su_paygo">按量付费</string>
+    <string name="su_unknown">未知</string>
+    <string name="su_none">未设上限</string>
+    <string name="su_remaining">剩余</string>
+    <string name="su_used">已用</string>
+    <string name="su_total">上限</string>
+    <string name="su_search">基础搜索约 %1$d 次</string>
+    <string name="su_web">服务状态</string>
+    <string name="su_fetch">网页读取</string>
+    <string name="su_extract">正文提取</string>
+    <string name="su_available">可用</string>
+    <string name="su_valid">Key 有效</string>
+    <string name="su_idle">未探测</string>
+</resources>

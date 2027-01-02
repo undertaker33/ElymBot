@@ -1,0 +1,10 @@
+<resources>
+    <string name="pc_set">已配置</string>
+    <string name="pc_missing">未配置</string>
+    <string name="pc_clear">清除配置</string>
+    <string name="pc_paused">已暂停至 %1$s</string>
+    <string name="pc_resume">恢复本会话托管</string>
+    <string name="pc_takeover">暂停本会话托管</string>
+    <string name="pc_waiting">等待人工回复</string>
+    <string name="pc_manual">人工代回复</string>
+</resources>

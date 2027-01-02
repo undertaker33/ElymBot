@@ -99,6 +99,7 @@ class PlatformDeliveryLockOrderTest {
             )
             val sent = CompletableDeferred<Unit>()
             val handle = object : PlatformPluginHandle by base, QqPlatformSettingsHandle by base {
+        override val toolDeclarations get() = emptyList<com.elymbot.core.contract.PluginToolDeclaration>()
                 override val toolSources = base.toolSources
                 override fun close() = base.close()
                 override suspend fun send(request: PlatformOutboundMessage): PlatformDeliveryResult {

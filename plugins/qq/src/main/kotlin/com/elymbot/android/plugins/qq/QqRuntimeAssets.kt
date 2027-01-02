@@ -1,7 +1,6 @@
 package com.elymbot.android.plugins.qq
 
 import java.io.File
-import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.FilterInputStream
@@ -18,6 +17,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import com.elymbot.core.contract.PlatformMediaReadResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.tukaani.xz.XZInputStream
@@ -83,6 +85,7 @@ internal class QqRuntimeAssets(
     private val assetDirectory = resolvePrivate("runtime/assets")
     private val rootfsDirectory = resolvePrivate(ROOTFS_RELATIVE_PATH)
     private val rootfsArchive = resolvePrivate("runtime/assets/ubuntu-rootfs.tar.xz")
+    val outboundMedia = QqOutboundMediaStaging(rootfsDirectory)
 
     val rootfsRelativePath: String = ROOTFS_RELATIVE_PATH
     val guestEntryPath: String = "/root/$GUEST_ENTRY_PATH"
@@ -131,71 +134,83 @@ internal class QqRuntimeAssets(
         maxBytes: Long,
         resolveImage: suspend () -> OneBotMediaSource?,
     ): PlatformMediaReadResult {
-        if (maxBytes < 0) return PlatformMediaReadResult.Failed
-        val originalLocal = readRootfsMedia(source.fileToken, source.segmentType, maxBytes)
-        if (originalLocal is MediaPayloadAttempt.TooLarge) return PlatformMediaReadResult.TooLarge
-        if (originalLocal is MediaPayloadAttempt.Payload) {
-            return copyPayload(originalLocal, source, destination)
+        if (maxBytes <= 0) return PlatformMediaReadResult.TooLarge
+        val limit = minOf(maxBytes, when (source.segmentType) {
+            "image" -> 12L * 1024 * 1024
+            "audio", "video" -> 100L * 1024 * 1024
+            "file" -> 32L * 1024 * 1024
+            else -> return PlatformMediaReadResult.Unsupported
+        })
+        val context = currentCoroutineContext()
+        val cancellable = object : OutputStream() {
+            override fun write(value: Int) {
+                context.ensureActive()
+                destination.write(value)
+            }
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                context.ensureActive()
+                destination.write(bytes, offset, length)
+            }
         }
+        readRootfsMedia(source.fileToken, source, cancellable, limit)?.let { return it }
 
         val resolvedImage = if (source.segmentType == "image" && !source.fileToken.isNullOrBlank()) {
             resolveImage()
         } else {
             null
         }
-        val resolvedLocal = readRootfsMedia(resolvedImage?.fileToken, source.segmentType, maxBytes)
-        if (resolvedLocal is MediaPayloadAttempt.TooLarge) return PlatformMediaReadResult.TooLarge
-        if (resolvedLocal is MediaPayloadAttempt.Payload) {
-            return copyPayload(resolvedLocal, source, destination)
-        }
+        readRootfsMedia(resolvedImage?.fileToken, source, cancellable, limit)?.let { return it }
 
         var sawUnsupportedUrl = false
-        var sawDownloadFailure = false
         val urls = listOf(resolvedImage?.downloadUrl, source.downloadUrl)
             .filterNotNull()
             .filter(String::isNotBlank)
             .distinct()
         for (url in urls) {
-            when (val downloaded = QqMediaDownloader.download(url, maxBytes)) {
-                is QqMediaDownloadResult.Payload -> return copyPayload(
-                    MediaPayloadAttempt.Payload(downloaded.bytes, normalizedContentType(downloaded.contentType)),
-                    source,
-                    destination,
+            when (val downloaded = QqMediaDownloader.download(url, limit, cancellable)) {
+                is QqMediaDownloadResult.Streamed -> return PlatformMediaReadResult.Copied(
+                    normalizedContentType(downloaded.contentType), downloaded.sizeBytes, source.displayName,
                 )
+                is QqMediaDownloadResult.Payload -> return PlatformMediaReadResult.Failed
                 QqMediaDownloadResult.TooLarge -> return PlatformMediaReadResult.TooLarge
                 QqMediaDownloadResult.Unsupported -> sawUnsupportedUrl = true
-                QqMediaDownloadResult.Failed -> sawDownloadFailure = true
+                // A failed response may already have written bytes. Never append a fallback.
+                QqMediaDownloadResult.Failed -> return PlatformMediaReadResult.Failed
             }
         }
         return when {
-            sawDownloadFailure -> PlatformMediaReadResult.Failed
             sawUnsupportedUrl -> PlatformMediaReadResult.Unsupported
             urls.isNotEmpty() -> PlatformMediaReadResult.NotFound
             else -> PlatformMediaReadResult.NotFound
         }
     }
 
-    private fun readRootfsMedia(fileToken: String?, segmentType: String, maxBytes: Long): MediaPayloadAttempt {
-        val path = resolveRootfsMediaPath(fileToken) ?: return MediaPayloadAttempt.Missing
+    private fun readRootfsMedia(
+        fileToken: String?,
+        source: OneBotMediaSource,
+        destination: OutputStream,
+        maxBytes: Long,
+    ): PlatformMediaReadResult? {
+        val path = resolveRootfsMediaPath(fileToken) ?: return null
         return try {
             val size = Files.size(path)
-            if (size > maxBytes) return MediaPayloadAttempt.TooLarge
-            if (size > Int.MAX_VALUE) return MediaPayloadAttempt.TooLarge
-            val bytes = ByteArrayOutputStream(size.toInt().coerceAtMost(64 * 1024))
-            Files.newInputStream(path).use { input ->
+            if (size > maxBytes) return PlatformMediaReadResult.TooLarge
+            var copied = 0L
+            Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { input ->
                 val buffer = ByteArray(COPY_BUFFER_BYTES)
                 while (true) {
                     val count = input.read(buffer)
                     if (count < 0) break
-                    if (bytes.size().toLong() + count > maxBytes || bytes.size().toLong() + count > Int.MAX_VALUE) {
-                        return MediaPayloadAttempt.TooLarge
-                    }
-                    bytes.write(buffer, 0, count)
+                    if (count > maxBytes - copied) return PlatformMediaReadResult.TooLarge
+                    destination.write(buffer, 0, count)
+                    copied += count
                 }
             }
-            MediaPayloadAttempt.Payload(bytes.toByteArray(), sourceContentType(fileToken, segmentType))
+            PlatformMediaReadResult.Copied(sourceContentType(fileToken, source.segmentType), copied, source.displayName)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
-            MediaPayloadAttempt.Failed
+            PlatformMediaReadResult.Failed
         }
     }
 
@@ -217,6 +232,14 @@ internal class QqRuntimeAssets(
         if (rootRelativePath.contains(':')) return null
         val suppliedPath = runCatching { Paths.get(rootRelativePath) }.getOrNull() ?: return null
         if (suppliedPath.isAbsolute || suppliedPath.any { it.toString() == ".." }) return null
+        val components = suppliedPath.map { it.toString() }
+        val cache = components.size > 2 && components[0] == "root" && components[1] in setOf("media", "cache")
+        val qqMedia = components.size > 5 && components.take(3) == listOf("root", ".config", "QQ") &&
+            components.indices.any { index ->
+                components[index] == "nt_data" && index + 2 < components.size &&
+                    components[index + 1].lowercase() in setOf("pic", "ptt", "video", "file")
+            }
+        if (!cache && !qqMedia) return null
 
         return runCatching {
             val root = rootfsDirectory.toPath().toRealPath()
@@ -234,24 +257,23 @@ internal class QqRuntimeAssets(
         }.getOrNull()
     }
 
-    private fun copyPayload(
-        payload: MediaPayloadAttempt.Payload,
-        source: OneBotMediaSource,
-        destination: OutputStream,
-    ): PlatformMediaReadResult = try {
-        destination.write(payload.bytes)
-        PlatformMediaReadResult.Copied(
-            contentType = payload.contentType,
-            sizeBytes = payload.bytes.size.toLong(),
-            displayName = source.displayName,
-        )
-    } catch (_: Exception) {
-        PlatformMediaReadResult.Failed
-    }
-
     private fun sourceContentType(fileToken: String?, segmentType: String): String = when {
-        segmentType == "audio" -> "audio/*"
-        segmentType == "video" -> "video/*"
+        segmentType == "audio" -> when (fileToken?.substringBefore('?')?.substringAfterLast('.')?.lowercase()) {
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "ogg", "opus" -> "audio/ogg"
+            "m4a", "mp4" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "amr" -> "audio/amr"
+            "silk" -> "audio/silk"
+            else -> "audio/*"
+        }
+        segmentType == "video" -> when (fileToken?.substringBefore('?')?.substringAfterLast('.')?.lowercase()) {
+            "mp4" -> "video/mp4"
+            "webm" -> "video/webm"
+            else -> "video/*"
+        }
         segmentType != "image" -> "application/octet-stream"
         fileToken?.substringBefore('?')?.endsWith(".png", ignoreCase = true) == true -> "image/png"
         fileToken?.substringBefore('?')?.endsWith(".jpg", ignoreCase = true) == true ||
@@ -266,16 +288,6 @@ internal class QqRuntimeAssets(
         ?.trim()
         ?.takeIf { it.matches(CONTENT_TYPE_PATTERN) }
         ?: "application/octet-stream"
-
-    private sealed interface MediaPayloadAttempt {
-        data class Payload(val bytes: ByteArray, val contentType: String) : MediaPayloadAttempt
-
-        data object Missing : MediaPayloadAttempt
-
-        data object TooLarge : MediaPayloadAttempt
-
-        data object Failed : MediaPayloadAttempt
-    }
 
     private fun stageRootfsArchive(onProgress: (Int) -> Unit) {
         onProgress(5)

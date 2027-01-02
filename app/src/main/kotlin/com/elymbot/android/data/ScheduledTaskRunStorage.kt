@@ -31,10 +31,20 @@ data class ScheduledTaskRunInboxEntity(
     val failureKind: String? = null,
     val updatedAtEpochMillis: Long,
     val receiptPending: Boolean = false,
+    /** Host-normalized target, monitor, grants and content identity. No credentials. */
+    val taskPayloadJson: String? = null,
+    /** Durable per-action intent and delivery receipts. */
+    val actionReceiptsJson: String? = null,
 )
 
 @Dao
 interface ScheduledTaskRunInboxDao {
+    @Query("SELECT * FROM scheduled_task_run_inbox WHERE taskId = :task ORDER BY triggeredAtEpochMillis, runId")
+    suspend fun forTask(task: String): List<ScheduledTaskRunInboxEntity>
+
+    @Query("UPDATE scheduled_task_run_inbox SET actionReceiptsJson = :receipts, updatedAtEpochMillis = :now WHERE runId = :runId AND status IN ('CLAIMED', 'RUNNING')")
+    suspend fun updateActionReceipts(runId: String, receipts: String, now: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfAbsent(item: ScheduledTaskRunInboxEntity): Long
 

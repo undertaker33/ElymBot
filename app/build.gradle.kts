@@ -40,14 +40,14 @@ if (elymbotReleaseChannel !in setOf("stable", "alpha")) {
     throw GradleException("elymbotReleaseChannel must be stable or alpha.")
 }
 val elymbotStableBaseVersionName = providers.gradleProperty("elymbotStableBaseVersionName")
-    .orElse("0.3.0")
+    .orElse("0.4.0")
     .get()
     .trim()
 val stableVersionNamePattern = Regex("(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)")
 if (!stableVersionNamePattern.matches(elymbotStableBaseVersionName)) {
     throw GradleException("elymbotStableBaseVersionName must be a pure x.y.z version.")
 }
-val stableVersionCode = providers.gradleProperty("elymbotStableVersionCode").orElse("9").get().trim().let { value ->
+val stableVersionCode = providers.gradleProperty("elymbotStableVersionCode").orElse("14").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotStableVersionCode must be a positive integer.")
 }
@@ -56,7 +56,7 @@ val stableVersionPropertiesWereSupplied = listOf(
     "elymbotStableVersionCode",
 ).any { providers.gradleProperty(it).isPresent }
 val elymbotAlphaBaseVersionName = providers.gradleProperty("elymbotAlphaBaseVersionName")
-    .orElse("0.2.0")
+    .orElse("0.4.0")
     .get()
     .trim()
     .takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
@@ -64,11 +64,11 @@ val elymbotAlphaBaseVersionName = providers.gradleProperty("elymbotAlphaBaseVers
 if (!stableVersionNamePattern.matches(elymbotAlphaBaseVersionName)) {
     throw GradleException("elymbotAlphaBaseVersionName must be a pure x.y.z version.")
 }
-val elymbotAlphaSequence = providers.gradleProperty("elymbotAlphaSequence").orElse("2").get().trim().let { value ->
+val elymbotAlphaSequence = providers.gradleProperty("elymbotAlphaSequence").orElse("5").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotAlphaSequence must be a positive integer.")
 }
-val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orElse("3").get().trim().let { value ->
+val elymbotAlphaVersionCode = providers.gradleProperty("elymbotAlphaVersionCode").orElse("13").get().trim().let { value ->
     value.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("elymbotAlphaVersionCode must be a positive integer.")
 }
@@ -175,6 +175,9 @@ if (localReleaseSigningPropertiesFile.isFile) {
 
 dependencies {
     implementation(project(":core"))
+    implementation(libs.commonmark)
+    implementation(libs.commonmark.gfm.tables)
+    implementation(libs.commonmark.gfm.strikethrough)
     testImplementation(libs.junit)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)

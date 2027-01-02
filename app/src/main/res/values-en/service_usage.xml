@@ -1,0 +1,26 @@
+<resources>
+    <string name="su_probe">Probe</string>
+    <string name="su_quota">Remaining credits</string>
+    <string name="su_refresh">Refresh credits</string>
+    <string name="su_ok">Probe successful</string>
+    <string name="su_limit">Quota exhausted</string>
+    <string name="su_rate">Rate limited</string>
+    <string name="su_network">Connection failed</string>
+    <string name="su_invalid">Invalid API key</string>
+    <string name="su_bad">Invalid usage data</string>
+    <string name="su_unavailable">Service unavailable</string>
+    <string name="su_plan">Plan</string>
+    <string name="su_paygo">Pay as you go</string>
+    <string name="su_unknown">Unknown</string>
+    <string name="su_none">No limit set</string>
+    <string name="su_remaining">Remaining</string>
+    <string name="su_used">Used</string>
+    <string name="su_total">Limit</string>
+    <string name="su_search">About %1$d basic searches</string>
+    <string name="su_web">Service status</string>
+    <string name="su_fetch">Web page reading</string>
+    <string name="su_extract">Content extraction</string>
+    <string name="su_available">Available</string>
+    <string name="su_valid">Valid key</string>
+    <string name="su_idle">Not checked</string>
+</resources>

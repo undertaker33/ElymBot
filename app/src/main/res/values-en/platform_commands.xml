@@ -1,0 +1,4 @@
+<resources>
+    <string name="elym_platform_command_updated">Platform permissions updated.</string>
+    <string name="elym_platform_command_denied">Permission denied for this command.</string>
+</resources>

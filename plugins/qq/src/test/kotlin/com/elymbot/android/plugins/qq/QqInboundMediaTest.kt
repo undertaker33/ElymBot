@@ -122,6 +122,24 @@ class QqInboundMediaTest {
         }
     }
 
+    @Test
+    fun rejectsRuntimeSecretsEvenWhenPresentedAsAnAttachment() = runBlocking {
+        withAssets { directory, assets ->
+            File(directory, "runtime/rootfs/ubuntu/root/.elymbot/runtime/config/runtime-secrets.env").apply {
+                checkNotNull(parentFile).mkdirs()
+                writeText("synthetic")
+            }
+            val output = ByteArrayOutputStream()
+            val result = assets.copyMedia(
+                mediaSource(fileToken = "/root/.elymbot/runtime/config/runtime-secrets.env").copy(segmentType = "file"),
+                output,
+                128,
+            ) { null }
+            assertEquals(PlatformMediaReadResult.NotFound, result)
+            assertEquals(0, output.size())
+        }
+    }
+
     private suspend fun withAssets(block: suspend (File, QqRuntimeAssets) -> Unit) {
         val directory = Files.createTempDirectory("qq-inbound-media-test").toFile()
         try {
