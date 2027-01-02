@@ -795,3 +795,11 @@ Android 15 模拟器以没有存量安装和数据的用户分别安装两款候
 - 另运行 `QqOfficialReplyTargetUiTest`、`ManualReplySheetTest`、`MaterialHistoryAccessIntegrationTest`，以及 `T04PlatformHostTest` 中的 `telegramStoredPrivateContextFollowsResetAndCheckpointWithoutCrossingSessions`、`failedManualRepliesCanBeRemovedWithoutSendingOrAffectingOtherTargets`、`resetRetiresLaterManualReplyToAnEarlierPlatformTurnWithoutResending`。10 项合成用例通过，覆盖原目标、明确失败与未知投递的不同处置、重置及检查点恢复、会话隔离及资料授权。两批共 11 项通过，零跳过。未使用真实账号收发。
 - 独立版本审查核对了与 `main` 的差异、交付边界、升级说明、八个附件的名称、大小、摘要、侧车与签名目录记录以及 Alpha 频道保留情况。未发现本阶段候选或 PR 阻塞。签名与篡改拒绝由发布代理验证，装机和离线用例由设备代理另验。
 - 测试结束后移除本轮新增的 Release、Debug、仪器包及私有夹具。复核各用户无三包登记，临时文件、相关进程与本轮启动的模拟器及专用连接均已清理。
+
+## Stable 0.4.0 双源发布
+
+2027-01-02，[PR #6](https://github.com/undertaker33/ElymBot/pull/6) 合并提交 `5f02720` 与标签 `v0.4.0-stable` 一致，仓库文件树与候选分支 `ddc918d` 相同。[GitHub](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-stable) 已设为最新正式版，[Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-stable) 同步了版本类型、名称、发布正文和八件附件。
+
+- 两端各匿名完整下载两份 APK 和六款插件。16 次下载均成功，逐件名称、长度和 SHA-256 与[阶段交付记录](#stable-040-阶段交付)一致。两源直链已补入[更新日志](../../../../updates/stable/v0.4.0/CHANGELOG.md#downloads)。
+- GitHub `release-index` 提交 `f8a1cf0e7dac086114049e560942f04e821881e7`，Gitee `main` 提交 `e66ecd894b61dc1286ab6bb70ee7c6fb338c95c8`。两端的固定 Raw 地址和对应提交 Raw 地址均返回 HTTP 200，均为 46,057 字节，SHA-256 为 `8B988BCE8C98A18A5CB45347EAFBC3BCC653A97B53D57AAE47D3502F3DA9848B`，均通过应用内置公开根验签。
+- Stable 频道包含 `0.4.0`、`0.4.0-debug` 两个版本码 14 的应用记录。原有 4 条插件记录保留，新增 6 条，最低宿主版本码 14。Alpha.5 完整保留。未以 Raw 回读代替设备端 OTA 或用户验收。T04 从本版发布后暂缓，待 T05 完成后接续。

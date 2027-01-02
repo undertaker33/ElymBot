@@ -1,12 +1,12 @@
 # ElymBot 代码组织
 
-Core 与各插件保持物理隔离。Stable v0.4.0 候选的构建基线包含 `:app`、`:core` 和六个独立插件模块。
+Core 与各插件保持物理隔离。Stable v0.4.0 的构建基线包含 `:app`、`:core` 和六个独立插件模块。
 
 ## 当前模块与运行接线
 
 [Gradle 模块注册](../../settings.gradle.kts)中，App 通过 `implementation(project(":core"))` 依赖 Core。[ElymBotApplication](../../app/src/main/kotlin/com/elymbot/android/ElymBotApplication.kt) 装配会话服务、模型与上下文运行时、持久化和插件运行时管理。各插件为独立 Android Library，通过宿主契约接入。宿主在安装时校验签名插件包，运行时按安装实例加载。
 
-[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 的插件目录提供 QQ 和定时任务。[Alpha v0.4.0-alpha.4](../../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) 沿用 Alpha.3 的插件目录，包含 napcatqq、定时任务、联网搜索、微信 ClawBot 和 Telegram。napcatqq 的插件 ID 与模块目录保持 `qq`。Alpha.5 增加独立 `qq-official` 模块，QQ 官方机器人和 napcatqq 使用不同插件身份。本次 Stable 候选六款插件均以 `0.4.0` 签名，宿主最低代码为 14。Stable v0.3.0 与 Alpha.5 仍为已发布版本。完整模块名、入口类和打包命令见[插件身份与打包入口](../rules/发布与签名规则.md#插件身份与打包入口)。
+[Stable v0.3.0](../../updates/stable/v0.3.0/CHANGELOG.md) 的插件目录提供 QQ 和定时任务。[Alpha v0.4.0-alpha.4](../../updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) 沿用 Alpha.3 的插件目录，包含 napcatqq、定时任务、联网搜索、微信 ClawBot 和 Telegram。napcatqq 的插件 ID 与模块目录保持 `qq`。Alpha.5 增加独立 `qq-official` 模块，QQ 官方机器人和 napcatqq 使用不同插件身份。Stable v0.4.0 的六款插件均以 `0.4.0` 签名，宿主最低代码为 14。Stable v0.4.0 已在 GitHub 发布，Alpha.5 保持原有发布状态。完整模块名、入口类和打包命令见[插件身份与打包入口](../rules/发布与签名规则.md#插件身份与打包入口)。
 
 ## 先按职责定位，再看职责内部的分层
 

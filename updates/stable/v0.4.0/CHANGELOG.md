@@ -55,11 +55,11 @@
 
 日常使用请选择 Release。Debug 可单独安装，与 Release 分开保存数据。两个版本使用同一 Stable 插件目录，插件要求 ARM64 设备。
 
-- `ElymBot-v0.4.0-release.apk`
-- `ElymBot-v0.4.0-debug.apk`
-- `qq-0.4.0.elymbot-plugin`
-- `scheduled-tasks-0.4.0.elymbot-plugin`
-- `web-search-0.4.0.elymbot-plugin`
-- `wechat-0.4.0.elymbot-plugin`
-- `telegram-0.4.0.elymbot-plugin`
-- `qq-official-0.4.0.elymbot-plugin`
+- `ElymBot-v0.4.0-release.apk` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-stable/ElymBot-v0.4.0-release.apk) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-stable/ElymBot-v0.4.0-release.apk)
+- `ElymBot-v0.4.0-debug.apk` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-stable/ElymBot-v0.4.0-debug.apk) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-stable/ElymBot-v0.4.0-debug.apk)
+- `qq-0.4.0.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-stable/qq-0.4.0.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-stable/qq-0.4.0.elymbot-plugin)
+- `scheduled-tasks-0.4.0.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-stable/scheduled-tasks-0.4.0.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-stable/scheduled-tasks-0.4.0.elymbot-plugin)
+- `web-search-0.4.0.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-stable/web-search-0.4.0.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-stable/web-search-0.4.0.elymbot-plugin)
+- `wechat-0.4.0.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-stable/wechat-0.4.0.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-stable/wechat-0.4.0.elymbot-plugin)
+- `telegram-0.4.0.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-stable/telegram-0.4.0.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-stable/telegram-0.4.0.elymbot-plugin)
+- `qq-official-0.4.0.elymbot-plugin` · [GitHub](https://github.com/undertaker33/ElymBot/releases/download/v0.4.0-stable/qq-official-0.4.0.elymbot-plugin) · [Gitee](https://gitee.com/untarz/elymbot-plugin-download/releases/download/v0.4.0-stable/qq-official-0.4.0.elymbot-plugin)

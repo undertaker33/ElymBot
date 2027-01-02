@@ -1,6 +1,6 @@
 # ElymBot
 
-![Stable](https://img.shields.io/badge/stable-v0.3.0-f59e0b)
+[![Stable](https://img.shields.io/badge/stable-v0.4.0-f59e0b)](updates/stable/v0.4.0/CHANGELOG.md)
 [![Alpha](https://img.shields.io/badge/alpha-v0.4.0--alpha.5-0ea5e9)](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md)
 ![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.4.21-7F52FF?logo=kotlin&logoColor=white)
@@ -8,23 +8,23 @@
 
 ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容模型服务，就能在手机上用文字或图片对话。助手处理请求时，你可以查看工具进度、暂停、补充要求，或切到另一个会话继续聊天。
 
-基础 App 可独立使用，插件按需安装。Stable v0.4.0 候选版与 Alpha.5 可接入微信、Telegram、napcatqq 或 QQ 官方机器人。绑定主人的私聊接入主会话，其他获准私聊和群聊分别使用各自会话。还可让助手搜索网页、处理文件或定时提醒你。
+基础 App 可独立使用，插件按需安装。Stable v0.4.0 与 Alpha.5 可接入微信、Telegram、napcatqq 或 QQ 官方机器人。绑定主人的私聊接入主会话，其他获准私聊和群聊分别使用各自会话。还可让助手搜索网页、处理文件或定时提醒你。
 
 [核心功能](#核心功能) · [下载与安装](#下载与安装) · [快速上手](#快速上手) · [统一资料空间](#统一资料空间) · [平台与插件上手](#平台与插件上手) · [项目架构](#项目架构) · [开发环境](#开发环境) · [构建与测试](#构建与测试) · [文档与版本记录](#文档与版本记录)
 
 ## 核心功能
 
-**Stable v0.4.0 候选版** 新增微信 ClawBot、Telegram、QQ 官方机器人、联网搜索和统一资料空间，并更新 napcatqq 与定时任务。可在平台会话中查看引用与媒体，移除人工代回复的失败记录。升级前请先看[升级提醒](#下载与安装)。
+**Stable v0.4.0** 新增微信 ClawBot、Telegram、QQ 官方机器人、联网搜索和统一资料空间，并更新 napcatqq 与定时任务。可在平台会话中查看引用与媒体，移除人工代回复的失败记录。升级前请先看[升级提醒](#下载与安装)。
 
 **Alpha v0.4.0-alpha.5** 新增 QQ 官方机器人插件。绑定主人的私聊接入主会话，其他获准私聊和群聊分别使用各自会话，群聊固定按 @ 机器人消息触发。还可在[资料空间](#统一资料空间)管理普通文件、聊天记录和附件。Alpha.4 首次引入资料空间，旧 Alpha 用户升级前请先看[升级说明](#下载与安装)。
 
-**Stable v0.3.0** 的主要功能如下。
+**Stable v0.4.0** 的主要功能如下。
 
 | 方向 | 主要能力 |
 | --- | --- |
 | 人格与会话 | 自定义人格提示词、头像和封面，按标签、收藏或关键词查找。主会话切换人格时保留历史，专属会话固定人格。多个会话可同时生成回复，支持未读提示和批量删除。 |
 | 对话控制 | 随时暂停、继续或停止。生成中补充要求，或暂停后发送新要求，助手会在同一轮继续处理。遇到追问可选答案或直接输入。请求失败后可重试已发送的内容。 |
-| 工具与进度 | 展开查看执行步骤和结果，按需打开大段结果。助手可查询时间、插件工具和调用说明，也可用 `ReadFile` 读取文本、`Grep` 搜索内容、`Glob` 查找文件名。 |
+| 工具与进度 | 展开查看执行步骤和结果，按需打开大段结果。助手可查询时间、插件工具和调用说明，也可按授权查找、读取和整理[资料空间](#统一资料空间)中的文件。 |
 | 历史与上下文 | 上滑分段加载早期消息并保留阅读位置。用 `/status` 查看会话阶段、模型、检查点和上下文用量。长对话自动压缩，也可在空闲时用 `/compact` 手动压缩，原始历史仍可通过 `HistoryRead` 回读。 |
 | 快捷指令 | 用 `/help` 查看指令。在空闲的主会话中输入 `/persona` 查看编号，`/persona N` 按编号切换人格。用 `/mark` 创建检查点。`/checkpoint` 列出检查点。用 `/checkpoint N` 回退到指定检查点或用 `/reset` 回到当前检查点时，会删除之后的对话与检查点。**1 号检查点是空白起点，回到 1 号会清空当前会话的聊天记录并删除所有后续检查点。** |
 | 模型与回复 | 分别选择文本和视觉模型，支持可用性、视觉和工具调用探测。默认开启时间感知，回复可分条发送并按内容调整间隔。 |
@@ -38,8 +38,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 | 频道 | 版本 | 安装包 | 获取方式 |
 | --- | --- | --- | --- |
-| Stable 候选版 | `v0.4.0`，code 14 | 日常使用选 `ElymBot-v0.4.0-release.apk`，调试版为 `ElymBot-v0.4.0-debug.apk`。 | 尚未公开发布 · [更新日志](updates/stable/v0.4.0/CHANGELOG.md) |
-| Stable 已发布 | `v0.3.0`，code 9 | 日常使用选 `ElymBot-v0.3.0-release.apk`，调试版可另装。 | [GitHub 发行](https://github.com/undertaker33/ElymBot/releases/tag/v0.3.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.3.0-stable) · [更新日志](updates/stable/v0.3.0/CHANGELOG.md) |
+| Stable 已发布 | `v0.4.0`，code 14 | 日常使用选 `ElymBot-v0.4.0-release.apk`，调试版为 `ElymBot-v0.4.0-debug.apk`。 | [GitHub 正式版](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-stable) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-stable) · [更新日志](updates/stable/v0.4.0/CHANGELOG.md) |
 | Alpha 已发布 | `v0.4.0-alpha.5`，code 13 | `ElymBot-v0.4.0-alpha.5.apk`，桌面名称为「ElymBot-α」。 | [GitHub 预发布](https://github.com/undertaker33/ElymBot/releases/tag/v0.4.0-alpha.5) · [Gitee 镜像](https://gitee.com/untarz/elymbot-plugin-download/releases/tag/v0.4.0-alpha.5) · [更新日志](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md) |
 
 > [!WARNING]
@@ -61,7 +60,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 **从 Stable v0.2.0 等旧存储版本升级到 Stable v0.3.0** 时，覆盖安装会清除旧聊天、摘要、检查点和历史附件引用。请先另存重要内容，保留范围见 [Stable 升级提醒](updates/stable/v0.3.0/CHANGELOG.md)。
 
-**插件版本**　两个频道的插件均要求 ARM64（`arm64-v8a`）。Stable v0.4.0 候选版的六款插件统一为 `0.4.0`，需配套使用 Stable v0.4.0 或更高版本的 App。Release 和 Debug 共用插件目录。当前公开的 Stable v0.3.0 提供 QQ 和定时任务插件 `0.2.0`。
+**插件版本**　两个频道的插件均要求 ARM64（`arm64-v8a`）。Stable v0.4.0 的六款插件统一为 `0.4.0`，需配套使用 Stable v0.4.0 或更高版本的 App。Release 和 Debug 共用插件目录。安装包和六款插件的双源直链见[下载清单](updates/stable/v0.4.0/CHANGELOG.md#downloads)。
 
 **Alpha 插件版本**　QQ 官方机器人插件版本为 Alpha.5 的 `0.4.0-alpha.5`，文件名为 `qq-official-0.4.0-alpha.5.elymbot-plugin`，可从「插件 → 发现」单独安装，下载链接见本版[更新日志](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md)。Telegram、微信、定时任务和联网搜索沿用 `0.4.0-alpha.3`，napcatqq 沿用 `0.3.0-alpha.1`。其他插件请从对应频道的插件列表安装，勿跨频道混装。下载支持 GitHub 和 Gitee 双源切换与断点续传。
 
@@ -70,7 +69,7 @@ ElymBot 是一款原生 Android 个人助手。接入你选择的 OpenAI 兼容�
 
 ## 快速上手
 
-Stable v0.4.0 候选版和 Alpha.5 的接入步骤见[平台与插件上手](#平台与插件上手)。首次打开时请准备好模型服务地址、API Key 和支持工具调用的文本模型。
+Stable v0.4.0 和 Alpha.5 的接入步骤见[平台与插件上手](#平台与插件上手)。首次打开时请准备好模型服务地址、API Key 和支持工具调用的文本模型。
 
 1. **配置模型和主会话**。首页出现「配置对话模型」提示时，点「开始」进入「首次配置」。添加 OpenAI 兼容服务，填写地址与 API Key，拉取模型列表或手动填写模型 ID。选择文本对话模型，点击「验证工具调用」，通过后创建或启用主会话人格，点击「下一步」。如需图片对话且文本模型不支持视觉，可在「配置」中另选视觉模型。
 2. **设置通知和后台权限**。按需开启通知、检查后台限制，点击「开始聊天」。之后可从「设置」→「后台运行与权限」查看平台保活、唤醒锁、电池优化等状态。如果切回应用后才集中收到回复，在 realme 的系统「应用耗电管理」中为 ElymBot 开启「允许后台活动」。
@@ -81,19 +80,13 @@ Stable v0.4.0 候选版和 Alpha.5 的接入步骤见[平台与插件上手](#�
 
 ### 工具权限与插件
 
-以下为 Stable v0.3.0 的权限与插件设置。新版的权限入口见[平台与插件上手](#平台与插件上手)。
+在「设置 → 权限中心」按会话、平台和定时执行来源管理工具权限。读取文件和向外发送分别授权。资料工具已取代旧版的 `ReadFile`、`Glob` 和 `Grep` 私有工作区入口。
 
-在「工具权限」中分别设置 App 主会话、专属会话、已绑定的本人 QQ 私聊、其他 QQ 会话和定时任务的权限。只读文件工具可禁用或限定为本会话的工具结果。获授权的 App 主会话和已绑定且获授权的本人 QQ 私聊还可读取主会话私有工作区。其他来源最多只能读取获准的本会话工具结果。这些权限不提供对手机其他文件的访问。
-
-从「插件」选择版本并安装，在「已安装」中打开详情可启用或停用插件。
-
-- **QQ**。在 ARM64 设备上安装并启用 QQ 插件，进入「平台」→「QQ」→「启动 QQ」。出现二维码时，用手机 QQ 扫码。可保存单账号登录态并选择是否自动登录。通过「主会话私聊绑定」绑定本人私聊，换账号后需重新绑定。主会话主动暂停后，可在已授权的绑定私聊发送「继续」，后续回复会发到该私聊。
-- **群聊**。在 QQ「接入规则」中设置允许接入的群与触发条件。同群请求按顺序处理，只有发起人能回答对应追问。按需在「记录全员上下文的群聊」中选择获准的群，可补录最近最多 50 条消息，补录本身不会触发回复。
-- **定时任务**。在获授权的 App 主会话中发送「每天早上八点提醒我带钥匙」。如果没有指定时间，助手会追问。也可在已授权的本人 QQ 私聊中管理任务。安装并启用定时任务插件后，插件运行正常时，主会话菜单会显示「定时任务」，进入后可点「新建任务」。息屏时能否按时唤醒受系统后台设置影响。
+从「插件 → 发现」选择版本并安装，在「已安装」中打开详情可启用或停用插件。启用定时任务后，可在获授权的主会话中发送「每天早上八点提醒我带钥匙」。息屏时能否按时唤醒受系统后台设置影响。
 
 ### 平台与插件上手
 
-以下适用于 Stable v0.4.0 和 Alpha.5。Stable v0.4.0 插件待上架后可从「插件 → 发现」安装。
+以下适用于 Stable v0.4.0 和 Alpha.5。
 
 - **Telegram**。在「插件 → 发现」安装 Telegram 插件，在「平台 → Telegram」填写 Bot Token，点「验证并连接」，再指定主人。可按群组、成员和论坛话题设置触发规则，频道帖子只读。
 - **napcatqq**。安装并启用插件，在「平台」打开 napcatqq，首次选择账号类型后登录，出现二维码时用手机 QQ 扫码。共享账号直接使用当前登录账号。Bot 专属账号在线时，在「我的账号」输入个人 QQ 号码绑定或更换。群聊权限在「消息规则」中设置。
@@ -198,7 +191,7 @@ Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。调试 APK 输出
 - **总览与状态**：[文档索引](docs/README.md) · [当前上下文与工作包状态](docs/Context-Index.md)
 - **产品与架构**：[功能简表](docs/product/ElymBot-功能简表.md) · [重构前功能盘点（历史资料）](docs/product/ElymBot-重构前功能盘点.md) · [Minimal Core 设计](docs/architecture/ElymBot-Minimal-Core设计.md) · [代码组织](docs/architecture/ElymBot-代码组织.md) · [重构待办清单](docs/重构待办清单.md)
 - **开发与发布规范**：[项目边界与协作流程](AGENTS.md) · [界面约束](docs/rules/界面约束.md) · [发布与签名规则](docs/rules/发布与签名规则.md)
-- **更新日志**：[Stable v0.4.0 候选版](updates/stable/v0.4.0/CHANGELOG.md) · [Stable v0.3.0](updates/stable/v0.3.0/CHANGELOG.md) · [Alpha v0.4.0-alpha.5](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md) · [Alpha v0.4.0-alpha.4](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) · [Alpha v0.4.0-alpha.3](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md) · [Alpha v0.4.0-alpha.2](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) · [Alpha v0.4.0-alpha.1](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)
+- **更新日志**：[Stable v0.4.0](updates/stable/v0.4.0/CHANGELOG.md) · [Stable v0.3.0](updates/stable/v0.3.0/CHANGELOG.md) · [Alpha v0.4.0-alpha.5](updates/alpha/v0.4.0-alpha.5/CHANGELOG.md) · [Alpha v0.4.0-alpha.4](updates/alpha/v0.4.0-alpha.4/CHANGELOG.md) · [Alpha v0.4.0-alpha.3](updates/alpha/v0.4.0-alpha.3/CHANGELOG.md) · [Alpha v0.4.0-alpha.2](updates/alpha/v0.4.0-alpha.2/CHANGELOG.md) · [Alpha v0.4.0-alpha.1](updates/alpha/v0.4.0-alpha.1/CHANGELOG.md)
 
 ## 许可证
 
